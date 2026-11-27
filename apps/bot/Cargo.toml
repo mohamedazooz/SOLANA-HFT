@@ -1,0 +1,33 @@
+[package]
+name = "bot"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Solana HFT arbitrage bot: config-driven engine loop over RPC transports"
+
+[[bin]]
+name = "bot"
+path = "src/main.rs"
+
+[dependencies]
+arb-config = { workspace = true }
+arb-errors = { workspace = true }
+arb-types = { workspace = true }
+arb-state = { workspace = true }
+arb-provider = { workspace = true }
+arb-ingestion = { workspace = true }
+arb-protocol-interface = { workspace = true }
+arb-strategy = { workspace = true }
+arb-tx = { workspace = true }
+arb-executor = { workspace = true }
+arb-meteora-dlmm = { workspace = true }
+arb-kamino-klend = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-sdk = { workspace = true }
+solana-client = { workspace = true }
+spl-token = { workspace = true }
+solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

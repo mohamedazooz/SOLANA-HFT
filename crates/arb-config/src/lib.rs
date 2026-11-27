@@ -180,6 +180,19 @@ impl Default for KaminoConfig {
     }
 }
 
+/// One candidate arbitrage loop (reserve -> pool A -> pool B -> repay).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArbLoopSpec {
+    #[serde(with = "pubkey_serde")]
+    pub flash_reserve: Pubkey,
+    #[serde(with = "pubkey_serde")]
+    pub loan_mint: Pubkey,
+    #[serde(with = "pubkey_serde")]
+    pub pool_a: Pubkey,
+    #[serde(with = "pubkey_serde")]
+    pub pool_b: Pubkey,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StrategyConfig {
@@ -192,6 +205,8 @@ pub struct StrategyConfig {
     /// Required (non-null) whenever lamport costs are paid at all; the engine
     /// rejects cycles with lamport costs and no valuation.
     pub loan_mint_raw_per_lamport: Option<(u64, u64)>,
+    /// Candidate loops to evaluate each cycle.
+    pub loops: Vec<ArbLoopSpec>,
 }
 
 impl Default for StrategyConfig {
@@ -200,6 +215,7 @@ impl Default for StrategyConfig {
             cost_asset_mint: None,
             optimizer_candidates: 64,
             loan_mint_raw_per_lamport: None,
+            loops: Vec::new(),
         }
     }
 }
@@ -216,6 +232,11 @@ pub struct Config {
     pub signer_backend: SignerBackend,
     pub enable_live_submit: bool,
     pub keypair_path: Option<String>,
+    /// Wallet whose token accounts execute the arbitrage. Required for
+    /// read-only/shadow simulation; in live modes the loaded keypair's pubkey
+    /// must match it.
+    #[serde(with = "pubkey_opt_serde")]
+    pub wallet_pubkey: Option<Pubkey>,
     pub risk: RiskConfig,
     pub meteora: MeteoraConfig,
     pub kamino: KaminoConfig,
@@ -234,6 +255,7 @@ impl Default for Config {
             signer_backend: SignerBackend::Disabled,
             enable_live_submit: false,
             keypair_path: None,
+            wallet_pubkey: None,
             risk: RiskConfig::default(),
             meteora: MeteoraConfig::default(),
             kamino: KaminoConfig::default(),
@@ -492,6 +514,7 @@ mod tests {
         let json = r#"{
             "cluster": "mainnet-beta",
             "app_mode": "shadow",
+            "wallet_pubkey": "11111111111111111111111111111111",
             "kamino": { "reserve": "11111111111111111111111111111111" },
             "risk": { "min_net_profit_raw": 1000, "max_notional_raw": 5000000 }
         }"#;

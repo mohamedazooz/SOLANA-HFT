@@ -77,15 +77,22 @@ impl Engine {
             self.risk.max_staleness_slots,
         )?;
 
-        let mut keys = self.discover_all(loop_def, &bootstrap)?;
+        let mut keys = self.discover_keys(loop_def, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
 
-        keys = self.discover_all(loop_def, &view)?;
+        keys = self.discover_keys(loop_def, &view)?;
         view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
         Ok(view)
     }
 
-    fn discover_all(&self, loop_def: &ArbLoop, bootstrap: &SnapshotView) -> ArbResult<DiscoveredKeys> {
+    /// Discover the full working set (required + optional accounts) for one
+    /// loop from a bootstrapped view. Public so transport layers can grow
+    /// their subscription/fetch key set before running a cycle.
+    pub fn discover_keys(
+        &self,
+        loop_def: &ArbLoop,
+        bootstrap: &SnapshotView,
+    ) -> ArbResult<DiscoveredKeys> {
         let mut merged = DiscoveredKeys {
             required: self
                 .flash

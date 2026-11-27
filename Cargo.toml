@@ -14,6 +14,7 @@ members = [
     "crates/arb-strategy",
     "crates/arb-tx",
     "crates/arb-executor",
+    "apps/bot",
 ]
 
 [workspace.package]
@@ -38,6 +39,7 @@ arb-executor = { path = "crates/arb-executor" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
+solana-client = "2.1"
 solana-instruction = "2.1"
 solana-system-interface = { version = "1", features = ["bincode"] }
 spl-token = "7"
@@ -45,11 +47,7 @@ spl-token-2022 = "6"
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-borsh = "0.10"
-bs58 = "0.5"
-crossbeam-channel = "0.5"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
