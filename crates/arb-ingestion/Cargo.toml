@@ -1,0 +1,13 @@
+[package]
+name = "arb-ingestion"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+solana-pubkey = { workspace = true }
+tracing = { workspace = true }
+crossbeam-channel = "0.5"

@@ -5,6 +5,9 @@ members = [
     "crates/arb-errors",
     "crates/arb-math",
     "crates/arb-config",
+    "crates/arb-provider",
+    "crates/arb-ingestion",
+    "crates/arb-state",
 ]
 
 [workspace.package]
@@ -17,6 +20,9 @@ arb-types = { path = "crates/arb-types" }
 arb-errors = { path = "crates/arb-errors" }
 arb-math = { path = "crates/arb-math" }
 arb-config = { path = "crates/arb-config" }
+arb-provider = { path = "crates/arb-provider" }
+arb-ingestion = { path = "crates/arb-ingestion" }
+arb-state = { path = "crates/arb-state" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
@@ -26,6 +32,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 borsh = "0.10"
 bs58 = "0.5"
+crossbeam-channel = "0.5"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net"] }
 clap = { version = "4", features = ["derive", "env"] }

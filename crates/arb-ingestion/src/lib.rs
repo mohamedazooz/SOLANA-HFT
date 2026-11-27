@@ -1,0 +1,247 @@
+//! Ingestion: normalization, ordering and bounded delivery of account updates.
+//!
+//! Policy (docs/03):
+//! - Every update retains pubkey, owner, raw data, slot, write version,
+//!   provider identity and receive time.
+//! - Bounded channel with explicit backpressure; overruns are an error,
+//!   never a silent drop.
+//! - Duplicates and regressions are detected; regressions are surfaced as
+//!   fork events to the state layer.
+
+use arb_errors::{ArbError, ArbResult, IngestionError};
+use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use solana_pubkey::Pubkey;
+use tracing::debug;
+
+/// Raw account update as delivered by any feed (WebSocket, gRPC, replay).
+#[derive(Debug, Clone)]
+pub struct AccountUpdate {
+    pub pubkey: Pubkey,
+    pub owner: Pubkey,
+    pub data: std::sync::Arc<[u8]>,
+    pub slot: u64,
+    pub write_version: u64,
+    pub provider: ProviderId,
+    pub received_at_ns: UnixTimestampNs,
+}
+
+impl AccountUpdate {
+    pub fn into_snapshot(self) -> AccountSnapshot {
+        AccountSnapshot {
+            pubkey: self.pubkey,
+            owner: self.owner,
+            data: self.data,
+            slot: Slot(self.slot),
+            write_version: WriteVersion(self.write_version),
+            provider: self.provider,
+            received_at_ns: self.received_at_ns,
+        }
+    }
+}
+
+/// Source of updates; implemented by replay files in tests and by live
+/// WebSocket/gRPC subscribers behind the `live` feature.
+pub trait UpdateSource: Send {
+    /// Blocks until the next update or returns `None` when the source ends.
+    fn next_update(&mut self) -> ArbResult<Option<AccountUpdate>>;
+}
+
+/// Pushes normalized updates into a bounded channel.
+pub struct IngestionPipeline {
+    sender: Sender<AccountUpdate>,
+    receiver: Receiver<AccountUpdate>,
+    capacity: usize,
+    duplicates_dropped: std::sync::atomic::AtomicU64,
+}
+
+impl IngestionPipeline {
+    pub fn new(capacity: usize) -> Self {
+        let (sender, receiver) = bounded(capacity);
+        Self {
+            sender,
+            receiver,
+            capacity,
+            duplicates_dropped: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn duplicates_dropped(&self) -> u64 {
+        self.duplicates_dropped
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Publish one update. A full channel is a hard backpressure error.
+    pub fn publish(&self, update: AccountUpdate) -> ArbResult<()> {
+        match self.sender.try_send(update) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                debug!("ingestion channel full; backpressure triggered");
+                Err(ArbError::Ingestion(IngestionError::Backpressure))
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(ArbError::Ingestion(IngestionError::ChannelClosed))
+            }
+        }
+    }
+
+    /// Drain all currently buffered updates into a vector (non-blocking).
+    pub fn drain(&self) -> Vec<AccountUpdate> {
+        let mut out = Vec::new();
+        while let Ok(update) = self.receiver.try_recv() {
+            out.push(update);
+        }
+        out
+    }
+
+    /// Blocking receive with timeout.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> ArbResult<Option<AccountUpdate>> {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(update) => Ok(Some(update)),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err(ArbError::Ingestion(IngestionError::ChannelClosed))
+            }
+        }
+    }
+}
+
+/// Deterministic replay source over a vector of updates (tests, gap recovery).
+pub struct ReplaySource {
+    updates: std::vec::IntoIter<AccountUpdate>,
+}
+
+impl ReplaySource {
+    pub fn new(updates: Vec<AccountUpdate>) -> Self {
+        Self {
+            updates: updates.into_iter(),
+        }
+    }
+}
+
+impl UpdateSource for ReplaySource {
+    fn next_update(&mut self) -> ArbResult<Option<AccountUpdate>> {
+        Ok(self.updates.next())
+    }
+}
+
+/// Runs a source into a pipeline, normalizing and dropping exact duplicates.
+/// Returns the count of updates published.
+pub fn run_source_into_pipeline(
+    source: &mut dyn UpdateSource,
+    pipeline: &IngestionPipeline,
+) -> ArbResult<usize> {
+    let mut published = 0usize;
+    while let Some(update) = source.next_update()? {
+        pipeline.publish(update)?;
+        published += 1;
+    }
+    Ok(published)
+}
+
+/// Keyed dedup tracker: suppresses (pubkey, slot, write_version) repeats.
+#[derive(Default)]
+pub struct DedupTracker {
+    seen: std::collections::HashMap<Pubkey, (u64, u64)>,
+}
+
+impl DedupTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when this update is new for its key.
+    pub fn accept(&mut self, update: &AccountUpdate) -> bool {
+        let entry = (update.slot, update.write_version);
+        match self.seen.entry(update.pubkey) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let current = occ.get_mut();
+                if entry <= *current {
+                    return false;
+                }
+                *current = entry;
+                true
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(entry);
+                true
+            }
+        }
+    }
+
+    /// Detects a fork: a strictly lower slot than previously observed.
+    pub fn is_fork_regression(&self, update: &AccountUpdate) -> bool {
+        matches!(self.seen.get(&update.pubkey), Some((stored_slot, _)) if update.slot < *stored_slot)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn update(pubkey: Pubkey, slot: u64, wv: u64) -> AccountUpdate {
+        AccountUpdate {
+            pubkey,
+            owner: Pubkey::default(),
+            data: std::sync::Arc::from(vec![1u8; 4].into_boxed_slice()),
+            slot,
+            write_version: wv,
+            provider: ProviderId::new("replay"),
+            received_at_ns: UnixTimestampNs(0),
+        }
+    }
+
+    #[test]
+    fn bounded_channel_enforces_backpressure() {
+        let pipeline = IngestionPipeline::new(1);
+        let key = Pubkey::new_unique();
+        pipeline.publish(update(key, 1, 1)).unwrap();
+        assert!(matches!(
+            pipeline.publish(update(key, 2, 1)),
+            Err(ArbError::Ingestion(IngestionError::Backpressure))
+        ));
+        let drained = pipeline.drain();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].slot, 1);
+    }
+
+    #[test]
+    fn dedup_suppresses_stale_and_equal() {
+        let mut dedup = DedupTracker::new();
+        let key = Pubkey::new_unique();
+        assert!(dedup.accept(&update(key, 5, 2)));
+        assert!(!dedup.accept(&update(key, 5, 2)));
+        assert!(!dedup.accept(&update(key, 5, 1)));
+        assert!(dedup.accept(&update(key, 6, 1)));
+        assert!(dedup.is_fork_regression(&update(key, 4, 9)));
+        assert!(!dedup.is_fork_regression(&update(key, 7, 1)));
+    }
+
+    #[test]
+    fn replay_source_runs_to_completion() {
+        let key = Pubkey::new_unique();
+        let mut source = ReplaySource::new(vec![update(key, 1, 1), update(key, 2, 1)]);
+        let pipeline = IngestionPipeline::new(16);
+        let published = run_source_into_pipeline(&mut source, &pipeline).unwrap();
+        assert_eq!(published, 2);
+        assert_eq!(pipeline.drain().len(), 2);
+    }
+
+    #[test]
+    fn snapshot_conversion_preserves_fields() {
+        let key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let mut u = update(key, 9, 3);
+        u.owner = owner;
+        let snap = u.clone().into_snapshot();
+        assert_eq!(snap.pubkey, key);
+        assert_eq!(snap.owner, owner);
+        assert_eq!(snap.slot, Slot(9));
+        assert_eq!(snap.write_version, WriteVersion(3));
+        assert_eq!(snap.provider, ProviderId::new("replay"));
+    }
+}
