@@ -103,18 +103,40 @@ impl Engine {
             optional: Vec::new(),
         };
 
-        for pool in [&loop_def.pool_a, &loop_def.pool_b] {
-            let pair = self.dex.pool_mints(pool, bootstrap)?;
-            let swap_for_y = if pair.x == loop_def.loan_mint {
-                SwapForY::X_TO_Y
-            } else if pair.y == loop_def.loan_mint {
-                SwapForY::Y_TO_X
-            } else {
-                return Err(ArbError::Routing(format!(
-                    "pool {pool}: loan mint {} is not a pool side",
-                    loop_def.loan_mint
-                )));
-            };
+        let pair_a = self.dex.pool_mints(&loop_def.pool_a, bootstrap)?;
+        let swap_for_y_a = if pair_a.x == loop_def.loan_mint {
+            SwapForY::X_TO_Y
+        } else if pair_a.y == loop_def.loan_mint {
+            SwapForY::Y_TO_X
+        } else {
+            return Err(ArbError::Routing(format!(
+                "pool {}: loan mint {} is not a pool side",
+                loop_def.pool_a, loop_def.loan_mint
+            )));
+        };
+        let mid_mint = pair_a.other(&loop_def.loan_mint).ok_or_else(|| {
+            ArbError::Routing(format!(
+                "pool {}: loan mint {} is not a pool side",
+                loop_def.pool_a, loop_def.loan_mint
+            ))
+        })?;
+
+        for (pool, _input_mint, swap_for_y) in [
+            (&loop_def.pool_a, &loop_def.loan_mint, swap_for_y_a),
+            (&loop_def.pool_b, &mid_mint, {
+                let pair_b = self.dex.pool_mints(&loop_def.pool_b, bootstrap)?;
+                if pair_b.x == mid_mint {
+                    SwapForY::X_TO_Y
+                } else if pair_b.y == mid_mint {
+                    SwapForY::Y_TO_X
+                } else {
+                    return Err(ArbError::Routing(format!(
+                        "pool {}: mid mint {} is not a pool side",
+                        loop_def.pool_b, mid_mint
+                    )));
+                }
+            }),
+        ] {
             let discovered = self
                 .dex
                 .discover_account_keys(pool, bootstrap, swap_for_y)?;
