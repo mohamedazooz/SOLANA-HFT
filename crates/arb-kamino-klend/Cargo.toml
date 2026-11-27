@@ -1,0 +1,24 @@
+[package]
+name = "arb-kamino-klend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Kamino kLend flash-loan adapter: reserve decoding, fee-parity math, borrow/repay instruction building"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-protocol-interface = { workspace = true }
+klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "686913ee421e0c5f3dc44c4c8344461ee0e4fb89" }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+fixed = "1"
+
+[dev-dependencies]
+solana-sdk = { workspace = true }
+spl-token = { workspace = true }
+bytemuck = { workspace = true }
+# Additive feature so the solana-secp256r1-program openssl dependency builds
+# without a system libssl in dev/test graphs.
+solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }

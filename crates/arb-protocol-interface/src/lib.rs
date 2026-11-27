@@ -72,6 +72,70 @@ impl From<AdapterRejection> for ArbError {
     }
 }
 
+/// Exact economics of one flash loan, derived from reserve state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashLoanTerms {
+    /// Principal received by the user's destination token account.
+    pub principal: u64,
+    /// Amount pulled back from the repay source at repay time
+    /// (principal; the origination fee is a second, separate transfer).
+    pub repay_amount: u64,
+    /// Origination fee pulled from the repay source into the fee vault.
+    /// Zero when the reserve has no flash-loan fee.
+    pub origination_fee: u64,
+    /// Mint of principal and fee (always the reserve liquidity mint).
+    pub mint: Pubkey,
+    /// Accounts that must be in the view for these terms to be valid.
+    pub required_accounts: Vec<Pubkey>,
+    /// Provenance of the state these terms were computed from.
+    pub provenance: QuoteProvenance,
+}
+
+impl FlashLoanTerms {
+    /// Total raw units that must be present in the repay source account for
+    /// the transaction to succeed (repay transfer + fee transfer).
+    pub fn total_repayment(&self) -> Result<u64, arb_errors::MathError> {
+        self.repay_amount
+            .checked_add(self.origination_fee)
+            .ok_or(arb_errors::MathError::AddOverflow)
+    }
+}
+
+/// One flash-loan source (Kamino kLend today). Borrow and repay instructions
+/// must be placed inside a single transaction, with the arb trades in between.
+pub trait FlashLoanSource: Send + Sync {
+    fn program_id(&self) -> Pubkey;
+
+    /// Validate reserve state (enabled, active, liquidity present) and compute
+    /// the exact terms. Rejects explicitly on any unsupported state.
+    fn flash_loan_terms(
+        &self,
+        reserve: &Pubkey,
+        view: &SnapshotView,
+        amount: u64,
+    ) -> ArbResult<FlashLoanTerms>;
+
+    /// Build the borrow/repay instruction pair from previously computed
+    /// `terms`. The current view must be bit-identical to the state the terms
+    /// were computed from (digest parity), otherwise this is a hard error.
+    /// `borrow_instruction_index` is the flash-borrow index inside the final
+    /// composed transaction.
+    #[allow(clippy::too_many_arguments)]
+    fn build_flash_instructions(
+        &self,
+        reserve: &Pubkey,
+        view: &SnapshotView,
+        terms: &FlashLoanTerms,
+        user: &Pubkey,
+        user_destination_liquidity: &Pubkey,
+        repay_source_liquidity: &Pubkey,
+        borrow_instruction_index: u8,
+    ) -> ArbResult<(Instruction, Instruction)>;
+
+    /// Every account that must be in the view to quote and build.
+    fn required_accounts(&self, reserve: &Pubkey, view: &SnapshotView) -> ArbResult<Vec<Pubkey>>;
+}
+
 /// One DEX integration. Implemented by protocol crates (`arb-meteora-dlmm`,
 /// future `arb-raydium-cpmm`, ...); consumed by the routing/optimizer layer.
 pub trait DexAdapter: Send + Sync {
