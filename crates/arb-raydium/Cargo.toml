@@ -1,0 +1,20 @@
+[package]
+name = "arb-raydium"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raydium adapters: CPMM (cp-swap) and CLMM (AMM v3) pure interface crates with exact ported curve math"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+solana-sdk = { workspace = true }
+spl-token = { workspace = true }
+spl-token-2022 = { workspace = true }
+# Enables the additive `openssl-vendored` feature so the unconditional openssl
+# dependency of solana-secp256r1-program builds without a system libssl.
+solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }

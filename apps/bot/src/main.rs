@@ -17,7 +17,9 @@ use arb_executor::{
 use arb_ingestion::AccountUpdate;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_protocol_interface::MultiDexRouter;
 use arb_provider::AccountFetcher;
+use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_state::AccountStore;
 use arb_strategy::risk::KillSwitch;
 use arb_strategy::ArbLoop;
@@ -63,11 +65,12 @@ struct Args {
     max_consecutive_failures: u32,
 }
 
-/// Clock sysvar payload: five little-endian i64 fields. Only `unix_timestamp`
-/// (offset 16) and `epoch` (offset 24) are consumed; the head slot for
-/// staleness accounting comes from the RPC context (current confirmed tip),
-/// never from the sysvar payload itself.
-const CLOCK_SYSVAR_MIN_LEN: usize = 32;
+/// Clock sysvar payload (`solana_sdk::clock::Clock`, borsh): slot@0,
+/// epoch_start_timestamp@8, epoch@16, leader_schedule_epoch@24,
+/// unix_timestamp@32. Only `epoch` (offset 16) and `unix_timestamp` (offset
+/// 32) are consumed; the head slot for staleness accounting comes from the
+/// RPC context (current confirmed tip), never from the sysvar payload itself.
+const CLOCK_SYSVAR_MIN_LEN: usize = 40;
 
 struct Bot {
     fetcher: RpcFetcher,
@@ -189,8 +192,11 @@ fn run(args: &Args) -> ArbResult<i32> {
     let kill_switch = KillSwitch::new();
     let executor = Executor::new(policy, simulator, submitter, kill_switch.clone_handle());
 
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> =
-        Arc::new(MeteoraDlmmAdapter::mainnet(risk.max_slot_skew)?);
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MultiDexRouter::new(vec![
+        Arc::new(MeteoraDlmmAdapter::mainnet(risk.max_slot_skew)?),
+        Arc::new(RaydiumCpmmAdapter::mainnet(risk.max_slot_skew)?),
+        Arc::new(RaydiumClmmAdapter::mainnet(risk.max_slot_skew)?),
+    ])?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
     let store = Arc::new(AccountStore::new());
@@ -589,8 +595,8 @@ fn parse_clock_payload(data: &[u8], slot: Slot) -> ArbResult<ClockContext> {
         })?;
         Ok(i64::from_le_bytes(bytes))
     };
-    let unix_timestamp = read_i64(16)?;
-    let epoch_i64 = read_i64(24)?;
+    let unix_timestamp = read_i64(32)?;
+    let epoch_i64 = read_i64(16)?;
     let epoch = u64::try_from(epoch_i64).map_err(|_| {
         ArbError::Decode(DecodeError::Malformed {
             field: "clock.epoch",

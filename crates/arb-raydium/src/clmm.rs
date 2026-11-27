@@ -1,0 +1,1328 @@
+//! Raydium CLMM (AMM v3) adapter.
+//!
+//! Quote math is the exact port of `raydium-clmm/programs/amm/src`
+//! (rev `6d7a0f82`) in [`crate::clmm_math`]: tick bitmap + extension
+//! navigation, `swap_internal` base-input walk, `compute_swap_step` rounding
+//! directions, and `spilt_fees` fee splitting. Semantics enforced here mirror
+//! the on-chain `swap_v2` instruction handler:
+//! - `amount_calculate_specified = amount - transfer_fee(input_mint, amount)`
+//!   for base-input swaps; the walk consumes the transfer-fee-net amount.
+//! - the swapper receives `gross_out - transfer_fee(output_mint, gross_out)`.
+//! - dynamic-fee pools, disabled pools, unreached `open_time`, limit-order
+//!   ticks, and walks needing an absent bitmap extension are rejected
+//!   explicitly, never approximated.
+//! - Swap instructions are built exclusively from state that was quoted; a
+//!   digest drift between quote-time and build-time state is a hard error.
+
+use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
+use arb_protocol_interface::{
+    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote,
+};
+use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::Pubkey;
+
+use crate::clmm_math::{
+    clmm_swap_exact_base_input, derive_bitmap_extension_pda, derive_tick_array_pda,
+    first_initialized_tick_array_start_with_ext, get_delta_amounts_for_swap,
+    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext, ClmmAmmConfig,
+    ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState, MAX_SQRT_PRICE_X64,
+    MIN_SQRT_PRICE_X64, MIN_TICK,
+};
+use crate::u256::{wide_div_rem, wide_mul, U256};
+use crate::{decode_mint, token_account_amount, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
+
+/// SPL Memo program (v2), a named fixed account of `swap_v2`.
+const SPL_MEMO_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// Adapter for the Raydium CLMM program. [`DexAdapter`] implementation.
+#[derive(Debug, Clone)]
+pub struct RaydiumClmmAdapter {
+    program_id: Pubkey,
+    max_slot_skew: u64,
+    /// Risk cap: never walk more tick arrays than this per swap.
+    max_tick_arrays: usize,
+}
+
+impl RaydiumClmmAdapter {
+    pub const DEFAULT_PROGRAM_ID: Pubkey = CLMM_PROGRAM_ID;
+
+    pub fn new(program_id: Pubkey, max_tick_arrays: usize, max_slot_skew: u64) -> ArbResult<Self> {
+        if max_tick_arrays == 0 {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "max_tick_arrays",
+                reason: "must be at least 1".into(),
+            }));
+        }
+        Ok(Self {
+            program_id,
+            max_slot_skew,
+            max_tick_arrays,
+        })
+    }
+
+    /// Default mainnet adapter. Eight tick arrays cover 8 * 60 ticks of
+    /// walkable range, matching the prefetch working set of the scanner.
+    pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEFAULT_PROGRAM_ID, 8, max_slot_skew)
+    }
+
+    /// Decode and validate a raw `PoolState` snapshot.
+    pub fn decode_pool(&self, snap: &AccountSnapshot) -> ArbResult<ClmmPoolState> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        ClmmPoolState::decode(&snap.data)
+    }
+
+    /// Decode and validate a raw `AmmConfig` snapshot.
+    pub fn decode_amm_config(&self, snap: &AccountSnapshot) -> ArbResult<ClmmAmmConfig> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        ClmmAmmConfig::decode(&snap.data)
+    }
+
+    /// Decode and validate a raw `TickArrayState` snapshot.
+    pub fn decode_tick_array(&self, snap: &AccountSnapshot) -> ArbResult<ClmmTickArrayState> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        ClmmTickArrayState::decode(&snap.data)
+    }
+
+    /// Decode and validate a raw `TickArrayBitmapExtension` snapshot.
+    pub fn decode_bitmap_extension(
+        &self,
+        pool: &Pubkey,
+        snap: &AccountSnapshot,
+    ) -> ArbResult<ClmmBitmapExtension> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        let ext = ClmmBitmapExtension::decode(&snap.data)?;
+        if ext.pool_id != *pool {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "bitmap_extension",
+                reason: format!("extension {} belongs to another pool", snap.pubkey),
+            }));
+        }
+        Ok(ext)
+    }
+
+    fn pool(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<ClmmPoolState> {
+        self.decode_pool(view.require(pool)?)
+    }
+
+    fn config(&self, state: &ClmmPoolState, view: &SnapshotView) -> ArbResult<ClmmAmmConfig> {
+        self.decode_amm_config(view.require(&state.amm_config)?)
+    }
+
+    /// Mint snapshot bytes + owning token program. CLMM pools carry no
+    /// per-side token program in their state; the swap instruction always
+    /// passes both SPL token programs, so the mint's on-chain owner decides.
+    fn mint_bytes(&self, mint: &Pubkey, view: &SnapshotView) -> ArbResult<(Vec<u8>, Pubkey)> {
+        let snap = view.require(mint)?;
+        if snap.owner != spl_token::ID && snap.owner != spl_token_2022::ID {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: "spl_token | spl_token_2022".into(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        let account = decode_mint(snap, &snap.owner)?;
+        Ok((account.data, account.owner))
+    }
+
+    fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
+        token_account_amount(view.require(vault)?)
+    }
+
+    /// Bitmap extension PDA + decoded content when the account exists in the
+    /// view. Absent extension is `Ok(None)`: the walk only fails later if the
+    /// pool geometry actually needs it.
+    fn bitmap_extension(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+    ) -> ArbResult<Option<(Pubkey, ClmmBitmapExtension)>> {
+        let (ext_key, _bump) = derive_bitmap_extension_pda(pool, &self.program_id);
+        match view.get(&ext_key) {
+            Some(snap) => Ok(Some((ext_key, self.decode_bitmap_extension(pool, snap)?))),
+            None => Ok(None),
+        }
+    }
+
+    /// Load pool + config + mints + vaults from the view, rejecting
+    /// explicitly on anything missing, disabled, or unsupported.
+    fn load_quote_state(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<QuoteState> {
+        let state = self.pool(pool, view)?;
+        if !state.swap_enabled() {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: swap disabled by status bitmask"
+            ))
+            .into());
+        }
+        if state.dynamic_fee_enabled {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: dynamic fee enabled is not supported"
+            ))
+            .into());
+        }
+        // On-chain `require_gt!(block_timestamp, pool_state.open_time)`.
+        if view.clock.unix_timestamp <= i64::try_from(state.open_time).unwrap_or(i64::MAX) {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: open_time {} not reached",
+                state.open_time
+            ))
+            .into());
+        }
+        let config = self.config(&state, view)?;
+        let (mint_0_bytes, mint_0_program) = self.mint_bytes(&state.token_mint_0, view)?;
+        let (mint_1_bytes, mint_1_program) = self.mint_bytes(&state.token_mint_1, view)?;
+        let (vault_0_key, _) = self.vault_amount(&state.token_vault_0, view)?;
+        let (vault_1_key, _) = self.vault_amount(&state.token_vault_1, view)?;
+        if vault_0_key != state.token_mint_0 || vault_1_key != state.token_mint_1 {
+            return Err(
+                AdapterRejection::PoolState(format!("pool {pool}: vault mint mismatch")).into(),
+            );
+        }
+        let vault_0 = view.require(&state.token_vault_0)?;
+        let vault_1 = view.require(&state.token_vault_1)?;
+        if vault_0.owner != mint_0_program || vault_1.owner != mint_1_program {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: vault token program mismatch"
+            ))
+            .into());
+        }
+        view.require(&state.observation_key)?;
+
+        Ok(QuoteState {
+            pool: state,
+            config,
+            mint_0_bytes,
+            mint_1_bytes,
+        })
+    }
+
+    /// Initialized tick-array start indices in swap direction, from the
+    /// first initialized array up to `max` (mirrors
+    /// `get_first_initialized_tick_array` + repeated
+    /// `next_initialized_tick_array_start_index`).
+    fn tick_array_starts_in_direction(
+        &self,
+        pool: &Pubkey,
+        state: &ClmmPoolState,
+        ext: Option<&ClmmBitmapExtension>,
+        zero_for_one: bool,
+        max: usize,
+    ) -> ArbResult<Vec<i32>> {
+        let spacing = state.tick_spacing;
+        let (initialized, first) = first_initialized_tick_array_start_with_ext(state, ext)?;
+        let current_start = ClmmTickArrayState::get_array_start_index(state.tick_current, spacing);
+        let first = if initialized {
+            first
+        } else {
+            next_initialized_tick_array_start_with_ext(
+                state.tick_array_bitmap,
+                spacing,
+                ext,
+                current_start,
+                zero_for_one,
+            )?
+            .ok_or_else(|| {
+                ArbError::Risk(RiskRejection::PoolState(format!(
+                    "pool {pool}: no initialized tick array in swap direction"
+                )))
+            })?
+        };
+        let mut starts = vec![first];
+        while starts.len() < max {
+            let last = *starts.last().expect("starts is nonempty");
+            match next_initialized_tick_array_start_with_ext(
+                state.tick_array_bitmap,
+                spacing,
+                ext,
+                last,
+                zero_for_one,
+            )? {
+                Some(next) => starts.push(next),
+                None => break,
+            }
+        }
+        Ok(starts)
+    }
+
+    fn tick_array_pdas(&self, pool: &Pubkey, starts: &[i32]) -> Vec<Pubkey> {
+        starts
+            .iter()
+            .map(|&s| derive_tick_array_pda(pool, s, &self.program_id))
+            .collect()
+    }
+}
+
+struct QuoteState {
+    pool: ClmmPoolState,
+    config: ClmmAmmConfig,
+    mint_0_bytes: Vec<u8>,
+    mint_1_bytes: Vec<u8>,
+}
+
+/// Base pool account set whose digests form the quote provenance.
+fn digest_keys(pool: &Pubkey, state: &ClmmPoolState) -> Vec<Pubkey> {
+    vec![
+        *pool,
+        state.amm_config,
+        state.observation_key,
+        state.token_mint_0,
+        state.token_mint_1,
+        state.token_vault_0,
+        state.token_vault_1,
+    ]
+}
+
+impl DexAdapter for RaydiumClmmAdapter {
+    fn program_id(&self) -> Pubkey {
+        self.program_id
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {
+        let state = self.pool(pool, view)?;
+        Ok(TokenPair {
+            x: state.token_mint_0,
+            y: state.token_mint_1,
+        })
+    }
+
+    fn discover_account_keys(
+        &self,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<DiscoveredKeys> {
+        let state = self.pool(pool, bootstrap)?;
+        let (ext_key, _bump) = derive_bitmap_extension_pda(pool, &self.program_id);
+        let ext = bootstrap
+            .get(&ext_key)
+            .map(|s| self.decode_bitmap_extension(pool, s))
+            .transpose()?;
+        let starts = self.tick_array_starts_in_direction(
+            pool,
+            &state,
+            ext.as_ref(),
+            swap_for_y.0,
+            self.max_tick_arrays,
+        )?;
+        let array_keys = self.tick_array_pdas(pool, &starts);
+
+        let mut required = digest_keys(pool, &state);
+        if ext.is_some() {
+            required.push(ext_key);
+        } else {
+            return Ok(DiscoveredKeys {
+                required,
+                optional: {
+                    let mut optional = vec![ext_key];
+                    optional.extend_from_slice(&array_keys);
+                    optional
+                },
+            });
+        }
+        required.extend_from_slice(&array_keys);
+        Ok(DiscoveredKeys {
+            required,
+            optional: vec![],
+        })
+    }
+
+    fn quote_exact_in(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<ProtocolQuote> {
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("amount_in is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+
+        let loaded = self.load_quote_state(pool, view)?;
+        let zero_for_one = swap_for_y.0;
+        let epoch = view.clock.epoch;
+        let (in_mint_bytes, out_mint_bytes) = if zero_for_one {
+            (&loaded.mint_0_bytes, &loaded.mint_1_bytes)
+        } else {
+            (&loaded.mint_1_bytes, &loaded.mint_0_bytes)
+        };
+
+        // On-chain `exact_internal_v2`: the walk runs on the amount net of
+        // the input-side transfer fee.
+        let in_transfer_fee = transfer_fee(in_mint_bytes, epoch, amount_in)?;
+        let amount_pool = amount_in.saturating_sub(in_transfer_fee);
+        if amount_pool == 0 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: input transfer fee consumes the entire amount"
+            ))
+            .into());
+        }
+
+        let ext = self.bitmap_extension(pool, view)?;
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(pool, start, &self.program_id);
+            self.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: &loaded.pool,
+            pool_key: pool,
+            config: loaded.config,
+            extension: ext.as_ref().map(|(_, e)| e),
+            load_tick_array: &mut loader,
+            max_tick_arrays: self.max_tick_arrays,
+            depth_mode: false,
+        };
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64 + 1
+        } else {
+            MAX_SQRT_PRICE_X64 - 1
+        };
+        let outcome =
+            clmm_swap_exact_base_input(&mut ctx, amount_pool, sqrt_price_limit, zero_for_one)
+                .map_err(ArbError::from)?;
+
+        let gross_out = if zero_for_one {
+            outcome.amount_1
+        } else {
+            outcome.amount_0
+        };
+        // On-chain settle: the swapper receives the output net of the
+        // output-side transfer fee.
+        let out_transfer_fee = transfer_fee(out_mint_bytes, epoch, gross_out)?;
+        let amount_out = gross_out.checked_sub(out_transfer_fee).ok_or_else(|| {
+            ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
+        })?;
+
+        let mut required_accounts = digest_keys(pool, &loaded.pool);
+        if let Some((ext_key, _)) = &ext {
+            required_accounts.push(*ext_key);
+        }
+        let array_keys = self.tick_array_pdas(pool, &outcome.tick_array_starts);
+        required_accounts.extend_from_slice(&array_keys);
+
+        let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
+            .iter()
+            .map(|key| view.require(key))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee: outcome.trade_fee,
+            protocol_fee: outcome
+                .protocol_fee
+                .checked_add(outcome.fund_fee)
+                .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?,
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: array_keys,
+            required_accounts,
+            provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
+        })
+    }
+
+    fn depth_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        let zero_for_one = swap_for_y.0;
+        let loaded = self.load_quote_state(pool, view).ok()?;
+        let state = &loaded.pool;
+        if state.liquidity == 0 {
+            return None;
+        }
+
+        // Marginal rate and step size: the exact first-step economics of
+        // moving the price by one tick from the current point.
+        let boundary_tick = if zero_for_one {
+            if state.tick_current <= MIN_TICK {
+                return None;
+            }
+            let floor = state.tick_current;
+            if get_sqrt_price_at_tick(floor).ok()? == state.sqrt_price_x64 {
+                floor - 1
+            } else {
+                floor
+            }
+        } else {
+            state.tick_current + 1
+        };
+        let sqrt_target = get_sqrt_price_at_tick(boundary_tick).ok()?;
+        let (in_one_tick, out_one_tick) = get_delta_amounts_for_swap(
+            state.sqrt_price_x64,
+            sqrt_target,
+            state.liquidity,
+            zero_for_one,
+        )
+        .ok()?;
+        if in_one_tick == 0 || out_one_tick == 0 {
+            return None;
+        }
+        let g = gcd(u128::from(in_one_tick), u128::from(out_one_tick));
+        let marginal_rate = (u128::from(out_one_tick) / g, u128::from(in_one_tick) / g);
+
+        // `step_bps` = floor(10_000 * (sqrt_t^2 - sqrt_c^2) / sqrt_c^2),
+        // exact over 256-bit intermediates; sqrt prices are < 2^96 so all
+        // products stay far below the 512-bit ceiling.
+        let s_cur = U256::from_u128(state.sqrt_price_x64);
+        let s_tgt = U256::from_u128(sqrt_target);
+        // |sqrt_t^2 - sqrt_c^2| = |sqrt_t - sqrt_c| * (sqrt_t + sqrt_c): the
+        // zfo direction moves the price down, so the raw difference underflows.
+        let d = if s_tgt >= s_cur {
+            s_tgt.checked_sub(s_cur)?
+        } else {
+            s_cur.checked_sub(s_tgt)?
+        };
+        let s_sum = s_tgt.checked_add(s_cur)?;
+        let numerator = wide_mul(d.checked_mul_u128(10_000)?, s_sum);
+        let denominator = s_cur.checked_mul_u128(state.sqrt_price_x64)?;
+        let (q, _) = wide_div_rem(numerator, denominator)?;
+        if q.hi != U256::ZERO || q.lo.hi != 0 {
+            return None;
+        }
+        let step_bps = u16::try_from(q.lo.lo).ok()?;
+
+        // Absorbable input: a capped walk in depth mode over the arrays
+        // present in the view. Direction/array-budget exhaustion and a
+        // missing extension end the walk with the partial consumption.
+        let ext = self.bitmap_extension(pool, view).ok()?;
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(pool, start, &self.program_id);
+            self.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: state,
+            pool_key: pool,
+            config: loaded.config,
+            extension: ext.as_ref().map(|(_, e)| e),
+            load_tick_array: &mut loader,
+            max_tick_arrays: self.max_tick_arrays,
+            depth_mode: true,
+        };
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64 + 1
+        } else {
+            MAX_SQRT_PRICE_X64 - 1
+        };
+        let probe_amount = u64::MAX / 4;
+        let outcome = match clmm_swap_exact_base_input(
+            &mut ctx,
+            probe_amount,
+            sqrt_price_limit,
+            zero_for_one,
+        ) {
+            Ok(outcome) => outcome,
+            Err(_) => return None,
+        };
+        let consumed = if zero_for_one {
+            outcome.amount_0
+        } else {
+            outcome.amount_1
+        };
+        if consumed == 0 {
+            return None;
+        }
+
+        Some(PoolDepth {
+            absorbable_input: u128::from(consumed),
+            marginal_rate,
+            first_step_depth: in_one_tick,
+            step_bps,
+        })
+    }
+
+    fn build_swap_instruction(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        quote: &ProtocolQuote,
+        min_amount_out: u64,
+        user: &Pubkey,
+        user_token_in: &Pubkey,
+        user_token_out: &Pubkey,
+    ) -> ArbResult<Instruction> {
+        let amount = quote.consumed_input;
+        if amount == 0 {
+            return Err(ArbError::Protocol("quote consumed_input is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+
+        // Parity guard: the state this instruction is built from must be
+        // bit-identical to the state the quote was computed from.
+        let mut current_digests: Vec<(Pubkey, u64)> = quote
+            .required_accounts
+            .iter()
+            .map(|key| {
+                view.require(key)
+                    .map(|s| (s.pubkey, s.data_digest()))
+                    .map_err(ArbError::from)
+            })
+            .collect::<ArbResult<Vec<_>>>()?;
+        current_digests.sort_unstable();
+        if current_digests != quote.provenance.account_digests {
+            return Err(ArbError::Protocol(
+                "quote provenance drifted from current snapshot state; re-quote required".into(),
+            ));
+        }
+
+        let state = self.pool(pool, view)?;
+        let zero_for_one = quote.swap_for_y.0;
+        let (input_vault, output_vault, input_mint, output_mint) = if zero_for_one {
+            (
+                state.token_vault_0,
+                state.token_vault_1,
+                state.token_mint_0,
+                state.token_mint_1,
+            )
+        } else {
+            (
+                state.token_vault_1,
+                state.token_vault_0,
+                state.token_mint_1,
+                state.token_mint_0,
+            )
+        };
+
+        let (ext_key, _bump) = derive_bitmap_extension_pda(pool, &self.program_id);
+        let ext_present = view.get(&ext_key).is_some();
+
+        let mut accounts = vec![
+            AccountMeta::new_readonly(*user, true),
+            AccountMeta::new_readonly(state.amm_config, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(*user_token_in, false),
+            AccountMeta::new(*user_token_out, false),
+            AccountMeta::new(input_vault, false),
+            AccountMeta::new(output_vault, false),
+            AccountMeta::new(state.observation_key, false),
+            AccountMeta::new_readonly(spl_token::ID, false),
+            AccountMeta::new_readonly(spl_token_2022::ID, false),
+            AccountMeta::new_readonly(SPL_MEMO_PROGRAM_ID, false),
+            AccountMeta::new_readonly(input_mint, false),
+            AccountMeta::new_readonly(output_mint, false),
+        ];
+        if ext_present {
+            accounts.push(AccountMeta::new(ext_key, false));
+        }
+        for key in &quote.traversed_aux_accounts {
+            accounts.push(AccountMeta::new(*key, false));
+        }
+
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64 + 1
+        } else {
+            MAX_SQRT_PRICE_X64 - 1
+        };
+        let mut data = CLMM_SWAP_V2_IX.to_vec();
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.extend_from_slice(&min_amount_out.to_le_bytes());
+        data.extend_from_slice(&sqrt_price_limit.to_le_bytes());
+        data.push(1);
+
+        Ok(Instruction {
+            program_id: self.program_id,
+            accounts,
+            data,
+        })
+    }
+}
+
+fn gcd(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CLMM_AMM_CONFIG_DISC, CLMM_AMM_CONFIG_LEN, CLMM_BITMAP_EXTENSION_DISC,
+        CLMM_BITMAP_EXTENSION_LEN, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CLMM_TICK_ARRAY_DISC,
+        CLMM_TICK_ARRAY_LEN,
+    };
+    use arb_types::{ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const SPACING: u16 = 10;
+
+    fn snap(pubkey: Pubkey, owner: Pubkey, data: Vec<u8>) -> (Pubkey, AccountSnapshot) {
+        (
+            pubkey,
+            AccountSnapshot {
+                pubkey,
+                owner,
+                data: Arc::from(data.into_boxed_slice()),
+                slot: Slot(7),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            },
+        )
+    }
+
+    fn view(entries: Vec<(Pubkey, AccountSnapshot)>) -> SnapshotView {
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(7),
+                epoch: 0,
+                unix_timestamp: 1_700_000_000,
+            },
+            entries.into_iter().collect::<HashMap<_, _>>(),
+        )
+    }
+
+    fn view_of(entries: &[(Pubkey, AccountSnapshot)]) -> SnapshotView {
+        view(entries.to_vec())
+    }
+
+    fn spl_mint_data(decimals: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[44] = decimals;
+        data[45] = 1;
+        data
+    }
+
+    fn token_2022_mint_with_transfer_fee(bps: u16) -> Vec<u8> {
+        // StateWithExtensions::<Mint> layout: 82-byte base state, zero-padded
+        // to Account::LEN (165), one AccountType::Mint byte, then TLV entries
+        // of [type: u16][length: u16 incl. padding][value: length bytes].
+        let mut data = spl_mint_data(6);
+        data.resize(165, 0);
+        data.push(1); // AccountType::Mint
+        let ext_type = u16::from(spl_token_2022::extension::ExtensionType::TransferFeeConfig);
+        data.extend_from_slice(&ext_type.to_le_bytes());
+        // TransferFeeConfig value: 32 authority + 32 withheld-authority + 8
+        // withheld + 2 * 18 TransferFee = 108 bytes, padded to 112.
+        // get_extension::<TransferFeeConfig>() is pod_from_bytes: the stored
+        // TLV length must be exactly the 108-byte packed size, no padding.
+        let value_len = 108usize;
+        data.extend_from_slice(&(value_len as u16).to_le_bytes());
+        let mut cfg = vec![0u8; 90];
+        // newer_transfer_fee (offset 90) decides the fee whenever
+        // epoch >= newer.epoch, so the active fee goes there.
+        cfg.extend_from_slice(&0u64.to_le_bytes());
+        cfg.extend_from_slice(&u64::MAX.to_le_bytes());
+        cfg.extend_from_slice(&bps.to_le_bytes());
+        data.extend_from_slice(&cfg);
+        data
+    }
+
+    fn token_account_data(mint: Pubkey, amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(mint.as_ref());
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1; // AccountState::Initialized
+        data
+    }
+
+    struct PoolFixture {
+        pool_key: Pubkey,
+        mint_0: Pubkey,
+        mint_1: Pubkey,
+        vault_0: Pubkey,
+        vault_1: Pubkey,
+        observation: Pubkey,
+        ext_key: Pubkey,
+        array_keys: Vec<Pubkey>,
+    }
+
+    fn bmp1024(bits: &[usize]) -> crate::clmm_math::Bitmap1024 {
+        let mut limbs = [0u64; 16];
+        for &b in bits {
+            limbs[b / 64] |= 1u64 << (b % 64);
+        }
+        crate::clmm_math::Bitmap1024::from_limbs(limbs)
+    }
+
+    fn bitmap_extension_data(pool: &Pubkey, positive: &[usize], negative: &[usize]) -> Vec<u8> {
+        let mut data = vec![0u8; CLMM_BITMAP_EXTENSION_LEN];
+        data[0..8].copy_from_slice(&CLMM_BITMAP_EXTENSION_DISC);
+        data[8..40].copy_from_slice(pool.as_ref());
+        let mut set512 = |at: usize, bits: &[usize]| {
+            for &b in bits {
+                let limb = b / 64;
+                data[at + limb * 8..at + limb * 8 + 8]
+                    .copy_from_slice(&((1u64 << (b % 64)).to_le_bytes()));
+            }
+        };
+        for i in 0..14 {
+            set512(40 + i * 64, positive);
+        }
+        for i in 0..14 {
+            set512(936 + i * 64, negative);
+        }
+        data
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pool_data(
+        amm_config: Pubkey,
+        mint_0: Pubkey,
+        mint_1: Pubkey,
+        vault_0: Pubkey,
+        vault_1: Pubkey,
+        observation: Pubkey,
+        sqrt_price: u128,
+        tick_current: i32,
+        liquidity: u128,
+        bitmap: crate::clmm_math::Bitmap1024,
+        status: u8,
+        fee_on: u8,
+        open_time: u64,
+        dynamic_fee: bool,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; CLMM_POOL_STATE_LEN];
+        data[0..8].copy_from_slice(&CLMM_POOL_DISC);
+        data[9..41].copy_from_slice(amm_config.as_ref());
+        data[73..105].copy_from_slice(mint_0.as_ref());
+        data[105..137].copy_from_slice(mint_1.as_ref());
+        data[137..169].copy_from_slice(vault_0.as_ref());
+        data[169..201].copy_from_slice(vault_1.as_ref());
+        data[201..233].copy_from_slice(observation.as_ref());
+        data[235..237].copy_from_slice(&SPACING.to_le_bytes());
+        data[237..253].copy_from_slice(&liquidity.to_le_bytes());
+        data[253..269].copy_from_slice(&sqrt_price.to_le_bytes());
+        data[269..273].copy_from_slice(&tick_current.to_le_bytes());
+        data[389] = status;
+        data[390] = fee_on;
+        for (i, limb) in bitmap.limbs().iter().enumerate() {
+            data[904 + i * 8..912 + i * 8].copy_from_slice(&limb.to_le_bytes());
+        }
+        data[1080..1088].copy_from_slice(&open_time.to_le_bytes());
+        if dynamic_fee {
+            data[1096..1176].fill(1);
+        }
+        data
+    }
+
+    fn config_data(trade_fee_rate: u32, protocol_fee_rate: u32, fund_fee_rate: u32) -> Vec<u8> {
+        let mut data = vec![0u8; CLMM_AMM_CONFIG_LEN];
+        data[0..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+        data[8] = 255;
+        data[9..11].copy_from_slice(&1u16.to_le_bytes());
+        data[43..47].copy_from_slice(&protocol_fee_rate.to_le_bytes());
+        data[47..51].copy_from_slice(&trade_fee_rate.to_le_bytes());
+        data[53..57].copy_from_slice(&fund_fee_rate.to_le_bytes());
+        data
+    }
+
+    fn tick_array_data(pool: &Pubkey, start: i32, ticks: &[(i32, i128)]) -> Vec<u8> {
+        let mut data = vec![0u8; CLMM_TICK_ARRAY_LEN];
+        data[0..8].copy_from_slice(&CLMM_TICK_ARRAY_DISC);
+        data[8..40].copy_from_slice(pool.as_ref());
+        data[40..44].copy_from_slice(&start.to_le_bytes());
+        for (tick, net) in ticks {
+            let i = usize::try_from((tick - start) / i32::from(SPACING)).expect("in array");
+            let off = 44 + i * 168;
+            data[off..off + 4].copy_from_slice(&tick.to_le_bytes());
+            data[off + 4..off + 20].copy_from_slice(&net.to_le_bytes());
+            let gross = (*net).unsigned_abs();
+            data[off + 20..off + 36].copy_from_slice(&gross.to_le_bytes());
+        }
+        data
+    }
+
+    /// Synthetic pool: spacing 10, tick arrays at 0 / -600 / 600, all ticks
+    /// carrying `LIQUIDITY_NET` in the walk direction, matching the
+    /// `clmm_math` walk-test geometry.
+    fn fixture(zero_for_one: bool, fee_on: u8) -> (PoolFixture, Vec<(Pubkey, AccountSnapshot)>) {
+        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let vault_0 = Pubkey::new_from_array([5u8; 32]);
+        let vault_1 = Pubkey::new_from_array([6u8; 32]);
+        let observation = Pubkey::new_from_array([7u8; 32]);
+        let liquidity: u128 = 1_000_000_000_000_000;
+
+        let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
+        // Bits 510..514 mark arrays -1200..+1200 as initialized so discovery
+        // and the depth probe can reach the third array without needing the
+        // extension beyond the default-bitmap boundary.
+        let bitmap = bmp1024(&[510, 511, 512, 513, 514]);
+        let data = pool_data(
+            config_key,
+            mint_0,
+            mint_1,
+            vault_0,
+            vault_1,
+            observation,
+            sqrt,
+            5,
+            liquidity,
+            bitmap,
+            0,
+            fee_on,
+            1_600_000_000,
+            false,
+        );
+        let (ext_key, _bump) = derive_bitmap_extension_pda(&pool_key, &crate::CLMM_PROGRAM_ID);
+        // Extension content is irrelevant to this fixture (the pool tick lives
+        // inside the default-bitmap range); bits are kept small so every 512-bit
+        // slot stays in bounds.
+        let ext_data = bitmap_extension_data(&pool_key, &[100], &[100]);
+        let starts = [0i32, -600, 600];
+        let net: i128 = 500_000_000_000_000;
+        let array_keys: Vec<Pubkey> = starts
+            .iter()
+            .map(|&s| derive_tick_array_pda(&pool_key, s, &crate::CLMM_PROGRAM_ID))
+            .collect();
+
+        let mut entries = vec![
+            snap(pool_key, crate::CLMM_PROGRAM_ID, data),
+            snap(
+                config_key,
+                crate::CLMM_PROGRAM_ID,
+                config_data(10_000, 100_000, 50_000),
+            ),
+            snap(mint_0, spl_token::ID, spl_mint_data(9)),
+            snap(mint_1, spl_token::ID, spl_mint_data(6)),
+            snap(
+                vault_0,
+                spl_token::ID,
+                token_account_data(mint_0, 10_000_000_000),
+            ),
+            snap(
+                vault_1,
+                spl_token::ID,
+                token_account_data(mint_1, 20_000_000_000),
+            ),
+            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+            snap(ext_key, crate::CLMM_PROGRAM_ID, ext_data),
+        ];
+        for (i, &s) in starts.iter().enumerate() {
+            let ticks: Vec<(i32, i128)> = (0..60)
+                .map(|j| {
+                    let tick = s + j * i32::from(SPACING);
+                    let signed = if zero_for_one { -net } else { net };
+                    (tick, signed)
+                })
+                .collect();
+            entries.push(snap(
+                array_keys[i],
+                crate::CLMM_PROGRAM_ID,
+                tick_array_data(&pool_key, s, &ticks),
+            ));
+        }
+
+        (
+            PoolFixture {
+                pool_key,
+                mint_0,
+                mint_1,
+                vault_0,
+                vault_1,
+                observation,
+                ext_key,
+                array_keys,
+            },
+            entries,
+        )
+    }
+
+    fn adapter() -> RaydiumClmmAdapter {
+        RaydiumClmmAdapter::mainnet(50).expect("adapter")
+    }
+
+    #[test]
+    fn rejects_wrong_owner_and_short_data() {
+        let a = adapter();
+        let wrong = snap(
+            Pubkey::new_from_array([1u8; 32]),
+            Pubkey::new_from_array([9u8; 32]),
+            vec![0u8; CLMM_POOL_STATE_LEN],
+        );
+        assert!(a.decode_pool(&wrong.1).is_err());
+        let short = snap(
+            Pubkey::new_from_array([1u8; 32]),
+            crate::CLMM_PROGRAM_ID,
+            vec![0u8; 100],
+        );
+        assert!(a.decode_pool(&short.1).is_err());
+    }
+
+    #[test]
+    fn rejects_disabled_dynamic_fee_and_unopened_pool() {
+        let a = adapter();
+        let liquidity: u128 = 10u128.pow(15);
+        let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
+        let mk = |status: u8, dynamic: bool, open_time: u64| {
+            pool_data(
+                Pubkey::new_from_array([2u8; 32]),
+                Pubkey::new_from_array([3u8; 32]),
+                Pubkey::new_from_array([4u8; 32]),
+                Pubkey::new_from_array([5u8; 32]),
+                Pubkey::new_from_array([6u8; 32]),
+                Pubkey::new_from_array([7u8; 32]),
+                sqrt,
+                5,
+                liquidity,
+                bmp1024(&[512]),
+                status,
+                0,
+                open_time,
+                dynamic,
+            )
+        };
+        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        // These gates live in load_quote_state (private), so exercise them
+        // through quote_exact_in with a pool-only view: the state gate fires
+        // before any config/mint account lookup.
+        let entries = vec![snap(pool_key, crate::CLMM_PROGRAM_ID, mk(1 << 4, false, 0))];
+        let err = a
+            .quote_exact_in(&pool_key, &view(entries), 1_000, SwapForY(true))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("swap disabled"), "{err}");
+
+        let entries = vec![snap(pool_key, crate::CLMM_PROGRAM_ID, mk(0, true, 0))];
+        let err = a
+            .quote_exact_in(&pool_key, &view(entries), 1_000, SwapForY(true))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("dynamic fee"), "{err}");
+
+        let entries = vec![snap(
+            pool_key,
+            crate::CLMM_PROGRAM_ID,
+            mk(0, false, 1_800_000_000),
+        )];
+        let err = a
+            .quote_exact_in(&pool_key, &view(entries), 1_000, SwapForY(true))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(err.to_string().contains("open_time"), "{err}");
+    }
+
+    #[test]
+    fn quote_end_to_end_matches_direct_walk() {
+        for (zero_for_one, fee_on) in [(true, 0u8), (false, 0u8), (true, 1u8), (false, 2u8)] {
+            let (fx, entries) = fixture(zero_for_one, fee_on);
+            let view = view_of(&entries);
+            let a = adapter();
+            let amount_in: u64 = 1_000_000_000;
+            let swap_for_y = SwapForY(zero_for_one);
+            let quote = a
+                .quote_exact_in(&fx.pool_key, &view, amount_in, swap_for_y)
+                .unwrap_or_else(|e| panic!("zfo={zero_for_one} fee_on={fee_on}: {e}"));
+            assert_eq!(quote.consumed_input, amount_in);
+            assert!(quote.amount_out > 0);
+            assert!(quote.fee > 0);
+            assert_eq!(quote.swap_for_y, swap_for_y);
+            assert_eq!(quote.end_bin, None);
+            assert!(!quote.traversed_aux_accounts.is_empty());
+            assert_eq!(
+                quote.traversed_aux_accounts.first().expect("first"),
+                &fx.array_keys[0]
+            );
+            for key in &quote.required_accounts {
+                assert!(view.get(key).is_some(), "required {key} absent from view");
+            }
+
+            // Instruction reproduces the quote against the same view.
+            let user = Pubkey::new_from_array([10u8; 32]);
+            let in_ata = Pubkey::new_from_array([11u8; 32]);
+            let out_ata = Pubkey::new_from_array([12u8; 32]);
+            let ix = a
+                .build_swap_instruction(
+                    &fx.pool_key,
+                    &view,
+                    &quote,
+                    quote.amount_out,
+                    &user,
+                    &in_ata,
+                    &out_ata,
+                )
+                .expect("build");
+            assert_eq!(ix.program_id, crate::CLMM_PROGRAM_ID);
+            assert_eq!(&ix.data[0..8], &CLMM_SWAP_V2_IX);
+            assert_eq!(
+                u64::from_le_bytes(ix.data[8..16].try_into().expect("16 bytes")),
+                amount_in
+            );
+            assert_eq!(
+                u64::from_le_bytes(ix.data[16..24].try_into().expect("24 bytes")),
+                quote.amount_out
+            );
+            let sqrt_limit = u128::from_le_bytes(ix.data[24..40].try_into().expect("40 bytes"));
+            assert_eq!(
+                sqrt_limit,
+                if zero_for_one {
+                    MIN_SQRT_PRICE_X64 + 1
+                } else {
+                    MAX_SQRT_PRICE_X64 - 1
+                }
+            );
+            assert_eq!(ix.data[40], 1);
+            assert_eq!(ix.accounts[0], AccountMeta::new_readonly(user, true));
+            assert_eq!(ix.accounts[2], AccountMeta::new(fx.pool_key, false));
+            assert_eq!(ix.accounts[3], AccountMeta::new(in_ata, false));
+            assert_eq!(ix.accounts[4], AccountMeta::new(out_ata, false));
+            let (in_vault, out_vault) = if zero_for_one {
+                (fx.vault_0, fx.vault_1)
+            } else {
+                (fx.vault_1, fx.vault_0)
+            };
+            assert_eq!(ix.accounts[5], AccountMeta::new(in_vault, false));
+            assert_eq!(ix.accounts[6], AccountMeta::new(out_vault, false));
+            assert_eq!(
+                ix.accounts[11],
+                AccountMeta::new_readonly(if zero_for_one { fx.mint_0 } else { fx.mint_1 }, false)
+            );
+            assert_eq!(
+                ix.accounts[12],
+                AccountMeta::new_readonly(if zero_for_one { fx.mint_1 } else { fx.mint_0 }, false)
+            );
+            // Extension first among remaining accounts, then walk-order arrays.
+            assert_eq!(ix.accounts[13], AccountMeta::new(fx.ext_key, false));
+            assert_eq!(ix.accounts[14], AccountMeta::new(fx.array_keys[0], false));
+        }
+    }
+
+    #[test]
+    fn build_rejects_digest_drift() {
+        let (fx, entries) = fixture(true, 0);
+        let view = view_of(&entries);
+        let a = adapter();
+        let quote = a
+            .quote_exact_in(&fx.pool_key, &view, 1_000_000, SwapForY(true))
+            .expect("quote");
+        let mutated_entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .iter()
+            .map(|(k, s)| {
+                if *k == fx.observation {
+                    snap(fx.observation, crate::CLMM_PROGRAM_ID, vec![1u8; 8])
+                } else {
+                    (*k, s.clone())
+                }
+            })
+            .collect();
+        let mutated = view_of(&mutated_entries);
+        let err = a
+            .build_swap_instruction(
+                &fx.pool_key,
+                &mutated,
+                &quote,
+                1,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("provenance drifted"), "{err}");
+    }
+
+    #[test]
+    fn transfer_fee_is_netted_on_both_sides() {
+        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let vault_0 = Pubkey::new_from_array([5u8; 32]);
+        let vault_1 = Pubkey::new_from_array([6u8; 32]);
+        let observation = Pubkey::new_from_array([7u8; 32]);
+        let liquidity: u128 = 1_000_000_000_000_000;
+        let net: i128 = 500_000_000_000_000;
+        let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
+        let (ext_key, _bump) = derive_bitmap_extension_pda(&pool_key, &crate::CLMM_PROGRAM_ID);
+        let starts = [0i32, -600, 600];
+        let array_keys: Vec<Pubkey> = starts
+            .iter()
+            .map(|&s| derive_tick_array_pda(&pool_key, s, &crate::CLMM_PROGRAM_ID))
+            .collect();
+
+        let mut entries = vec![
+            snap(
+                pool_key,
+                crate::CLMM_PROGRAM_ID,
+                pool_data(
+                    config_key,
+                    mint_0,
+                    mint_1,
+                    vault_0,
+                    vault_1,
+                    observation,
+                    sqrt,
+                    5,
+                    liquidity,
+                    bmp1024(&[511, 512, 513]),
+                    0,
+                    0,
+                    1_600_000_000,
+                    false,
+                ),
+            ),
+            snap(
+                config_key,
+                crate::CLMM_PROGRAM_ID,
+                config_data(10_000, 100_000, 50_000),
+            ),
+            snap(
+                mint_0,
+                spl_token_2022::ID,
+                token_2022_mint_with_transfer_fee(100),
+            ),
+            snap(mint_1, spl_token::ID, spl_mint_data(6)),
+            snap(
+                vault_0,
+                spl_token_2022::ID,
+                token_account_data(mint_0, 10_000_000_000),
+            ),
+            snap(
+                vault_1,
+                spl_token::ID,
+                token_account_data(mint_1, 20_000_000_000),
+            ),
+            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+            snap(
+                ext_key,
+                crate::CLMM_PROGRAM_ID,
+                bitmap_extension_data(&pool_key, &[100], &[100]),
+            ),
+        ];
+        for (i, &s) in starts.iter().enumerate() {
+            let ticks: Vec<(i32, i128)> = (0..60)
+                .map(|j| {
+                    let tick = s + j * i32::from(SPACING);
+                    (tick, -net)
+                })
+                .collect();
+            entries.push(snap(
+                array_keys[i],
+                crate::CLMM_PROGRAM_ID,
+                tick_array_data(&pool_key, s, &ticks),
+            ));
+        }
+        let view = view_of(&entries);
+        let a = adapter();
+
+        let amount_in: u64 = 1_000_000_000;
+        let quote = a
+            .quote_exact_in(&pool_key, &view, amount_in, SwapForY(true))
+            .expect("quote");
+        // 1% transfer fee on the token-2022 input mint: the pool receives
+        // 990_000_000 and the quote consumes the full user amount.
+        assert_eq!(quote.consumed_input, amount_in);
+        let feeless_entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .iter()
+            .map(|(k, s)| {
+                if *k == mint_0 {
+                    snap(
+                        mint_0,
+                        spl_token_2022::ID,
+                        token_2022_mint_with_transfer_fee(0),
+                    )
+                } else {
+                    (*k, s.clone())
+                }
+            })
+            .collect();
+        let feeless = a
+            .quote_exact_in(
+                &pool_key,
+                &view_of(&feeless_entries),
+                amount_in,
+                SwapForY(true),
+            )
+            .expect("feeless quote");
+        assert!(
+            quote.amount_out < feeless.amount_out,
+            "input fee must reduce output"
+        );
+    }
+
+    #[test]
+    fn depth_profile_reports_exact_first_step() {
+        let (fx, entries) = fixture(true, 0);
+        let view = view_of(&entries);
+        let a = adapter();
+        let depth = a
+            .depth_profile(&fx.pool_key, &view, SwapForY(true))
+            .expect("depth");
+        assert!(depth.absorbable_input > 0);
+        assert!(depth.first_step_depth > 0);
+        // One tick = 1.0001^(-1) price move => ~1 bps (floor of the exact
+        // fraction).
+        assert_eq!(depth.step_bps, 0);
+        // Marginal rate is the gcd-reduced (out, in) pair for the exact first
+        // tick below the current point: price here is 1.0001^5 > 1, so token
+        // units differ and out > in is the expected shape.
+        let s_cur = get_sqrt_price_at_tick(5).expect("sqrt");
+        let s_tgt = get_sqrt_price_at_tick(4).expect("sqrt");
+        let (in_one, out_one) =
+            crate::clmm_math::get_delta_amounts_for_swap(s_tgt, s_cur, 1_000_000_000_000_000, true)
+                .expect("one-tick deltas");
+        let g = gcd(u128::from(in_one), u128::from(out_one));
+        assert_eq!(
+            depth.marginal_rate,
+            (u128::from(out_one) / g, u128::from(in_one) / g)
+        );
+    }
+
+    #[test]
+    fn discovery_enumerates_direction_arrays() {
+        for (zero_for_one, expected_starts) in [
+            (true, vec![0i32, -600, -1200]),
+            (false, vec![0i32, 600, 1200]),
+        ] {
+            let (fx, entries) = fixture(zero_for_one, 0);
+            let view = view_of(&entries);
+            let a = RaydiumClmmAdapter::new(crate::CLMM_PROGRAM_ID, 3, 50).expect("adapter");
+            let keys = a
+                .discover_account_keys(&fx.pool_key, &view, SwapForY(zero_for_one))
+                .expect("discover");
+            let expected_arrays: Vec<Pubkey> = expected_starts
+                .iter()
+                .map(|&s| derive_tick_array_pda(&fx.pool_key, s, &crate::CLMM_PROGRAM_ID))
+                .collect();
+            for key in &expected_arrays {
+                assert!(keys.required.contains(key), "missing {key}");
+            }
+            assert!(keys.required.contains(&fx.ext_key));
+            assert!(keys.optional.is_empty());
+        }
+
+        // Without the extension in the bootstrap view, it is classified
+        // optional and discovery still succeeds (the pool tick is inside the
+        // default bitmap range).
+        let (fx, entries) = fixture(true, 0);
+        let bootstrap_entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .iter()
+            .filter(|(k, _)| *k != fx.ext_key)
+            .cloned()
+            .collect();
+        let bootstrap = view_of(&bootstrap_entries);
+        let a = RaydiumClmmAdapter::new(crate::CLMM_PROGRAM_ID, 3, 50).expect("adapter");
+        let keys = a
+            .discover_account_keys(&fx.pool_key, &bootstrap, SwapForY(true))
+            .expect("discover");
+        assert!(keys.optional.contains(&fx.ext_key));
+    }
+}

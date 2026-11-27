@@ -23,6 +23,7 @@ arb-tx = { workspace = true }
 arb-executor = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
+arb-raydium = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk = { workspace = true }
 solana-client = { workspace = true }

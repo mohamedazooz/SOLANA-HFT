@@ -1,0 +1,859 @@
+//! Raydium CPMM (`cp-swap`) adapter.
+//!
+//! Quote math is an exact port of
+//! `raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees,constant_product}.rs`
+//! (rev `3d691227`), including rounding directions:
+//! - trade fee: `ceil(amount * rate / 1e6)` (creator fee folded into the
+//!   input-side total fee when active, split by
+//!   `floor(total * creator_rate / (trade_rate + creator_rate))`)
+//! - protocol/fund fees: `floor(trade_fee * rate / 1e6)`
+//! - output: `floor(net_in * out_vault / (in_vault + net_in))`
+//! - curve vault balances are the FULL vault token-account balances minus the
+//!   pool's accrued protocol+fund+creator fees on that side
+//!   (`PoolState::vault_amount_without_fee`), never the raw balances.
+//! - token-2022 transfer fees: input fee subtracted before the curve, output
+//!   fee subtracted from the delivered amount.
+
+use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
+use arb_protocol_interface::{
+    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote,
+};
+use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::Pubkey;
+use spl_token_2022::extension::StateWithExtensions;
+use spl_token_2022::state::Mint;
+
+use crate::{
+    decode_mint, read_pubkey, read_u64, require_discriminator, token_account_amount, transfer_fee,
+    CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
+};
+
+/// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
+/// 8-byte discriminator). Field order verified against the cp-swap source and
+/// the deployed v0.2.0 IDL.
+mod pool_layout {
+    pub const AMM_CONFIG: usize = 8;
+    pub const TOKEN_0_VAULT: usize = 72;
+    pub const TOKEN_1_VAULT: usize = 104;
+    pub const TOKEN_0_MINT: usize = 168;
+    pub const TOKEN_1_MINT: usize = 200;
+    pub const TOKEN_0_PROGRAM: usize = 232;
+    pub const TOKEN_1_PROGRAM: usize = 264;
+    pub const OBSERVATION_KEY: usize = 296;
+    pub const AUTH_BUMP: usize = 328;
+    pub const STATUS: usize = 329;
+    pub const PROTOCOL_FEES_TOKEN_0: usize = 341;
+    pub const PROTOCOL_FEES_TOKEN_1: usize = 349;
+    pub const FUND_FEES_TOKEN_0: usize = 357;
+    pub const FUND_FEES_TOKEN_1: usize = 365;
+    pub const OPEN_TIME: usize = 373;
+    pub const CREATOR_FEE_ON: usize = 389;
+    pub const ENABLE_CREATOR_FEE: usize = 390;
+    pub const CREATOR_FEES_TOKEN_0: usize = 397;
+    pub const CREATOR_FEES_TOKEN_1: usize = 405;
+}
+
+/// CPMM `AmmConfig` payload-relative offsets (deployed layout: rates are u64,
+/// `creator_fee_rate` at 108; the deployed program has no
+/// `creator_fee_share_rate` field — it is carved out of padding in master).
+mod config_layout {
+    pub const TRADE_FEE_RATE: usize = 8 + 12;
+    pub const PROTOCOL_FEE_RATE: usize = 8 + 20;
+    pub const FUND_FEE_RATE: usize = 8 + 28;
+    pub const CREATOR_FEE_RATE: usize = 8 + 108;
+}
+
+/// Fee-rate denominator of the cp-swap program (`FEE_RATE_DENOMINATOR_VALUE`).
+const FEE_DENOM: u128 = 1_000_000;
+
+/// `PoolStatusBitIndex::Swap` (bit 2); a set bit disables swaps.
+const STATUS_SWAP_BIT: u8 = 1 << 2;
+
+/// `CreatorFeeOn` values from the cp-swap source.
+const CREATOR_FEE_ON_BOTH: u8 = 0;
+const CREATOR_FEE_ON_ONLY_TOKEN0: u8 = 1;
+const CREATOR_FEE_ON_ONLY_TOKEN1: u8 = 2;
+
+/// `AUTH_SEED` of the cp-swap program (vault and LP-mint authority PDA).
+const AUTH_SEED: &[u8] = b"vault_and_lp_mint_auth_seed";
+
+/// Decoded CPMM `PoolState` (only the fields the adapter consumes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpmmPoolState {
+    pub amm_config: Pubkey,
+    pub token_0_vault: Pubkey,
+    pub token_1_vault: Pubkey,
+    pub token_0_mint: Pubkey,
+    pub token_1_mint: Pubkey,
+    pub token_0_program: Pubkey,
+    pub token_1_program: Pubkey,
+    pub observation_key: Pubkey,
+    pub auth_bump: u8,
+    pub status: u8,
+    pub open_time: u64,
+    pub creator_fee_on: u8,
+    pub enable_creator_fee: bool,
+    pub protocol_fees: (u64, u64),
+    pub fund_fees: (u64, u64),
+    pub creator_fees: (u64, u64),
+}
+
+impl CpmmPoolState {
+    /// Decodes the packed pool account, enforcing length and discriminator.
+    pub fn decode(data: &[u8]) -> ArbResult<Self> {
+        if data.len() < CPMM_POOL_STATE_LEN {
+            return Err(ArbError::Decode(DecodeError::TooShort {
+                need: CPMM_POOL_STATE_LEN,
+                got: data.len(),
+            }));
+        }
+        require_discriminator(data, CPMM_POOL_DISC)?;
+        Ok(Self {
+            amm_config: read_pubkey(data, pool_layout::AMM_CONFIG)?,
+            token_0_vault: read_pubkey(data, pool_layout::TOKEN_0_VAULT)?,
+            token_1_vault: read_pubkey(data, pool_layout::TOKEN_1_VAULT)?,
+            token_0_mint: read_pubkey(data, pool_layout::TOKEN_0_MINT)?,
+            token_1_mint: read_pubkey(data, pool_layout::TOKEN_1_MINT)?,
+            token_0_program: read_pubkey(data, pool_layout::TOKEN_0_PROGRAM)?,
+            token_1_program: read_pubkey(data, pool_layout::TOKEN_1_PROGRAM)?,
+            observation_key: read_pubkey(data, pool_layout::OBSERVATION_KEY)?,
+            auth_bump: data[pool_layout::AUTH_BUMP],
+            status: data[pool_layout::STATUS],
+            open_time: read_u64(data, pool_layout::OPEN_TIME)?,
+            creator_fee_on: data[pool_layout::CREATOR_FEE_ON],
+            enable_creator_fee: data[pool_layout::ENABLE_CREATOR_FEE] != 0,
+            protocol_fees: (
+                read_u64(data, pool_layout::PROTOCOL_FEES_TOKEN_0)?,
+                read_u64(data, pool_layout::PROTOCOL_FEES_TOKEN_1)?,
+            ),
+            fund_fees: (
+                read_u64(data, pool_layout::FUND_FEES_TOKEN_0)?,
+                read_u64(data, pool_layout::FUND_FEES_TOKEN_1)?,
+            ),
+            creator_fees: (
+                read_u64(data, pool_layout::CREATOR_FEES_TOKEN_0)?,
+                read_u64(data, pool_layout::CREATOR_FEES_TOKEN_1)?,
+            ),
+        })
+    }
+
+    /// Swap enabled iff the Swap status bit is clear (`get_status_by_bit`).
+    pub fn swap_enabled(&self) -> bool {
+        self.status & STATUS_SWAP_BIT == 0
+    }
+}
+
+/// Decoded CPMM `AmmConfig` (fee rates only; all denominated in 1e6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpmmAmmConfig {
+    pub trade_fee_rate: u64,
+    pub protocol_fee_rate: u64,
+    pub fund_fee_rate: u64,
+    pub creator_fee_rate: u64,
+}
+
+impl CpmmAmmConfig {
+    pub fn decode(data: &[u8]) -> ArbResult<Self> {
+        if data.len() < 8 + 116 {
+            return Err(ArbError::Decode(DecodeError::TooShort {
+                need: 8 + 116,
+                got: data.len(),
+            }));
+        }
+        Ok(Self {
+            trade_fee_rate: read_u64(data, config_layout::TRADE_FEE_RATE)?,
+            protocol_fee_rate: read_u64(data, config_layout::PROTOCOL_FEE_RATE)?,
+            fund_fee_rate: read_u64(data, config_layout::FUND_FEE_RATE)?,
+            creator_fee_rate: read_u64(data, config_layout::CREATOR_FEE_RATE)?,
+        })
+    }
+}
+
+/// Exact port of `CurveCalculator::swap_base_input` + `Fees`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpmmSwapResult {
+    pub output_amount: u128,
+    pub trade_fee: u128,
+    pub protocol_fee: u128,
+    pub fund_fee: u128,
+    pub creator_fee: u128,
+    pub new_input_vault: u128,
+    pub new_output_vault: u128,
+}
+
+/// `ceil(amount * numerator / denominator)` with checked intermediates.
+fn ceil_div(amount: u128, numerator: u128, denominator: u128) -> Option<u128> {
+    amount
+        .checked_mul(numerator)?
+        .checked_add(denominator)?
+        .checked_sub(1)?
+        .checked_div(denominator)
+}
+
+/// `floor(amount * numerator / denominator)` with checked intermediates.
+fn floor_div(amount: u128, numerator: u128, denominator: u128) -> Option<u128> {
+    amount.checked_mul(numerator)?.checked_div(denominator)
+}
+
+/// Exact port of `Fees::split_creator_fee`:
+/// `floor(total_fee * creator_rate / (trade_rate + creator_rate))`.
+fn split_creator_fee(total_fee: u128, trade_fee_rate: u64, creator_fee_rate: u64) -> Option<u128> {
+    floor_div(
+        total_fee,
+        u128::from(creator_fee_rate),
+        u128::from(trade_fee_rate.checked_add(creator_fee_rate)?),
+    )
+}
+
+/// Exact port of `ConstantProductCurve::swap_base_input_without_fees`
+/// (floor output, checked).
+fn swap_base_input_without_fees(
+    input_amount: u128,
+    input_vault_amount: u128,
+    output_vault_amount: u128,
+) -> Option<u128> {
+    let numerator = input_amount.checked_mul(output_vault_amount)?;
+    let denominator = input_vault_amount.checked_add(input_amount)?;
+    numerator.checked_div(denominator)
+}
+
+/// Exact port of `CurveCalculator::swap_base_input`.
+#[allow(clippy::too_many_arguments)]
+pub fn cpmm_swap_base_input(
+    input_amount: u128,
+    input_vault_amount: u128,
+    output_vault_amount: u128,
+    trade_fee_rate: u64,
+    creator_fee_rate: u64,
+    protocol_fee_rate: u64,
+    fund_fee_rate: u64,
+    is_creator_fee_on_input: bool,
+) -> Option<CpmmSwapResult> {
+    let (input_amount_less_fees, trade_fee, mut creator_fee) = if is_creator_fee_on_input {
+        let total_fee_rate = trade_fee_rate.checked_add(creator_fee_rate)?;
+        let total_fee = ceil_div(input_amount, u128::from(total_fee_rate), FEE_DENOM)?;
+        let creator_fee = split_creator_fee(total_fee, trade_fee_rate, creator_fee_rate)?;
+        let trade_fee = total_fee.checked_sub(creator_fee)?;
+        (input_amount.checked_sub(total_fee)?, trade_fee, creator_fee)
+    } else {
+        let trade_fee = ceil_div(input_amount, u128::from(trade_fee_rate), FEE_DENOM)?;
+        (input_amount.checked_sub(trade_fee)?, trade_fee, 0u128)
+    };
+
+    let protocol_fee = floor_div(trade_fee, u128::from(protocol_fee_rate), FEE_DENOM)?;
+    let fund_fee = floor_div(trade_fee, u128::from(fund_fee_rate), FEE_DENOM)?;
+
+    let output_amount_swapped = swap_base_input_without_fees(
+        input_amount_less_fees,
+        input_vault_amount,
+        output_vault_amount,
+    )?;
+
+    let output_amount = if is_creator_fee_on_input {
+        output_amount_swapped
+    } else {
+        creator_fee = ceil_div(
+            output_amount_swapped,
+            u128::from(creator_fee_rate),
+            FEE_DENOM,
+        )?;
+        output_amount_swapped.checked_sub(creator_fee)?
+    };
+
+    let new_input_vault = input_vault_amount.checked_add(input_amount_less_fees)?;
+    let new_output_vault = output_vault_amount.checked_sub(output_amount_swapped)?;
+
+    Some(CpmmSwapResult {
+        output_amount,
+        trade_fee,
+        protocol_fee,
+        fund_fee,
+        creator_fee,
+        new_input_vault,
+        new_output_vault,
+    })
+}
+
+/// Adapter for the Raydium CPMM program. [`DexAdapter`] implementation.
+#[derive(Debug, Clone)]
+pub struct RaydiumCpmmAdapter {
+    program_id: Pubkey,
+    max_slot_skew: u64,
+    /// Linearization granularity the sizing hint uses for the continuous
+    /// curve (there is no discrete bin step on CPMM). Purely advisory.
+    depth_step_bps: u16,
+}
+
+impl RaydiumCpmmAdapter {
+    pub const DEFAULT_PROGRAM_ID: Pubkey = CPMM_PROGRAM_ID;
+
+    pub fn new(program_id: Pubkey, max_slot_skew: u64) -> ArbResult<Self> {
+        Ok(Self {
+            program_id,
+            max_slot_skew,
+            depth_step_bps: 25,
+        })
+    }
+
+    /// Default mainnet adapter.
+    pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew)
+    }
+
+    /// Decode and validate a raw `PoolState` snapshot.
+    pub fn decode_pool(&self, snap: &AccountSnapshot) -> ArbResult<CpmmPoolState> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        CpmmPoolState::decode(&snap.data)
+    }
+
+    /// Decode and validate a raw `AmmConfig` snapshot.
+    pub fn decode_config(&self, snap: &AccountSnapshot) -> ArbResult<CpmmAmmConfig> {
+        if snap.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }));
+        }
+        CpmmAmmConfig::decode(&snap.data)
+    }
+
+    fn pool(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<CpmmPoolState> {
+        self.decode_pool(view.require(pool)?)
+    }
+
+    fn config(&self, state: &CpmmPoolState, view: &SnapshotView) -> ArbResult<CpmmAmmConfig> {
+        self.decode_config(view.require(&state.amm_config)?)
+    }
+
+    /// Mint snapshot bytes + decoded base mint, hook-checked and
+    /// owner-verified against the pool's declared token program.
+    fn mint_bytes(
+        &self,
+        mint: &Pubkey,
+        expected_owner: &Pubkey,
+        view: &SnapshotView,
+    ) -> ArbResult<(Vec<u8>, Mint)> {
+        let account = decode_mint(view.require(mint)?, expected_owner)?;
+        let unpacked = StateWithExtensions::<Mint>::unpack(&account.data).map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "mint",
+                reason: format!("{mint}: {e}"),
+            })
+        })?;
+        Ok((account.data.clone(), unpacked.base))
+    }
+
+    fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
+        token_account_amount(view.require(vault)?)
+    }
+
+    /// `PoolState::vault_amount_without_fee`: the curve operates on vault
+    /// balances net of accrued protocol+fund+creator fees on that side.
+    fn net_vault_amounts(
+        &self,
+        state: &CpmmPoolState,
+        vaults: (u64, u64),
+    ) -> ArbResult<(u64, u64)> {
+        let fees_0 = state
+            .protocol_fees
+            .0
+            .checked_add(state.fund_fees.0)
+            .and_then(|v| v.checked_add(state.creator_fees.0))
+            .ok_or_else(|| ArbError::Protocol("cpmm fee overflow token_0".into()))?;
+        let fees_1 = state
+            .protocol_fees
+            .1
+            .checked_add(state.fund_fees.1)
+            .and_then(|v| v.checked_add(state.creator_fees.1))
+            .ok_or_else(|| ArbError::Protocol("cpmm fee overflow token_1".into()))?;
+        let net_0 = vaults.0.checked_sub(fees_0).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {}: token_0 vault {} below accrued fees {fees_0}",
+                state.token_0_vault, vaults.0
+            )))
+        })?;
+        let net_1 = vaults.1.checked_sub(fees_1).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {}: token_1 vault {} below accrued fees {fees_1}",
+                state.token_1_vault, vaults.1
+            )))
+        })?;
+        Ok((net_0, net_1))
+    }
+
+    /// `PoolState::is_creator_fee_on_input` with `CreatorFeeOn` semantics;
+    /// `zero_for_one` = input is token_0.
+    fn is_creator_fee_on_input(
+        &self,
+        state: &CpmmPoolState,
+        zero_for_one: bool,
+    ) -> ArbResult<bool> {
+        let on = match state.creator_fee_on {
+            CREATOR_FEE_ON_BOTH => true,
+            CREATOR_FEE_ON_ONLY_TOKEN0 => zero_for_one,
+            CREATOR_FEE_ON_ONLY_TOKEN1 => !zero_for_one,
+            other => {
+                return Err(AdapterRejection::PoolState(format!(
+                    "creator_fee_on {other} out of range"
+                ))
+                .into())
+            }
+        };
+        Ok(on && state.enable_creator_fee)
+    }
+
+    fn load_quote_state(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<QuoteState> {
+        let state = self.pool(pool, view)?;
+        if !state.swap_enabled() {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: swap disabled by status bitmask"
+            ))
+            .into());
+        }
+        if view.clock.unix_timestamp < i64::try_from(state.open_time).unwrap_or(i64::MAX) {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: open_time {} not reached",
+                state.open_time
+            ))
+            .into());
+        }
+        let config = self.config(&state, view)?;
+        let (token_0_mint_bytes, _token_0_mint) =
+            self.mint_bytes(&state.token_0_mint, &state.token_0_program, view)?;
+        let (token_1_mint_bytes, _token_1_mint) =
+            self.mint_bytes(&state.token_1_mint, &state.token_1_program, view)?;
+        let (vault_0_key, vault_0_amount) = self.vault_amount(&state.token_0_vault, view)?;
+        let (vault_1_key, vault_1_amount) = self.vault_amount(&state.token_1_vault, view)?;
+        if vault_0_key != state.token_0_mint || vault_1_key != state.token_1_mint {
+            return Err(
+                AdapterRejection::PoolState(format!("pool {pool}: vault mint mismatch")).into(),
+            );
+        }
+        // The vault must be owned by the mint's own token program: the
+        // instruction transfers via `input_token_program`, so a mismatched
+        // vault would not reproduce this quote on-chain.
+        let vault_0 = view.require(&state.token_0_vault)?;
+        let vault_1 = view.require(&state.token_1_vault)?;
+        if vault_0.owner != state.token_0_program || vault_1.owner != state.token_1_program {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: vault token program mismatch"
+            ))
+            .into());
+        }
+        view.require(&state.observation_key)?;
+
+        let (net_0, net_1) = self.net_vault_amounts(&state, (vault_0_amount, vault_1_amount))?;
+        let (in_net, out_net) = if swap_for_y.0 {
+            (u128::from(net_0), u128::from(net_1))
+        } else {
+            (u128::from(net_1), u128::from(net_0))
+        };
+        Ok(QuoteState {
+            state,
+            config,
+            token_0_mint_bytes,
+            token_1_mint_bytes,
+            in_net,
+            out_net,
+            zero_for_one: swap_for_y.0,
+        })
+    }
+
+    /// Accounts whose digests form the quote provenance.
+    fn digest_keys(state: &CpmmPoolState) -> Vec<Pubkey> {
+        vec![
+            state.amm_config,
+            state.token_0_mint,
+            state.token_1_mint,
+            state.token_0_vault,
+            state.token_1_vault,
+            state.observation_key,
+        ]
+    }
+}
+
+struct QuoteState {
+    state: CpmmPoolState,
+    config: CpmmAmmConfig,
+    token_0_mint_bytes: Vec<u8>,
+    token_1_mint_bytes: Vec<u8>,
+    in_net: u128,
+    out_net: u128,
+    zero_for_one: bool,
+}
+
+impl DexAdapter for RaydiumCpmmAdapter {
+    fn program_id(&self) -> Pubkey {
+        self.program_id
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {
+        let state = self.pool(pool, view)?;
+        Ok(TokenPair {
+            x: state.token_0_mint,
+            y: state.token_1_mint,
+        })
+    }
+
+    fn discover_account_keys(
+        &self,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> ArbResult<DiscoveredKeys> {
+        let state = self.pool(pool, bootstrap)?;
+        let required = vec![
+            *pool,
+            state.amm_config,
+            state.token_0_mint,
+            state.token_1_mint,
+            state.token_0_vault,
+            state.token_1_vault,
+            state.observation_key,
+        ];
+        Ok(DiscoveredKeys {
+            required,
+            optional: vec![],
+        })
+    }
+
+    fn quote_exact_in(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<ProtocolQuote> {
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("amount_in is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+
+        let loaded = self.load_quote_state(pool, view, swap_for_y)?;
+        let epoch = view.clock.epoch;
+
+        let (in_mint_bytes, out_mint_bytes) = if loaded.zero_for_one {
+            (&loaded.token_0_mint_bytes, &loaded.token_1_mint_bytes)
+        } else {
+            (&loaded.token_1_mint_bytes, &loaded.token_0_mint_bytes)
+        };
+
+        // Input-side token-2022 transfer fee: the pool receives
+        // `actual_amount_in = amount_in - transfer_fee`.
+        let in_transfer_fee = transfer_fee(in_mint_bytes, epoch, amount_in)?;
+        let actual_amount_in = u128::from(amount_in.saturating_sub(in_transfer_fee));
+        if actual_amount_in == 0 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: input transfer fee consumes the entire amount"
+            ))
+            .into());
+        }
+
+        // `adjust_creator_fee_rate`: zero when the pool has creator fees off.
+        let creator_fee_rate = if loaded.state.enable_creator_fee {
+            loaded.config.creator_fee_rate
+        } else {
+            0
+        };
+        let is_creator_fee_on_input =
+            self.is_creator_fee_on_input(&loaded.state, loaded.zero_for_one)?;
+
+        let result = cpmm_swap_base_input(
+            actual_amount_in,
+            loaded.in_net,
+            loaded.out_net,
+            loaded.config.trade_fee_rate,
+            creator_fee_rate,
+            loaded.config.protocol_fee_rate,
+            loaded.config.fund_fee_rate,
+            is_creator_fee_on_input,
+        )
+        .ok_or_else(|| ArbError::Protocol(format!("pool {pool}: cpmm curve rejected the swap")))?;
+
+        if result.output_amount > u128::from(u64::MAX) {
+            return Err(AdapterRejection::PoolState("output overflows u64".into()).into());
+        }
+        let gross_out = u64::try_from(result.output_amount).expect("checked above");
+
+        // Output-side transfer fee: the swapper receives the net amount.
+        let out_transfer_fee = transfer_fee(out_mint_bytes, epoch, gross_out)?;
+        let amount_out = gross_out.checked_sub(out_transfer_fee).ok_or_else(|| {
+            ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
+        })?;
+
+        let state = &loaded.state;
+        let mut required_accounts = Self::digest_keys(state);
+        required_accounts.push(*pool);
+        let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
+            .iter()
+            .map(|key| view.require(key))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee: u64::try_from(result.trade_fee).unwrap_or(u64::MAX),
+            protocol_fee: u64::try_from(result.protocol_fee.saturating_add(result.fund_fee))
+                .unwrap_or(u64::MAX),
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: vec![state.amm_config, state.observation_key],
+            required_accounts,
+            provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
+        })
+    }
+
+    fn depth_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        let loaded = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        if loaded.in_net == 0 || loaded.out_net == 0 {
+            return None;
+        }
+        // Advisory sizing hint for the continuous curve:
+        // - marginal rate is the exact spot ratio `out_net / in_net`;
+        // - `absorbable_input = in_net`, the input that extracts exactly half
+        //   the output vault (the curve is asymptotic: draining it fully
+        //   requires unbounded input);
+        // - `first_step_depth` is the exact input that moves the spot price by
+        //   `depth_step_bps` (advisory linearization granularity):
+        //   in = in_net * (num - den) / (sqrt(num*den) + den) for the
+        //   step multiplier `num / den = 1 + step_bps / 10_000`.
+        let rate = (loaded.out_net, loaded.in_net);
+        let absorbable_input = loaded.in_net;
+        let stepped_num = loaded.in_net.checked_mul(u128::from(
+            10_000u32.checked_add(u32::from(self.depth_step_bps))?,
+        ))?;
+        let stepped_den = loaded.in_net.checked_mul(10_000)?;
+        let num_minus_den = stepped_num.checked_sub(stepped_den)?;
+        let sqrt_prod = isqrt_u128(stepped_num.checked_mul(stepped_den)?)?;
+        let first_step_depth = u64::try_from(mul_floor(
+            num_minus_den,
+            stepped_den,
+            sqrt_prod.checked_add(stepped_den)?,
+        )?)
+        .ok()?;
+        Some(PoolDepth {
+            absorbable_input,
+            marginal_rate: rate,
+            first_step_depth,
+            step_bps: self.depth_step_bps,
+        })
+    }
+
+    fn build_swap_instruction(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        quote: &ProtocolQuote,
+        min_amount_out: u64,
+        user: &Pubkey,
+        user_token_in: &Pubkey,
+        user_token_out: &Pubkey,
+    ) -> ArbResult<Instruction> {
+        let amount_in = quote.consumed_input;
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("quote consumed_input is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+
+        // Parity guard: the state this instruction is built from must be
+        // bit-identical to the state the quote was computed from.
+        let mut current_digests: Vec<(Pubkey, u64)> = quote
+            .required_accounts
+            .iter()
+            .map(|key| {
+                view.require(key)
+                    .map(|s| (s.pubkey, s.data_digest()))
+                    .map_err(ArbError::from)
+            })
+            .collect::<ArbResult<Vec<_>>>()?;
+        current_digests.sort_unstable();
+        if current_digests != quote.provenance.account_digests {
+            return Err(ArbError::Protocol(
+                "quote provenance drifted from current snapshot state; re-quote required".into(),
+            ));
+        }
+
+        let state = self.pool(pool, view)?;
+        let zero_for_one = quote.swap_for_y.0;
+        let (input_vault, output_vault, input_mint, output_mint, input_program, output_program) =
+            if zero_for_one {
+                (
+                    state.token_0_vault,
+                    state.token_1_vault,
+                    state.token_0_mint,
+                    state.token_1_mint,
+                    state.token_0_program,
+                    state.token_1_program,
+                )
+            } else {
+                (
+                    state.token_1_vault,
+                    state.token_0_vault,
+                    state.token_1_mint,
+                    state.token_0_mint,
+                    state.token_1_program,
+                    state.token_0_program,
+                )
+            };
+
+        let (authority, _bump) = Pubkey::find_program_address(&[AUTH_SEED], &self.program_id);
+
+        let accounts = vec![
+            AccountMeta::new_readonly(*user, true),
+            AccountMeta::new_readonly(authority, false),
+            AccountMeta::new_readonly(state.amm_config, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(*user_token_in, false),
+            AccountMeta::new(*user_token_out, false),
+            AccountMeta::new(input_vault, false),
+            AccountMeta::new(output_vault, false),
+            AccountMeta::new_readonly(input_program, false),
+            AccountMeta::new_readonly(output_program, false),
+            AccountMeta::new_readonly(input_mint, false),
+            AccountMeta::new_readonly(output_mint, false),
+            AccountMeta::new(state.observation_key, false),
+        ];
+
+        let mut data = CPMM_SWAP_BASE_INPUT_IX.to_vec();
+        data.extend_from_slice(&amount_in.to_le_bytes());
+        data.extend_from_slice(&min_amount_out.to_le_bytes());
+
+        Ok(Instruction {
+            program_id: self.program_id,
+            accounts,
+            data,
+        })
+    }
+}
+
+fn mul_floor(a: u128, b: u128, d: u128) -> Option<u128> {
+    a.checked_mul(b)?.checked_div(d)
+}
+
+/// Exact integer square root (Newton), floor of the true root.
+pub(crate) fn isqrt_u128(n: u128) -> Option<u128> {
+    if n == 0 {
+        return Some(0);
+    }
+    if n == u128::MAX {
+        return Some((1u128 << 64) - 1);
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fees_match_program_rounding() {
+        // trade fee: ceil(1000 * 2500 / 1e6) = ceil(2.5) = 3
+        let trade = ceil_div(1000, 2500, FEE_DENOM).expect("ok");
+        assert_eq!(trade, 3);
+        // protocol fee: floor(3 * 120000 / 1e6) = 0
+        let protocol = floor_div(trade, 120_000, FEE_DENOM).expect("ok");
+        assert_eq!(protocol, 0);
+        // split: floor(total * creator / (trade + creator))
+        assert_eq!(split_creator_fee(9, 2500, 2500), Some(4));
+    }
+
+    #[test]
+    fn curve_matches_official_test_vectors() {
+        // From cp-swap constant_product.rs `constant_product_swap_rounding`:
+        // (source, in_vault, out_vault) -> out
+        let cases: &[(u128, u128, u128, u128)] = &[
+            (10, 4_000_000, 70_000_000_000, 174_999),
+            (10, 20_000, 30_000, 14),
+            (10, 20_000 - 10, 30_000, 15),
+            (100, 60_000, 30_000, 49),
+            (98, 60_000, 30_000, 48),
+        ];
+        for (source, in_vault, out_vault, expected) in cases {
+            let out = swap_base_input_without_fees(*source, *in_vault, *out_vault).expect("ok");
+            assert_eq!(out, *expected, "case {source}/{in_vault}/{out_vault}");
+        }
+    }
+
+    #[test]
+    fn full_swap_result_protocol_share() {
+        // 1% trade fee, no creator fee, 50% to protocol.
+        let r = cpmm_swap_base_input(
+            1_000_000,
+            100_000_000,
+            300_000_000,
+            10_000,
+            0,
+            500_000,
+            0,
+            false,
+        )
+        .expect("ok");
+        assert_eq!(r.trade_fee, 10_000);
+        assert_eq!(r.protocol_fee, 5_000);
+        assert_eq!(r.fund_fee, 0);
+        let expected_out = 990_000u128 * 300_000_000 / 100_990_000;
+        assert_eq!(r.output_amount, expected_out);
+        assert_eq!(r.creator_fee, 0);
+    }
+
+    #[test]
+    fn full_swap_result_creator_fee_on_input() {
+        // 1% trade + 0.5% creator on input: total = ceil(1e6 * 15000 / 1e6) = 15000
+        // creator share = floor(15000 * 5000 / 15000) = 5000, trade = 10000
+        let r = cpmm_swap_base_input(
+            1_000_000,
+            100_000_000,
+            300_000_000,
+            10_000,
+            5_000,
+            500_000,
+            0,
+            true,
+        )
+        .expect("ok");
+        assert_eq!(r.trade_fee, 10_000);
+        assert_eq!(r.creator_fee, 5_000);
+        assert_eq!(r.protocol_fee, 5_000);
+        let expected_out = 985_000u128 * 300_000_000 / 100_985_000;
+        assert_eq!(r.output_amount, expected_out);
+    }
+
+    #[test]
+    fn depth_profile_half_output_semantics() {
+        let in_net = 1_000_000u128;
+        let out_net = 3_000_000u128;
+        // in = in_net extracts exactly half of out: in*out/(in_net+in) = out/2
+        let drained = swap_base_input_without_fees(in_net, in_net, out_net).expect("ok");
+        assert_eq!(drained, out_net / 2);
+    }
+
+    #[test]
+    fn isqrt_matches_floor() {
+        assert_eq!(isqrt_u128(0), Some(0));
+        assert_eq!(isqrt_u128(15), Some(3));
+        assert_eq!(isqrt_u128(16), Some(4));
+        assert_eq!(isqrt_u128(u128::MAX), Some(isqrt_u128(u128::MAX).unwrap()));
+    }
+}

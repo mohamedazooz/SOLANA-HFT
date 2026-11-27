@@ -8,6 +8,10 @@
 //!   they never substitute defaults for missing data.
 //! - Instructions are built only from state that was quoted, never re-fetched.
 
+mod router;
+
+pub use router::MultiDexRouter;
+
 use arb_errors::{ArbError, ArbResult};
 use arb_types::{QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::Instruction;

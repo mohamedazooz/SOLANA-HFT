@@ -12,15 +12,19 @@ use arb_executor::{ExecutionPolicy, Executor, SimulationReport, Simulator};
 use arb_ingestion::AccountUpdate;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_protocol_interface::MultiDexRouter;
+use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_state::AccountStore;
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::risk::KillSwitch;
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
-use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
-use commons::{derive_bin_array_bitmap_extension, get_bin_array_pubkeys_for_swap};
+use arb_types::{
+    AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, SwapForY, WriteVersion,
+};
 use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,7 +87,7 @@ impl RpcFetcher {
         let account = response
             .value
             .ok_or_else(|| anyhow::anyhow!("clock sysvar missing on this cluster"))?;
-        if account.data.len() < 32 {
+        if account.data.len() < 40 {
             return Err(anyhow::anyhow!("clock sysvar payload too short").into());
         }
         let read_i64 = |offset: usize| -> i64 {
@@ -93,11 +97,11 @@ impl RpcFetcher {
                     .expect("8 bytes"),
             )
         };
-        let epoch = u64::try_from(read_i64(24)).map_err(|_| anyhow::anyhow!("negative epoch"))?;
+        let epoch = u64::try_from(read_i64(16)).map_err(|_| anyhow::anyhow!("negative epoch"))?;
         Ok(ClockContext {
             slot,
             epoch,
-            unix_timestamp: read_i64(16),
+            unix_timestamp: read_i64(32),
         })
     }
 }
@@ -133,12 +137,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(4);
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MeteoraDlmmAdapter::new(
-        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        take_count,
-        max_bin_arrays,
-        risk.max_slot_skew,
-    )?);
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MultiDexRouter::new(vec![
+        Arc::new(MeteoraDlmmAdapter::new(
+            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+            take_count,
+            max_bin_arrays,
+            risk.max_slot_skew,
+        )?),
+        Arc::new(RaydiumCpmmAdapter::mainnet(risk.max_slot_skew)?),
+        Arc::new(RaydiumClmmAdapter::mainnet(risk.max_slot_skew)?),
+    ])?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
 
@@ -160,13 +168,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "head slot {} | priority fee {} lamports | valuation {:?} raw/lamport | notional cap {}",
         clock.slot.0, costs.priority_fee_lamports, costs.raw_per_lamport, risk.max_notional_raw
     );
-    let dex_concrete = MeteoraDlmmAdapter::new(
-        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        take_count,
-        max_bin_arrays,
-        risk.max_slot_skew,
-    )?;
-
     let mut loops_built = 0usize;
     let mut loops_feasible = 0usize;
     let mut loops_profitable = 0usize;
@@ -210,7 +211,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut write_version = write_version_i;
         let snapshots = fetcher.fetch_multiple(&keys)?;
-        let prefetch = prefetch_pool_accounts(&dex_concrete, take_count, &snapshots);
+        let prefetch_clock = fetcher.fetch_clock()?;
+        let prefetch = prefetch_pool_accounts(dex.as_ref(), prefetch_clock, &snapshots);
         for snapshot in snapshots.into_iter().flatten() {
             store.apply(AccountUpdate {
                 pubkey: snapshot.pubkey,
@@ -332,42 +334,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// One-round warm set for the DLMM legs: from the fetched LbPair snapshots,
-/// derive both swap directions' full account lists (mints, reserve vaults,
-/// oracle, bitmap extension when present, and the bin arrays the official
-/// walk wants) so discovery converges in a couple of rounds instead of one
-/// account per round.
+/// One-round warm set for any registered DEX leg: from the fetched pool
+/// snapshots, ask the router's owner-matching adapter for both swap
+/// directions' full account lists (mints, vaults, oracle, bin arrays, tick
+/// arrays, bitmap extensions) so discovery converges in a couple of rounds
+/// instead of one account per round. Accounts whose owner matches no
+/// registered adapter (e.g. the Kamino reserve) are skipped; the growth
+/// loop still converges them account-by-account.
 fn prefetch_pool_accounts(
-    dex: &MeteoraDlmmAdapter,
-    take_count: u8,
+    dex: &dyn arb_protocol_interface::DexAdapter,
+    clock: ClockContext,
     snapshots: &[Option<AccountSnapshot>],
 ) -> Vec<Pubkey> {
+    let entries: HashMap<Pubkey, AccountSnapshot> = snapshots
+        .iter()
+        .flatten()
+        .map(|snapshot| (snapshot.pubkey, snapshot.clone()))
+        .collect();
+    let view = SnapshotView::new(clock, entries);
     let mut keys: Vec<Pubkey> = Vec::new();
     for snapshot in snapshots.iter().flatten() {
-        if snapshot.owner != MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID {
-            continue;
-        }
-        let Ok(lb_pair) = dex.decode_lb_pair(snapshot) else {
-            continue;
-        };
-        keys.extend([
-            lb_pair.token_x_mint,
-            lb_pair.token_y_mint,
-            lb_pair.reserve_x,
-            lb_pair.reserve_y,
-            lb_pair.oracle,
-        ]);
-        let ext_key = derive_bin_array_bitmap_extension(snapshot.pubkey).0;
-        keys.push(ext_key);
-        for swap_for_y in [true, false] {
-            if let Ok(bin_keys) = get_bin_array_pubkeys_for_swap(
-                snapshot.pubkey,
-                &lb_pair,
-                None,
-                swap_for_y,
-                take_count,
-            ) {
-                keys.extend(bin_keys);
+        for swap_for_y in [SwapForY(true), SwapForY(false)] {
+            if let Ok(discovered) = dex.discover_account_keys(&snapshot.pubkey, &view, swap_for_y) {
+                keys.extend(discovered.required);
+                keys.extend(discovered.optional);
             }
         }
     }

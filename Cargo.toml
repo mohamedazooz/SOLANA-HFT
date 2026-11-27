@@ -10,6 +10,7 @@ members = [
     "crates/arb-state",
     "crates/arb-protocol-interface",
     "crates/arb-meteora-dlmm",
+    "crates/arb-raydium",
     "crates/arb-kamino-klend",
     "crates/arb-strategy",
     "crates/arb-tx",
@@ -32,6 +33,7 @@ arb-ingestion = { path = "crates/arb-ingestion" }
 arb-state = { path = "crates/arb-state" }
 arb-protocol-interface = { path = "crates/arb-protocol-interface" }
 arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
+arb-raydium = { path = "crates/arb-raydium" }
 arb-kamino-klend = { path = "crates/arb-kamino-klend" }
 arb-strategy = { path = "crates/arb-strategy" }
 arb-tx = { path = "crates/arb-tx" }

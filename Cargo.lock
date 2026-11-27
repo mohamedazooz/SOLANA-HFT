@@ -512,6 +512,7 @@ dependencies = [
  "solana-instruction",
  "solana-pubkey",
  "solana-sdk",
+ "solana-secp256r1-program",
 ]
 
 [[package]]
@@ -524,6 +525,21 @@ dependencies = [
  "solana-pubkey",
  "solana-sdk",
  "tracing",
+]
+
+[[package]]
+name = "arb-raydium"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-protocol-interface",
+ "arb-types",
+ "solana-instruction",
+ "solana-pubkey",
+ "solana-sdk",
+ "solana-secp256r1-program",
+ "spl-token 7.0.0",
+ "spl-token-2022 6.0.0",
 ]
 
 [[package]]
@@ -1244,6 +1260,7 @@ dependencies = [
  "arb-meteora-dlmm",
  "arb-protocol-interface",
  "arb-provider",
+ "arb-raydium",
  "arb-state",
  "arb-strategy",
  "arb-tx",
