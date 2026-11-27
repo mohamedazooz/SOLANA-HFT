@@ -187,9 +187,17 @@ fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> St
     let pool_reserve_amount = BIN_LIQUIDITY * 10;
     let snaps = vec![
         snap(&pool_a, &dex.program_id(), pool_a_fix.lb_pair_data),
-        snap(&pool_a_fix.bin_array, &dex.program_id(), pool_a_fix.bin_array_data),
+        snap(
+            &pool_a_fix.bin_array,
+            &dex.program_id(),
+            pool_a_fix.bin_array_data,
+        ),
         snap(&pool_b, &dex.program_id(), pool_b_fix.lb_pair_data),
-        snap(&pool_b_fix.bin_array, &dex.program_id(), pool_b_fix.bin_array_data),
+        snap(
+            &pool_b_fix.bin_array,
+            &dex.program_id(),
+            pool_b_fix.bin_array_data,
+        ),
         snap(
             &pool_a_fix.reserve_x,
             &spl_token::ID,
@@ -217,7 +225,11 @@ fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> St
         snap(
             &reserve.liquidity.supply_vault,
             &spl_token::ID,
-            token_account_bytes(&reserve.liquidity.supply_vault, &loan_mint, RESERVE_AVAILABLE),
+            token_account_bytes(
+                &reserve.liquidity.supply_vault,
+                &loan_mint,
+                RESERVE_AVAILABLE,
+            ),
         ),
         snap(&reserve_key, &flash.program_id(), reserve_data),
         snap(&lending_market, &flash.program_id(), vec![0u8; 8 + 256]),
@@ -326,15 +338,8 @@ fn lamport_costs_convert_conservatively_ceil() {
         tip_lamports: 5_000,
         raw_per_lamport: Some((3, 7)),
     };
-    let plan = evaluate_loop(
-        &loop_of(&f),
-        &f.flash,
-        &f.dex,
-        &f.view,
-        1_000_000,
-        &costs,
-    )
-    .expect("plan");
+    let plan =
+        evaluate_loop(&loop_of(&f), &f.flash, &f.dex, &f.view, 1_000_000, &costs).expect("plan");
 
     assert_eq!(plan.cost_lamports, 15_000);
     assert_eq!(
@@ -353,15 +358,8 @@ fn unvaluable_costs_reject_never_omit() {
         tip_lamports: 0,
         raw_per_lamport: None,
     };
-    let err = evaluate_loop(
-        &loop_of(&f),
-        &f.flash,
-        &f.dex,
-        &f.view,
-        1_000_000,
-        &costs,
-    )
-    .unwrap_err();
+    let err =
+        evaluate_loop(&loop_of(&f), &f.flash, &f.dex, &f.view, 1_000_000, &costs).unwrap_err();
     assert!(err.to_string().contains("cannot be valued"), "{err}");
 }
 
@@ -377,8 +375,16 @@ fn disconnected_mid_mint_is_a_routing_error() {
         vec![
             snap(&pool_c, &f.dex.program_id(), fix.lb_pair_data),
             snap(&fix.bin_array, &f.dex.program_id(), fix.bin_array_data),
-            snap(&fix.reserve_x, &spl_token::ID, token_account_bytes(&fix.reserve_x, &mint_z, BIN_LIQUIDITY)),
-            snap(&fix.reserve_y, &spl_token::ID, token_account_bytes(&fix.reserve_y, &mint_w, BIN_LIQUIDITY)),
+            snap(
+                &fix.reserve_x,
+                &spl_token::ID,
+                token_account_bytes(&fix.reserve_x, &mint_z, BIN_LIQUIDITY),
+            ),
+            snap(
+                &fix.reserve_y,
+                &spl_token::ID,
+                token_account_bytes(&fix.reserve_y, &mint_w, BIN_LIQUIDITY),
+            ),
             snap(&fix.oracle, &f.dex.program_id(), oracle_bytes()),
             snap(&mint_z, &spl_token::ID, classic_mint_bytes()),
             snap(&mint_w, &spl_token::ID, classic_mint_bytes()),
@@ -390,8 +396,7 @@ fn disconnected_mid_mint_is_a_routing_error() {
         pool_a: f.pool_a,
         pool_b: pool_c,
     };
-    let err = evaluate_loop(&broken, &f.flash, &f.dex, &view, 1_000, &zero_costs())
-        .unwrap_err();
+    let err = evaluate_loop(&broken, &f.flash, &f.dex, &view, 1_000, &zero_costs()).unwrap_err();
     assert!(err.to_string().contains("not in pool"), "{err}");
 }
 
@@ -407,7 +412,10 @@ fn zero_liquidity_leg_rejects_explicitly() {
         &zero_costs(),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("insufficient reserve liquidity"), "{err}");
+    assert!(
+        err.to_string().contains("insufficient reserve liquidity"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -601,15 +609,8 @@ fn risk_gate_enforces_priority_fee_cap() {
         tip_lamports: 0,
         raw_per_lamport: Some((1, 1)),
     };
-    let plan = evaluate_loop(
-        &loop_of(&f),
-        &f.flash,
-        &f.dex,
-        &f.view,
-        1_000_000,
-        &costs,
-    )
-    .expect("plan");
+    let plan =
+        evaluate_loop(&loop_of(&f), &f.flash, &f.dex, &f.view, 1_000_000, &costs).expect("plan");
 
     let cfg = RiskConfig {
         max_priority_fee_lamports: 4_999,
@@ -687,15 +688,8 @@ fn optimizer_finds_better_size_than_the_minimum() {
     )
     .expect("sizing succeeds");
 
-    let min_plan = evaluate_loop(
-        &loop_of(&f),
-        &f.flash,
-        &f.dex,
-        &f.view,
-        1_000,
-        &costs,
-    )
-    .expect("min-size plan");
+    let min_plan = evaluate_loop(&loop_of(&f), &f.flash, &f.dex, &f.view, 1_000, &costs)
+        .expect("min-size plan");
     assert!(
         report.plan.net_profit_raw >= min_plan.net_profit_raw,
         "optimizer {} must not be worse than min-size {}",

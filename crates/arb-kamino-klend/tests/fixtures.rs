@@ -336,7 +336,10 @@ fn wrong_owner_and_swap_methods_reject() {
         .adapter
         .quote_exact_in(&f.reserve_key, &f.view, 1, SwapForY::X_TO_Y)
         .unwrap_err();
-    assert!(swap_err.to_string().contains("not a swap venue"), "{swap_err}");
+    assert!(
+        swap_err.to_string().contains("not a swap venue"),
+        "{swap_err}"
+    );
 }
 
 #[test]
@@ -347,8 +350,5 @@ fn dex_trait_rejects_for_klend() {
         .quote_exact_in(&f.reserve_key, &f.view, 1, SwapForY::X_TO_Y)
         .unwrap_err();
     assert!(quote_err.to_string().contains("not a swap venue"));
-    assert!(f
-        .adapter
-        .pool_mints(&f.reserve_key, &f.view)
-        .is_err());
+    assert!(f.adapter.pool_mints(&f.reserve_key, &f.view).is_err());
 }

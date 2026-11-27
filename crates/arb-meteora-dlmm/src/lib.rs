@@ -12,8 +12,9 @@
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
+use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
-use arb_protocol_interface::{DiscoveredKeys, DexAdapter, ProtocolQuote};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, ProtocolQuote};
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
 };
@@ -23,10 +24,9 @@ use commons::dlmm::client::args::{Swap, Swap2};
 use commons::dlmm::types::RemainingAccountsInfo;
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
-    derive_bin_array_bitmap_extension, derive_event_authority_pda,
-    get_bin_array_pubkeys_for_swap, pod_read_unaligned_skip_disc, quote_exact_in, LbPairExtension,
+    derive_bin_array_bitmap_extension, derive_event_authority_pda, get_bin_array_pubkeys_for_swap,
+    pod_read_unaligned_skip_disc, quote_exact_in, LbPairExtension,
 };
-use anchor_lang::{InstructionData, ToAccountMetas};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
@@ -259,14 +259,10 @@ impl MeteoraDlmmAdapter {
             bin_arrays.insert(*key, decoded);
         }
 
-        let mint_x = self.mint_account_from_snapshot(
-            view.require(&lb_pair.token_x_mint)?,
-            &token_programs[0],
-        )?;
-        let mint_y = self.mint_account_from_snapshot(
-            view.require(&lb_pair.token_y_mint)?,
-            &token_programs[1],
-        )?;
+        let mint_x = self
+            .mint_account_from_snapshot(view.require(&lb_pair.token_x_mint)?, &token_programs[0])?;
+        let mint_y = self
+            .mint_account_from_snapshot(view.require(&lb_pair.token_y_mint)?, &token_programs[1])?;
 
         Ok(QuoteState {
             lb_pair,
@@ -350,12 +346,8 @@ impl DexAdapter for MeteoraDlmmAdapter {
             .map(|s| self.decode_bitmap_extension(s))
             .transpose()?;
 
-        let bin_array_keys = self.required_bin_array_keys(
-            pool,
-            &lb_pair,
-            bitmap_ext.as_ref(),
-            swap_for_y,
-        )?;
+        let bin_array_keys =
+            self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y)?;
 
         let mut required = vec![
             *pool,

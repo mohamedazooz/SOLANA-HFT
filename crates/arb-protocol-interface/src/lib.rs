@@ -195,7 +195,9 @@ pub trait DexAdapter: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+    use arb_types::{
+        AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -273,7 +275,9 @@ mod tests {
         assert!(a.program_id() != pool);
         assert!(a.pool_mints(&pool, &v).is_err());
 
-        let q_err = a.quote_exact_in(&pool, &v, 100, SwapForY::X_TO_Y).unwrap_err();
+        let q_err = a
+            .quote_exact_in(&pool, &v, 100, SwapForY::X_TO_Y)
+            .unwrap_err();
         assert!(q_err.to_string().contains("missing: bin_array"), "{q_err}");
 
         let i_err = a
@@ -297,7 +301,10 @@ mod tests {
                 &Pubkey::new_unique(),
             )
             .unwrap_err();
-        assert!(i_err.to_string().contains("unsupported: transfer hook"), "{i_err}");
+        assert!(
+            i_err.to_string().contains("unsupported: transfer hook"),
+            "{i_err}"
+        );
     }
 
     #[test]

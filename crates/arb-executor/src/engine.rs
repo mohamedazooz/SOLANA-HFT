@@ -13,7 +13,10 @@ use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::{ArbLoop, ExternalCosts};
-use arb_tx::{compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints, BASE_FEE_LAMPORTS_PER_SIGNATURE};
+use arb_tx::{
+    compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints,
+    BASE_FEE_LAMPORTS_PER_SIGNATURE,
+};
 use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
 use std::sync::Arc;
 
@@ -214,19 +217,13 @@ impl Engine {
                     "max_slippage_bps >= 10000".into(),
                 ))
             })?;
-        let min_out_a = arb_math::ratio_floor_u64(
-            plan.leg_a.amount_out,
-            slippage_num,
-            10_000,
-        )?;
-        let min_out_b_slippage = arb_math::ratio_floor_u64(
-            plan.leg_b.amount_out,
-            slippage_num,
-            10_000,
-        )?;
+        let min_out_a = arb_math::ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
+        let min_out_b_slippage =
+            arb_math::ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
         let min_out_b = min_out_b_slippage.max(plan.total_repayment);
 
-        self.executor.admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+        self.executor
+            .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
 
         let composed = compose_flash_arb(
             self.flash.as_ref(),
@@ -274,21 +271,20 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::{BlockhashSource, SimulationReport, Simulator, Submitter};
-    use solana_pubkey::Pubkey;
-    use std::sync::Arc;
     use arb_strategy::risk::KillSwitch;
     use commons::dlmm::accounts::{BinArray, LbPair};
     use commons::BinArrayExtension;
     use klend_interface::state::{Reserve, SplDiscriminate};
+    use solana_pubkey::Pubkey;
     use solana_sdk::signature::Signature;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
     const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
     const ORACLE_DISC: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
     const Q64_64_ONE: u128 = 1u128 << 64;
     const SLOT: u64 = 200;
-
 
     fn zeroed<T>() -> T
     where
@@ -353,10 +349,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Submitter for CountingSubmitter {
-        fn submit(
-            &self,
-            _message: &solana_sdk::message::VersionedMessage,
-        ) -> ArbResult<Signature> {
+        fn submit(&self, _message: &solana_sdk::message::VersionedMessage) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([9u8; 64]))
         }
@@ -371,9 +364,8 @@ mod tests {
     }
 
     fn build_engine(shadow: bool) -> Harness {
-        let dex: Arc<dyn DexAdapter> = Arc::new(
-            arb_meteora_dlmm::MeteoraDlmmAdapter::mainnet(0).expect("adapter"),
-        );
+        let dex: Arc<dyn DexAdapter> =
+            Arc::new(arb_meteora_dlmm::MeteoraDlmmAdapter::mainnet(0).expect("adapter"));
         let flash: Arc<dyn FlashLoanSource> =
             Arc::new(arb_kamino_klend::KaminoKlendAdapter::mainnet(0));
 

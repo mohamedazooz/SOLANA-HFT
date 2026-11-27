@@ -85,12 +85,12 @@ pub fn optimize_loan_amount(
     let mut budget = max_candidates;
 
     let probe = |amount: u64,
-                     memo: &mut HashMap<u64, Option<i128>>,
-                     best_amount: &mut Option<u64>,
-                     best_net: &mut i128,
-                     infeasible: &mut usize,
-                     evaluated: &mut usize,
-                     budget: &mut usize|
+                 memo: &mut HashMap<u64, Option<i128>>,
+                 best_amount: &mut Option<u64>,
+                 best_net: &mut i128,
+                 infeasible: &mut usize,
+                 evaluated: &mut usize,
+                 budget: &mut usize|
      -> ArbResult<()> {
         if *budget == 0 {
             return Ok(());
@@ -208,9 +208,10 @@ fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     if set.len() < budget {
         let remaining = budget - set.len();
         for i in 1..remaining {
-            let offset = arb_math::mul_div_floor(span, u128::from(i as u64), u128::from(remaining as u64))
-                .unwrap_or(span)
-                .min(span);
+            let offset =
+                arb_math::mul_div_floor(span, u128::from(i as u64), u128::from(remaining as u64))
+                    .unwrap_or(span)
+                    .min(span);
             set.push(u64::try_from(lo_u + offset).unwrap_or(hi));
         }
         set.sort_unstable();

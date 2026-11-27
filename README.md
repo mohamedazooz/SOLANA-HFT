@@ -16,6 +16,18 @@ This package is an engineering specification, not production-ready trading softw
 7. `docs/agents/multi-agent-plan.md`
 8. `docs/roadmap/phase-plan.md`
 
+## Running the bot
+
+```bash
+cargo build --release -p bot
+RUST_LOG=info ./target/release/bot --config config.json --once
+```
+
+The binary is a thin transport layer over the library crates: read-only and
+shadow modes never hold signing material and never submit. Full operational
+detail (modes, error classification, kill-switch behavior, known scope
+limits): `docs/10-bot-operations.md`.
+
 ## Non-negotiable principles
 - Raw integer token units only in financial paths; no floating point.
 - DLMM quotes must traverse bins and apply current fee/token semantics.

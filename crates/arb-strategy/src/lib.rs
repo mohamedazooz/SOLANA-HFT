@@ -210,24 +210,13 @@ pub fn evaluate_loop(
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
     let cost_lamports = costs.total_lamports()?;
     let gross = i128::from(leg_b.amount_out) - i128::from(total_repayment);
-    let cost_in_loan_units = convert_costs_conservative(
-        cost_lamports,
-        &loop_def.loan_mint,
-        costs.raw_per_lamport,
-    )?;
+    let cost_in_loan_units =
+        convert_costs_conservative(cost_lamports, &loop_def.loan_mint, costs.raw_per_lamport)?;
     let net = gross - i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
 
     let mut fee_ledger = FeeLedger::new();
-    fee_ledger.add(
-        FeeComponent::DexFee,
-        leg_a.fee,
-        dir_a.input_mint,
-    );
-    fee_ledger.add(
-        FeeComponent::DexFee,
-        leg_b.fee,
-        dir_b.input_mint,
-    );
+    fee_ledger.add(FeeComponent::DexFee, leg_a.fee, dir_a.input_mint);
+    fee_ledger.add(FeeComponent::DexFee, leg_b.fee, dir_b.input_mint);
     fee_ledger.add(
         FeeComponent::DexProtocolFee,
         leg_a.protocol_fee,
@@ -268,7 +257,11 @@ pub fn evaluate_loop(
     let provenance = combined_provenance(
         &view.clock,
         UnixTimestampNs(now_unix_ns().0),
-        [&flash_terms.provenance, &leg_a.provenance, &leg_b.provenance],
+        [
+            &flash_terms.provenance,
+            &leg_a.provenance,
+            &leg_b.provenance,
+        ],
     );
 
     Ok(ArbPlan {

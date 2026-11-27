@@ -464,8 +464,8 @@ pub fn load_file(path: &Path) -> ArbResult<Config> {
 
 #[cfg(test)]
 mod tests {
-    use arb_errors::ArbError;
     use super::*;
+    use arb_errors::ArbError;
     use std::str::FromStr;
 
     #[test]

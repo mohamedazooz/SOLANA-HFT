@@ -10,8 +10,8 @@ use arb_config::AppMode;
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
-use arb_types::SnapshotView;
 use arb_tx::ComposedFlashArb;
+use arb_types::SnapshotView;
 use solana_sdk::message::VersionedMessage;
 use solana_sdk::signature::Signature;
 
@@ -80,8 +80,14 @@ pub mod engine;
 /// Terminal result of one execution attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionOutcome {
-    Submitted { signature: String, units_consumed: u64 },
-    SimulatedOnly { units_consumed: u64, reason: String },
+    Submitted {
+        signature: String,
+        units_consumed: u64,
+    },
+    SimulatedOnly {
+        units_consumed: u64,
+        reason: String,
+    },
 }
 
 /// Minimum block height margin required between the current height and the
@@ -135,9 +141,7 @@ impl Executor {
             .saturating_sub(block_height);
         if margin < MIN_BLOCKHASH_MARGIN {
             return Err(ArbError::Risk(arb_errors::RiskRejection::LandingWindow(
-                format!(
-                    "blockhash expires in {margin} blocks (need >= {MIN_BLOCKHASH_MARGIN})"
-                ),
+                format!("blockhash expires in {margin} blocks (need >= {MIN_BLOCKHASH_MARGIN})"),
             )));
         }
 
@@ -276,7 +280,10 @@ mod tests {
                 reason: "app mode does not allow live submission"
             }
         );
-        assert_eq!(policy(AppMode::Canary, true).decide(), LandingDecision::LiveSubmit);
+        assert_eq!(
+            policy(AppMode::Canary, true).decide(),
+            LandingDecision::LiveSubmit
+        );
         assert_eq!(
             policy(AppMode::Production, true).decide(),
             LandingDecision::LiveSubmit

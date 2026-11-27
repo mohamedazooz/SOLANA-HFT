@@ -38,7 +38,10 @@ pub struct RiskGate<'a> {
 
 impl<'a> RiskGate<'a> {
     pub fn new(config: &'a RiskConfig, kill_switch: &'a KillSwitch) -> Self {
-        Self { config, kill_switch }
+        Self {
+            config,
+            kill_switch,
+        }
     }
 
     /// Validate a plan and the view it was computed from.
@@ -139,19 +142,19 @@ impl<'a> RiskGate<'a> {
     }
 
     pub fn admit_mint(&self, mint: &Pubkey) -> ArbResult<()> {
-        if !self.config.mint_allowlist.is_empty()
-            && !self.config.mint_allowlist.contains(mint)
-        {
-            return Err(ArbError::Risk(RiskRejection::MintNotAllowed(mint.to_string())));
+        if !self.config.mint_allowlist.is_empty() && !self.config.mint_allowlist.contains(mint) {
+            return Err(ArbError::Risk(RiskRejection::MintNotAllowed(
+                mint.to_string(),
+            )));
         }
         Ok(())
     }
 
     pub fn admit_pool(&self, pool: &Pubkey) -> ArbResult<()> {
-        if !self.config.pool_allowlist.is_empty()
-            && !self.config.pool_allowlist.contains(pool)
-        {
-            return Err(ArbError::Risk(RiskRejection::PoolNotAllowed(pool.to_string())));
+        if !self.config.pool_allowlist.is_empty() && !self.config.pool_allowlist.contains(pool) {
+            return Err(ArbError::Risk(RiskRejection::PoolNotAllowed(
+                pool.to_string(),
+            )));
         }
         Ok(())
     }

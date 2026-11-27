@@ -13,9 +13,7 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, FlashLoanError, MathError};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
-use arb_types::{
-    now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
-};
+use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use fixed::types::U68F60 as Fraction;
 use klend_interface::instructions::flash::{
     flash_borrow_reserve_liquidity, flash_repay_reserve_liquidity,
@@ -83,7 +81,11 @@ impl KaminoKlendAdapter {
     }
 
     fn required_account_list(&self, reserve: &Pubkey, decoded: &Reserve) -> Vec<Pubkey> {
-        vec![*reserve, decoded.lending_market, decoded.liquidity.mint_pubkey]
+        vec![
+            *reserve,
+            decoded.lending_market,
+            decoded.liquidity.mint_pubkey,
+        ]
     }
 
     /// Replicate the on-chain flash-loan fee math for the exact path used:

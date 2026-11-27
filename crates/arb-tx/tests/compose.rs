@@ -166,9 +166,17 @@ fn build_fixture() -> Fixture {
     let pool_reserve_amount = BIN_LIQUIDITY * 10;
     let snaps = vec![
         snap(&pool_a, &dex.program_id(), pool_a_fix.lb_pair_data),
-        snap(&pool_a_fix.bin_array, &dex.program_id(), pool_a_fix.bin_array_data),
+        snap(
+            &pool_a_fix.bin_array,
+            &dex.program_id(),
+            pool_a_fix.bin_array_data,
+        ),
         snap(&pool_b, &dex.program_id(), pool_b_fix.lb_pair_data),
-        snap(&pool_b_fix.bin_array, &dex.program_id(), pool_b_fix.bin_array_data),
+        snap(
+            &pool_b_fix.bin_array,
+            &dex.program_id(),
+            pool_b_fix.bin_array_data,
+        ),
         snap(
             &pool_a_fix.reserve_x,
             &spl_token::ID,
@@ -196,7 +204,11 @@ fn build_fixture() -> Fixture {
         snap(
             &reserve.liquidity.supply_vault,
             &spl_token::ID,
-            token_account_bytes(&reserve.liquidity.supply_vault, &loan_mint, RESERVE_AVAILABLE),
+            token_account_bytes(
+                &reserve.liquidity.supply_vault,
+                &loan_mint,
+                RESERVE_AVAILABLE,
+            ),
         ),
         snap(&reserve_key, &flash.program_id(), reserve_data),
         snap(&lending_market, &flash.program_id(), vec![0u8; 8 + 256]),
@@ -324,7 +336,10 @@ fn cost_mismatch_between_plan_and_composition_rejects() {
         plan.total_repayment,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("does not match plan cost"), "{err}");
+    assert!(
+        err.to_string().contains("does not match plan cost"),
+        "{err}"
+    );
 }
 
 #[test]

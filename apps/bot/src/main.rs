@@ -268,7 +268,8 @@ fn run(args: &Args) -> ArbResult<i32> {
                         "cycle completed with errors"
                     );
                     if consecutive_failures >= bot.max_consecutive_failures {
-                        bot.kill_switch.engage("repeated consecutive cycle failures");
+                        bot.kill_switch
+                            .engage("repeated consecutive cycle failures");
                         error!("failure threshold reached; kill switch engaged");
                         return Ok(1);
                     }
@@ -352,7 +353,8 @@ impl Bot {
                 Ok(bootstrap) => bootstrap,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch.engage("state uncertainty or fork detected");
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
                         return Err(err);
                     }
                     warn!(error = %err, "loop bootstrap incomplete");
@@ -365,7 +367,8 @@ impl Bot {
                 Ok(discovered) => discovered,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch.engage("state uncertainty or fork detected");
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
                         return Err(err);
                     }
                     warn!(error = %err, "loop key discovery failed");
@@ -393,7 +396,8 @@ impl Bot {
                     }
                     Err(err) => {
                         if is_fatal_state_error(&err) {
-                            self.kill_switch.engage("state uncertainty or fork detected");
+                            self.kill_switch
+                                .engage("state uncertainty or fork detected");
                             return Err(err);
                         }
                         warn!(error = %err, "fresh-key fetch failed");
@@ -410,7 +414,8 @@ impl Bot {
                 Ok(accounts) => accounts,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch.engage("state uncertainty or fork detected");
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
                         return Err(err);
                     }
                     warn!(error = %err, "loop account derivation failed");
@@ -419,7 +424,10 @@ impl Bot {
                 }
             };
 
-            match self.engine.run_once(loop_def, &accounts, &blockhash, block_height) {
+            match self
+                .engine
+                .run_once(loop_def, &accounts, &blockhash, block_height)
+            {
                 Ok(Some(report)) => {
                     log_cycle_report(&report);
                 }
@@ -432,7 +440,8 @@ impl Bot {
                 }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch.engage("state uncertainty or fork detected");
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
                         return Err(err);
                     }
                     warn!(error = %err, "loop cycle rejected");
@@ -448,7 +457,8 @@ impl Bot {
     /// uncertainty and fork regressions engage the kill switch and abort.
     fn classify_cycle_error(&self, err: ArbError) -> ArbResult<bool> {
         if is_fatal_state_error(&err) {
-            self.kill_switch.engage("state uncertainty or fork detected");
+            self.kill_switch
+                .engage("state uncertainty or fork detected");
             return Err(err);
         }
         warn!(error = %err, "cycle step failed (soft)");
@@ -532,10 +542,7 @@ impl AccountFetcher for RpcFetcher {
 
 impl RpcFetcher {
     /// Returns the raw per-key results plus the RPC context slot.
-    fn get_multiple(
-        &self,
-        keys: &[Pubkey],
-    ) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
+    fn get_multiple(&self, keys: &[Pubkey]) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
         if keys.is_empty() {
             return Ok((Slot(0), Vec::new()));
         }
@@ -685,7 +692,8 @@ impl Submitter for KeypairSubmitter {
 
 /// SPL Associated Token Account program (verified against the SPL
 /// program-registry; same address on every cluster).
-const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey = solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
+    solana_sdk::pubkey!("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 
 /// Derives the associated token account for `mint` under `token_program`
 /// (canonical ATA derivation seeds: wallet, token program, mint).

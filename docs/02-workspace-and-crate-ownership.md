@@ -61,6 +61,7 @@ workspace/
 - `arb-simulation`: simulation and report; never submits.
 - `arb-risk`: limits, approval gates and kill switch.
 - `arb-executor`: approved submission and confirmation reconciliation.
+- `apps/bot`: the only binary. Owns RPC transports, process lifecycle and the config-driven engine loop; contains no protocol math and no risk policy.
 - `arb-observability`: metrics and structured tracing.
 
 Create crates incrementally by phase; do not scaffold every future crate in the first commit.

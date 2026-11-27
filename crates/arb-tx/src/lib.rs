@@ -20,13 +20,13 @@ use arb_strategy::ArbPlan;
 use arb_types::SnapshotView;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
-use solana_system_interface::instruction as system_instruction;
 use solana_sdk::{
     address_lookup_table::AddressLookupTableAccount,
     compute_budget::ComputeBudgetInstruction,
     hash::Hash,
     message::{v0, VersionedMessage},
 };
+use solana_system_interface::instruction as system_instruction;
 
 /// Network base fee per signature (lamports), pinned to current mainnet policy.
 pub const BASE_FEE_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
@@ -91,10 +91,7 @@ impl ComposedFlashArb {
     /// Total external lamport cost committed by this composition.
     pub fn total_cost_lamports(&self) -> ArbResult<u64> {
         arb_math::checked_add(
-            arb_math::checked_add(
-                self.network_fee_lamports,
-                self.priority_fee_lamports()?,
-            )?,
+            arb_math::checked_add(self.network_fee_lamports, self.priority_fee_lamports()?)?,
             self.tip_lamports,
         )
         .map_err(ArbError::from)
@@ -117,12 +114,10 @@ pub fn compose_flash_arb(
     min_amount_out_b: u64,
 ) -> ArbResult<ComposedFlashArb> {
     if constraints.compute_unit_limit == 0 {
-        return Err(ArbError::Transaction(
-            TransactionError::ComputeBudget {
-                cu: 0,
-                max: constraints.compute_unit_limit,
-            },
-        ));
+        return Err(ArbError::Transaction(TransactionError::ComputeBudget {
+            cu: 0,
+            max: constraints.compute_unit_limit,
+        }));
     }
     if constraints.compute_unit_price_micro_lamports > constraints.max_compute_unit_price {
         return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {

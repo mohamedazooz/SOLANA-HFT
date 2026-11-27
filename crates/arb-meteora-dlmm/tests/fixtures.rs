@@ -64,8 +64,7 @@ fn token_2022_mint_bytes_with_transfer_hook(supply: u64, decimals: u8) -> Vec<u8
     data.extend_from_slice(&[0u8; 83]);
     data.push(spl_token_2022::extension::AccountType::Mint as u8);
     let hook_type = spl_token_2022::extension::ExtensionType::TransferHook as u16;
-    let hook_program =
-        Pubkey::from_str_const("HookxF8dgBmvW8jT9RsH7kMpJoUnTn1Bztc1MTLo4vf");
+    let hook_program = Pubkey::from_str_const("HookxF8dgBmvW8jT9RsH7kMpJoUnTn1Bztc1MTLo4vf");
     let mut payload = vec![0u8; 64];
     payload[0..32].copy_from_slice(&Pubkey::new_unique().to_bytes());
     payload[32..64].copy_from_slice(&hook_program.to_bytes());
