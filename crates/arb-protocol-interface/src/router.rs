@@ -14,7 +14,7 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use std::sync::Arc;
 
-use crate::{DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote};
+use crate::{DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
 
 /// Routes [`DexAdapter`] calls to the child adapter whose program owns the
 /// pool account. Child order is preserved for iteration; selection never
@@ -86,6 +86,12 @@ impl DexAdapter for MultiDexRouter {
             .first()
             .map(|a| a.program_id())
             .unwrap_or_default()
+    }
+
+    fn mechanism(&self, pool: &Pubkey, view: &SnapshotView) -> PoolMechanism {
+        self.select(pool, view)
+            .map(|a| a.mechanism(pool, view))
+            .unwrap_or(PoolMechanism::Unknown)
     }
 
     fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {

@@ -14,6 +14,9 @@
 - `docs/07-risk-rejection-policy.md`
 - `docs/08-observability-and-performance.md`
 - `docs/09-security-and-operations.md`
+- `docs/10-bot-operations.md`
+- `docs/11-single-bin-flash-loan-sizing.md`
+- `docs/12-cross-dex-opportunity-evaluation.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
 - `docs/agents/task-contract-template.md`

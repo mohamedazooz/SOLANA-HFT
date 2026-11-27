@@ -1,0 +1,180 @@
+# تقييم الفرصة بين المنصات (Cross-DEX Opportunity Evaluation) — القمع رباعي المراحل
+
+ملف الـ agent الإلزامي لتقييم الفرص في الـ HFT. الفكرة المحورية: **فرق السعر
+(Spread) لوحده فخ**. فرق 3% على سيولة 200 دولار يعطي 6 دولار إجمالي وتدفع 7 دولار
+Jito Tip، بينما فرق 0.15% على سيولة عميقة قد يعطي 75 دولار صافي. التقييم النهائي
+لأي فرصة هو القيمة المتوقعة:
+
+$$\text{EV} = P(\text{land}) \times \Pi_{\text{net}}$$
+
+هذه مواصفة هندسية، ليست برمجيات تداول جاهزة للإنتاج وليست ضمان ربح.
+
+---
+
+## 1. القمع رباعي المراحل (The 4-Stage Funnel)
+
+أي فرصة تمر بالفلاتر بالترتيب؛ أي فرصة تسقط في فلتر تُرمى في الميكروثانية
+اللي بعدها لتوفير CPU واللحاق بالـ Slot. أي فلتر لا يستطيع الحكم يُرجع
+`Unknown` (يستمر للتقييم الدقيق) — **ممنوع التخمين** (docs/07).
+
+### المرحلة 1: فلتر السعر الهامشي السريع (Marginal Price Filter)
+
+قبل أي حساب أحجام أو Simulation، نقارن السعر الفعلي لأول وحدة بعد خصم رسوم
+المنصتين والـ Flash Loan:
+
+$$\frac{P_{\text{sell}} \cdot (1 - f_{\text{sell}})}{P_{\text{buy}} \cdot (1 + f_{\text{buy}})} > 1 + f_{\text{fl}}$$
+
+- لو الناتج أقل من أو يساوي `1 + f_fl`: اُرمَ الفرصة فوراً (أقل من 100 نانوثانية).
+- في Meteora DLMM يُدخل `variable_fee` اللحظي في `f` (docs/11 + docs/meteora)،
+  وفي Raydium تُدخل رسوم الـ Pool الأساسية + أي رسوم بروتوكول.
+- **أساس الصحة في هذا الريبو:** الـ `marginal_rate` في `PoolDepth` هو سعر هامشي
+  **بدون رسوم** للخطوة الأولى، أي أنه **حد أعلى** للسعر المحقق. لذلك حكم
+  `Reject` (فشل حتى الحد الأعلى في تجاوز `1 + f_fl`) **قاطع**: لا يوجد حجم
+  مربح. حكم `Pass` ليس ضمان ربح — إنه ترخيص الانتقال للمرحلة 2.
+
+**الكود:** `crates/arb-strategy/src/evaluation.rs` — `SpreadVerdict` +
+`marginal_spread_filter(loop_def, dex, flash_fee, margin_bps, view)`.
+- `flash_fee` تأتي حية من `FlashLoanSource::flash_fee_fraction` (Kamino يقرأ
+  `flash_loan_fee_sf/2^60` من الـ Reserve الحي)؛ `None` = قرض مجاني.
+- الحساب كله 256-bit checked: `Pass` فقط إذا
+  `ra_n·rb_n·ffd·10000 > (ffd+ffn)·ra_d·rb_d·(10000+margin)`.
+- أي مدخل غير متاح (اتجاه، سعر هامشي، كسر فاسد) → `Unknown`.
+
+### المرحلة 2: تقييم العمق والربح المطلق (Absolute Profit vs. ROI%)
+
+نحسب الحجم الأمثل للاقتراض `Δ*` (docs/11 للصيغة المغلقة CPMM×Single-Bin، أو
+بحث محدود بالمرشحين في `optimizer`) لنطلع **الربح الإجمالي المطلق** `Π_gross`.
+
+**التقييم بالربح المطلق لا بنسبة ROI%**: تكلفة الـ Gas والمنافسة على الـ
+Blockspace تُدفع بالـ Lamports لا بالنسبة المئوية. فرصة 2% على سيولة ضعيفة
+(حجم أمثل 100$ → ربح 2$) تخسر أمام فرصة 0.15% على سيولة عميقة (حجم أمثل
+50,000$ → ربح 75$).
+
+**الكود:** `crates/arb-strategy/src/optimizer.rs` (`optimize_loan_amount`
+يُقيّم المرشحين ويرتبهم بالصافي المطلق) + `crates/arb-strategy/src/single_bin.rs`
+(`Δ*` التحليلي كـ warm-start advisory، docs/11). القيد: `evaluate_loop` بالأسعار
+البروتوكول-الدقيقة هو الحكم النهائي على أي حجم.
+
+### المرحلة 3: حسبة التكاليف الحقيقية (Net Profit Hurdle)
+
+$$\Pi_{\text{net}} = \Pi_{\text{gross}} - \left( F_{\text{fl}} + F_{\text{token2022}} + C_{\text{priority}} + C_{\text{jito\_tip}} \right) > \text{Min\_Profit\_Floor}$$
+
+| بند التكلفة | أين يُحسب بدقة في هذا الريبو |
+| --- | --- |
+| `F_fl` (رسوم القرض) | Kamino origination fee بت-ببت من الحالة الحية: `FlashLoanTerms.origination_fee` (arb-kamino-klend)، وتُخصم في `evaluate_loop`. |
+| `F_token2022` (ضريبة التوكن) | تُدار في طبقة الـ adapters (arb-protocol-interface): امتدادات TransferFee غير المدعومة = رفض مطبع (docs/07)، والحساب داخل أسعار المحوّلات المدعومة. |
+| `C_priority` | `ExternalCosts.priority_fee_lamports` من `RiskConfig.max_compute_unit_price × compute_unit_limit` (تقريب لأعلى). |
+| `C_jito_tip` | **المتغير الأهم:** بيتحسب ديناميكياً كنسبة من `Π_gross` (50–85% حسب سخونة الزوج) — `dynamic_tip_lamports`. |
+
+**الـ Tip الديناميكي — لماذا إعادة التقييم مرة واحدة سليمة رياضياً:**
+الـ tip تكلفة **ثابتة بالنسبة لـ Δ** (ثوابت لا تعتمد على الحجم عند الحجم
+المختار)، والتكلفة الثابتة لا تُزيح موقع القيمة القصوى (argmax) لدالة الربح.
+لذلك: نُشغّل الـ optimizer بـ tip = 0، ثم بعد اختيار الحجم نحسب
+`tip = min(max_tip_lamports, floor(Π_gross_in_lamports · bps / 10000))`
+ونعيد تقييم اللوب **بالضبط** عند نفس الحجم بالـ tip الحقيقي. الصافي المُبلَّغ
+والـ tip المدفوع يبقيان متسقين دائماً.
+
+- خطة خاسرة (`Π_gross <= 0`) تدفع tip = 0 (لا نبقعش على خسارة).
+- خطة مربحة لا يمكن تقييم `Π_gross` بالـ lamports (`loan_mint_raw_per_lamport`
+  مفقود/مُفسَد) → **رفض مطبع** `UnknownFeeInput` — تكلفة لا يمكن تقييمها لا
+  تُهمَل أبداً (docs/07).
+- الـ tip المُحسب يظل محكوماً بـ `risk.max_tip_lamports` دائماً.
+
+**الـ config:** `StrategyConfig.jito_tip_profit_bps: Option<u16>` (`None` =
+معطّل، validation `0..=10_000` في arb-config).
+
+**الكود:** `evaluation.rs::dynamic_tip_lamports` + التوصيل في
+`arb-executor/src/engine.rs::run_once` (بعد الـ optimizer، قبل الـ risk gate —
+فيمر الصافي بعد الـ tip على `min_net_profit_raw` في `admit_only` تلقائياً).
+
+### المرحلة 4: تقييم جودة التنفيذ (Execution Quality Score)
+
+عند تساوي صافي فرصتين في نفس الـ Slot، نختار بالأعلى في **احتمالية النجاح
+`P(land)`**. العوامل في هذا الريبو (كلها كسور مضبوطة في `[0,1]`):
+
+1. **Hops و Compute Units:** فرصة Single-Bin×AMM (2 hops، ~120k CU) أفضل من
+   فرصة تعدي على 5 TickArrays (>350k CU). الوكيل المضبوط هنا: عدد الـ حسابات
+   المساعدة المتجاولة (bin/tick arrays) مقابل حد `max_bin_arrays_per_swap`.
+2. **حداثة البيانات (Slot Freshness):** بيانات Yellowstone gRPC على مستوى
+   `processed` في نفس الـ Slot لها الأولوية القصوى؛ بيانات متأخرة أكثر من
+   ~150-200ms غالباً اتحرقت. الوكيل: `staleness_slots` مقابل
+   `max_staleness_slots` (docs/03 — الـ risk gate يرفض المتجاوز أصلاً).
+3. **سخونة الزوج (Pool Contention):** أزواج مثل SOL/USDC عليها مئات البوتات
+   (90%+ من الربح كـ Tip). الوكيل: `contention_bps` يأتي من تيليمتري المنافسة
+   الخاص بالمنادي — **لا يُخمَّن أبداً** داخل المكتبة.
+
+$$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \times \frac{\text{max\_aux} - \text{aux}}{\text{max\_aux}} \times \frac{10^4 - \text{contention}}{10^4}$$
+
+(حاصل ضرب كسور **exact** مع اختزال GCD؛ متجاوز أي حد = `(0, 1)`؛ حدود مُفسَدة =
+`None`.)
+
+**الـ EV النهائي:** `expected_value(net_profit_raw, probability)` =
+`floor(P × Π_net)` مع الحفاظ على الإشارة — يُستخدم للترتيب بين الفرص فقط.
+
+**الحدود الملزمة:**
+- `landing_probability` **composite تقديري deterministic للترتيب**، وليس
+  احتمالاً مُقاساً. لا يُستخدم كبوابة قبول أبداً؛ بوابة القبول الرسمية تبقى
+  الـ risk gate (docs/07).
+- التوصيل الحالي في هذا الريبو: `LandingFactors` + `expected_value` مكتبة
+  عامة في `arb-strategy::evaluation` (نقطة توصيل للتقليب بين اللوبات في طبقة
+  الـ app). الـ bot loop الحالي يقيّم كل لوب على حدة؛ ترتيب الفرص بالـ EV هو
+  نقطة التوصيل الموثقة هنا دون إعادة هيكلة للـ main loop.
+
+---
+
+## 2. جدول Senior Gotchas (المرحلة 1–4)
+
+| النقطة | الخطر الخفي | الحل الهندسي المُطبَّق |
+| --- | --- | --- |
+| الاعتماد على Spread الخام | فرق 3% على سيولة 200$ = ربح 6$ وتكلفة 7$ | القمع كله: فلتر هامشي → حجم أمثل → صافي بعد كل التكاليف → EV |
+| tip ثابت مُحكَم (hard-coded) | إما حرق ربح (tip قليل → الـ Bundle بتاعك مش بيحطّ) أو دفع زائد | `jito_tip_profit_bps` ديناميكي كنسبة من `Π_gross` مع سقف `max_tip_lamports` |
+| حساب tip قبل اختيار الحجم | يعيد تشكيل دالة الربح ويحرّك القيمة القصوى | tip بعد الـ optimizer (تكلفة ثابتة لا تُزيح argmax) + إعادة تقييم exact واحدة |
+| كلفة التقييم | simulation على كل إشارة سعر يحرق الـ Slot | المرحلة 1 هي رفض حسابي بحت (4 ضربات 256-bit)، `Reject` يوفّر كل اللي بعده |
+| بيانات stale | تنفيذ على حالة اتحرقت من بوت تاني | وكيل `staleness_slots` + الـ risk gate الحالي يرفض فوق `max_staleness_slots` أصلاً |
+| تكلفة فشل غير صفرية | revert عادي بيدفع fees | الإرسال عبر Jito bundles يجعل كلفة الـ revert 0 SOL (طبقة arb-tx/executor) — باب التنفيذ الوحيد للإنتاج |
+| تكلفة غير قابلة للتقييم | أخذ الـ tip في الإحصاء بقيمة صفرية صامتة | رفض مطبع `UnknownFeeInput`، لا إغفال (docs/07) |
+
+## 3. Code Map
+
+| الملف | الدور |
+| --- | --- |
+| `crates/arb-strategy/src/evaluation.rs` | `SpreadVerdict` + `marginal_spread_filter` (مرحلة 1)، `dynamic_tip_lamports` (مرحلة 3)، `LandingFactors`/`landing_probability`/`expected_value` (مرحلة 4) |
+| `crates/arb-strategy/src/optimizer.rs` | مرحلة 2: بحث الحجم بالمرشحين + الترتيب بالمطلق (`analytic_estimate` من docs/11 warm-start) |
+| `crates/arb-strategy/src/single_bin.rs` | `Δ*` التحليلي للـ CPMM×Single-Bin (advisory) |
+| `crates/arb-protocol-interface/src/lib.rs` | `FlashLoanSource::flash_fee_fraction` (رسوم القرض الحية للمرحلة 1) |
+| `crates/arb-kamino-klend/src/lib.rs` | قراءة `flash_loan_fee_sf` الحية من الـ Reserve |
+| `crates/arb-config/src/lib.rs` | `StrategyConfig.jito_tip_profit_bps` + validation |
+| `crates/arb-executor/src/engine.rs::run_once` | التوصيل: فلتر هامشي → optimizer → tip ديناميكي + إعادة تقييم → risk gate (min_net_profit_raw يشمل الـ tip) |
+
+## 4. قواعد تنفيذ ملزمة
+
+1. حكم `Reject` في المرحلة 1 قاطع فقط لأن الـ marginal rates حدود أعلى بدون
+   رسوم؛ أي تغيير في دلالة `PoolDepth::marginal_rate` يلغي هذا الضمان ويستلزم
+   إعادة نظر في الفلتر.
+2. `Unknown` في أي مرحلة = استمرار للتقييم الدقيق، وليس رفضاً ولا قبولاً.
+3. الـ tip لا يُدفع أبداً على خطة خاسرة، ولا يتجاوز `risk.max_tip_lamports`.
+4. مرحلة 4 للترتيب فقط (advisory)؛ القبول النهائي من الـ risk gate (docs/07).
+
+## 5. الاختبارات (دليل)
+
+`crates/arb-strategy/src/evaluation.rs` (23 اختبار مكتبة + proptest للـ u256/isqrt في arb-math):
+- فلتر هامشي: Pass لاتجاه مربح، Reject عند التعادل (par) وفوق، Reject بفعل رسوم
+  القرض (spread 0.5% × قرض 1% = Reject)، Pass بقرض مجاني، margin bps، Unknown
+  لسعر مفقود/كسر فاسد.
+- tip ديناميكي: 50% من 100 lamports = 50، السقف عند 100، خطة خاسرة = 0، bps=0
+  = 0، رفض مطبع لتقييم مفقود/bps > 10000.
+- `P(land)`: حاصل ضرب exact مختزل ((3/4)·(6/8)·(0.8) = 9/20)، الكمال = 1/1،
+  تجاوز حد = 0/1، حدود مُفسَدة = None.
+- EV: floor + إشارة (P=0.54, net=1000 → 540؛ net=-1000 → -540)، P=0 → 0،
+  مقام صفر → None.
+- ترتيب المرحلة 2→4: ربح صافي أكبر × احتمالية أعلى يتفوق على spread كبير
+  المحتوى.
+
+## 6. حدود النموذج
+
+- الـ EV composite لا يقيس منافسة فعلية (لا mempool ولا telemetry داخل المكتبة)؛
+  `contention_bps` مسؤولية المنادي.
+- الـ tip كنسبة من gross هو استراتيجية مزاد تبادلية؛ ضبط bps المثالي يتغير مع
+  السوق وهو خارج نطاق هذا الريبو.
+- إعادة تقييم اللوب بالـ tip تفترض بقاء نفس الـ view؛ تغيّر الحالة بين التقييمين
+  يُكتشف ببوابات السلطة (staleness/coherence) وليس هنا.

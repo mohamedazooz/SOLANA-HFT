@@ -9,9 +9,12 @@
 //! counted and recorded, never silently dropped. The total number of
 //! evaluations is capped by the caller's budget.
 
+use crate::single_bin::{
+    optimal_single_bin_borrow, AmmLeg, Fraction, SingleBinLeg, SingleBinModel,
+};
 use crate::{derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan, ExternalCosts};
 use arb_errors::{ArbError, ArbResult};
-use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth};
+use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth, PoolMechanism};
 use arb_types::SnapshotView;
 use std::collections::HashMap;
 
@@ -92,7 +95,7 @@ pub fn optimize_loan_amount(
         ));
     }
 
-    let hint = depth_sizing_hint(loop_def, dex, view);
+    let hint = depth_sizing_hint(loop_def, dex, flash_source, view);
     let lo = bounds.min_loan_amount;
     let hi = bounds.max_loan_amount;
     let depth_capped_max = match hint.as_ref() {
@@ -244,20 +247,20 @@ pub fn optimize_loan_amount(
 ///   in loan-mint units; leg B absorbs in mid-mint units, converted to loan
 ///   units with leg A's marginal rate, which upper-bounds leg A's realized
 ///   conversion (the marginal rate degrades as the swap walks the ladder).
-/// - `analytic_estimate`: linearized price-equalization size. The loop sells
-///   loan on pool A and buys it back on pool B, so an opportunity requires
-///   the marginal mid-per-loan price on A to exceed B's. Each marginal price
-///   is linearized around its active step (price slope \u2248 price \u00d7 step_bps /
-///   (10_000 \u00d7 first-step depth)); the estimate is the loan amount where
-///   the two linearized marginal prices meet. Fees, dynamic-fee ramps, and
-///   discrete-bin effects are deliberately excluded \u2014 the estimate only
-///   seeds the numeric search, it is never trusted.
+/// - `analytic_estimate`: the loan amount the analytic model puts at the
+///   optimum. Preferred form: the closed-form AMM-times-single-bin optimum
+///   `Delta*_final` of docs/11, applicable when leg A is a constant-product
+///   pool and leg B is a single-bin ladder. Fallback: the linearized
+///   price-equalization estimate. Both forms exclude leg trading fees and
+///   discrete-bin effects by design - they only seed the numeric search,
+///   they are never trusted.
 ///
 /// All math is exact integer in Q64.64 fixed point; any overflow or unknown
 /// input yields `None` and the optimizer falls back to the plain domain.
 fn depth_sizing_hint(
     loop_def: &ArbLoop,
     dex: &dyn DexAdapter,
+    flash_source: &dyn FlashLoanSource,
     view: &SnapshotView,
 ) -> Option<SizingHint> {
     let dir_a =
@@ -287,11 +290,75 @@ fn depth_sizing_hint(
         depth_cap = depth_cap.min(cap_b);
     }
 
-    let analytic_estimate = equalization_estimate(&depth_a, &depth_b);
+    let analytic_estimate =
+        closed_form_single_bin_estimate(loop_def, dex, flash_source, view, &depth_a, &depth_b)
+            .or_else(|| equalization_estimate(&depth_a, &depth_b));
     Some(SizingHint {
         depth_cap,
         analytic_estimate,
     })
+}
+
+/// Closed-form `Delta*_final` (docs/11) from the two depth profiles.
+///
+/// Applicable only when leg A declares `ConstantProduct` (its depth profile
+/// then carries the input-side reserve in `absorbable_input` and the exact
+/// spot output-per-input in `marginal_rate`) and leg B declares
+/// `SingleBinLadder` (its first non-empty bin's rate in `marginal_rate` and
+/// the bin's fee-free drain input in `first_step_depth`). Leg trading fees
+/// are not part of the depth profiles and stay zero in this estimate; the
+/// flash origination-fee fraction is read live from the reserve when the
+/// source exposes it. Overflow, missing state, or an unprofitable model
+/// yields `None` - advisory only.
+fn closed_form_single_bin_estimate(
+    loop_def: &ArbLoop,
+    dex: &dyn DexAdapter,
+    flash_source: &dyn FlashLoanSource,
+    view: &SnapshotView,
+    depth_a: &PoolDepth,
+    depth_b: &PoolDepth,
+) -> Option<u64> {
+    if dex.mechanism(&loop_def.pool_a, view) != PoolMechanism::ConstantProduct
+        || dex.mechanism(&loop_def.pool_b, view) != PoolMechanism::SingleBinLadder
+    {
+        return None;
+    }
+    let (rate_a_num, rate_a_den) = depth_a.rate()?;
+    let (rate_b_num, rate_b_den) = depth_b.rate()?;
+    let reserve_in = depth_a.absorbable_input;
+    let reserve_out = arb_math::mul_div_floor(reserve_in, rate_a_num, rate_a_den).ok()?;
+    if reserve_out == 0 || depth_b.first_step_depth == 0 {
+        return None;
+    }
+    let bin_out =
+        arb_math::mul_div_floor(u128::from(depth_b.first_step_depth), rate_b_num, rate_b_den)
+            .ok()?;
+    if bin_out == 0 {
+        return None;
+    }
+    let flash_fee = flash_source
+        .flash_fee_fraction(&loop_def.flash_reserve, view)
+        .and_then(|(num, den)| Fraction::new(u128::from(num), u128::from(den)))
+        .unwrap_or(Fraction::ZERO);
+
+    let model = SingleBinModel {
+        amm: AmmLeg {
+            reserve_in,
+            reserve_out,
+            fee: Fraction::ZERO,
+        },
+        bin: SingleBinLeg {
+            rate: Fraction {
+                num: rate_b_num,
+                den: rate_b_den,
+            },
+            bin_out,
+            fee: Fraction::ZERO,
+        },
+        flash_fee,
+    };
+    let sizing = optimal_single_bin_borrow(&model)?;
+    u64::try_from(sizing.optimal_final).ok()
 }
 
 /// Linearized price-equalization estimate (Q64.64 fixed point, exact).

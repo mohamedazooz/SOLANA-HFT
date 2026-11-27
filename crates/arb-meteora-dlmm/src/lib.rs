@@ -14,7 +14,7 @@
 
 use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
 };
@@ -418,6 +418,10 @@ fn bin_rate_and_input(
 }
 
 impl DexAdapter for MeteoraDlmmAdapter {
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::SingleBinLadder
+    }
+
     fn program_id(&self) -> Pubkey {
         self.program_id
     }

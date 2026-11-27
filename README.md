@@ -13,8 +13,10 @@ This package is an engineering specification, not production-ready trading softw
 4. `docs/02-workspace-and-crate-ownership.md`
 5. `docs/meteora/00-index.md`
 6. `docs/kamino/00-index.md`
-7. `docs/agents/multi-agent-plan.md`
-8. `docs/roadmap/phase-plan.md`
+7. `docs/11-single-bin-flash-loan-sizing.md` (single-bin flash-loan sizing model: `Δ*`)
+8. `docs/12-cross-dex-opportunity-evaluation.md` (4-stage opportunity funnel: marginal filter, absolute-profit sizing, net-profit hurdle with dynamic Jito tip, EV ranking)
+9. `docs/agents/multi-agent-plan.md`
+10. `docs/roadmap/phase-plan.md`
 
 ## Running the bot
 

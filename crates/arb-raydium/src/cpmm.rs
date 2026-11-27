@@ -16,7 +16,7 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote,
+    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -494,6 +494,10 @@ struct QuoteState {
 }
 
 impl DexAdapter for RaydiumCpmmAdapter {
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::ConstantProduct
+    }
+
     fn program_id(&self) -> Pubkey {
         self.program_id
     }

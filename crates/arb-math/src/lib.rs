@@ -142,6 +142,98 @@ pub fn referral_share_floor(fee: u64, referral_fee_bps: u16) -> u64 {
     }
 }
 
+/// 256-bit unsigned integer as two 128-bit limbs (`hi * 2^128 + lo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct U256 {
+    pub hi: u128,
+    pub lo: u128,
+}
+
+impl U256 {
+    pub const fn is_zero(&self) -> bool {
+        self.hi == 0 && self.lo == 0
+    }
+}
+
+/// Exact 256-bit product of two 128-bit integers.
+pub fn mul_u256(a: u128, b: u128) -> U256 {
+    let (hi, lo) = mul_u128_to_256(a, b);
+    U256 { hi, lo }
+}
+
+/// Checked `(hi * 2^128 + lo) * m`; errors on 256-bit overflow.
+pub fn u256_mul_u128(n: U256, m: u128) -> MathResult<U256> {
+    let (p_hi, p_lo) = mul_u128_to_256(n.lo, m);
+    let hi =
+        n.hi.checked_mul(m)
+            .ok_or(MathError::MulOverflow)?
+            .checked_add(p_hi)
+            .ok_or(MathError::MulOverflow)?;
+    Ok(U256 { hi, lo: p_lo })
+}
+
+/// Floor quotient `(hi * 2^128 + lo) / d` and remainder as a full 256-bit
+/// quotient with a 128-bit remainder.
+pub fn u256_div_rem_u128(n: U256, d: u128) -> MathResult<(U256, u128)> {
+    if d == 0 {
+        return Err(MathError::DivByZero);
+    }
+    let q_hi = n.hi / d;
+    let rem = n.hi % d;
+    let (q_lo, r) = div_256_by_128(rem, n.lo, d)?;
+    Ok((U256 { hi: q_hi, lo: q_lo }, r))
+}
+
+/// Floor quotient of `(hi * 2^128 + lo) / d` kept as a 256-bit value.
+pub fn u256_div_to_u256(n: U256, d: u128) -> MathResult<U256> {
+    u256_div_rem_u128(n, d).map(|(q, _)| q)
+}
+
+/// Floor quotient of `(hi * 2^128 + lo) / d` when it fits in `u128`.
+pub fn u256_div_u128(n: U256, d: u128) -> MathResult<u128> {
+    if d == 0 {
+        return Err(MathError::DivByZero);
+    }
+    let (q, _) = div_256_by_128(n.hi, n.lo, d)?;
+    Ok(q)
+}
+
+/// Floor integer square root of a 128-bit integer (binary search on the
+/// 64-bit result domain; exact, no convergence heuristics).
+pub fn isqrt_u128(n: u128) -> u128 {
+    let mut lo: u128 = 0;
+    let mut hi: u128 = 1u128 << 64; // hi^2 = 2^128 > n for every u128 n
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if mid.checked_mul(mid).map(|sq| sq <= n).unwrap_or(false) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Floor integer square root of a 256-bit integer. The result always fits
+/// in `u128` (`floor(sqrt(2^256 - 1)) = 2^128 - 1`).
+pub fn isqrt_u256(n: U256) -> u128 {
+    if n.hi == 0 {
+        return isqrt_u128(n.lo);
+    }
+    let mut lo: u128 = 1;
+    let mut hi: u128 = u128::MAX;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let sq = mul_u256(mid, mid);
+        if sq.hi < n.hi || (sq.hi == n.hi && sq.lo <= n.lo) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 /// Floor of `n * num / den` on u64 with 128-bit intermediate.
 pub fn ratio_floor_u64(n: u64, num: u64, den: u64) -> MathResult<u64> {
     if den == 0 {
@@ -195,6 +287,87 @@ mod tests {
     }
 
     #[test]
+    fn isqrt_u128_exact_at_boundaries() {
+        assert_eq!(isqrt_u128(0), 0);
+        assert_eq!(isqrt_u128(15), 3);
+        assert_eq!(isqrt_u128(16), 4);
+        assert_eq!(isqrt_u128(17), 4);
+        let big = u128::from(u64::MAX);
+        assert_eq!(isqrt_u128(big * big), big);
+        assert_eq!(isqrt_u128(big * big - 1), big - 1);
+        assert_eq!(isqrt_u128(u128::MAX), u64::MAX as u128);
+        for x in [1u128, 2, 10, 1 << 32, (1 << 63) + 7, u64::MAX as u128] {
+            assert_eq!(isqrt_u128(x * x), x, "x={x}");
+            if let Some(sq_plus) = (x * x).checked_add(2 * x) {
+                assert_eq!(isqrt_u128(sq_plus), x, "x={x}");
+            }
+            if let Some(next_sq) = (x + 1).checked_mul(x + 1) {
+                assert_eq!(isqrt_u128(next_sq), x + 1, "x={x}");
+                assert_eq!(isqrt_u128(next_sq - 1), x, "x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn isqrt_u256_exact_at_boundaries() {
+        assert_eq!(isqrt_u256(U256::default()), 0);
+        assert_eq!(isqrt_u256(U256 { hi: 0, lo: 100 }), 10);
+        let r = u128::MAX;
+        assert_eq!(isqrt_u256(mul_u256(r, r)), r);
+        let max_n = U256 {
+            hi: u128::MAX,
+            lo: u128::MAX,
+        };
+        assert_eq!(isqrt_u256(max_n), r);
+        // Squares of assorted values and their upper neighbors.
+        for x in [1u128, 2, 1 << 40, r / 3, r - 1, r] {
+            let sq = mul_u256(x, x);
+            assert_eq!(isqrt_u256(sq), x, "x={x}");
+            let next_sq = mul_u256(x.checked_add(1).unwrap_or(x), x.checked_add(1).unwrap_or(x));
+            if next_sq.lo != 0 || next_sq.hi != 0 {
+                let minus_one = if sq.lo == 0 {
+                    U256 {
+                        hi: sq.hi - 1,
+                        lo: u128::MAX,
+                    }
+                } else {
+                    U256 {
+                        hi: sq.hi,
+                        lo: sq.lo - 1,
+                    }
+                };
+                assert_eq!(isqrt_u256(minus_one), x - 1, "x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn u256_mul_div_round_trips() {
+        let n = mul_u256(12345, 6789);
+        assert_eq!(u256_div_u128(n, 6789).unwrap(), 12345);
+        assert_eq!(u256_div_u128(n, 12345).unwrap(), 6789);
+        let scaled = u256_mul_u128(n, 1 << 64).unwrap();
+        assert_eq!(u256_div_u128(scaled, 1 << 64).unwrap(), 12345 * 6789);
+        assert_eq!(u256_div_u128(n, 0), Err(MathError::DivByZero));
+        // (2^128 - 1) * 2 overflows 256-bit? No: it is 2^129 - 2, fits.
+        let big = u256_mul_u128(
+            U256 {
+                hi: 0,
+                lo: u128::MAX,
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(big.hi, 1);
+        assert_eq!(big.lo, u128::MAX - 1);
+        // hi limb * m >= 2^128 overflows.
+        assert_eq!(
+            u256_mul_u128(U256 { hi: 1 << 64, lo: 0 }, 1 << 64),
+            Err(MathError::MulOverflow)
+        );
+    }
+
+    #[test]
     fn ties_even_rounding() {
         // 0.5 -> 0 (ties to even)
         assert_eq!(round_sf60(SF60_ONE / 2), 0);
@@ -238,6 +411,28 @@ mod tests {
         assert_eq!(referral_share_floor(100, 0), 0);
     }
     use proptest::prelude::*;
+
+    proptest::proptest! {
+        #[test]
+        fn isqrt_u128_is_floor_sqrt(x in 0u128..(1u128 << 96)) {
+            let r = isqrt_u128(x);
+            prop_assert!(r.checked_mul(r).map(|sq| sq <= x).unwrap_or(false));
+            let next = r + 1;
+            prop_assert!(next.checked_mul(next).map(|sq| sq > x).unwrap_or(true));
+        }
+
+        #[test]
+        fn isqrt_u256_is_floor_sqrt(hi in 0u128..(1u128 << 96), lo in 0u128..(1u128 << 96)) {
+            let n = U256 { hi, lo };
+            let r = isqrt_u256(n);
+            let sq = mul_u256(r, r);
+            prop_assert!(sq.hi < n.hi || (sq.hi == n.hi && sq.lo <= n.lo));
+            if let Some(next) = r.checked_add(1) {
+                let nsq = mul_u256(next, next);
+                prop_assert!(nsq.hi > n.hi || (nsq.hi == n.hi && nsq.lo > n.lo));
+            }
+        }
+    }
 
     proptest::proptest! {
         #[test]

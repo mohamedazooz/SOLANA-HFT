@@ -567,6 +567,8 @@ dependencies = [
  "bytemuck",
  "commons",
  "klend-interface",
+ "proptest",
+ "solana-instruction",
  "solana-pubkey",
  "solana-sdk",
  "solana-secp256r1-program",

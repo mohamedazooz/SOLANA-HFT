@@ -15,6 +15,8 @@ arb-protocol-interface = { workspace = true }
 solana-pubkey = { workspace = true }
 
 [dev-dependencies]
+proptest = "1"
+solana-instruction = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }

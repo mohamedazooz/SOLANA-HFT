@@ -205,6 +205,10 @@ pub struct StrategyConfig {
     /// Required (non-null) whenever lamport costs are paid at all; the engine
     /// rejects cycles with lamport costs and no valuation.
     pub loan_mint_raw_per_lamport: Option<(u64, u64)>,
+    /// Dynamic Jito tip as a percentage (bps) of gross profit (docs/12
+    /// stage 3). `None` disables the dynamic tip (a zero tip is paid) and the
+    /// configured `risk.max_tip_lamports` still bounds the value.
+    pub jito_tip_profit_bps: Option<u16>,
     /// Candidate loops to evaluate each cycle.
     pub loops: Vec<ArbLoopSpec>,
 }
@@ -215,6 +219,7 @@ impl Default for StrategyConfig {
             cost_asset_mint: None,
             optimizer_candidates: 64,
             loan_mint_raw_per_lamport: None,
+            jito_tip_profit_bps: None,
             loops: Vec::new(),
         }
     }
@@ -384,6 +389,15 @@ impl Config {
                 reason: "must be in 1..=32".to_string(),
             }
             .into());
+        }
+        if let Some(bps) = self.strategy.jito_tip_profit_bps {
+            if bps > 10_000 {
+                return Err(ConfigError::InvalidValue {
+                    field: "strategy.jito_tip_profit_bps",
+                    reason: "must be in 0..=10_000 bps of gross profit".to_string(),
+                }
+                .into());
+            }
         }
         if matches!(self.signer_backend, SignerBackend::FileKeypair) && self.keypair_path.is_none()
         {
