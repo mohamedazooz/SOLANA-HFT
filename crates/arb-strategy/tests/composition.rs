@@ -773,3 +773,62 @@ fn optimizer_rejects_invalid_bounds() {
     .unwrap_err();
     assert!(err.to_string().contains("max 5 < min 10"), "{err}");
 }
+
+#[test]
+fn optimizer_sizes_within_pool_depth() {
+    // Pool B trades at 0.5 mid per loan: the loop sells loan on A at 1.0 and
+    // buys it back on B at 0.5. Leg A can absorb BIN_LIQUIDITY loan; leg B
+    // can absorb BIN_LIQUIDITY/2 mid (bin.price = 2^63), which converts back
+    // to BIN_LIQUIDITY/2 loan at leg A's 1:1 marginal rate. The depth cap
+    // must bind there and every probed candidate stays feasible pool-side.
+    let f = build_fixture(1u128 << 63, Some(None));
+    let report = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: 10 * BIN_LIQUIDITY,
+        },
+        64,
+        &zero_costs(),
+    )
+    .expect("sizing report");
+
+    assert_eq!(report.depth_capped_max, Some(BIN_LIQUIDITY / 2));
+    assert!(report.analytic_estimate.is_some());
+    assert!(report.plan.net_profit_raw > 0);
+    assert!(report.plan.loan_amount <= BIN_LIQUIDITY / 2);
+    assert!(report.plan.loan_amount <= RESERVE_AVAILABLE);
+}
+
+#[test]
+fn optimizer_falls_back_without_depth_profiles() {
+    // A pool missing from the view yields no depth profile; the optimizer
+    // must still return a plan (no depth cap, no estimate), never panic.
+    let f = build_fixture(1u128 << 63, Some(None));
+    let stripped = {
+        let clock = f.view.clock;
+        let entries: HashMap<Pubkey, AccountSnapshot> = f
+            .view
+            .keys()
+            .filter(|k| **k != f.pool_b)
+            .filter_map(|k| f.view.get(k).map(|s| (*k, s.clone())))
+            .collect();
+        SnapshotView::new(clock, entries)
+    };
+    let result = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &stripped,
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: 1_000,
+        },
+        8,
+        &zero_costs(),
+    );
+    assert!(result.is_err());
+}

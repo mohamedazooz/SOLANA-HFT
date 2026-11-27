@@ -9,11 +9,16 @@
 //! counted and recorded, never silently dropped. The total number of
 //! evaluations is capped by the caller's budget.
 
-use crate::{evaluate_loop, ArbLoop, ArbPlan, ExternalCosts};
+use crate::{derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan, ExternalCosts};
 use arb_errors::{ArbError, ArbResult};
-use arb_protocol_interface::{DexAdapter, FlashLoanSource};
+use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth};
 use arb_types::SnapshotView;
 use std::collections::HashMap;
+
+/// BPS granularity of a discrete price step (`step multiplier = 1 + bps/10_000`).
+const STEP_BPS_SCALE: u128 = 10_000;
+/// Q64.64 fixed-point one.
+const Q64_ONE: u128 = 1u128 << 64;
 
 /// Loan-size domain constraints for one optimization run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +43,23 @@ pub struct SizingReport {
     pub skipped_by_budget: usize,
     /// Total distinct candidates generated.
     pub total_candidates: usize,
+    /// Depth-derived upper bound applied when narrower than the caller's
+    /// `max_loan_amount`: loan sizes above this cannot be absorbed by the
+    /// pools' bin ladders within the view's working set.
+    pub depth_capped_max: Option<u64>,
+    /// Linearized price-equalization estimate probed as a warm-start
+    /// candidate (exact-integer Q64.64 computation; advisory only).
+    pub analytic_estimate: Option<u64>,
+}
+
+/// Liquidity-aware sizing hints derived from both legs' depth profiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SizingHint {
+    /// Loan amounts above this are rejected outright by the pool depth
+    /// within the view (absorbable input of the binding leg).
+    depth_cap: u128,
+    /// Linearized equalization estimate of the optimal size.
+    analytic_estimate: Option<u64>,
 }
 
 /// Search the loan-size domain and return the best feasible plan.
@@ -70,11 +92,42 @@ pub fn optimize_loan_amount(
         ));
     }
 
-    let candidates = generate_candidates(
-        bounds.min_loan_amount,
-        bounds.max_loan_amount,
-        max_candidates,
-    );
+    let hint = depth_sizing_hint(loop_def, dex, view);
+    let lo = bounds.min_loan_amount;
+    let hi = bounds.max_loan_amount;
+    let depth_capped_max = match hint.as_ref() {
+        Some(h) => {
+            let capped = u64::try_from(h.depth_cap.max(u128::from(lo))).unwrap_or(hi);
+            (capped.min(hi) < hi).then_some(capped.min(hi))
+        }
+        None => None,
+    };
+    let head_hi = depth_capped_max.unwrap_or(hi);
+
+    let mut candidates = if head_hi < hi {
+        // Concentrate ~3/4 of the budget on the depth-sustainable region;
+        // keep a tail probing the caller's original domain so a wrong or
+        // stale depth profile can never remove sizes from the search.
+        let head_budget = (max_candidates * 3 / 4).max(2);
+        let mut set = generate_candidates(lo, head_hi, head_budget);
+        let tail_budget = max_candidates
+            .saturating_sub(set.len())
+            .max(2)
+            .min(max_candidates / 4 + 2);
+        set.extend(generate_candidates(head_hi, hi, tail_budget));
+        set
+    } else {
+        generate_candidates(lo, hi, max_candidates)
+    };
+    if let Some(estimate) = hint.and_then(|h| h.analytic_estimate) {
+        for scaled in [estimate / 2, estimate, estimate.saturating_mul(2)] {
+            if scaled >= lo && scaled <= hi {
+                candidates.push(scaled);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
     let total_candidates = candidates.len();
 
     let mut memo: HashMap<u64, Option<i128>> = HashMap::new();
@@ -180,7 +233,109 @@ pub fn optimize_loan_amount(
         infeasible,
         skipped_by_budget,
         total_candidates,
+        depth_capped_max,
+        analytic_estimate: hint.and_then(|h| h.analytic_estimate),
     })
+}
+
+/// Derive liquidity-aware sizing hints from the two legs' depth profiles.
+///
+/// - `depth_cap`: the binding leg's absorbable input. Leg A absorbs directly
+///   in loan-mint units; leg B absorbs in mid-mint units, converted to loan
+///   units with leg A's marginal rate, which upper-bounds leg A's realized
+///   conversion (the marginal rate degrades as the swap walks the ladder).
+/// - `analytic_estimate`: linearized price-equalization size. The loop sells
+///   loan on pool A and buys it back on pool B, so an opportunity requires
+///   the marginal mid-per-loan price on A to exceed B's. Each marginal price
+///   is linearized around its active step (price slope \u2248 price \u00d7 step_bps /
+///   (10_000 \u00d7 first-step depth)); the estimate is the loan amount where
+///   the two linearized marginal prices meet. Fees, dynamic-fee ramps, and
+///   discrete-bin effects are deliberately excluded \u2014 the estimate only
+///   seeds the numeric search, it is never trusted.
+///
+/// All math is exact integer in Q64.64 fixed point; any overflow or unknown
+/// input yields `None` and the optimizer falls back to the plain domain.
+fn depth_sizing_hint(
+    loop_def: &ArbLoop,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+) -> Option<SizingHint> {
+    let dir_a =
+        derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None).ok()?;
+    if dir_a.output_mint == loop_def.loan_mint {
+        return None;
+    }
+    let dir_b = derive_leg_direction(
+        dex,
+        &loop_def.pool_b,
+        view,
+        &dir_a.output_mint,
+        Some(&loop_def.loan_mint),
+    )
+    .ok()?;
+
+    let depth_a = dex.depth_profile(&loop_def.pool_a, view, dir_a.swap_for_y)?;
+    let depth_b = dex.depth_profile(&loop_def.pool_b, view, dir_b.swap_for_y)?;
+    if depth_a.absorbable_input == 0 || depth_b.absorbable_input == 0 {
+        return None;
+    }
+
+    let mut depth_cap = depth_a.absorbable_input;
+    if let Some((rate_num, rate_den)) = depth_a.rate() {
+        // loan \u00d7 rate \u2264 depth_b  \u21d2  loan \u2264 depth_b \u00d7 rate_den / rate_num.
+        let cap_b = arb_math::mul_div_floor(depth_b.absorbable_input, rate_den, rate_num).ok()?;
+        depth_cap = depth_cap.min(cap_b);
+    }
+
+    let analytic_estimate = equalization_estimate(&depth_a, &depth_b);
+    Some(SizingHint {
+        depth_cap,
+        analytic_estimate,
+    })
+}
+
+/// Linearized price-equalization estimate (Q64.64 fixed point, exact).
+fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64> {
+    let (a_num, a_den) = depth_a.rate()?;
+    let (b_num, b_den) = depth_b.rate()?;
+    if depth_a.first_step_depth == 0 || depth_b.first_step_depth == 0 {
+        return None;
+    }
+
+    // Marginal mid-per-loan price at each pool's active step, Q64.64.
+    // The loop sells loan on pool A (p_a must exceed p_b: sell dear, buy
+    // back cheap) and buys loan back on pool B.
+    let p_a = arb_math::mul_div_floor(a_num, Q64_ONE, a_den).ok()?;
+    let p_b = arb_math::mul_div_floor(b_den, Q64_ONE, b_num).ok()?;
+    if p_a <= p_b {
+        return None;
+    }
+    let gap = p_a.checked_sub(p_b)?;
+
+    // Price slope per loan unit: selling loan into A pushes p_a down, and
+    // buying loan back from B pushes p_b up (mid flow \u2248 p_a \u00d7 loan).
+    let slope_a = arb_math::mul_div_floor(
+        p_a,
+        u128::from(depth_a.step_bps),
+        STEP_BPS_SCALE.checked_mul(u128::from(depth_a.first_step_depth))?,
+    )
+    .ok()?;
+    let slope_b_per_mid = arb_math::mul_div_floor(
+        p_b,
+        u128::from(depth_b.step_bps),
+        STEP_BPS_SCALE.checked_mul(u128::from(depth_b.first_step_depth))?,
+    )
+    .ok()?;
+    let slope_b = arb_math::mul_div_floor(slope_b_per_mid, p_a, Q64_ONE).ok()?;
+    let slope_sum = slope_a.checked_add(slope_b)?;
+    if slope_sum == 0 {
+        return None;
+    }
+
+    // Both gap and slope are Q64.64, so the fixed-point scales cancel.
+    let estimate = gap.checked_div(slope_sum)?;
+    let estimate = u64::try_from(estimate).ok()?;
+    (estimate > 0).then_some(estimate)
 }
 
 /// Global candidate set: endpoints, a geometric doubling ladder from `lo`,
@@ -263,5 +418,60 @@ mod tests {
     #[test]
     fn candidates_single_point_domain() {
         assert_eq!(generate_candidates(7, 7, 1), vec![7]);
+    }
+
+    fn depth(rate: (u128, u128), absorbable: u128, first: u64, bps: u16) -> PoolDepth {
+        PoolDepth {
+            absorbable_input: absorbable,
+            marginal_rate: rate,
+            first_step_depth: first,
+            step_bps: bps,
+        }
+    }
+
+    #[test]
+    fn equalization_estimate_matches_linearized_hand_computation() {
+        // p_a = 1/2 (mid per loan), p_b = 2/5; step 100 bps; D_a = 1000,
+        // D_b = 2000. Slopes: 5e-6 and 1e-6 per loan unit; gap 1/10.
+        // x* = 0.1 / 6e-6 = 16666.67 -> 16666.
+        let a = depth((1, 2), 5000, 1000, 100);
+        let b = depth((5, 2), 8000, 2000, 100);
+        assert_eq!(equalization_estimate(&a, &b), Some(16666));
+    }
+
+    #[test]
+    fn equalization_estimate_rejects_inverted_or_flat_spread() {
+        // p_a = 1/2, p_b = 2/3 -> sell-side price below buy-side: no loop.
+        let a = depth((1, 2), 5000, 1000, 100);
+        let b = depth((3, 2), 8000, 2000, 100);
+        assert_eq!(equalization_estimate(&a, &b), None);
+
+        // Identical prices: gap zero.
+        let b = depth((2, 4), 8000, 2000, 100);
+        assert_eq!(equalization_estimate(&a, &b), None);
+    }
+
+    #[test]
+    fn equalization_estimate_rejects_unknown_rate() {
+        let a = depth((0, 0), 5000, 1000, 100);
+        let b = depth((5, 2), 8000, 2000, 100);
+        assert_eq!(equalization_estimate(&a, &b), None);
+    }
+
+    #[test]
+    fn equalization_estimate_decimals_do_not_distort() {
+        // Loan mint 9 decimals, mid mint 6 decimals: raw rates carry the
+        // 10^3 factor on both sides and must cancel in the gap.
+        // p_a = 73_000/1e9 = 7.3e-5 mid-raw per loan-raw, p_b = 7.2e-5;
+        // gap = 1e-6 mid-raw. D_a = 1e9 loan-raw, D_b = 1e12 mid-raw:
+        // slope_a = 7.3e-5*10/(1e4*1e9) = 7.3e-17, slope_b = 7.2e-5*10/
+        // (1e4*1e12)*7.3e-5 = 5.26e-24; x* = 1e-6/7.3e-17 ~ 1.37e10 raw.
+        let a = depth((73_000, 1_000_000_000), 10_u128.pow(12), 10_u64.pow(9), 10);
+        let b = depth((1_000_000_000, 72_000), 10_u128.pow(12), 10_u64.pow(12), 10);
+        let est = equalization_estimate(&a, &b).expect("estimate");
+        assert!(
+            est > 10_u64.pow(10) && est < 2 * 10_u64.pow(10),
+            "est {est}"
+        );
     }
 }

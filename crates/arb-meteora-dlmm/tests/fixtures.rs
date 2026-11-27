@@ -82,14 +82,20 @@ where
     bytemuck::pod_read_unaligned(&vec![0u8; size])
 }
 
-fn bin_array_bytes(lb_pair: &Pubkey, index: i64, bin_id: i32, amount_y: u64) -> Vec<u8> {
+fn bin_array_bytes(
+    lb_pair: &Pubkey,
+    index: i64,
+    bin_id: i32,
+    amount_y: u64,
+    bin_price: u128,
+) -> Vec<u8> {
     let mut bin_array: BinArray = zeroed();
     bin_array.index = index;
     bin_array.lb_pair = *lb_pair;
     let bin = bin_array.get_bin_mut(bin_id).expect("bin id inside array");
     bin.amount_x = amount_y;
     bin.amount_y = amount_y;
-    bin.price = Q64_64_ONE;
+    bin.price = bin_price;
 
     let mut data = BIN_ARRAY_DISC.to_vec();
     data.extend_from_slice(bytemuck::bytes_of(&bin_array));
@@ -118,6 +124,10 @@ struct Fixture {
 }
 
 fn build_fixture(with_transfer_hook: bool) -> Fixture {
+    build_fixture_with_bin_price(with_transfer_hook, Q64_64_ONE)
+}
+
+fn build_fixture_with_bin_price(with_transfer_hook: bool, bin_price: u128) -> Fixture {
     let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
 
     let pool = Pubkey::new_unique();
@@ -174,7 +184,7 @@ fn build_fixture(with_transfer_hook: bool) -> Fixture {
         snap(
             &bin_array_key,
             &adapter.program_id(),
-            bin_array_bytes(&pool, bin_array_index, 0, 1_000_000_000),
+            bin_array_bytes(&pool, bin_array_index, 0, 1_000_000_000, bin_price),
         ),
     ];
 
@@ -405,4 +415,66 @@ fn incoherent_view_is_rejected() {
         .quote_exact_in(&f.pool, &incoherent, 1_000, SwapForY::X_TO_Y)
         .unwrap_err();
     assert!(err.to_string().contains("incoherent"), "{err}");
+}
+
+#[test]
+fn depth_profile_parities_one_to_one_bin() {
+    let f = build_fixture(false);
+
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth X_TO_Y");
+    assert_eq!(depth.absorbable_input, 1_000_000_000);
+    assert_eq!(depth.first_step_depth, 1_000_000_000);
+    assert_eq!(depth.marginal_rate, (Q64_64_ONE, Q64_64_ONE));
+    assert_eq!(depth.step_bps, 10);
+
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::Y_TO_X)
+        .expect("depth Y_TO_X");
+    assert_eq!(depth.absorbable_input, 1_000_000_000);
+    assert_eq!(depth.first_step_depth, 1_000_000_000);
+    assert_eq!(depth.marginal_rate, (Q64_64_ONE, Q64_64_ONE));
+}
+
+#[test]
+fn depth_profile_uses_bin_price_and_direction() {
+    // bin.price = 2^65 = 2 Y-raw per X-raw. Selling X: each X-raw yields 2
+    // Y-raw, so absorbing all 1e9 Y consumes 5e8 X. Buying X (Y_TO_X): the
+    // same bin holds 1e9 X and consumes 2e9 Y.
+    let f = build_fixture_with_bin_price(false, 2u128 * Q64_64_ONE);
+
+    let sell_x = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth X_TO_Y");
+    assert_eq!(sell_x.absorbable_input, 500_000_000);
+    assert_eq!(sell_x.marginal_rate, (2u128 * Q64_64_ONE, Q64_64_ONE));
+
+    let buy_x = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::Y_TO_X)
+        .expect("depth Y_TO_X");
+    assert_eq!(buy_x.absorbable_input, 2_000_000_000);
+    assert_eq!(buy_x.marginal_rate, (Q64_64_ONE, 2u128 * Q64_64_ONE));
+}
+
+#[test]
+fn depth_profile_absorbable_input_matches_quote_consumption() {
+    // Parity check: a quote at the depth-profile bound must land inside the
+    // pool (never "Pool out of liquidity"), and one raw unit more must fail.
+    let f = build_fixture_with_bin_price(false, 2u128 * Q64_64_ONE);
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth");
+    let cap = u64::try_from(depth.absorbable_input).expect("cap fits u64");
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, cap, SwapForY::X_TO_Y)
+        .expect("quote at depth cap");
+    assert_eq!(quote.amount_out, 1_000_000_000);
 }

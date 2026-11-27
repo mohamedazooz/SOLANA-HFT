@@ -9,6 +9,7 @@ description = "Meteora DLMM (lb_clmm) adapter: state decoding, parity quotes via
 [dependencies]
 arb-types = { workspace = true }
 arb-errors = { workspace = true }
+arb-math = { workspace = true }
 arb-protocol-interface = { workspace = true }
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
 solana-pubkey = { workspace = true }

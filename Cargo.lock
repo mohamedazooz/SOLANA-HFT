@@ -490,6 +490,7 @@ dependencies = [
  "anchor-lang",
  "anyhow",
  "arb-errors",
+ "arb-math",
  "arb-protocol-interface",
  "arb-types",
  "bytemuck",

@@ -145,6 +145,38 @@ pub struct DiscoveredKeys {
     pub optional: Vec<Pubkey>,
 }
 
+/// Liquidity-depth profile of one pool for one swap direction, read from the
+/// state currently in the view. Used by the sizing layer to bound the loan
+/// amount by what the pool can actually absorb (depth-based sizing).
+///
+/// All values are raw token units; the rate is an exact `num / den` fraction.
+/// Profiles are advisory hints: `None` (unknown) must never block evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolDepth {
+    /// Total input-side liquidity walkable within the view's working set
+    /// (raw input-mint units). An upper bound on what a swap in this view
+    /// can consume.
+    pub absorbable_input: u128,
+    /// Marginal output-per-input rate at the active price point, as an exact
+    /// `num / den` fraction of raw units (`0/0` means unknown).
+    pub marginal_rate: (u128, u128),
+    /// Input-mint raw units that move the marginal price by one discrete
+    /// price step (input-side liquidity of the first non-empty step).
+    pub first_step_depth: u64,
+    /// Price-step granularity in bps (step multiplier = `1 + step_bps/10_000`).
+    pub step_bps: u16,
+}
+
+impl PoolDepth {
+    /// Marginal rate as `num / den`, or `None` when unknown/degenerate.
+    pub fn rate(&self) -> Option<(u128, u128)> {
+        match self.marginal_rate {
+            (n, d) if n > 0 && d > 0 => Some((n, d)),
+            _ => None,
+        }
+    }
+}
+
 /// One DEX integration. Implemented by protocol crates (`arb-meteora-dlmm`,
 /// future `arb-raydium-cpmm`, ...); consumed by the routing/optimizer layer.
 pub trait DexAdapter: Send + Sync {
@@ -174,6 +206,18 @@ pub trait DexAdapter: Send + Sync {
         amount_in: u64,
         swap_for_y: SwapForY,
     ) -> ArbResult<ProtocolQuote>;
+
+    /// Liquidity-depth profile of `pool` in `swap_for_y` direction, derived
+    /// from the state in the view. `None` when the adapter cannot compute a
+    /// reliable profile (callers must treat sizing as unbounded then).
+    fn depth_profile(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        None
+    }
 
     /// Build the swap instruction reproducing `quote` on-chain.
     /// `min_amount_out` is the slippage bound; `user*` are the trader's token

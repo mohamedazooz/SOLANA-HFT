@@ -14,7 +14,7 @@
 
 use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, ProtocolQuote};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, ProtocolQuote};
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
 };
@@ -25,7 +25,8 @@ use commons::dlmm::types::RemainingAccountsInfo;
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
     derive_bin_array_bitmap_extension, derive_event_authority_pda, get_bin_array_pubkeys_for_swap,
-    pod_read_unaligned_skip_disc, quote_exact_in, LbPairExtension,
+    get_price_from_id, pod_read_unaligned_skip_disc, quote_exact_in, BinArrayExtension,
+    LbPairExtension, MAX_BIN_PER_ARRAY,
 };
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -307,6 +308,77 @@ impl MeteoraDlmmAdapter {
         self.decode_bitmap_extension(view.require(&state.bitmap_ext_key)?)
             .map(Some)
     }
+
+    /// Depth profile from the bin ladder: walks bins from the active price
+    /// point in swap direction across the loaded bin arrays, and sums the
+    /// input each bin consumes to fully hand out its output-side liquidity
+    /// (`bin.price` is X-raw per Y-raw in Q64.64, exactly as the official
+    /// quote's `Bin::get_amount_in` consumes it, so the sum has quote
+    /// parity up to per-bin ceiling rounding).
+    ///
+    /// The marginal rate is the exact output-per-input rate of the first
+    /// non-empty bin; it ignores swap and transfer fees, so it upper-bounds
+    /// the realized rate and is only used as a sizing hint, never a quote.
+    fn bin_ladder_depth(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        let active_id = state.lb_pair.active_id;
+        let bin_step = state.lb_pair.bin_step;
+        let step: i32 = if swap_for_y.0 { -1 } else { 1 };
+
+        let by_index: HashMap<i64, &BinArray> =
+            state.bin_arrays.values().map(|ba| (ba.index, ba)).collect();
+        if by_index.is_empty() {
+            return None;
+        }
+
+        let mut absorbable_input: u128 = 0;
+        let mut first_step_depth: u64 = 0;
+        let mut marginal_rate: Option<(u128, u128)> = None;
+        let mut bin_id = active_id;
+        for _ in 0..by_index.len() * MAX_BIN_PER_ARRAY {
+            let array_index = i64::from(BinArray::bin_id_to_bin_array_index(bin_id).ok()?);
+            let Some(bin_array) = by_index.get(&array_index) else {
+                break;
+            };
+            let bin = bin_array.get_bin(bin_id).ok()?;
+            let price = if bin.price == 0 {
+                get_price_from_id(bin_id, bin_step).ok()?
+            } else {
+                bin.price
+            };
+            let out_amount = if swap_for_y.0 {
+                bin.amount_y
+            } else {
+                bin.amount_x
+            };
+            if out_amount > 0 && price > 0 {
+                let (rate, in_consumed) = bin_rate_and_input(swap_for_y.0, out_amount, price)?;
+                absorbable_input = absorbable_input.checked_add(in_consumed)?;
+                if first_step_depth == 0 {
+                    first_step_depth = u64::try_from(in_consumed).ok()?;
+                    marginal_rate = Some(rate);
+                }
+            }
+            bin_id = bin_id.checked_add(step)?;
+        }
+
+        let rate = marginal_rate?;
+        if first_step_depth == 0 || rate.0 == 0 || rate.1 == 0 {
+            return None;
+        }
+
+        Some(PoolDepth {
+            absorbable_input,
+            marginal_rate: rate,
+            first_step_depth,
+            step_bps: bin_step,
+        })
+    }
 }
 
 struct QuoteState {
@@ -320,6 +392,31 @@ struct QuoteState {
     mint_y: Account,
 }
 
+/// Marginal rate (raw output per raw input, exact `num / den`) and the raw
+/// input that fully consumes `out_amount` at one bin priced `price`
+/// (Q64.64 Y-raw per X-raw, matching `Bin::get_amount_in/out` semantics,
+/// with ceiling rounding so the sum is an upper bound of absorbable input).
+/// Swap and transfer fees are excluded (upper bound of the realized rate).
+fn bin_rate_and_input(
+    swap_for_y: bool,
+    out_amount: u64,
+    price: u128,
+) -> Option<((u128, u128), u128)> {
+    let q64_one: u128 = 1u128 << 64;
+    let out = u128::from(out_amount);
+    if swap_for_y {
+        // X in -> Y out: out_y = in_x * price / 2^64, so the rate is
+        // price / 2^64 Y-raw per X-raw and in_x = out_y * 2^64 / price.
+        let in_consumed = arb_math::mul_div_ceil(out, q64_one, price).ok()?;
+        Some(((price, q64_one), in_consumed))
+    } else {
+        // Y in -> X out: out_x = in_y * 2^64 / price, so the rate is
+        // 2^64 / price X-raw per Y-raw and in_y = out_x * price / 2^64.
+        let in_consumed = arb_math::mul_div_ceil(out, price, q64_one).ok()?;
+        Some(((q64_one, price), in_consumed))
+    }
+}
+
 impl DexAdapter for MeteoraDlmmAdapter {
     fn program_id(&self) -> Pubkey {
         self.program_id
@@ -331,6 +428,15 @@ impl DexAdapter for MeteoraDlmmAdapter {
             x: lb_pair.token_x_mint,
             y: lb_pair.token_y_mint,
         })
+    }
+
+    fn depth_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        self.bin_ladder_depth(pool, view, swap_for_y)
     }
 
     fn discover_account_keys(
