@@ -17,6 +17,7 @@ use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::risk::KillSwitch;
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
+use commons::{derive_bin_array_bitmap_extension, get_bin_array_pubkeys_for_swap};
 use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
@@ -124,38 +125,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         provider: ProviderId::new("rpc"),
     };
 
+    let take_count: u8 = std::env::var("TAKE_COUNT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let max_bin_arrays: usize = std::env::var("MAX_BIN_ARRAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        std::env::var("TAKE_COUNT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3),
-        std::env::var("MAX_BIN_ARRAYS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(4),
+        take_count,
+        max_bin_arrays,
         risk.max_slot_skew,
     )?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
-    let store = Arc::new(AccountStore::new());
-    let executor = Executor::new(
-        ExecutionPolicy {
-            app_mode: config.app_mode,
-            enable_live_submit: false,
-        },
-        Box::new(NoSimulator),
-        None,
-        KillSwitch::new(),
-    );
-    let engine = Engine::new(
-        Arc::clone(&dex),
-        Arc::clone(&flash),
-        Arc::clone(&store),
-        risk.clone(),
-        strategy.clone(),
-        executor,
-    );
 
     let priority_fee = arb_math::mul_div_ceil(
         u128::from(risk.max_compute_unit_price),
@@ -175,6 +160,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "head slot {} | priority fee {} lamports | valuation {:?} raw/lamport | notional cap {}",
         clock.slot.0, costs.priority_fee_lamports, costs.raw_per_lamport, risk.max_notional_raw
     );
+    let dex_concrete = MeteoraDlmmAdapter::new(
+        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+        take_count,
+        max_bin_arrays,
+        risk.max_slot_skew,
+    )?;
 
     let mut loops_built = 0usize;
     let mut loops_feasible = 0usize;
@@ -199,8 +190,39 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             loop_def.pool_a,
             loop_def.pool_b,
         ];
+        let store = Arc::new(AccountStore::new());
+        let engine = Engine::new(
+            Arc::clone(&dex),
+            Arc::clone(&flash),
+            Arc::clone(&store),
+            risk.clone(),
+            strategy.clone(),
+            Executor::new(
+                ExecutionPolicy {
+                    app_mode: config.app_mode,
+                    enable_live_submit: false,
+                },
+                Box::new(NoSimulator),
+                None,
+                KillSwitch::new(),
+            ),
+        );
+
         let mut write_version = write_version_i;
         let snapshots = fetcher.fetch_multiple(&keys)?;
+        let prefetch = prefetch_pool_accounts(&dex_concrete, take_count, &snapshots);
+        for snapshot in snapshots.into_iter().flatten() {
+            store.apply(AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: snapshot.data,
+                slot: snapshot.slot.0,
+                write_version,
+                provider: snapshot.provider,
+                received_at_ns: snapshot.received_at_ns,
+            })?;
+        }
+        let snapshots = fetcher.fetch_multiple(&prefetch)?;
         for snapshot in snapshots.into_iter().flatten() {
             store.apply(AccountUpdate {
                 pubkey: snapshot.pubkey,
@@ -213,13 +235,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
 
+        let mut working_set = keys.to_vec();
+        working_set.extend_from_slice(&prefetch);
+        working_set.sort_unstable();
+        working_set.dedup();
         let view = match build_view_with_growth(
             &engine,
             &fetcher,
             &store,
             &loop_def,
-            &keys,
-            clock,
+            &working_set,
             &mut write_version,
         ) {
             Ok(view) => view,
@@ -307,28 +332,81 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// One-round warm set for the DLMM legs: from the fetched LbPair snapshots,
+/// derive both swap directions' full account lists (mints, reserve vaults,
+/// oracle, bitmap extension when present, and the bin arrays the official
+/// walk wants) so discovery converges in a couple of rounds instead of one
+/// account per round.
+fn prefetch_pool_accounts(
+    dex: &MeteoraDlmmAdapter,
+    take_count: u8,
+    snapshots: &[Option<AccountSnapshot>],
+) -> Vec<Pubkey> {
+    let mut keys: Vec<Pubkey> = Vec::new();
+    for snapshot in snapshots.iter().flatten() {
+        if snapshot.owner != MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID {
+            continue;
+        }
+        let Ok(lb_pair) = dex.decode_lb_pair(snapshot) else {
+            continue;
+        };
+        keys.extend([
+            lb_pair.token_x_mint,
+            lb_pair.token_y_mint,
+            lb_pair.reserve_x,
+            lb_pair.reserve_y,
+            lb_pair.oracle,
+        ]);
+        let ext_key = derive_bin_array_bitmap_extension(snapshot.pubkey).0;
+        keys.push(ext_key);
+        for swap_for_y in [true, false] {
+            if let Ok(bin_keys) = get_bin_array_pubkeys_for_swap(
+                snapshot.pubkey,
+                &lb_pair,
+                None,
+                swap_for_y,
+                take_count,
+            ) {
+                keys.extend(bin_keys);
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// Mirrors the bot cycle: build the loop view, and whenever discovery asks
 /// for an account that is not stored yet, refetch the full working set in one
-/// batched round so every snapshot shares one context slot.
+/// batched round so every snapshot shares one context slot. The clock sysvar
+/// is refreshed every round: accounts are always refetched at head, so a
+/// clock frozen at loop start would eventually reject them as stale.
 fn build_view_with_growth(
     engine: &Engine,
     fetcher: &RpcFetcher,
     store: &AccountStore,
     loop_def: &ArbLoop,
     base_keys: &[Pubkey],
-    clock: ClockContext,
     write_version: &mut u64,
 ) -> Result<arb_types::SnapshotView, Box<dyn std::error::Error>> {
     let mut extra: Vec<Pubkey> = Vec::new();
-    for _ in 0..64 {
+    let mut stale_rounds = 0_u32;
+    for round in 0..64 {
+        let clock = fetcher.fetch_clock()?;
         match engine.build_view(loop_def, clock) {
             Ok(view) => return Ok(view),
             Err(ArbError::Snapshot(arb_types::SnapshotRejection::Missing { pubkey })) => {
+                eprintln!("    round {round}: missing {pubkey}");
                 if !extra.contains(&pubkey) {
                     extra.push(pubkey);
                 }
             }
-            Err(ArbError::Snapshot(_)) => {}
+            Err(ArbError::Snapshot(err)) => {
+                stale_rounds += 1;
+                if stale_rounds == 1 {
+                    eprintln!("    round {round}: snapshot rejection: {err}");
+                }
+            }
             Err(err) => return Err(err.into()),
         }
         let mut keys = base_keys.to_vec();

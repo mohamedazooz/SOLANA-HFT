@@ -9,7 +9,7 @@
 //! loaded, or transmitted.
 
 use arb_config::{Config, RiskConfig};
-use commons::dlmm::accounts::LbPair;
+use commons::dlmm::accounts::{BinArray, BinArrayBitmapExtension, LbPair};
 use klend_interface::state::{from_account_data, Reserve};
 use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
 use solana_client::rpc_client::RpcClient;
@@ -22,13 +22,27 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::time::Duration;
 
+use arb_math::mul_div_ceil;
+use commons::{
+    derive_bin_array_bitmap_extension, get_bin_array_pubkeys_for_swap, get_price_from_id,
+    pod_read_unaligned_skip_disc, BinArrayExtension, MAX_BIN_PER_ARRAY,
+};
+
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 const CLASSIC_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const DLMM_PROGRAM: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
 const KLEND_PROGRAM: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
 const MAX_LOOPS: usize = 24;
-const MAX_GROUPS_HYDRATED: usize = 30;
+const MAX_GROUPS_HYDRATED: usize = 250;
+/// Pre-hydration ceiling per group (getProgramAccounts order); the real
+/// balance-aware selection to `POOLS_PER_GROUP_CAP` happens after hydration.
+const GROUP_HYDRATION_CAP: usize = 40;
 const POOLS_PER_GROUP_CAP: usize = 12;
+
+/// Bin arrays the official swap walk takes per direction; matches the
+/// adapter's default take count the probe/bot run with.
+const DEPTH_TAKE_COUNT: u8 = 3;
+const Q64: u128 = 1 << 64;
 
 /// Conservative SOL price assumption used to value lamport costs in USDC-raw
 /// terms (printed alongside results so the assumption is never hidden).
@@ -85,8 +99,40 @@ struct CandidateLoop {
     pair_type_a: u8,
     reserve_available: u64,
     flash_loan_fee_sf: u64,
-    pool_a_liquidity: u128,
-    pool_b_liquidity: u128,
+    /// Absorbable input on pool_a for the loop's leg direction
+    /// (loan -> mid), measured over in-range bin liquidity.
+    pool_a_cap: u128,
+    /// Absorbable input on pool_b for the loop's leg direction
+    /// (mid -> loan), measured over in-range bin liquidity.
+    pool_b_cap: u128,
+    /// Loop ceiling: the smaller of the two leg caps; the largest fee-free
+    /// loan both pools can absorb before exhausting the bin ladder.
+    loop_cap: u128,
+}
+
+/// In-range directional absorbable input for one pool, measured exactly the
+/// way the bot's quote path walks the ladder: official
+/// `get_bin_array_pubkeys_for_swap` discovery, then per-bin ceiling input
+/// that fully consumes each bin's output-side liquidity. Swap and transfer
+/// fees are excluded, so this is an upper bound of the true cap.
+#[derive(Debug, Clone, Copy, Default)]
+struct DirectionalDepth {
+    /// X input consumable while X->Y output-side liquidity lasts.
+    x_to_y: u128,
+    /// Y input consumable while Y->X output-side liquidity lasts.
+    y_to_x: u128,
+}
+
+impl DirectionalDepth {
+    fn absorbable(&self, x_mint: Pubkey, y_mint: Pubkey, input: Pubkey) -> u128 {
+        if x_mint == input {
+            self.x_to_y
+        } else if y_mint == input {
+            self.y_to_x
+        } else {
+            0
+        }
+    }
 }
 
 fn main() {
@@ -113,10 +159,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     eprintln!("grouping by mint pair...");
     let groups = group_by_mint_pair(&pools);
+    eprintln!("{} mint pairs with 2+ pools", groups.len());
 
-    eprintln!("hydrating reserve balances for top {MAX_GROUPS_HYDRATED} groups...");
-    let groups = hydrate_top_groups(&rpc, groups)?;
-    let total_multi_pool: usize = groups.len();
+    eprintln!("fetching Kamino kLend reserves...");
+    let reserves = fetch_reserves(&rpc)?;
+    eprintln!("{} active kLend reserves", reserves.len());
+    let loanable: std::collections::HashSet<Pubkey> =
+        reserves.iter().map(|reserve| reserve.mint).collect();
+    let groups: Vec<_> = groups
+        .into_iter()
+        .filter(|(a, b, _)| loanable.contains(a) || loanable.contains(b))
+        .collect();
+    eprintln!(
+        "{} groups with a kLend-reserve mint (loanable)",
+        groups.len()
+    );
 
     eprintln!("fetching mint decimals...");
     let mint_decimals = fetch_mint_decimals(&rpc, &groups)?;
@@ -124,16 +181,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .filter(|(a, b, _)| mint_decimals.contains_key(a) && mint_decimals.contains_key(b))
         .collect();
+    eprintln!("{} with classic-SPL mints", groups.len());
+
+    eprintln!("hydrating reserve balances for top {MAX_GROUPS_HYDRATED} groups...");
+    let groups = hydrate_top_groups(&rpc, groups)?;
+
     eprintln!(
-        "{total_multi_pool} mint pairs with 2+ pools; {} with classic-SPL mints",
-        groups.len()
+        "measuring in-range directional bin liquidity (official walk, take {DEPTH_TAKE_COUNT})..."
+    );
+    let pool_rows: Vec<PoolRow> = groups
+        .iter()
+        .flat_map(|(_, _, group)| group.iter().cloned())
+        .collect();
+    let depths = measure_directional_depth(&rpc, &pool_rows)?;
+    eprintln!(
+        "{} pools measured; {} with liquidity in at least one swap direction",
+        depths.len(),
+        depths
+            .values()
+            .filter(|d| d.x_to_y > 0 || d.y_to_x > 0)
+            .count()
     );
 
-    eprintln!("fetching Kamino kLend reserves...");
-    let reserves = fetch_reserves(&rpc)?;
-    eprintln!("{} active kLend reserves", reserves.len());
-
-    let candidates = build_candidates(&groups, &reserves, &mint_decimals);
+    let candidates = build_candidates(&groups, &depths, &reserves, &mint_decimals);
+    for (mint_a, mint_b, group) in &groups {
+        let caps: Vec<String> = group
+            .iter()
+            .map(|pool| {
+                depths
+                    .get(&pool.pubkey)
+                    .map(|d| format!("x2y {} y2x {}", d.x_to_y, d.y_to_x))
+                    .unwrap_or_else(|| "unmeasured".into())
+            })
+            .collect();
+        eprintln!(
+            "group ({}, {}): {} pools, depth [{}]",
+            mint_a,
+            mint_b,
+            group.len(),
+            caps.join(", ")
+        );
+    }
     if candidates.is_empty() {
         eprintln!(
             "no candidate loops: no mint pair with 2+ active pools has an active kLend reserve"
@@ -234,7 +322,10 @@ fn fetch_lb_pairs(rpc: &RpcClient) -> Result<Vec<PoolRow>, Box<dyn std::error::E
     Ok(pools)
 }
 
-/// Groups pools by unordered mint pair, keeps pairs with 2+ pools.
+/// Groups pools by unordered mint pair, keeps pairs with 2+ pools. No per-
+/// group cap here: the balance-aware cap happens after hydration so the
+/// deepest pools of a large group (e.g. SOL/USDC) are not lost to arbitrary
+/// getProgramAccounts ordering.
 fn group_by_mint_pair(pools: &[PoolRow]) -> Vec<(Pubkey, Pubkey, Vec<PoolRow>)> {
     let mut groups: HashMap<(Pubkey, Pubkey), Vec<PoolRow>> = HashMap::new();
     for pool in pools {
@@ -244,7 +335,7 @@ fn group_by_mint_pair(pools: &[PoolRow]) -> Vec<(Pubkey, Pubkey, Vec<PoolRow>)> 
             (pool.y_mint, pool.x_mint)
         };
         let group = groups.entry(key).or_default();
-        if group.len() < POOLS_PER_GROUP_CAP {
+        if group.len() < GROUP_HYDRATION_CAP {
             group.push(pool.clone());
         }
     }
@@ -306,11 +397,10 @@ fn hydrate_top_groups(
         if pools.len() >= 2 {
             pools.sort_by_key(|pool| pool.liquidity_raw());
             pools.reverse();
+            pools.truncate(POOLS_PER_GROUP_CAP);
             hydrated.push((a, b, pools));
         }
     }
-    hydrated.sort_by_key(|(_, _, group)| group[0].liquidity_raw());
-    hydrated.reverse();
     Ok(hydrated)
 }
 
@@ -387,11 +477,16 @@ fn fetch_reserves(rpc: &RpcClient) -> Result<Vec<ReserveRow>, Box<dyn std::error
     Ok(reserves)
 }
 
-/// Builds candidate loops from the ranked groups: for each mint pair, prefer
-/// the side with the higher-liquidity kLend reserve, restricted to
-/// valuation-supported decimals (6 or 9).
+/// Builds candidate loops from the ranked groups using measured in-range
+/// directional depth, not token-balance proxies: for each mint pair and each
+/// loan side, pick the ordered (pool_a, pool_b) pair that maximizes
+/// `min(absorbable(pool_a; loan->mid), absorbable(pool_b; mid->loan))`.
+/// Pools with zero in-range liquidity in a required direction can never be
+/// quoted by the bot (the official walk returns no bin arrays) and are
+/// therefore never emitted.
 fn build_candidates(
     groups: &[(Pubkey, Pubkey, Vec<PoolRow>)],
+    depths: &HashMap<Pubkey, DirectionalDepth>,
     reserves: &[ReserveRow],
     mint_decimals: &HashMap<Pubkey, u8>,
 ) -> Vec<CandidateLoop> {
@@ -405,6 +500,13 @@ fn build_candidates(
         }
     }
 
+    let absorbable = |pool: &PoolRow, input: Pubkey| -> u128 {
+        depths
+            .get(&pool.pubkey)
+            .map(|d| d.absorbable(pool.x_mint, pool.y_mint, input))
+            .unwrap_or(0)
+    };
+
     let mut candidates = Vec::new();
     for (mint_a, mint_b, pools) in groups {
         for (loan, mid) in [(*mint_a, *mint_b), (*mint_b, *mint_a)] {
@@ -417,34 +519,256 @@ fn build_candidates(
             if *decimals != 6 && *decimals != 9 {
                 continue;
             }
+
+            let mut best: Option<(usize, usize, u128, u128, u128)> = None;
+            for (ia, pool_a) in pools.iter().enumerate() {
+                let cap_a = absorbable(pool_a, loan);
+                if cap_a == 0 {
+                    continue;
+                }
+                for (ib, pool_b) in pools.iter().enumerate() {
+                    if ib == ia {
+                        continue;
+                    }
+                    let cap_b = absorbable(pool_b, mid);
+                    if cap_b == 0 {
+                        continue;
+                    }
+                    let cap = cap_a.min(cap_b);
+                    if best.is_none_or(|(_, _, _, _, c)| cap > c) {
+                        best = Some((ia, ib, cap_a, cap_b, cap));
+                    }
+                }
+            }
+            let Some((ia, ib, cap_a, cap_b, cap)) = best else {
+                continue;
+            };
+
             candidates.push(CandidateLoop {
                 flash_reserve: reserve.pubkey,
                 loan_mint: loan,
                 mid_mint: mid,
-                pool_a: pools[0].pubkey,
-                pool_b: pools[1].pubkey,
+                pool_a: pools[ia].pubkey,
+                pool_b: pools[ib].pubkey,
                 loan_decimals: *decimals,
-                bin_step_a: pools[0].bin_step,
-                pair_type_a: pools[0].pair_type,
+                bin_step_a: pools[ia].bin_step,
+                pair_type_a: pools[ia].pair_type,
                 reserve_available: reserve.available,
                 flash_loan_fee_sf: reserve.flash_loan_fee_sf,
-                pool_a_liquidity: u128::from(pools[0].liquidity_raw()),
-                pool_b_liquidity: u128::from(pools[1].liquidity_raw()),
+                pool_a_cap: cap_a,
+                pool_b_cap: cap_b,
+                loop_cap: cap,
             });
-            break;
         }
     }
-    candidates.sort_by_key(|candidate| candidate.pool_a_liquidity);
+    candidates.sort_by_key(|candidate| candidate.loop_cap);
     candidates.reverse();
     candidates.truncate(MAX_LOOPS);
     candidates
 }
 
+/// Measures every pool's in-range directional absorbable input: fetches the
+/// full `LbPair` (the discovery scan only slices a subset of fields), the
+/// `BinArrayBitmapExtension` when present, and the bin arrays the official
+/// swap-direction walk returns, then walks bins from `active_id` accumulating
+/// the ceiling input that fully consumes each bin's output-side liquidity.
+/// Pools with no in-range bin array in a direction get 0 for that direction.
+fn measure_directional_depth(
+    rpc: &RpcClient,
+    pools: &[PoolRow],
+) -> Result<HashMap<Pubkey, DirectionalDepth>, Box<dyn std::error::Error>> {
+    let pool_keys: Vec<Pubkey> = pools.iter().map(|pool| pool.pubkey).collect();
+    let lb_raw = fetch_accounts_map(rpc, &pool_keys)?;
+    let ext_keys: Vec<Pubkey> = pool_keys
+        .iter()
+        .map(|pool| derive_bin_array_bitmap_extension(*pool).0)
+        .collect();
+    let ext_raw = fetch_accounts_map(rpc, &ext_keys)?;
+
+    struct Plan {
+        pool: Pubkey,
+        lb_pair: LbPair,
+        x_to_y_keys: Vec<Pubkey>,
+        y_to_x_keys: Vec<Pubkey>,
+    }
+    let mut plans: Vec<Plan> = Vec::with_capacity(pools.len());
+    for pool in pools {
+        let Some(Some(raw)) = lb_raw.get(&pool.pubkey) else {
+            continue;
+        };
+        let Ok(lb_pair) = pod_read_unaligned_skip_disc::<LbPair>(raw) else {
+            continue;
+        };
+        let ext_key = derive_bin_array_bitmap_extension(pool.pubkey).0;
+        let ext = match ext_raw.get(&ext_key) {
+            Some(Some(bytes)) => {
+                pod_read_unaligned_skip_disc::<BinArrayBitmapExtension>(bytes).ok()
+            }
+            _ => None,
+        };
+        let x_to_y_keys = get_bin_array_pubkeys_for_swap(
+            pool.pubkey,
+            &lb_pair,
+            ext.as_ref(),
+            true,
+            DEPTH_TAKE_COUNT,
+        )
+        .unwrap_or_default();
+        let y_to_x_keys = get_bin_array_pubkeys_for_swap(
+            pool.pubkey,
+            &lb_pair,
+            ext.as_ref(),
+            false,
+            DEPTH_TAKE_COUNT,
+        )
+        .unwrap_or_default();
+        plans.push(Plan {
+            pool: pool.pubkey,
+            lb_pair,
+            x_to_y_keys,
+            y_to_x_keys,
+        });
+    }
+
+    let mut bin_keys: Vec<Pubkey> = plans
+        .iter()
+        .flat_map(|plan| {
+            plan.x_to_y_keys
+                .iter()
+                .chain(plan.y_to_x_keys.iter())
+                .copied()
+        })
+        .collect();
+    bin_keys.sort_unstable();
+    bin_keys.dedup();
+    let bin_raw = fetch_accounts_map(rpc, &bin_keys)?;
+
+    let mut depths = HashMap::with_capacity(plans.len());
+    for plan in &plans {
+        let load = |keys: &[Pubkey]| -> Vec<BinArray> {
+            keys.iter()
+                .filter_map(|key| {
+                    bin_raw
+                        .get(key)
+                        .cloned()
+                        .flatten()
+                        .and_then(|bytes| pod_read_unaligned_skip_disc::<BinArray>(&bytes).ok())
+                })
+                .collect()
+        };
+        let x_to_y = walk_absorbable_input(&plan.lb_pair, &load(&plan.x_to_y_keys), true);
+        let y_to_x = walk_absorbable_input(&plan.lb_pair, &load(&plan.y_to_x_keys), false);
+        depths.insert(plan.pool, DirectionalDepth { x_to_y, y_to_x });
+    }
+    Ok(depths)
+}
+
+/// Sum of ceiling-rounded input that fully consumes every output-side bin
+/// reachable from `active_id` in the swap direction across `arrays` (the
+/// official walk's take). Missing/undecodable arrays stop the walk, mirroring
+/// what a quote over the same account set could consume.
+fn walk_absorbable_input(lb_pair: &LbPair, arrays: &[BinArray], swap_for_y: bool) -> u128 {
+    let by_index: HashMap<i64, &BinArray> = arrays
+        .iter()
+        .map(|bin_array| (bin_array.index, bin_array))
+        .collect();
+    if arrays.is_empty() {
+        return 0;
+    }
+    let step: i32 = if swap_for_y { -1 } else { 1 };
+    let mut bin_id = lb_pair.active_id;
+    let mut total: u128 = 0;
+    for _ in 0..arrays.len() * MAX_BIN_PER_ARRAY {
+        let Ok(array_index) = BinArray::bin_id_to_bin_array_index(bin_id) else {
+            break;
+        };
+        let Some(bin_array) = by_index.get(&i64::from(array_index)) else {
+            break;
+        };
+        let Ok(bin) = bin_array.get_bin(bin_id) else {
+            break;
+        };
+        let price = if bin.price == 0 {
+            match get_price_from_id(bin_id, lb_pair.bin_step) {
+                Ok(price) => price,
+                Err(_) => break,
+            }
+        } else {
+            bin.price
+        };
+        let out_amount: u64 = if swap_for_y {
+            bin.amount_y
+        } else {
+            bin.amount_x
+        };
+        if out_amount > 0 && price > 0 {
+            let consumed = if swap_for_y {
+                mul_div_ceil(u128::from(out_amount), Q64, price)
+            } else {
+                mul_div_ceil(u128::from(out_amount), price, Q64)
+            };
+            let Some(consumed) = consumed.ok() else {
+                break;
+            };
+            let Some(next) = total.checked_add(consumed) else {
+                return u128::MAX;
+            };
+            total = next;
+        }
+        let Some(next_id) = bin_id.checked_add(step) else {
+            break;
+        };
+        bin_id = next_id;
+    }
+    total
+}
+
+type RawAccountMap = HashMap<Pubkey, Option<Vec<u8>>>;
+
+/// Chunked `get_multiple_accounts` returning a pubkey -> raw-bytes map;
+/// absent accounts are recorded as `None`.
+fn fetch_accounts_map(
+    rpc: &RpcClient,
+    keys: &[Pubkey],
+) -> Result<RawAccountMap, Box<dyn std::error::Error>> {
+    let mut out = HashMap::new();
+    for chunk in keys.chunks(100) {
+        let accounts = with_retries(
+            || rpc.get_multiple_accounts(chunk).map_err(Box::new),
+            "account fetch",
+        )?;
+        for (account, key) in accounts.into_iter().zip(chunk.iter()) {
+            out.insert(*key, account.map(|account| account.data));
+        }
+    }
+    Ok(out)
+}
+
 /// The bot config carries ONE global lamport valuation; keep only candidates
-/// sharing the valuation class of the highest-liquidity candidate.
+/// sharing the valuation class of the lamport-largest candidate. Cross-class
+/// ranking is in lamport notional (`cap` valued at each class's
+/// raw-per-lamport rate), never raw units: a 6dp cap is not comparable to a
+/// 9dp one numerically.
 fn single_valuation_class(candidates: &[CandidateLoop]) -> (Vec<CandidateLoop>, (u64, u64)) {
+    let class_rate = |decimals: u8| -> (u128, u128) {
+        if decimals == 6 {
+            let (num, den) = usdc_raw_per_lamport();
+            (u128::from(num), u128::from(den))
+        } else {
+            (1, 1)
+        }
+    };
+    let lamport_notional = |candidate: &CandidateLoop| -> u128 {
+        let (num, den) = class_rate(candidate.loan_decimals);
+        candidate
+            .loop_cap
+            .checked_mul(den)
+            .and_then(|v| v.checked_div(num))
+            .unwrap_or(0)
+    };
     let target = candidates
-        .first()
+        .iter()
+        .max_by_key(|candidate| lamport_notional(candidate))
         .map(|candidate| candidate.loan_decimals)
         .unwrap_or(9);
     let valuation = if target == 6 {
@@ -467,15 +791,15 @@ fn usdc_raw_per_lamport() -> (u64, u64) {
 }
 
 fn print_candidates(candidates: &[CandidateLoop], valuation: (u64, u64)) {
-    let per_lamport = u128::from(valuation.0) / u128::from(valuation.1);
     eprintln!(
-        "valuation assumption: {per_lamport} raw loan-mint units per lamport (SOL assumed ${ASSUMED_SOL_USD}); priority-fee cap 100000 microlamports/CU x 1.4M CU = 140000 lamports"
+        "valuation assumption: {}/{} raw loan-mint units per lamport (SOL assumed ${ASSUMED_SOL_USD}); priority-fee cap 100000 microlamports/CU x 1.4M CU = 140000 lamports",
+        valuation.0, valuation.1
     );
     for (index, candidate) in candidates.iter().enumerate() {
         let flash_fee_bps =
             u128::from(candidate.flash_loan_fee_sf) * 10_000 / 1_000_000_000_000_000_000;
         println!(
-            "candidate #{index}: loan_mint {} ({}dp) reserve {} (available {}, flash-fee {}bps) mid_mint {} | pool_a {} (bin_step {}, pair_type {}, liquidity_raw {}) | pool_b {} (liquidity_raw {})",
+            "candidate #{index}: loan_mint {} ({}dp) reserve {} (available {}, flash-fee {}bps) mid_mint {} | pool_a {} (bin_step {}, pair_type {}, leg cap {}) | pool_b {} (leg cap {}) | loop_cap {}", 
             candidate.loan_mint,
             candidate.loan_decimals,
             candidate.flash_reserve,
@@ -485,9 +809,10 @@ fn print_candidates(candidates: &[CandidateLoop], valuation: (u64, u64)) {
             candidate.pool_a,
             candidate.bin_step_a,
             candidate.pair_type_a,
-            candidate.pool_a_liquidity,
+            candidate.pool_a_cap,
             candidate.pool_b,
-            candidate.pool_b_liquidity,
+            candidate.pool_b_cap,
+            candidate.loop_cap,
         );
     }
 }
