@@ -1,0 +1,503 @@
+//! Configuration parsing, validation and safety gates.
+
+use arb_errors::{ArbError, ArbResult, ConfigError};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use solana_pubkey::Pubkey;
+use std::path::Path;
+use std::str::FromStr;
+
+/// Serde helpers: base58-string representation of `Pubkey` in JSON.
+pub mod pubkey_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(pk: &Pubkey, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(pk)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Pubkey, D::Error> {
+        let raw = String::deserialize(d)?;
+        Pubkey::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Pinned on-chain program IDs (verified against official sources).
+pub mod pins {
+    use solana_pubkey::Pubkey;
+    use std::str::FromStr;
+
+    /// Meteora DLMM `lb_clmm` (mainnet + devnet, same address).
+    pub const DLMM_PROGRAM_ID: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
+    /// Kamino KLend mainnet.
+    pub const KLEND_PROGRAM_ID: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+    /// SPL Token program.
+    pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+    /// SPL Token-2022 program.
+    pub const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+    /// SPL Memo program (required by swap2).
+    pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+    pub fn dlmm_program_id() -> Pubkey {
+        Pubkey::from_str(DLMM_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn klend_program_id() -> Pubkey {
+        Pubkey::from_str(KLEND_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn token_program_id() -> Pubkey {
+        Pubkey::from_str(TOKEN_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn token_2022_program_id() -> Pubkey {
+        Pubkey::from_str(TOKEN_2022_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn memo_program_id() -> Pubkey {
+        Pubkey::from_str(MEMO_PROGRAM_ID).expect("valid constant")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Cluster {
+    MainnetBeta,
+    Devnet,
+    Localnet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppMode {
+    ReadOnly,
+    Shadow,
+    Canary,
+    Production,
+}
+
+impl AppMode {
+    pub fn allows_live_submission(self) -> bool {
+        matches!(self, AppMode::Canary | AppMode::Production)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SignerBackend {
+    Disabled,
+    FileKeypair,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RiskConfig {
+    /// Reject when conservative net profit (raw units of the cost asset) is below this.
+    pub min_net_profit_raw: i128,
+    /// Maximum borrowed principal per transaction (raw units of the loan asset).
+    pub max_notional_raw: u64,
+    /// Maximum compute-budget priority fee per transaction (lamports).
+    pub max_priority_fee_lamports: u64,
+    /// Maximum validator tip per transaction (lamports).
+    pub max_tip_lamports: u64,
+    /// Maximum snapshot age tolerated for any required account (slots).
+    pub max_staleness_slots: u64,
+    /// Maximum slot spread across a snapshot bundle (0 = single-slot coherent).
+    pub max_slot_skew: u64,
+    /// Maximum bin arrays attachable to one swap instruction.
+    pub max_bin_arrays_per_swap: usize,
+    /// Serialized-message size cap (Solana hard limit is 1232).
+    pub max_message_size: usize,
+    /// Compute-unit cap submitted with the transaction.
+    pub compute_unit_limit: u32,
+    /// Compute-unit price cap (micro-lamports per CU).
+    pub max_compute_unit_price: u64,
+    /// If non-empty, only these pool pubkeys are traded.
+    #[serde(with = "pubkey_vec_serde")]
+    pub pool_allowlist: Vec<Pubkey>,
+    /// If non-empty, only these mints are traded.
+    #[serde(with = "pubkey_vec_serde")]
+    pub mint_allowlist: Vec<Pubkey>,
+    /// Reject quotes whose required bin-array count exceeds the bound.
+    pub reject_on_bin_array_bound: bool,
+}
+
+impl Default for RiskConfig {
+    fn default() -> Self {
+        Self {
+            min_net_profit_raw: 1,
+            max_notional_raw: 10_000,
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_staleness_slots: 2,
+            max_slot_skew: 0,
+            max_bin_arrays_per_swap: 4,
+            max_message_size: 1232,
+            compute_unit_limit: 1_400_000,
+            max_compute_unit_price: 5_000_000,
+            pool_allowlist: Vec::new(),
+            mint_allowlist: Vec::new(),
+            reject_on_bin_array_bound: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MeteoraConfig {
+    #[serde(with = "pubkey_serde")]
+    pub program_id: Pubkey,
+    /// Maximum bin arrays requested per swap quote (bounded working set).
+    pub quote_bin_arrays_take: u8,
+}
+
+impl Default for MeteoraConfig {
+    fn default() -> Self {
+        Self {
+            program_id: pins::dlmm_program_id(),
+            quote_bin_arrays_take: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KaminoConfig {
+    #[serde(with = "pubkey_serde")]
+    pub program_id: Pubkey,
+    /// Reserve used as the flash-loan source.
+    #[serde(with = "pubkey_serde")]
+    pub reserve: Pubkey,
+}
+
+impl Default for KaminoConfig {
+    fn default() -> Self {
+        Self {
+            program_id: pins::klend_program_id(),
+            reserve: Pubkey::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StrategyConfig {
+    /// Cost asset into which lamport costs are conservatively converted.
+    #[serde(with = "pubkey_opt_serde")]
+    pub cost_asset_mint: Option<Pubkey>,
+    /// Candidate search granularity for the optimizer.
+    pub optimizer_candidates: usize,
+}
+
+impl Default for StrategyConfig {
+    fn default() -> Self {
+        Self {
+            cost_asset_mint: None,
+            optimizer_candidates: 64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub cluster: Cluster,
+    pub app_mode: AppMode,
+    pub rpc_http_url: Option<String>,
+    pub ws_url: Option<String>,
+    pub yellowstone_grpc_url: Option<String>,
+    pub yellowstone_token: Option<String>,
+    pub signer_backend: SignerBackend,
+    pub enable_live_submit: bool,
+    pub keypair_path: Option<String>,
+    pub risk: RiskConfig,
+    pub meteora: MeteoraConfig,
+    pub kamino: KaminoConfig,
+    pub strategy: StrategyConfig,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::ReadOnly,
+            rpc_http_url: None,
+            ws_url: None,
+            yellowstone_grpc_url: None,
+            yellowstone_token: None,
+            signer_backend: SignerBackend::Disabled,
+            enable_live_submit: false,
+            keypair_path: None,
+            risk: RiskConfig::default(),
+            meteora: MeteoraConfig::default(),
+            kamino: KaminoConfig::default(),
+            strategy: StrategyConfig::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load_file(path: &str) -> ArbResult<Self> {
+        let raw = std::fs::read_to_string(path)?;
+        let cfg: Config = serde_json::from_str(&raw)?;
+        Ok(cfg)
+    }
+
+    /// Applies `.env`-style overrides consistent with the repository's
+    /// `.env.example` contract, then validates.
+    pub fn with_env_overrides(mut self) -> ArbResult<Self> {
+        if let Ok(v) = std::env::var("APP_MODE") {
+            self.app_mode = match v.as_str() {
+                "read-only" => AppMode::ReadOnly,
+                "shadow" => AppMode::Shadow,
+                "canary" => AppMode::Canary,
+                "production" => AppMode::Production,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "APP_MODE",
+                        reason: format!("unknown mode {other}"),
+                    }
+                    .into())
+                }
+            };
+        }
+        if let Ok(v) = std::env::var("SOLANA_CLUSTER") {
+            self.cluster = match v.as_str() {
+                "mainnet-beta" => Cluster::MainnetBeta,
+                "devnet" => Cluster::Devnet,
+                "localnet" => Cluster::Localnet,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "SOLANA_CLUSTER",
+                        reason: format!("unknown cluster {other}"),
+                    }
+                    .into())
+                }
+            };
+        }
+        if let Ok(v) = std::env::var("RPC_HTTP_URL") {
+            if !v.is_empty() {
+                self.rpc_http_url = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("WS_URL") {
+            if !v.is_empty() {
+                self.ws_url = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("YELLOWSTONE_GRPC_URL") {
+            if !v.is_empty() {
+                self.yellowstone_grpc_url = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("YELLOWSTONE_TOKEN") {
+            if !v.is_empty() {
+                self.yellowstone_token = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("SIGNER_BACKEND") {
+            self.signer_backend = match v.as_str() {
+                "disabled" => SignerBackend::Disabled,
+                "file" => SignerBackend::FileKeypair,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "SIGNER_BACKEND",
+                        reason: format!("unknown backend {other}"),
+                    }
+                    .into())
+                }
+            };
+        }
+        if let Ok(v) = std::env::var("ENABLE_LIVE_SUBMIT") {
+            self.enable_live_submit = v == "true";
+        }
+        if let Ok(v) = std::env::var("KEYPAIR_PATH") {
+            if !v.is_empty() {
+                self.keypair_path = Some(v);
+            }
+        }
+        self.validate()
+    }
+
+    pub fn validate(&self) -> ArbResult<Self> {
+        if self.enable_live_submit && !self.app_mode.allows_live_submission() {
+            return Err(ConfigError::LiveSubmitForbidden(mode_name(self.app_mode)).into());
+        }
+        if self.app_mode.allows_live_submission() {
+            if self.signer_backend == SignerBackend::Disabled || self.rpc_http_url.is_none() {
+                return Err(ConfigError::LiveModeIncomplete.into());
+            }
+            if self.cluster == Cluster::MainnetBeta {
+                if self.risk.max_notional_raw == 0 {
+                    return Err(ConfigError::MainnetSafetyViolated.into());
+                }
+                if self.risk.min_net_profit_raw <= 0 {
+                    return Err(ConfigError::MainnetSafetyViolated.into());
+                }
+            }
+        }
+        if self.risk.max_message_size > 1232 {
+            return Err(ConfigError::InvalidValue {
+                field: "risk.max_message_size",
+                reason: "Solana packet limit is 1232 bytes".to_string(),
+            }
+            .into());
+        }
+        if self.risk.compute_unit_limit == 0 || self.risk.compute_unit_limit > 1_400_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "risk.compute_unit_limit",
+                reason: "must be in 1..=1_400_000".to_string(),
+            }
+            .into());
+        }
+        if self.risk.max_bin_arrays_per_swap == 0 || self.risk.max_bin_arrays_per_swap > 32 {
+            return Err(ConfigError::InvalidValue {
+                field: "risk.max_bin_arrays_per_swap",
+                reason: "must be in 1..=32".to_string(),
+            }
+            .into());
+        }
+        if matches!(self.signer_backend, SignerBackend::FileKeypair) && self.keypair_path.is_none()
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "signer_backend",
+                reason: "file backend requires keypair_path".to_string(),
+            }
+            .into());
+        }
+        Ok(self.clone())
+    }
+
+    pub fn load_or_default(path: Option<&str>) -> ArbResult<Self> {
+        let cfg = match path {
+            Some(p) => Config::load_file(p)?,
+            None => Config::default(),
+        };
+        cfg.with_env_overrides()
+    }
+}
+
+fn mode_name(mode: AppMode) -> &'static str {
+    match mode {
+        AppMode::ReadOnly => "read-only",
+        AppMode::Shadow => "shadow",
+        AppMode::Canary => "canary",
+        AppMode::Production => "production",
+    }
+}
+
+pub mod pubkey_vec_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &[Pubkey], s: S) -> Result<S::Ok, S::Error> {
+        let strs: Vec<String> = v.iter().map(|p| p.to_string()).collect();
+        strs.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Pubkey>, D::Error> {
+        let raw: Vec<String> = Vec::deserialize(d)?;
+        raw.iter()
+            .map(|s| Pubkey::from_str(s).map_err(serde::de::Error::custom))
+            .collect()
+    }
+}
+
+pub mod pubkey_opt_serde {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(v: &Option<Pubkey>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(pk) => s.serialize_some(&pk.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Pubkey>, D::Error> {
+        let raw: Option<String> = Option::deserialize(d)?;
+        match raw {
+            None => Ok(None),
+            Some(s) => Pubkey::from_str(&s)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// Load a config from an explicit JSON string (used by apps/tests).
+pub fn parse_json(raw: &str) -> ArbResult<Config> {
+    let cfg: Config = serde_json::from_str(raw)?;
+    cfg.validate()
+}
+
+/// Load a config from a file path (used by apps).
+pub fn load_file(path: &Path) -> ArbResult<Config> {
+    Config::load_file(path.to_string_lossy().as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn defaults_are_read_only_and_safe() {
+        let cfg = Config::default().validate().unwrap();
+        assert_eq!(cfg.app_mode, AppMode::ReadOnly);
+        assert!(!cfg.enable_live_submit);
+    }
+
+    #[test]
+    fn live_submit_forbidden_in_read_only() {
+        let cfg = Config {
+            enable_live_submit: true,
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn canary_requires_signer_and_rpc() {
+        let cfg = Config {
+            app_mode: AppMode::Canary,
+            enable_live_submit: true,
+            ..Config::default()
+        };
+        assert!(matches!(
+            cfg.validate(),
+            Err(ArbError::Config(ConfigError::LiveModeIncomplete))
+        ));
+    }
+
+    #[test]
+    fn message_size_cap_is_hard() {
+        let cfg = Config {
+            risk: RiskConfig {
+                max_message_size: 2000,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let json = r#"{
+            "cluster": "mainnet-beta",
+            "app_mode": "shadow",
+            "kamino": { "reserve": "11111111111111111111111111111111" },
+            "risk": { "min_net_profit_raw": 1000, "max_notional_raw": 5000000 }
+        }"#;
+        let cfg = parse_json(json).unwrap();
+        assert_eq!(
+            cfg.kamino.reserve,
+            Pubkey::from_str("11111111111111111111111111111111").unwrap()
+        );
+        assert_eq!(cfg.risk.min_net_profit_raw, 1000);
+        assert_eq!(cfg.app_mode, AppMode::Shadow);
+    }
+
+    #[test]
+    fn unknown_fields_rejected() {
+        let json = r#"{ "not_a_field": true }"#;
+        assert!(parse_json(json).is_err());
+    }
+}

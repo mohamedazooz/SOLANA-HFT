@@ -1,0 +1,13 @@
+[package]
+name = "arb-math"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+arb-errors = { workspace = true }
+
+[dev-dependencies]
+proptest = "1"
+fixed = "1"
