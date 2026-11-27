@@ -6,16 +6,15 @@
 //! the risk gate and executor. Each cycle is driven by injected transports, so
 //! the whole pipeline is testable offline against fixtures.
 
-use crate::{BlockhashSource, BlockhashContext, ExecutionOutcome, Executor};
+use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
-use arb_strategy::{derive_leg_direction, evaluate_loop, ArbLoop, ExternalCosts};
+use arb_strategy::{ArbLoop, ExternalCosts};
 use arb_tx::{compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints, BASE_FEE_LAMPORTS_PER_SIGNATURE};
 use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
-use solana_pubkey::Pubkey;
 use std::sync::Arc;
 
 /// Fully wired engine over one flash-loan source and one DEX adapter.
@@ -267,7 +266,9 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SimulationReport, Simulator, Submitter};
+    use crate::{BlockhashSource, SimulationReport, Simulator, Submitter};
+    use solana_pubkey::Pubkey;
+    use std::sync::Arc;
     use arb_strategy::risk::KillSwitch;
     use commons::dlmm::accounts::{BinArray, LbPair};
     use commons::BinArrayExtension;
@@ -281,17 +282,6 @@ mod tests {
     const Q64_64_ONE: u128 = 1u128 << 64;
     const SLOT: u64 = 200;
 
-    fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> arb_types::AccountSnapshot {
-        arb_types::AccountSnapshot {
-            pubkey: *pubkey,
-            owner: *owner,
-            data: std::sync::Arc::from(data),
-            slot: Slot(SLOT),
-            write_version: arb_types::WriteVersion(1),
-            provider: arb_types::ProviderId::new("fixture"),
-            received_at_ns: arb_types::UnixTimestampNs(0),
-        }
-    }
 
     fn zeroed<T>() -> T
     where
@@ -387,7 +377,7 @@ mod tests {
         let reserve_key = Pubkey::new_unique();
         let lending_market = Pubkey::new_unique();
 
-        let mut store = AccountStore::new();
+        let store = AccountStore::new();
 
         for (pool, price) in [(&pool_a, Q64_64_ONE), (&pool_b, 1u128 << 63)] {
             let mut lb_pair: LbPair = zeroed();

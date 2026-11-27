@@ -14,7 +14,6 @@ use arb_types::SnapshotView;
 use arb_tx::ComposedFlashArb;
 use solana_sdk::message::VersionedMessage;
 use solana_sdk::signature::Signature;
-use solana_sdk::transaction::VersionedTransaction;
 
 /// One simulation result as reported by the transport layer.
 #[derive(Debug, Clone)]
@@ -515,7 +514,6 @@ mod tests {
         use arb_protocol_interface::{FlashLoanTerms, ProtocolQuote};
         use arb_types::{FeeLedger, QuoteProvenance, SwapForY};
         use solana_pubkey::Pubkey;
-        use std::sync::Arc;
 
         let provenance = QuoteProvenance {
             slot: arb_types::Slot(1),
