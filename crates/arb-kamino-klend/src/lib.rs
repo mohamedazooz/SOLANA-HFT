@@ -288,6 +288,17 @@ impl DexAdapter for KaminoKlendAdapter {
         ))
     }
 
+    fn discover_account_keys(
+        &self,
+        _pool: &Pubkey,
+        _bootstrap: &SnapshotView,
+        _swap_for_y: arb_types::SwapForY,
+    ) -> ArbResult<arb_protocol_interface::DiscoveredKeys> {
+        Err(ArbError::Protocol(
+            "kamino-klend is a flash-loan source, not a swap venue".into(),
+        ))
+    }
+
     fn quote_exact_in(
         &self,
         _pool: &Pubkey,

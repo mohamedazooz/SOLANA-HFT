@@ -136,6 +136,15 @@ pub trait FlashLoanSource: Send + Sync {
     fn required_accounts(&self, reserve: &Pubkey, view: &SnapshotView) -> ArbResult<Vec<Pubkey>>;
 }
 
+/// Accounts discovered for one pool: `required` keys must exist in every view
+/// used for quoting/building; `optional` keys are included when available and
+/// refine the quote when present (e.g. bitmap extensions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredKeys {
+    pub required: Vec<Pubkey>,
+    pub optional: Vec<Pubkey>,
+}
+
 /// One DEX integration. Implemented by protocol crates (`arb-meteora-dlmm`,
 /// future `arb-raydium-cpmm`, ...); consumed by the routing/optimizer layer.
 pub trait DexAdapter: Send + Sync {
@@ -144,6 +153,17 @@ pub trait DexAdapter: Send + Sync {
 
     /// Canonical (x, y) mints of `pool`, decoded from the snapshot view.
     fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair>;
+
+    /// Every account that must (and, optionally, may) be in the view before a
+    /// quote on `pool` can be attempted. `bootstrap` must contain at least the
+    /// pool account itself; `swap_for_y` is the intended trade direction and
+    /// selects the bin-array working set.
+    fn discover_account_keys(
+        &self,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<DiscoveredKeys>;
 
     /// Quote an exact-in swap of `amount_in` raw input-mint units.
     /// `swap_for_y = X_TO_Y` means sell X, buy Y.
@@ -209,6 +229,15 @@ mod tests {
 
         fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
             Err(AdapterRejection::PoolState("not decodable".into()).into())
+        }
+
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            _bootstrap: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            Err(AdapterRejection::MissingAccount("bin_array".into()).into())
         }
 
         fn quote_exact_in(

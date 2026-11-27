@@ -1,0 +1,30 @@
+[package]
+name = "arb-executor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Simulation-first executor and engine orchestration: policy gating, landing window, store-to-view cycle, compose and submit"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-config = { workspace = true }
+arb-state = { workspace = true }
+arb-protocol-interface = { workspace = true }
+arb-strategy = { workspace = true }
+arb-tx = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+solana-sdk = { workspace = true }
+solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
+
+[dev-dependencies]
+arb-meteora-dlmm = { workspace = true }
+arb-kamino-klend = { workspace = true }
+arb-ingestion = { workspace = true }
+commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "686913ee421e0c5f3dc44c4c8344461ee0e4fb89" }
+bytemuck = { workspace = true }
+spl-token = { workspace = true }

@@ -1,0 +1,652 @@
+//! Engine orchestration: account store -> coherent view -> bounded sizing ->
+//! risk gate -> composition -> sealing -> simulation-first execution.
+//!
+//! The engine is pure orchestration: every protocol decision lives in the
+//! adapters, every math decision in `arb-strategy`, every safety decision in
+//! the risk gate and executor. Each cycle is driven by injected transports, so
+//! the whole pipeline is testable offline against fixtures.
+
+use crate::{BlockhashSource, BlockhashContext, ExecutionOutcome, Executor};
+use arb_config::{RiskConfig, StrategyConfig};
+use arb_errors::{ArbError, ArbResult};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
+use arb_state::AccountStore;
+use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::{derive_leg_direction, evaluate_loop, ArbLoop, ExternalCosts};
+use arb_tx::{compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints, BASE_FEE_LAMPORTS_PER_SIGNATURE};
+use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
+use solana_pubkey::Pubkey;
+use std::sync::Arc;
+
+/// Fully wired engine over one flash-loan source and one DEX adapter.
+pub struct Engine {
+    pub dex: Arc<dyn DexAdapter>,
+    pub flash: Arc<dyn FlashLoanSource>,
+    pub store: Arc<AccountStore>,
+    pub risk: RiskConfig,
+    pub strategy: StrategyConfig,
+    pub executor: Executor,
+}
+
+/// One engine cycle result, with everything needed for observability.
+#[derive(Debug, Clone)]
+pub struct CycleReport {
+    pub loop_def: ArbLoop,
+    pub outcome: ExecutionOutcome,
+    pub loan_amount: u64,
+    pub net_profit_raw: i128,
+    pub candidates_evaluated: usize,
+    pub candidates_infeasible: usize,
+}
+
+/// Minimum legal flash-loan principal: the kLend minimum origination fee of
+/// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
+const MIN_LOAN_AMOUNT: u64 = 2;
+
+impl Engine {
+    pub fn new(
+        dex: Arc<dyn DexAdapter>,
+        flash: Arc<dyn FlashLoanSource>,
+        store: Arc<AccountStore>,
+        risk: RiskConfig,
+        strategy: StrategyConfig,
+        executor: Executor,
+    ) -> Self {
+        Self {
+            dex,
+            flash,
+            store,
+            risk,
+            strategy,
+            executor,
+        }
+    }
+
+    /// Build the coherent view for one loop: two discovery rounds so the
+    /// bitmap-extension working set converges before quoting.
+    pub fn build_view(&self, loop_def: &ArbLoop, clock: ClockContext) -> ArbResult<SnapshotView> {
+        let bootstrap_keys = [
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            loop_def.pool_a,
+            loop_def.pool_b,
+        ];
+        let bootstrap = self.store.bundle(
+            &bootstrap_keys,
+            clock,
+            self.risk.max_slot_skew,
+            self.risk.max_staleness_slots,
+        )?;
+
+        let mut keys = self.discover_all(loop_def, &bootstrap)?;
+        let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
+
+        keys = self.discover_all(loop_def, &view)?;
+        view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
+        Ok(view)
+    }
+
+    fn discover_all(&self, loop_def: &ArbLoop, bootstrap: &SnapshotView) -> ArbResult<DiscoveredKeys> {
+        let mut merged = DiscoveredKeys {
+            required: self
+                .flash
+                .required_accounts(&loop_def.flash_reserve, bootstrap)?,
+            optional: Vec::new(),
+        };
+
+        for pool in [&loop_def.pool_a, &loop_def.pool_b] {
+            let pair = self.dex.pool_mints(pool, bootstrap)?;
+            let swap_for_y = if pair.x == loop_def.loan_mint {
+                SwapForY::X_TO_Y
+            } else if pair.y == loop_def.loan_mint {
+                SwapForY::Y_TO_X
+            } else {
+                return Err(ArbError::Routing(format!(
+                    "pool {pool}: loan mint {} is not a pool side",
+                    loop_def.loan_mint
+                )));
+            };
+            let discovered = self
+                .dex
+                .discover_account_keys(pool, bootstrap, swap_for_y)?;
+            merged.required.extend(discovered.required);
+            merged.optional.extend(discovered.optional);
+        }
+        merged.required.sort_unstable();
+        merged.required.dedup();
+        merged.optional.sort_unstable();
+        merged.optional.dedup();
+        Ok(merged)
+    }
+
+    fn bundle_with_optionals(
+        &self,
+        keys: &DiscoveredKeys,
+        bootstrap: &SnapshotView,
+        clock: ClockContext,
+    ) -> ArbResult<SnapshotView> {
+        let mut all = keys.required.clone();
+        for key in &keys.optional {
+            if self.store.get(key).is_some() {
+                all.push(*key);
+            }
+        }
+        let _ = bootstrap;
+        self.store.bundle(
+            &all,
+            clock,
+            self.risk.max_slot_skew,
+            self.risk.max_staleness_slots,
+        )
+    }
+
+    /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
+    /// when no profitable size exists (a normal, non-error condition).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_once(
+        &self,
+        loop_def: &ArbLoop,
+        accounts: &FlashArbAccounts,
+        blockhash: &BlockhashContext,
+        block_height: u64,
+    ) -> ArbResult<Option<CycleReport>> {
+        if self.executor.kill_switch.is_engaged() {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
+                "kill switch engaged before cycle".into(),
+            )));
+        }
+
+        let clock = ClockContext {
+            slot: Slot(self.store.head_slot()),
+            epoch: 0,
+            unix_timestamp: 0,
+        };
+        let view = self.build_view(loop_def, clock)?;
+
+        let bounds = SizingBounds {
+            min_loan_amount: MIN_LOAN_AMOUNT,
+            max_loan_amount: self.risk.max_notional_raw,
+        };
+
+        let constraints = TxConstraints {
+            compute_unit_limit: self.risk.compute_unit_limit,
+            compute_unit_price_micro_lamports: self.risk.max_compute_unit_price,
+            max_compute_unit_price: self.risk.max_compute_unit_price,
+            max_message_size: self.risk.max_message_size,
+            max_tip_lamports: self.risk.max_tip_lamports,
+        };
+        let priority_fee = arb_math::mul_div_ceil(
+            u128::from(constraints.compute_unit_price_micro_lamports),
+            u128::from(constraints.compute_unit_limit),
+            1_000_000,
+        )?;
+        let priority_fee = u64::try_from(priority_fee)
+            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?;
+        let costs = ExternalCosts {
+            network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            priority_fee_lamports: priority_fee,
+            tip_lamports: 0,
+            raw_per_lamport: self.strategy.loan_mint_raw_per_lamport,
+        };
+
+        let report = optimize_loan_amount(
+            loop_def,
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            bounds,
+            self.strategy.optimizer_candidates,
+            &costs,
+        )?;
+
+        let plan = report.plan;
+
+        let slippage_num = 10_000u64
+            .checked_sub(self.risk.max_slippage_bps)
+            .ok_or_else(|| {
+                ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(
+                    "max_slippage_bps >= 10000".into(),
+                ))
+            })?;
+        let min_out_a = arb_math::ratio_floor_u64(
+            plan.leg_a.amount_out,
+            slippage_num,
+            10_000,
+        )?;
+        let min_out_b_slippage = arb_math::ratio_floor_u64(
+            plan.leg_b.amount_out,
+            slippage_num,
+            10_000,
+        )?;
+        let min_out_b = min_out_b_slippage.max(plan.total_repayment);
+
+        self.executor.admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+
+        let composed = compose_flash_arb(
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            &plan,
+            accounts,
+            &constraints,
+            None,
+            min_out_a,
+            min_out_b,
+        )?;
+
+        let message = seal_message(
+            &accounts.user,
+            &composed.instructions,
+            &[],
+            blockhash.hash,
+            constraints.max_message_size,
+        )?;
+
+        let outcome = self.executor.execute(
+            &plan,
+            &view,
+            clock.slot.0,
+            &composed,
+            &message,
+            blockhash,
+            block_height,
+            &self.risk,
+        )?;
+
+        Ok(Some(CycleReport {
+            loop_def: loop_def.clone(),
+            outcome,
+            loan_amount: plan.loan_amount,
+            net_profit_raw: plan.net_profit_raw,
+            candidates_evaluated: report.evaluated,
+            candidates_infeasible: report.infeasible,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SimulationReport, Simulator, Submitter};
+    use arb_strategy::risk::KillSwitch;
+    use commons::dlmm::accounts::{BinArray, LbPair};
+    use commons::BinArrayExtension;
+    use klend_interface::state::{Reserve, SplDiscriminate};
+    use solana_sdk::signature::Signature;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
+    const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+    const ORACLE_DISC: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
+    const Q64_64_ONE: u128 = 1u128 << 64;
+    const SLOT: u64 = 200;
+
+    fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> arb_types::AccountSnapshot {
+        arb_types::AccountSnapshot {
+            pubkey: *pubkey,
+            owner: *owner,
+            data: std::sync::Arc::from(data),
+            slot: Slot(SLOT),
+            write_version: arb_types::WriteVersion(1),
+            provider: arb_types::ProviderId::new("fixture"),
+            received_at_ns: arb_types::UnixTimestampNs(0),
+        }
+    }
+
+    fn zeroed<T>() -> T
+    where
+        T: bytemuck::AnyBitPattern,
+    {
+        bytemuck::pod_read_unaligned(&vec![0u8; std::mem::size_of::<T>()])
+    }
+
+    fn classic_mint_bytes() -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[36..44].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        data[44] = 6;
+        data[45] = 1;
+        data
+    }
+
+    fn token_account_bytes(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(&mint.to_bytes());
+        data[32..64].copy_from_slice(&owner.to_bytes());
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data
+    }
+
+    fn oracle_bytes() -> Vec<u8> {
+        let mut data = ORACLE_DISC.to_vec();
+        data.extend_from_slice(&[0u8; 128]);
+        data
+    }
+
+    struct MockBlockhashSource;
+    impl BlockhashSource for MockBlockhashSource {
+        fn latest_blockhash(&self) -> ArbResult<BlockhashContext> {
+            Ok(BlockhashContext {
+                hash: solana_sdk::hash::Hash::new_unique(),
+                last_valid_block_height: 1_000,
+            })
+        }
+        fn block_height(&self) -> ArbResult<u64> {
+            Ok(1)
+        }
+    }
+
+    struct CountingSimulator {
+        units: u64,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Simulator for CountingSimulator {
+        fn simulate(
+            &self,
+            _message: &solana_sdk::message::VersionedMessage,
+        ) -> ArbResult<SimulationReport> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(SimulationReport {
+                units_consumed: self.units,
+                logs: vec![],
+            })
+        }
+    }
+
+    struct CountingSubmitter {
+        calls: Arc<AtomicUsize>,
+    }
+    impl Submitter for CountingSubmitter {
+        fn submit(
+            &self,
+            _message: &solana_sdk::message::VersionedMessage,
+        ) -> ArbResult<Signature> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Signature::from([9u8; 64]))
+        }
+    }
+
+    struct Harness {
+        engine: Engine,
+        loop_def: ArbLoop,
+        accounts: FlashArbAccounts,
+        sim_calls: Arc<AtomicUsize>,
+        submit_calls: Arc<AtomicUsize>,
+    }
+
+    fn build_engine(shadow: bool) -> Harness {
+        let dex: Arc<dyn DexAdapter> = Arc::new(
+            arb_meteora_dlmm::MeteoraDlmmAdapter::mainnet(0).expect("adapter"),
+        );
+        let flash: Arc<dyn FlashLoanSource> =
+            Arc::new(arb_kamino_klend::KaminoKlendAdapter::mainnet(0));
+
+        let loan_mint = Pubkey::new_unique();
+        let mid_mint = Pubkey::new_unique();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let reserve_key = Pubkey::new_unique();
+        let lending_market = Pubkey::new_unique();
+
+        let mut store = AccountStore::new();
+
+        for (pool, price) in [(&pool_a, Q64_64_ONE), (&pool_b, 1u128 << 63)] {
+            let mut lb_pair: LbPair = zeroed();
+            lb_pair.pair_type = 0;
+            lb_pair.active_id = 0;
+            lb_pair.bin_step = 10;
+            lb_pair.status = 0;
+            lb_pair.activation_type = 0;
+            lb_pair.token_x_mint = loan_mint;
+            lb_pair.token_y_mint = mid_mint;
+            lb_pair.reserve_x = Pubkey::new_unique();
+            lb_pair.reserve_y = Pubkey::new_unique();
+            lb_pair.oracle = Pubkey::new_unique();
+            lb_pair.base_key = Pubkey::new_unique();
+            lb_pair.bin_array_bitmap[8] |= 1;
+
+            let mut data = LB_PAIR_DISC.to_vec();
+            data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+            store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: *pool,
+                    owner: dex.program_id(),
+                    data: std::sync::Arc::from(data),
+                    slot: SLOT,
+                    write_version: 1,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply pool");
+
+            let bin_array: Pubkey = commons::derive_bin_array_pda(*pool, 0).0;
+            let mut bin_array_struct: BinArray = zeroed();
+            bin_array_struct.index = 0;
+            bin_array_struct.lb_pair = *pool;
+            let bin = bin_array_struct.get_bin_mut(0).expect("bin 0");
+            bin.amount_x = 1_000_000_000_000;
+            bin.amount_y = 1_000_000_000_000;
+            bin.price = price;
+            let mut bin_data = BIN_ARRAY_DISC.to_vec();
+            bin_data.extend_from_slice(bytemuck::bytes_of(&bin_array_struct));
+            store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: bin_array,
+                    owner: dex.program_id(),
+                    data: std::sync::Arc::from(bin_data),
+                    slot: SLOT,
+                    write_version: 1,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply bin array");
+
+            for (reserve, mint) in [
+                (lb_pair.reserve_x, loan_mint),
+                (lb_pair.reserve_y, mid_mint),
+            ] {
+                store
+                    .apply(arb_ingestion::AccountUpdate {
+                        pubkey: reserve,
+                        owner: spl_token::ID,
+                        data: std::sync::Arc::from(token_account_bytes(
+                            &reserve,
+                            &mint,
+                            10_000_000_000_000,
+                        )),
+                        slot: SLOT,
+                        write_version: 1,
+                        provider: arb_types::ProviderId::new("fixture"),
+                        received_at_ns: arb_types::UnixTimestampNs(0),
+                    })
+                    .expect("apply pool reserve");
+            }
+
+            store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: lb_pair.oracle,
+                    owner: dex.program_id(),
+                    data: std::sync::Arc::from(oracle_bytes()),
+                    slot: SLOT,
+                    write_version: 1,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply oracle");
+        }
+
+        for mint in [loan_mint, mid_mint] {
+            store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: mint,
+                    owner: spl_token::ID,
+                    data: std::sync::Arc::from(classic_mint_bytes()),
+                    slot: SLOT,
+                    write_version: 1,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply mint");
+        }
+
+        let mut reserve: Reserve = zeroed();
+        reserve.last_update.slot = SLOT - 1;
+        reserve.last_update.stale = 0;
+        reserve.lending_market = lending_market;
+        reserve.liquidity.mint_pubkey = loan_mint;
+        reserve.liquidity.supply_vault = Pubkey::new_unique();
+        reserve.liquidity.fee_vault = Pubkey::new_unique();
+        reserve.liquidity.total_available_amount = 1_000_000_000;
+        reserve.liquidity.token_program = spl_token::ID;
+        reserve.config.status = 0;
+        reserve.config.fees.flash_loan_fee_sf = 0;
+
+        let mut reserve_data = Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
+        reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
+        store
+            .apply(arb_ingestion::AccountUpdate {
+                pubkey: reserve_key,
+                owner: flash.program_id(),
+                data: std::sync::Arc::from(reserve_data),
+                slot: SLOT,
+                write_version: 1,
+                provider: arb_types::ProviderId::new("fixture"),
+                received_at_ns: arb_types::UnixTimestampNs(0),
+            })
+            .expect("apply reserve");
+        store
+            .apply(arb_ingestion::AccountUpdate {
+                pubkey: lending_market,
+                owner: flash.program_id(),
+                data: std::sync::Arc::from(vec![0u8; 8 + 256]),
+                slot: SLOT,
+                write_version: 1,
+                provider: arb_types::ProviderId::new("fixture"),
+                received_at_ns: arb_types::UnixTimestampNs(0),
+            })
+            .expect("apply market");
+
+        let store = Arc::new(store);
+
+        let risk = RiskConfig {
+            max_notional_raw: 10_000_000,
+            max_compute_unit_price: 0,
+            ..RiskConfig::default()
+        };
+        let strategy = StrategyConfig {
+            loan_mint_raw_per_lamport: Some((1, 1)),
+            ..StrategyConfig::default()
+        };
+
+        let sim_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let policy = crate::ExecutionPolicy {
+            app_mode: if shadow {
+                arb_config::AppMode::Shadow
+            } else {
+                arb_config::AppMode::Canary
+            },
+            enable_live_submit: true,
+        };
+        let executor = Executor::new(
+            policy,
+            Box::new(CountingSimulator {
+                units: 350_000,
+                calls: Arc::clone(&sim_calls),
+            }),
+            Some(Box::new(CountingSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        );
+
+        let engine = Engine::new(dex, flash, store, risk, strategy, executor);
+
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+
+        Harness {
+            engine,
+            loop_def: ArbLoop {
+                flash_reserve: reserve_key,
+                loan_mint,
+                pool_a,
+                pool_b,
+            },
+            accounts,
+            sim_calls,
+            submit_calls,
+        }
+    }
+
+    #[test]
+    fn shadow_cycle_simulates_without_submitting() {
+        let h = build_engine(true);
+        let bh = MockBlockhashSource;
+        let report = h
+            .engine
+            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .expect("cycle")
+            .expect("profitable fixture");
+
+        assert!(report.net_profit_raw > 0, "net {}", report.net_profit_raw);
+        assert!(report.loan_amount >= 2);
+        match report.outcome {
+            ExecutionOutcome::SimulatedOnly { .. } => {}
+            ExecutionOutcome::Submitted { .. } => panic!("shadow must not submit"),
+        }
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn canary_cycle_submits_after_simulation() {
+        let h = build_engine(false);
+        let bh = MockBlockhashSource;
+        let report = h
+            .engine
+            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .expect("cycle")
+            .expect("profitable fixture");
+
+        match report.outcome {
+            ExecutionOutcome::Submitted { signature, .. } => {
+                assert_eq!(signature, Signature::from([9u8; 64]).to_string());
+            }
+            ExecutionOutcome::SimulatedOnly { .. } => panic!("canary must submit"),
+        }
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn kill_switch_engaged_cycle_rejects_before_io() {
+        let h = build_engine(true);
+        h.engine.executor.kill_switch.engage("test");
+        let bh = MockBlockhashSource;
+        let err = h
+            .engine
+            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("kill switch"), "{err}");
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn missing_pool_state_rejects_before_sizing() {
+        let h = build_engine(true);
+        let bh = MockBlockhashSource;
+        let ghost = ArbLoop {
+            flash_reserve: h.loop_def.flash_reserve,
+            loan_mint: h.loop_def.loan_mint,
+            pool_a: Pubkey::new_unique(),
+            pool_b: h.loop_def.pool_b,
+        };
+        let err = h
+            .engine
+            .run_once(&ghost, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+    }
+}

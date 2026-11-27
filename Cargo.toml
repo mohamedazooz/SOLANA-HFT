@@ -13,6 +13,7 @@ members = [
     "crates/arb-kamino-klend",
     "crates/arb-strategy",
     "crates/arb-tx",
+    "crates/arb-executor",
 ]
 
 [workspace.package]
@@ -33,6 +34,7 @@ arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
 arb-kamino-klend = { path = "crates/arb-kamino-klend" }
 arb-strategy = { path = "crates/arb-strategy" }
 arb-tx = { path = "crates/arb-tx" }
+arb-executor = { path = "crates/arb-executor" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"

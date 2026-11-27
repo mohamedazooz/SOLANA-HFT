@@ -118,6 +118,8 @@ pub struct RiskConfig {
     pub mint_allowlist: Vec<Pubkey>,
     /// Reject quotes whose required bin-array count exceeds the bound.
     pub reject_on_bin_array_bound: bool,
+    /// Maximum slippage tolerated per swap leg, in basis points.
+    pub max_slippage_bps: u64,
 }
 
 impl Default for RiskConfig {
@@ -136,6 +138,7 @@ impl Default for RiskConfig {
             pool_allowlist: Vec::new(),
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
+            max_slippage_bps: 50,
         }
     }
 }
@@ -185,6 +188,10 @@ pub struct StrategyConfig {
     pub cost_asset_mint: Option<Pubkey>,
     /// Candidate search granularity for the optimizer.
     pub optimizer_candidates: usize,
+    /// Fixed valuation of one lamport in loan-mint raw units (num / den).
+    /// Required (non-null) whenever lamport costs are paid at all; the engine
+    /// rejects cycles with lamport costs and no valuation.
+    pub loan_mint_raw_per_lamport: Option<(u64, u64)>,
 }
 
 impl Default for StrategyConfig {
@@ -192,6 +199,7 @@ impl Default for StrategyConfig {
         Self {
             cost_asset_mint: None,
             optimizer_candidates: 64,
+            loan_mint_raw_per_lamport: None,
         }
     }
 }

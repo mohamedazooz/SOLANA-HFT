@@ -13,7 +13,7 @@
 //!   digest drift between quote-time and build-time state is a hard error.
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
-use arb_protocol_interface::{DexAdapter, ProtocolQuote};
+use arb_protocol_interface::{DiscoveredKeys, DexAdapter, ProtocolQuote};
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
 };
@@ -335,6 +335,45 @@ impl DexAdapter for MeteoraDlmmAdapter {
             x: lb_pair.token_x_mint,
             y: lb_pair.token_y_mint,
         })
+    }
+
+    fn discover_account_keys(
+        &self,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<DiscoveredKeys> {
+        let lb_pair = self.decode_lb_pair(bootstrap.require(pool)?)?;
+        let (bitmap_ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+        let bitmap_ext = bootstrap
+            .get(&bitmap_ext_key)
+            .map(|s| self.decode_bitmap_extension(s))
+            .transpose()?;
+
+        let bin_array_keys = self.required_bin_array_keys(
+            pool,
+            &lb_pair,
+            bitmap_ext.as_ref(),
+            swap_for_y,
+        )?;
+
+        let mut required = vec![
+            *pool,
+            lb_pair.token_x_mint,
+            lb_pair.token_y_mint,
+            lb_pair.reserve_x,
+            lb_pair.reserve_y,
+            lb_pair.oracle,
+        ];
+        let mut optional = Vec::new();
+        if bitmap_ext.is_some() {
+            required.push(bitmap_ext_key);
+        } else {
+            optional.push(bitmap_ext_key);
+        }
+        required.extend_from_slice(&bin_array_keys);
+
+        Ok(DiscoveredKeys { required, optional })
     }
 
     fn quote_exact_in(
