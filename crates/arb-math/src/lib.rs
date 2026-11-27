@@ -5,7 +5,7 @@
 //! - 256-bit intermediates for u64/u128 cross products.
 //! - Fixed-point scale factor SF60 = 2^60, matching Kamino KLend `Fraction` (U68F60).
 
-use arb_errors::{ArbError, MathError};
+use arb_errors::MathError;
 
 pub type MathResult<T> = Result<T, MathError>;
 
@@ -44,7 +44,6 @@ fn div_256_by_128(hi: u128, lo: u128, d: u128) -> MathResult<(u128, u128)> {
         return Err(MathError::MulOverflow);
     }
     let mut rem: u128 = hi;
-    let mut quotient: u128 = 0;
     let mut result: u128 = 0;
     for i in (0..128).rev() {
         rem = (rem << 1) | ((lo >> i) & 1);
@@ -52,7 +51,6 @@ fn div_256_by_128(hi: u128, lo: u128, d: u128) -> MathResult<(u128, u128)> {
             rem -= d;
             result |= 1 << i;
         }
-        let _ = quotient;
     }
     Ok((result, rem))
 }
@@ -240,7 +238,6 @@ mod tests {
         assert_eq!(referral_share_floor(100, 0), 0);
     }
     use proptest::prelude::*;
-    use proptest::proptest;
 
     proptest::proptest! {
         #[test]

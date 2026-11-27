@@ -1,6 +1,6 @@
 //! Configuration parsing, validation and safety gates.
 
-use arb_errors::{ArbError, ArbResult, ConfigError};
+use arb_errors::{ArbResult, ConfigError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use solana_pubkey::Pubkey;
 use std::path::Path;
@@ -434,6 +434,7 @@ pub fn load_file(path: &Path) -> ArbResult<Config> {
 
 #[cfg(test)]
 mod tests {
+    use arb_errors::ArbError;
     use super::*;
     use std::str::FromStr;
 

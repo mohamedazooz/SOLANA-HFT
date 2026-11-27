@@ -1,0 +1,27 @@
+[package]
+name = "arb-meteora-dlmm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meteora DLMM (lb_clmm) adapter: state decoding, parity quotes via official commons, swap instruction building"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-protocol-interface = { workspace = true }
+commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+anchor-lang = "0.31"
+solana-sdk = { workspace = true }
+spl-token = { workspace = true }
+spl-token-2022 = { workspace = true }
+anyhow = "1"
+# Enables the additive `openssl-vendored` feature so the unconditional openssl
+# dependency of solana-secp256r1-program builds without a system libssl.
+solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
+
+[dev-dependencies]
+solana-sdk = { workspace = true }
+bytemuck = { workspace = true }

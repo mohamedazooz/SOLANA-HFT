@@ -8,6 +8,8 @@ members = [
     "crates/arb-provider",
     "crates/arb-ingestion",
     "crates/arb-state",
+    "crates/arb-protocol-interface",
+    "crates/arb-meteora-dlmm",
 ]
 
 [workspace.package]
@@ -23,10 +25,14 @@ arb-config = { path = "crates/arb-config" }
 arb-provider = { path = "crates/arb-provider" }
 arb-ingestion = { path = "crates/arb-ingestion" }
 arb-state = { path = "crates/arb-state" }
+arb-protocol-interface = { path = "crates/arb-protocol-interface" }
+arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
 solana-instruction = "2.1"
+spl-token = "7"
+spl-token-2022 = "6"
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

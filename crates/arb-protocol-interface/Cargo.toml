@@ -1,0 +1,16 @@
+[package]
+name = "arb-protocol-interface"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Protocol-agnostic DexAdapter trait and quote types for the Solana HFT arbitrage engine"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+
+[dev-dependencies]
+solana-sdk = { workspace = true }

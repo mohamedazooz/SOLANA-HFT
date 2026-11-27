@@ -11,4 +11,3 @@ arb-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 solana-pubkey = { workspace = true }
-bs58 = { workspace = true }
