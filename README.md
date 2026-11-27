@@ -1,2 +1,29 @@
-# SOLANA-HFT
-Solana arb
+# Meteora DLMM Atomic Arbitrage — Rust Blueprint
+
+Documentation-first blueprint for a two-pool Meteora DLMM arbitrage cycle funded by a Kamino KLend flash loan.
+
+**Scope:** Borrow token A → Meteora pool 1 swaps A→B → Meteora pool 2 swaps B→A → repay A, all in one Solana transaction, subject to the exact current Kamino instruction rules.
+
+This package is an engineering specification, not production-ready trading software and not a profitability guarantee.
+
+## Read in this order
+1. `AGENTS.md`
+2. `docs/00-project-overview-ar.md`
+3. `docs/01-architecture.md`
+4. `docs/02-workspace-and-crate-ownership.md`
+5. `docs/meteora/00-index.md`
+6. `docs/kamino/00-index.md`
+7. `docs/agents/multi-agent-plan.md`
+8. `docs/roadmap/phase-plan.md`
+
+## Non-negotiable principles
+- Raw integer token units only in financial paths; no floating point.
+- DLMM quotes must traverse bins and apply current fee/token semantics.
+- One ingestion/state layer; protocol adapters do not open RPC or WebSocket connections.
+- No stale-state fallback, guessed account metas, hard-coded dynamic fees, or silent Token-2022 assumptions.
+- Every quote carries slot/provenance, traversed bins, required accounts and fee breakdown.
+- Simulate the final compiled transaction; a quote simulation is not a guarantee of landing.
+- Live signing/submission remains disabled until every production gate passes.
+
+## Important protocol caveat
+Meteora's public developer documentation describes the DLMM account model and SDK integrations, but the on-chain program source is not publicly open-sourced in the developer guide. Pin and verify the deployed program ID, IDL and SDK commit. Do not assume off-chain Rust helpers are suitable for on-chain CPI.

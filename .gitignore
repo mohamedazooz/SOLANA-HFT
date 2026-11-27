@@ -1,0 +1,7 @@
+/target/
+**/*.rs.bk
+.env
+.env.*
+!.env.example
+*.keypair.json
+.agent/
