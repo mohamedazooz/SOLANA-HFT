@@ -1,0 +1,781 @@
+//! End-to-end fixture tests: synthetic kLend reserve + two synthetic DLMM
+//! pools sharing a loan/mid mint pair, wired through the real adapters to
+//! verify composition, profit math, risk gating, and bounded sizing.
+
+use arb_config::RiskConfig;
+use arb_errors::ArbError;
+use arb_kamino_klend::KaminoKlendAdapter;
+use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_protocol_interface::DexAdapter;
+use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::risk::{KillSwitch, RiskGate};
+use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
+use arb_types::{
+    AccountSnapshot, ClockContext, FeeComponent, ProviderId, Slot, SnapshotView, SwapForY,
+    UnixTimestampNs, WriteVersion,
+};
+use commons::dlmm::accounts::{BinArray, LbPair};
+use commons::BinArrayExtension;
+use klend_interface::state::{Reserve, SplDiscriminate};
+use solana_pubkey::Pubkey;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
+const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+const ORACLE_DISC: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
+
+const Q64_64_ONE: u128 = 1u128 << 64;
+const SLOT: u64 = 200;
+const BIN_LIQUIDITY: u64 = 1_000_000_000_000;
+const RESERVE_AVAILABLE: u64 = 1_000_000_000;
+
+fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> AccountSnapshot {
+    AccountSnapshot {
+        pubkey: *pubkey,
+        owner: *owner,
+        data: Arc::from(data),
+        slot: Slot(SLOT),
+        write_version: WriteVersion(1),
+        provider: ProviderId::new("fixture"),
+        received_at_ns: UnixTimestampNs(0),
+    }
+}
+
+fn zeroed<T>() -> T
+where
+    T: bytemuck::AnyBitPattern,
+{
+    bytemuck::pod_read_unaligned(&vec![0u8; std::mem::size_of::<T>()])
+}
+
+fn classic_mint_bytes() -> Vec<u8> {
+    let mut data = vec![0u8; 82];
+    data[36..44].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+    data[44] = 6;
+    data[45] = 1;
+    data
+}
+
+fn token_account_bytes(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(&mint.to_bytes());
+    data[32..64].copy_from_slice(&owner.to_bytes());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data
+}
+
+fn oracle_bytes() -> Vec<u8> {
+    let mut data = ORACLE_DISC.to_vec();
+    data.extend_from_slice(&[0u8; 128]);
+    data
+}
+
+struct PoolFixture {
+    lb_pair_data: Vec<u8>,
+    reserve_x: Pubkey,
+    reserve_y: Pubkey,
+    oracle: Pubkey,
+    bin_array: Pubkey,
+    bin_array_data: Vec<u8>,
+}
+
+fn build_pool_fixture(
+    pool: &Pubkey,
+    mint_x: &Pubkey,
+    mint_y: &Pubkey,
+    active_bin_price: u128,
+) -> PoolFixture {
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = *mint_x;
+    lb_pair.token_y_mint = *mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let bin_array: Pubkey = commons::derive_bin_array_pda(*pool, 0).0;
+    let mut bin_array_struct: BinArray = zeroed();
+    bin_array_struct.index = 0;
+    bin_array_struct.lb_pair = *pool;
+    let bin = bin_array_struct.get_bin_mut(0).expect("bin 0 in array");
+    bin.amount_x = BIN_LIQUIDITY;
+    bin.amount_y = BIN_LIQUIDITY;
+    bin.price = active_bin_price;
+
+    let mut bin_array_data = BIN_ARRAY_DISC.to_vec();
+    bin_array_data.extend_from_slice(bytemuck::bytes_of(&bin_array_struct));
+
+    PoolFixture {
+        lb_pair_data,
+        reserve_x: lb_pair.reserve_x,
+        reserve_y: lb_pair.reserve_y,
+        oracle: lb_pair.oracle,
+        bin_array,
+        bin_array_data,
+    }
+}
+
+fn push_snaps(view: &SnapshotView, snaps: Vec<AccountSnapshot>) -> SnapshotView {
+    let clock = view.clock;
+    let mut entries: HashMap<Pubkey, AccountSnapshot> = view
+        .keys()
+        .filter_map(|k| view.get(k).map(|s| (*k, s.clone())))
+        .collect();
+    for s in snaps {
+        entries.insert(s.pubkey, s);
+    }
+    SnapshotView::new(clock, entries)
+}
+
+struct StrategyFixture {
+    dex: MeteoraDlmmAdapter,
+    flash: KaminoKlendAdapter,
+    loan_mint: Pubkey,
+    mid_mint: Pubkey,
+    reserve_key: Pubkey,
+    pool_a: Pubkey,
+    pool_b: Pubkey,
+    view: SnapshotView,
+}
+
+/// `pool_b_price`: Q64.64 price of the pool-B active bin. `2^64` = 1:1,
+/// `2^65` = one mid buys two loan units (profitable loop).
+fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> StrategyFixture {
+    let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let flash = KaminoKlendAdapter::mainnet(0);
+
+    let loan_mint = Pubkey::new_unique();
+    let mid_mint = Pubkey::new_unique();
+
+    let pool_a = Pubkey::new_unique();
+    let pool_b = Pubkey::new_unique();
+    let pool_a_fix = build_pool_fixture(&pool_a, &loan_mint, &mid_mint, Q64_64_ONE);
+    let pool_b_fix = build_pool_fixture(&pool_b, &loan_mint, &mid_mint, pool_b_price);
+
+    let reserve_key = Pubkey::new_unique();
+    let lending_market = Pubkey::new_unique();
+
+    let mut reserve: Reserve = zeroed();
+    reserve.last_update.slot = SLOT - 1;
+    reserve.last_update.stale = 0;
+    reserve.lending_market = lending_market;
+    reserve.liquidity.mint_pubkey = loan_mint;
+    reserve.liquidity.supply_vault = Pubkey::new_unique();
+    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
+    reserve.liquidity.token_program = spl_token::ID;
+    reserve.config.status = 0;
+    reserve.config.fees.flash_loan_fee_sf = match flash_loan_fee {
+        None => u64::MAX,
+        Some(None) => 0,
+        Some(Some(bits)) => bits as u64,
+    };
+
+    let mut reserve_data = Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
+    reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
+
+    let pool_reserve_amount = BIN_LIQUIDITY * 10;
+    let snaps = vec![
+        snap(&pool_a, &dex.program_id(), pool_a_fix.lb_pair_data),
+        snap(&pool_a_fix.bin_array, &dex.program_id(), pool_a_fix.bin_array_data),
+        snap(&pool_b, &dex.program_id(), pool_b_fix.lb_pair_data),
+        snap(&pool_b_fix.bin_array, &dex.program_id(), pool_b_fix.bin_array_data),
+        snap(
+            &pool_a_fix.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(&pool_a_fix.reserve_x, &loan_mint, pool_reserve_amount),
+        ),
+        snap(
+            &pool_a_fix.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(&pool_a_fix.reserve_y, &mid_mint, pool_reserve_amount),
+        ),
+        snap(
+            &pool_b_fix.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(&pool_b_fix.reserve_x, &loan_mint, pool_reserve_amount),
+        ),
+        snap(
+            &pool_b_fix.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(&pool_b_fix.reserve_y, &mid_mint, pool_reserve_amount),
+        ),
+        snap(&pool_a_fix.oracle, &dex.program_id(), oracle_bytes()),
+        snap(&pool_b_fix.oracle, &dex.program_id(), oracle_bytes()),
+        snap(&loan_mint, &spl_token::ID, classic_mint_bytes()),
+        snap(&mid_mint, &spl_token::ID, classic_mint_bytes()),
+        snap(
+            &reserve.liquidity.supply_vault,
+            &spl_token::ID,
+            token_account_bytes(&reserve.liquidity.supply_vault, &loan_mint, RESERVE_AVAILABLE),
+        ),
+        snap(&reserve_key, &flash.program_id(), reserve_data),
+        snap(&lending_market, &flash.program_id(), vec![0u8; 8 + 256]),
+    ];
+
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(SLOT),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        },
+        snaps.into_iter().map(|s| (s.pubkey, s)).collect(),
+    );
+
+    StrategyFixture {
+        dex,
+        flash,
+        loan_mint,
+        mid_mint,
+        reserve_key,
+        pool_a,
+        pool_b,
+        view,
+    }
+}
+
+fn gate_cfg() -> RiskConfig {
+    RiskConfig {
+        max_notional_raw: 100_000_000,
+        ..RiskConfig::default()
+    }
+}
+
+fn zero_costs() -> ExternalCosts {
+    ExternalCosts {
+        network_fee_lamports: 0,
+        priority_fee_lamports: 0,
+        tip_lamports: 0,
+        raw_per_lamport: None,
+    }
+}
+
+fn loop_of(f: &StrategyFixture) -> ArbLoop {
+    ArbLoop {
+        flash_reserve: f.reserve_key,
+        loan_mint: f.loan_mint,
+        pool_a: f.pool_a,
+        pool_b: f.pool_b,
+    }
+}
+
+#[test]
+fn profitable_loop_net_equals_gross_minus_costs() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    assert_eq!(plan.loan_amount, 1_000_000);
+    assert_eq!(plan.total_repayment, 1_000_000);
+    assert_eq!(plan.gross_profit_raw, 1_000_000);
+    assert_eq!(plan.net_profit_raw, 1_000_000);
+    assert_eq!(plan.leg_a_direction.swap_for_y, SwapForY::X_TO_Y);
+    assert_eq!(plan.leg_b_direction.swap_for_y, SwapForY::Y_TO_X);
+    assert_eq!(plan.provenance.provider.to_string(), "strategy-composition");
+    assert_eq!(plan.provenance.slot, Slot(SLOT));
+}
+
+#[test]
+fn kamino_fee_is_counted_once_in_net() {
+    let f = build_fixture(1u128 << 63, Some(Some(1u128 << 59)));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    assert_eq!(plan.total_repayment, 1_500_000);
+    assert_eq!(plan.gross_profit_raw, 2_000_000 - 1_500_000);
+    let fee = plan
+        .fee_ledger
+        .entries()
+        .iter()
+        .find(|e| e.component == FeeComponent::KaminoOriginationFee)
+        .expect("origination fee entry");
+    assert_eq!(fee.raw, 500_000);
+    assert_eq!(fee.mint, f.loan_mint);
+}
+
+#[test]
+fn lamport_costs_convert_conservatively_ceil() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let costs = ExternalCosts {
+        network_fee_lamports: 5_000,
+        priority_fee_lamports: 5_000,
+        tip_lamports: 5_000,
+        raw_per_lamport: Some((3, 7)),
+    };
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &costs,
+    )
+    .expect("plan");
+
+    assert_eq!(plan.cost_lamports, 15_000);
+    assert_eq!(
+        plan.net_profit_raw,
+        1_000_000 - i128::try_from(arb_math::mul_div_ceil(15_000, 3, 7).unwrap()).unwrap()
+    );
+    assert_eq!(plan.gross_profit_raw, 1_000_000);
+}
+
+#[test]
+fn unvaluable_costs_reject_never_omit() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let costs = ExternalCosts {
+        network_fee_lamports: 0,
+        priority_fee_lamports: 5_000,
+        tip_lamports: 0,
+        raw_per_lamport: None,
+    };
+    let err = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &costs,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cannot be valued"), "{err}");
+}
+
+#[test]
+fn disconnected_mid_mint_is_a_routing_error() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let mint_z = Pubkey::new_unique();
+    let mint_w = Pubkey::new_unique();
+    let pool_c = Pubkey::new_unique();
+    let fix = build_pool_fixture(&pool_c, &mint_z, &mint_w, Q64_64_ONE);
+    let view = push_snaps(
+        &f.view,
+        vec![
+            snap(&pool_c, &f.dex.program_id(), fix.lb_pair_data),
+            snap(&fix.bin_array, &f.dex.program_id(), fix.bin_array_data),
+            snap(&fix.reserve_x, &spl_token::ID, token_account_bytes(&fix.reserve_x, &mint_z, BIN_LIQUIDITY)),
+            snap(&fix.reserve_y, &spl_token::ID, token_account_bytes(&fix.reserve_y, &mint_w, BIN_LIQUIDITY)),
+            snap(&fix.oracle, &f.dex.program_id(), oracle_bytes()),
+            snap(&mint_z, &spl_token::ID, classic_mint_bytes()),
+            snap(&mint_w, &spl_token::ID, classic_mint_bytes()),
+        ],
+    );
+    let broken = ArbLoop {
+        flash_reserve: f.reserve_key,
+        loan_mint: f.loan_mint,
+        pool_a: f.pool_a,
+        pool_b: pool_c,
+    };
+    let err = evaluate_loop(&broken, &f.flash, &f.dex, &view, 1_000, &zero_costs())
+        .unwrap_err();
+    assert!(err.to_string().contains("not in pool"), "{err}");
+}
+
+#[test]
+fn zero_liquidity_leg_rejects_explicitly() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let err = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        RESERVE_AVAILABLE + 1,
+        &zero_costs(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("insufficient reserve liquidity"), "{err}");
+}
+
+#[test]
+fn risk_gate_admits_profitable_plan() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = gate_cfg();
+    let ks = KillSwitch::new();
+    let gate = RiskGate::new(&cfg, &ks);
+    gate.admit(&plan, &f.view, SLOT).expect("admitted");
+}
+
+#[test]
+fn risk_gate_rejects_below_threshold() {
+    let f = build_fixture(Q64_64_ONE, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+    assert_eq!(plan.net_profit_raw, 0);
+
+    let cfg = gate_cfg();
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::NetProfitBelowThreshold { .. })
+    ));
+}
+
+#[test]
+fn risk_gate_rejects_stale_head() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = gate_cfg();
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT + 3)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::StaleState { .. })
+    ));
+}
+
+#[test]
+fn risk_gate_kill_switch_blocks_everything() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = gate_cfg();
+    let ks = KillSwitch::new();
+    ks.engage("test");
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::KillSwitch(_))
+    ));
+}
+
+#[test]
+fn risk_gate_enforces_pool_allowlist() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = RiskConfig {
+        pool_allowlist: vec![f.pool_a],
+        ..gate_cfg()
+    };
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::PoolNotAllowed(_))
+    ));
+}
+
+#[test]
+fn risk_gate_enforces_mint_allowlist_including_mid() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = RiskConfig {
+        mint_allowlist: vec![f.loan_mint],
+        ..gate_cfg()
+    };
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::MintNotAllowed(_))
+    ));
+
+    let cfg_full = RiskConfig {
+        mint_allowlist: vec![f.loan_mint, f.mid_mint],
+        ..gate_cfg()
+    };
+    RiskGate::new(&cfg_full, &KillSwitch::new())
+        .admit(&plan, &f.view, SLOT)
+        .expect("both mints allowlisted");
+}
+
+#[test]
+fn risk_gate_enforces_notional_cap() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("plan");
+
+    let cfg = RiskConfig {
+        max_notional_raw: 999_999,
+        ..gate_cfg()
+    };
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::NotionalCap { .. })
+    ));
+}
+
+#[test]
+fn risk_gate_enforces_priority_fee_cap() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let costs = ExternalCosts {
+        network_fee_lamports: 0,
+        priority_fee_lamports: 5_000,
+        tip_lamports: 0,
+        raw_per_lamport: Some((1, 1)),
+    };
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &costs,
+    )
+    .expect("plan");
+
+    let cfg = RiskConfig {
+        max_priority_fee_lamports: 4_999,
+        ..gate_cfg()
+    };
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap { .. })
+    ));
+}
+
+#[test]
+fn optimizer_prefers_the_profitable_pool_pair() {
+    let profitable = build_fixture(1u128 << 63, Some(None));
+    let flat = build_fixture(Q64_64_ONE, Some(None));
+
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_000_000,
+    };
+
+    let good = optimize_loan_amount(
+        &loop_of(&profitable),
+        &profitable.flash,
+        &profitable.dex,
+        &profitable.view,
+        bounds,
+        16,
+        &zero_costs(),
+    )
+    .expect("sizing succeeds");
+    let bad = optimize_loan_amount(
+        &loop_of(&flat),
+        &flat.flash,
+        &flat.dex,
+        &flat.view,
+        bounds,
+        16,
+        &zero_costs(),
+    )
+    .expect("sizing succeeds");
+
+    assert_eq!(bad.plan.net_profit_raw, 0);
+    assert!(good.plan.net_profit_raw > bad.plan.net_profit_raw);
+    assert_eq!(good.plan.net_profit_raw, i128::from(good.plan.loan_amount));
+    assert!(good.evaluated <= 16);
+    assert!(good.plan.loan_amount >= bounds.min_loan_amount);
+    assert!(good.plan.loan_amount <= bounds.max_loan_amount);
+}
+
+#[test]
+fn optimizer_finds_better_size_than_the_minimum() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let costs = ExternalCosts {
+        network_fee_lamports: 5_000,
+        priority_fee_lamports: 0,
+        tip_lamports: 0,
+        raw_per_lamport: Some((1, 1_000)),
+    };
+    let report = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 1_000,
+            max_loan_amount: 1_000_000,
+        },
+        32,
+        &costs,
+    )
+    .expect("sizing succeeds");
+
+    let min_plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000,
+        &costs,
+    )
+    .expect("min-size plan");
+    assert!(
+        report.plan.net_profit_raw >= min_plan.net_profit_raw,
+        "optimizer {} must not be worse than min-size {}",
+        report.plan.net_profit_raw,
+        min_plan.net_profit_raw
+    );
+    assert_eq!(report.skipped_by_budget, 0);
+}
+
+#[test]
+fn optimizer_reports_infeasible_domain_explicitly() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let err = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: RESERVE_AVAILABLE + 1,
+            max_loan_amount: RESERVE_AVAILABLE + 10,
+        },
+        8,
+        &zero_costs(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no feasible loan amount"), "{err}");
+}
+
+#[test]
+fn optimizer_respects_budget_and_counts_skips() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let report = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 1_000,
+            max_loan_amount: 1_000_000,
+        },
+        1,
+        &zero_costs(),
+    )
+    .expect("sizing succeeds");
+
+    assert_eq!(report.total_candidates, 2);
+    assert_eq!(report.evaluated, 1);
+    assert_eq!(report.skipped_by_budget, 1);
+}
+
+#[test]
+fn optimizer_rejects_invalid_bounds() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let err = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 0,
+            max_loan_amount: 10,
+        },
+        8,
+        &zero_costs(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("min_loan_amount"), "{err}");
+
+    let err = optimize_loan_amount(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 10,
+            max_loan_amount: 5,
+        },
+        8,
+        &zero_costs(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("max 5 < min 10"), "{err}");
+}

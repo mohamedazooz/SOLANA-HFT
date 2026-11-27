@@ -1,0 +1,314 @@
+//! Composition and exact profit evaluation of a two-pool DLMM flash-loan
+//! arbitrage loop (docs/04).
+//!
+//! Pipeline: borrow `A` of mint X from kLend -> swap X->Y on pool 1 -> swap
+//! Y->X on pool 2 -> repay `A + origination_fee`.
+//!
+//! `net_X = final_X - principal_X - kamino_fee_X - converted_lamport_costs_X`.
+//! Every cost is counted exactly once; a cost that cannot be valued is a
+//! rejection, never an omission. All arithmetic is integer with checked
+//! intermediates; no floating point in decisions.
+
+use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
+use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
+use arb_types::{
+    now_unix_ns, FeeComponent, FeeLedger, QuoteProvenance, SnapshotView, SwapForY, UnixTimestampNs,
+};
+use solana_pubkey::Pubkey;
+
+pub mod optimizer;
+pub mod risk;
+
+/// External per-transaction costs the executor intends to pay. Each component
+/// is recorded in the plan's fee ledger exactly once and converted
+/// conservatively (ceiling) into loan-mint units before being subtracted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalCosts {
+    /// Base transaction fee (lamports).
+    pub network_fee_lamports: u64,
+    /// Compute-budget priority fee (lamports).
+    pub priority_fee_lamports: u64,
+    /// Validator/Jito tip (lamports).
+    pub tip_lamports: u64,
+    /// Valuation of one lamport in loan-mint raw units as `num / den`.
+    /// `None` is only acceptable when all lamport costs are zero.
+    pub raw_per_lamport: Option<(u64, u64)>,
+}
+
+impl ExternalCosts {
+    /// Total lamports paid, checked.
+    pub fn total_lamports(&self) -> Result<u64, arb_errors::MathError> {
+        arb_math::checked_add(
+            arb_math::checked_add(self.network_fee_lamports, self.priority_fee_lamports)?,
+            self.tip_lamports,
+        )
+    }
+}
+
+/// Topology of one candidate arbitrage loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArbLoop {
+    /// kLend reserve providing the flash loan.
+    pub flash_reserve: Pubkey,
+    /// Loan asset mint (must equal the reserve's liquidity mint).
+    pub loan_mint: Pubkey,
+    /// First DLMM pool: loan_mint -> mid_mint.
+    pub pool_a: Pubkey,
+    /// Second DLMM pool: mid_mint -> loan_mint.
+    pub pool_b: Pubkey,
+}
+
+/// Direction of one pool leg, derived from pool mints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegDirection {
+    pub swap_for_y: SwapForY,
+    pub input_mint: Pubkey,
+    pub output_mint: Pubkey,
+}
+
+/// Full evaluation of one loop at one loan size, with all costs accounted.
+#[derive(Debug, Clone)]
+pub struct ArbPlan {
+    pub loop_def: ArbLoop,
+    pub loan_amount: u64,
+    pub flash_terms: FlashLoanTerms,
+    pub leg_a: ProtocolQuote,
+    pub leg_b: ProtocolQuote,
+    pub leg_a_direction: LegDirection,
+    pub leg_b_direction: LegDirection,
+    /// Repayment required in raw loan-mint units (principal + origination fee).
+    pub total_repayment: u64,
+    /// External lamport costs counted into net profit (network + priority + tip).
+    pub cost_lamports: u64,
+    /// `final_X - total_repayment` (>= 0 for a feasible loop).
+    pub gross_profit_raw: i128,
+    /// Conservative net profit in raw loan-mint units after lamport costs.
+    pub net_profit_raw: i128,
+    /// Dex-fee ledger for observability (protocol quote values, both legs).
+    pub fee_ledger: FeeLedger,
+    /// Combined provenance of the state used for all quotes.
+    pub provenance: QuoteProvenance,
+}
+
+/// Derive a leg direction from pool mints. The leg must consume `input_mint`;
+/// when `expected_output_mint` is `Some`, the pool must produce exactly that
+/// mint (used for the closing leg); anything else is a topology error.
+pub fn derive_leg_direction(
+    dex: &dyn DexAdapter,
+    pool: &Pubkey,
+    view: &SnapshotView,
+    input_mint: &Pubkey,
+    expected_output_mint: Option<&Pubkey>,
+) -> ArbResult<LegDirection> {
+    let pair = dex.pool_mints(pool, view)?;
+    let swap_for_y = if pair.x == *input_mint {
+        if let Some(expected) = expected_output_mint {
+            if pair.y != *expected {
+                return Err(ArbError::Routing(format!(
+                    "pool {pool}: mints ({}, {}) do not connect {} -> {}",
+                    pair.x, pair.y, input_mint, expected
+                )));
+            }
+        }
+        SwapForY::X_TO_Y
+    } else if pair.y == *input_mint {
+        if let Some(expected) = expected_output_mint {
+            if pair.x != *expected {
+                return Err(ArbError::Routing(format!(
+                    "pool {pool}: mints ({}, {}) do not connect {} -> {}",
+                    pair.x, pair.y, input_mint, expected
+                )));
+            }
+        }
+        SwapForY::Y_TO_X
+    } else {
+        return Err(ArbError::Routing(format!(
+            "pool {pool}: input mint {input_mint} not in pool"
+        )));
+    };
+    let output_mint = if swap_for_y.0 { pair.y } else { pair.x };
+    Ok(LegDirection {
+        swap_for_y,
+        input_mint: *input_mint,
+        output_mint,
+    })
+}
+
+/// Convert lamport costs into loan-asset units, conservatively rounding up.
+/// `raw_per_lamport = num / den` expressed as a fraction of loan-mint raw
+/// units per lamport. Rejects when costs exist but no valuation is available.
+pub fn convert_costs_conservative(
+    cost_lamports: u64,
+    loan_mint: &Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> ArbResult<u128> {
+    if cost_lamports == 0 {
+        return Ok(0);
+    }
+    match raw_per_lamport {
+        Some((num, den)) if num > 0 && den > 0 => {
+            arb_math::mul_div_ceil(u128::from(cost_lamports), u128::from(num), u128::from(den))
+                .map_err(ArbError::from)
+        }
+        _ => Err(ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
+            "lamport cost {cost_lamports} cannot be valued in {loan_mint}: no price provided"
+        )))),
+    }
+}
+
+/// Evaluate the full loop at `loan_amount` on a coherent view.
+/// `costs` are the external per-transaction costs (network + priority + tip)
+/// the executor intends to pay; each component is recorded in the plan's fee
+/// ledger and converted into loan-mint units conservatively (ceiling).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_loop(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<ArbPlan> {
+    if loan_amount == 0 {
+        return Err(ArbError::Protocol("loan amount is zero".into()));
+    }
+
+    let flash_terms = flash_source.flash_loan_terms(&loop_def.flash_reserve, view, loan_amount)?;
+    if flash_terms.mint != loop_def.loan_mint {
+        return Err(ArbError::Routing(format!(
+            "reserve liquidity mint {} does not match loop loan mint {}",
+            flash_terms.mint, loop_def.loan_mint
+        )));
+    }
+
+    let dir_a = derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)?;
+
+    // The mid mint must differ from the loan mint; otherwise the loop is a
+    // self-swap and cannot create profit.
+    if dir_a.output_mint == loop_def.loan_mint {
+        return Err(ArbError::Routing(
+            "leg A output equals the loan mint; loop is degenerate".into(),
+        ));
+    }
+
+    let leg_a = dex.quote_exact_in(&loop_def.pool_a, view, loan_amount, dir_a.swap_for_y)?;
+    if leg_a.amount_out == 0 {
+        return Err(ArbError::Routing(
+            "leg A produces zero output; pool has no liquidity in range".into(),
+        ));
+    }
+
+    let dir_b = derive_leg_direction(
+        dex,
+        &loop_def.pool_b,
+        view,
+        &dir_a.output_mint,
+        Some(&loop_def.loan_mint),
+    )?;
+    let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
+
+    let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
+    let cost_lamports = costs.total_lamports()?;
+    let gross = i128::from(leg_b.amount_out) - i128::from(total_repayment);
+    let cost_in_loan_units = convert_costs_conservative(
+        cost_lamports,
+        &loop_def.loan_mint,
+        costs.raw_per_lamport,
+    )?;
+    let net = gross - i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
+
+    let mut fee_ledger = FeeLedger::new();
+    fee_ledger.add(
+        FeeComponent::DexFee,
+        leg_a.fee,
+        dir_a.input_mint,
+    );
+    fee_ledger.add(
+        FeeComponent::DexFee,
+        leg_b.fee,
+        dir_b.input_mint,
+    );
+    fee_ledger.add(
+        FeeComponent::DexProtocolFee,
+        leg_a.protocol_fee,
+        dir_a.input_mint,
+    );
+    fee_ledger.add(
+        FeeComponent::DexProtocolFee,
+        leg_b.protocol_fee,
+        dir_b.input_mint,
+    );
+    fee_ledger.add(
+        FeeComponent::KaminoOriginationFee,
+        flash_terms.origination_fee,
+        loop_def.loan_mint,
+    );
+    if costs.network_fee_lamports > 0 {
+        fee_ledger.add(
+            FeeComponent::NetworkFeeLamports,
+            costs.network_fee_lamports,
+            Pubkey::default(),
+        );
+    }
+    if costs.priority_fee_lamports > 0 {
+        fee_ledger.add(
+            FeeComponent::PriorityFeeLamports,
+            costs.priority_fee_lamports,
+            Pubkey::default(),
+        );
+    }
+    if costs.tip_lamports > 0 {
+        fee_ledger.add(
+            FeeComponent::JitoTipLamports,
+            costs.tip_lamports,
+            Pubkey::default(),
+        );
+    }
+
+    let provenance = combined_provenance(
+        &view.clock,
+        UnixTimestampNs(now_unix_ns().0),
+        [&flash_terms.provenance, &leg_a.provenance, &leg_b.provenance],
+    );
+
+    Ok(ArbPlan {
+        loop_def: loop_def.clone(),
+        loan_amount,
+        flash_terms,
+        leg_a,
+        leg_b,
+        leg_a_direction: dir_a,
+        leg_b_direction: dir_b,
+        total_repayment,
+        cost_lamports,
+        gross_profit_raw: gross,
+        net_profit_raw: net,
+        fee_ledger,
+        provenance,
+    })
+}
+
+/// Merge provenances: earliest slot, digests of all inputs (deduplicated).
+pub fn combined_provenance<'a>(
+    clock: &arb_types::ClockContext,
+    computed_at_ns: UnixTimestampNs,
+    provenances: impl IntoIterator<Item = &'a QuoteProvenance>,
+) -> QuoteProvenance {
+    let mut digests: Vec<(Pubkey, u64)> = Vec::new();
+    let mut slot: Option<arb_types::Slot> = None;
+    for p in provenances {
+        slot = Some(match slot {
+            Some(cur) => cur.min(p.slot),
+            None => p.slot,
+        });
+        digests.extend_from_slice(&p.account_digests);
+    }
+    digests.sort_unstable();
+    digests.dedup();
+    QuoteProvenance {
+        slot: slot.unwrap_or(clock.slot),
+        provider: arb_types::ProviderId::new("strategy-composition"),
+        account_digests: digests,
+        computed_at_ns,
+    }
+}
