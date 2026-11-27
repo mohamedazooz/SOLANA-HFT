@@ -12,6 +12,7 @@ members = [
     "crates/arb-meteora-dlmm",
     "crates/arb-kamino-klend",
     "crates/arb-strategy",
+    "crates/arb-tx",
 ]
 
 [workspace.package]
@@ -31,10 +32,12 @@ arb-protocol-interface = { path = "crates/arb-protocol-interface" }
 arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
 arb-kamino-klend = { path = "crates/arb-kamino-klend" }
 arb-strategy = { path = "crates/arb-strategy" }
+arb-tx = { path = "crates/arb-tx" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
 solana-instruction = "2.1"
+solana-system-interface = { version = "1", features = ["bincode"] }
 spl-token = "7"
 spl-token-2022 = "6"
 thiserror = "2"

@@ -402,7 +402,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
 
         // Parity guard: the state this instruction is built from must be
         // bit-identical to the state the quote was computed from.
-        let current_digests: Vec<(Pubkey, u64)> = quote
+        let mut current_digests: Vec<(Pubkey, u64)> = quote
             .required_accounts
             .iter()
             .map(|key| {
@@ -411,6 +411,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
                     .map_err(ArbError::from)
             })
             .collect::<ArbResult<Vec<_>>>()?;
+        current_digests.sort_unstable();
         if current_digests != quote.provenance.account_digests {
             return Err(ArbError::Protocol(
                 "quote provenance drifted from current snapshot state; re-quote required".into(),

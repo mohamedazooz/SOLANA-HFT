@@ -482,6 +482,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "arb-tx"
+version = "0.1.0"
+dependencies = [
+ "arb-config",
+ "arb-errors",
+ "arb-kamino-klend",
+ "arb-math",
+ "arb-meteora-dlmm",
+ "arb-protocol-interface",
+ "arb-strategy",
+ "arb-types",
+ "bytemuck",
+ "commons",
+ "klend-interface",
+ "solana-instruction",
+ "solana-pubkey",
+ "solana-sdk",
+ "solana-secp256r1-program",
+ "solana-system-interface",
+ "spl-token 7.0.0",
+]
+
+[[package]]
 name = "arb-types"
 version = "0.1.0"
 dependencies = [

@@ -197,7 +197,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
         // built from must be bit-identical to the state the terms came from.
         let decoded = self.reserve_from_view(reserve, view)?;
         let required = self.required_account_list(reserve, &decoded);
-        let current_digests: Vec<(Pubkey, u64)> = required
+        let mut current_digests: Vec<(Pubkey, u64)> = required
             .iter()
             .map(|key| {
                 view.require(key)
@@ -205,6 +205,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
                     .map_err(ArbError::from)
             })
             .collect::<ArbResult<Vec<_>>>()?;
+        current_digests.sort_unstable();
         if current_digests != terms.provenance.account_digests {
             return Err(ArbError::Protocol(
                 "flash-loan terms drifted from current snapshot state; re-quote required".into(),
