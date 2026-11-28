@@ -1,0 +1,17 @@
+[package]
+name = "arb-damm-v2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meteora DAMM v2 (cp-amm) adapter: pool decoding, exact swap quotes, swap instruction building"
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+spl-token = { workspace = true }
+spl-token-2022 = { workspace = true }

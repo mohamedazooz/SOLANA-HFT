@@ -418,6 +418,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "arb-damm-v2"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-math",
+ "arb-protocol-interface",
+ "arb-types",
+ "solana-instruction 2.3.3",
+ "solana-pubkey 2.4.0",
+ "spl-token 7.0.0",
+ "spl-token-2022 6.0.0",
+]
+
+[[package]]
 name = "arb-errors"
 version = "0.1.0"
 dependencies = [
@@ -1329,6 +1343,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arb-config",
+ "arb-damm-v2",
  "arb-errors",
  "arb-executor",
  "arb-ingestion",

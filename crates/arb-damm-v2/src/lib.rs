@@ -1,0 +1,583 @@
+//! Meteora DAMM v2 (`cp-amm`) adapter.
+//!
+//! Design invariants (docs/06, AGENTS.md):
+//! - Quote math is an exact port of the on-chain program
+//!   (`MeteoraAg/damm-v2` `programs/cp-amm/src`), including every rounding
+//!   direction: trading fee ceil, protocol split floor, concentrated-range
+//!   sqrt-price ceil/floor, output floors, and the ceiling-scaled dynamic
+//!   fee. See [`fees`] and [`swap_math`] for the source mapping.
+//! - This adapter is pure: it reads only from the supplied [`SnapshotView`]
+//!   and never opens an RPC/WebSocket connection.
+//! - Missing, stale, or unsupported state is rejected explicitly.
+//! - Token-2022 transfer fees are honored from mint bytes (same
+//!   `spl-token-2022` `TransferFeeConfig::calculate_fee` the program calls);
+//!   transfer hooks and non-transferable mints are rejected.
+//! - Swap instructions are built exclusively from state that was quoted; a
+//!   digest drift between quote-time and build-time state is a hard error.
+
+mod fees;
+mod state;
+mod swap_math;
+mod u256;
+
+pub use fees::{FeeParams, MAX_FEE_NUMERATOR_V0, MAX_FEE_NUMERATOR_V1};
+pub use state::{decode_pool, PoolState, POOL_ACCOUNT_LEN, POOL_DISCRIMINATOR};
+pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput};
+
+use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
+use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
+use solana_instruction::{AccountMeta, Instruction};
+use solana_pubkey::Pubkey;
+use spl_token_2022::extension::{
+    transfer_fee::{TransferFee, TransferFeeConfig},
+    BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+};
+use spl_token_2022::state::Mint;
+
+/// Meteora DAMM v2 (`cp-amm`) mainnet program id (`declare_id!` of the
+/// program crate).
+pub const DAMM_V2_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
+
+/// `sha256("global:swap")[:8]` — anchor discriminator of the `swap`
+/// instruction (`SwapCtx` + `SwapParameters`).
+const SWAP_DISCRIMINATOR: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+
+/// `constants::seeds::POOL_AUTHORITY_PREFIX`.
+const POOL_AUTHORITY_SEED: &[u8] = b"pool_authority";
+
+/// `const_pda::EVENT_AUTHORITY_SEEDS` (`#[event_cpi]` authority PDA).
+const EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
+
+/// Program-id sentinel for the optional `referral_token_account`: the swap
+/// handler treats `referral == program id` as "no referral" and skips the
+/// referral fee split.
+const REFERRAL_NONE_SENTINEL: Pubkey = DAMM_V2_PROGRAM_ID;
+
+/// The swap instruction's fixed account count: 12 `SwapCtx` accounts (with
+/// the referral account set to the none-sentinel) plus the `#[event_cpi]`
+/// authority and program accounts.
+pub const SWAP_INSTRUCTION_ACCOUNTS: usize = 14;
+
+/// `2^64` scaling of DAMM v2's Q64.64 sqrt-price representation.
+const ONE_Q64: u128 = 1u128 << 64;
+
+/// Upper bound for the advisory [`PoolDepth`] step: at 100% the price-step
+/// factor is exactly 2, which keeps every depth product inside its target
+/// width.
+const MAX_DEPTH_STEP_BPS: u16 = 10_000;
+
+/// Adapter for the Meteora DAMM v2 program. [`DexAdapter`] implementation.
+#[derive(Debug, Clone)]
+pub struct DammV2Adapter {
+    program_id: Pubkey,
+    /// `find_program_address([b"pool_authority"], program_id)` — vault
+    /// authority for pool-to-user transfers.
+    pool_authority: Pubkey,
+    /// `find_program_address([b"__event_authority"], program_id)`.
+    event_authority: Pubkey,
+    /// Max slot spread accepted inside a snapshot view before quoting.
+    max_slot_skew: u64,
+    /// Advisory price-step granularity (bps) used by [`PoolDepth`] sizing.
+    depth_step_bps: u16,
+}
+
+/// Mint-side transfer context decoded from mint bytes.
+#[derive(Debug, Clone)]
+struct MintInfo {
+    /// Active epoch transfer fee, when the mint carries the extension.
+    transfer_fee: Option<TransferFee>,
+}
+
+impl DammV2Adapter {
+    pub const DEFAULT_PROGRAM_ID: Pubkey = DAMM_V2_PROGRAM_ID;
+
+    pub fn new(program_id: Pubkey, max_slot_skew: u64, depth_step_bps: u16) -> ArbResult<Self> {
+        if depth_step_bps == 0 || depth_step_bps > MAX_DEPTH_STEP_BPS {
+            return Err(ArbError::Protocol(
+                "damm v2 depth_step_bps must be in 1..=10000".into(),
+            ));
+        }
+        let (pool_authority, _) = Pubkey::find_program_address(&[POOL_AUTHORITY_SEED], &program_id);
+        let (event_authority, _) =
+            Pubkey::find_program_address(&[EVENT_AUTHORITY_SEED], &program_id);
+        Ok(Self {
+            program_id,
+            pool_authority,
+            event_authority,
+            max_slot_skew,
+            depth_step_bps,
+        })
+    }
+
+    /// Default mainnet adapter.
+    pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew, 25)
+    }
+
+    /// Decode and validate a raw `Pool` account snapshot.
+    pub fn decode_pool_snapshot(&self, snap: &AccountSnapshot) -> ArbResult<PoolState> {
+        if snap.owner != self.program_id {
+            return Err(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }
+            .into());
+        }
+        decode_pool(&snap.data)
+    }
+
+    /// Load the pool and its mints, enforcing activation/status policy:
+    /// disabled pools and pre-activation pools (swappable only by the
+    /// whitelisted vault, which this bot is not) are rejected.
+    fn load_quote_context(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<(PoolState, MintInfo, MintInfo, bool, u64)> {
+        view.coherent(self.max_slot_skew)?;
+
+        let pool_state = self.decode_pool_snapshot(view.require(pool)?)?;
+        if pool_state.pool_status != state::POOL_STATUS_ENABLE {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool} is disabled (status {})",
+                pool_state.pool_status
+            ))));
+        }
+        let current_point = self.current_point(&pool_state, view)?;
+        if current_point < pool_state.activation_point {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool} is not active yet (point {current_point} < activation {}); \
+                 pre-activation swaps are restricted to the whitelisted vault",
+                pool_state.activation_point
+            ))));
+        }
+
+        let a_to_b = swap_for_y.0;
+        let (mint_in, mint_out) = if a_to_b {
+            (pool_state.token_a_mint, pool_state.token_b_mint)
+        } else {
+            (pool_state.token_b_mint, pool_state.token_a_mint)
+        };
+        let mint_in = self.load_mint(mint_in, view)?;
+        let mint_out = self.load_mint(mint_out, view)?;
+        Ok((pool_state, mint_in, mint_out, a_to_b, current_point))
+    }
+
+    /// `ActivationHandler::get_current_point`: slot or unix timestamp
+    /// depending on the pool's activation type. Values come from the
+    /// snapshot view's clock, never from a live RPC call.
+    fn current_point(&self, pool: &PoolState, view: &SnapshotView) -> ArbResult<u64> {
+        match pool.activation_type {
+            state::ACTIVATION_TYPE_SLOT => Ok(view.clock.slot.0),
+            state::ACTIVATION_TYPE_TIMESTAMP => u64::try_from(view.clock.unix_timestamp)
+                .map_err(|_| ArbError::Protocol("snapshot clock timestamp is negative".into())),
+            other => Err(ArbError::Decode(DecodeError::Malformed {
+                field: "activation_type",
+                reason: format!("unknown value {other}"),
+            })),
+        }
+    }
+
+    /// Decode a mint snapshot: owner must be SPL Token or Token-2022,
+    /// transfer hooks / non-transferable mints are rejected, Token-2022
+    /// wrapped SOL is rejected (its synthetic semantics break atomic loops).
+    fn load_mint(&self, mint: Pubkey, view: &SnapshotView) -> ArbResult<MintInfo> {
+        let snap = view.require(&mint)?;
+        let token_program = snap.owner;
+        if token_program == spl_token::ID {
+            return Ok(MintInfo { transfer_fee: None });
+        }
+        if token_program != spl_token_2022::ID {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} is owned by unsupported token program {token_program}"
+            ))));
+        }
+        if mint == spl_token_2022::native_mint::ID {
+            return Err(ArbError::Risk(RiskRejection::PoolState(
+                "Token-2022 wrapped SOL is rejected by DAMM v2 pools; refusing to quote".into(),
+            )));
+        }
+        let unpacked = StateWithExtensions::<Mint>::unpack(&snap.data).map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "mint",
+                reason: format!("{mint}: {e}"),
+            })
+        })?;
+        let extension_types = unpacked.get_extension_types().unwrap_or_default();
+        if extension_types.contains(&ExtensionType::TransferHook) {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} has a transfer-hook extension; hooks are not supported"
+            ))));
+        }
+        if extension_types.contains(&ExtensionType::NonTransferable) {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} is non-transferable; cannot be swapped"
+            ))));
+        }
+        let transfer_fee = unpacked
+            .get_extension::<TransferFeeConfig>()
+            .ok()
+            .map(|cfg| *cfg.get_epoch_fee(view.clock.epoch));
+        Ok(MintInfo { transfer_fee })
+    }
+
+    /// Apply the mint's epoch transfer fee exactly like the program's
+    /// `calculate_transfer_fee_excluded_amount`.
+    fn transfer_fee_excluded(mint: &MintInfo, amount: u64) -> ArbResult<u64> {
+        match mint.transfer_fee {
+            Some(fee) => {
+                let charged = fee.calculate_fee(amount).ok_or(ArbError::Protocol(
+                    "transfer fee calculation overflowed".into(),
+                ))?;
+                amount.checked_sub(charged).ok_or(ArbError::Protocol(
+                    "transfer fee exceeds the input amount".into(),
+                ))
+            }
+            None => Ok(amount),
+        }
+    }
+
+    /// Every account that must be present in the view to quote and build a
+    /// swap on `pool`: the pool itself (carries all fee parameters), both
+    /// mints (token programs + transfer fees) and both vaults (instruction
+    /// accounts, presence guards staleness of the tracked token amounts).
+    fn required_account_list(pool: &Pubkey, state: &PoolState) -> Vec<Pubkey> {
+        vec![
+            *pool,
+            state.token_a_mint,
+            state.token_b_mint,
+            state.token_a_vault,
+            state.token_b_vault,
+        ]
+    }
+
+    /// Curve output for a transfer-fee-excluded input, per collect-fee mode.
+    fn curve_output(&self, state: &PoolState, amount_in_net: u64, a_to_b: bool) -> ArbResult<u64> {
+        if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING {
+            if state.layout_version != state::LAYOUT_VERSION_TRACKED_AMOUNTS {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "compounding pool does not track token amounts (layout version {})",
+                    state.layout_version
+                ))));
+            }
+            swap_math::swap_compounding(
+                state.token_a_amount,
+                state.token_b_amount,
+                amount_in_net,
+                a_to_b,
+            )
+        } else {
+            swap_math::swap_concentrated(
+                state.sqrt_price,
+                state.liquidity,
+                state.sqrt_min_price,
+                state.sqrt_max_price,
+                amount_in_net,
+                a_to_b,
+            )
+            .map(|out| out.amount_out)
+        }
+    }
+
+    fn fees_on_input(pool: &PoolState, a_to_b: bool) -> bool {
+        match pool.collect_fee_mode {
+            state::COLLECT_FEE_MODE_BOTH_TOKEN => false,
+            // OnlyB: fee is on the input when paying in token B.
+            state::COLLECT_FEE_MODE_ONLY_B => !a_to_b,
+            // Compounding: fee is on the input when paying in token B.
+            state::COLLECT_FEE_MODE_COMPOUNDING => !a_to_b,
+            other => {
+                debug_assert!(false, "validated at decode: collect fee mode {other}");
+                false
+            }
+        }
+    }
+
+    fn depth_from_state(&self, state: &PoolState, swap_for_y: SwapForY) -> PoolDepth {
+        let a_to_b = swap_for_y.0;
+        let empty = PoolDepth {
+            absorbable_input: 0,
+            marginal_rate: (0, 0),
+            first_step_depth: 0,
+            step_bps: self.depth_step_bps,
+        };
+        if state.pool_status != state::POOL_STATUS_ENABLE
+            || self.depth_step_bps > MAX_DEPTH_STEP_BPS
+        {
+            return empty;
+        }
+        let step = u128::from(self.depth_step_bps);
+        // Q64.64 floor of sqrt(1 + step_bps/10_000); with the validated
+        // `step_bps <= 10_000` bound the fraction is <= 2, so
+        // `u = sqrt1p - 2^64` stays below 2^63 and every product below
+        // fits its target width.
+        let sqrt1p = match fees::sqrt_ratio_q64(10_000 + step, 10_000) {
+            Some(v) if v > ONE_Q64 => v - ONE_Q64,
+            _ => return empty,
+        };
+        let u = sqrt1p;
+        if u == 0 {
+            return empty;
+        }
+        if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING {
+            let (in_reserve, out_reserve) = if a_to_b {
+                (state.token_a_amount, state.token_b_amount)
+            } else {
+                (state.token_b_amount, state.token_a_amount)
+            };
+            if in_reserve == 0 || out_reserve == 0 {
+                return empty;
+            }
+            // Continuous constant-product curve: the whole input reserve is
+            // walkable and the marginal rate is the reserve ratio. The
+            // first-step depth solves `(r/(r+d))^2 = 1/(1+step)` for the
+            // input `d`, i.e. `d = r*(sqrt(1+step)-1)`.
+            let first_step_depth = u256::mul_u128(u128::from(in_reserve), u)
+                .shr64_to_u128()
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0);
+            PoolDepth {
+                absorbable_input: u128::from(in_reserve),
+                marginal_rate: (u128::from(out_reserve), u128::from(in_reserve)),
+                first_step_depth,
+                step_bps: self.depth_step_bps,
+            }
+        } else {
+            if state.liquidity == 0 || state.sqrt_price == 0 {
+                return empty;
+            }
+            let absorbable_input = u128::from(
+                swap_math::max_absorbable_input_concentrated(
+                    state.sqrt_price,
+                    state.liquidity,
+                    state.sqrt_min_price,
+                    state.sqrt_max_price,
+                    a_to_b,
+                )
+                .unwrap_or(0),
+            );
+            // Marginal rates at the active price point (`P = sqrt_price^2`):
+            // A to B trades output at `P / 2^64`, B to A at `2^128 / P`.
+            // Rates are exact when `P` fits in 128 bits, otherwise they are
+            // floor-truncated (relative error <= 2^-64); `(0, 0)` means the
+            // rate is not representable.
+            let price = u256::mul_u128(state.sqrt_price, state.sqrt_price);
+            let marginal_rate = if a_to_b {
+                match price.to_u128_checked() {
+                    Some(p) => (p, ONE_Q64),
+                    None => (price.shr64_to_u128().unwrap_or(0), ONE_Q64),
+                }
+            } else {
+                let price_hi = price.high_half();
+                if price_hi == 0 {
+                    // P < 2^128: rate = 2^128 / P, floored to a unit
+                    // denominator when the quotient itself overflows.
+                    match u256::U256::shifted_up(1).div_rem(u256::U256::from_u128(state.sqrt_price))
+                    {
+                        Some((q, _)) => match q.to_u128_checked() {
+                            Some(v) => (v, 1),
+                            None => (0, 0),
+                        },
+                        None => (0, 0),
+                    }
+                } else {
+                    (ONE_Q64, price_hi)
+                }
+            };
+            // First-step depth: the input that moves the marginal price by
+            // one `step_bps` step against the swapper.
+            //   A to B: `d = floor(floor(L*u / 2^64) / sqrt_price)`
+            //   B to A: `d = floor((L*sqrt_price) >> 128 * u / 2^64)`
+            let first_step_depth = if a_to_b {
+                u256::mul_u128(state.liquidity, u)
+                    .shr64_to_u128()
+                    .map(|v| v / state.sqrt_price)
+            } else {
+                let product = u256::mul_u128(state.liquidity, state.sqrt_price);
+                u256::mul_u128(product.high_half(), u).shr64_to_u128()
+            }
+            .and_then(|v| u64::try_from(v).ok())
+            .unwrap_or(0);
+            PoolDepth {
+                absorbable_input,
+                marginal_rate,
+                first_step_depth,
+                step_bps: self.depth_step_bps,
+            }
+        }
+    }
+}
+
+impl DexAdapter for DammV2Adapter {
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::ConstantProduct
+    }
+
+    fn program_id(&self) -> Pubkey {
+        self.program_id
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {
+        let state = self.decode_pool_snapshot(view.require(pool)?)?;
+        Ok(TokenPair {
+            x: state.token_a_mint,
+            y: state.token_b_mint,
+        })
+    }
+
+    fn discover_account_keys(
+        &self,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> ArbResult<DiscoveredKeys> {
+        let state = self.decode_pool_snapshot(bootstrap.require(pool)?)?;
+        Ok(DiscoveredKeys {
+            required: Self::required_account_list(pool, &state),
+            optional: Vec::new(),
+        })
+    }
+
+    fn quote_exact_in(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<ProtocolQuote> {
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("amount_in is zero".into()));
+        }
+
+        let (state, mint_in, mint_out, a_to_b, current_point) =
+            self.load_quote_context(pool, view, swap_for_y)?;
+
+        let net_in = Self::transfer_fee_excluded(&mint_in, amount_in)?;
+        if net_in == 0 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(
+                "input fully consumed by the mint's transfer fee".into(),
+            )));
+        }
+
+        let total_numerator = state
+            .fees
+            .total_trading_fee_numerator(current_point, state.sqrt_price)?;
+        let fees_on_input = Self::fees_on_input(&state, a_to_b);
+
+        let (lp_net_out, trading_fee) = if fees_on_input {
+            let (net_after_fee, fee) = fees::fee_on_amount(net_in, total_numerator)?;
+            let out = self.curve_output(&state, net_after_fee, a_to_b)?;
+            (out, fee)
+        } else {
+            let pre_fee_out = self.curve_output(&state, net_in, a_to_b)?;
+            fees::fee_on_amount(pre_fee_out, total_numerator)?
+        };
+        let (lp_fee, protocol_fee) =
+            fees::split_lp_and_protocol(trading_fee, state.fees.protocol_fee_percent)?;
+
+        let amount_out = Self::transfer_fee_excluded(&mint_out, lp_net_out)?;
+
+        let required_accounts = Self::required_account_list(pool, &state);
+        let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
+            .iter()
+            .map(|key| view.require(key))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee: lp_fee,
+            protocol_fee,
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts,
+            provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
+        })
+    }
+
+    fn depth_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        if view.coherent(self.max_slot_skew).is_err() {
+            return None;
+        }
+        let state = self.decode_pool_snapshot(view.get(pool)?).ok()?;
+        Some(self.depth_from_state(&state, swap_for_y))
+    }
+
+    fn build_swap_instruction(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        quote: &ProtocolQuote,
+        min_amount_out: u64,
+        user: &Pubkey,
+        user_token_in: &Pubkey,
+        user_token_out: &Pubkey,
+    ) -> ArbResult<Instruction> {
+        let amount_in = quote.consumed_input;
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("quote consumed_input is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+
+        // Parity guard: the state this instruction is built from must be
+        // bit-identical to the state the quote was computed from.
+        let mut current_digests: Vec<(Pubkey, u64)> = quote
+            .required_accounts
+            .iter()
+            .map(|key| view.require(key).map(|s| (s.pubkey, s.data_digest())))
+            .collect::<Result<Vec<_>, _>>()?;
+        current_digests.sort_unstable();
+        if current_digests != quote.provenance.account_digests {
+            return Err(ArbError::Protocol(
+                "quote provenance drifted from current snapshot state; re-quote required".into(),
+            ));
+        }
+
+        let state = self.decode_pool_snapshot(view.require(pool)?)?;
+        if !quote.required_accounts.iter().any(|key| key == pool) {
+            return Err(ArbError::Protocol(
+                "quote was not produced for this pool".into(),
+            ));
+        }
+        let token_a_program = view.require(&state.token_a_mint)?.owner;
+        let token_b_program = view.require(&state.token_b_mint)?.owner;
+
+        let accounts = vec![
+            AccountMeta::new_readonly(self.pool_authority, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(*user_token_in, false),
+            AccountMeta::new(*user_token_out, false),
+            AccountMeta::new(state.token_a_vault, false),
+            AccountMeta::new(state.token_b_vault, false),
+            AccountMeta::new_readonly(state.token_a_mint, false),
+            AccountMeta::new_readonly(state.token_b_mint, false),
+            AccountMeta::new(*user, true),
+            AccountMeta::new_readonly(token_a_program, false),
+            AccountMeta::new_readonly(token_b_program, false),
+            AccountMeta::new_readonly(REFERRAL_NONE_SENTINEL, false),
+            AccountMeta::new_readonly(self.event_authority, false),
+            AccountMeta::new_readonly(self.program_id, false),
+        ];
+        debug_assert_eq!(accounts.len(), SWAP_INSTRUCTION_ACCOUNTS);
+
+        let mut data = Vec::with_capacity(8 + 16);
+        data.extend_from_slice(&SWAP_DISCRIMINATOR);
+        data.extend_from_slice(&amount_in.to_le_bytes());
+        data.extend_from_slice(&min_amount_out.to_le_bytes());
+
+        Ok(Instruction {
+            program_id: self.program_id,
+            accounts,
+            data,
+        })
+    }
+}

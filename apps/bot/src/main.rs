@@ -8,6 +8,7 @@
 //! after repeated consecutive failures instead of retrying blindly.
 
 use arb_config::{Config, SignerBackend};
+use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
 use arb_executor::{
@@ -205,6 +206,7 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MultiDexRouter::new(vec![
         Arc::new(MeteoraDlmmAdapter::mainnet(risk.max_slot_skew)?),
+        Arc::new(DammV2Adapter::mainnet(risk.max_slot_skew)?),
         Arc::new(RaydiumCpmmAdapter::mainnet(risk.max_slot_skew)?),
         Arc::new(RaydiumClmmAdapter::mainnet(risk.max_slot_skew)?),
     ])?);
