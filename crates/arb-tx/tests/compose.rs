@@ -501,7 +501,10 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
         plan.total_repayment,
     )
     .unwrap_err();
-    assert!(err.to_string().contains("zero lamports"), "{err}");
+    assert!(
+        err.to_string().contains("below the Jito-enforced minimum"),
+        "{err}"
+    );
 }
 
 #[test]

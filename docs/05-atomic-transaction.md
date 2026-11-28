@@ -25,7 +25,10 @@ No `ComputeBudgetProgram` instructions are ever appended. The v1 message config 
 
 - Simulation uses `simulateTransaction` on the unsigned wire envelope (`SealedV1::unsigned_wire_base64()`) with `sigVerify: false`, `replaceRecentBlockhash: true`, `encoding: "base64"` — the sealed message is never modified and no signing material is needed.
 - Live submission is **disabled by default** (`ENABLE_LIVE_SUBMIT=false`); a local simulation must report positive net profit before any broadcast, and every submission passes the executor's risk gate first.
-- Jito bundles: when `JITO_BUNDLE_ENABLED=true`, the executor routes live submissions through the block-engine `sendBundle` JSON-RPC with the signed base64 envelope. The trailing tip transfer instruction is only economically meaningful inside a bundle — a plain RPC submission ignores trailing tips. `received` does not imply `landed`; poll `getBundleStatuses`.
+- Jito bundles: when `JITO_BUNDLE_ENABLED=true`, the executor routes live submissions through the block-engine `sendBundle` JSON-RPC with the signed base64 envelope. The trailing tip transfer instruction is only economically meaningful inside a bundle — a plain RPC submission ignores trailing tips. `received` does not imply `landed`; poll `getBundleStatuses` (or `getInflightBundleStatuses`).
+- Jito enforces a **minimum bundle tip of 1,000 lamports** (`MIN_BUNDLE_TIP_LAMPORTS`); the block-engine auction ignores smaller tips entirely, so the composer rejects them and the engine rounds a positive dynamic tip up to the minimum before pricing. If `risk.max_tip_lamports` cannot fund the minimum, the tip is dropped rather than paid into a void.
+- Compute limits have **no defaults in v1**: an unset `computeUnitLimit` budgets zero units and the transaction fails immediately. Both `computeUnitLimit` and `loadedAccountsDataSizeLimit` must be set explicitly — `V1Budget::validate()` enforces this at seal time. The recommended refinement is sizing both from a prior `simulateTransaction` (`unitsConsumed`, `loadedAccountsData`) instead of a static config guess.
+- Account limit: 64 static addresses today. SIMD-0596 (raising it to 96) is still a **draft** with no feature gate; transactions above 64 accounts are rejected by the runtime.
 
 ## Signing checklist (before sealing)
 

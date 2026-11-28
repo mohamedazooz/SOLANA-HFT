@@ -16,7 +16,7 @@ use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
-    BASE_FEE_LAMPORTS_PER_SIGNATURE, TX_V1_MAX_SIZE,
+    BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
 use std::sync::Arc;
@@ -264,12 +264,25 @@ impl Engine {
         // and the plan is re-evaluated exactly, so the paid tip and the
         // reported net profit stay consistent (docs/07: every counted cost
         // is valued, and an unvaluable one is a typed rejection).
-        let tip_lamports = dynamic_tip_lamports(
+        let mut tip_lamports = dynamic_tip_lamports(
             plan.gross_profit_raw,
             self.strategy.jito_tip_profit_bps.unwrap_or(0),
             self.strategy.loan_mint_raw_per_lamport,
             self.risk.max_tip_lamports,
         )?;
+        // Jito ignores bundle tips below its enforced minimum, so a sub-
+        // minimum tip is pure fee loss. Round a positive dynamic tip up to
+        // the minimum (the re-evaluation below prices the bumped tip
+        // exactly, so the profit gate stays honest). If the configured cap
+        // cannot even fund the minimum, no auction-eligible tip exists and
+        // the tip is dropped entirely.
+        if tip_lamports > 0 {
+            if MIN_BUNDLE_TIP_LAMPORTS > self.risk.max_tip_lamports {
+                tip_lamports = 0;
+            } else {
+                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+            }
+        }
         if tip_lamports > 0 {
             let costs = ExternalCosts {
                 tip_lamports,
