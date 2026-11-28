@@ -1,9 +1,23 @@
-//! Flash-loan arbitrage transaction composition (docs/05).
+//! Flash-loan arbitrage transaction composition — Solana Transaction v1
+//! (SIMD-0296 / SIMD-0385).
 //!
-//! Canonical order:
-//! `0: SetComputeUnitLimit, 1: SetComputeUnitPrice, [2: tip transfer],
-//! borrow, swap A, swap B, repay` with the borrow/repay sharing the
-//! `borrow_index` recorded at composition time.
+//! Canonical instruction order:
+//! `[tip transfer] -> borrow -> swap A -> swap B -> repay` with the
+//! borrow/repay sharing the `borrow_index` recorded at composition time.
+//!
+//! v1 rules enforced here:
+//! - No `ComputeBudgetProgram` instructions. On v1 they are no-ops; the
+//!   compute-unit limit, the loaded-accounts-data-size limit and the priority
+//!   fee (a **total in lamports**, not micro-lamports per CU) live in the
+//!   message `TransactionConfig`. An unset limit budgets **zero**, so both
+//!   resource limits are mandatory here.
+//! - No address lookup tables (removed in v1); all keys are inline.
+//! - Duplicate account addresses are rejected: v1 sanitization fails the
+//!   whole transaction on a duplicate static address, so a duplicate inside
+//!   any instruction's account list is a typed pre-compile rejection.
+//! - The sealed envelope is `0x81 | message | signatures(tail)`, capped at
+//!   4096 bytes with at most 64 inline addresses.
+//! - Wire transport is base64 only (base58 stays capped at 1232 bytes).
 //!
 //! Hard guarantees:
 //! - The composed priority fee, network fee and tip reconcile exactly with the
@@ -11,39 +25,94 @@
 //!   underestimate.
 //! - `min_amount_out` of the closing leg must cover the total repayment;
 //!   anything lower would fail on-chain at repay time and is rejected here.
-//! - The sealed v0 message is size-checked against the configured cap
-//!   (Solana packet limit 1232) before it can be signed.
 
 use arb_errors::{ArbError, ArbResult, TransactionError};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource};
 use arb_strategy::ArbPlan;
 use arb_types::SnapshotView;
+use base64::Engine as _;
 use solana_instruction::Instruction;
+pub use solana_keypair_4::{Keypair as KeypairV1, Signer as KeypairSignerTrait};
+use solana_message_4::{v1, VersionedMessage as VersionedMessageV1};
 use solana_pubkey::Pubkey;
-use solana_sdk::{
-    address_lookup_table::AddressLookupTableAccount,
-    compute_budget::ComputeBudgetInstruction,
-    hash::Hash,
-    message::{v0, VersionedMessage},
-};
+use solana_sdk::hash::Hash;
 use solana_system_interface::instruction as system_instruction;
 
-/// Network base fee per signature (lamports), pinned to current mainnet policy.
-pub const BASE_FEE_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
+/// Highest transaction version this workspace builds (SIMD-0385). Pass this
+/// value as `maxSupportedTransactionVersion` on every RPC method that parses
+/// transactions (`getTransaction`, `getBlock`, `blockSubscribe`).
+pub const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
 
-/// Hard limits applied at composition time.
+/// Leading version byte of a serialized v1 transaction
+/// (`MESSAGE_VERSION_PREFIX | 1`); the first byte of the envelope.
+pub const TX_V1_VERSION_BYTE: u8 = 0x81;
+
+/// Serialized-size cap of the v1 format (SIMD-0296).
+pub const TX_V1_MAX_SIZE: usize = 4_096;
+
+/// Maximum inline account addresses in a v1 message (SIMD-0385).
+pub const TX_V1_MAX_ADDRESSES: usize = 64;
+
+/// Maximum compute units the runtime grants a transaction.
+pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
+
+/// Ed25519 signature size; v1 signatures are appended un-prefixed at the tail.
+const SIGNATURE_SIZE: usize = 64;
+
+/// v1 message resource limits and fee. The priority fee is a total in
+/// lamports, unlike the v0 per-CU price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V1Budget {
+    /// Compute-unit limit written to `config.computeUnitLimit`. An unset
+    /// limit budgets zero on v1, so this must be in `1..=MAX_COMPUTE_UNIT_LIMIT`.
+    pub compute_unit_limit: u32,
+    /// Loaded-accounts-data cap written to
+    /// `config.loadedAccountsDataSizeLimit`. Unset budgets zero bytes on v1
+    /// and fail at account loading with `MaxLoadedAccountsDataSizeExceeded`.
+    pub loaded_accounts_data_size_limit: u32,
+    /// Total priority fee in lamports written to `config.priorityFee`.
+    pub priority_fee_lamports: u64,
+    /// Optional heap size in bytes (multiple of 1024, 32 KiB..=256 KiB).
+    /// Invalid heap sizes are v1 sanitization failures: the transaction is
+    /// rejected before execution, so it is validated here, before signing.
+    pub heap_size: Option<u32>,
+}
+
+impl V1Budget {
+    pub fn validate(&self) -> ArbResult<()> {
+        if self.compute_unit_limit == 0 || self.compute_unit_limit > MAX_COMPUTE_UNIT_LIMIT {
+            return Err(ArbError::Transaction(TransactionError::ComputeBudget {
+                cu: self.compute_unit_limit,
+                max: MAX_COMPUTE_UNIT_LIMIT,
+            }));
+        }
+        if self.loaded_accounts_data_size_limit == 0 {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "loaded_accounts_data_size_limit must be > 0: v1 budgets zero when unset"
+                    .to_string(),
+            )));
+        }
+        if let Some(heap) = self.heap_size {
+            let valid = heap % 1024 == 0 && (32 * 1024..=256 * 1024).contains(&heap);
+            if !valid {
+                return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                    "heap size {heap} must be a multiple of 1024 in 32768..=262144"
+                ))));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Composition-time caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TxConstraints {
-    /// Compute-unit limit submitted with the transaction.
-    pub compute_unit_limit: u32,
-    /// Compute-unit price (micro-lamports per CU) to submit.
-    pub compute_unit_price_micro_lamports: u64,
-    /// Cap on the compute-unit price.
-    pub max_compute_unit_price: u64,
-    /// Serialized-message size cap.
-    pub max_message_size: usize,
+    /// Cap on the total priority fee carried in the v1 message config.
+    pub max_priority_fee_lamports: u64,
     /// Cap on the validator tip.
     pub max_tip_lamports: u64,
+    /// Serialized-envelope size cap (v1 hard limit is 4096).
+    pub max_message_size: usize,
 }
 
 /// Trader token accounts used by both swap legs.
@@ -72,35 +141,107 @@ pub struct ComposedFlashArb {
     /// Position of the flash-borrow instruction (and of the matching repay's
     /// borrow-index argument).
     pub borrow_index: u8,
-    pub compute_unit_limit: u32,
-    pub compute_unit_price_micro_lamports: u64,
+    /// Total priority fee (lamports) carried in the v1 message config.
+    pub priority_fee_lamports: u64,
     pub tip_lamports: u64,
     pub network_fee_lamports: u64,
 }
 
 impl ComposedFlashArb {
-    /// Priority fee in lamports, ceiling-rounded from price x CU limit.
-    pub fn priority_fee_lamports(&self) -> ArbResult<u64> {
-        let product = u128::from(self.compute_unit_price_micro_lamports)
-            .checked_mul(u128::from(self.compute_unit_limit))
-            .ok_or(ArbError::from(arb_errors::MathError::MulOverflow))?;
-        let lamports = arb_math::mul_div_ceil(product, 1, 1_000_000)?;
-        u64::try_from(lamports).map_err(|_| ArbError::from(arb_errors::MathError::NotU64))
-    }
-
     /// Total external lamport cost committed by this composition.
     pub fn total_cost_lamports(&self) -> ArbResult<u64> {
         arb_math::checked_add(
-            arb_math::checked_add(self.network_fee_lamports, self.priority_fee_lamports()?)?,
+            arb_math::checked_add(self.network_fee_lamports, self.priority_fee_lamports)?,
             self.tip_lamports,
         )
         .map_err(ArbError::from)
     }
 }
 
+/// A sealed v1 message: compiled, validated and size-checked, not yet signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedV1 {
+    pub message: VersionedMessageV1,
+    /// Number of required signatures (and of tail signature slots).
+    pub num_signatures: u8,
+    /// Full envelope size (`version byte + message + signatures`).
+    pub size_bytes: usize,
+}
+
+impl SealedV1 {
+    /// Serialized v1 message bytes including the leading `0x81` version
+    /// prefix (`VersionedMessage::serialize` emits it for v1).
+    pub fn message_bytes(&self) -> Vec<u8> {
+        self.message.serialize()
+    }
+
+    /// Unsigned wire envelope with zeroed signature slots. Safe to simulate
+    /// when the RPC replaces the blockhash and skips sig-verify.
+    pub fn unsigned_wire(&self) -> Vec<u8> {
+        let mut wire = Vec::with_capacity(self.size_bytes);
+        wire.extend_from_slice(&self.message_bytes());
+        wire.resize(
+            wire.len() + usize::from(self.num_signatures) * SIGNATURE_SIZE,
+            0,
+        );
+        wire
+    }
+
+    pub fn unsigned_wire_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.unsigned_wire())
+    }
+
+    /// Signs the message with `keypair` (which must match the fee payer) and
+    /// returns the full signed wire envelope: `0x81 | message | signatures`.
+    /// Signature `i` covers the message bytes and must belong to static
+    /// account `i` for `i < num_signatures`; `VersionedTransaction::try_new`
+    /// enforces the ordering against the fee-payer-first header layout.
+    pub fn sign(&self, keypair: &KeypairV1) -> ArbResult<Vec<u8>> {
+        let transaction = solana_transaction_4::versioned::VersionedTransaction::try_new(
+            self.message.clone(),
+            &[keypair],
+        )
+        .map_err(|e| ArbError::Executor(format!("v1 signing failed: {e}")))?;
+        let mut wire = Vec::with_capacity(self.size_bytes);
+        wire.extend_from_slice(&self.message_bytes());
+        for signature in &transaction.signatures {
+            wire.extend_from_slice(signature.as_ref());
+        }
+        debug_assert_eq!(wire.len(), self.size_bytes);
+        Ok(wire)
+    }
+
+    pub fn signed_wire_base64(&self, keypair: &KeypairV1) -> ArbResult<String> {
+        Ok(base64::engine::general_purpose::STANDARD.encode(self.sign(keypair)?))
+    }
+}
+
+/// Converts a 2.x-line instruction into the 3.x-line type the v1 compiler
+/// consumes. The wire encoding of program id, account metas and data is
+/// identical; only the crate-version family differs.
+fn to_instruction_v3(ix: &Instruction) -> solana_instruction_3::Instruction {
+    let program_id = solana_address::Address::new_from_array(ix.program_id.to_bytes());
+    let accounts = ix
+        .accounts
+        .iter()
+        .map(|meta| solana_instruction_3::AccountMeta {
+            pubkey: solana_address::Address::new_from_array(meta.pubkey.to_bytes()),
+            is_signer: meta.is_signer,
+            is_writable: meta.is_writable,
+        })
+        .collect();
+    solana_instruction_3::Instruction {
+        program_id,
+        accounts,
+        data: ix.data.clone(),
+    }
+}
+
 /// Compose the full flash-loan arbitrage transaction from an evaluated plan.
 /// The view must be the same one the plan was computed from (adapters enforce
 /// digest parity internally); fees are reconciled against `plan.cost_lamports`.
+/// The composition contains no compute-budget instructions: the budget rides
+/// in the v1 message config applied by [`seal_message_v1`].
 #[allow(clippy::too_many_arguments)]
 pub fn compose_flash_arb(
     flash: &dyn FlashLoanSource,
@@ -109,20 +250,15 @@ pub fn compose_flash_arb(
     plan: &ArbPlan,
     accounts: &FlashArbAccounts,
     constraints: &TxConstraints,
+    priority_fee_lamports: u64,
     tip: Option<TipTransfer>,
     min_amount_out_a: u64,
     min_amount_out_b: u64,
 ) -> ArbResult<ComposedFlashArb> {
-    if constraints.compute_unit_limit == 0 {
-        return Err(ArbError::Transaction(TransactionError::ComputeBudget {
-            cu: 0,
-            max: constraints.compute_unit_limit,
-        }));
-    }
-    if constraints.compute_unit_price_micro_lamports > constraints.max_compute_unit_price {
+    if priority_fee_lamports > constraints.max_priority_fee_lamports {
         return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: constraints.compute_unit_price_micro_lamports,
-            cap: constraints.max_compute_unit_price,
+            requested: priority_fee_lamports,
+            cap: constraints.max_priority_fee_lamports,
         }));
     }
     if let Some(t) = &tip {
@@ -136,7 +272,7 @@ pub fn compose_flash_arb(
         }
         if t.lamports == 0 {
             return Err(ArbError::Protocol(
-                "tip transfer present but zero lamports".into(),
+                "tip transfer present but zero lamports".to_string(),
             ));
         }
     }
@@ -151,13 +287,7 @@ pub fn compose_flash_arb(
 
     let network_fee_lamports = BASE_FEE_LAMPORTS_PER_SIGNATURE;
 
-    let mut instructions = Vec::with_capacity(7);
-    instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(
-        constraints.compute_unit_limit,
-    ));
-    instructions.push(ComputeBudgetInstruction::set_compute_unit_price(
-        constraints.compute_unit_price_micro_lamports,
-    ));
+    let mut instructions = Vec::with_capacity(5);
     if let Some(t) = &tip {
         instructions.push(system_instruction::transfer(
             &accounts.user,
@@ -206,8 +336,7 @@ pub fn compose_flash_arb(
     let composed = ComposedFlashArb {
         instructions,
         borrow_index,
-        compute_unit_limit: constraints.compute_unit_limit,
-        compute_unit_price_micro_lamports: constraints.compute_unit_price_micro_lamports,
+        priority_fee_lamports,
         tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
         network_fee_lamports,
     };
@@ -225,65 +354,608 @@ pub fn compose_flash_arb(
     Ok(composed)
 }
 
-/// Compile the instruction list into a v0 message (with optional lookup
-/// tables), blockhash included, and enforce the size and key-count caps.
-pub fn seal_message(
+/// Compile the instruction list into a v1 message with the given budget
+/// (SIMD-0385), validate it, and enforce the size and address caps. No lookup
+/// tables, no compute-budget instructions.
+pub fn seal_message_v1(
     payer: &Pubkey,
     instructions: &[Instruction],
-    lookup_tables: &[AddressLookupTableAccount],
+    budget: &V1Budget,
     blockhash: Hash,
-    max_message_size: usize,
-) -> ArbResult<VersionedMessage> {
-    let message = v0::Message::try_compile(payer, instructions, lookup_tables, blockhash)
+    constraints: &TxConstraints,
+) -> ArbResult<SealedV1> {
+    budget.validate()?;
+    if constraints.max_message_size > TX_V1_MAX_SIZE {
+        return Err(ArbError::Transaction(TransactionError::TooLarge {
+            size: constraints.max_message_size,
+            max: TX_V1_MAX_SIZE,
+        }));
+    }
+    if budget.priority_fee_lamports > constraints.max_priority_fee_lamports {
+        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
+            requested: budget.priority_fee_lamports,
+            cap: constraints.max_priority_fee_lamports,
+        }));
+    }
+    // The v1 compiler deduplicates the static address list (SIMD-0296
+    // requires unique message addresses); repeated references to the same
+    // address inside one instruction's metas are legal and compile to the
+    // same index (kLend remaining accounts rely on this).
+    let payer_address = solana_address::Address::new_from_array(payer.to_bytes());
+    let instructions_v3: Vec<solana_instruction_3::Instruction> =
+        instructions.iter().map(to_instruction_v3).collect();
+
+    let config = v1::TransactionConfig::empty()
+        .with_compute_unit_limit(budget.compute_unit_limit)
+        .with_loaded_accounts_data_size_limit(budget.loaded_accounts_data_size_limit)
+        .with_priority_fee(budget.priority_fee_lamports);
+    let config = match budget.heap_size {
+        Some(heap) => config.with_heap_size(heap),
+        None => config,
+    };
+
+    let message = v1::Message::try_compile_with_config(
+        &payer_address,
+        &instructions_v3,
+        solana_message_4::Hash::new_from_array(blockhash.to_bytes()),
+        config,
+    )
+    .map_err(|e| ArbError::Transaction(TransactionError::Compile(e.to_string())))?;
+
+    message
+        .validate()
         .map_err(|e| ArbError::Transaction(TransactionError::Compile(e.to_string())))?;
 
-    let static_keys = message.account_keys.len();
-    if static_keys > 256 {
+    if message.account_keys.len() > TX_V1_MAX_ADDRESSES {
         return Err(ArbError::Transaction(TransactionError::TooManyAccounts {
-            max: 256,
+            max: TX_V1_MAX_ADDRESSES,
         }));
     }
 
-    let versioned = VersionedMessage::V0(message);
-    let size = versioned.serialize().len();
-    if size > max_message_size {
+    let num_signatures = message.header.num_required_signatures;
+    let size_bytes = 1 + message.size() + usize::from(num_signatures) * SIGNATURE_SIZE;
+    if size_bytes > constraints.max_message_size {
         return Err(ArbError::Transaction(TransactionError::TooLarge {
-            size,
-            max: max_message_size,
+            size: size_bytes,
+            max: constraints.max_message_size,
         }));
     }
-    Ok(versioned)
+
+    Ok(SealedV1 {
+        message: VersionedMessageV1::V1(message),
+        num_signatures,
+        size_bytes,
+    })
+}
+
+/// Network base fee per signature (lamports), pinned to current mainnet policy.
+pub const BASE_FEE_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
+
+/// Loads a v1-line signing keypair from raw 64-byte keypair material
+/// (`seed || pubkey`), for transports that hold 2.x keypair files.
+pub fn keypair_v1_from_bytes(bytes: &[u8]) -> ArbResult<KeypairV1> {
+    KeypairV1::try_from(bytes)
+        .map_err(|e| ArbError::Executor(format!("invalid keypair material: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arb_protocol_interface::{DiscoveredKeys, FlashLoanTerms, ProtocolQuote};
+    use arb_types::{FeeLedger, QuoteProvenance, SwapForY, TokenPair};
+    use solana_instruction::AccountMeta;
+    use solana_keypair_4::Signer as KeypairSigner;
+    use solana_sdk::sysvar::clock::ID as CLOCK_ID;
 
-    #[test]
-    fn priority_fee_rounds_up_to_lamports() {
-        let composed = ComposedFlashArb {
-            instructions: vec![],
-            borrow_index: 2,
-            compute_unit_limit: 1_400_000,
-            compute_unit_price_micro_lamports: 1,
-            tip_lamports: 0,
-            network_fee_lamports: 5_000,
+    fn blockhash() -> Hash {
+        Hash::new_from_array([7u8; 32])
+    }
+
+    fn budget() -> V1Budget {
+        V1Budget {
+            compute_unit_limit: 200_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+            priority_fee_lamports: 10_000,
+            heap_size: None,
+        }
+    }
+
+    fn constraints() -> TxConstraints {
+        TxConstraints {
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_message_size: TX_V1_MAX_SIZE,
+        }
+    }
+
+    fn tip_transfer() -> Vec<Instruction> {
+        vec![system_instruction::transfer(
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            1_000,
+        )]
+    }
+
+    fn seal(instructions: &[Instruction]) -> ArbResult<SealedV1> {
+        seal_message_v1(
+            &Pubkey::new_unique(),
+            instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+    }
+
+    fn plan_with_cost(cost: u64) -> ArbPlan {
+        let provenance = QuoteProvenance {
+            slot: arb_types::Slot(1),
+            provider: arb_types::ProviderId::new("test"),
+            account_digests: vec![],
+            computed_at_ns: arb_types::UnixTimestampNs(0),
         };
-        assert_eq!(composed.priority_fee_lamports().unwrap(), 2);
-        assert_eq!(composed.total_cost_lamports().unwrap(), 5_002);
+        let quote = ProtocolQuote {
+            amount_out: 1,
+            consumed_input: 1,
+            fee: 0,
+            protocol_fee: 0,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: vec![],
+            required_accounts: vec![],
+            provenance: provenance.clone(),
+        };
+        let terms = FlashLoanTerms {
+            principal: 1,
+            repay_amount: 1,
+            origination_fee: 0,
+            mint: Pubkey::new_unique(),
+            required_accounts: vec![],
+            provenance,
+        };
+        ArbPlan {
+            loop_def: arb_strategy::ArbLoop {
+                flash_reserve: Pubkey::new_unique(),
+                loan_mint: Pubkey::new_unique(),
+                pool_a: Pubkey::new_unique(),
+                pool_b: Pubkey::new_unique(),
+            },
+            loan_amount: 1,
+            flash_terms: terms,
+            leg_a: quote.clone(),
+            leg_b: quote,
+            leg_a_direction: arb_strategy::LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: Pubkey::new_unique(),
+                output_mint: Pubkey::new_unique(),
+            },
+            leg_b_direction: arb_strategy::LegDirection {
+                swap_for_y: SwapForY::Y_TO_X,
+                input_mint: Pubkey::new_unique(),
+                output_mint: Pubkey::new_unique(),
+            },
+            total_repayment: 1,
+            cost_lamports: cost,
+            gross_profit_raw: 10,
+            net_profit_raw: 9,
+            fee_ledger: FeeLedger::new(),
+            provenance: QuoteProvenance {
+                slot: arb_types::Slot(1),
+                provider: arb_types::ProviderId::new("test"),
+                account_digests: vec![],
+                computed_at_ns: arb_types::UnixTimestampNs(0),
+            },
+        }
+    }
+
+    fn empty_view() -> SnapshotView {
+        let key = Pubkey::new_unique();
+        SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            std::collections::HashMap::from([(
+                key,
+                arb_types::AccountSnapshot {
+                    pubkey: key,
+                    owner: Pubkey::new_unique(),
+                    data: std::sync::Arc::from(&[0u8; 8][..]),
+                    slot: arb_types::Slot(1),
+                    write_version: arb_types::WriteVersion(1),
+                    provider: arb_types::ProviderId::new("test"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                },
+            )]),
+        )
+    }
+
+    struct RejectingFlash;
+    impl FlashLoanSource for RejectingFlash {
+        fn program_id(&self) -> Pubkey {
+            Pubkey::new_unique()
+        }
+        fn flash_loan_terms(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _amount: u64,
+        ) -> ArbResult<FlashLoanTerms> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn build_flash_instructions(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _terms: &FlashLoanTerms,
+            _user: &Pubkey,
+            _user_destination_liquidity: &Pubkey,
+            _repay_source_liquidity: &Pubkey,
+            _borrow_instruction_index: u8,
+        ) -> ArbResult<(Instruction, Instruction)> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn required_accounts(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<Vec<Pubkey>> {
+            Ok(vec![])
+        }
+    }
+
+    struct RejectingDex;
+    impl DexAdapter for RejectingDex {
+        fn program_id(&self) -> Pubkey {
+            Pubkey::new_unique()
+        }
+        fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn quote_exact_in(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _amount_in: u64,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<ProtocolQuote> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn build_swap_instruction(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _user_token_in: &Pubkey,
+            _user_token_out: &Pubkey,
+        ) -> ArbResult<Instruction> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
     }
 
     #[test]
-    fn zero_price_yields_zero_priority_fee() {
+    fn v1_envelope_starts_with_version_byte_and_fits_the_cap() {
+        let sealed = seal(&tip_transfer()).unwrap();
+        let wire = sealed.unsigned_wire();
+        assert_eq!(wire[0], TX_V1_VERSION_BYTE);
+        assert_eq!(wire[0], 0x81);
+        assert_eq!(wire.len(), sealed.size_bytes);
+        assert!(sealed.size_bytes <= TX_V1_MAX_SIZE);
+        assert_eq!(
+            sealed.num_signatures, 2,
+            "payer + tip transfer source both sign"
+        );
+        assert!(!sealed.unsigned_wire_base64().is_empty());
+    }
+
+    #[test]
+    fn v1_budget_zero_data_limit_is_rejected() {
+        let bad = V1Budget {
+            loaded_accounts_data_size_limit: 0,
+            ..budget()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn v1_budget_zero_cu_is_rejected() {
+        let bad = V1Budget {
+            compute_unit_limit: 0,
+            ..budget()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn v1_budget_over_max_cu_is_rejected() {
+        let bad = V1Budget {
+            compute_unit_limit: MAX_COMPUTE_UNIT_LIMIT + 1,
+            ..budget()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn heap_size_bounds_are_enforced() {
+        let below = V1Budget {
+            heap_size: Some(31 * 1024),
+            ..budget()
+        };
+        assert!(below.validate().is_err());
+        let above = V1Budget {
+            heap_size: Some(257 * 1024),
+            ..budget()
+        };
+        assert!(above.validate().is_err());
+        let unaligned = V1Budget {
+            heap_size: Some(33 * 1024 + 512),
+            ..budget()
+        };
+        assert!(unaligned.validate().is_err());
+        let good = V1Budget {
+            heap_size: Some(64 * 1024),
+            ..budget()
+        };
+        assert!(good.validate().is_ok());
+    }
+
+    #[test]
+    fn repeated_instruction_references_dedup_into_one_static_key() {
+        let payer = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let instructions = vec![Instruction {
+            program_id: CLOCK_ID,
+            accounts: vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(payer, false),
+                AccountMeta::new(other, false),
+            ],
+            data: vec![],
+        }];
+        let sealed = seal(&instructions).expect("repeated references are legal in v1");
+        let message = match &sealed.message {
+            VersionedMessageV1::V1(m) => m,
+            other => panic!("expected v1 message, got {other:?}"),
+        };
+        assert_eq!(
+            message.account_keys.len(),
+            4,
+            "seal payer + payer + other + clock program"
+        );
+        let unique: std::collections::BTreeSet<_> = message.account_keys.iter().collect();
+        assert_eq!(
+            unique.len(),
+            4,
+            "payer referenced twice compiles to one key"
+        );
+    }
+
+    #[test]
+    fn priority_fee_cap_is_enforced_at_seal() {
+        let budget = V1Budget {
+            priority_fee_lamports: 2_000_000,
+            ..budget()
+        };
+        let err = seal_message_v1(
+            &Pubkey::new_unique(),
+            &tip_transfer(),
+            &budget,
+            blockhash(),
+            &constraints(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds cap"), "{err}");
+    }
+
+    #[test]
+    fn message_cap_above_4096_is_a_typed_rejection() {
+        let constraints = TxConstraints {
+            max_message_size: TX_V1_MAX_SIZE + 1,
+            ..constraints()
+        };
+        let err = seal_message_v1(
+            &Pubkey::new_unique(),
+            &tip_transfer(),
+            &budget(),
+            blockhash(),
+            &constraints,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn v1_message_compiles_with_config_and_dedups_static_keys() {
+        let payer = Pubkey::new_unique();
+        let dest = Pubkey::new_unique();
+        let instructions = vec![
+            system_instruction::transfer(&payer, &dest, 1_000),
+            system_instruction::transfer(&payer, &dest, 2_000),
+        ];
+        let sealed = seal_message_v1(
+            &payer,
+            &instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .unwrap();
+        let v1_msg = match &sealed.message {
+            VersionedMessageV1::V1(m) => m,
+            other => panic!("expected v1 message, got {other:?}"),
+        };
+        assert_eq!(v1_msg.config.compute_unit_limit, Some(200_000));
+        assert_eq!(
+            v1_msg.config.loaded_accounts_data_size_limit,
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(v1_msg.config.priority_fee, Some(10_000));
+        assert_eq!(v1_msg.config.heap_size, None);
+        assert_eq!(v1_msg.instructions.len(), 2);
+        assert_eq!(
+            v1_msg.account_keys.len(),
+            3,
+            "payer + destination + system program, deduped across instructions"
+        );
+        assert_eq!(
+            v1_msg.account_keys[0],
+            solana_address::Address::new_from_array(payer.to_bytes())
+        );
+    }
+
+    #[test]
+    fn unsigned_wire_signatures_are_zeroed_tail_slots() {
+        let sealed = seal(&tip_transfer()).unwrap();
+        let wire = sealed.unsigned_wire();
+        let msg_len = sealed.message_bytes().len();
+        assert_eq!(wire[0], TX_V1_VERSION_BYTE);
+        assert_eq!(&wire[..msg_len], &sealed.message_bytes()[..]);
+        assert!(wire[msg_len..].iter().all(|b| *b == 0));
+        assert_eq!(
+            wire[msg_len..].len(),
+            usize::from(sealed.num_signatures) * 64
+        );
+    }
+
+    #[test]
+    fn cost_ledger_reconciles_total_lamports() {
         let composed = ComposedFlashArb {
             instructions: vec![],
-            borrow_index: 2,
-            compute_unit_limit: 200_000,
-            compute_unit_price_micro_lamports: 0,
-            tip_lamports: 0,
+            borrow_index: 0,
+            priority_fee_lamports: 123,
+            tip_lamports: 456,
             network_fee_lamports: 5_000,
         };
-        assert_eq!(composed.priority_fee_lamports().unwrap(), 0);
-        assert_eq!(composed.total_cost_lamports().unwrap(), 5_000);
+        assert_eq!(composed.total_cost_lamports().unwrap(), 5_579);
+    }
+
+    #[test]
+    fn compose_rejects_when_closing_leg_cannot_repay() {
+        let flash = RejectingFlash;
+        let dex = RejectingDex;
+        let plan = plan_with_cost(5_000);
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+        let err = compose_flash_arb(
+            &flash,
+            &dex,
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints(),
+            0,
+            None,
+            1,
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("does not cover total repayment"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn compose_rejects_priority_fee_above_cap() {
+        let flash = RejectingFlash;
+        let dex = RejectingDex;
+        let plan = plan_with_cost(5_000);
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: 100,
+            ..constraints()
+        };
+        let err = compose_flash_arb(
+            &flash,
+            &dex,
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints,
+            101,
+            None,
+            1,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds cap"), "{err}");
+    }
+
+    #[test]
+    fn compose_rejects_tip_above_cap_and_zero_tip() {
+        let flash = RejectingFlash;
+        let dex = RejectingDex;
+        let plan = plan_with_cost(5_000);
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+        let constraints = TxConstraints {
+            max_tip_lamports: 1_000,
+            ..constraints()
+        };
+        let err = compose_flash_arb(
+            &flash,
+            &dex,
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints,
+            0,
+            Some(TipTransfer {
+                tip_account: Pubkey::new_unique(),
+                lamports: 2_000,
+            }),
+            1,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds cap"), "{err}");
+
+        let err = compose_flash_arb(
+            &flash,
+            &dex,
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints,
+            0,
+            Some(TipTransfer {
+                tip_account: Pubkey::new_unique(),
+                lamports: 0,
+            }),
+            1,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("zero lamports"), "{err}");
+    }
+
+    #[test]
+    fn keypair_material_round_trips_into_the_v1_signer() {
+        let seed = [9u8; 32];
+        let keypair = KeypairV1::new_from_array(seed);
+        let material = keypair.to_bytes();
+        let rebuilt = keypair_v1_from_bytes(&material).expect("rebuilt");
+        assert_eq!(rebuilt.pubkey().as_ref(), keypair.pubkey().as_ref());
+        assert!(keypair_v1_from_bytes(&material[..32]).is_err());
     }
 }

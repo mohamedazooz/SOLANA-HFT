@@ -34,6 +34,7 @@ anyhow = "1"
 arb-math = { workspace = true }
 spl-discriminator = "0.5"
 serde_json = { workspace = true }
+ureq = { workspace = true }
 spl-token = { workspace = true }
 solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 clap = { workspace = true }

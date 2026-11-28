@@ -104,7 +104,7 @@ pub struct RiskConfig {
     pub max_slot_skew: u64,
     /// Maximum bin arrays attachable to one swap instruction.
     pub max_bin_arrays_per_swap: usize,
-    /// Serialized-message size cap (Solana hard limit is 1232).
+    /// Serialized-envelope size cap (v1 hard limit is 4096 bytes).
     pub max_message_size: usize,
     /// Compute-unit cap submitted with the transaction.
     pub compute_unit_limit: u32,
@@ -120,6 +120,10 @@ pub struct RiskConfig {
     pub reject_on_bin_array_bound: bool,
     /// Maximum slippage tolerated per swap leg, in basis points.
     pub max_slippage_bps: u64,
+    /// Loaded-accounts-data cap submitted in the v1 message config. Unset
+    /// budgets zero bytes on v1 and fails at account loading, so a positive
+    /// value is mandatory.
+    pub loaded_accounts_data_size_limit: u32,
 }
 
 impl Default for RiskConfig {
@@ -132,13 +136,14 @@ impl Default for RiskConfig {
             max_staleness_slots: 2,
             max_slot_skew: 0,
             max_bin_arrays_per_swap: 4,
-            max_message_size: 1232,
+            max_message_size: 4_096,
             compute_unit_limit: 1_400_000,
             max_compute_unit_price: 5_000_000,
             pool_allowlist: Vec::new(),
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
             max_slippage_bps: 50,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
         }
     }
 }
@@ -225,6 +230,51 @@ impl Default for StrategyConfig {
     }
 }
 
+/// Jito bundle dispatch settings. Tip accounts default to the canonical
+/// mainnet tip-account set; bundles are opt-in (`bundle_enabled`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct JitoConfig {
+    /// Block-engine JSON-RPC endpoint used by the bundle dispatcher.
+    pub block_engine_url: String,
+    /// When false (the default) transactions are sent via the regular RPC
+    /// submitter only; trailing tip transfers only help inside a bundle.
+    pub bundle_enabled: bool,
+    /// Valid Jito tip accounts; a tip transfer is only composed to one of
+    /// these addresses (chosen pseudorandomly per cycle by slot).
+    #[serde(with = "pubkey_vec_serde")]
+    pub tip_accounts: Vec<Pubkey>,
+}
+
+impl Default for JitoConfig {
+    fn default() -> Self {
+        Self {
+            block_engine_url: "https://mainnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+            bundle_enabled: false,
+            tip_accounts: JitoConfig::mainnet_tip_accounts(),
+        }
+    }
+}
+
+impl JitoConfig {
+    /// Canonical mainnet Jito tip accounts.
+    pub fn mainnet_tip_accounts() -> Vec<Pubkey> {
+        [
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+            "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+            "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
+            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+            "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
+            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+        ]
+        .iter()
+        .map(|s| Pubkey::from_str(s).expect("valid tip account"))
+        .collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -243,6 +293,7 @@ pub struct Config {
     #[serde(with = "pubkey_opt_serde")]
     pub wallet_pubkey: Option<Pubkey>,
     pub risk: RiskConfig,
+    pub jito: JitoConfig,
     pub meteora: MeteoraConfig,
     pub kamino: KaminoConfig,
     pub strategy: StrategyConfig,
@@ -262,6 +313,7 @@ impl Default for Config {
             keypair_path: None,
             wallet_pubkey: None,
             risk: RiskConfig::default(),
+            jito: JitoConfig::default(),
             meteora: MeteoraConfig::default(),
             kamino: KaminoConfig::default(),
             strategy: StrategyConfig::default(),
@@ -349,6 +401,14 @@ impl Config {
                 self.keypair_path = Some(v);
             }
         }
+        if let Ok(v) = std::env::var("JITO_BLOCK_ENGINE_URL") {
+            if !v.is_empty() {
+                self.jito.block_engine_url = v;
+            }
+        }
+        if let Ok(v) = std::env::var("JITO_BUNDLE_ENABLED") {
+            self.jito.bundle_enabled = v == "true";
+        }
         self.validate()
     }
 
@@ -369,10 +429,31 @@ impl Config {
                 }
             }
         }
-        if self.risk.max_message_size > 1232 {
+        if self.risk.max_message_size == 0 || self.risk.max_message_size > 4_096 {
             return Err(ConfigError::InvalidValue {
                 field: "risk.max_message_size",
-                reason: "Solana packet limit is 1232 bytes".to_string(),
+                reason: "v1 envelope limit is 4096 bytes".to_string(),
+            }
+            .into());
+        }
+        if self.risk.loaded_accounts_data_size_limit == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "risk.loaded_accounts_data_size_limit",
+                reason: "must be > 0: v1 budgets zero when unset".to_string(),
+            }
+            .into());
+        }
+        if self.jito.bundle_enabled && self.jito.tip_accounts.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "jito.tip_accounts",
+                reason: "bundle dispatch requires at least one tip account".to_string(),
+            }
+            .into());
+        }
+        if !self.jito.block_engine_url.starts_with("https://") {
+            return Err(ConfigError::InvalidValue {
+                field: "jito.block_engine_url",
+                reason: "must be an https URL".to_string(),
             }
             .into());
         }
@@ -515,12 +596,29 @@ mod tests {
     fn message_size_cap_is_hard() {
         let cfg = Config {
             risk: RiskConfig {
-                max_message_size: 2000,
+                max_message_size: 5_000,
                 ..RiskConfig::default()
             },
             ..Config::default()
         };
         assert!(cfg.validate().is_err());
+        let ok = Config {
+            risk: RiskConfig {
+                max_message_size: 4_096,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn jito_defaults_are_canonical_mainnet() {
+        let cfg = Config::default();
+        assert_eq!(cfg.jito.tip_accounts.len(), 8);
+        assert!(!cfg.jito.bundle_enabled);
+        assert!(cfg.jito.block_engine_url.contains("mainnet.block-engine"));
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

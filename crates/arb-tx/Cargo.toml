@@ -4,20 +4,29 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Flash-loan arbitrage transaction composition: compute budget, borrow/swap/repay ordering, size caps, v0 sealing"
+description = "Flash-loan arbitrage transaction composition and Solana Transaction v1 (SIMD-0385) sealing"
 
 [dependencies]
-arb-types = { workspace = true }
 arb-errors = { workspace = true }
-arb-math = { workspace = true }
-arb-config = { workspace = true }
 arb-protocol-interface = { workspace = true }
 arb-strategy = { workspace = true }
+arb-types = { workspace = true }
+arb-math = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-instruction = { workspace = true }
 solana-sdk = { workspace = true }
 solana-system-interface = { workspace = true }
+# 4.x line for the v1 message/envelope (SIMD-0296 / SIMD-0385).
+solana-message-4 = { workspace = true }
+solana-transaction-4 = { workspace = true }
+solana-keypair-4 = { workspace = true }
+solana-instruction-3 = { workspace = true }
+solana-address = { version = "2" }
+# Enables the additive `openssl-vendored` feature so the unconditional openssl
+# dependency of solana-secp256r1-program (via solana-sdk) builds without a
+# system libssl.
 solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
+base64 = { workspace = true }
 
 [dev-dependencies]
 arb-meteora-dlmm = { workspace = true }
@@ -26,3 +35,6 @@ commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac
 klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "686913ee421e0c5f3dc44c4c8344461ee0e4fb89" }
 bytemuck = { workspace = true }
 spl-token = { workspace = true }
+solana-message-4 = { workspace = true }
+base64 = { workspace = true }
+

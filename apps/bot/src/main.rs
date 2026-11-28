@@ -12,7 +12,7 @@ use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, S
 use arb_executor::engine::{CycleReport, Engine};
 use arb_executor::{
     BlockhashContext, BlockhashSource, ExecutionOutcome, ExecutionPolicy, Executor,
-    LandingDecision, SimulationReport, Simulator, Submitter,
+    JitoBundleDispatcher, LandingDecision, SimulationReport, Simulator, Submitter,
 };
 use arb_ingestion::AccountUpdate;
 use arb_kamino_klend::KaminoKlendAdapter;
@@ -23,17 +23,17 @@ use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_state::AccountStore;
 use arb_strategy::risk::KillSwitch;
 use arb_strategy::ArbLoop;
-use arb_tx::FlashArbAccounts;
+use arb_tx::{
+    keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1,
+    MAX_SUPPORTED_TRANSACTION_VERSION,
+};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
 use clap::Parser;
+use serde_json::json;
 use solana_client::rpc_client::RpcClient;
-use solana_client::rpc_config::{RpcSendTransactionConfig, RpcSimulateTransactionConfig};
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
-use solana_sdk::message::VersionedMessage;
-use solana_sdk::signature::{Keypair, Signature};
-use solana_sdk::signer::Signer;
-use solana_sdk::transaction::VersionedTransaction;
+use solana_sdk::signature::Signature;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -148,15 +148,16 @@ fn run(args: &Args) -> ArbResult<i32> {
             .as_deref()
             .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
         let keypair = load_keypair(path)?;
+        let keypair_pubkey = Pubkey::new_from_array(keypair.pubkey().to_bytes());
         if let Some(wallet) = config.wallet_pubkey {
-            if wallet != keypair.pubkey() {
+            if wallet != keypair_pubkey {
                 return Err(ArbError::Config(ConfigError::InvalidValue {
                     field: "wallet_pubkey",
-                    reason: format!("does not match loaded keypair {}", keypair.pubkey()),
+                    reason: format!("does not match loaded keypair {keypair_pubkey}"),
                 }));
             }
         }
-        info!(wallet = %keypair.pubkey(), "signing material loaded");
+        info!(wallet = %keypair_pubkey, "signing material loaded");
         Some(keypair)
     } else {
         if matches!(config.signer_backend, SignerBackend::FileKeypair) {
@@ -167,7 +168,7 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let wallet = keypair
         .as_ref()
-        .map(|k| k.pubkey())
+        .map(|k| Pubkey::new_from_array(k.pubkey().to_bytes()))
         .or(config.wallet_pubkey)
         .ok_or_else(|| {
             ArbError::Config(ConfigError::InvalidValue {
@@ -178,19 +179,29 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let submitter: Option<Box<dyn Submitter>> = keypair.map(|keypair| {
         Box::new(KeypairSubmitter {
-            rpc: new_rpc(&rpc_url),
+            rpc_url: rpc_url.clone(),
             keypair,
         }) as Box<dyn Submitter>
     });
     let simulator = Box::new(RpcSimulator {
-        rpc: new_rpc(&rpc_url),
+        rpc_url: rpc_url.clone(),
     });
     let blockhash_source = RpcBlockhashSource {
         rpc: new_rpc(&rpc_url),
     };
 
     let kill_switch = KillSwitch::new();
-    let executor = Executor::new(policy, simulator, submitter, kill_switch.clone_handle());
+    let mut executor = Executor::new(policy, simulator, submitter, kill_switch.clone_handle());
+    if config.jito.bundle_enabled {
+        info!(
+            block_engine = %config.jito.block_engine_url,
+            tip_accounts = config.jito.tip_accounts.len(),
+            "jito bundle dispatch enabled"
+        );
+        executor = executor.with_bundle_dispatcher(Box::new(JitoBundleDispatcher::new(
+            config.jito.block_engine_url.clone(),
+        )));
+    }
 
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MultiDexRouter::new(vec![
         Arc::new(MeteoraDlmmAdapter::mainnet(risk.max_slot_skew)?),
@@ -207,6 +218,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         risk.clone(),
         strategy.clone(),
         executor,
+        config.jito.tip_accounts.clone(),
     );
 
     let loops: Vec<ArbLoop> = strategy
@@ -610,41 +622,93 @@ fn parse_clock_payload(data: &[u8], slot: Slot) -> ArbResult<ClockContext> {
     })
 }
 
-/// RPC `simulateTransaction` transport with stubbed signatures and
-/// `replace_recent_blockhash`, so the sealed message is never modified and no
-/// signing material is needed for simulation.
+/// One JSON-RPC round trip over ureq. The 2.x `solana-client` cannot carry
+/// Transaction v1 envelopes, so every v1 call (simulate/send) goes through
+/// this raw transport with `maxSupportedTransactionVersion: 1`.
+fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> ArbResult<serde_json::Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let response = ureq::post(url)
+        .header("content-type", "application/json")
+        .send_json(&body)
+        .map_err(|e| ArbError::Provider(ProviderError::Transport(format!("{method}: {e}"))))?;
+    if !response.status().is_success() {
+        return Err(ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: http status {}",
+            response.status()
+        ))));
+    }
+    let value: serde_json::Value = response
+        .into_body()
+        .read_json()
+        .map_err(|e| ArbError::Provider(ProviderError::Transport(format!("{method}: {e}"))))?;
+    if let Some(err) = value.get("error") {
+        return Err(ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: rpc error {err}"
+        ))));
+    }
+    value.get("result").cloned().ok_or_else(|| {
+        ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: response missing result"
+        )))
+    })
+}
+
+/// RPC `simulateTransaction` transport for the unsigned v1 wire envelope:
+/// stub signature slots, `sigVerify: false` and `replaceRecentBlockhash: true`,
+/// so the sealed message is never modified and no signing material is needed
+/// for simulation.
 struct RpcSimulator {
-    rpc: RpcClient,
+    rpc_url: String,
 }
 
 impl Simulator for RpcSimulator {
-    fn simulate(&self, message: &VersionedMessage) -> ArbResult<SimulationReport> {
-        let stub_signatures =
-            vec![Signature::default(); usize::from(message.header().num_required_signatures)];
-        let transaction = VersionedTransaction {
-            signatures: stub_signatures,
-            message: message.clone(),
-        };
-        let response = self
-            .rpc
-            .simulate_transaction_with_config(
-                &transaction,
-                RpcSimulateTransactionConfig {
-                    sig_verify: false,
-                    replace_recent_blockhash: true,
-                    commitment: Some(CommitmentConfig::confirmed()),
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
-        if let Some(err) = response.value.err {
-            return Err(ArbError::Simulation(arb_errors::SimulationError::Failed(
-                format!("{err:?}"),
-            )));
+    fn simulate(&self, sealed: &SealedV1) -> ArbResult<SimulationReport> {
+        let result = rpc_call(
+            &self.rpc_url,
+            "simulateTransaction",
+            json!([
+                sealed.unsigned_wire_base64(),
+                {
+                    "sigVerify": false,
+                    "replaceRecentBlockhash": true,
+                    "encoding": "base64",
+                    "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
+                    "commitment": "confirmed",
+                }
+            ]),
+        )?;
+        let value = result.get("value").ok_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(
+                "simulateTransaction: response missing value".to_string(),
+            ))
+        })?;
+        if let Some(err) = value.get("err") {
+            if !err.is_null() {
+                return Err(ArbError::Simulation(arb_errors::SimulationError::Failed(
+                    format!("{err}"),
+                )));
+            }
         }
+        let logs = value
+            .get("logs")
+            .and_then(|l| l.as_array())
+            .map(|l| {
+                l.iter()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(SimulationReport {
-            units_consumed: response.value.units_consumed.unwrap_or(0),
-            logs: response.value.logs.unwrap_or_default(),
+            units_consumed: value
+                .get("unitsConsumed")
+                .and_then(|u| u.as_u64())
+                .unwrap_or(0),
+            logs,
         })
     }
 }
@@ -673,26 +737,41 @@ impl BlockhashSource for RpcBlockhashSource {
     }
 }
 
-/// Signs the sealed message locally and submits with preflight skipped; the
-/// executor has already simulated and risk-gated the transaction.
+/// Signs the sealed v1 envelope locally and submits the base64 wire form with
+/// preflight skipped; the executor has already simulated and risk-gated the
+/// transaction.
 struct KeypairSubmitter {
-    rpc: RpcClient,
-    keypair: Keypair,
+    rpc_url: String,
+    keypair: KeypairV1,
 }
 
 impl Submitter for KeypairSubmitter {
-    fn submit(&self, message: &VersionedMessage) -> ArbResult<Signature> {
-        let transaction = VersionedTransaction::try_new(message.clone(), &[&self.keypair])
-            .map_err(|e| ArbError::Executor(format!("signing failed: {e}")))?;
-        self.rpc
-            .send_transaction_with_config(
-                &transaction,
-                RpcSendTransactionConfig {
-                    skip_preflight: true,
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| ArbError::Executor(format!("send failed: {e}")))
+    fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String> {
+        sealed.signed_wire_base64(&self.keypair)
+    }
+
+    fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature> {
+        let wire = sealed.signed_wire_base64(&self.keypair)?;
+        let result = rpc_call(
+            &self.rpc_url,
+            "sendTransaction",
+            json!([
+                wire,
+                {
+                    "encoding": "base64",
+                    "skipPreflight": true,
+                    "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
+                }
+            ]),
+        )?;
+        let signature = result
+            .as_str()
+            .ok_or_else(|| {
+                ArbError::Executor("sendTransaction: result is not a signature string".to_string())
+            })?
+            .parse::<Signature>()
+            .map_err(|e| ArbError::Executor(format!("sendTransaction: bad signature: {e}")))?;
+        Ok(signature)
     }
 }
 
@@ -764,6 +843,20 @@ fn log_cycle_report(report: &CycleReport) {
                 "transaction submitted"
             );
         }
+        ExecutionOutcome::BundleSubmitted {
+            bundle_id,
+            units_consumed,
+        } => {
+            info!(
+                bundle_id = %bundle_id,
+                units = units_consumed,
+                loan_amount = report.loan_amount,
+                net_profit_raw = report.net_profit_raw,
+                pool_a = %report.loop_def.pool_a,
+                pool_b = %report.loop_def.pool_b,
+                "bundle dispatched (received does not imply landed; poll getBundleStatuses)"
+            );
+        }
         ExecutionOutcome::SimulatedOnly {
             units_consumed,
             reason,
@@ -781,14 +874,22 @@ fn log_cycle_report(report: &CycleReport) {
     }
 }
 
-/// Loads a signing keypair from a JSON file (solana-keygen format).
-fn load_keypair(path: &str) -> ArbResult<Keypair> {
-    solana_sdk::signature::read_keypair_file(path).map_err(|e| {
+/// Loads a signing keypair from a JSON file (solana-keygen format: a JSON
+/// array of 64 bytes) as a v1-line `KeypairV1`.
+fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
         ArbError::Config(ConfigError::InvalidValue {
             field: "keypair_path",
-            reason: format!("failed to load keypair: {e}"),
+            reason: format!("failed to read keypair file: {e}"),
         })
-    })
+    })?;
+    let bytes: Vec<u8> = serde_json::from_str(&raw).map_err(|e| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "keypair_path",
+            reason: format!("keypair file is not a JSON byte array: {e}"),
+        })
+    })?;
+    keypair_v1_from_bytes(&bytes)
 }
 
 /// Strips any query string (which may carry provider API keys) before logging.
