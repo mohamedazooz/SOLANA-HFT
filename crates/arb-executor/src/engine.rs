@@ -11,8 +11,9 @@ use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
+use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
-use arb_strategy::{ArbLoop, ExternalCosts};
+use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints,
     BASE_FEE_LAMPORTS_PER_SIGNATURE,
@@ -194,6 +195,23 @@ impl Engine {
         };
         let view = self.build_view(loop_def, clock)?;
 
+        // Stage 1 (docs/12): fee-adjusted marginal price filter, before any
+        // sizing. Depth-profile marginal rates are fee-free upper bounds of
+        // the realized rates, so a `Reject` verdict is definitive: no loan
+        // size can beat `1 + f_fl`. `Unknown` proceeds to exact evaluation.
+        if SpreadVerdict::Reject
+            == marginal_spread_filter(
+                loop_def,
+                self.dex.as_ref(),
+                self.flash
+                    .flash_fee_fraction(&loop_def.flash_reserve, &view),
+                0,
+                &view,
+            )
+        {
+            return Ok(None);
+        }
+
         let bounds = SizingBounds {
             min_loan_amount: MIN_LOAN_AMOUNT,
             max_loan_amount: self.risk.max_notional_raw,
@@ -230,7 +248,34 @@ impl Engine {
             &costs,
         )?;
 
-        let plan = report.plan;
+        let mut plan = report.plan;
+
+        // Stage 3 (docs/12): dynamic Jito tip as a fraction of gross profit.
+        // The optimizer runs with a zero tip because a fixed cost does not
+        // shift the profit argmax; the tip is priced once at the chosen size
+        // and the plan is re-evaluated exactly, so the paid tip and the
+        // reported net profit stay consistent (docs/07: every counted cost
+        // is valued, and an unvaluable one is a typed rejection).
+        let tip_lamports = dynamic_tip_lamports(
+            plan.gross_profit_raw,
+            self.strategy.jito_tip_profit_bps.unwrap_or(0),
+            self.strategy.loan_mint_raw_per_lamport,
+            self.risk.max_tip_lamports,
+        )?;
+        if tip_lamports > 0 {
+            let costs = ExternalCosts {
+                tip_lamports,
+                ..costs
+            };
+            plan = evaluate_loop(
+                loop_def,
+                self.flash.as_ref(),
+                self.dex.as_ref(),
+                &view,
+                plan.loan_amount,
+                &costs,
+            )?;
+        }
 
         let slippage_num = 10_000u64
             .checked_sub(self.risk.max_slippage_bps)

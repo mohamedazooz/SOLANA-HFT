@@ -16,8 +16,10 @@ use arb_types::{
 };
 use solana_pubkey::Pubkey;
 
+pub mod evaluation;
 pub mod optimizer;
 pub mod risk;
+pub mod single_bin;
 
 /// External per-transaction costs the executor intends to pay. Each component
 /// is recorded in the plan's fee ledger exactly once and converted

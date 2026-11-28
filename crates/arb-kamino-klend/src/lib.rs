@@ -112,6 +112,19 @@ impl KaminoKlendAdapter {
         Ok(fee)
     }
 
+    /// Advisory fee fraction for the sizing model (docs/11):
+    /// `fee ≈ amount * flash_loan_fee_sf / 2^60` before the on-chain minimum
+    /// (1 unit) and rounding are applied, so it slightly underestimates the
+    /// fee on tiny borrows. `None` when flash loans are disabled or the fee
+    /// is zero.
+    fn flash_fee_fraction_for(reserve: &Reserve) -> Option<(u64, u64)> {
+        let sf = reserve.config.fees.flash_loan_fee_sf;
+        if sf == 0 || sf == FLASH_LOAN_DISABLED_SENTINEL {
+            return None;
+        }
+        Some((sf, 1u64 << 60))
+    }
+
     fn validate_flash_loanable(reserve: &Reserve) -> ArbResult<()> {
         if reserve.status() != RESERVE_STATUS_ACTIVE {
             return Err(ArbError::FlashLoan(FlashLoanError::Decode(format!(
@@ -275,6 +288,11 @@ impl FlashLoanSource for KaminoKlendAdapter {
     fn required_accounts(&self, reserve: &Pubkey, view: &SnapshotView) -> ArbResult<Vec<Pubkey>> {
         let decoded = self.reserve_from_view(reserve, view)?;
         Ok(self.required_account_list(reserve, &decoded))
+    }
+
+    fn flash_fee_fraction(&self, reserve: &Pubkey, view: &SnapshotView) -> Option<(u64, u64)> {
+        let decoded = self.reserve_from_view(reserve, view).ok()?;
+        Self::flash_fee_fraction_for(&decoded)
     }
 }
 

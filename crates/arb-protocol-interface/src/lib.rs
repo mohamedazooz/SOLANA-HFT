@@ -138,6 +138,15 @@ pub trait FlashLoanSource: Send + Sync {
 
     /// Every account that must be in the view to quote and build.
     fn required_accounts(&self, reserve: &Pubkey, view: &SnapshotView) -> ArbResult<Vec<Pubkey>>;
+
+    /// Origination-fee fraction of this reserve as an exact `num / den`
+    /// fraction (fee = amount * num / den, before the on-chain rounding), or
+    /// `None` when it cannot be derived from the current view. Advisory only:
+    /// the sizing layer uses it for the closed-form model (docs/11); exact
+    /// fees always come from [`FlashLoanTerms`].
+    fn flash_fee_fraction(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<(u64, u64)> {
+        None
+    }
 }
 
 /// Accounts discovered for one pool: `required` keys must exist in every view
@@ -147,6 +156,24 @@ pub trait FlashLoanSource: Send + Sync {
 pub struct DiscoveredKeys {
     pub required: Vec<Pubkey>,
     pub optional: Vec<Pubkey>,
+}
+
+/// Pricing mechanism of one pool, as declared by its adapter. Used by the
+/// sizing layer to pick the matching analytic model (docs/11): the closed-form
+/// AMM-times-single-bin optimum applies only to a constant-product leg paired
+/// with a single-bin (DLMM) leg; anything else falls back to the numeric
+/// search and the linearized estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PoolMechanism {
+    /// Adapter does not declare a mechanism (default).
+    #[default]
+    Unknown,
+    /// Constant-product reserves (`x * y = k`), e.g. Raydium CPMM.
+    ConstantProduct,
+    /// Concentrated-liquidity tick ladder, e.g. Raydium CLMM.
+    ConcentratedTick,
+    /// Discrete-bin liquidity book with fixed price per bin, e.g. Meteora DLMM.
+    SingleBinLadder,
 }
 
 /// Liquidity-depth profile of one pool for one swap direction, read from the
@@ -186,6 +213,13 @@ impl PoolDepth {
 pub trait DexAdapter: Send + Sync {
     /// On-chain program this adapter builds instructions for.
     fn program_id(&self) -> Pubkey;
+
+    /// Pricing mechanism of `pool` (docs/11). Adapters that serve one program
+    /// with a single mechanism may ignore the arguments; the router dispatches
+    /// by pool owner exactly as for quotes.
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::Unknown
+    }
 
     /// Canonical (x, y) mints of `pool`, decoded from the snapshot view.
     fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair>;
