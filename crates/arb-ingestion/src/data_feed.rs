@@ -52,7 +52,7 @@ mod geyser {
     use yellowstone_grpc_client::GeyserGrpcClient;
     use yellowstone_grpc_proto::geyser::{
         subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
-        SubscribeRequestFilterAccounts, SubscribeUpdate,
+        SubscribeRequestFilterAccounts, SubscribeRequestPing, SubscribeUpdate,
     };
 
     #[derive(Debug, Clone)]
@@ -319,6 +319,25 @@ mod geyser {
                                 break;
                             }
                             Some(Ok(update)) => {
+                                if matches!(update.update_oneof, Some(UpdateOneof::Ping(_))) {
+                                    // Reply to the server keepalive so idle
+                                    // connections survive LB timeouts (60-90s
+                                    // idle close); the empty maps change no
+                                    // filters.
+                                    let pong = SubscribeRequest {
+                                        ping: Some(SubscribeRequestPing { id: 0 }),
+                                        ..Default::default()
+                                    };
+                                    if let Err(e) = sink.send(pong).await {
+                                        let _ = updates_tx.send(Err(ArbError::Provider(
+                                            ProviderError::Transport(format!(
+                                                "gRPC pong failed: {e}"
+                                            )),
+                                        )));
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(account_update) = map_update(update, &provider) {
                                     if updates_tx.send(Ok(account_update)).is_err() {
                                         break;

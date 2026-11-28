@@ -51,7 +51,13 @@ pub const TX_V1_VERSION_BYTE: u8 = 0x81;
 pub const TX_V1_MAX_SIZE: usize = 4_096;
 
 /// Maximum inline account addresses in a v1 message (SIMD-0385).
+/// SIMD-0596 would raise this to 96 but is still a draft with no feature
+/// gate; transactions above 64 accounts are rejected by the runtime today.
 pub const TX_V1_MAX_ADDRESSES: usize = 64;
+
+/// Jito-enforced minimum bundle tip (lamports). A tip transfer below this is
+/// not counted by the block-engine auction, so this bot never composes one.
+pub const MIN_BUNDLE_TIP_LAMPORTS: u64 = 1_000;
 
 /// Maximum compute units the runtime grants a transaction.
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
@@ -270,10 +276,13 @@ pub fn compose_flash_arb(
                 ),
             )));
         }
-        if t.lamports == 0 {
-            return Err(ArbError::Protocol(
-                "tip transfer present but zero lamports".to_string(),
-            ));
+        if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
+            return Err(ArbError::Protocol(format!(
+                "tip {} lamports is below the Jito-enforced minimum bundle tip \
+                 {MIN_BUNDLE_TIP_LAMPORTS}; a smaller tip is ignored by the auction \
+                 and is pure fee loss",
+                t.lamports
+            )));
         }
     }
     if min_amount_out_b < plan.total_repayment {
@@ -946,7 +955,10 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("zero lamports"), "{err}");
+        assert!(
+            err.to_string().contains("below the Jito-enforced minimum"),
+            "{err}"
+        );
     }
 
     #[test]
