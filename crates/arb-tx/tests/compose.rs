@@ -1,14 +1,16 @@
 //! Fixture tests: a real evaluated plan (synthetic kLend reserve + two DLMM
 //! pools) composed into a full flash-loan arbitrage transaction, verifying
-//! ordering, borrow index, fee reconciliation, caps, and v0 sealing.
+//! ordering, borrow index, fee reconciliation, caps, and Transaction v1
+//! sealing (SIMD-0296 / SIMD-0385).
 
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
-    compose_flash_arb, seal_message, FlashArbAccounts, TipTransfer, TxConstraints,
-    BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    compose_flash_arb, keypair_v1_from_bytes, seal_message_v1, FlashArbAccounts,
+    KeypairSignerTrait, KeypairV1, TipTransfer, TxConstraints, V1Budget,
+    BASE_FEE_LAMPORTS_PER_SIGNATURE, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE, TX_V1_VERSION_BYTE,
 };
 use arb_types::{
     AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, UnixTimestampNs, WriteVersion,
@@ -16,8 +18,10 @@ use arb_types::{
 use commons::dlmm::accounts::{BinArray, LbPair};
 use commons::BinArrayExtension;
 use klend_interface::state::{Reserve, SplDiscriminate};
+use solana_message_4::VersionedMessage as VersionedMessageV1;
 use solana_pubkey::Pubkey;
 use solana_sdk::hash::Hash;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
@@ -236,21 +240,22 @@ fn build_fixture() -> Fixture {
 
 fn constraints() -> TxConstraints {
     TxConstraints {
-        compute_unit_limit: 300_000,
-        compute_unit_price_micro_lamports: 0,
-        max_compute_unit_price: 5_000_000,
-        max_message_size: 1232,
+        max_priority_fee_lamports: 1_000_000,
         max_tip_lamports: 1_000_000,
+        max_message_size: TX_V1_MAX_SIZE,
+    }
+}
+
+fn budget() -> V1Budget {
+    V1Budget {
+        compute_unit_limit: 300_000,
+        loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        priority_fee_lamports: 0,
+        heap_size: None,
     }
 }
 
 fn evaluate_plan(f: &Fixture, loan_amount: u64) -> arb_strategy::ArbPlan {
-    let costs = ExternalCosts {
-        network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
-        priority_fee_lamports: 0,
-        tip_lamports: 0,
-        raw_per_lamport: Some((1, 1)),
-    };
     evaluate_loop(
         &ArbLoop {
             flash_reserve: f.reserve_key,
@@ -262,7 +267,37 @@ fn evaluate_plan(f: &Fixture, loan_amount: u64) -> arb_strategy::ArbPlan {
         &f.dex,
         &f.view,
         loan_amount,
-        &costs,
+        &plan_costs(0, 0),
+    )
+    .expect("plan")
+}
+
+fn plan_costs(priority_fee_lamports: u64, tip_lamports: u64) -> ExternalCosts {
+    ExternalCosts {
+        network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        priority_fee_lamports,
+        tip_lamports,
+        raw_per_lamport: Some((1, 1)),
+    }
+}
+
+fn evaluate_plan_with_costs(
+    f: &Fixture,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> arb_strategy::ArbPlan {
+    evaluate_loop(
+        &ArbLoop {
+            flash_reserve: f.reserve_key,
+            loan_mint: f.loan_mint,
+            pool_a: f.pool_a,
+            pool_b: f.pool_b,
+        },
+        &f.flash,
+        &f.dex,
+        &f.view,
+        loan_amount,
+        costs,
     )
     .expect("plan")
 }
@@ -278,7 +313,8 @@ fn accounts() -> FlashArbAccounts {
 #[test]
 fn full_transaction_composes_in_canonical_order() {
     let f = build_fixture();
-    let plan = evaluate_plan(&f, 1_000_000);
+    let costs = plan_costs(1_000, 0);
+    let plan = evaluate_plan_with_costs(&f, 1_000_000, &costs);
     let accs = accounts();
 
     let composed = compose_flash_arb(
@@ -288,33 +324,74 @@ fn full_transaction_composes_in_canonical_order() {
         &plan,
         &accs,
         &constraints(),
+        costs.priority_fee_lamports,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
     )
     .expect("composed");
 
-    assert_eq!(composed.instructions.len(), 6);
-    assert_eq!(composed.borrow_index, 2);
+    assert_eq!(composed.instructions.len(), 4);
+    assert_eq!(composed.borrow_index, 0);
     assert_eq!(
         composed.total_cost_lamports().unwrap(),
-        BASE_FEE_LAMPORTS_PER_SIGNATURE
+        BASE_FEE_LAMPORTS_PER_SIGNATURE + costs.priority_fee_lamports
     );
 
     assert_eq!(
-        composed.instructions[2].program_id,
+        composed.instructions[0].program_id,
         f.flash.program_id(),
         "borrow"
     );
-    assert_eq!(composed.instructions[3].program_id, f.dex.program_id());
-    assert_eq!(composed.instructions[4].program_id, f.dex.program_id());
+    assert_eq!(composed.instructions[1].program_id, f.dex.program_id());
+    assert_eq!(composed.instructions[2].program_id, f.dex.program_id());
     assert_eq!(
-        composed.instructions[5].program_id,
+        composed.instructions[3].program_id,
         f.flash.program_id(),
         "repay"
     );
 
-    assert_eq!(&composed.instructions[5].data[16], &composed.borrow_index);
+    assert_eq!(&composed.instructions[3].data[16], &composed.borrow_index);
+}
+
+#[test]
+fn tip_shifts_borrow_index_to_one() {
+    let f = build_fixture();
+    let tip = TipTransfer {
+        tip_account: Pubkey::new_unique(),
+        lamports: 10_000,
+    };
+    let costs = plan_costs(0, tip.lamports);
+    let plan = evaluate_plan_with_costs(&f, 1_000_000, &costs);
+
+    let composed = compose_flash_arb(
+        &f.flash,
+        &f.dex,
+        &f.view,
+        &plan,
+        &accounts(),
+        &constraints(),
+        0,
+        Some(tip),
+        plan.leg_a.amount_out,
+        plan.total_repayment,
+    )
+    .expect("composed");
+
+    assert_eq!(composed.instructions.len(), 5);
+    assert_eq!(composed.borrow_index, 1);
+    assert_eq!(composed.instructions[0].accounts[1].pubkey, tip.tip_account);
+    assert_eq!(
+        composed.instructions[1].program_id,
+        f.flash.program_id(),
+        "borrow after tip"
+    );
+    assert_eq!(
+        composed.instructions[4].program_id,
+        f.flash.program_id(),
+        "repay last"
+    );
+    assert_eq!(&composed.instructions[4].data[16], &composed.borrow_index);
 }
 
 #[test]
@@ -322,15 +399,14 @@ fn cost_mismatch_between_plan_and_composition_rejects() {
     let f = build_fixture();
     let plan = evaluate_plan(&f, 1_000_000);
 
-    let mut c = constraints();
-    c.compute_unit_price_micro_lamports = 10;
     let err = compose_flash_arb(
         &f.flash,
         &f.dex,
         &f.view,
         &plan,
         &accounts(),
-        &c,
+        &constraints(),
+        1_000,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
@@ -353,6 +429,7 @@ fn min_out_below_total_repayment_rejects() {
         &plan,
         &accounts(),
         &constraints(),
+        0,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment - 1,
@@ -365,18 +442,17 @@ fn min_out_below_total_repayment_rejects() {
 }
 
 #[test]
-fn price_above_cap_rejects() {
+fn priority_fee_above_cap_rejects() {
     let f = build_fixture();
     let plan = evaluate_plan(&f, 1_000_000);
-    let mut c = constraints();
-    c.compute_unit_price_micro_lamports = 6_000_000;
     let err = compose_flash_arb(
         &f.flash,
         &f.dex,
         &f.view,
         &plan,
         &accounts(),
-        &c,
+        &constraints(),
+        constraints().max_priority_fee_lamports + 1,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
@@ -401,6 +477,7 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
         &plan,
         &accounts(),
         &constraints(),
+        0,
         Some(tip),
         plan.leg_a.amount_out,
         plan.total_repayment,
@@ -415,6 +492,7 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
         &plan,
         &accounts(),
         &constraints(),
+        0,
         Some(TipTransfer {
             tip_account: Pubkey::new_unique(),
             lamports: 0,
@@ -429,50 +507,29 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
 #[test]
 fn composed_priority_fee_must_match_plan_costs() {
     let f = build_fixture();
+    let costs = plan_costs(420, 0);
+    let plan = evaluate_plan_with_costs(&f, 1_000_000, &costs);
 
-    let costs = ExternalCosts {
-        network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
-        priority_fee_lamports: 420,
-        tip_lamports: 0,
-        raw_per_lamport: Some((1, 1)),
-    };
-    let plan = evaluate_loop(
-        &ArbLoop {
-            flash_reserve: f.reserve_key,
-            loan_mint: f.loan_mint,
-            pool_a: f.pool_a,
-            pool_b: f.pool_b,
-        },
-        &f.flash,
-        &f.dex,
-        &f.view,
-        1_000_000,
-        &costs,
-    )
-    .expect("plan");
-
-    let mut c = constraints();
-    c.compute_unit_limit = 400_000;
-    c.compute_unit_price_micro_lamports = 1_050;
     let composed = compose_flash_arb(
         &f.flash,
         &f.dex,
         &f.view,
         &plan,
         &accounts(),
-        &c,
+        &constraints(),
+        420,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
     )
     .expect("composed");
 
-    assert_eq!(composed.priority_fee_lamports().unwrap(), 420);
+    assert_eq!(composed.priority_fee_lamports, 420);
     assert_eq!(composed.total_cost_lamports().unwrap(), plan.cost_lamports);
 }
 
 #[test]
-fn seal_enforces_size_and_static_key_count() {
+fn seal_enforces_v1_size_cap_and_unique_static_keys() {
     let f = build_fixture();
     let plan = evaluate_plan(&f, 1_000_000);
     let composed = compose_flash_arb(
@@ -482,39 +539,123 @@ fn seal_enforces_size_and_static_key_count() {
         &plan,
         &accounts(),
         &constraints(),
+        0,
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
     )
     .expect("composed");
 
-    let message = seal_message(
+    let sealed = seal_message_v1(
         &Pubkey::new_unique(),
         &composed.instructions,
-        &[],
+        &budget(),
         Hash::new_unique(),
-        1232,
+        &constraints(),
     )
     .expect("sealed");
 
-    let static_keys = match &message {
-        arb_tx_reexport::V0(m) => m.account_keys.len(),
-        arb_tx_reexport::Legacy(_) => panic!("sealed message must be v0"),
+    let message = match &sealed.message {
+        VersionedMessageV1::V1(m) => m,
+        other => panic!("sealed message must be v1, got {other:?}"),
     };
-    assert!(static_keys > 10);
-    assert!(message.serialize().len() <= 1232);
+    assert_eq!(sealed.message_bytes()[0], TX_V1_VERSION_BYTE);
+    assert!(message.account_keys.len() > 10);
+    assert!(message.account_keys.len() <= TX_V1_MAX_ADDRESSES);
+    let unique: BTreeSet<_> = message.account_keys.iter().collect();
+    assert_eq!(
+        unique.len(),
+        message.account_keys.len(),
+        "v1 static keys must be deduplicated"
+    );
+    assert!(sealed.size_bytes <= TX_V1_MAX_SIZE);
+    assert_eq!(
+        sealed.unsigned_wire().len(),
+        sealed.size_bytes,
+        "envelope = 0x81-prefixed message + signature slots"
+    );
 
-    let err = seal_message(
+    let err = seal_message_v1(
         &Pubkey::new_unique(),
         &composed.instructions,
-        &[],
+        &budget(),
         Hash::new_unique(),
-        64,
+        &TxConstraints {
+            max_message_size: 200,
+            ..constraints()
+        },
     )
     .unwrap_err();
     assert!(err.to_string().contains("too large"), "{err}");
 }
 
-mod arb_tx_reexport {
-    pub use solana_sdk::message::VersionedMessage::*;
+#[test]
+fn sealed_v1_envelope_signs_and_serializes_base64() {
+    let f = build_fixture();
+    let plan = evaluate_plan(&f, 1_000_000);
+    let _composed = compose_flash_arb(
+        &f.flash,
+        &f.dex,
+        &f.view,
+        &plan,
+        &accounts(),
+        &constraints(),
+        0,
+        None,
+        plan.leg_a.amount_out,
+        plan.total_repayment,
+    )
+    .expect("composed");
+
+    let keypair = KeypairV1::new_from_array([9u8; 32]);
+    let material = keypair.to_bytes();
+    let keypair = keypair_v1_from_bytes(&material).expect("keypair from material");
+    let payer: Pubkey = keypair.pubkey().to_bytes().into();
+    let user_is_payer = FlashArbAccounts {
+        user: payer,
+        ..accounts()
+    };
+    let composed = compose_flash_arb(
+        &f.flash,
+        &f.dex,
+        &f.view,
+        &plan,
+        &user_is_payer,
+        &constraints(),
+        0,
+        None,
+        plan.leg_a.amount_out,
+        plan.total_repayment,
+    )
+    .expect("composed with user as payer");
+    let sealed = seal_message_v1(
+        &payer,
+        &composed.instructions,
+        &budget(),
+        Hash::new_unique(),
+        &constraints(),
+    )
+    .expect("sealed");
+
+    let signed = sealed.sign(&keypair).expect("signed");
+    assert_eq!(signed.len(), sealed.size_bytes);
+    assert_eq!(signed[0], TX_V1_VERSION_BYTE);
+    let sig_bytes = usize::from(sealed.num_signatures) * 64;
+    assert_ne!(
+        &signed[sealed.size_bytes - sig_bytes..],
+        &vec![0u8; sig_bytes][..]
+    );
+
+    let b64 = sealed.signed_wire_base64(&keypair).expect("base64");
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&b64)
+        .expect("valid base64");
+    assert_eq!(decoded, signed);
+
+    let unsigned = sealed.unsigned_wire_base64();
+    let decoded_unsigned = base64::engine::general_purpose::STANDARD
+        .decode(&unsigned)
+        .expect("valid base64");
+    assert_eq!(decoded_unsigned.len(), sealed.size_bytes);
 }

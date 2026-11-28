@@ -34,10 +34,7 @@ const MIN_LOAN_AMOUNT: u64 = 2;
 struct NoSimulator;
 
 impl Simulator for NoSimulator {
-    fn simulate(
-        &self,
-        _message: &solana_sdk::message::VersionedMessage,
-    ) -> ArbResult<SimulationReport> {
+    fn simulate(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<SimulationReport> {
         Err(ArbError::Protocol("probe never executes".into()))
     }
 }
@@ -207,6 +204,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None,
                 KillSwitch::new(),
             ),
+            Vec::new(),
         );
 
         let mut write_version = write_version_i;

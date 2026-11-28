@@ -14,6 +14,9 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use solana_pubkey::Pubkey;
 use tracing::debug;
 
+pub mod data_feed;
+pub use data_feed::{DataFeedProvider, YellowstoneGeyserProvider};
+
 /// Raw account update as delivered by any feed (WebSocket, gRPC, replay).
 #[derive(Debug, Clone)]
 pub struct AccountUpdate {

@@ -15,8 +15,8 @@ use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, Spr
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
-    compose_flash_arb, seal_message, FlashArbAccounts, TxConstraints,
-    BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
+    BASE_FEE_LAMPORTS_PER_SIGNATURE, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
 use std::sync::Arc;
@@ -29,6 +29,9 @@ pub struct Engine {
     pub risk: RiskConfig,
     pub strategy: StrategyConfig,
     pub executor: Executor,
+    /// Jito tip accounts; when the dynamic tip is positive, one of these is
+    /// chosen pseudorandomly per cycle (by slot) for the trailing transfer.
+    pub tip_accounts: Vec<solana_pubkey::Pubkey>,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -54,6 +57,7 @@ impl Engine {
         risk: RiskConfig,
         strategy: StrategyConfig,
         executor: Executor,
+        tip_accounts: Vec<solana_pubkey::Pubkey>,
     ) -> Self {
         Self {
             dex,
@@ -62,6 +66,7 @@ impl Engine {
             risk,
             strategy,
             executor,
+            tip_accounts,
         }
     }
 
@@ -218,22 +223,25 @@ impl Engine {
         };
 
         let constraints = TxConstraints {
-            compute_unit_limit: self.risk.compute_unit_limit,
-            compute_unit_price_micro_lamports: self.risk.max_compute_unit_price,
-            max_compute_unit_price: self.risk.max_compute_unit_price,
-            max_message_size: self.risk.max_message_size,
+            max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
             max_tip_lamports: self.risk.max_tip_lamports,
+            max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
-        let priority_fee = arb_math::mul_div_ceil(
-            u128::from(constraints.compute_unit_price_micro_lamports),
-            u128::from(constraints.compute_unit_limit),
+        // On Transaction v1 (SIMD-0385) the priority fee is a total in
+        // lamports carried in the message config; the configured
+        // price-per-CU cap is converted to its total and then bounded by the
+        // absolute lamport cap.
+        let priority_fee_lamports = arb_math::mul_div_ceil(
+            u128::from(self.risk.max_compute_unit_price),
+            u128::from(self.risk.compute_unit_limit),
             1_000_000,
         )?;
-        let priority_fee = u64::try_from(priority_fee)
-            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?;
+        let priority_fee_lamports = u64::try_from(priority_fee_lamports)
+            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
+            .min(self.risk.max_priority_fee_lamports);
         let costs = ExternalCosts {
             network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
-            priority_fee_lamports: priority_fee,
+            priority_fee_lamports,
             tip_lamports: 0,
             raw_per_lamport: self.strategy.loan_mint_raw_per_lamport,
         };
@@ -292,6 +300,27 @@ impl Engine {
         self.executor
             .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
 
+        let tip = if tip_lamports > 0 {
+            if self.tip_accounts.is_empty() {
+                return Err(ArbError::Risk(
+                    arb_errors::RiskRejection::TransactionConstraints(
+                        "dynamic tip configured but no jito tip accounts are set".into(),
+                    ),
+                ));
+            }
+            // Spread across the tip-account set: the cycle head slot selects
+            // the account so consecutive bundles do not skew one tip account.
+            let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
+            let index = usize::try_from(clock.slot.0 % len).unwrap_or(0);
+            let tip_account = self.tip_accounts[index];
+            Some(TipTransfer {
+                tip_account,
+                lamports: tip_lamports,
+            })
+        } else {
+            None
+        };
+
         let composed = compose_flash_arb(
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -299,17 +328,24 @@ impl Engine {
             &plan,
             accounts,
             &constraints,
-            None,
+            priority_fee_lamports,
+            tip,
             min_out_a,
             min_out_b,
         )?;
 
-        let message = seal_message(
+        let budget = V1Budget {
+            compute_unit_limit: self.risk.compute_unit_limit,
+            loaded_accounts_data_size_limit: self.risk.loaded_accounts_data_size_limit,
+            priority_fee_lamports,
+            heap_size: None,
+        };
+        let sealed = seal_message_v1(
             &accounts.user,
             &composed.instructions,
-            &[],
+            &budget,
             blockhash.hash,
-            constraints.max_message_size,
+            &constraints,
         )?;
 
         let outcome = self.executor.execute(
@@ -317,7 +353,7 @@ impl Engine {
             &view,
             clock.slot.0,
             &composed,
-            &message,
+            &sealed,
             blockhash,
             block_height,
             &self.risk,
@@ -400,10 +436,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Simulator for CountingSimulator {
-        fn simulate(
-            &self,
-            _message: &solana_sdk::message::VersionedMessage,
-        ) -> ArbResult<SimulationReport> {
+        fn simulate(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<SimulationReport> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(SimulationReport {
                 units_consumed: self.units,
@@ -416,7 +449,10 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Submitter for CountingSubmitter {
-        fn submit(&self, _message: &solana_sdk::message::VersionedMessage) -> ArbResult<Signature> {
+        fn signed_wire(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<String> {
+            Ok("signed-wire".to_string())
+        }
+        fn submit(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([9u8; 64]))
         }
@@ -615,7 +651,7 @@ mod tests {
             KillSwitch::new(),
         );
 
-        let engine = Engine::new(dex, flash, store, risk, strategy, executor);
+        let engine = Engine::new(dex, flash, store, risk, strategy, executor, Vec::new());
 
         let accounts = FlashArbAccounts {
             user: Pubkey::new_unique(),
@@ -652,6 +688,7 @@ mod tests {
         match report.outcome {
             ExecutionOutcome::SimulatedOnly { .. } => {}
             ExecutionOutcome::Submitted { .. } => panic!("shadow must not submit"),
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow must not bundle"),
         }
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 1);
@@ -671,6 +708,7 @@ mod tests {
             ExecutionOutcome::Submitted { signature, .. } => {
                 assert_eq!(signature, Signature::from([9u8; 64]).to_string());
             }
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("canary must submit via RPC"),
             ExecutionOutcome::SimulatedOnly { .. } => panic!("canary must submit"),
         }
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 1);

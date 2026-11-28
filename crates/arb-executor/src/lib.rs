@@ -10,9 +10,9 @@ use arb_config::AppMode;
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
-use arb_tx::ComposedFlashArb;
+use arb_tx::{ComposedFlashArb, SealedV1};
 use arb_types::SnapshotView;
-use solana_sdk::message::VersionedMessage;
+use serde_json::json;
 use solana_sdk::signature::Signature;
 
 /// One simulation result as reported by the transport layer.
@@ -22,15 +22,77 @@ pub struct SimulationReport {
     pub logs: Vec<String>,
 }
 
-/// Transport-level simulation (RPC `simulateTransaction`, or a replay harness).
+/// Transport-level simulation (RPC `simulateTransaction` on the unsigned v1
+/// wire envelope with `sigVerify: false`, or a replay harness).
 pub trait Simulator: Send + Sync {
-    fn simulate(&self, message: &VersionedMessage) -> ArbResult<SimulationReport>;
+    fn simulate(&self, sealed: &SealedV1) -> ArbResult<SimulationReport>;
 }
 
 /// Transport-level signed submission. Implementations own the signing
-/// material; this trait receives only the sealed message.
+/// material; this trait receives only the sealed v1 message and returns the
+/// signature of the submitted transaction.
 pub trait Submitter: Send + Sync {
-    fn submit(&self, message: &VersionedMessage) -> ArbResult<Signature>;
+    /// Serializes and signs the sealed v1 envelope, returning the base64
+    /// wire form used by both RPC submission and bundle dispatch.
+    fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String>;
+    /// Submits the sealed v1 transaction and returns its signature.
+    fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature>;
+}
+
+/// Transport-level Jito bundle dispatch. Receives the already-signed base64
+/// v1 envelope and submits it as a single-transaction bundle; the returned
+/// string is the bundle id (`received` does not imply `landed`; status must
+/// be polled via `getBundleStatuses`).
+pub trait BundleDispatcher: Send + Sync {
+    fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
+}
+
+/// Jito block-engine bundle dispatcher (JSON-RPC `sendBundle`, base64 v1
+/// envelopes only).
+pub struct JitoBundleDispatcher {
+    block_engine_url: String,
+}
+
+impl JitoBundleDispatcher {
+    pub fn new(block_engine_url: String) -> Self {
+        Self { block_engine_url }
+    }
+}
+
+impl BundleDispatcher for JitoBundleDispatcher {
+    fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendBundle",
+            "params": [[tx_b64]],
+        });
+        let response = ureq::post(&self.block_engine_url)
+            .header("content-type", "application/json")
+            .send_json(&body)
+            .map_err(|e| ArbError::Executor(format!("sendBundle transport error: {e}")))?;
+        if !response.status().is_success() {
+            return Err(ArbError::Executor(format!(
+                "sendBundle http status {}",
+                response.status()
+            )));
+        }
+        let response: serde_json::Value = response
+            .into_body()
+            .read_json()
+            .map_err(|e| ArbError::Executor(format!("sendBundle response decode error: {e}")))?;
+        if let Some(err) = response.get("error") {
+            return Err(ArbError::Executor(format!("sendBundle rpc error: {err}")));
+        }
+        let bundle_id = response
+            .get("result")
+            .and_then(|r| r.as_str())
+            .ok_or_else(|| {
+                ArbError::Executor("sendBundle response missing result bundle id".to_string())
+            })?
+            .to_string();
+        Ok(bundle_id)
+    }
 }
 
 /// Transport-level blockhash context.
@@ -84,6 +146,10 @@ pub enum ExecutionOutcome {
         signature: String,
         units_consumed: u64,
     },
+    BundleSubmitted {
+        bundle_id: String,
+        units_consumed: u64,
+    },
     SimulatedOnly {
         units_consumed: u64,
         reason: String,
@@ -99,6 +165,7 @@ pub struct Executor {
     pub policy: ExecutionPolicy,
     pub simulator: Box<dyn Simulator>,
     pub submitter: Option<Box<dyn Submitter>>,
+    pub bundle_dispatcher: Option<Box<dyn BundleDispatcher>>,
     pub kill_switch: KillSwitch,
 }
 
@@ -113,8 +180,16 @@ impl Executor {
             policy,
             simulator,
             submitter,
+            bundle_dispatcher: None,
             kill_switch,
         }
+    }
+
+    /// Attaches a Jito bundle dispatcher; when set, live submissions are
+    /// routed as bundles instead of plain RPC sends.
+    pub fn with_bundle_dispatcher(mut self, dispatcher: Box<dyn BundleDispatcher>) -> Self {
+        self.bundle_dispatcher = Some(dispatcher);
+        self
     }
 
     /// Run the full pre-submission pipeline for one composed transaction.
@@ -125,7 +200,7 @@ impl Executor {
         view: &SnapshotView,
         head_slot: u64,
         _composed: &ComposedFlashArb,
-        message: &VersionedMessage,
+        sealed: &SealedV1,
         blockhash: &BlockhashContext,
         block_height: u64,
         risk: &arb_config::RiskConfig,
@@ -149,7 +224,7 @@ impl Executor {
 
         let report = self
             .simulator
-            .simulate(message)
+            .simulate(sealed)
             .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
         if report.units_consumed > u64::from(risk.compute_unit_limit) {
             return Err(ArbError::Simulation(SimulationError::ComputeUnits {
@@ -165,7 +240,15 @@ impl Executor {
                         "live submission enabled but no submitter is configured".into(),
                     )
                 })?;
-                let signature = submitter.submit(message)?;
+                if let Some(dispatcher) = &self.bundle_dispatcher {
+                    let tx_b64 = submitter.signed_wire(sealed)?;
+                    let bundle_id = dispatcher.dispatch(&tx_b64)?;
+                    return Ok(ExecutionOutcome::BundleSubmitted {
+                        bundle_id,
+                        units_consumed: report.units_consumed,
+                    });
+                }
+                let signature = submitter.submit(sealed)?;
                 Ok(ExecutionOutcome::Submitted {
                     signature: signature.to_string(),
                     units_consumed: report.units_consumed,
@@ -209,7 +292,7 @@ mod tests {
     }
 
     impl Simulator for MockSimulator {
-        fn simulate(&self, _message: &VersionedMessage) -> ArbResult<SimulationReport> {
+        fn simulate(&self, _sealed: &SealedV1) -> ArbResult<SimulationReport> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
                 return Err(ArbError::Simulation(SimulationError::Failed(
@@ -228,7 +311,10 @@ mod tests {
     }
 
     impl Submitter for MockSubmitter {
-        fn submit(&self, _message: &VersionedMessage) -> ArbResult<Signature> {
+        fn signed_wire(&self, _sealed: &SealedV1) -> ArbResult<String> {
+            Ok("signed-wire".to_string())
+        }
+        fn submit(&self, _sealed: &SealedV1) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([7u8; 64]))
         }
@@ -241,18 +327,35 @@ mod tests {
         }
     }
 
-    fn message() -> VersionedMessage {
-        VersionedMessage::V0(solana_sdk::message::v0::Message {
-            header: solana_sdk::message::MessageHeader {
-                num_required_signatures: 1,
-                num_readonly_signed_accounts: 0,
-                num_readonly_unsigned_accounts: 0,
-            },
-            account_keys: vec![solana_pubkey::Pubkey::new_unique()],
-            recent_blockhash: solana_sdk::hash::Hash::new_unique(),
-            instructions: vec![],
-            address_table_lookups: vec![],
-        })
+    fn sealed() -> SealedV1 {
+        use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
+        use solana_instruction::Instruction;
+
+        let payer = solana_pubkey::Pubkey::new_unique();
+        let instructions = vec![Instruction {
+            program_id: solana_sdk::sysvar::clock::ID,
+            accounts: vec![solana_instruction::AccountMeta::new_readonly(payer, false)],
+            data: vec![],
+        }];
+        let budget = V1Budget {
+            compute_unit_limit: 100_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+            priority_fee_lamports: 0,
+            heap_size: None,
+        };
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_message_size: TX_V1_MAX_SIZE,
+        };
+        seal_message_v1(
+            &payer,
+            &instructions,
+            &budget,
+            solana_sdk::hash::Hash::new_unique(),
+            &constraints,
+        )
+        .expect("sealed v1 fixture")
     }
 
     fn blockhash_ctx() -> BlockhashContext {
@@ -311,7 +414,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 999,
                 &risk(),
@@ -344,7 +447,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -375,7 +478,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -406,7 +509,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -438,7 +541,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -449,6 +552,7 @@ mod tests {
                 assert_eq!(units_consumed, 100);
             }
             ExecutionOutcome::Submitted { .. } => panic!("must not submit in shadow mode"),
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("must not bundle in shadow mode"),
         }
         assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
         assert_eq!(sim_calls.load(Ordering::SeqCst), 1);
@@ -475,7 +579,7 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -485,6 +589,7 @@ mod tests {
             ExecutionOutcome::Submitted { signature, .. } => {
                 assert_eq!(signature, Signature::from([7u8; 64]).to_string());
             }
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("canary must submit via RPC"),
             ExecutionOutcome::SimulatedOnly { .. } => panic!("canary must submit"),
         }
         assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
@@ -508,13 +613,70 @@ mod tests {
                 &empty_view(),
                 1,
                 &test_composed(),
-                &message(),
+                &sealed(),
                 &blockhash_ctx(),
                 1,
                 &risk(),
             )
             .unwrap_err();
         assert!(err.to_string().contains("no submitter"), "{err}");
+    }
+
+    struct MockDispatcher {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BundleDispatcher for MockDispatcher {
+        fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(tx_b64, "signed-wire", "dispatcher receives the signed wire");
+            Ok("bundle-abc".to_string())
+        }
+    }
+
+    #[test]
+    fn bundle_dispatcher_routes_signed_wire_and_reports_bundle() {
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_bundle_dispatcher(Box::new(MockDispatcher {
+            calls: Arc::clone(&dispatch_calls),
+        }));
+        let outcome = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &test_composed(),
+                &sealed(),
+                &blockhash_ctx(),
+                1,
+                &risk(),
+            )
+            .expect("bundled");
+        match outcome {
+            ExecutionOutcome::BundleSubmitted {
+                bundle_id,
+                units_consumed,
+            } => {
+                assert_eq!(bundle_id, "bundle-abc");
+                assert_eq!(units_consumed, 100);
+            }
+            _ => panic!("must route through the bundle dispatcher"),
+        }
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 0, "no RPC send");
     }
 
     fn test_plan() -> ArbPlan {
@@ -585,9 +747,8 @@ mod tests {
     fn test_composed() -> ComposedFlashArb {
         ComposedFlashArb {
             instructions: vec![],
-            borrow_index: 2,
-            compute_unit_limit: 100_000,
-            compute_unit_price_micro_lamports: 0,
+            borrow_index: 0,
+            priority_fee_lamports: 0,
             tip_lamports: 0,
             network_fee_lamports: 5_000,
         }

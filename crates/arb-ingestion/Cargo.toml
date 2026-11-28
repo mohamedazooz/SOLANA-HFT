@@ -11,3 +11,15 @@ arb-errors = { workspace = true }
 solana-pubkey = { workspace = true }
 tracing = { workspace = true }
 crossbeam-channel = "0.5"
+yellowstone-grpc-client = { workspace = true, optional = true }
+yellowstone-grpc-proto = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time"] }
+futures-util = { workspace = true, optional = true, features = ["std"] }
+
+[features]
+geyser = [
+  "dep:yellowstone-grpc-client",
+  "dep:yellowstone-grpc-proto",
+  "dep:tokio",
+  "dep:futures-util",
+]
