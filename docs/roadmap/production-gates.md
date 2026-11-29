@@ -26,7 +26,7 @@ Honest status per gate at the completion of the library + bot implementation.
 | 3 | Kamino borrow/repay fee rules | Pass | kLend adapter reproduces the on-chain flash-loan fee math (`flash_loan_fee_sf`, minimum origination fee) with source-derived constants. |
 | 4 | Two-pool simulation + rollback | Pass | Engine cycle tests cover simulate-only vs submit, rollback semantics via flash-loan failure, and kill-switch pre-emption. |
 | 5 | Token-2022 matrix | Partial | Token-2022 detection, extension parsing, and transfer-fee handling are implemented and tested; the full rejection matrix against real Token-2022 pools is not exhausted. |
-| 6 | Feed reconnect/freshness/fork | Partial | Fork regression detection, staleness/coherence rejection and replay tests pass. The bot binary polls JSON-RPC; WebSocket/yellowstone-gRPC reconnect flows specified in docs/03 are NOT wired into the binary. |
+| 6 | WebSocket reconnect/freshness/fork | Partial | Fork regression detection, staleness/coherence rejection and replay tests pass. The bot binary now uses one Solana PubSub WebSocket connection with ordered endpoint failover. Disconnects stop quoting until a complete HTTP snapshot rebuild succeeds. This transport path still requires successful compile and integration-test evidence before this gate can pass. |
 | 7 | Size/CU/ALT constraints | Pass | Hard 1232-byte message cap, CU budget with post-simulation reconciliation, bin-array bounds, ATA/vault account enumeration — all enforced and tested. |
 | 8 | Signer isolation | Pass | Signing material is loaded only when the landing policy is `LiveSubmit`; read-only/shadow provably hold no keys. URL secrets are redacted in logs. |
 | 9 | Kill switch + caps + operator controls | Pass | Kill switch engages on fatal state errors and on a configurable consecutive-failure threshold; notional/CU/tip/slippage caps are config-enforced with mainnet safety validation. |
@@ -36,9 +36,8 @@ Honest status per gate at the completion of the library + bot implementation.
 
 ### Bottom line
 
-The engine, adapters, risk gate, executor and binary are complete and tested
-offline (99 tests, clippy clean, fmt clean). The system is production-shaped
-but NOT production-approved: gate 10 requires a shadow soak against a live
-endpoint, gate 11 requires an independent review, and gate 12 requires an
-explicit human decision. Submission remains disabled by configuration until
-then.
+The protocol libraries and existing engine tests remain the baseline; the new
+WebSocket worker and reconnect orchestration still require a clean build, test
+run, provider fault-injection and shadow soak. The system is NOT
+production-approved: gates 6, 10, 11 and 12 remain open until their evidence
+exists. Submission must remain disabled by configuration until then.

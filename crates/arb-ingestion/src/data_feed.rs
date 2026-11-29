@@ -1,368 +1,578 @@
-//! Pluggable low-latency data feeds (docs/03).
+//! Solana JSON-RPC WebSocket account feed.
 //!
-//! [`DataFeedProvider`] is the push-based feed abstraction: subscribers name
-//! the accounts they care about (Meteora `LbPair` + `BinArray`, comparison
-//! DEX pools, kLend reserves) and pull normalized [`AccountUpdate`]s with a
-//! bounded wait. Implementations:
-//!
-//! - `geyser` feature: Yellowstone gRPC (Geyser) account subscriptions over
-//!   the two-way gRPC stream; filter updates are pushed on the live stream,
-//!   so `subscribe`/`unsubscribe` never reconnect.
-//! - DoubleZero Edge multicast shreds: integration point only — no vendor
-//!   SDK is published for the Rust client yet, so no stub code ships here.
-//!   (Jito ShredStream is sunset; do not add a ShredStream backend.)
+//! One PubSubClient multiplexes accountSubscribe and slotSubscribe requests.
+//! The worker owns its Tokio runtime; callers use a synchronous bounded API.
+//! A stream disconnect invalidates local state. The feed reconnects to the
+//! next configured endpoint and restores all subscriptions, but consumers
+//! must rebuild their account snapshot after every Connected event.
 
 use crate::AccountUpdate;
 use arb_errors::{ArbError, ArbResult, ProviderError};
-use solana_pubkey::Pubkey;
-use std::time::Duration;
+use arb_types::{ProviderId, UnixTimestampNs};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use futures_util::StreamExt;
+use solana_account_decoder_client_types::UiAccount;
+use solana_client::{nonblocking::pubsub_client::PubsubClient, rpc_config::RpcAccountInfoConfig};
+use solana_sdk::{commitment_config::CommitmentConfig, pubkey::Pubkey};
+use std::{
+    collections::BTreeSet,
+    str::FromStr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-/// Push-capable account feed (Yellowstone gRPC today, DoubleZero Edge later).
-///
-/// Implementations must be usable from the synchronous ingestion thread:
-/// `next_update` blocks for at most `timeout` and returns `Ok(None)` when the
-/// feed is quiet. Errors are terminal: after an error is delivered the feed
-/// is dead and the operator must reconnect (fresh provider).
+/// Normalized events from the live feed.
+#[derive(Debug, Clone)]
+pub enum FeedEvent {
+    /// An account changed at the supplied bank slot.
+    Account(AccountUpdate),
+    /// The WebSocket is connected and all retained subscriptions are restored.
+    Connected { provider: String },
+    /// The previous WebSocket session ended; account state must be rebuilt.
+    Disconnected { provider: String, reason: String },
+    /// Slot heartbeat. It is not an account update and must not change account state.
+    Slot { slot: u64 },
+}
+
+/// Push-capable account feed. Subscription intent is retained across reconnects.
 pub trait DataFeedProvider: Send {
-    /// Adds account keys to the subscription set (idempotent). Must be called
-    /// with the full working set (`LbPair`s, `BinArray`s, comparison pools,
-    /// reserves); providers that cannot delta-update reconnect internally.
     fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
-
-    /// Removes account keys from the subscription set (best effort).
-    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
-
-    /// Pulls the next update, waiting at most `timeout`. `Ok(None)` = quiet.
-    fn next_update(&mut self, timeout: Duration) -> ArbResult<Option<AccountUpdate>>;
-
-    /// Feed identity for logs and provenance labels.
+    fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>>;
     fn describe(&self) -> String;
 }
 
-#[cfg(feature = "geyser")]
-mod geyser {
-    use super::*;
-    use arb_errors::IngestionError;
-    use arb_types::{ProviderId, UnixTimestampNs};
-    use crossbeam_channel::{unbounded, Receiver as CbReceiver, Sender as CbSender};
-    use futures_util::{SinkExt, StreamExt};
-    use std::collections::{BTreeSet, HashMap};
-    use std::sync::Arc;
-    use tokio::sync::mpsc as tokio_mpsc;
-    use yellowstone_grpc_client::GeyserGrpcClient;
-    use yellowstone_grpc_proto::geyser::{
-        subscribe_update::UpdateOneof, CommitmentLevel, SubscribeRequest,
-        SubscribeRequestFilterAccounts, SubscribeRequestPing, SubscribeUpdate,
-    };
+enum FeedCommand {
+    Subscribe(Vec<Pubkey>, SyncSender<Result<(), String>>),
+    Shutdown,
+}
 
-    #[derive(Debug, Clone)]
-    enum FeedCommand {
-        Subscribe(Vec<String>),
-        Unsubscribe(Vec<String>),
-        Shutdown,
-    }
+/// A single WebSocket PubSub connection with ordered endpoint failover.
+pub struct SolanaWebSocketProvider {
+    command_tx: tokio_mpsc::UnboundedSender<FeedCommand>,
+    events: Receiver<ArbResult<FeedEvent>>,
+    subscribed: BTreeSet<Pubkey>,
+    active_endpoint: Arc<Mutex<String>>,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+}
 
-    /// Yellowstone gRPC (Geyser) feed. A dedicated worker thread owns the
-    /// tokio runtime and the gRPC stream; the public API is synchronous.
-    pub struct YellowstoneGeyserProvider {
-        cmd_tx: tokio_mpsc::UnboundedSender<FeedCommand>,
-        updates: CbReceiver<ArbResult<AccountUpdate>>,
-        subscribed: BTreeSet<Pubkey>,
-        endpoint: String,
-    }
-
-    impl YellowstoneGeyserProvider {
-        /// Connects and starts the stream worker. `token` authenticates via
-        /// the `x-token` header (empty/None for open endpoints).
-        pub fn connect(endpoint: String, token: Option<String>) -> ArbResult<Self> {
-            let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
-            let (updates_tx, updates_rx): (CbSender<ArbResult<AccountUpdate>>, _) = unbounded();
-
-            let worker_endpoint = endpoint.clone();
-            std::thread::Builder::new()
-                .name("yellowstone-geyser-worker".to_string())
-                .spawn(move || {
-                    run_worker(worker_endpoint, token, cmd_rx, updates_tx);
-                })
-                .map_err(|e| {
-                    ArbError::Provider(ProviderError::Transport(format!(
-                        "failed to spawn gRPC worker thread: {e}"
-                    )))
-                })?;
-
-            Ok(Self {
-                cmd_tx,
-                updates: updates_rx,
-                subscribed: BTreeSet::new(),
-                endpoint,
-            })
+impl SolanaWebSocketProvider {
+    /// Connects to the first healthy endpoint. Later disconnects rotate through
+    /// the remaining endpoints and re-subscribe the retained account set.
+    pub fn connect(endpoints: Vec<String>) -> ArbResult<Self> {
+        let endpoints: Vec<String> = endpoints
+            .into_iter()
+            .map(|url| url.trim().to_string())
+            .filter(|url| !url.is_empty())
+            .collect();
+        if endpoints.is_empty() {
+            return Err(transport_error("no WebSocket endpoints configured"));
         }
 
-        fn base58(keys: &[Pubkey]) -> Vec<String> {
-            keys.iter().map(|k| k.to_string()).collect()
-        }
-
-        fn send(&self, command: FeedCommand) -> ArbResult<()> {
-            self.cmd_tx
-                .send(command)
-                .map_err(|_| ArbError::Ingestion(IngestionError::ChannelClosed))
-        }
-    }
-
-    impl Drop for YellowstoneGeyserProvider {
-        fn drop(&mut self) {
-            let _ = self.cmd_tx.send(FeedCommand::Shutdown);
-        }
-    }
-
-    impl DataFeedProvider for YellowstoneGeyserProvider {
-        fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-            if keys.is_empty() {
-                return Ok(());
-            }
-            self.send(FeedCommand::Subscribe(Self::base58(keys)))?;
-            for key in keys {
-                self.subscribed.insert(*key);
-            }
-            Ok(())
-        }
-
-        fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-            if keys.is_empty() {
-                return Ok(());
-            }
-            self.send(FeedCommand::Unsubscribe(Self::base58(keys)))?;
-            for key in keys {
-                self.subscribed.remove(key);
-            }
-            Ok(())
-        }
-
-        fn next_update(&mut self, timeout: Duration) -> ArbResult<Option<AccountUpdate>> {
-            match self.updates.recv_timeout(timeout) {
-                Ok(Ok(update)) => Ok(Some(update)),
-                Ok(Err(e)) => Err(e),
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    Err(ArbError::Ingestion(IngestionError::ChannelClosed))
-                }
+        for endpoint in &endpoints {
+            if !(endpoint.starts_with("wss://") || endpoint.starts_with("ws://")) {
+                return Err(transport_error(format!(
+                    "invalid WebSocket endpoint scheme: {}",
+                    redact_url(endpoint)
+                )));
             }
         }
 
-        fn describe(&self) -> String {
-            format!("yellowstone-grpc({})", self.endpoint)
-        }
-    }
+        let (command_tx, command_rx) = tokio_mpsc::unbounded_channel();
+        let (event_tx, event_rx) = bounded(16_384);
+        let (first_ready_tx, first_ready_rx) = mpsc::sync_channel(1);
+        let active_endpoint = Arc::new(Mutex::new(String::new()));
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let write_version = Arc::new(AtomicU64::new(1));
+        let worker_endpoint = Arc::clone(&active_endpoint);
+        let worker_version = Arc::clone(&write_version);
+        let worker_health = Arc::clone(&healthy);
 
-    fn apply_filter_delta(
-        filters: &mut HashMap<String, SubscribeRequestFilterAccounts>,
-        keys: &[String],
-        subscribe: bool,
-    ) {
-        for key in keys {
-            if subscribe {
-                filters.insert(
-                    key.clone(),
-                    SubscribeRequestFilterAccounts {
-                        account: vec![key.clone()],
-                        owner: Vec::new(),
-                        filters: Vec::new(),
-                        nonempty_txn_signature: None,
-                        cuckoo_accounts_filter: None,
-                    },
+        std::thread::Builder::new()
+            .name("solana-websocket-feed".to_string())
+            .spawn(move || {
+                run_worker(
+                    endpoints,
+                    command_rx,
+                    event_tx,
+                    first_ready_tx,
+                    worker_endpoint,
+                    worker_version,
+                    worker_health,
                 );
-            } else {
-                filters.remove(key);
+            })
+            .map_err(|err| transport_error(format!("failed to spawn WebSocket worker: {err}")))?;
+
+        match first_ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(Ok(())) => Ok(Self {
+                command_tx,
+                events: event_rx,
+                subscribed: BTreeSet::new(),
+                active_endpoint,
+                healthy,
+            }),
+            Ok(Err(reason)) => Err(transport_error(reason)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = command_tx.send(FeedCommand::Shutdown);
+                Err(transport_error(
+                    "timed out waiting for an initial Solana WebSocket connection",
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(transport_error("WebSocket worker exited before connecting"))
             }
         }
     }
 
-    fn build_request(
-        filters: &HashMap<String, SubscribeRequestFilterAccounts>,
-    ) -> SubscribeRequest {
-        SubscribeRequest {
-            accounts: filters.clone(),
-            commitment: Some(CommitmentLevel::Processed as i32),
-            ..Default::default()
-        }
+    /// Returns false as soon as the worker detects a socket or subscription gap.
+    pub fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
     }
 
-    fn map_update(update: SubscribeUpdate, provider: &ProviderId) -> Option<AccountUpdate> {
-        let received_at_ns = UnixTimestampNs(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_nanos()
-                .try_into()
-                .ok()?,
-        );
-        match update.update_oneof? {
-            UpdateOneof::Account(account) => {
-                let info = account.account?;
-                Some(AccountUpdate {
-                    pubkey: Pubkey::try_from(info.pubkey.as_slice()).ok()?,
-                    owner: Pubkey::try_from(info.owner.as_slice()).ok()?,
-                    data: Arc::from(info.data.as_slice()),
-                    slot: account.slot,
-                    write_version: info.write_version,
-                    provider: provider.clone(),
-                    received_at_ns,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn run_worker(
-        endpoint: String,
-        token: Option<String>,
-        mut cmd_rx: tokio_mpsc::UnboundedReceiver<FeedCommand>,
-        updates_tx: CbSender<ArbResult<AccountUpdate>>,
-    ) {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                let _ = updates_tx.send(Err(ArbError::Provider(ProviderError::Transport(
-                    format!("tokio runtime build failed: {e}"),
-                ))));
-                return;
-            }
-        };
-
-        runtime.block_on(async move {
-            let builder = match GeyserGrpcClient::build_from_shared(endpoint) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = updates_tx.send(Err(ArbError::Provider(ProviderError::Transport(
-                        format!("invalid gRPC endpoint: {e}"),
-                    ))));
-                    return;
-                }
-            };
-            let builder = match token.as_deref() {
-                Some(t) if !t.is_empty() => match builder.x_token(Some(t.to_string())) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = updates_tx.send(Err(ArbError::Provider(
-                            ProviderError::Transport(format!("invalid x-token: {e}")),
-                        )));
-                        return;
-                    }
-                },
-                _ => builder,
-            };
-            let mut client = match builder.connect().await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = updates_tx.send(Err(ArbError::Provider(ProviderError::Transport(
-                        format!("gRPC connect failed: {e}"),
-                    ))));
-                    return;
-                }
-            };
-            let (mut sink, mut stream) = match client.subscribe().await {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let _ = updates_tx.send(Err(ArbError::Provider(ProviderError::Transport(
-                        format!("gRPC subscribe failed: {e}"),
-                    ))));
-                    return;
-                }
-            };
-
-            let mut filters: HashMap<String, SubscribeRequestFilterAccounts> = HashMap::new();
-            let provider = ProviderId::new("yellowstone-grpc");
-            loop {
-                tokio::select! {
-                    command = cmd_rx.recv() => {
-                        match command {
-                            None | Some(FeedCommand::Shutdown) => break,
-                            Some(FeedCommand::Subscribe(keys)) => {
-                                apply_filter_delta(&mut filters, &keys, true);
-                                if let Err(e) = sink.send(build_request(&filters)).await {
-                                    let _ = updates_tx.send(Err(ArbError::Provider(
-                                        ProviderError::Transport(format!(
-                                            "filter update failed: {e}"
-                                        )),
-                                    )));
-                                    break;
-                                }
-                            }
-                            Some(FeedCommand::Unsubscribe(keys)) => {
-                                apply_filter_delta(&mut filters, &keys, false);
-                                if let Err(e) = sink.send(build_request(&filters)).await {
-                                    let _ = updates_tx.send(Err(ArbError::Provider(
-                                        ProviderError::Transport(format!(
-                                            "filter update failed: {e}"
-                                        )),
-                                    )));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    item = stream.next() => {
-                        match item {
-                            None => {
-                                let _ = updates_tx.send(Err(ArbError::Ingestion(
-                                    IngestionError::ChannelClosed,
-                                )));
-                                break;
-                            }
-                            Some(Err(status)) => {
-                                let _ = updates_tx.send(Err(ArbError::Provider(
-                                    ProviderError::Transport(format!("gRPC stream error: {status}")),
-                                )));
-                                break;
-                            }
-                            Some(Ok(update)) => {
-                                if matches!(update.update_oneof, Some(UpdateOneof::Ping(_))) {
-                                    // Reply to the server keepalive so idle
-                                    // connections survive LB timeouts (60-90s
-                                    // idle close); the empty maps change no
-                                    // filters.
-                                    let pong = SubscribeRequest {
-                                        ping: Some(SubscribeRequestPing { id: 0 }),
-                                        ..Default::default()
-                                    };
-                                    if let Err(e) = sink.send(pong).await {
-                                        let _ = updates_tx.send(Err(ArbError::Provider(
-                                            ProviderError::Transport(format!(
-                                                "gRPC pong failed: {e}"
-                                            )),
-                                        )));
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if let Some(account_update) = map_update(update, &provider) {
-                                    if updates_tx.send(Ok(account_update)).is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
+    fn endpoint_label(&self) -> String {
+        self.active_endpoint
+            .lock()
+            .map(|value| redact_url(&value))
+            .unwrap_or_else(|_| "<endpoint unavailable>".to_string())
     }
 }
 
-#[cfg(feature = "geyser")]
-pub use geyser::YellowstoneGeyserProvider;
-
-#[cfg(not(feature = "geyser"))]
-/// Placeholder type that rejects every connection attempt with a typed
-/// error; keeps downstream wiring compilable without the `geyser` feature.
-pub struct YellowstoneGeyserProvider;
-
-#[cfg(not(feature = "geyser"))]
-impl YellowstoneGeyserProvider {
-    pub fn connect(_endpoint: String, _token: Option<String>) -> ArbResult<Self> {
-        Err(ArbError::Provider(ProviderError::YellowstoneNotCompiled))
+impl Drop for SolanaWebSocketProvider {
+    fn drop(&mut self) {
+        let _ = self.command_tx.send(FeedCommand::Shutdown);
     }
+}
+
+impl DataFeedProvider for SolanaWebSocketProvider {
+    fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        let fresh: Vec<Pubkey> = keys
+            .iter()
+            .filter(|key| !self.subscribed.contains(key))
+            .copied()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
+            .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
+
+        match ack_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(())) => {
+                self.subscribed.extend(fresh);
+                Ok(())
+            }
+            Ok(Err(reason)) => Err(transport_error(reason)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
+                "timed out waiting for accountSubscribe acknowledgements (60 seconds)",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(transport_error("WebSocket subscription worker stopped"))
+            }
+        }
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>> {
+        match self.events.recv_timeout(timeout) {
+            Ok(event) => event.map(Some),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err(transport_error("WebSocket event channel closed"))
+            }
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("solana-websocket({})", self.endpoint_label())
+    }
+}
+
+fn run_worker(
+    endpoints: Vec<String>,
+    mut command_rx: tokio_mpsc::UnboundedReceiver<FeedCommand>,
+    event_tx: Sender<ArbResult<FeedEvent>>,
+    first_ready_tx: SyncSender<Result<(), String>>,
+    active_endpoint: Arc<Mutex<String>>,
+    write_version: Arc<AtomicU64>,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            healthy.store(false, Ordering::Release);
+            let _ = first_ready_tx.send(Err(format!("Tokio runtime initialization failed: {err}")));
+            return;
+        }
+    };
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async move {
+        let mut subscribed = BTreeSet::<Pubkey>::new();
+        let mut endpoint_index = 0usize;
+        let mut backoff = Duration::from_millis(500);
+        let mut first_ready_tx = Some(first_ready_tx);
+
+        loop {
+            let mut connected: Option<(Arc<PubsubClient>, String)> = None;
+            for offset in 0..endpoints.len() {
+                let index = (endpoint_index + offset) % endpoints.len();
+                let endpoint = endpoints[index].clone();
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    PubsubClient::new(&endpoint),
+                )
+                .await
+                {
+                    Ok(Ok(client)) => {
+                        endpoint_index = index;
+                        connected = Some((Arc::new(client), endpoint));
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            endpoint = %redact_url(&endpoint),
+                            error = %err,
+                            "WebSocket connection failed; trying next endpoint"
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            endpoint = %redact_url(&endpoint),
+                            "WebSocket connection timed out; trying next endpoint"
+                        );
+                    }
+                }
+            }
+
+            let Some((client, endpoint)) = connected else {
+                healthy.store(false, Ordering::Release);
+                if let Some(ready) = first_ready_tx.take() {
+                    let _ = ready.send(Err("all configured WebSocket endpoints failed".into()));
+                    return;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {},
+                    command = command_rx.recv() => {
+                        match command {
+                            None | Some(FeedCommand::Shutdown) => return,
+                            Some(FeedCommand::Subscribe(keys, ack)) => {
+                                // Retain subscription intent while disconnected.
+                                // The caller must still check is_healthy() before quoting.
+                                subscribed.extend(keys);
+                                let _ = ack.send(Ok(()));
+                            }
+                        }
+                    }
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+                continue;
+            };
+
+            backoff = Duration::from_millis(500);
+            let provider_name = provider_name(&endpoint);
+            if let Ok(mut active) = active_endpoint.lock() {
+                *active = endpoint.clone();
+            }
+
+            let (failure_tx, failure_rx) = tokio_mpsc::unbounded_channel::<String>();
+            // Keep every local subscription task so a failed session cannot
+            // leave streams alive while the worker connects to a new endpoint.
+            let mut subscription_tasks = Vec::new();
+            let startup_result = async {
+                start_slot_subscription(
+                    Arc::clone(&client),
+                    event_tx.clone(),
+                    failure_tx.clone(),
+                    &mut subscription_tasks,
+                )
+                .await?;
+                for key in subscribed.iter().copied() {
+                    start_account_subscription(
+                        Arc::clone(&client),
+                        key,
+                        provider_name.clone(),
+                        event_tx.clone(),
+                        failure_tx.clone(),
+                        Arc::clone(&write_version),
+                        &mut subscription_tasks,
+                    )
+                    .await?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+
+            if let Err(reason) = startup_result {
+                for task in subscription_tasks.drain(..) {
+                    task.abort();
+                }
+                healthy.store(false, Ordering::Release);
+                if let Some(ready) = first_ready_tx.take() {
+                    let _ = ready.send(Err(reason.clone()));
+                    return;
+                }
+                let _ = send_control_event(
+                    &event_tx,
+                    FeedEvent::Disconnected {
+                        provider: provider_name,
+                        reason,
+                    },
+                );
+                endpoint_index = (endpoint_index + 1) % endpoints.len();
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+                continue;
+            }
+
+            healthy.store(true, Ordering::Release);
+            if let Some(ready) = first_ready_tx.take() {
+                let _ = ready.send(Ok(()));
+            }
+            let _ = send_control_event(
+                &event_tx,
+                FeedEvent::Connected {
+                    provider: provider_name.clone(),
+                },
+            );
+
+            let disconnect_reason = loop {
+                tokio::select! {
+                    command = command_rx.recv() => {
+                        match command {
+                            None | Some(FeedCommand::Shutdown) => {
+                                healthy.store(false, Ordering::Release);
+                                for task in subscription_tasks.drain(..) {
+                                    task.abort();
+                                }
+                                return;
+                            },
+                            Some(FeedCommand::Subscribe(keys, ack)) => {
+                                let mut reason = None;
+                                for key in keys {
+                                    if !subscribed.contains(&key) {
+                                        if let Err(err) = start_account_subscription(
+                                            Arc::clone(&client),
+                                            key,
+                                            provider_name.clone(),
+                                            event_tx.clone(),
+                                            failure_tx.clone(),
+                                            Arc::clone(&write_version),
+                                            &mut subscription_tasks,
+                                        ).await {
+                                            reason = Some(err);
+                                            break;
+                                        }
+                                        // Record only acknowledged subscriptions; failed starts must be retryable.
+                                        subscribed.insert(key);
+                                    }
+                                }
+                                match reason {
+                                    Some(reason) => {
+                                        let _ = ack.send(Err(reason.clone()));
+                                        break reason;
+                                    }
+                                    None => {
+                                        let _ = ack.send(Ok(()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    failure = failure_rx.recv() => {
+                        break failure.unwrap_or_else(|| "WebSocket subscription task stopped".into());
+                    }
+                }
+            };
+
+            healthy.store(false, Ordering::Release);
+            tracing::warn!(
+                provider = %provider_name,
+                reason = %disconnect_reason,
+                "WebSocket feed disconnected; account state requires a fresh HTTP snapshot"
+            );
+            let _ = send_control_event(
+                &event_tx,
+                FeedEvent::Disconnected {
+                    provider: provider_name,
+                    reason: disconnect_reason,
+                },
+            );
+
+            // Abort all old streams before reconnecting; otherwise their Arc client
+            // handles can keep the previous socket alive and emit stale updates.
+            for task in subscription_tasks.drain(..) {
+                task.abort();
+            }
+            drop(client);
+            endpoint_index = (endpoint_index + 1) % endpoints.len();
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(15));
+        }
+    });
+}
+
+async fn start_account_subscription(
+    client: Arc<PubsubClient>,
+    key: Pubkey,
+    provider: String,
+    event_tx: Sender<ArbResult<FeedEvent>>,
+    failure_tx: tokio_mpsc::UnboundedSender<String>,
+    write_version: Arc<AtomicU64>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let task = tokio::task::spawn_local(async move {
+        let config = RpcAccountInfoConfig {
+            encoding: Some(solana_account_decoder_client_types::UiAccountEncoding::Base64),
+            commitment: Some(CommitmentConfig::confirmed()),
+            ..RpcAccountInfoConfig::default()
+        };
+        match client.account_subscribe(&key, Some(config)).await {
+            Ok((mut notifications, _unsubscribe)) => {
+                let _ = ready_tx.send(Ok(()));
+                while let Some(notification) = notifications.next().await {
+                    let version = write_version.fetch_add(1, Ordering::Relaxed);
+                    let update = map_account_update(
+                        key,
+                        notification.context.slot,
+                        notification.value,
+                        &provider,
+                        version,
+                    );
+                    let event = update.map(FeedEvent::Account);
+                    match event_tx.try_send(event) {
+                        Ok(()) => {}
+                        Err(TrySendError::Full(_)) => {
+                            let _ = failure_tx.send(
+                                "WebSocket consumer queue overflowed; state is unsafe".into(),
+                            );
+                            return;
+                        }
+                        Err(TrySendError::Disconnected(_)) => return,
+                    }
+                }
+                let _ = failure_tx.send(format!("accountSubscribe stream ended for account {key}"));
+            }
+            Err(err) => {
+                let reason = format!("accountSubscribe failed for {key}: {err}");
+                let _ = ready_tx.send(Err(reason.clone()));
+                let _ = failure_tx.send(reason);
+            }
+        }
+    });
+    tasks.push(task);
+
+    ready_rx
+        .await
+        .map_err(|_| "account subscription task exited before acknowledgement".to_string())?
+}
+
+async fn start_slot_subscription(
+    client: Arc<PubsubClient>,
+    event_tx: Sender<ArbResult<FeedEvent>>,
+    failure_tx: tokio_mpsc::UnboundedSender<String>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let task = tokio::task::spawn_local(async move {
+        match client.slot_subscribe().await {
+            Ok((mut notifications, _unsubscribe)) => {
+                let _ = ready_tx.send(Ok(()));
+                while let Some(notification) = notifications.next().await {
+                    if event_tx
+                        .try_send(Ok(FeedEvent::Slot {
+                            slot: notification.slot,
+                        }))
+                        .is_err()
+                    {
+                        let _ = failure_tx
+                            .send("WebSocket consumer queue overflowed on slot heartbeat".into());
+                        return;
+                    }
+                }
+                let _ = failure_tx.send("slotSubscribe stream ended".into());
+            }
+            Err(err) => {
+                let reason = format!("slotSubscribe failed: {err}");
+                let _ = ready_tx.send(Err(reason.clone()));
+                let _ = failure_tx.send(reason);
+            }
+        }
+    });
+    tasks.push(task);
+
+    ready_rx
+        .await
+        .map_err(|_| "slot subscription task exited before acknowledgement".to_string())?
+}
+
+fn map_account_update(
+    pubkey: Pubkey,
+    slot: u64,
+    account: UiAccount,
+    provider: &str,
+    write_version: u64,
+) -> ArbResult<AccountUpdate> {
+    let owner = Pubkey::from_str(&account.owner)
+        .map_err(|err| transport_error(format!("invalid owner for account {pubkey}: {err}")))?;
+    let data = account.data.decode().ok_or_else(|| {
+        transport_error(format!(
+            "accountSubscribe returned non-binary data for {pubkey}"
+        ))
+    })?;
+    Ok(AccountUpdate {
+        pubkey,
+        owner,
+        data: Arc::from(data),
+        slot,
+        write_version,
+        provider: ProviderId::new(provider.to_string()),
+        received_at_ns: arb_types::now_unix_ns(),
+    })
+}
+
+fn provider_name(endpoint: &str) -> String {
+    let authority = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint)
+        .split('/')
+        .next()
+        .unwrap_or("unknown");
+    format!("ws:{authority}")
+}
+
+fn redact_url(url: &str) -> String {
+    match url.split_once('?') {
+        Some((base, _)) => format!("{base}?<redacted>"),
+        None => url.to_string(),
+    }
+}
+
+fn send_control_event(event_tx: &Sender<ArbResult<FeedEvent>>, event: FeedEvent) -> bool {
+    // Connection state transitions must never be silently dropped when the
+    // bounded account-update queue is busy. Backpressure here is intentional:
+    // the consumer must observe Disconnected/Connected before quoting resumes.
+    let mut message = Ok(event);
+    loop {
+        match event_tx.send_timeout(message, Duration::from_secs(1)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
+                message = returned;
+            }
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn transport_error(message: impl Into<String>) -> ArbError {
+    ArbError::Provider(ProviderError::Transport(message.into()))
 }

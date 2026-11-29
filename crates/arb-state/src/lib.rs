@@ -15,6 +15,7 @@ pub struct AccountStore {
     uncertain: AtomicBool,
     uncertain_reason: Mutex<Option<String>>,
     head_slot: RwLock<u64>,
+    live_feed_active: AtomicBool,
 }
 
 impl Default for AccountStore {
@@ -30,6 +31,7 @@ impl AccountStore {
             uncertain: AtomicBool::new(false),
             uncertain_reason: Mutex::new(None),
             head_slot: RwLock::new(0),
+            live_feed_active: AtomicBool::new(false),
         }
     }
 
@@ -49,7 +51,60 @@ impl AccountStore {
             .clone()
     }
 
+    /// Marks the live feed as healthy only after a complete HTTP snapshot has
+    /// been installed. While healthy, unchanged subscribed accounts remain
+    /// valid across slots; disconnects must disable this before any quote.
+    pub fn set_live_feed_active(&self, active: bool) {
+        self.live_feed_active.store(active, Ordering::SeqCst);
+    }
+
+    /// Public transport boundary for feed disconnects and delivery failures.
+    pub fn mark_uncertain_external(&self, reason: impl Into<String>) {
+        self.set_live_feed_active(false);
+        self.mark_uncertain(reason.into());
+    }
+
+    /// Atomically replaces the canonical state with a fresh HTTP recovery
+    /// snapshot. Uncertainty is cleared only after the replacement is complete.
+    pub fn replace_all(&self, updates: Vec<AccountUpdate>) -> ArbResult<()> {
+        if updates.is_empty() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let mut replacement: HashMap<Pubkey, AccountSnapshot> =
+            HashMap::with_capacity(updates.len());
+        let mut head = 0u64;
+        for update in updates {
+            head = head.max(update.slot);
+            let key = update.pubkey;
+            let snapshot = update.into_snapshot();
+            match replacement.get(&key) {
+                Some(existing)
+                    if (
+                        snapshot.slot,
+                        snapshot.write_version,
+                        snapshot.received_at_ns,
+                    ) <= (
+                        existing.slot,
+                        existing.write_version,
+                        existing.received_at_ns,
+                    ) => {}
+                _ => {
+                    replacement.insert(key, snapshot);
+                }
+            }
+        }
+        if replacement.is_empty() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        *self.snapshots.write().expect("store lock") = replacement;
+        *self.head_slot.write().expect("head slot lock") = head;
+        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        self.uncertain.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn mark_uncertain(&self, reason: String) {
+        self.live_feed_active.store(false, Ordering::SeqCst);
         self.uncertain.store(true, Ordering::SeqCst);
         {
             let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
@@ -63,6 +118,7 @@ impl AccountStore {
     /// Rebuild flag reset; the caller must repopulate from a fresh snapshot
     /// before quoting again.
     pub fn begin_rebuild(&self) {
+        self.live_feed_active.store(false, Ordering::SeqCst);
         self.uncertain.store(false, Ordering::SeqCst);
         *self.uncertain_reason.lock().expect("uncertainty lock") = None;
     }
@@ -78,11 +134,15 @@ impl AccountStore {
             let mut store = self.snapshots.write().expect("store lock");
             match store.get(&key) {
                 Some(existing) if update.slot < existing.slot.0 => {
+                    if update.received_at_ns <= existing.received_at_ns {
+                        return Ok(());
+                    }
                     Some((existing.slot.0, update.slot))
                 }
                 Some(existing)
-                    if (update.slot, update.write_version)
-                        <= (existing.slot.0, existing.write_version.0) =>
+                    if update.slot == existing.slot.0
+                        && (update.received_at_ns, update.write_version)
+                            <= (existing.received_at_ns, existing.write_version.0) =>
                 {
                     return Ok(());
                 }
@@ -134,6 +194,7 @@ impl AccountStore {
             return Err(ArbError::State(StateError::Uncertain));
         }
         let store = self.snapshots.read().expect("store lock");
+        let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
         let head = self.head_slot();
         let mut entries = HashMap::with_capacity(keys.len());
         let mut min_slot: Option<u64> = None;
@@ -145,7 +206,7 @@ impl AccountStore {
                     pubkey: *key,
                 }))?;
             let age = head.saturating_sub(snap.slot.0);
-            if age > max_staleness_slots {
+            if !live_feed_active && age > max_staleness_slots {
                 return Err(ArbError::Snapshot(SnapshotRejection::Stale {
                     age_slots: age,
                 }));
@@ -161,13 +222,18 @@ impl AccountStore {
             entries.insert(*key, snap.clone());
         }
         let spread = max_slot.unwrap_or(0).saturating_sub(min_slot.unwrap_or(0));
-        if spread > max_slot_skew {
+        if !live_feed_active && spread > max_slot_skew {
             return Err(ArbError::Snapshot(SnapshotRejection::Incoherent {
                 spread_slots: spread,
             }));
         }
         let view = SnapshotView::new(clock, entries);
-        view.coherent(max_slot_skew).map_err(ArbError::Snapshot)?;
+        view.coherent(if live_feed_active {
+            u64::MAX
+        } else {
+            max_slot_skew
+        })
+        .map_err(ArbError::Snapshot)?;
         Ok(view)
     }
 }
@@ -268,6 +334,53 @@ mod tests {
         assert!(!store.is_uncertain());
         store.apply(update(a, 21, 1)).unwrap();
         assert!(store.bundle(&[a], clock(21), 0, 2).is_ok());
+    }
+
+    #[test]
+    fn live_feed_keeps_unchanged_accounts_valid_across_slots() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        store.apply(update(a, 10, 1)).unwrap();
+        store.apply(update(b, 10, 1)).unwrap();
+        store.set_live_feed_active(true);
+        store.apply(update(a, 100, 2)).unwrap();
+        assert!(store.bundle(&[a, b], clock(100), 0, 0).is_ok());
+    }
+
+    #[test]
+    fn replace_all_recovers_uncertain_state_atomically() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        store.apply(update(a, 20, 1)).unwrap();
+        store.mark_uncertain_external("WebSocket disconnected");
+        assert!(store.is_uncertain());
+        store.replace_all(vec![update(a, 25, 1)]).unwrap();
+        assert!(!store.is_uncertain());
+        assert_eq!(store.head_slot(), 25);
+        store.set_live_feed_active(true);
+        assert!(store.bundle(&[a], clock(25), 0, 0).is_ok());
+    }
+
+    #[test]
+    fn delayed_lower_slot_update_is_ignored_but_newer_regression_is_a_fork() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        let mut current = update(a, 20, 1);
+        current.received_at_ns = UnixTimestampNs(20);
+        store.apply(current).unwrap();
+
+        let mut delayed = update(a, 19, 99);
+        delayed.received_at_ns = UnixTimestampNs(19);
+        assert!(store.apply(delayed).is_ok());
+        assert_eq!(store.get(&a).unwrap().slot, Slot(20));
+
+        let mut regression = update(a, 18, 100);
+        regression.received_at_ns = UnixTimestampNs(21);
+        assert!(matches!(
+            store.apply(regression),
+            Err(ArbError::State(StateError::ForkDetected { .. }))
+        ));
     }
 
     #[test]

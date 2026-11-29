@@ -282,8 +282,8 @@ pub struct Config {
     pub app_mode: AppMode,
     pub rpc_http_url: Option<String>,
     pub ws_url: Option<String>,
-    pub yellowstone_grpc_url: Option<String>,
-    pub yellowstone_token: Option<String>,
+    /// Ordered backup WebSocket endpoints used after the primary disconnects.
+    pub ws_fallback_urls: Vec<String>,
     pub signer_backend: SignerBackend,
     pub enable_live_submit: bool,
     pub keypair_path: Option<String>,
@@ -306,8 +306,7 @@ impl Default for Config {
             app_mode: AppMode::ReadOnly,
             rpc_http_url: None,
             ws_url: None,
-            yellowstone_grpc_url: None,
-            yellowstone_token: None,
+            ws_fallback_urls: Vec::new(),
             signer_backend: SignerBackend::Disabled,
             enable_live_submit: false,
             keypair_path: None,
@@ -370,15 +369,13 @@ impl Config {
                 self.ws_url = Some(v);
             }
         }
-        if let Ok(v) = std::env::var("YELLOWSTONE_GRPC_URL") {
-            if !v.is_empty() {
-                self.yellowstone_grpc_url = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("YELLOWSTONE_TOKEN") {
-            if !v.is_empty() {
-                self.yellowstone_token = Some(v);
-            }
+        if let Ok(v) = std::env::var("WS_FALLBACK_URLS") {
+            self.ws_fallback_urls = v
+                .split(',')
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_string)
+                .collect();
         }
         if let Ok(v) = std::env::var("SIGNER_BACKEND") {
             self.signer_backend = match v.as_str() {
@@ -413,6 +410,19 @@ impl Config {
     }
 
     pub fn validate(&self) -> ArbResult<Self> {
+        for (field, url) in self.ws_url.iter().map(|url| ("WS_URL", url)).chain(
+            self.ws_fallback_urls
+                .iter()
+                .map(|url| ("WS_FALLBACK_URLS", url)),
+        ) {
+            if !(url.starts_with("wss://") || url.starts_with("ws://")) {
+                return Err(ConfigError::InvalidValue {
+                    field,
+                    reason: "must use ws:// or wss://".to_string(),
+                }
+                .into());
+            }
+        }
         if self.enable_live_submit && !self.app_mode.allows_live_submission() {
             return Err(ConfigError::LiveSubmitForbidden(mode_name(self.app_mode)).into());
         }
@@ -568,6 +578,22 @@ mod tests {
         let cfg = Config::default().validate().unwrap();
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
+    }
+
+    #[test]
+    fn websocket_endpoints_require_a_websocket_scheme() {
+        let cfg = Config {
+            ws_url: Some("https://rpc.example".into()),
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let cfg = Config {
+            ws_url: Some("wss://primary.example".into()),
+            ws_fallback_urls: vec!["wss://backup.example".into()],
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

@@ -1,127 +1,108 @@
 # Bot Operations Runbook
 
-`apps/bot` is the only binary in the workspace. It wires the library crates to
-real transports: one blocking JSON-RPC endpoint for account fetches, clock,
-blockhash, simulation and (only when policy allows) submission. The binary
-contains no protocol math, no risk policy, and no strategy logic.
+apps/bot wires the library crates to confirmed HTTP JSON-RPC and one live
+Solana PubSub WebSocket connection at a time. Protocol math, risk policy and
+execution decisions remain in library crates.
 
 ## Build and run
 
-```bash
-cargo build --release -p bot
-RUST_LOG=info ./target/release/bot --config config.json --poll-ms 400
-```
+PowerShell setup:
 
-Flags:
+    $env:RPC_HTTP_URL = "https://<your-rpc-endpoint>"
+    $env:WS_URL = "wss://<your-primary-websocket-endpoint>"
+    $env:WS_FALLBACK_URLS = "wss://<backup-1>,wss://<backup-2>"
+    cargo build --release -p bot
+    RUST_LOG=info .\target\release\bot.exe --config config.json
+
+Run initially in read-only or shadow. Live signing/submission remains
+disabled by default.
 
 | Flag | Default | Meaning |
-|---|---|---|
-| `--config <PATH>` | built-in safe defaults | JSON configuration file |
-| `--poll-ms <MS>` | `400` | sleep between engine cycles |
-| `--once` | off | run exactly one cycle and exit |
-| `--max-cycles <N>` | unbounded | stop after N cycles |
-| `--max-consecutive-failures <N>` | `10` | engage the kill switch after N consecutive failing cycles |
+|---|---:|---|
+| --config <PATH> | built-in safe defaults | JSON configuration file |
+| --poll-ms <MS> | 1000 | Maximum wait for the next WebSocket event; it is not account polling |
+| --once | off | Bootstrap and run one engine cycle, then exit |
+| --max-cycles <N> | unbounded | Stop after N engine evaluation cycles |
+| --max-consecutive-failures <N> | 10 | Engage the kill switch after N consecutive failing cycles/recoveries |
 
-`RUST_LOG` controls tracing (`info` default; `debug` adds per-cycle
-"no profitable size" lines). `RUST_LOG=bot=debug,info` keeps dependencies
-quiet.
+RUST_LOG controls tracing (info default; debug adds per-event and per-cycle
+detail). RUST_LOG=bot=debug,info keeps dependencies quiet.
 
 ## Configuration
 
-Full schema in `crates/arb-config` (`serde(deny_unknown_fields)`, so typos are
-rejected). Minimum viable read-only config:
+The bot requires:
+- RPC_HTTP_URL: confirmed HTTP endpoint for bootstrap/recovery, blockhash,
+  simulation and submission.
+- WS_URL: primary ws:// or wss:// endpoint.
+- WS_FALLBACK_URLS: optional comma-separated ordered list of backup
+  WebSocket endpoints.
 
-```json
-{
-  "cluster": "mainnet-beta",
-  "app_mode": "read-only",
-  "rpc_http_url": "https://<your-rpc-endpoint>",
-  "wallet_pubkey": "<wallet-base58>",
-  "risk": {
-    "max_notional_raw": 100000,
-    "max_compute_unit_price": 100000,
-    "max_slippage_bps": 50
-  },
-  "strategy": {
-    "loan_mint_raw_per_lamport": [1, 1000],
-    "loops": [
-      {
-        "flash_reserve": "<kamino-reserve-base58>",
-        "loan_mint": "<mint-base58>",
-        "pool_a": "<meteora-lb-pair-base58>",
-        "pool_b": "<meteora-lb-pair-base58>"
-      }
-    ]
-  }
-}
-```
+The same keys can be placed in the JSON configuration as rpc_http_url,
+ws_url and ws_fallback_urls. The config schema rejects unknown fields.
+The previous streaming-provider environment variables are no longer supported.
 
-Environment overrides (`RPC_HTTP_URL`, `APP_MODE`, `SOLANA_CLUSTER`,
-`ENABLE_LIVE_SUBMIT`, `KEYPAIR_PATH`, `WALLET_PUBKEY`, ...) take precedence
-over the file; see `.env.example`.
+wallet_pubkey is required for read-only and shadow modes because simulation
+exercises real token accounts. In canary/production the wallet must equal the
+loaded keypair's pubkey; a mismatch is a config error.
 
-`wallet_pubkey` is required for `read-only` and `shadow` modes because
-simulation exercises real token accounts. In `canary`/`production` the wallet
-must equal the loaded keypair's pubkey; a mismatch is a config error.
+## Data and engine lifecycle
 
-## Cycle anatomy
+1. Connect one WebSocket PubSub client. Subscribe the configured base account
+   set with accountSubscribe and keep slotSubscribe on the same socket.
+2. Fetch the initial confirmed account snapshot over HTTP. Run the first
+   bootstrap/evaluation cycle and then enable live-feed state semantics.
+3. For every account notification, update the canonical store and evaluate
+   routes against the latest stored account values. The bot does not poll all
+   tracked accounts in each cycle.
+4. When adapter discovery returns new BinArrays or other accounts, fetch the
+   new keys once over HTTP, subscribe them, then add them to the retained
+   working set.
+5. On disconnect, subscription failure or queue overflow, mark the state
+   uncertain and stop evaluating. The WebSocket worker rotates endpoints and
+   restores subscriptions.
+6. After a Connected event, fetch all retained accounts again over confirmed
+   HTTP RPC and atomically replace the store. Quotes resume only after a
+   complete recovery snapshot succeeds.
+7. Fetch clock, blockhash and block height from HTTP for engine/execution
+   cycles. Simulation and submission remain separate from the account feed.
 
-Each cycle:
-1. Fetch the clock sysvar (head slot, epoch) — before accounts, so account
-   context slots are never older than the staleness head.
-2. Fetch every tracked account at `confirmed`; apply into the account store
-   with a monotonic per-round write version.
-3. Per loop: bootstrap bundle → adapter key discovery → fetch any newly
-   discovered required/optional accounts.
-4. Derive the wallet's loan/mid associated token accounts (canonical ATA
-   seeds under each mint's owning token program).
-5. Fetch blockhash and block height once per cycle.
-6. `engine.run_once`: coherent view → bounded sizing → risk gate →
-   composition → sealing → simulation-first execution.
-
-The tracked key set grows monotonically and never shrinks; discovery costs
-disappear after the first successful cycle.
+The per-account write sequence carried by this JSON-RPC feed is a local
+arrival-order marker, not an on-chain write version. Account notifications do
+not provide durable replay; every detected feed gap invalidates the state.
 
 ## Error classification
 
-- **Soft errors** (transport failures, missing accounts, unprofitable
-  rejections, risk rejections): logged, counted; N consecutive failing cycles
-  engage the kill switch and the process exits `1`.
-- **Fatal errors** (state uncertainty, fork regression): engage the kill
-  switch and exit immediately. The store must be rebuilt; the process never
-  self-heals from state-integrity failures.
-- **Kill switch**: once engaged, no further cycles run and no transaction is
-  ever composed or submitted.
+- Soft errors (transport failures, missing newly discovered accounts,
+  unprofitable/risk rejections): logged and counted; repeated consecutive
+  failures engage the kill switch.
+- Fatal errors (state uncertainty, fork regression, account-store
+  integrity failures): engage the kill switch. The process never continues
+  quoting from uncertain state.
+- Feed loss: sets the live freshness mode off immediately. The bot pauses
+  until a full confirmed HTTP recovery snapshot replaces the store.
+- Backpressure: a full bounded event queue is a feed failure, not a
+  reason to drop updates silently.
 
-## Modes (docs/09 ladder)
+## Modes
 
-- `read-only`: feeds and quotes only; the executor path still simulates but
-  never has signing material.
-- `shadow`: adds full plan accounting; still zero submissions.
-- `canary`: live submission with a loaded file keypair; require
-  `ENABLE_LIVE_SUBMIT=true` and explicit caps in the config.
-- `production`: gated by `docs/roadmap/production-gates.md`; do not enable
+- read-only: live feed + quotes; no signer and no submission.
+- shadow: adds full plan accounting; still zero submissions.
+- canary: live submission with loaded file keypair; require
+  ENABLE_LIVE_SUBMIT=true and explicit caps in config.
+- production: gated by docs/roadmap/production-gates.md; do not enable
   before every gate passes.
 
 Signer isolation: the keypair is loaded only when the landing policy is
-`LiveSubmit`. In every other mode the process provably holds no signing
+LiveSubmit. In every other mode the process provably holds no signing
 material.
-
-## RPC endpoint notes
-
-- Use a dedicated, rate-limited endpoint; the default public
-  `api.mainnet-beta.com` throttles aggressively and will produce soft errors.
-- URLs may embed provider API keys as query parameters; the bot never logs
-  them (query strings are redacted at startup).
-- Simulation uses `replace_recent_blockhash` with stub signatures; the sealed
-  message is never modified. Submission uses `skip_preflight` and only happens
-  after in-process simulation and the deterministic risk gate pass.
 
 ## Known scope limits (honest)
 
-- Ingestion is polling-based JSON-RPC. The yellowstone-gRPC and WebSocket
-  paths documented in docs/03 are specified but not wired into the binary.
-- Submission targets the RPC send path only; Jito bundle / TPU submission is
-  not implemented.
-- One DEX adapter (Meteora DLMM) and one flash-loan source (Kamino kLend) are
-  wired; additional adapters extend the same traits.
+- The WebSocket feed and reconnect/resnapshot orchestration are wired into the
+  bot, but end-to-end reconnect/fork/queue-overflow tests against multiple
+  real providers and a long-running shadow soak are still required.
+- Submission uses the existing RPC send path. Jito bundle / TPU submission
+  remains a separate scope item unless explicitly enabled and verified.
+- The current configured candidate loops are evaluated by the existing
+  adapters and strategy; this runbook does not claim all DEX/pool modes are
+  supported or profitable.

@@ -44,6 +44,7 @@ arb-executor = { path = "crates/arb-executor" }
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
 solana-client = "2.1"
+solana-account-decoder-client-types = "2.3"
 solana-instruction = "2.1"
 solana-system-interface = { version = "1", features = ["bincode"] }
 # Solana 4.x line (SIMD-0385 Transaction v1). The runtime requires >= 4.2.2
@@ -58,8 +59,6 @@ spl-token = "7"
 spl-token-2022 = "6"
 base64 = "0.23.1"
 ureq = { version = "3.5.2", features = ["json"] }
-yellowstone-grpc-client = "13.5.1"
-yellowstone-grpc-proto = "12.7.0"
 tokio = "1.47"
 futures-util = "0.3"
 thiserror = "2"

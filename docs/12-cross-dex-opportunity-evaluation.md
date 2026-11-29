@@ -95,10 +95,10 @@ $$\Pi_{\text{net}} = \Pi_{\text{gross}} - \left( F_{\text{fl}} + F_{\text{token2
 1. **Hops و Compute Units:** فرصة Single-Bin×AMM (2 hops، ~120k CU) أفضل من
    فرصة تعدي على 5 TickArrays (>350k CU). الوكيل المضبوط هنا: عدد الـ حسابات
    المساعدة المتجاولة (bin/tick arrays) مقابل حد `max_bin_arrays_per_swap`.
-2. **حداثة البيانات (Slot Freshness):** بيانات Yellowstone gRPC على مستوى
-   `processed` في نفس الـ Slot لها الأولوية القصوى؛ بيانات متأخرة أكثر من
-   ~150-200ms غالباً اتحرقت. الوكيل: `staleness_slots` مقابل
-   `max_staleness_slots` (docs/03 — الـ risk gate يرفض المتجاوز أصلاً).
+2. **Feed Integrity:** accountSubscribe notifications arrive over WebSocket at
+   confirmed commitment. slotSubscribe is a liveness signal only. Any disconnect,
+   subscription error or queue overflow pauses evaluation and requires a full
+   confirmed-HTTP snapshot rebuild before trading resumes. PubSub has no replay.
 3. **سخونة الزوج (Pool Contention):** أزواج مثل SOL/USDC عليها مئات البوتات
    (90%+ من الربح كـ Tip). الوكيل: `contention_bps` يأتي من تيليمتري المنافسة
    الخاص بالمنادي — **لا يُخمَّن أبداً** داخل المكتبة.
@@ -130,7 +130,7 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 | tip ثابت مُحكَم (hard-coded) | إما حرق ربح (tip قليل → الـ Bundle بتاعك مش بيحطّ) أو دفع زائد | `jito_tip_profit_bps` ديناميكي كنسبة من `Π_gross` مع سقف `max_tip_lamports` |
 | حساب tip قبل اختيار الحجم | يعيد تشكيل دالة الربح ويحرّك القيمة القصوى | tip بعد الـ optimizer (تكلفة ثابتة لا تُزيح argmax) + إعادة تقييم exact واحدة |
 | كلفة التقييم | simulation على كل إشارة سعر يحرق الـ Slot | المرحلة 1 هي رفض حسابي بحت (4 ضربات 256-bit)، `Reject` يوفّر كل اللي بعده |
-| بيانات stale | تنفيذ على حالة اتحرقت من بوت تاني | وكيل `staleness_slots` + الـ risk gate الحالي يرفض فوق `max_staleness_slots` أصلاً |
+| WebSocket gap | Trading from stale state after a disconnect or missed notification | Health gate stops quoting; atomically resnapshot all tracked accounts over confirmed HTTP before resuming |
 | تكلفة فشل غير صفرية | revert عادي بيدفع fees | الإرسال عبر Jito bundles يجعل كلفة الـ revert 0 SOL (طبقة arb-tx/executor) — باب التنفيذ الوحيد للإنتاج |
 | تكلفة غير قابلة للتقييم | أخذ الـ tip في الإحصاء بقيمة صفرية صامتة | رفض مطبع `UnknownFeeInput`، لا إغفال (docs/07) |
 

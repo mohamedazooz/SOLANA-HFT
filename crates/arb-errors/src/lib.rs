@@ -138,8 +138,6 @@ pub enum ProviderError {
     Unhealthy(String),
     #[error("no healthy provider available")]
     NoProvider,
-    #[error("yellowstone feature not compiled in")]
-    YellowstoneNotCompiled,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
