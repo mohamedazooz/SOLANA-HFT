@@ -90,7 +90,7 @@ pub enum SignerBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
-    /// Reject when conservative net profit (raw units of the cost asset) is below this.
+    /// Reject when conservative net profit (raw units of the loop loan mint) is below this.
     pub min_net_profit_raw: i128,
     /// Maximum borrowed principal per transaction (raw units of the loan asset).
     pub max_notional_raw: u64,

@@ -1,8 +1,8 @@
 # Meteora DLMM Atomic Arbitrage — Rust Blueprint
 
-Documentation-first blueprint for a two-pool Meteora DLMM arbitrage cycle funded by a Kamino KLend flash loan.
+Documentation-first blueprint for atomic two-pool Solana arbitrage, including Meteora DLMM <-> Raydium CPMM routes funded by a Kamino KLend flash loan.
 
-**Scope:** Borrow token A → Meteora pool 1 swaps A→B → Meteora pool 2 swaps B→A → repay A, all in one Solana transaction, subject to the exact current Kamino instruction rules.
+**Scope:** Borrow token A -> DEX pool 1 swaps A->B -> DEX pool 2 swaps B->A -> repay A, all in one Solana Transaction v1 (up to 4,096 bytes), subject to the exact current protocol instruction rules.
 
 This package is an engineering specification, not production-ready trading software and not a profitability guarantee.
 
@@ -16,7 +16,8 @@ This package is an engineering specification, not production-ready trading softw
 7. `docs/11-single-bin-flash-loan-sizing.md` (single-bin flash-loan sizing model: `Δ*`)
 8. `docs/12-cross-dex-opportunity-evaluation.md` (4-stage opportunity funnel: marginal filter, absolute-profit sizing, net-profit hurdle with dynamic Jito tip, EV ranking)
 9. `docs/agents/multi-agent-plan.md`
-10. `docs/roadmap/phase-plan.md`
+10. `docs/14-dlmm-raydium-cpmm-route.md` (cross-DEX DLMM <-> Raydium CPMM route)
+11. `docs/roadmap/phase-plan.md`
 
 ## Running the bot
 

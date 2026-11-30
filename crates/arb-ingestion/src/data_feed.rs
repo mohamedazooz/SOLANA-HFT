@@ -8,7 +8,7 @@
 
 use crate::AccountUpdate;
 use arb_errors::{ArbError, ArbResult, ProviderError};
-use arb_types::{ProviderId, UnixTimestampNs};
+use arb_types::ProviderId;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use futures_util::StreamExt;
 use solana_account_decoder_client_types::UiAccount;
@@ -282,7 +282,7 @@ fn run_worker(
                 *active = endpoint.clone();
             }
 
-            let (failure_tx, failure_rx) = tokio_mpsc::unbounded_channel::<String>();
+            let (failure_tx, mut failure_rx) = tokio_mpsc::unbounded_channel::<String>();
             // Keep every local subscription task so a failed session cannot
             // leave streams alive while the worker connects to a new endpoint.
             let mut subscription_tasks = Vec::new();
@@ -534,7 +534,7 @@ fn map_account_update(
         data: Arc::from(data),
         slot,
         write_version,
-        provider: ProviderId::new(provider.to_string()),
+        provider: ProviderId::new(provider),
         received_at_ns: arb_types::now_unix_ns(),
     })
 }

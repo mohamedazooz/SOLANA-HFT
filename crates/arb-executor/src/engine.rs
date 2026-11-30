@@ -18,7 +18,7 @@ use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
 };
-use arb_types::{ClockContext, Slot, SnapshotView, SwapForY};
+use arb_types::{ClockContext, SnapshotView, SwapForY};
 use std::sync::Arc;
 
 /// Fully wired engine over one flash-loan source and one DEX adapter.
@@ -48,6 +48,37 @@ pub struct CycleReport {
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 const MIN_LOAN_AMOUNT: u64 = 2;
+
+/// Compute the closing swap's on-chain `min_amount_out` needed to guarantee
+/// the risk-configured net-profit floor. `gross - net` is the exact external
+/// cost valuation already committed by `evaluate_loop`, denominated in raw
+/// units of the loan mint. All arithmetic is checked before instruction build.
+fn required_final_leg_output(
+    total_repayment: u64,
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+    min_net_profit_raw: i128,
+) -> ArbResult<u64> {
+    let reject =
+        |reason: String| ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(reason));
+    if min_net_profit_raw < 0 {
+        return Err(reject("min_net_profit_raw cannot be negative".into()));
+    }
+    let external_costs_raw = gross_profit_raw
+        .checked_sub(net_profit_raw)
+        .filter(|cost| *cost >= 0)
+        .ok_or_else(|| {
+            reject("net profit exceeds gross profit or cost valuation overflowed".into())
+        })?;
+    let required_profit_raw = external_costs_raw
+        .checked_add(min_net_profit_raw)
+        .ok_or_else(|| reject("required profit floor overflowed".into()))?;
+    let required_profit = u64::try_from(required_profit_raw)
+        .map_err(|_| reject("required profit floor does not fit u64".into()))?;
+    total_repayment
+        .checked_add(required_profit)
+        .ok_or_else(|| reject("required final output overflows u64".into()))
+}
 
 impl Engine {
     pub fn new(
@@ -183,6 +214,7 @@ impl Engine {
     pub fn run_once(
         &self,
         loop_def: &ArbLoop,
+        clock: ClockContext,
         accounts: &FlashArbAccounts,
         blockhash: &BlockhashContext,
         block_height: u64,
@@ -193,11 +225,10 @@ impl Engine {
             )));
         }
 
-        let clock = ClockContext {
-            slot: Slot(self.store.head_slot()),
-            epoch: 0,
-            unix_timestamp: 0,
-        };
+        // The caller fetches the canonical Clock sysvar once per engine cycle.
+        // Preserve its real slot, epoch and timestamp: DLMM volatility decay,
+        // activation checks, Raydium open_time and Token-2022 epoch fees all
+        // depend on these values. Never synthesize epoch/time as zero here.
         let view = self.build_view(loop_def, clock)?;
 
         // Stage 1 (docs/12): fee-adjusted marginal price filter, before any
@@ -308,7 +339,19 @@ impl Engine {
         let min_out_a = arb_math::ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
         let min_out_b_slippage =
             arb_math::ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
-        let min_out_b = min_out_b_slippage.max(plan.total_repayment);
+        // Enforce the configured *net* profit floor on-chain through the
+        // closing swap's min_amount_out. The required output includes the
+        // flash-loan repayment, the already-priced external costs converted
+        // into loan-mint raw units, and the operator's minimum net-profit
+        // threshold. A stale quote or adverse execution therefore reverts
+        // atomically instead of merely repaying the loan at zero/low profit.
+        let min_out_b_profit = required_final_leg_output(
+            plan.total_repayment,
+            plan.gross_profit_raw,
+            plan.net_profit_raw,
+            self.risk.min_net_profit_raw,
+        )?;
+        let min_out_b = min_out_b_slippage.max(min_out_b_profit);
 
         self.executor
             .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
@@ -388,6 +431,7 @@ mod tests {
     use super::*;
     use crate::{BlockhashSource, SimulationReport, Simulator, Submitter};
     use arb_strategy::risk::KillSwitch;
+    use arb_types::Slot;
     use commons::dlmm::accounts::{BinArray, LbPair};
     use commons::BinArrayExtension;
     use klend_interface::state::{Reserve, SplDiscriminate};
@@ -474,9 +518,18 @@ mod tests {
     struct Harness {
         engine: Engine,
         loop_def: ArbLoop,
+        clock: ClockContext,
         accounts: FlashArbAccounts,
         sim_calls: Arc<AtomicUsize>,
         submit_calls: Arc<AtomicUsize>,
+    }
+
+    fn test_clock() -> ClockContext {
+        ClockContext {
+            slot: Slot(SLOT),
+            epoch: 42,
+            unix_timestamp: 1_800_000_000,
+        }
     }
 
     fn build_engine(shadow: bool) -> Harness {
@@ -680,6 +733,7 @@ mod tests {
                 pool_a,
                 pool_b,
             },
+            clock: test_clock(),
             accounts,
             sim_calls,
             submit_calls,
@@ -692,7 +746,13 @@ mod tests {
         let bh = MockBlockhashSource;
         let report = h
             .engine
-            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
             .expect("cycle")
             .expect("profitable fixture");
 
@@ -713,7 +773,13 @@ mod tests {
         let bh = MockBlockhashSource;
         let report = h
             .engine
-            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
             .expect("cycle")
             .expect("profitable fixture");
 
@@ -734,7 +800,13 @@ mod tests {
         let bh = MockBlockhashSource;
         let err = h
             .engine
-            .run_once(&h.loop_def, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("kill switch"), "{err}");
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 0);
@@ -752,8 +824,40 @@ mod tests {
         };
         let err = h
             .engine
-            .run_once(&ghost, &h.accounts, &bh.latest_blockhash().unwrap(), 1)
+            .run_once(
+                &ghost,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
             .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod final_output_floor_tests {
+    use super::required_final_leg_output;
+
+    #[test]
+    fn final_swap_floor_covers_repayment_costs_and_minimum_net_profit() {
+        // Gross = 100, net = 70 means 30 raw units of external costs.
+        assert_eq!(
+            required_final_leg_output(1_000, 100, 70, 20).unwrap(),
+            1_050
+        );
+    }
+
+    #[test]
+    fn final_swap_floor_rejects_inconsistent_profit_ledger() {
+        assert!(required_final_leg_output(1_000, 70, 100, 20).is_err());
+    }
+
+    #[test]
+    fn final_swap_floor_checks_negative_threshold_and_overflow() {
+        assert!(required_final_leg_output(1_000, 100, 70, -1).is_err());
+        assert!(required_final_leg_output(u64::MAX, 100, 70, 20).is_err());
+        assert!(required_final_leg_output(1_000, i128::MAX, i128::MIN, 1).is_err());
     }
 }

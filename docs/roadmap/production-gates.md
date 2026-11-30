@@ -7,12 +7,15 @@ No mainnet live submission until:
 4. Two-pool transaction simulation and rollback tests pass.
 5. Token-2022 support/rejection matrix is explicit.
 6. Feed reconnect, freshness and fork behavior are tested.
-7. Final message size, accounts, CU and ALT constraints are checked.
+7. Final Transaction v1 envelope size (4,096 bytes), inline addresses (64),
+   compute units, loaded-account data and heap limits are checked.
 8. Signer is isolated and secrets are managed safely.
 9. Kill switch, notional/loss caps and operator controls are tested.
 10. Shadow soak validates predicted-vs-realized accounting.
 11. Independent security review has no unresolved critical/high issues.
 12. Human owner approves capped canary and production mode.
+13. Jito Block Engine txv1 bundle/BAM path is independently verified for the
+    transaction size actually emitted by the bot.
 
 ## Gate status assessment (engineering close-out)
 
@@ -26,18 +29,19 @@ Honest status per gate at the completion of the library + bot implementation.
 | 3 | Kamino borrow/repay fee rules | Pass | kLend adapter reproduces the on-chain flash-loan fee math (`flash_loan_fee_sf`, minimum origination fee) with source-derived constants. |
 | 4 | Two-pool simulation + rollback | Pass | Engine cycle tests cover simulate-only vs submit, rollback semantics via flash-loan failure, and kill-switch pre-emption. |
 | 5 | Token-2022 matrix | Partial | Token-2022 detection, extension parsing, and transfer-fee handling are implemented and tested; the full rejection matrix against real Token-2022 pools is not exhausted. |
-| 6 | WebSocket reconnect/freshness/fork | Partial | Fork regression detection, staleness/coherence rejection and replay tests pass. The bot binary now uses one Solana PubSub WebSocket connection with ordered endpoint failover. Disconnects stop quoting until a complete HTTP snapshot rebuild succeeds. This transport path still requires successful compile and integration-test evidence before this gate can pass. |
-| 7 | Size/CU/ALT constraints | Pass | Hard 1232-byte message cap, CU budget with post-simulation reconciliation, bin-array bounds, ATA/vault account enumeration — all enforced and tested. |
+| 6 | WebSocket reconnect/freshness/fork | Partial | Fork regression detection, staleness/coherence rejection and replay tests pass. The bot binary uses one Solana PubSub WebSocket connection with ordered endpoint failover. Disconnects stop quoting until a complete HTTP snapshot rebuild succeeds. Provider fault-injection and end-to-end reconnect/rebuild evidence are still required. |
+| 7 | Transaction v1 size/resources | Partial | Code enforces the 4,096-byte v1 envelope, 64 inline addresses, explicit transaction-config CU/data limits, and bin-array bounds. Linux workspace compilation and focused tests have passed; full CI, a real 4,096-byte v1 RPC round trip and deployed-path resource evidence are still required before this gate is marked Pass. |
 | 8 | Signer isolation | Pass | Signing material is loaded only when the landing policy is `LiveSubmit`; read-only/shadow provably hold no keys. URL secrets are redacted in logs. |
 | 9 | Kill switch + caps + operator controls | Pass | Kill switch engages on fatal state errors and on a configurable consecutive-failure threshold; notional/CU/tip/slippage caps are config-enforced with mainnet safety validation. |
 | 10 | Shadow soak (predicted vs realized) | Open | Tooling exists (shadow mode reports net profit and CU per cycle) but a soak campaign against live mainnet data has not been run. |
 | 11 | Independent security review | Open | Not performed. The workspace is fuzz/property-tested but no external review exists. |
 | 12 | Human approval for canary/production | Open | Configuration permits it; no human sign-off exists. `production` mode must stay disabled. |
+| 13 | Jito txv1 bundle ingest | Open | Upstream `jito-solana#1452` documents legacy 1,232-byte packet truncation in bundle/BAM conversion. Executor blocks live bundle dispatch for larger txv1 envelopes until the deployed path is verified. |
 
 ### Bottom line
 
 The protocol libraries and existing engine tests remain the baseline; the new
 WebSocket worker and reconnect orchestration still require a clean build, test
 run, provider fault-injection and shadow soak. The system is NOT
-production-approved: gates 6, 10, 11 and 12 remain open until their evidence
-exists. Submission must remain disabled by configuration until then.
+production-approved: gates 6, 7 (partial), 10, 11, 12 and 13 remain incomplete
+until their evidence exists. Submission must remain disabled by configuration until then.

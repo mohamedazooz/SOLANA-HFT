@@ -160,6 +160,11 @@ pub enum ExecutionOutcome {
 /// blockhash expiry before a submission is considered safe.
 pub const MIN_BLOCKHASH_MARGIN: u64 = 2;
 
+/// Jito-Solana issue #1452 documents legacy 1,232-byte packet truncation in
+/// the block-engine/BAM bundle-ingest path. Keep larger txv1 bundles fail-closed
+/// until the deployed Jito path is verified to accept the full 4,096-byte wire.
+pub const JITO_BUNDLE_VERIFIED_TX_SIZE_LIMIT: usize = 1_232;
+
 /// Simulation-first executor.
 pub struct Executor {
     pub policy: ExecutionPolicy,
@@ -208,6 +213,16 @@ impl Executor {
         if self.kill_switch.is_engaged() {
             return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
                 "kill switch engaged before execution".into(),
+            )));
+        }
+
+        if matches!(self.policy.decide(), LandingDecision::LiveSubmit)
+            && self.bundle_dispatcher.is_some()
+            && sealed.size_bytes > JITO_BUNDLE_VERIFIED_TX_SIZE_LIMIT
+        {
+            return Err(ArbError::Executor(format!(
+                "Jito Block Engine bundle submission blocked: txv1 envelope is {} bytes, above the verified {}-byte ingest boundary; upstream jito-solana txv1 bundle/BAM support (issue #1452) must be verified before enabling larger bundles",
+                sealed.size_bytes, JITO_BUNDLE_VERIFIED_TX_SIZE_LIMIT
             )));
         }
 
@@ -328,6 +343,10 @@ mod tests {
     }
 
     fn sealed() -> SealedV1 {
+        sealed_with_instruction_data(0)
+    }
+
+    fn sealed_with_instruction_data(data_len: usize) -> SealedV1 {
         use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
         use solana_instruction::Instruction;
 
@@ -335,7 +354,7 @@ mod tests {
         let instructions = vec![Instruction {
             program_id: solana_sdk::sysvar::clock::ID,
             accounts: vec![solana_instruction::AccountMeta::new_readonly(payer, false)],
-            data: vec![],
+            data: vec![7; data_len],
         }];
         let budget = V1Budget {
             compute_unit_limit: 100_000,
@@ -635,15 +654,16 @@ mod tests {
     }
 
     #[test]
-    fn bundle_dispatcher_routes_signed_wire_and_reports_bundle() {
+    fn jito_bundle_dispatcher_routes_supported_signed_wire_and_reports_bundle() {
         let dispatch_calls = Arc::new(AtomicUsize::new(0));
         let submit_calls = Arc::new(AtomicUsize::new(0));
+        let simulation_calls = Arc::new(AtomicUsize::new(0));
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
                 units: 100,
                 fail: false,
-                calls: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::clone(&simulation_calls),
             }),
             Some(Box::new(MockSubmitter {
                 calls: Arc::clone(&submit_calls),
@@ -653,18 +673,21 @@ mod tests {
         .with_bundle_dispatcher(Box::new(MockDispatcher {
             calls: Arc::clone(&dispatch_calls),
         }));
+
+        let transaction = sealed();
+        assert!(transaction.size_bytes <= JITO_BUNDLE_VERIFIED_TX_SIZE_LIMIT);
         let outcome = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
                 1,
                 &test_composed(),
-                &sealed(),
+                &transaction,
                 &blockhash_ctx(),
                 1,
                 &risk(),
             )
-            .expect("bundled");
+            .expect("supported bundle");
         match outcome {
             ExecutionOutcome::BundleSubmitted {
                 bundle_id,
@@ -673,10 +696,75 @@ mod tests {
                 assert_eq!(bundle_id, "bundle-abc");
                 assert_eq!(units_consumed, 100);
             }
-            _ => panic!("must route through the bundle dispatcher"),
+            _ => panic!("supported transaction must route through Jito bundle dispatcher"),
         }
+        assert_eq!(simulation_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(submit_calls.load(Ordering::SeqCst), 0, "no RPC send");
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "no direct RPC fallback"
+        );
+    }
+
+    #[test]
+    fn jito_bundle_dispatcher_blocks_v1_above_legacy_ingest_limit() {
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let simulation_calls = Arc::new(AtomicUsize::new(0));
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::clone(&simulation_calls),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_bundle_dispatcher(Box::new(MockDispatcher {
+            calls: Arc::clone(&dispatch_calls),
+        }));
+
+        let oversized = sealed_with_instruction_data(1_400);
+        assert!(oversized.size_bytes > JITO_BUNDLE_VERIFIED_TX_SIZE_LIMIT);
+        assert!(oversized.size_bytes <= arb_tx::TX_V1_MAX_SIZE);
+        let err = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &test_composed(),
+                &oversized,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Jito Block Engine bundle submission blocked"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("issue #1452"), "{err}");
+        assert_eq!(
+            simulation_calls.load(Ordering::SeqCst),
+            0,
+            "reject before simulation"
+        );
+        assert_eq!(
+            dispatch_calls.load(Ordering::SeqCst),
+            0,
+            "never send truncated wire bytes"
+        );
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "never silently fall back to RPC"
+        );
     }
 
     fn test_plan() -> ArbPlan {

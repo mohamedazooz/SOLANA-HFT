@@ -18,7 +18,9 @@
 - arb-optimizer: legal input sizing and cost objective; no instruction building.
 - arb-flashloan-interface: provider-neutral loan terms and sequence contract.
 - arb-flashloan-kamino: Kamino reserve decode, fee, borrow/repay instructions.
-- arb-transaction: instruction order, v0 message, ALT, size and CU validation.
+- arb-tx: instruction order, Solana Transaction v1 (SIMD-0385), 4,096-byte
+  envelope validation, inline-account cap, transaction-config resource limits,
+  signing and base64 wire serialization. v1 does not use Address Lookup Tables.
 - arb-simulation: simulation and report; never submits.
 - arb-risk: limits, approval gates and kill switch.
 - arb-executor: approved submission and confirmation reconciliation.
