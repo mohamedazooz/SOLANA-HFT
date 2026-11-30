@@ -476,11 +476,12 @@ dependencies = [
  "arb-types",
  "crossbeam-channel",
  "futures-util",
+ "solana-account-decoder-client-types",
+ "solana-client",
  "solana-pubkey 2.4.0",
+ "solana-sdk",
  "tokio",
  "tracing",
- "yellowstone-grpc-client",
- "yellowstone-grpc-proto",
 ]
 
 [[package]]

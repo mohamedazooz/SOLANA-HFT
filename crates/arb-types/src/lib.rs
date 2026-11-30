@@ -15,11 +15,12 @@ use thiserror::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Slot(pub u64);
 
-/// Provider write version (monotonic per provider, ties-break equal slots).
+/// Source ordering version. For standard JSON-RPC PubSub this is a local
+/// arrival-order sequence, not an on-chain Geyser write version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WriteVersion(pub u64);
 
-/// Identity of a data provider (rpc node, yellowstone stream, replay file).
+/// Identity of a data provider (RPC node, WebSocket feed, replay file).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProviderId(pub Arc<str>);
 

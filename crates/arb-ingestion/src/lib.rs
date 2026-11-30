@@ -15,9 +15,10 @@ use solana_pubkey::Pubkey;
 use tracing::debug;
 
 pub mod data_feed;
-pub use data_feed::{DataFeedProvider, YellowstoneGeyserProvider};
+pub use data_feed::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 
-/// Raw account update as delivered by any feed (WebSocket, gRPC, replay).
+/// Raw account update from WebSocket PubSub or deterministic replay.
+/// Standard PubSub has no write-version field; the feed assigns a local sequence.
 #[derive(Debug, Clone)]
 pub struct AccountUpdate {
     pub pubkey: Pubkey,
@@ -43,8 +44,8 @@ impl AccountUpdate {
     }
 }
 
-/// Source of updates; implemented by replay files in tests and by live
-/// WebSocket/gRPC subscribers behind the `live` feature.
+/// Source of updates; implemented by replay files in tests and live
+/// WebSocket subscribers.
 pub trait UpdateSource: Send {
     /// Blocks until the next update or returns `None` when the source ends.
     fn next_update(&mut self) -> ArbResult<Option<AccountUpdate>>;

@@ -1,31 +1,93 @@
-# Discovery, Live Data Feeds and WebSocket
+# Live Account Data and WebSocket Recovery
 
-Discover candidate pools through official Meteora DLMM Data API/indexer or program-account discovery. Treat indexer output as a candidate list only; verify pool and referenced accounts on-chain.
+## Discovery and bounded subscriptions
 
-Per candidate pool, maintain subscriptions for:
-- LbPair
+Discover candidate pools through the official Meteora DLMM Data API/indexer or
+on-chain program-account discovery. Treat indexer output as a candidate list
+only; verify pool and referenced accounts on-chain.
+
+For each active route, maintain a bounded working set of:
+- Meteora LbPair and directional BinArrays needed by the candidate size
 - reserve X/Y token accounts
-- directional BinArray accounts required by the candidate size
-- BinArrayBitmapExtension when initialized/required
-- mint X/Y accounts for Token-2022 extensions
-- oracle/fee state and clock/epoch context required by the pinned implementation.
+- bitmap extension when present
+- mint accounts needed for Token-2022 extension parsing
+- Kamino reserve and other accounts required by the flash-loan adapter
+- comparison DEX pool accounts and accounts returned by adapter key discovery
 
-## Data feed abstraction
+Do not subscribe to every BinArray globally. Expand the set directionally when
+the quote engine discovers additional required accounts.
 
-`arb_ingestion::DataFeedProvider` (crates/arb-ingestion/src/data_feed.rs) is the push-based feed contract: subscribers name the accounts they care about and pull normalized `AccountUpdate`s with a bounded wait (`next_update` returns `Ok(None)` when the feed is quiet; delivered errors are terminal).
+## Live transport
 
-Backends:
+The live transport is Solana JSON-RPC PubSub over WebSocket only:
 
-- **Yellowstone gRPC (Geyser)** — behind the `geyser` feature (`yellowstone_grpc_client` 13.5.1, proto 12.7.0). A dedicated worker thread owns a current-thread tokio runtime and the two-way gRPC stream. `subscribe`/`unsubscribe` push filter deltas onto the live stream, so the subscription set can grow (e.g. newly discovered BinArrays) **without reconnecting**. Account updates map to `AccountUpdate { pubkey, owner, data, slot, write_version, provider, received_at_ns }` at `Processed` commitment.
-- **Keepalive**: Yellowstone servers send pings; the worker replies on the same stream (a ping-only request changes no filters). Without a reply, load balancers close idle connections after 60–90 s — silently, with no stream error.
-- **Reconnect policy**: feed errors are terminal by design (typed error to the consumer; the operator reconnects with a fresh provider). When wrapping the provider, use bounded exponential backoff with jitter, reset the backoff on the first healthy message, and treat any gap as state uncertainty — never assume a reconnect missed nothing.
-- **Filter hygiene**: per-account filters (one filter per key) keep the request set explicit; for very large account sets the proto supports cuckoo-filter compression (`cuckoo_accounts_filter`), which this codebase does not use — the working set is bounded by design (see below).
-- **DoubleZero Edge multicast** — integration point only. No vendor SDK is published for a Rust client yet, so no stub code ships in this crate; the `DataFeedProvider` trait is the seam it plugs into.
+- One solana_client::nonblocking::pubsub_client::PubsubClient is used per
+  active provider endpoint. Its connection multiplexes the account and slot
+  subscriptions; the bot does not open one TCP/WebSocket connection per account.
+- Each tracked account uses accountSubscribe with base64 account data and
+  confirmed commitment. Raw bytes are decoded before entering the account
+  store. Protocol adapters never own RPC or WebSocket clients.
+- slotSubscribe is kept on the same socket as a liveness signal. The socket
+  worker also treats stream termination, subscription errors and bounded-queue
+  overflow as feed failure.
+- JSON-RPC account notifications carry the context slot but do not expose the
+  Geyser write-version field. The local monotonic write sequence is only an
+  arrival-order tie-breaker; it is not an on-chain write version.
+- Use WS_URL as the primary endpoint and WS_FALLBACK_URLS as a
+  comma-separated ordered list of backup WebSocket endpoints. Query strings
+  are redacted from logs.
 
-Jito ShredStream is **sunset** — do not add a ShredStream backend.
+The native PubSub interface is best-effort, not a durable event log. A fresh
+socket has no cursor from which missed notifications can be replayed. The
+implementation therefore does not infer that reconnecting alone restored
+state.
 
-WebSocket `accountSubscribe` remains fallback/secondary. HTTP RPC is for startup snapshots, gap recovery, simulation, blockhash and submission — not polling every quote.
+## Disconnect, failover and recovery contract
 
-Every update retains pubkey, owner, raw data, slot, write version if available, commitment, provider identity and receive time. On disconnect, mark affected state uncertain; replay from a supported slot or rebuild a fresh snapshot. Never assume reconnect means no updates were missed.
+1. On socket loss, subscription failure or queue overflow, the worker flips its
+   health flag immediately and emits Disconnected. The bot marks the account
+   store uncertain and will not quote, compose or submit from it.
+2. The worker rotates to the next configured endpoint with bounded exponential
+   backoff. If it connects, it restores the retained account subscriptions and
+   slotSubscribe before emitting Connected.
+3. The bot fetches every retained account in one or more confirmed HTTP
+   getMultipleAccounts snapshots. Missing tracked accounts make recovery fail closed.
+4. The store is atomically replaced with the recovered snapshots. Only after
+   that succeeds is the live-feed freshness mode re-enabled and engine
+   evaluation resumed.
+5. Newly discovered accounts are fetched once through HTTP, then subscribed
+   before the new keys are added to the retained working set.
 
-Do not subscribe to every bin array globally. Discover pools first, then maintain a bounded working set around active bins and expand directionally when quote traversal requires it.
+While a live feed is healthy, an unchanged account remains valid even when its
+last write slot is older than the latest pool update: no account notification
+means the account did not change on that continuously subscribed feed.
+Slot-age and slot-spread rejections remain active during bootstrap/recovery;
+they are relaxed only while the WebSocket session is healthy. Every detected
+gap disables that mode and requires a full resnapshot.
+
+## HTTP responsibilities
+
+HTTP JSON-RPC remains available outside the account-update hot path for:
+- initial snapshots and recovery after a feed gap
+- clock, latest blockhash and block height
+- final transaction simulation
+- transaction submission and confirmation/reconciliation
+
+The bot no longer polls every tracked account on every engine cycle. A live
+account notification updates the canonical store and wakes the engine; HTTP
+account reads happen only for bootstrap, recovery and newly discovered keys.
+
+## Correctness limits
+
+- confirmed is the initial commitment because this strategy consumes
+  multi-account state and must avoid processing reversible processed updates.
+  A provider disconnect or delivery gap invalidates the whole local view.
+- Slot heartbeats prove that the PubSub connection is still producing slot
+  events; they do not provide per-account replay or a cryptographic proof that
+  no individual notification was omitted by a provider.
+- Providers can impose account-subscription and connection quotas. Keep the
+  working set bounded, measure queue depth/latency and fail closed on
+  backpressure.
+- Do not run live submission based only on this transport implementation.
+  Feed reconnect/fork soak, provider behavior verification and all other
+  production gates must pass first.
