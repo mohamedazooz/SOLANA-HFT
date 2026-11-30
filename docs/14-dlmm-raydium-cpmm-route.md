@@ -109,12 +109,17 @@ built, audited, deployed and pinned to a verified program ID.
   proposed 96-account SIMD-0596 limit; reject instead of dropping accounts.
 - v1 does not support Address Lookup Tables. Do not attach ALTs or keep v0
   fallback logic in the v1 signing path.
-- **Jito Block Engine bundle caveat:** upstream issue
-  `jito-foundation/jito-solana#1452` documents that bundle/BAM packet conversion
-  truncates at the legacy 1,232-byte boundary. Until the deployed Jito path is
-  verified with txv1, the executor rejects live Jito bundles above 1,232 bytes.
-  Direct Solana RPC v1 submission remains a separate path; disabling bundles
-  also disables Jito-tip transfers so a tip is never paid outside the auction.
+- **Jito routing is size- and route-aware:** transactions up to 1,232 bytes
+  retain the existing Block Engine `sendBundle` path. A v1 transaction from
+  1,233 through 4,096 bytes is sent through the separately allowlisted BAM DBI
+  JSON-RPC endpoint using its own `x-jito-auth` UUID (`JITO_DBI_URL` and
+  `JITO_DBI_UUID`). The dispatcher rejects legacy/v0 above 1,232 and all
+  envelopes above 4,096 before network I/O. DBI serves BAM leader slots only;
+  its ingress acknowledgement is not proof of landing, so confirm each
+  transaction signature with the configured Solana RPC. If DBI credentials are
+  absent, large Jito-bundle dispatch fails closed. With Jito bundles disabled,
+  the signed v1 transaction uses regular Solana RPC `sendTransaction` with
+  base64 and no Jito-only tip instruction.
 - Put compute-unit limit, loaded-accounts-data limit and total priority fee in
   the v1 message `TransactionConfig`. Priority fee is total lamports, not
   micro-lamports per CU. Required resource limits must be explicit.

@@ -34,7 +34,11 @@ Revalidate current revisions before implementation.
 
 ## Jito
 - Jito bundles and low-latency transaction send: https://docs.jito.wtf/lowlatencytxnsend
-- Open upstream txv1 bundle/BAM packet-ingest issue (legacy 1,232-byte truncation): https://github.com/jito-foundation/jito-solana/issues/1452
+- Jito-Solana txv1 bundle/BAM packet-ingest issue and converter history: https://github.com/jito-foundation/jito-solana/issues/1452
+- Jito-Solana source commit that raises relayer/BAM packet conversion to the v1 4,096-byte ceiling: https://github.com/jito-foundation/jito-solana/commit/c7afa26bf1b9e13c76101a8120405a60e3ee75b5
+- Official BAM DBI transport, allowlisting, per-version size limits and landing checks: https://bam.dev/docs/bam/dbi/
+- BAM DBI launch and Block Engine forwarding architecture: https://bam.dev/blog/introducing-bams-direct-bundle-ingest/
+- Open-source Rust DBI JSON-RPC reference client (version detection, 1,232/4,096 limits, base64, x-jito-auth, no redirects): https://github.com/jito-labs/bam-dbi/blob/master/json-rpc/src/lib.rs
 
 ## Source hierarchy
 1. Deployed program behavior and official source, where public.

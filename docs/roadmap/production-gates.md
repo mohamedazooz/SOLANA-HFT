@@ -14,8 +14,9 @@ No mainnet live submission until:
 10. Shadow soak validates predicted-vs-realized accounting.
 11. Independent security review has no unresolved critical/high issues.
 12. Human owner approves capped canary and production mode.
-13. Jito Block Engine txv1 bundle/BAM path is independently verified for the
-    transaction size actually emitted by the bot.
+13. Jito routing is version-aware: small bundles retain Block Engine; v1
+    transactions above 1,232 bytes use allowlisted BAM DBI. Obtain DBI access,
+    validate the deployed region/leader route and verify landing by signature.
 
 ## Gate status assessment (engineering close-out)
 
@@ -36,12 +37,12 @@ Honest status per gate at the completion of the library + bot implementation.
 | 10 | Shadow soak (predicted vs realized) | Open | Tooling exists (shadow mode reports net profit and CU per cycle) but a soak campaign against live mainnet data has not been run. |
 | 11 | Independent security review | Open | Not performed. The workspace is fuzz/property-tested but no external review exists. |
 | 12 | Human approval for canary/production | Open | Configuration permits it; no human sign-off exists. `production` mode must stay disabled. |
-| 13 | Jito txv1 bundle ingest | Open | Upstream `jito-solana#1452` documents legacy 1,232-byte packet truncation in bundle/BAM conversion. Executor blocks live bundle dispatch for larger txv1 envelopes until the deployed path is verified. |
+| 13 | Jito txv1 bundle ingest | Partial | Dispatcher preserves Block Engine for <=1,232 bytes and routes 1,233..4,096-byte v1 envelopes to authenticated BAM DBI; legacy/v0 and >4,096 are rejected. Official BAM docs and reference client confirm DBI v1 limits. DBI allowlisting, region selection, live landing and status reconciliation are not yet proven with this bot's credentials. |
 
 ### Bottom line
 
 The protocol libraries and existing engine tests remain the baseline; the new
 WebSocket worker and reconnect orchestration still require a clean build, test
 run, provider fault-injection and shadow soak. The system is NOT
-production-approved: gates 6, 7 (partial), 10, 11, 12 and 13 remain incomplete
+production-approved: gates 6, 7 (partial), 10, 11, 12 and 13 (partial) remain incomplete
 until their evidence exists. Submission must remain disabled by configuration until then.

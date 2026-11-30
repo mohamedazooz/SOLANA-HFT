@@ -207,9 +207,12 @@ fn run(args: &Args) -> ArbResult<i32> {
             tip_accounts = config.jito.tip_accounts.len(),
             "jito bundle dispatch enabled"
         );
-        executor = executor.with_bundle_dispatcher(Box::new(JitoBundleDispatcher::new(
-            config.jito.block_engine_url.clone(),
-        )));
+        let mut dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone());
+        if let (Some(url), Some(uuid)) = (&config.jito.dbi_url, &config.jito.dbi_auth_uuid) {
+            info!(dbi_endpoint = %url, "BAM DBI large-v1 bundle route configured");
+            dispatcher = dispatcher.with_dbi(url.clone(), uuid.expose_secret().to_owned());
+        }
+        executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> =
