@@ -19,7 +19,7 @@ use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent, SolanaWebSocketP
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
-use arb_provider::AccountFetcher;
+use arb_provider::{AccountFetcher, ProviderRegistry};
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_state::AccountStore;
 use arb_strategy::risk::KillSwitch;
@@ -33,7 +33,7 @@ use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::signature::Signature;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
@@ -71,7 +71,7 @@ struct Args {
 const CLOCK_SYSVAR_MIN_LEN: usize = 40;
 
 struct Bot {
-    fetcher: RpcFetcher,
+    fetcher: FailoverRpcFetcher,
     feed: SolanaWebSocketProvider,
     store: Arc<AccountStore>,
     engine: Engine,
@@ -136,10 +136,27 @@ fn run(args: &Args) -> ArbResult<i32> {
         "starting bot"
     );
 
-    let fetcher = RpcFetcher {
-        rpc: new_rpc(&rpc_url),
-        provider: ProviderId::new("rpc"),
-    };
+    let mut rpc_urls = vec![rpc_url.clone()];
+    for url in &config.rpc_http_fallback_urls {
+        if !rpc_urls.contains(url) {
+            rpc_urls.push(url.clone());
+        }
+    }
+    let account_fetchers: Vec<Box<dyn AccountFetcher>> = rpc_urls
+        .iter()
+        .map(|url| {
+            Box::new(RpcFetcher {
+                rpc: new_rpc(url),
+                provider: rpc_provider_id(url),
+            }) as Box<dyn AccountFetcher>
+        })
+        .collect();
+    let fetcher = FailoverRpcFetcher::new(account_fetchers)?;
+    info!(
+        account_rpc_providers = rpc_urls.len(),
+        execution_rpc = %redacted_url(&rpc_url),
+        "HTTP RPC provider pool configured (WebSocket capture remains independent)"
+    );
 
     let mut ws_endpoints: Vec<String> = config.ws_url.clone().into_iter().collect();
     ws_endpoints.extend(config.ws_fallback_urls.iter().cloned());
@@ -209,7 +226,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         );
         let mut dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone());
         if let (Some(url), Some(uuid)) = (&config.jito.dbi_url, &config.jito.dbi_auth_uuid) {
-            info!(dbi_endpoint = %url, "BAM DBI large-v1 bundle route configured");
+            info!(dbi_endpoint = %redacted_url(url), "BAM DBI large-v1 bundle route configured");
             dispatcher = dispatcher.with_dbi(url.clone(), uuid.expose_secret().to_owned());
         }
         executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
@@ -564,15 +581,16 @@ impl Bot {
             return Ok(true);
         }
 
-        let clock = match self.fetcher.fetch_clock() {
-            Ok(clock) => clock,
-            Err(err) => return self.classify_cycle_error(err),
-        };
-
-        if refresh_accounts {
+        let clock = if refresh_accounts {
+            // Keep clock and bootstrap account reads on one selected HTTP provider.
+            let (clock, snapshots) = match self.fetcher.fetch_clock_and_accounts(&self.tracked_keys)
+            {
+                Ok(bundle) => bundle,
+                Err(err) => return self.classify_cycle_error(err),
+            };
             let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let missing = match apply_fetch_round(
-                &self.fetcher,
+            let missing = match apply_snapshots_round(
+                snapshots,
                 &self.store,
                 &self.tracked_keys,
                 round_version,
@@ -583,7 +601,13 @@ impl Bot {
             if !missing.is_empty() {
                 debug!(count = missing.len(), "tracked accounts not present yet");
             }
-        }
+            clock
+        } else {
+            match self.fetcher.fetch_clock() {
+                Ok(clock) => clock,
+                Err(err) => return self.classify_cycle_error(err),
+            }
+        };
 
         let blockhash = match blockhash_source.latest_blockhash() {
             Ok(blockhash) => blockhash,
@@ -734,10 +758,9 @@ impl Bot {
     /// Fetches every retained subscription through confirmed HTTP RPC and
     /// atomically replaces the store before live quoting resumes.
     fn rebuild_snapshot(&mut self) -> ArbResult<()> {
-        // Read the clock first so account context is not older than the
-        // freshness head used by subsequent engine cycles.
-        let _clock = self.fetcher.fetch_clock()?;
-        let snapshots = self.fetcher.fetch_accounts(&self.tracked_keys)?;
+        // Keep clock and all recovery accounts on one selected HTTP provider;
+        // the registry fails over the whole bundle rather than mixing providers.
+        let (_clock, snapshots) = self.fetcher.fetch_clock_and_accounts(&self.tracked_keys)?;
         let returned: std::collections::HashSet<Pubkey> =
             snapshots.iter().map(|snapshot| snapshot.pubkey).collect();
         let missing: Vec<Pubkey> = self
@@ -822,6 +845,76 @@ impl Bot {
     }
 }
 
+/// Mutex-backed adapter for the health-aware registry. It is used only by
+/// bootstrap/recovery/new-account HTTP reads; WebSocket capture remains
+/// independent and is never blocked behind an HTTP provider health probe.
+struct FailoverRpcFetcher {
+    registry: Mutex<ProviderRegistry>,
+    provider: ProviderId,
+}
+
+impl FailoverRpcFetcher {
+    fn new(fetchers: Vec<Box<dyn AccountFetcher>>) -> ArbResult<Self> {
+        Ok(Self {
+            registry: Mutex::new(ProviderRegistry::new(fetchers)?),
+            provider: ProviderId::new("http-rpc-failover"),
+        })
+    }
+
+    fn lock_registry(&self) -> ArbResult<std::sync::MutexGuard<'_, ProviderRegistry>> {
+        self.registry.lock().map_err(|_| {
+            ArbError::Provider(ProviderError::Transport(
+                "HTTP RPC provider registry lock poisoned".into(),
+            ))
+        })
+    }
+}
+
+impl AccountFetcher for FailoverRpcFetcher {
+    fn provider_id(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
+        self.lock_registry()?.fetch_accounts(keys)
+    }
+
+    fn fetch_clock(&self) -> ArbResult<ClockContext> {
+        self.lock_registry()?.fetch_clock()
+    }
+
+    fn fetch_clock_and_accounts(
+        &self,
+        keys: &[Pubkey],
+    ) -> ArbResult<(ClockContext, Vec<AccountSnapshot>)> {
+        self.lock_registry()?.fetch_clock_and_accounts(keys)
+    }
+}
+
+fn provider_transport_error(url: &str, error: impl std::fmt::Display) -> ArbError {
+    let message = error.to_string().replace(url, &redacted_url(url));
+    ArbError::Provider(ProviderError::Transport(message))
+}
+
+fn rpc_provider_id(url: &str) -> ProviderId {
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let authority = without_query
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_query)
+        .split('/')
+        .next()
+        .unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    ProviderId::new(&format!("http:{host}"))
+}
+
 struct RpcFetcher {
     rpc: RpcClient,
     provider: ProviderId,
@@ -850,7 +943,7 @@ impl AccountFetcher for RpcFetcher {
                 &solana_sdk::sysvar::clock::ID,
                 CommitmentConfig::confirmed(),
             )
-            .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
         let slot = Slot(response.context.slot);
         let account = response.value.ok_or_else(|| {
             ArbError::Decode(DecodeError::Malformed {
@@ -871,8 +964,15 @@ impl RpcFetcher {
         let response = self
             .rpc
             .get_multiple_accounts_with_commitment(keys, CommitmentConfig::confirmed())
-            .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
         let slot = Slot(response.context.slot);
+        if response.value.len() != keys.len() {
+            return Err(ArbError::Provider(ProviderError::Transport(format!(
+                "getMultipleAccounts returned {} values for {} requested keys",
+                response.value.len(),
+                keys.len()
+            ))));
+        }
         let received_at_ns = arb_types::now_unix_ns();
         let snapshots = response
             .value
@@ -952,7 +1052,7 @@ fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> ArbResult<ser
     let response = ureq::post(url)
         .header("content-type", "application/json")
         .send_json(&body)
-        .map_err(|e| ArbError::Provider(ProviderError::Transport(format!("{method}: {e}"))))?;
+        .map_err(|e| provider_transport_error(url, format!("{method}: {e}")))?;
     if !response.status().is_success() {
         return Err(ArbError::Provider(ProviderError::Transport(format!(
             "{method}: http status {}",
@@ -962,7 +1062,7 @@ fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> ArbResult<ser
     let value: serde_json::Value = response
         .into_body()
         .read_json()
-        .map_err(|e| ArbError::Provider(ProviderError::Transport(format!("{method}: {e}"))))?;
+        .map_err(|e| provider_transport_error(url, format!("{method}: {e}")))?;
     if let Some(err) = value.get("error") {
         return Err(ArbError::Provider(ProviderError::Transport(format!(
             "{method}: rpc error {err}"
@@ -1039,7 +1139,7 @@ impl BlockhashSource for RpcBlockhashSource {
         let (hash, last_valid_block_height) = self
             .rpc
             .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
-            .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
         Ok(BlockhashContext {
             hash,
             last_valid_block_height,
@@ -1049,7 +1149,7 @@ impl BlockhashSource for RpcBlockhashSource {
     fn block_height(&self) -> ArbResult<u64> {
         self.rpc
             .get_block_height()
-            .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))
     }
 }
 
@@ -1114,9 +1214,18 @@ fn apply_fetch_round(
     write_version: u64,
 ) -> ArbResult<Vec<Pubkey>> {
     let snapshots = fetcher.fetch_accounts(keys)?;
+    apply_snapshots_round(snapshots, store, keys, write_version)
+}
+
+fn apply_snapshots_round(
+    snapshots: Vec<AccountSnapshot>,
+    store: &AccountStore,
+    keys: &[Pubkey],
+    write_version: u64,
+) -> ArbResult<Vec<Pubkey>> {
     let returned: Vec<Pubkey> = snapshots.iter().map(|s| s.pubkey).collect();
     for snapshot in snapshots {
-        let update = AccountUpdate {
+        store.apply(AccountUpdate {
             pubkey: snapshot.pubkey,
             owner: snapshot.owner,
             data: snapshot.data,
@@ -1124,15 +1233,13 @@ fn apply_fetch_round(
             write_version,
             provider: snapshot.provider,
             received_at_ns: snapshot.received_at_ns,
-        };
-        store.apply(update)?;
+        })?;
     }
-    let missing: Vec<Pubkey> = keys
+    Ok(keys
         .iter()
         .filter(|key| !returned.contains(key))
         .copied()
-        .collect();
-    Ok(missing)
+        .collect())
 }
 
 fn is_fatal_state_error(err: &ArbError) -> bool {
@@ -1209,10 +1316,19 @@ fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
 
 /// Strips any query string (which may carry provider API keys) before logging.
 fn redacted_url(url: &str) -> String {
-    match url.split_once('?') {
-        Some((base, _)) => format!("{base}?<redacted>"),
-        None => url.to_string(),
-    }
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .unwrap_or(("https", without_query));
+    let authority = rest.split('/').next().unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
 }
 
 fn new_rpc(url: &str) -> RpcClient {
@@ -1285,5 +1401,24 @@ mod dex_registry_tests {
             PoolMechanism::ConstantProduct,
             "the Raydium CPMM-owned pool must be dispatched to the CPMM adapter"
         );
+    }
+}
+
+#[cfg(test)]
+mod rpc_provider_tests {
+    use super::*;
+
+    #[test]
+    fn provider_ids_never_include_query_or_userinfo_credentials() {
+        for url in [
+            "https://rpc.example/path?api-key=secret",
+            "https://rpc.example?api-key=secret",
+            "https://user:password@rpc.example/path",
+        ] {
+            let id = rpc_provider_id(url);
+            assert_eq!(id.to_string(), "http:rpc.example");
+            assert!(!id.to_string().contains("secret"));
+            assert!(!id.to_string().contains("password"));
+        }
     }
 }

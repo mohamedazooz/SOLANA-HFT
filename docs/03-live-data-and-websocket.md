@@ -69,9 +69,32 @@ gap disables that mode and requires a full resnapshot.
 
 HTTP JSON-RPC remains available outside the account-update hot path for:
 - initial snapshots and recovery after a feed gap
+- newly discovered account hydration
 - clock, latest blockhash and block height
 - final transaction simulation
 - transaction submission and confirmation/reconciliation
+
+The account snapshot/recovery path uses an ordered HTTP provider registry:
+Bootstrap and recovery fetch the Clock context plus account set as one provider
+bundle: a provider is accepted only if both calls succeed, otherwise the entire
+bundle fails over. Account values from different providers are never combined
+with one another or with a Clock context selected from another provider.
+`RPC_HTTP_URL` (or `SOLANA_RPC_PRIMARY`) is first, followed by
+`RPC_HTTP_FALLBACK_URLS` / `SOLANA_RPC_FALLBACK_1..8`. Each individual
+`getMultipleAccounts` request is served in full by one provider; results from
+different providers are never merged into a synthetic snapshot. Transport
+failures cool down that endpoint and fail over to the next healthy provider.
+Provider IDs and logs use the host only; endpoint query credentials are redacted.
+
+`WS_URL` / `SOLANA_WS_PRIMARY` and ordered WS fallbacks configure only the
+PubSub feed. A product-specific event socket (for example a launch/PumpPortal
+feed) is not a Solana JSON-RPC PubSub endpoint and must not be placed in
+`WS_FALLBACK_URLS`.
+
+The configured primary HTTP RPC remains the execution endpoint for blockhash,
+simulation and submit calls. This deliberately avoids silently switching
+providers between simulation and transaction submission; account-read
+failover does not change the signing/submission path.
 
 The bot no longer polls every tracked account on every engine cycle. A live
 account notification updates the canonical store and wakes the engine; HTTP

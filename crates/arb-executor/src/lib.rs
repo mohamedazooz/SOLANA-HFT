@@ -62,6 +62,26 @@ struct JitoDbiEndpoint {
     auth_uuid: String,
 }
 
+fn redacted_endpoint(url: &str) -> String {
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .unwrap_or(("https", without_query));
+    let authority = rest.split('/').next().unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
+}
+
+fn redacted_transport_error(url: &str, error: impl std::fmt::Display) -> String {
+    error.to_string().replace(url, &redacted_endpoint(url))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JitoBundleRoute {
     BlockEngine,
@@ -116,9 +136,12 @@ impl JitoBundleDispatcher {
         if let Some(uuid) = auth_uuid {
             request = request.header("x-jito-auth", uuid);
         }
-        let response = request
-            .send_json(&body)
-            .map_err(|e| ArbError::Executor(format!("Jito sendBundle transport error: {e}")))?;
+        let response = request.send_json(&body).map_err(|e| {
+            ArbError::Executor(format!(
+                "Jito sendBundle transport error: {}",
+                redacted_transport_error(url, e)
+            ))
+        })?;
         if !response.status().is_success() {
             return Err(ArbError::Executor(format!(
                 "Jito sendBundle HTTP status {}",
@@ -710,6 +733,17 @@ mod tests {
             assert_eq!(tx_b64, "signed-wire", "dispatcher receives the signed wire");
             Ok("bundle-abc".to_string())
         }
+    }
+
+    #[test]
+    fn jito_transport_errors_redact_path_query_and_userinfo() {
+        let url = "https://user:password@dbi.example/api/secret?auth=query-secret";
+        let error = format!("connection failed for {url}");
+        let redacted = redacted_transport_error(url, error);
+        assert!(redacted.contains("https://dbi.example"));
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("/api/secret"));
+        assert!(!redacted.contains("query-secret"));
     }
 
     #[test]
