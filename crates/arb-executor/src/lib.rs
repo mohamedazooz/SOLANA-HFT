@@ -754,9 +754,15 @@ mod tests {
                 }
             };
             let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
-            assert!(headers
-                .to_ascii_lowercase()
-                .contains("\r\nx-jito-auth: dbi-test-secret\r\n"));
+            assert!(
+                headers.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("x-jito-auth")
+                            && value.trim() == "dbi-test-secret"
+                    })
+                }),
+                "DBI auth header missing from request: {headers:?}"
+            );
             let content_length = headers
                 .lines()
                 .find_map(|line| {
