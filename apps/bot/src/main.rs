@@ -24,10 +24,7 @@ use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_state::AccountStore;
 use arb_strategy::risk::KillSwitch;
 use arb_strategy::ArbLoop;
-use arb_tx::{
-    keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1,
-    MAX_SUPPORTED_TRANSACTION_VERSION,
-};
+use arb_tx::{keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
 use clap::Parser;
 use serde_json::json;
@@ -210,28 +207,36 @@ fn run(args: &Args) -> ArbResult<i32> {
             tip_accounts = config.jito.tip_accounts.len(),
             "jito bundle dispatch enabled"
         );
-        executor = executor.with_bundle_dispatcher(Box::new(JitoBundleDispatcher::new(
-            config.jito.block_engine_url.clone(),
-        )));
+        let mut dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone());
+        if let (Some(url), Some(uuid)) = (&config.jito.dbi_url, &config.jito.dbi_auth_uuid) {
+            info!(dbi_endpoint = %url, "BAM DBI large-v1 bundle route configured");
+            dispatcher = dispatcher.with_dbi(url.clone(), uuid.expose_secret().to_owned());
+        }
+        executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(MultiDexRouter::new(vec![
-        Arc::new(MeteoraDlmmAdapter::mainnet(risk.max_slot_skew)?),
-        Arc::new(DammV2Adapter::mainnet(risk.max_slot_skew)?),
-        Arc::new(RaydiumCpmmAdapter::mainnet(risk.max_slot_skew)?),
-        Arc::new(RaydiumClmmAdapter::mainnet(risk.max_slot_skew)?),
-    ])?);
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> =
+        Arc::new(build_dex_router(risk.max_slot_skew)?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
     let store = Arc::new(AccountStore::new());
+    let mut engine_strategy = strategy.clone();
+    let engine_tip_accounts = if config.jito.bundle_enabled {
+        config.jito.tip_accounts.clone()
+    } else {
+        // A Jito tip transfer without the bundle auction is an unnecessary SOL
+        // payment. Keep direct-RPC v1 submission free of Jito-only tip logic.
+        engine_strategy.jito_tip_profit_bps = None;
+        Vec::new()
+    };
     let engine = Engine::new(
         Arc::clone(&dex),
         Arc::clone(&flash),
         Arc::clone(&store),
         risk.clone(),
-        strategy.clone(),
+        engine_strategy,
         executor,
-        config.jito.tip_accounts.clone(),
+        engine_tip_accounts,
     );
 
     let loops: Vec<ArbLoop> = strategy
@@ -699,7 +704,7 @@ impl Bot {
 
             match self
                 .engine
-                .run_once(loop_def, &accounts, &blockhash, block_height)
+                .run_once(loop_def, clock, &accounts, &blockhash, block_height)
             {
                 Ok(Some(report)) => {
                     log_cycle_report(&report);
@@ -889,6 +894,17 @@ impl RpcFetcher {
     }
 }
 
+/// Build the production DEX registry once, so route registration is shared
+/// by the bot and its owner-dispatch integration tests.
+fn build_dex_router(max_slot_skew: u64) -> ArbResult<MultiDexRouter> {
+    MultiDexRouter::new(vec![
+        Arc::new(MeteoraDlmmAdapter::mainnet(max_slot_skew)?),
+        Arc::new(DammV2Adapter::mainnet(max_slot_skew)?),
+        Arc::new(RaydiumCpmmAdapter::mainnet(max_slot_skew)?),
+        Arc::new(RaydiumClmmAdapter::mainnet(max_slot_skew)?),
+    ])
+}
+
 /// Parses `unix_timestamp` and `epoch` from the raw clock sysvar bytes.
 fn parse_clock_payload(data: &[u8], slot: Slot) -> ArbResult<ClockContext> {
     if data.len() < CLOCK_SYSVAR_MIN_LEN {
@@ -921,9 +937,11 @@ fn parse_clock_payload(data: &[u8], slot: Slot) -> ArbResult<ClockContext> {
     })
 }
 
-/// One JSON-RPC round trip over ureq. The 2.x `solana-client` cannot carry
-/// Transaction v1 envelopes, so every v1 call (simulate/send) goes through
-/// this raw transport with `maxSupportedTransactionVersion: 1`.
+/// One JSON-RPC round trip over ureq. The 2.x `solana-client` cannot build or
+/// serialize Transaction v1 envelopes, so v1 simulate/send calls use this raw
+/// transport with the base64 wire envelope. `maxSupportedTransactionVersion`
+/// is only a read-response option for methods such as getTransaction/getBlock;
+/// it is not part of simulateTransaction or sendTransaction config.
 fn rpc_call(url: &str, method: &str, params: serde_json::Value) -> ArbResult<serde_json::Value> {
     let body = json!({
         "jsonrpc": "2.0",
@@ -976,7 +994,6 @@ impl Simulator for RpcSimulator {
                     "sigVerify": false,
                     "replaceRecentBlockhash": true,
                     "encoding": "base64",
-                    "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
                     "commitment": "confirmed",
                 }
             ]),
@@ -1059,7 +1076,6 @@ impl Submitter for KeypairSubmitter {
                 {
                     "encoding": "base64",
                     "skipPreflight": true,
-                    "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
                 }
             ]),
         )?;
@@ -1201,4 +1217,73 @@ fn redacted_url(url: &str) -> String {
 
 fn new_rpc(url: &str) -> RpcClient {
     RpcClient::new_with_commitment(url.to_string(), CommitmentConfig::confirmed())
+}
+
+#[cfg(test)]
+mod dex_registry_tests {
+    use super::{build_dex_router, MeteoraDlmmAdapter, RaydiumCpmmAdapter};
+    use arb_protocol_interface::{DexAdapter, PoolMechanism};
+    use arb_types::{
+        AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion,
+    };
+    use solana_pubkey::Pubkey;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn pool_snapshot(pool: Pubkey, owner: Pubkey) -> (Pubkey, AccountSnapshot) {
+        (
+            pool,
+            AccountSnapshot {
+                pubkey: pool,
+                owner,
+                data: Arc::from(&[0u8; 16][..]),
+                slot: Slot(100),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("registry-test"),
+                received_at_ns: UnixTimestampNs(1),
+            },
+        )
+    }
+
+    #[test]
+    fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
+        let router = build_dex_router(0).expect("production DEX registry");
+        assert_eq!(router.adapters().len(), 4);
+
+        let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
+        let cpmm_program = RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID;
+        assert!(router
+            .adapters()
+            .iter()
+            .any(|adapter| adapter.program_id() == dlmm_program));
+        assert!(router
+            .adapters()
+            .iter()
+            .any(|adapter| adapter.program_id() == cpmm_program));
+
+        let dlmm_pool = Pubkey::new_unique();
+        let cpmm_pool = Pubkey::new_unique();
+        let view = arb_types::SnapshotView::new(
+            ClockContext {
+                slot: Slot(100),
+                epoch: 0,
+                unix_timestamp: 1,
+            },
+            HashMap::from([
+                pool_snapshot(dlmm_pool, dlmm_program),
+                pool_snapshot(cpmm_pool, cpmm_program),
+            ]),
+        );
+
+        assert_eq!(
+            router.mechanism(&dlmm_pool, &view),
+            PoolMechanism::SingleBinLadder,
+            "the DLMM-owned pool must be dispatched to the Meteora adapter"
+        );
+        assert_eq!(
+            router.mechanism(&cpmm_pool, &view),
+            PoolMechanism::ConstantProduct,
+            "the Raydium CPMM-owned pool must be dispatched to the CPMM adapter"
+        );
+    }
 }

@@ -9,7 +9,8 @@ Reject if any of the following holds:
 - quote parity has not been proven for the pinned program version
 - any fee input is unknown or counted ambiguously
 - conservative net profit is below threshold
-- transaction size, CU, account or ALT constraints fail
+- transaction v1 size (4,096 bytes), 64 inline-address, compute-unit,
+  loaded-account-data or heap constraints fail; v1 has no Address Lookup Tables
 - final-message simulation fails or has unexpected logs
 - blockhash/landing window is unsafe
 - signer/provider integrity is uncertain.

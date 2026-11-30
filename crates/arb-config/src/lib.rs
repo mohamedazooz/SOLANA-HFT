@@ -3,8 +3,30 @@
 use arb_errors::{ArbResult, ConfigError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use solana_pubkey::Pubkey;
+use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
+
+/// Secret configuration value whose Debug representation is always redacted.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
 
 /// Serde helpers: base58-string representation of `Pubkey` in JSON.
 pub mod pubkey_serde {
@@ -90,7 +112,7 @@ pub enum SignerBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
-    /// Reject when conservative net profit (raw units of the cost asset) is below this.
+    /// Reject when conservative net profit (raw units of the loop loan mint) is below this.
     pub min_net_profit_raw: i128,
     /// Maximum borrowed principal per transaction (raw units of the loan asset).
     pub max_notional_raw: u64,
@@ -240,6 +262,11 @@ pub struct JitoConfig {
     /// When false (the default) transactions are sent via the regular RPC
     /// submitter only; trailing tip transfers only help inside a bundle.
     pub bundle_enabled: bool,
+    /// Optional region-specific BAM DBI JSON-RPC endpoint. Used only for v1
+    /// transactions larger than 1,232 bytes; DBI is allowlisted and BAM-leader-only.
+    pub dbi_url: Option<String>,
+    /// Jito-issued DBI UUID. This is separate from any Block Engine credential.
+    pub dbi_auth_uuid: Option<SecretString>,
     /// Valid Jito tip accounts; a tip transfer is only composed to one of
     /// these addresses (chosen pseudorandomly per cycle by slot).
     #[serde(with = "pubkey_vec_serde")]
@@ -251,6 +278,8 @@ impl Default for JitoConfig {
         Self {
             block_engine_url: "https://mainnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
             bundle_enabled: false,
+            dbi_url: None,
+            dbi_auth_uuid: None,
             tip_accounts: JitoConfig::mainnet_tip_accounts(),
         }
     }
@@ -406,6 +435,16 @@ impl Config {
         if let Ok(v) = std::env::var("JITO_BUNDLE_ENABLED") {
             self.jito.bundle_enabled = v == "true";
         }
+        if let Ok(v) = std::env::var("JITO_DBI_URL") {
+            if !v.is_empty() {
+                self.jito.dbi_url = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("JITO_DBI_UUID") {
+            if !v.is_empty() {
+                self.jito.dbi_auth_uuid = Some(SecretString::new(v));
+            }
+        }
         self.validate()
     }
 
@@ -466,6 +505,26 @@ impl Config {
                 reason: "must be an https URL".to_string(),
             }
             .into());
+        }
+        match (&self.jito.dbi_url, &self.jito.dbi_auth_uuid) {
+            (None, None) => {}
+            (Some(url), Some(uuid))
+                if (url.starts_with("http://") || url.starts_with("https://"))
+                    && !uuid.expose_secret().trim().is_empty() => {}
+            (Some(_), Some(_)) => {
+                return Err(ConfigError::InvalidValue {
+                    field: "jito.dbi_url / jito.dbi_auth_uuid",
+                    reason: "DBI URL must be http(s) and DBI UUID must be non-empty".to_string(),
+                }
+                .into());
+            }
+            _ => {
+                return Err(ConfigError::InvalidValue {
+                    field: "jito.dbi_url / jito.dbi_auth_uuid",
+                    reason: "configure both JITO_DBI_URL and JITO_DBI_UUID, or neither".to_string(),
+                }
+                .into());
+            }
         }
         if self.risk.compute_unit_limit == 0 || self.risk.compute_unit_limit > 1_400_000 {
             return Err(ConfigError::InvalidValue {
@@ -645,6 +704,39 @@ mod tests {
         assert!(!cfg.jito.bundle_enabled);
         assert!(cfg.jito.block_engine_url.contains("mainnet.block-engine"));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dbi_requires_endpoint_and_separate_nonempty_credential() {
+        let partial = Config {
+            jito: JitoConfig {
+                dbi_url: Some("http://ams.mainnet.bam.jito.wtf:9090/api/v1/bundles".into()),
+                ..JitoConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(partial.validate().is_err());
+
+        let complete = Config {
+            jito: JitoConfig {
+                dbi_url: Some("http://ams.mainnet.bam.jito.wtf:9090/api/v1/bundles".into()),
+                dbi_auth_uuid: Some(SecretString::new("test-dbi-uuid".into())),
+                ..JitoConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(complete.validate().is_ok());
+    }
+
+    #[test]
+    fn dbi_secret_debug_output_is_redacted() {
+        let secret = SecretString::new("do-not-log-this-uuid".into());
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        let config = JitoConfig {
+            dbi_auth_uuid: Some(secret),
+            ..JitoConfig::default()
+        };
+        assert!(!format!("{config:?}").contains("do-not-log-this-uuid"));
     }
 
     #[test]

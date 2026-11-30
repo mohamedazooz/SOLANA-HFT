@@ -12,6 +12,7 @@ use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
 use arb_tx::{ComposedFlashArb, SealedV1};
 use arb_types::SnapshotView;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::json;
 use solana_sdk::signature::Signature;
 
@@ -47,51 +48,119 @@ pub trait BundleDispatcher: Send + Sync {
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
 }
 
-/// Jito block-engine bundle dispatcher (JSON-RPC `sendBundle`, base64 v1
-/// envelopes only).
+/// Jito bundle dispatcher with version-aware routing:
+/// - <= 1,232 bytes: established Block Engine path (keeps small bundles unchanged).
+/// - v1 > 1,232 and <= 4,096 bytes: allowlisted BAM DBI JSON-RPC path.
+/// - legacy/v0 > 1,232 or any transaction > 4,096: reject before network I/O.
 pub struct JitoBundleDispatcher {
     block_engine_url: String,
+    dbi: Option<JitoDbiEndpoint>,
+}
+
+struct JitoDbiEndpoint {
+    url: String,
+    auth_uuid: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JitoBundleRoute {
+    BlockEngine,
+    BamDbi,
+}
+
+fn classify_bundle_wire(wire: &[u8]) -> ArbResult<JitoBundleRoute> {
+    let is_v1 = wire.first() == Some(&0x81);
+    let max_size = if is_v1 { 4_096 } else { 1_232 };
+    if wire.is_empty() || wire.len() > max_size {
+        return Err(ArbError::Executor(format!(
+            "Jito transaction size/version mismatch: {} bytes; {} transaction limit is {max_size}",
+            wire.len(),
+            if is_v1 { "v1" } else { "legacy/v0" }
+        )));
+    }
+    Ok(if wire.len() > 1_232 {
+        JitoBundleRoute::BamDbi
+    } else {
+        JitoBundleRoute::BlockEngine
+    })
 }
 
 impl JitoBundleDispatcher {
     pub fn new(block_engine_url: String) -> Self {
-        Self { block_engine_url }
+        Self {
+            block_engine_url,
+            dbi: None,
+        }
+    }
+
+    /// Enables the separate DBI credential/endpoint for large v1 bundles.
+    /// A Block Engine UUID is not interchangeable with a DBI UUID.
+    pub fn with_dbi(mut self, url: String, auth_uuid: String) -> Self {
+        self.dbi = Some(JitoDbiEndpoint { url, auth_uuid });
+        self
+    }
+
+    fn send_bundle(&self, url: &str, tx_b64: &str, auth_uuid: Option<&str>) -> ArbResult<String> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "sendBundle",
+            "params": [[tx_b64], {"encoding": "base64"}],
+        });
+        // Never forward the DBI auth header across a redirect to another host.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .build()
+            .into();
+        let mut request = agent.post(url).header("content-type", "application/json");
+        if let Some(uuid) = auth_uuid {
+            request = request.header("x-jito-auth", uuid);
+        }
+        let response = request
+            .send_json(&body)
+            .map_err(|e| ArbError::Executor(format!("Jito sendBundle transport error: {e}")))?;
+        if !response.status().is_success() {
+            return Err(ArbError::Executor(format!(
+                "Jito sendBundle HTTP status {}",
+                response.status()
+            )));
+        }
+        let response: serde_json::Value = response.into_body().read_json().map_err(|e| {
+            ArbError::Executor(format!("Jito sendBundle response decode error: {e}"))
+        })?;
+        if let Some(err) = response.get("error") {
+            return Err(ArbError::Executor(format!(
+                "Jito sendBundle RPC error: {err}"
+            )));
+        }
+        response
+            .get("result")
+            .and_then(|r| r.as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ArbError::Executor("Jito sendBundle response missing bundle ID".to_string())
+            })
     }
 }
 
 impl BundleDispatcher for JitoBundleDispatcher {
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "sendBundle",
-            "params": [[tx_b64]],
-        });
-        let response = ureq::post(&self.block_engine_url)
-            .header("content-type", "application/json")
-            .send_json(&body)
-            .map_err(|e| ArbError::Executor(format!("sendBundle transport error: {e}")))?;
-        if !response.status().is_success() {
-            return Err(ArbError::Executor(format!(
-                "sendBundle http status {}",
-                response.status()
-            )));
+        let wire = BASE64.decode(tx_b64).map_err(|e| {
+            ArbError::Executor(format!("signed transaction is not valid base64: {e}"))
+        })?;
+        match classify_bundle_wire(&wire)? {
+            JitoBundleRoute::BlockEngine => {
+                // Keep the established Block Engine route for every small transaction.
+                self.send_bundle(&self.block_engine_url, tx_b64, None)
+            }
+            JitoBundleRoute::BamDbi => {
+                let dbi = self.dbi.as_ref().ok_or_else(|| ArbError::Executor(format!(
+                    "{}-byte v1 transaction requires BAM DBI; configure JITO_DBI_URL and JITO_DBI_UUID. The Block Engine small-packet route remains limited to 1232 bytes",
+                    wire.len()
+                )))?;
+                self.send_bundle(&dbi.url, tx_b64, Some(&dbi.auth_uuid))
+            }
         }
-        let response: serde_json::Value = response
-            .into_body()
-            .read_json()
-            .map_err(|e| ArbError::Executor(format!("sendBundle response decode error: {e}")))?;
-        if let Some(err) = response.get("error") {
-            return Err(ArbError::Executor(format!("sendBundle rpc error: {err}")));
-        }
-        let bundle_id = response
-            .get("result")
-            .and_then(|r| r.as_str())
-            .ok_or_else(|| {
-                ArbError::Executor("sendBundle response missing result bundle id".to_string())
-            })?
-            .to_string();
-        Ok(bundle_id)
     }
 }
 
@@ -284,6 +353,11 @@ mod tests {
     use arb_types::UnixTimestampNs;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
 
     struct MockSimulator {
         units: u64,
@@ -328,6 +402,10 @@ mod tests {
     }
 
     fn sealed() -> SealedV1 {
+        sealed_with_instruction_data(0)
+    }
+
+    fn sealed_with_instruction_data(data_len: usize) -> SealedV1 {
         use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
         use solana_instruction::Instruction;
 
@@ -335,7 +413,7 @@ mod tests {
         let instructions = vec![Instruction {
             program_id: solana_sdk::sysvar::clock::ID,
             accounts: vec![solana_instruction::AccountMeta::new_readonly(payer, false)],
-            data: vec![],
+            data: vec![7; data_len],
         }];
         let budget = V1Budget {
             compute_unit_limit: 100_000,
@@ -635,15 +713,158 @@ mod tests {
     }
 
     #[test]
-    fn bundle_dispatcher_routes_signed_wire_and_reports_bundle() {
+    fn jito_transaction_size_limits_follow_wire_version() {
+        assert_eq!(
+            classify_bundle_wire(&vec![0x81; 1_232]).unwrap(),
+            JitoBundleRoute::BlockEngine
+        );
+        assert_eq!(
+            classify_bundle_wire(&vec![0x81; 1_233]).unwrap(),
+            JitoBundleRoute::BamDbi
+        );
+        assert_eq!(
+            classify_bundle_wire(&vec![0x81; 4_096]).unwrap(),
+            JitoBundleRoute::BamDbi
+        );
+        assert_eq!(
+            classify_bundle_wire(&vec![1; 1_232]).unwrap(),
+            JitoBundleRoute::BlockEngine
+        );
+        assert!(classify_bundle_wire(&vec![1; 1_233]).is_err());
+        assert!(classify_bundle_wire(&vec![0x81; 4_097]).is_err());
+        assert!(classify_bundle_wire(&[]).is_err());
+    }
+
+    #[test]
+    fn large_v1_uses_authenticated_dbi_json_rpc() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let wire = vec![0x81; 1_400];
+        let expected_wire = wire.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1_024];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index;
+                }
+            };
+            let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+            assert!(
+                headers.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.trim().eq_ignore_ascii_case("x-jito-auth")
+                            && value.trim() == "dbi-test-secret"
+                    })
+                }),
+                "DBI auth header missing from request: {headers:?}"
+            );
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let body_start = header_end + 4;
+            while request.len() < body_start + content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[body_start..body_start + content_length]).unwrap();
+            assert_eq!(body["method"], "sendBundle");
+            assert_eq!(body["params"][1]["encoding"], "base64");
+            assert_eq!(
+                BASE64
+                    .decode(body["params"][0][0].as_str().unwrap())
+                    .unwrap(),
+                expected_wire
+            );
+            let response = r#"{"jsonrpc":"2.0","id":1,"result":"dbi-bundle-id"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let dispatcher = JitoBundleDispatcher::new("http://127.0.0.1:1/api/v1/bundles".into())
+            .with_dbi(
+                format!("http://{address}/api/v1/bundles"),
+                "dbi-test-secret".into(),
+            );
+        let result = dispatcher.dispatch(&BASE64.encode(wire)).unwrap();
+        assert_eq!(result, "dbi-bundle-id");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn small_v1_stays_on_block_engine_without_dbi_credential() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let wire = vec![0x81; 1_000];
+        let expected_wire = wire.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1_024];
+            let header_end = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break index;
+                }
+            };
+            let headers = String::from_utf8(request[..header_end].to_vec()).unwrap();
+            assert!(!headers.to_ascii_lowercase().contains("x-jito-auth:"));
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let body_start = header_end + 4;
+            while request.len() < body_start + content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&request[body_start..body_start + content_length]).unwrap();
+            assert_eq!(body["method"], "sendBundle");
+            assert_eq!(
+                BASE64
+                    .decode(body["params"][0][0].as_str().unwrap())
+                    .unwrap(),
+                expected_wire
+            );
+            let response = r#"{"jsonrpc":"2.0","id":1,"result":"block-engine-id"}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).unwrap();
+        });
+        let dispatcher = JitoBundleDispatcher::new(format!("http://{address}/api/v1/bundles"));
+        assert_eq!(
+            dispatcher.dispatch(&BASE64.encode(wire)).unwrap(),
+            "block-engine-id"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn jito_bundle_dispatcher_routes_supported_signed_wire_and_reports_bundle() {
         let dispatch_calls = Arc::new(AtomicUsize::new(0));
         let submit_calls = Arc::new(AtomicUsize::new(0));
+        let simulation_calls = Arc::new(AtomicUsize::new(0));
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
                 units: 100,
                 fail: false,
-                calls: Arc::new(AtomicUsize::new(0)),
+                calls: Arc::clone(&simulation_calls),
             }),
             Some(Box::new(MockSubmitter {
                 calls: Arc::clone(&submit_calls),
@@ -653,18 +874,21 @@ mod tests {
         .with_bundle_dispatcher(Box::new(MockDispatcher {
             calls: Arc::clone(&dispatch_calls),
         }));
+
+        let transaction = sealed();
+        assert!(transaction.size_bytes <= 1_232);
         let outcome = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
                 1,
                 &test_composed(),
-                &sealed(),
+                &transaction,
                 &blockhash_ctx(),
                 1,
                 &risk(),
             )
-            .expect("bundled");
+            .expect("supported bundle");
         match outcome {
             ExecutionOutcome::BundleSubmitted {
                 bundle_id,
@@ -673,10 +897,61 @@ mod tests {
                 assert_eq!(bundle_id, "bundle-abc");
                 assert_eq!(units_consumed, 100);
             }
-            _ => panic!("must route through the bundle dispatcher"),
+            _ => panic!("supported transaction must route through Jito bundle dispatcher"),
         }
+        assert_eq!(simulation_calls.load(Ordering::SeqCst), 1);
         assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(submit_calls.load(Ordering::SeqCst), 0, "no RPC send");
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "no direct RPC fallback"
+        );
+    }
+
+    #[test]
+    fn executor_delegates_large_v1_to_size_aware_dispatcher() {
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let simulation_calls = Arc::new(AtomicUsize::new(0));
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::clone(&simulation_calls),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_bundle_dispatcher(Box::new(MockDispatcher {
+            calls: Arc::clone(&dispatch_calls),
+        }));
+
+        let large_v1 = sealed_with_instruction_data(1_400);
+        assert!(large_v1.size_bytes > 1_232);
+        assert!(large_v1.size_bytes <= arb_tx::TX_V1_MAX_SIZE);
+        let outcome = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &test_composed(),
+                &large_v1,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+            )
+            .expect("transport dispatcher decides whether DBI supports the full v1 wire");
+        assert!(matches!(outcome, ExecutionOutcome::BundleSubmitted { .. }));
+        assert_eq!(simulation_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "no silent RPC fallback"
+        );
     }
 
     fn test_plan() -> ArbPlan {

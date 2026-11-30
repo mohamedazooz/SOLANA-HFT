@@ -310,8 +310,13 @@ mod tests {
         let store = AccountStore::new();
         let a = Pubkey::new_unique();
         store.apply(update(a, 20, 1)).unwrap();
+        let mut regression = update(a, 15, 9);
+        // A lower-slot notification received after the current snapshot is a
+        // fork signal; one received earlier is a delayed PubSub delivery and
+        // is intentionally ignored (covered by the test below).
+        regression.received_at_ns = UnixTimestampNs(1);
         assert!(matches!(
-            store.apply(update(a, 15, 9)),
+            store.apply(regression),
             Err(ArbError::State(StateError::ForkDetected { .. }))
         ));
         assert!(store.is_uncertain());

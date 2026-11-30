@@ -6,7 +6,7 @@ Provider streams → normalized account updates → state store → coherent sna
 Crate boundaries:
 - Foundation: types, errors, math, config.
 - Data: provider, ingestion, state.
-- Protocol: Meteora adapter, flash-loan interface, Kamino adapter.
+- Protocol: Meteora DLMM/DAMM adapters, Raydium CPMM/CLMM adapters, owner-based MultiDexRouter, flash-loan interface and Kamino adapter.
 - Strategy: quote, routing, optimizer.
 - Execution: transaction, simulation, risk, executor.
 - Operations: observability and apps.

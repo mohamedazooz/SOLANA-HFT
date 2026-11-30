@@ -10,6 +10,7 @@ arb-types = { workspace = true }
 arb-errors = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-client = { workspace = true }
+solana-sdk = { workspace = true }
 solana-account-decoder-client-types = { workspace = true }
 tracing = { workspace = true }
 crossbeam-channel = "0.5"

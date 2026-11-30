@@ -15,6 +15,17 @@ Revalidate current revisions before implementation.
 - KLend program: https://github.com/Kamino-Finance/klend
 - Flash loans (single-transaction borrow/repay, borrow_instruction_index semantics): https://kamino.com/docs/build/tutorials/borrow/flash-loans
 
+## Solana Transaction v1 (SIMD-0385 / SIMD-0296)
+- Versioned transaction formats, v1 wire format, no-ALT rule, inline-address and transaction-config semantics: https://solana.com/docs/core/transactions/versioned-transactions
+- Current transaction size and runtime limits: https://solana.com/docs/core/constants-reference
+- Transaction v1 proposal: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md
+- Larger transaction sizes activation and QUIC framing: https://solana.com/vi/upgrades/larger-transaction-sizes
+
+## Raydium CPMM
+- CPMM fee model (trade fee, protocol/fund shares, optional creator fee and input/output-side modes): https://docs.raydium.io/products/cpmm/fees
+- Constant-product swap math and fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
+- CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
+
 ## Solana JSON-RPC WebSocket
 - WebSocket PubSub protocol, request/notification format and subscription methods: https://solana.com/docs/rpc/websocket
 - accountSubscribe parameters, base64 encoding and context-slot notification structure: https://solana.com/docs/rpc/websocket/accountsubscribe
@@ -22,7 +33,12 @@ Revalidate current revisions before implementation.
 - Solana provider selection and recovery guidance: https://solana.com/docs/rpc/providers
 
 ## Jito
-- Jito (bundles, low-latency transaction send, tip market): https://docs.jito.wtf/lowlatencytxnsend
+- Jito bundles and low-latency transaction send: https://docs.jito.wtf/lowlatencytxnsend
+- Jito-Solana txv1 bundle/BAM packet-ingest issue and converter history: https://github.com/jito-foundation/jito-solana/issues/1452
+- Jito-Solana source commit that raises relayer/BAM packet conversion to the v1 4,096-byte ceiling: https://github.com/jito-foundation/jito-solana/commit/c7afa26bf1b9e13c76101a8120405a60e3ee75b5
+- Official BAM DBI transport, allowlisting, per-version size limits and landing checks: https://bam.dev/docs/bam/dbi/
+- BAM DBI launch and Block Engine forwarding architecture: https://bam.dev/blog/introducing-bams-direct-bundle-ingest/
+- Open-source Rust DBI JSON-RPC reference client (version detection, 1,232/4,096 limits, base64, x-jito-auth, no redirects): https://github.com/jito-labs/bam-dbi/blob/master/json-rpc/src/lib.rs
 
 ## Source hierarchy
 1. Deployed program behavior and official source, where public.
