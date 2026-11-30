@@ -46,3 +46,24 @@ WebSocket worker and reconnect orchestration still require a clean build, test
 run, provider fault-injection and shadow soak. The system is NOT
 production-approved: gates 6, 7 (partial), 10, 11, 12 and 13 (partial) remain incomplete
 until their evidence exists. Submission must remain disabled by configuration until then.
+
+
+## HTTP provider and provenance gate (2026-11-30)
+
+- [x] Wire the existing health-aware `ProviderRegistry` into bootstrap,
+  recovery and newly discovered account reads.
+- [x] Keep HTTP account reads out of the WebSocket notification hot path.
+- [x] Keep each `getMultipleAccounts` response bound to one provider and
+  reject malformed response cardinality before key mapping.
+- [x] Redact endpoint query credentials from provider IDs/logs.
+- [ ] Validate primary/backup RPC and WebSocket endpoints with the operator's
+  current `.env` on the deployment host and record date/latency.
+- [x] Unit-test primary provider account failure and verify the registry
+  retries the complete Clock + account bundle on one backup provider.
+- [ ] Fault-inject a real HTTP endpoint failure on the deployment host and
+  verify backup recovery/latency with the actual provider credentials.
+- [ ] Run a WebSocket disconnect/reconnect soak; verify all tracked accounts
+  are resnapshotted before quote evaluation resumes.
+- [ ] Obtain actual Geyser write-version provenance if required. Standard
+  JSON-RPC PubSub exposes context slot but not Geyser `write_version`; the
+  local monotonic sequence remains an arrival-order tie-breaker only.
