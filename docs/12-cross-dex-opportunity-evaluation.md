@@ -87,6 +87,12 @@ $$\Pi_{\text{net}} = \Pi_{\text{gross}} - \left( F_{\text{fl}} + F_{\text{token2
 `arb-executor/src/engine.rs::run_once` (بعد الـ optimizer، قبل الـ risk gate —
 فيمر الصافي بعد الـ tip على `min_net_profit_raw` في `admit_only` تلقائياً).
 
+**اختيار حساب الـ tip:** Jito يوصي باختيار واحد من الحسابات الثمانية عشوائياً
+لتقليل التنازع على نفس الحساب. الـ engine بيختار بـ SplitMix64 على
+`(slot, now_ns)` — عشوائي لكل دورة، بدون اعتماد على RNG خارجي وبدون f64.
+حسابات الـ tip لا تُحل عبر ALT (وTransaction v1 أصلاً لا يدعم ALT).
+التفاصيل والمصادر: `docs/15-execution-best-practices.md`.
+
 ### المرحلة 4: تقييم جودة التنفيذ (Execution Quality Score)
 
 عند تساوي صافي فرصتين في نفس الـ Slot، نختار بالأعلى في **احتمالية النجاح

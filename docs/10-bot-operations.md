@@ -75,6 +75,11 @@ landing EWMA. Landed plans credit the planned net profit to the daily ledger;
 failed/expired plans debit the committed cost. Both are conservative
 estimates, not realized balance reconciliation.
 
+Polling is capped at one tick per second with at most four status calls per
+tick, matching Jito's documented block-engine rate limit of one request per
+second per IP per region; anything beyond that would surface as 429s and stall
+the landing EWMA.
+
 Every `reconcile_every_n_cycles` the bot fetches the tracked accounts at
 `finalized` commitment and compares them with the local store. A byte
 mismatch at the same slot, a lag beyond `max_reconcile_slot_delta`, or a

@@ -17,6 +17,7 @@
 - `docs/10-bot-operations.md`
 - `docs/11-single-bin-flash-loan-sizing.md`
 - `docs/12-cross-dex-opportunity-evaluation.md`
+- `docs/15-execution-best-practices.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
 - `docs/agents/task-contract-template.md`
