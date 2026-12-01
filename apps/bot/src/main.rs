@@ -76,6 +76,15 @@ struct Args {
 /// RPC context (current confirmed tip), never from the sysvar payload itself.
 const CLOCK_SYSVAR_MIN_LEN: usize = 40;
 
+/// Minimum spacing between landing-status polls. Jito documents a default
+/// block-engine rate limit of one request per second per IP per region, so
+/// polling faster than this risks 429s that would stall the landing EWMA.
+const LANDING_POLL_INTERVAL_MS: u64 = 1_000;
+
+/// Maximum status calls issued in one poll tick, so a burst of submissions
+/// cannot exceed the block-engine rate limit in a single second.
+const MAX_LANDING_POLLS_PER_TICK: usize = 4;
+
 /// One submitted transaction/bundle whose landing outcome is not final yet.
 enum PendingRef {
     Signature(String),
@@ -986,13 +995,22 @@ impl Bot {
             return;
         }
         let now = now_ms();
-        if now.saturating_sub(self.last_pending_poll_ms) < 500 {
+        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS {
             return;
         }
         self.last_pending_poll_ms = now;
 
         let mut remaining = Vec::with_capacity(self.pending.len());
+        let mut polls = 0usize;
         for pending in std::mem::take(&mut self.pending) {
+            // Jito documents a default rate limit of one request per second per
+            // IP per region on the block engine, so cap status calls per tick
+            // and let the rest wait for the next poll instead of tripping 429s.
+            if polls >= MAX_LANDING_POLLS_PER_TICK {
+                remaining.push(pending);
+                continue;
+            }
+            polls += 1;
             match self
                 .landing_source
                 .status(pending.reference.as_submission_ref())

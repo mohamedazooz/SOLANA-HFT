@@ -61,6 +61,15 @@ pub struct CycleReport {
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 const MIN_LOAN_AMOUNT: u64 = 2;
 
+/// SplitMix64 finalizer: a cheap, well-distributed integer mix used to pick a
+/// Jito tip account per cycle without an RNG dependency or any float math.
+fn mix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Compute the closing swap's on-chain `min_amount_out` needed to guarantee
 /// the risk-configured net-profit floor. `gross - net` is the exact external
 /// cost valuation already committed by `evaluate_loop`, denominated in raw
@@ -428,10 +437,14 @@ impl Engine {
                     ),
                 ));
             }
-            // Spread across the tip-account set: the cycle head slot selects
-            // the account so consecutive bundles do not skew one tip account.
+            // Spread across the tip-account set: Jito recommends picking a tip
+            // account at random so concurrent searchers do not all write-lock
+            // the same account. A slot-and-time mix keeps it random per cycle
+            // without pulling in an RNG dependency.
             let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
-            let index = usize::try_from(clock.slot.0 % len).unwrap_or(0);
+            let index =
+                usize::try_from(mix64(clock.slot.0 ^ arb_types::now_unix_ns().0) % len.max(1))
+                    .unwrap_or(0);
             let tip_account = self.tip_accounts[index];
             Some(TipTransfer {
                 tip_account,

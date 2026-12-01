@@ -17,7 +17,8 @@ This package is an engineering specification, not production-ready trading softw
 8. `docs/12-cross-dex-opportunity-evaluation.md` (4-stage opportunity funnel: marginal filter, absolute-profit sizing, net-profit hurdle with dynamic Jito tip, EV ranking)
 9. `docs/agents/multi-agent-plan.md`
 10. `docs/14-dlmm-raydium-cpmm-route.md` (cross-DEX DLMM <-> Raydium CPMM route)
-11. `docs/roadmap/phase-plan.md`
+11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
+12. `docs/roadmap/phase-plan.md`
 
 ## Running the bot
 
