@@ -604,12 +604,17 @@ impl DexAdapter for RaydiumCpmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
+        // `trade_fee` is the total fee (lp + protocol + fund). Report the LP
+        // portion as `fee` and protocol+fund as `protocol_fee` so the fee
+        // ledger never double-counts (consistent with the DAMM v2 adapter).
+        let protocol_fee = result.protocol_fee.saturating_add(result.fund_fee);
+        let lp_fee = result.trade_fee.saturating_sub(protocol_fee);
+
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
-            fee: u64::try_from(result.trade_fee).unwrap_or(u64::MAX),
-            protocol_fee: u64::try_from(result.protocol_fee.saturating_add(result.fund_fee))
-                .unwrap_or(u64::MAX),
+            fee: u64::try_from(lp_fee).unwrap_or(u64::MAX),
+            protocol_fee: u64::try_from(protocol_fee).unwrap_or(u64::MAX),
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: vec![state.amm_config, state.observation_key],

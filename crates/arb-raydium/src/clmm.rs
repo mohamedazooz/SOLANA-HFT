@@ -430,14 +430,27 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
+        // `trade_fee` is the total fee (lp + protocol + fund). Report the LP
+        // portion as `fee` and the protocol+fund portion as `protocol_fee` so
+        // the fee ledger records each unit of value exactly once (matching the
+        // DAMM v2 adapter, where `fee` is the LP share). The swapper's realized
+        // output already reflects the full fee; net PnL is computed from actual
+        // balance deltas, so this split is telemetry-only and must not
+        // double-count.
+        let protocol_fee = outcome
+            .protocol_fee
+            .checked_add(outcome.fund_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?;
+        let lp_fee = outcome
+            .trade_fee
+            .checked_sub(protocol_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: lp fee underflow".into()))?;
+
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
-            fee: outcome.trade_fee,
-            protocol_fee: outcome
-                .protocol_fee
-                .checked_add(outcome.fund_fee)
-                .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?,
+            fee: lp_fee,
+            protocol_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: array_keys,
