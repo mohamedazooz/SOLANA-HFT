@@ -973,3 +973,493 @@ mod final_output_floor_tests {
         assert!(required_final_leg_output(1_000, i128::MAX, i128::MIN, 1).is_err());
     }
 }
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::{SimulationReport, Simulator};
+    use arb_config::AppMode;
+    use arb_ingestion::AccountUpdate;
+    use arb_protocol_interface::{FlashLoanTerms, ProtocolQuote};
+    use arb_strategy::risk::KillSwitch;
+    use arb_types::{ProviderId, Slot, TokenPair, UnixTimestampNs};
+    use solana_instruction::Instruction;
+    use solana_pubkey::Pubkey;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SLOT: u64 = 200;
+
+    /// A DEX whose discovered key set depends on what the current view already
+    /// holds, so successive discovery rounds grow the set deterministically.
+    /// `diverge` makes every call surface a brand-new (already-fetched) key so
+    /// the set never reaches a fixpoint.
+    struct ScriptedDex {
+        program: Pubkey,
+        loan: Pubkey,
+        mid: Pubkey,
+        trigger: Pubkey,
+        extra: Pubkey,
+        diverge: bool,
+        filler: Vec<Pubkey>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl DexAdapter for ScriptedDex {
+        fn program_id(&self) -> Pubkey {
+            self.program
+        }
+
+        fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
+            Ok(TokenPair {
+                x: self.loan,
+                y: self.mid,
+            })
+        }
+
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            bootstrap: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.diverge {
+                let n = self.calls.load(Ordering::SeqCst);
+                let mut required = vec![self.trigger];
+                required.extend(self.filler.iter().take(n).copied());
+                return Ok(DiscoveredKeys {
+                    required,
+                    optional: Vec::new(),
+                });
+            }
+            let mut required = vec![self.trigger];
+            if bootstrap.get(&self.trigger).is_some() {
+                required.push(self.extra);
+            }
+            Ok(DiscoveredKeys {
+                required,
+                optional: Vec::new(),
+            })
+        }
+
+        fn quote_exact_in(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _amount_in: u64,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<ProtocolQuote> {
+            unimplemented!("discovery tests never quote")
+        }
+
+        fn build_swap_instruction(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _user_token_in: &Pubkey,
+            _user_token_out: &Pubkey,
+        ) -> ArbResult<Instruction> {
+            unimplemented!("discovery tests never build")
+        }
+    }
+
+    struct MockFlash {
+        program: Pubkey,
+        reserve: Pubkey,
+    }
+
+    impl FlashLoanSource for MockFlash {
+        fn program_id(&self) -> Pubkey {
+            self.program
+        }
+
+        fn flash_loan_terms(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _amount: u64,
+        ) -> ArbResult<FlashLoanTerms> {
+            unimplemented!("discovery tests never price")
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_flash_instructions(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _terms: &FlashLoanTerms,
+            _user: &Pubkey,
+            _user_destination_liquidity: &Pubkey,
+            _repay_source_liquidity: &Pubkey,
+            _borrow_instruction_index: u8,
+        ) -> ArbResult<(Instruction, Instruction)> {
+            unimplemented!("discovery tests never build")
+        }
+
+        fn required_accounts(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<Vec<Pubkey>> {
+            Ok(vec![self.reserve])
+        }
+    }
+
+    struct NoopSim;
+    impl Simulator for NoopSim {
+        fn simulate(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<SimulationReport> {
+            unimplemented!("discovery tests never simulate")
+        }
+    }
+
+    fn put(store: &AccountStore, key: Pubkey, slot: u64) {
+        store
+            .apply(AccountUpdate {
+                pubkey: key,
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from(&[0u8; 8][..]),
+                slot,
+                write_version: 1,
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            })
+            .expect("apply");
+    }
+
+    fn engine(
+        dex: Arc<dyn DexAdapter>,
+        flash: Arc<dyn FlashLoanSource>,
+        store: Arc<AccountStore>,
+        max_slot_skew: u64,
+        max_staleness_slots: u64,
+    ) -> Engine {
+        let risk = RiskConfig {
+            max_slot_skew,
+            max_staleness_slots,
+            ..RiskConfig::default()
+        };
+        let executor = Executor::new(
+            crate::ExecutionPolicy {
+                app_mode: AppMode::Shadow,
+                enable_live_submit: false,
+            },
+            Box::new(NoopSim),
+            None,
+            KillSwitch::new(),
+        );
+        Engine::new(
+            dex,
+            flash,
+            store,
+            risk,
+            StrategyConfig::default(),
+            executor,
+            Vec::new(),
+        )
+    }
+
+    fn loop_def(reserve: Pubkey, loan: Pubkey, a: Pubkey, b: Pubkey) -> ArbLoop {
+        ArbLoop {
+            flash_reserve: reserve,
+            loan_mint: loan,
+            pool_a: a,
+            pool_b: b,
+        }
+    }
+
+    fn clock() -> ClockContext {
+        ClockContext {
+            slot: Slot(SLOT),
+            epoch: 42,
+            unix_timestamp: 1_800_000_000,
+        }
+    }
+
+    #[test]
+    fn multiple_discovery_rounds_converge_and_include_revealed_account() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let trigger = Pubkey::new_unique();
+        let extra = Pubkey::new_unique();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let store = AccountStore::new();
+        for k in [reserve, loan, a, b, trigger, extra] {
+            put(&store, k, SLOT);
+        }
+        let dex = Arc::new(ScriptedDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger,
+            extra,
+            diverge: false,
+            filler: Vec::new(),
+            calls: Arc::clone(&calls),
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        let eng = engine(dex, flash, Arc::new(store), 100, 100);
+
+        let view = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .expect("converges");
+        // `extra` only becomes discoverable after `trigger` is in the view, so
+        // its presence proves more than one discovery round ran.
+        assert!(view.get(&trigger).is_some());
+        assert!(
+            view.get(&extra).is_some(),
+            "second-round account must be present"
+        );
+        // 2 pools * (initial + 2 loop rounds + 1 fixpoint check) = 8 calls.
+        assert!(calls.load(Ordering::SeqCst) >= 6, "multiple rounds ran");
+    }
+
+    #[test]
+    fn missing_required_account_rejects() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let missing = Pubkey::new_unique(); // never put in the store
+
+        let store = AccountStore::new();
+        for k in [reserve, loan, a, b] {
+            put(&store, k, SLOT);
+        }
+        let dex = Arc::new(ScriptedDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger: missing, // required key absent from the store
+            extra: Pubkey::new_unique(),
+            diverge: false,
+            filler: Vec::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        let eng = engine(dex, flash, Arc::new(store), 100, 100);
+
+        let err = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn missing_optional_account_is_tolerated() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let trigger = Pubkey::new_unique();
+        let optional = Pubkey::new_unique(); // optional, absent from the store
+
+        let store = AccountStore::new();
+        for k in [reserve, loan, a, b, trigger] {
+            put(&store, k, SLOT);
+        }
+        // A dex that reports `optional` as an optional key.
+        struct OptDex {
+            program: Pubkey,
+            loan: Pubkey,
+            mid: Pubkey,
+            trigger: Pubkey,
+            optional: Pubkey,
+        }
+        impl DexAdapter for OptDex {
+            fn program_id(&self) -> Pubkey {
+                self.program
+            }
+            fn pool_mints(&self, _p: &Pubkey, _v: &SnapshotView) -> ArbResult<TokenPair> {
+                Ok(TokenPair {
+                    x: self.loan,
+                    y: self.mid,
+                })
+            }
+            fn discover_account_keys(
+                &self,
+                _p: &Pubkey,
+                _b: &SnapshotView,
+                _s: SwapForY,
+            ) -> ArbResult<DiscoveredKeys> {
+                Ok(DiscoveredKeys {
+                    required: vec![self.trigger],
+                    optional: vec![self.optional],
+                })
+            }
+            fn quote_exact_in(
+                &self,
+                _p: &Pubkey,
+                _v: &SnapshotView,
+                _a: u64,
+                _s: SwapForY,
+            ) -> ArbResult<ProtocolQuote> {
+                unimplemented!()
+            }
+            fn build_swap_instruction(
+                &self,
+                _p: &Pubkey,
+                _v: &SnapshotView,
+                _q: &ProtocolQuote,
+                _m: u64,
+                _u: &Pubkey,
+                _i: &Pubkey,
+                _o: &Pubkey,
+            ) -> ArbResult<Instruction> {
+                unimplemented!()
+            }
+        }
+        let dex = Arc::new(OptDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger,
+            optional,
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        let eng = engine(dex, flash, Arc::new(store), 100, 100);
+
+        let view = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .expect("optional absence is tolerated");
+        assert!(view.get(&trigger).is_some());
+        assert!(view.get(&optional).is_none());
+    }
+
+    #[test]
+    fn non_converging_discovery_is_rejected() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let trigger = Pubkey::new_unique();
+        let filler: Vec<Pubkey> = (0..64).map(|_| Pubkey::new_unique()).collect();
+
+        let store = AccountStore::new();
+        for k in [reserve, loan, a, b, trigger] {
+            put(&store, k, SLOT);
+        }
+        for k in &filler {
+            put(&store, *k, SLOT);
+        }
+        let dex = Arc::new(ScriptedDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger,
+            extra: Pubkey::new_unique(),
+            diverge: true,
+            filler,
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        let eng = engine(dex, flash, Arc::new(store), 100, 100);
+
+        let err = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("did not converge"),
+            "expected non-convergence rejection, got {err}"
+        );
+    }
+
+    #[test]
+    fn stale_snapshot_is_rejected() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let trigger = Pubkey::new_unique();
+
+        let store = AccountStore::new();
+        // One bootstrap account is far older than the head slot.
+        put(&store, reserve, SLOT);
+        put(&store, loan, SLOT);
+        put(&store, a, SLOT - 100);
+        put(&store, b, SLOT);
+        put(&store, trigger, SLOT);
+        let dex = Arc::new(ScriptedDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger,
+            extra: Pubkey::new_unique(),
+            diverge: false,
+            filler: Vec::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        // max_staleness_slots = 10, age = 100 -> stale.
+        let eng = engine(dex, flash, Arc::new(store), 100, 10);
+
+        let err = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .unwrap_err();
+        assert!(err.to_string().contains("stale"), "{err}");
+    }
+
+    #[test]
+    fn slot_inconsistency_is_rejected() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let trigger = Pubkey::new_unique();
+
+        let store = AccountStore::new();
+        // Slots spread across the bundle exceed max_slot_skew.
+        put(&store, reserve, SLOT);
+        put(&store, loan, SLOT);
+        put(&store, a, SLOT - 50);
+        put(&store, b, SLOT);
+        put(&store, trigger, SLOT);
+        let dex = Arc::new(ScriptedDex {
+            program: Pubkey::new_unique(),
+            loan,
+            mid,
+            trigger,
+            extra: Pubkey::new_unique(),
+            diverge: false,
+            filler: Vec::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let flash = Arc::new(MockFlash {
+            program: Pubkey::new_unique(),
+            reserve,
+        });
+        // Staleness large enough not to trip, skew = 2 < spread 50 -> incoherent.
+        let eng = engine(dex, flash, Arc::new(store), 2, 1_000);
+
+        let err = eng
+            .build_view(&loop_def(reserve, loan, a, b), clock())
+            .unwrap_err();
+        assert!(err.to_string().contains("incoherent"), "{err}");
+    }
+}
