@@ -23,6 +23,13 @@ use arb_tx::{
 use arb_types::{ClockContext, SnapshotView, SwapForY};
 use std::sync::Arc;
 
+/// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
+/// can reveal new accounts (bitmap extensions, additional bin/tick arrays) only
+/// after the previous round's accounts are present, so the key set must reach a
+/// fixpoint; a non-converging set means the working set cannot be made coherent
+/// and the loop must not be quoted on partial state.
+const MAX_DISCOVERY_ROUNDS: usize = 8;
+
 /// Fully wired engine over one flash-loan source and one DEX adapter.
 pub struct Engine {
     pub dex: Arc<dyn DexAdapter>,
@@ -136,8 +143,11 @@ impl Engine {
         self
     }
 
-    /// Build the coherent view for one loop: two discovery rounds so the
-    /// bitmap-extension working set converges before quoting.
+    /// Build a coherent view for one loop via a bounded discovery/fetch
+    /// convergence loop: discover the working set, fetch it, re-discover from
+    /// the new view, and repeat until the key set reaches a fixpoint (no new
+    /// accounts) or `MAX_DISCOVERY_ROUNDS` is hit. A set that never converges
+    /// is rejected so the loop is never quoted on partial pool state.
     pub fn build_view(&self, loop_def: &ArbLoop, clock: ClockContext) -> ArbResult<SnapshotView> {
         let bootstrap_keys = [
             loop_def.flash_reserve,
@@ -155,9 +165,21 @@ impl Engine {
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
 
-        keys = self.discover_keys(loop_def, &view)?;
-        view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
-        Ok(view)
+        for _ in 0..MAX_DISCOVERY_ROUNDS {
+            let next_keys = self.discover_keys(loop_def, &view)?;
+            if next_keys == keys {
+                // Fixpoint: `view` was built from exactly this key set.
+                return Ok(view);
+            }
+            keys = next_keys;
+            view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
+        }
+
+        Err(ArbError::Protocol(format!(
+            "account discovery did not converge within {MAX_DISCOVERY_ROUNDS} rounds for loop \
+             (pools {}, {}); refusing to build a view from partial pool state",
+            loop_def.pool_a, loop_def.pool_b
+        )))
     }
 
     /// Discover the full working set (required + optional accounts) for one

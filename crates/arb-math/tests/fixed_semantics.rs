@@ -43,6 +43,21 @@ fn fixed_mul_is_exact_for_integer_amount() {
 }
 
 #[test]
+fn fee_halfway_rounds_away_from_zero_like_fixed() {
+    // amount * fee_sf == 2^59 exactly -> fee/2^60 == 0.5 -> ties away -> 1.
+    // (ties-to-even would produce 0 and diverge from the on-chain `fixed` type.)
+    let amount = 1u64 << 59;
+    let sf = 1u64;
+    assert_eq!(reference_fee(amount, sf), Some(1));
+    assert_eq!(kamino_flash_loan_fee(amount, sf), Ok(1));
+    // 2.5 units -> 3 (ties away), not 2 (ties even).
+    let amount = 5u64; // 5 * 2^59 / 2^60 = 2.5
+    let sf = 1u64 << 59; // 0.5
+    assert_eq!(reference_fee(amount, sf), Some(3));
+    assert_eq!(kamino_flash_loan_fee(amount, sf), Ok(3));
+}
+
+#[test]
 fn fee_matches_reference_implementation() {
     let mut runner = TestRunner::new(Config::default());
     let strategy = (any::<u64>(), (0u64..(1u64 << 40)));

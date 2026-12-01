@@ -160,7 +160,13 @@ impl FeeParams {
                 let period = self.passed_period_time(current_point)?;
                 fee_in_period(self.cliff_fee_numerator, self.reduction_factor, period)
             }
-            BASE_FEE_MODE_RATE_LIMITER => Ok(self.cliff_fee_numerator),
+            BASE_FEE_MODE_RATE_LIMITER => Err(protocol_err(
+                "RateLimiter base-fee mode is not supported: the on-chain rate \
+                 limiter derives a dynamic fee from historical volume and the \
+                 current instruction's sysvar, which this adapter does not \
+                 reconstruct; refusing to quote with an incomplete fee model"
+                    .into(),
+            )),
             BASE_FEE_MODE_MARKET_CAP_LINEAR => {
                 let period = self.passed_period_market_cap(current_point, sqrt_price)?;
                 fee_linear(self.cliff_fee_numerator, self.reduction_factor, period)
@@ -371,8 +377,12 @@ mod tests {
     fn flat_fee_when_scheduler_inactive() {
         let p = linear_params(BASE_FEE_MODE_TIME_LINEAR, 400_000, 10, 0, 100);
         assert_eq!(p.base_fee_numerator(1_700_000_100, 0).expect("ok"), 400_000);
+        // RateLimiter mode is rejected outright (incomplete fee model).
         let p = linear_params(BASE_FEE_MODE_RATE_LIMITER, 400_000, 10, 60, 100);
-        assert_eq!(p.base_fee_numerator(1_700_000_100, 0).expect("ok"), 400_000);
+        assert!(
+            p.base_fee_numerator(1_700_000_100, 0).is_err(),
+            "rate limiter must be rejected"
+        );
     }
 
     #[test]

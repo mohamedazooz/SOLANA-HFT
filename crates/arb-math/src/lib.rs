@@ -43,12 +43,23 @@ fn div_256_by_128(hi: u128, lo: u128, d: u128) -> MathResult<(u128, u128)> {
     if hi >= d {
         return Err(MathError::MulOverflow);
     }
+    // Bit-by-bit restoring division of the 256-bit value `hi*2^128 + lo` by the
+    // 128-bit divisor `d`, with the invariant `rem < d` before every step.
+    //
+    // The shifted remainder `2*rem + bit` can need 129 bits when `d > 2^127`
+    // (then `rem` can exceed `2^127`), so a plain `rem << 1` would silently drop
+    // the top bit. We capture that bit as `carry` and subtract `d` whenever the
+    // true (129-bit) value is `>= d`, i.e. when `carry == 1` (the value is
+    // `>= 2^128 > d`) or the wrapped 128-bit value is `>= d`. `wrapping_sub`
+    // then yields the correct remainder because the wrapped value is always
+    // `< d` in the `carry == 1` branch.
     let mut rem: u128 = hi;
     let mut result: u128 = 0;
     for i in (0..128).rev() {
+        let carry = rem >> 127;
         rem = (rem << 1) | ((lo >> i) & 1);
-        if rem >= d {
-            rem -= d;
+        if carry == 1 || rem >= d {
+            rem = rem.wrapping_sub(d);
             result |= 1 << i;
         }
     }
@@ -79,32 +90,33 @@ pub fn mul_div_ceil(a: u128, b: u128, d: u128) -> MathResult<u128> {
     }
 }
 
-/// Round `n / 2^shift` to nearest, ties to even (matches the `fixed` crate
-/// semantics used by KLend's `Fraction::round`).
-fn round_div_pow2_ties_even(n: u128, shift: u32) -> u128 {
+/// Round `n / 2^shift` to nearest, ties away from zero (matches the `fixed`
+/// crate `Fixed::round` / `to_round` semantics used by KLend's
+/// `Fraction::round`, not ties-to-even).
+fn round_div_pow2_ties_away(n: u128, shift: u32) -> u128 {
     let q = n >> shift;
     let r = n & ((u128::from(1u32) << shift) - 1);
     let half = u128::from(1u32) << (shift - 1);
-    if r > half || (r == half && (q & 1) == 1) {
+    if r >= half {
         q + 1
     } else {
         q
     }
 }
 
-/// Round `n / 2^60` to nearest, ties to even.
+/// Round `n / 2^60` to nearest, ties away from zero (KLend `Fraction` parity).
 pub fn round_sf60(n: u128) -> u128 {
-    round_div_pow2_ties_even(n, 60)
+    round_div_pow2_ties_away(n, 60)
 }
 
 /// KLend flash-fee pipeline replicated bit-exactly in two fixed stages:
 /// 1. `Fraction::mul`: `amount_f * rate` where `amount_f = from_num(amount)`
 ///    has bits `amount << 60`; the exact product `amount * fee_sf` fits in
 ///    u128 (both operands < 2^64), so stage 1 involves no rounding.
-/// 2. `to_round::<u64>()`: `/ 2^60` rounded to nearest, ties to even.
+/// 2. `to_round::<u64>()`: `/ 2^60` rounded to nearest, ties away from zero.
 ///
-/// The ties-to-even semantics are cross-verified against the real `fixed`
-/// crate in `tests/fixed_semantics.rs`.
+/// The ties-away-from-zero semantics are cross-verified against the real
+/// `fixed` crate in `tests/fixed_semantics.rs`.
 pub fn mul_sf60_round(amount: u128, sf: u128) -> MathResult<u128> {
     let product = amount.checked_mul(sf).ok_or(MathError::MulOverflow)?;
     Ok(round_sf60(product))
@@ -114,7 +126,7 @@ pub fn mul_sf60_round(amount: u128, sf: u128) -> MathResult<u128> {
 /// `ReserveFees::calculate_fees(FeeCalculation::Exclusive)` with no referrer:
 /// - disabled when `flash_loan_fee_sf == u64::MAX` (caller checks; error if passed here),
 /// - zero when `fee_sf == 0` or `amount == 0` (no minimum applied in that branch),
-/// - otherwise `round(amount * fee_sf / 2^60)` (ties to even), floored at 1,
+/// - otherwise `round(amount * fee_sf / 2^60)` (ties away from zero), floored at 1,
 /// - `BorrowTooSmall` when `fee >= amount`.
 pub fn kamino_flash_loan_fee(amount: u64, flash_loan_fee_sf: u64) -> MathResult<u64> {
     if flash_loan_fee_sf == u64::MAX {
@@ -152,6 +164,16 @@ pub struct U256 {
 impl U256 {
     pub const fn is_zero(&self) -> bool {
         self.hi == 0 && self.lo == 0
+    }
+
+    /// Checked 256-bit addition; None on overflow past 2^256 - 1.
+    pub fn checked_add(self, other: U256) -> Option<U256> {
+        let (lo, carry) = self.lo.overflowing_add(other.lo);
+        let hi = self
+            .hi
+            .checked_add(other.hi)?
+            .checked_add(u128::from(carry))?;
+        Some(U256 { hi, lo })
     }
 }
 
@@ -368,15 +390,71 @@ mod tests {
     }
 
     #[test]
-    fn ties_even_rounding() {
-        // 0.5 -> 0 (ties to even)
-        assert_eq!(round_sf60(SF60_ONE / 2), 0);
-        // 1.5 -> 2 (ties to even)
+    fn ties_away_rounding() {
+        // 0.5 -> 1 (ties away from zero, matches `fixed`::round)
+        assert_eq!(round_sf60(SF60_ONE / 2), 1);
+        // 1.5 -> 2
         assert_eq!(round_sf60(SF60_ONE + SF60_ONE / 2), 2);
-        // 2.5 -> 2 (ties to even)
-        assert_eq!(round_sf60(2 * SF60_ONE + SF60_ONE / 2), 2);
+        // 2.5 -> 3 (ties away from zero; ties-to-even would give 2)
+        assert_eq!(round_sf60(2 * SF60_ONE + SF60_ONE / 2), 3);
+        // 2.5-eps -> 2
+        assert_eq!(round_sf60(2 * SF60_ONE + SF60_ONE / 2 - 1), 2);
         // 2.5+eps -> 3
         assert_eq!(round_sf60(2 * SF60_ONE + SF60_ONE / 2 + 1), 3);
+    }
+
+    #[test]
+    fn u256_div_rem_large_divisor_does_not_overflow() {
+        // Regression: doubling the remainder must not drop the top bit when the
+        // divisor exceeds 2^127. With d = 2^127 + 1 the running remainder passes
+        // 2^127, which a plain `rem << 1` would overflow.
+        let d = (1u128 << 127) + 1;
+        let n = U256 { hi: 1 << 70, lo: 0 };
+        let (q, r) = u256_div_rem_u128(n, d).expect("divides");
+        // Invariant: n = q*d + r and r < d, checked in 256-bit.
+        let qd = u256_mul_u128(q, d).expect("product fits");
+        let back = qd.checked_add(U256 { hi: 0, lo: r }).expect("sum fits");
+        assert_eq!(back, n, "quotient/remainder reconstruct the numerator");
+        assert!(r < d, "remainder below divisor");
+
+        // A second case where the dividend's low limb forces the carry path.
+        let n2 = U256 {
+            hi: 3,
+            lo: u128::MAX,
+        };
+        let (q2, r2) = u256_div_rem_u128(n2, d).expect("divides");
+        let back2 = u256_mul_u128(q2, d)
+            .expect("fits")
+            .checked_add(U256 { hi: 0, lo: r2 })
+            .expect("fits");
+        assert_eq!(back2, n2);
+        assert!(r2 < d);
+    }
+
+    #[test]
+    fn u256_div_rem_invariants_near_u128_max() {
+        // Divisor near 2^128 - 1, numerator near U256::MAX.
+        let d = u128::MAX - 1;
+        let n = U256 {
+            hi: u128::MAX,
+            lo: u128::MAX,
+        };
+        let (q, r) = u256_div_rem_u128(n, d).expect("divides");
+        let back = u256_mul_u128(q, d)
+            .expect("fits")
+            .checked_add(U256 { hi: 0, lo: r })
+            .expect("fits");
+        assert_eq!(back, n);
+        assert!(r < d);
+        // Divisor = 1 and 2 exactness.
+        assert_eq!(
+            u256_div_rem_u128(U256 { hi: 5, lo: 7 }, 1).unwrap(),
+            (U256 { hi: 5, lo: 7 }, 0)
+        );
+        assert_eq!(
+            u256_div_rem_u128(U256 { hi: 0, lo: 9 }, 2).unwrap(),
+            (U256 { hi: 0, lo: 4 }, 1)
+        );
     }
 
     #[test]

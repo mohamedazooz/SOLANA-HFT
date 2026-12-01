@@ -229,6 +229,26 @@ pub fn evaluate_loop(
         leg_b.protocol_fee,
         dir_b.input_mint,
     );
+    // Creator fee (Raydium CPMM): attributed to the mint that actually bears it -
+    // the output mint when charged on output, otherwise the input mint.
+    fee_ledger.add(
+        FeeComponent::DexCreatorFee,
+        leg_a.creator_fee,
+        if leg_a.creator_fee_on_output {
+            dir_a.output_mint
+        } else {
+            dir_a.input_mint
+        },
+    );
+    fee_ledger.add(
+        FeeComponent::DexCreatorFee,
+        leg_b.creator_fee,
+        if leg_b.creator_fee_on_output {
+            dir_b.output_mint
+        } else {
+            dir_b.input_mint
+        },
+    );
     fee_ledger.add(
         FeeComponent::KaminoOriginationFee,
         flash_terms.origination_fee,

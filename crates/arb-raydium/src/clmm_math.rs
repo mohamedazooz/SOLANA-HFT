@@ -2408,6 +2408,15 @@ mod tests {
             outcome.protocol_fee >= protocol_floor && outcome.protocol_fee - protocol_floor <= 4,
             "protocol = per-step floor accumulation of fee * 100k / 1e6"
         );
+        // Reconciliation: protocol + fund are a subset of the trade fee, so the
+        // reported LP fee (trade - protocol - fund) plus protocol+fund equals the
+        // total deducted - no unit is missing or counted twice.
+        assert!(outcome.protocol_fee + outcome.fund_fee <= outcome.trade_fee);
+        let lp_fee = outcome.trade_fee - outcome.protocol_fee - outcome.fund_fee;
+        assert_eq!(
+            lp_fee + outcome.protocol_fee + outcome.fund_fee,
+            outcome.trade_fee
+        );
     }
 
     #[test]

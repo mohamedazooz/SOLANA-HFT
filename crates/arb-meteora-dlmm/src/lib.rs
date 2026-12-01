@@ -517,6 +517,8 @@ impl DexAdapter for MeteoraDlmmAdapter {
             consumed_input: amount_in,
             fee: quote.fee,
             protocol_fee: quote.protocol_fee,
+            creator_fee: 0,
+            creator_fee_on_output: false,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: state.bin_array_keys.clone(),
