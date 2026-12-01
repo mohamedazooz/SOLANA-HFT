@@ -200,6 +200,8 @@ mod tests {
                 consumed_input: amount_in,
                 fee: 0,
                 protocol_fee: 0,
+                creator_fee: 0,
+                creator_fee_on_output: false,
                 swap_for_y,
                 end_bin: None,
                 traversed_aux_accounts: Vec::new(),

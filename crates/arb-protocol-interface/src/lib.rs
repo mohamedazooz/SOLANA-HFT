@@ -30,6 +30,15 @@ pub struct ProtocolQuote {
     pub fee: u64,
     /// Share of `fee` routed to the protocol treasury, same denomination as `fee`.
     pub protocol_fee: u64,
+    /// Pool creator fee. Denominated in input-mint units when charged on input,
+    /// or output-mint units when charged on output (`creator_fee_on_output`).
+    /// Zero when the pool charges no creator fee. Disjoint from `fee` and
+    /// `protocol_fee` (carved out of the trade fee before the LP/protocol/fund split
+    /// on input, or off the output on output).
+    pub creator_fee: u64,
+    /// True when `creator_fee` is charged on the output mint (deducted from the
+    /// swapper's received amount); false when charged on the input mint.
+    pub creator_fee_on_output: bool,
     /// Direction the quote was computed for; required to rebuild the exact
     /// account set of the matching swap instruction.
     pub swap_for_y: SwapForY,
@@ -371,6 +380,8 @@ mod tests {
                     consumed_input: 1,
                     fee: 0,
                     protocol_fee: 0,
+                    creator_fee: 0,
+                    creator_fee_on_output: false,
                     swap_for_y: SwapForY::X_TO_Y,
                     end_bin: None,
                     traversed_aux_accounts: vec![],
@@ -396,6 +407,8 @@ mod tests {
             consumed_input: 100,
             fee: 10,
             protocol_fee: 1,
+            creator_fee: 0,
+            creator_fee_on_output: false,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: Some(42),
             traversed_aux_accounts: vec![Pubkey::new_unique()],

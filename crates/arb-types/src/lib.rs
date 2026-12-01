@@ -220,6 +220,9 @@ pub enum FeeComponent {
     JitoTipLamports,
     DexFee,
     DexProtocolFee,
+    /// Pool creator fee (Raydium CPMM); denomination depends on the pool's
+    /// creator-fee-on-input/output setting and is carried by the entry's mint.
+    DexCreatorFee,
     Other,
 }
 

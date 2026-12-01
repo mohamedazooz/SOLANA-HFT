@@ -43,3 +43,32 @@ The following behaviors were corrected and are locked by regression tests:
   loops to a key-set fixpoint (bounded by `MAX_DISCOVERY_ROUNDS`), rejecting the
   loop if the working set never converges, instead of a fixed two rounds that
   could quote on partial pool state.
+
+### Second-pass audit additions
+
+- **Raydium CPMM creator fee**: `ProtocolQuote` now carries `creator_fee` and
+  `creator_fee_on_output`, and `FeeComponent` gains `DexCreatorFee`. The creator
+  fee is disjoint from the trade/protocol/fund split (on input it is carved out
+  of the total fee before that split, in input-mint units; on output it is
+  deducted from the swapped output, in output-mint units). The fee ledger
+  attributes it to the mint that actually bears it, so it is neither omitted nor
+  double-counted and net PnL is unchanged. Locked by tests covering on/off,
+  input/output, both directions, rounding boundaries and exact vault-delta
+  reconciliation.
+- **Raydium CLMM reconciliation**: a test asserts
+  `lp_fee + protocol_fee + fund_fee == trade_fee`, proving the reported ledger
+  equals the total deducted with no missing or duplicated units.
+- **DAMM v2 mechanism classification**: every `CollectFeeMode` variant is
+  classified from decoded state; malformed/undecodable state resolves to
+  `Unknown` (never `ConstantProduct`). New tests cover the only-B mode and
+  malformed state.
+- **DAMM v2 marginal rate extremes**: tests pin A→B / B→A rates at the largest
+  and smallest prices where both directions are representable, and document the
+  B→A underflow boundary (`P > 2^64` reports unknown rather than a wrong value).
+- **arb-math U256 oracle**: `tests/u256_oracle.rs` cross-checks
+  `u256_div_rem_u128` and mul/div composition against an independent base-2^64
+  long-division reference (a different algorithm from the implementation), never
+  using the code under test to produce expectations.
+
+Remaining limitations (unchanged): no independent on-chain / SDK differential
+parity and no transaction simulation have been run; `ARB_LIVE=0`; not merged.

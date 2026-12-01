@@ -507,6 +507,8 @@ mod tests {
             consumed_input: 1,
             fee: 0,
             protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_on_output: false,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
             traversed_aux_accounts: vec![],

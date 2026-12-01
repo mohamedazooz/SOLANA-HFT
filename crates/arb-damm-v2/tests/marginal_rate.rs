@@ -250,3 +250,98 @@ fn rate_limiter_pool_is_rejected() {
         "unexpected error: {err}"
     );
 }
+
+const COLLECT_FEE_MODE_ONLY_B: u8 = 1;
+
+#[test]
+fn mechanism_only_b_and_malformed() {
+    // OnlyB is a concentrated (non-compounding) mode -> ConcentratedTick.
+    let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_ONLY_B, 0);
+    assert_eq!(
+        adapter.mechanism(&pool, &view),
+        PoolMechanism::ConcentratedTick
+    );
+
+    // Wrong owner -> decode fails -> Unknown (never ConstantProduct).
+    let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_COMPOUNDING, 0);
+    let mint_a = Pubkey::new_unique();
+    let mint_b = Pubkey::new_unique();
+    let entries = vec![
+        snap(&pool, &Pubkey::new_unique(), vec![0u8; POOL_ACCOUNT_LEN]),
+        snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
+        snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
+    ]
+    .into_iter()
+    .map(|s| (s.pubkey, s))
+    .collect::<HashMap<_, _>>();
+    let bad_view = SnapshotView::new(view.clock, entries);
+
+    assert_eq!(adapter.mechanism(&pool, &bad_view), PoolMechanism::Unknown);
+}
+
+#[test]
+fn marginal_rate_extreme_prices_and_zero_liquidity() {
+    // Largest price with both directions representable: P = 2^64 (sqrt = 2^96).
+    // A->B rate = 2^64 (num/1); B->A rate = 2^-64 (1/2^64).
+    let (adapter, pool, view) = build(1u128 << 96, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let a = adapter.depth_profile(&pool, &view, SwapForY(true)).unwrap();
+    let b = adapter
+        .depth_profile(&pool, &view, SwapForY(false))
+        .unwrap();
+    assert_eq!(rate(&a), (1u128 << 64, 1));
+    assert_eq!(rate(&b), (1, Q64));
+
+    // Smallest price with both directions representable: P = 2^-64 (sqrt = 2^32).
+    let (adapter, pool, view) = build(1u128 << 32, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let a = adapter.depth_profile(&pool, &view, SwapForY(true)).unwrap();
+    let b = adapter
+        .depth_profile(&pool, &view, SwapForY(false))
+        .unwrap();
+    assert_eq!(rate(&a), (1, Q64));
+    assert_eq!(rate(&b), (1u128 << 64, 1));
+
+    // Beyond P = 2^64 the B->A rate underflows below 2^-64 and is reported as
+    // unknown (0, 0) rather than a wrong value (P = 2^72, sqrt = 2^100).
+    let (adapter, pool, view) = build(1u128 << 100, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let a = adapter.depth_profile(&pool, &view, SwapForY(true)).unwrap();
+    let b = adapter
+        .depth_profile(&pool, &view, SwapForY(false))
+        .unwrap();
+    assert_eq!(rate(&a), (1u128 << 72, 1));
+    assert_eq!(rate(&b), (0, 0));
+}
+
+#[test]
+fn depth_profile_none_on_invalid_bounds() {
+    // sqrt_price outside [min, max] -> decode rejects -> depth_profile None.
+    let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let mint_a = Pubkey::new_unique();
+    let mint_b = Pubkey::new_unique();
+    let vault_a = Pubkey::new_unique();
+    let vault_b = Pubkey::new_unique();
+    let bytes2 = pool_bytes(
+        1u128 << 101,
+        1,
+        1u128 << 100,
+        COLLECT_FEE_MODE_BOTH_TOKEN,
+        0,
+        &mint_a,
+        &mint_b,
+        &vault_a,
+        &vault_b,
+    );
+    let entries = vec![
+        snap(&pool, &DAMM_V2_PROGRAM_ID, bytes2),
+        snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
+        snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
+        snap(&vault_a, &spl_token::ID, vec![0u8; 165]),
+        snap(&vault_b, &spl_token::ID, vec![0u8; 165]),
+    ]
+    .into_iter()
+    .map(|s| (s.pubkey, s))
+    .collect::<HashMap<_, _>>();
+    let bad_view = SnapshotView::new(view.clock, entries);
+    assert!(adapter
+        .depth_profile(&pool, &bad_view, SwapForY(true))
+        .is_none());
+}

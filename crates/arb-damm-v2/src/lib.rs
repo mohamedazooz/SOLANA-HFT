@@ -525,6 +525,8 @@ impl DexAdapter for DammV2Adapter {
             consumed_input: amount_in,
             fee: lp_fee,
             protocol_fee,
+            creator_fee: 0,
+            creator_fee_on_output: false,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: Vec::new(),
