@@ -142,6 +142,12 @@ pub struct RiskConfig {
     pub reject_on_bin_array_bound: bool,
     /// Maximum slippage tolerated per swap leg, in basis points.
     pub max_slippage_bps: u64,
+    /// Maximum realized daily loss in lamports before new trades are blocked.
+    /// `0` disables the check; live mainnet-beta requires a positive value.
+    pub max_daily_loss_lamports: u64,
+    /// Maximum submissions in any rolling 60-second window. `0` disables the
+    /// check; live mainnet-beta requires a positive value.
+    pub max_trades_per_minute: u32,
     /// Loaded-accounts-data cap submitted in the v1 message config. Unset
     /// budgets zero bytes on v1 and fails at account loading, so a positive
     /// value is mandatory.
@@ -165,6 +171,8 @@ impl Default for RiskConfig {
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
             max_slippage_bps: 50,
+            max_daily_loss_lamports: 0,
+            max_trades_per_minute: 0,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
         }
     }
@@ -236,6 +244,21 @@ pub struct StrategyConfig {
     /// stage 3). `None` disables the dynamic tip (a zero tip is paid) and the
     /// configured `risk.max_tip_lamports` still bounds the value.
     pub jito_tip_profit_bps: Option<u16>,
+    /// Percentile (bps, 0..=10_000) of recent prioritization fees used for the
+    /// dynamic priority-fee estimate. 7_500 = p75.
+    pub priority_fee_percentile_bps: u16,
+    /// Minimum interval between `getRecentPrioritizationFees` refreshes.
+    pub priority_fee_refresh_ms: u64,
+    /// Run a finalized-RPC reconciliation every N engine cycles. `0` disables.
+    pub reconcile_every_n_cycles: u64,
+    /// Maximum tolerated gap between local state and finalized RPC state.
+    pub max_reconcile_slot_delta: u64,
+    /// EWMA smoothing weight (bps) for measured landing probability.
+    pub landing_ewma_alpha_bps: u16,
+    /// Minimum observations before a measured landing probability is trusted.
+    pub landing_min_samples: u32,
+    /// Optional `host:port` Prometheus metrics endpoint. `None` disables it.
+    pub metrics_bind: Option<String>,
     /// Candidate loops to evaluate each cycle.
     pub loops: Vec<ArbLoopSpec>,
 }
@@ -247,6 +270,13 @@ impl Default for StrategyConfig {
             optimizer_candidates: 64,
             loan_mint_raw_per_lamport: None,
             jito_tip_profit_bps: None,
+            priority_fee_percentile_bps: 7_500,
+            priority_fee_refresh_ms: 1_000,
+            reconcile_every_n_cycles: 30,
+            max_reconcile_slot_delta: 5,
+            landing_ewma_alpha_bps: 2_000,
+            landing_min_samples: 8,
+            metrics_bind: None,
             loops: Vec::new(),
         }
     }
@@ -445,6 +475,37 @@ impl Config {
                 self.jito.dbi_auth_uuid = Some(SecretString::new(v));
             }
         }
+        if let Some(v) = env_u64("MAX_DAILY_LOSS_LAMPORTS", "MAX_DAILY_LOSS_LAMPORTS")? {
+            self.risk.max_daily_loss_lamports = v;
+        }
+        if let Some(v) = env_u64("MAX_TRADES_PER_MINUTE", "MAX_TRADES_PER_MINUTE")? {
+            self.risk.max_trades_per_minute =
+                u32::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                    field: "MAX_TRADES_PER_MINUTE",
+                    reason: "must fit u32".to_string(),
+                })?;
+        }
+        if let Some(v) = env_u64("PRIORITY_FEE_PERCENTILE_BPS", "PRIORITY_FEE_PERCENTILE_BPS")? {
+            self.strategy.priority_fee_percentile_bps =
+                u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                    field: "PRIORITY_FEE_PERCENTILE_BPS",
+                    reason: "must fit u16".to_string(),
+                })?;
+        }
+        if let Some(v) = env_u64("PRIORITY_FEE_REFRESH_MS", "PRIORITY_FEE_REFRESH_MS")? {
+            self.strategy.priority_fee_refresh_ms = v;
+        }
+        if let Some(v) = env_u64("RECONCILE_EVERY_N_CYCLES", "RECONCILE_EVERY_N_CYCLES")? {
+            self.strategy.reconcile_every_n_cycles = v;
+        }
+        if let Some(v) = env_u64("MAX_RECONCILE_SLOT_DELTA", "MAX_RECONCILE_SLOT_DELTA")? {
+            self.strategy.max_reconcile_slot_delta = v;
+        }
+        if let Ok(v) = std::env::var("METRICS_BIND") {
+            if !v.is_empty() {
+                self.strategy.metrics_bind = Some(v);
+            }
+        }
         self.validate()
     }
 
@@ -474,6 +535,9 @@ impl Config {
                     return Err(ConfigError::MainnetSafetyViolated.into());
                 }
                 if self.risk.min_net_profit_raw <= 0 {
+                    return Err(ConfigError::MainnetSafetyViolated.into());
+                }
+                if self.risk.max_daily_loss_lamports == 0 || self.risk.max_trades_per_minute == 0 {
                     return Err(ConfigError::MainnetSafetyViolated.into());
                 }
             }
@@ -549,6 +613,43 @@ impl Config {
                 .into());
             }
         }
+        if self.strategy.priority_fee_percentile_bps > 10_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.priority_fee_percentile_bps",
+                reason: "must be in 0..=10_000 bps".to_string(),
+            }
+            .into());
+        }
+        if self.strategy.priority_fee_refresh_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.priority_fee_refresh_ms",
+                reason: "must be > 0".to_string(),
+            }
+            .into());
+        }
+        if self.strategy.landing_ewma_alpha_bps > 10_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.landing_ewma_alpha_bps",
+                reason: "must be in 0..=10_000 bps".to_string(),
+            }
+            .into());
+        }
+        if self.strategy.landing_min_samples == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.landing_min_samples",
+                reason: "must be >= 1".to_string(),
+            }
+            .into());
+        }
+        if let Some(bind) = &self.strategy.metrics_bind {
+            if bind.is_empty() || !bind.contains(':') {
+                return Err(ConfigError::InvalidValue {
+                    field: "strategy.metrics_bind",
+                    reason: "must be host:port".to_string(),
+                }
+                .into());
+            }
+        }
         if matches!(self.signer_backend, SignerBackend::FileKeypair) && self.keypair_path.is_none()
         {
             return Err(ConfigError::InvalidValue {
@@ -575,6 +676,20 @@ fn mode_name(mode: AppMode) -> &'static str {
         AppMode::Shadow => "shadow",
         AppMode::Canary => "canary",
         AppMode::Production => "production",
+    }
+}
+
+/// Parses an optional non-empty environment variable as a `u64`.
+fn env_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.is_empty() => raw.parse::<u64>().map(Some).map_err(|_| {
+            ConfigError::InvalidValue {
+                field,
+                reason: format!("invalid u64: {raw}"),
+            }
+            .into()
+        }),
+        _ => Ok(None),
     }
 }
 

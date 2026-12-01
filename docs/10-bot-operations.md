@@ -45,6 +45,41 @@ wallet_pubkey is required for read-only and shadow modes because simulation
 exercises real token accounts. In canary/production the wallet must equal the
 loaded keypair's pubkey; a mismatch is a config error.
 
+### Operations configuration
+
+| Key | Default | Meaning |
+|---|---:|---|
+| `strategy.priority_fee_percentile_bps` | 7_500 | p75 of recent prioritization fees |
+| `strategy.priority_fee_refresh_ms` | 1_000 | fee-sample cache TTL |
+| `strategy.reconcile_every_n_cycles` | 30 | finalized reconciliation cadence; 0 disables |
+| `strategy.max_reconcile_slot_delta` | 5 | tolerated local-vs-finalized lag |
+| `strategy.landing_ewma_alpha_bps` | 2_000 | measured landing EWMA weight |
+| `strategy.landing_min_samples` | 8 | cold-start threshold before trusting `p_land` |
+| `strategy.metrics_bind` | none | optional Prometheus `host:port` |
+| `risk.max_daily_loss_lamports` | 0 | 0 disables; required positive for live mainnet-beta |
+| `risk.max_trades_per_minute` | 0 | 0 disables; required positive for live mainnet-beta |
+
+Environment overrides: `MAX_DAILY_LOSS_LAMPORTS`, `MAX_TRADES_PER_MINUTE`,
+`PRIORITY_FEE_PERCENTILE_BPS`, `PRIORITY_FEE_REFRESH_MS`,
+`RECONCILE_EVERY_N_CYCLES`, `MAX_RECONCILE_SLOT_DELTA`, `METRICS_BIND`.
+
+The priority fee is fetched from `getRecentPrioritizationFees` for the two
+pool accounts, converted to a v1 total in lamports and capped by
+`risk.max_priority_fee_lamports`. The configured
+`risk.max_compute_unit_price × compute_unit_limit` remains the fallback and
+the hard cap.
+
+After submission, the bot polls `getSignatureStatuses` (direct RPC) or
+`getBundleStatuses` (Jito) and records the outcome in the fee-bucketed
+landing EWMA. Landed plans credit the planned net profit to the daily ledger;
+failed/expired plans debit the committed cost. Both are conservative
+estimates, not realized balance reconciliation.
+
+Every `reconcile_every_n_cycles` the bot fetches the tracked accounts at
+`finalized` commitment and compares them with the local store. A byte
+mismatch at the same slot, a lag beyond `max_reconcile_slot_delta`, or a
+missing key invalidates the local view and triggers a confirmed-HTTP rebuild.
+
 ## Data and engine lifecycle
 
 1. Connect one WebSocket PubSub client. Subscribe the configured base account
@@ -98,11 +133,21 @@ material.
 
 ## Known scope limits (honest)
 
-- The WebSocket feed and reconnect/resnapshot orchestration are wired into the
-  bot, but end-to-end reconnect/fork/queue-overflow tests against multiple
-  real providers and a long-running shadow soak are still required.
-- Submission uses the existing RPC send path. Jito bundle / TPU submission
-  remains a separate scope item unless explicitly enabled and verified.
+- The live feed is Solana JSON-RPC PubSub (`accountSubscribe`/`slotSubscribe`)
+  at confirmed commitment plus confirmed HTTP recovery. It is not Yellowstone
+  Geyser gRPC, so sub-slot signals and provider-side replay are unavailable.
+- WebSocket reconnect/fork/queue-overflow tests against multiple real
+  providers and a long-running shadow soak are still required.
+- Jito bundle dispatch is implemented with version-aware routing (<=1,232
+  bytes: Block Engine; 1,233..4,096-byte v1: authenticated BAM DBI). DBI
+  allowlisting, region/leader selection and landing evidence with production
+  credentials remain unproven.
+- The signer is a local file keypair, not a KMS/vault; signer isolation is
+  process-level, not hardware-level.
+- The Prometheus endpoint is unauthenticated. Bind it to loopback or a
+  trusted network only.
 - The current configured candidate loops are evaluated by the existing
   adapters and strategy; this runbook does not claim all DEX/pool modes are
   supported or profitable.
+- Independent security review and explicit human approval for canary /
+  production remain open.

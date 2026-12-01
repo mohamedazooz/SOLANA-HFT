@@ -31,6 +31,30 @@ shadow modes never hold signing material and never submit. Full operational
 detail (modes, error classification, kill-switch behavior, known scope
 limits): `docs/10-bot-operations.md`.
 
+## Production operations layer
+
+The library + bot now include the operational loop required by the production
+gates, without moving I/O into protocol crates:
+
+- **Dynamic priority fee** from `getRecentPrioritizationFees` (percentile,
+  micro-lamports/CU → v1 total lamports, hard-capped).
+- **Measured landing probability** as a fee-bucketed EWMA from
+  `getSignatureStatuses` / `getBundleStatuses`; the deterministic
+  `LandingFactors` remains the cold-start fallback.
+- **Daily-loss and rolling trade-rate limits** (`RiskLedger`) composed with
+  the stateless risk gate. Both must be positive for live mainnet-beta.
+- **Finalized-RPC reconciliation** every N cycles; a divergence invalidates
+  the local view and rebuilds it before quoting resumes.
+- **Prometheus metrics** at an optional `host:port`
+  (`METRICS_BIND`), covering cycles, opportunities, simulations,
+  submissions/bundles, landings/failures, risk rejections, state uncertainty,
+  reconciliation mismatches, priority fee and net profit.
+
+See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
+defaults. These features do **not** replace the production gates: shadow soak,
+provider fault-injection, independent review and human approval are still
+required, and live submission stays disabled by default.
+
 ## Non-negotiable principles
 - Raw integer token units only in financial paths; no floating point.
 - DLMM quotes must traverse bins and apply current fee/token semantics.

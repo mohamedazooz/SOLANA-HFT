@@ -6,8 +6,143 @@ use arb_config::RiskConfig;
 use arb_errors::{ArbError, ArbResult, RiskRejection};
 use arb_types::SnapshotView;
 use solana_pubkey::Pubkey;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+/// One UTC day in milliseconds.
+const DAY_MS: u64 = 86_400_000;
+/// Rolling trade-rate window.
+pub const TRADE_WINDOW_MS: u64 = 60_000;
+
+/// Runtime limits evaluated against mutable execution history. A zero value
+/// disables the corresponding check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiskLimits {
+    pub max_daily_loss_lamports: u64,
+    pub max_trades_per_minute: u32,
+}
+
+impl From<&RiskConfig> for RiskLimits {
+    fn from(cfg: &RiskConfig) -> Self {
+        Self {
+            max_daily_loss_lamports: cfg.max_daily_loss_lamports,
+            max_trades_per_minute: cfg.max_trades_per_minute,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct RiskLedgerState {
+    day_start_ms: u64,
+    daily_pnl_lamports: i64,
+    trades: VecDeque<u64>,
+}
+
+/// Mutable execution-history ledger shared by the engine and the transport
+/// loop. Every method recovers from a poisoned lock instead of panicking:
+/// a poisoned risk ledger must not be able to silently disable the limits.
+#[derive(Debug)]
+pub struct RiskLedger {
+    state: Mutex<RiskLedgerState>,
+}
+
+impl Default for RiskLedger {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl RiskLedger {
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            state: Mutex::new(RiskLedgerState {
+                day_start_ms: now_ms,
+                ..RiskLedgerState::default()
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RiskLedgerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn roll_day(state: &mut RiskLedgerState, now_ms: u64) {
+        if state.day_start_ms == 0 || now_ms / DAY_MS != state.day_start_ms / DAY_MS {
+            state.day_start_ms = now_ms;
+            state.daily_pnl_lamports = 0;
+        }
+    }
+
+    fn prune_trades(state: &mut RiskLedgerState, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(TRADE_WINDOW_MS);
+        while state.trades.front().is_some_and(|ts| *ts < cutoff) {
+            state.trades.pop_front();
+        }
+    }
+
+    /// Records a realized PnL delta in lamports (positive = profit).
+    pub fn record_realized_pnl(&self, now_ms: u64, delta_lamports: i64) {
+        let mut state = self.lock();
+        Self::roll_day(&mut state, now_ms);
+        state.daily_pnl_lamports = state.daily_pnl_lamports.saturating_add(delta_lamports);
+    }
+
+    /// Records one submitted transaction in the rolling rate window.
+    pub fn record_trade(&self, now_ms: u64) {
+        let mut state = self.lock();
+        Self::prune_trades(&mut state, now_ms);
+        state.trades.push_back(now_ms);
+    }
+
+    /// Current UTC-day loss in lamports (0 when the day is net positive).
+    pub fn daily_loss_lamports(&self, now_ms: u64) -> u64 {
+        let mut state = self.lock();
+        Self::roll_day(&mut state, now_ms);
+        if state.daily_pnl_lamports < 0 {
+            state.daily_pnl_lamports.unsigned_abs()
+        } else {
+            0
+        }
+    }
+
+    /// Number of trades inside the rolling window ending at `now_ms`.
+    pub fn trades_in_window(&self, now_ms: u64, window_ms: u64) -> u32 {
+        let mut state = self.lock();
+        let cutoff = now_ms.saturating_sub(window_ms);
+        while state.trades.front().is_some_and(|ts| *ts < cutoff) {
+            state.trades.pop_front();
+        }
+        u32::try_from(state.trades.len()).unwrap_or(u32::MAX)
+    }
+
+    /// Rejects when either limit would be exceeded. A limit of zero disables
+    /// that check, so callers must enforce positive limits in live mode.
+    pub fn check(&self, now_ms: u64, limits: RiskLimits) -> ArbResult<()> {
+        if limits.max_daily_loss_lamports > 0 {
+            let loss = self.daily_loss_lamports(now_ms);
+            if loss >= limits.max_daily_loss_lamports {
+                return Err(ArbError::Risk(RiskRejection::DailyLossLimit {
+                    loss,
+                    limit: limits.max_daily_loss_lamports,
+                }));
+            }
+        }
+        if limits.max_trades_per_minute > 0 {
+            let count = self.trades_in_window(now_ms, TRADE_WINDOW_MS);
+            if count >= limits.max_trades_per_minute {
+                return Err(ArbError::Risk(RiskRejection::TradeRateLimit {
+                    count,
+                    window_ms: TRADE_WINDOW_MS,
+                    limit: limits.max_trades_per_minute,
+                }));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Global kill switch, shared across the engine.
 #[derive(Debug, Default)]
@@ -141,6 +276,21 @@ impl<'a> RiskGate<'a> {
         Ok(())
     }
 
+    /// Validate a plan plus the mutable daily-loss and trade-rate limits.
+    /// This is the production admission path; [`RiskGate::admit`] remains the
+    /// pure stateless subset.
+    pub fn admit_with_ledger(
+        &self,
+        plan: &ArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+        now_ms: u64,
+        ledger: &RiskLedger,
+    ) -> ArbResult<()> {
+        self.admit(plan, view, head_slot)?;
+        ledger.check(now_ms, RiskLimits::from(self.config))
+    }
+
     pub fn admit_mint(&self, mint: &Pubkey) -> ArbResult<()> {
         if !self.config.mint_allowlist.is_empty() && !self.config.mint_allowlist.contains(mint) {
             return Err(ArbError::Risk(RiskRejection::MintNotAllowed(
@@ -157,5 +307,86 @@ impl<'a> RiskGate<'a> {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn daily_loss_accumulates_and_resets_next_day() {
+        let ledger = RiskLedger::new(T0);
+        ledger.record_realized_pnl(T0, -1_000);
+        ledger.record_realized_pnl(T0 + 1, -500);
+        assert_eq!(ledger.daily_loss_lamports(T0 + 2), 1_500);
+
+        // A profit reduces the day's loss.
+        ledger.record_realized_pnl(T0 + 3, 200);
+        assert_eq!(ledger.daily_loss_lamports(T0 + 4), 1_300);
+
+        // Next UTC day starts clean.
+        assert_eq!(ledger.daily_loss_lamports(T0 + DAY_MS + 10), 0);
+    }
+
+    #[test]
+    fn trade_rate_uses_a_rolling_minute() {
+        let ledger = RiskLedger::new(T0);
+        for offset in [0, 1_000, 2_000] {
+            ledger.record_trade(T0 + offset);
+        }
+        assert_eq!(ledger.trades_in_window(T0 + 2_000, TRADE_WINDOW_MS), 3);
+        // The window boundary is inclusive: a trade exactly one window old is
+        // still counted, and only ages past the window are pruned.
+        assert_eq!(ledger.trades_in_window(T0 + 60_000, TRADE_WINDOW_MS), 3);
+        assert_eq!(ledger.trades_in_window(T0 + 62_001, TRADE_WINDOW_MS), 0);
+    }
+
+    #[test]
+    fn check_enforces_both_limits_and_zero_disables() {
+        let ledger = RiskLedger::new(T0);
+        ledger.record_realized_pnl(T0, -10_000);
+        let limits = RiskLimits {
+            max_daily_loss_lamports: 10_000,
+            max_trades_per_minute: 0,
+        };
+        assert!(matches!(
+            ledger.check(T0, limits),
+            Err(ArbError::Risk(RiskRejection::DailyLossLimit { .. }))
+        ));
+
+        let ledger = RiskLedger::new(T0);
+        ledger.record_trade(T0);
+        ledger.record_trade(T0 + 1);
+        let limits = RiskLimits {
+            max_daily_loss_lamports: 0,
+            max_trades_per_minute: 2,
+        };
+        assert!(matches!(
+            ledger.check(T0 + 2, limits),
+            Err(ArbError::Risk(RiskRejection::TradeRateLimit { .. }))
+        ));
+
+        let disabled = RiskLimits {
+            max_daily_loss_lamports: 0,
+            max_trades_per_minute: 0,
+        };
+        assert!(ledger.check(T0 + 2, disabled).is_ok());
+    }
+
+    #[test]
+    fn poisoned_lock_does_not_disable_limits() {
+        let ledger = Arc::new(RiskLedger::new(T0));
+        let clone = Arc::clone(&ledger);
+        let _ = std::thread::spawn(move || {
+            let _guard = clone.state.lock().unwrap();
+            panic!("poison the risk ledger");
+        })
+        .join();
+
+        ledger.record_realized_pnl(T0, -50);
+        assert_eq!(ledger.daily_loss_lamports(T0), 50);
     }
 }

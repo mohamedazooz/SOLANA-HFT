@@ -207,6 +207,9 @@ impl ExecutionPolicy {
 }
 
 pub mod engine;
+pub mod landing;
+pub mod metrics;
+pub mod priority_fee;
 
 /// Terminal result of one execution attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]

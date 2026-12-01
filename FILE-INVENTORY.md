@@ -37,4 +37,12 @@
 - `docs/research/source-register.md`
 - `docs/roadmap/phase-plan.md`
 - `docs/roadmap/production-gates.md`
+- `docs/adr/0001-production-ops-layer.md`
 - `rust-toolchain.toml`
+
+## Production operations layer (new source files)
+
+- `crates/arb-executor/src/priority_fee.rs` — dynamic priority-fee estimator
+- `crates/arb-executor/src/landing.rs` — measured landing EWMA + status interface
+- `crates/arb-executor/src/metrics.rs` — Prometheus counters/gauges
+- `crates/arb-state/src/reconcile.rs` — finalized-RPC reconciliation
