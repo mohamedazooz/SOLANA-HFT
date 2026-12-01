@@ -36,7 +36,7 @@ use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::signature::Signature;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1142,16 +1142,28 @@ impl RpcFetcher {
 struct RpcPriorityFeeSource {
     rpc_url: String,
     refresh_ms: u64,
-    cache: std::sync::Mutex<Option<(u64, Vec<u64>)>>,
+    cache: std::sync::Mutex<Option<PriorityFeeCache>>,
+}
+
+/// Cached samples plus the exact account set they were sampled for. Fee
+/// markets are per-account, so a cache entry is only valid for the same
+/// writable set; otherwise a hot pool pair would silently reuse another
+/// pair's fee distribution.
+struct PriorityFeeCache {
+    accounts: Vec<Pubkey>,
+    fetched_at_ms: u64,
+    samples: Vec<u64>,
 }
 
 impl PriorityFeeSource for RpcPriorityFeeSource {
     fn recent_priority_fees(&self, writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
         let now = now_ms();
         if let Ok(guard) = self.cache.lock() {
-            if let Some((fetched_at, samples)) = guard.as_ref() {
-                if now.saturating_sub(*fetched_at) < self.refresh_ms {
-                    return Ok(samples.clone());
+            if let Some(cached) = guard.as_ref() {
+                if cached.accounts == writable_accounts
+                    && now.saturating_sub(cached.fetched_at_ms) < self.refresh_ms
+                {
+                    return Ok(cached.samples.clone());
                 }
             }
         }
@@ -1172,7 +1184,11 @@ impl PriorityFeeSource for RpcPriorityFeeSource {
             .filter_map(|entry| entry.get("prioritizationFee").and_then(|fee| fee.as_u64()))
             .collect();
         if let Ok(mut guard) = self.cache.lock() {
-            *guard = Some((now, samples.clone()));
+            *guard = Some(PriorityFeeCache {
+                accounts: writable_accounts.to_vec(),
+                fetched_at_ms: now,
+                samples: samples.clone(),
+            });
         }
         Ok(samples)
     }
@@ -1251,6 +1267,10 @@ fn bundle_status(block_engine_url: &str, bundle_id: &str) -> ArbResult<LandingSt
 /// Serves the Prometheus text exposition on `bind`. The endpoint is intended
 /// for an internal interface; bind it to loopback unless the network is
 /// trusted.
+///
+/// Each connection is handled inside `catch_unwind` with read/write timeouts
+/// so one misbehaving client cannot panic the thread or stall the accept loop
+/// and take observability down with it.
 fn spawn_metrics_server(bind: &str, metrics: Arc<Metrics>) -> ArbResult<()> {
     let listener = TcpListener::bind(bind).map_err(|e| {
         ArbError::Config(ConfigError::InvalidValue {
@@ -1263,13 +1283,12 @@ fn spawn_metrics_server(bind: &str, metrics: Arc<Metrics>) -> ArbResult<()> {
         .spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let body = metrics.render_prometheus();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(response.as_bytes());
+                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    serve_metrics_connection(&mut stream, &metrics);
+                }));
+                if handled.is_err() {
+                    warn!("metrics connection handler panicked; continuing to serve");
+                }
             }
         })
         .map_err(|e| {
@@ -1279,6 +1298,23 @@ fn spawn_metrics_server(bind: &str, metrics: Arc<Metrics>) -> ArbResult<()> {
             })
         })?;
     Ok(())
+}
+
+fn serve_metrics_connection(stream: &mut std::net::TcpStream, metrics: &Metrics) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    // Drain (a bounded prefix of) the request so the client sees a clean
+    // response instead of a reset on close.
+    let mut request = [0u8; 1024];
+    let _ = stream.read(&mut request);
+    let body = metrics.render_prometheus();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
 }
 
 fn now_ms() -> u64 {

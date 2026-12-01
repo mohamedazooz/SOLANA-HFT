@@ -338,7 +338,10 @@ mod tests {
             ledger.record_trade(T0 + offset);
         }
         assert_eq!(ledger.trades_in_window(T0 + 2_000, TRADE_WINDOW_MS), 3);
-        assert_eq!(ledger.trades_in_window(T0 + 61_000, TRADE_WINDOW_MS), 0);
+        // The window boundary is inclusive: a trade exactly one window old is
+        // still counted, and only ages past the window are pruned.
+        assert_eq!(ledger.trades_in_window(T0 + 60_000, TRADE_WINDOW_MS), 3);
+        assert_eq!(ledger.trades_in_window(T0 + 62_001, TRADE_WINDOW_MS), 0);
     }
 
     #[test]

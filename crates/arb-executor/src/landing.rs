@@ -19,6 +19,11 @@ pub const PROBABILITY_SCALE: u128 = 1_000_000;
 /// Width of one fee bucket, in lamports.
 pub const FEE_BUCKET_LAMPORTS: u64 = 10_000;
 
+/// Hard cap on retained fee buckets. Fee buckets are keyed by an unbounded
+/// input (the bid), so the map must be pruned or a long-running bot would
+/// leak memory as fee levels drift.
+pub const MAX_FEE_BUCKETS: usize = 256;
+
 /// Observed state of one submitted transaction or bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingStatus {
@@ -121,6 +126,22 @@ impl LandingTracker {
         let key = fee_lamports / FEE_BUCKET_LAMPORTS;
         let bucket = state.by_fee.entry(key).or_default();
         bucket.record(landed, alpha_bps);
+        Self::prune_buckets(&mut state.by_fee);
+    }
+
+    /// Keeps the bucket map bounded by evicting the least-observed bucket.
+    /// The global bucket always remains, so eviction never loses the ability
+    /// to answer a probability query.
+    fn prune_buckets(by_fee: &mut BTreeMap<u64, Bucket>) {
+        while by_fee.len() > MAX_FEE_BUCKETS {
+            let Some((&key, _)) = by_fee
+                .iter()
+                .min_by_key(|(key, bucket)| (bucket.samples, **key))
+            else {
+                break;
+            };
+            by_fee.remove(&key);
+        }
     }
 
     /// Measured probability for a fee, or `None` until enough samples exist.
@@ -193,6 +214,26 @@ mod tests {
             tracker.probability(99_000),
             Some((500_000, PROBABILITY_SCALE))
         );
+    }
+
+    #[test]
+    fn fee_buckets_are_pruned_to_the_cap() {
+        let tracker = LandingTracker::new(5_000, 1);
+        // One extra bucket over the cap, each with a distinct fee level.
+        for i in 0..=MAX_FEE_BUCKETS {
+            tracker.record(u64::try_from(i).unwrap() * FEE_BUCKET_LAMPORTS, true);
+        }
+        let state = tracker.lock();
+        assert_eq!(state.by_fee.len(), MAX_FEE_BUCKETS);
+        // The first bucket has the same sample count as the rest, so the
+        // lowest key is evicted; recent buckets survive.
+        assert!(!state.by_fee.contains_key(&0));
+        assert!(state
+            .by_fee
+            .contains_key(&u64::try_from(MAX_FEE_BUCKETS).unwrap()));
+        drop(state);
+        // Eviction never removes the global fallback.
+        assert!(tracker.global_probability().is_some());
     }
 
     #[test]
