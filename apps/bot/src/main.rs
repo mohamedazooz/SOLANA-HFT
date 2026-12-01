@@ -11,6 +11,9 @@ use arb_config::{Config, SignerBackend};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
+use arb_executor::landing::{LandingStatus, LandingStatusSource, LandingTracker, SubmissionRef};
+use arb_executor::metrics::Metrics;
+use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::{
     BlockhashContext, BlockhashSource, ExecutionOutcome, ExecutionPolicy, Executor,
     JitoBundleDispatcher, LandingDecision, SimulationReport, Simulator, Submitter,
@@ -21,8 +24,9 @@ use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
 use arb_provider::AccountFetcher;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
+use arb_state::reconcile::reconcile;
 use arb_state::AccountStore;
-use arb_strategy::risk::KillSwitch;
+use arb_strategy::risk::{KillSwitch, RiskLedger};
 use arb_strategy::ArbLoop;
 use arb_tx::{keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
@@ -32,6 +36,8 @@ use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::signature::Signature;
+use std::io::Write;
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,8 +76,36 @@ struct Args {
 /// RPC context (current confirmed tip), never from the sysvar payload itself.
 const CLOCK_SYSVAR_MIN_LEN: usize = 40;
 
+/// One submitted transaction/bundle whose landing outcome is not final yet.
+enum PendingRef {
+    Signature(String),
+    Bundle(String),
+}
+
+impl PendingRef {
+    fn as_submission_ref(&self) -> SubmissionRef<'_> {
+        match self {
+            PendingRef::Signature(signature) => SubmissionRef::Signature(signature),
+            PendingRef::Bundle(bundle_id) => SubmissionRef::Bundle(bundle_id),
+        }
+    }
+}
+
+struct PendingSubmission {
+    reference: PendingRef,
+    /// Priority fee + tip paid for this submission (the landing bid).
+    fee_lamports: u64,
+    /// Total external cost committed by the plan, used as a conservative loss
+    /// estimate when the submission fails or expires.
+    cost_lamports: u64,
+    /// Planned net profit in lamports at quote time.
+    net_profit_lamports: i64,
+    submitted_at_ms: u64,
+}
+
 struct Bot {
     fetcher: RpcFetcher,
+    finalized_fetcher: RpcFetcher,
     feed: SolanaWebSocketProvider,
     store: Arc<AccountStore>,
     engine: Engine,
@@ -82,6 +116,13 @@ struct Bot {
     kill_switch: KillSwitch,
     poll: Duration,
     max_consecutive_failures: u32,
+    landing_source: RpcLandingStatusSource,
+    landing_tracker: LandingTracker,
+    risk_ledger: Arc<RiskLedger>,
+    metrics: Arc<Metrics>,
+    pending: Vec<PendingSubmission>,
+    last_pending_poll_ms: u64,
+    cycles_since_reconcile: u64,
 }
 
 fn main() {
@@ -139,7 +180,15 @@ fn run(args: &Args) -> ArbResult<i32> {
     let fetcher = RpcFetcher {
         rpc: new_rpc(&rpc_url),
         provider: ProviderId::new("rpc"),
+        commitment: CommitmentConfig::confirmed(),
     };
+    let finalized_fetcher = RpcFetcher {
+        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized()),
+        provider: ProviderId::new("rpc-finalized"),
+        commitment: CommitmentConfig::finalized(),
+    };
+    let metrics = Arc::new(Metrics::new());
+    let risk_ledger = Arc::new(RiskLedger::new(now_ms()));
 
     let mut ws_endpoints: Vec<String> = config.ws_url.clone().into_iter().collect();
     ws_endpoints.extend(config.ws_fallback_urls.iter().cloned());
@@ -237,7 +286,30 @@ fn run(args: &Args) -> ArbResult<i32> {
         engine_strategy,
         executor,
         engine_tip_accounts,
+    )
+    .with_priority_fee_source(Arc::new(RpcPriorityFeeSource {
+        rpc_url: rpc_url.clone(),
+        refresh_ms: config.strategy.priority_fee_refresh_ms,
+        cache: std::sync::Mutex::new(None),
+    }) as Arc<dyn PriorityFeeSource>)
+    .with_risk_ledger(Arc::clone(&risk_ledger));
+
+    let landing_source = RpcLandingStatusSource {
+        rpc_url: rpc_url.clone(),
+        bundle_engine_url: if config.jito.bundle_enabled {
+            Some(config.jito.block_engine_url.clone())
+        } else {
+            None
+        },
+    };
+    let landing_tracker = LandingTracker::new(
+        config.strategy.landing_ewma_alpha_bps,
+        config.strategy.landing_min_samples,
     );
+    if let Some(bind) = &config.strategy.metrics_bind {
+        spawn_metrics_server(bind, Arc::clone(&metrics))?;
+        info!(bind = %bind, "metrics endpoint enabled");
+    }
 
     let loops: Vec<ArbLoop> = strategy
         .loops
@@ -266,6 +338,7 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let mut bot = Bot {
         fetcher,
+        finalized_fetcher,
         feed,
         store,
         engine,
@@ -276,6 +349,13 @@ fn run(args: &Args) -> ArbResult<i32> {
         kill_switch,
         poll: Duration::from_millis(args.poll_ms),
         max_consecutive_failures: args.max_consecutive_failures,
+        landing_source,
+        landing_tracker,
+        risk_ledger,
+        metrics,
+        pending: Vec::new(),
+        last_pending_poll_ms: 0,
+        cycles_since_reconcile: 0,
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
@@ -331,6 +411,8 @@ fn run(args: &Args) -> ArbResult<i32> {
             error!("kill switch engaged; exiting");
             return Ok(1);
         }
+
+        bot.poll_pending();
 
         let event = match bot.feed.next_event(bot.poll) {
             Ok(event) => event,
@@ -558,6 +640,7 @@ impl Bot {
         wallet: &Pubkey,
         refresh_accounts: bool,
     ) -> ArbResult<bool> {
+        Metrics::inc(&self.metrics.cycles);
         if !self.feed.is_healthy() {
             self.store
                 .mark_uncertain_external("WebSocket feed unhealthy before engine cycle");
@@ -596,7 +679,10 @@ impl Bot {
 
         let mut cycle_had_error = false;
 
-        for loop_def in &self.loops {
+        // Clone the small loop list so the cycle can update pending/metrics
+        // state while iterating (no long-lived immutable borrow of `self`).
+        let loops = self.loops.clone();
+        for loop_def in &loops {
             if self.kill_switch.is_engaged() {
                 break;
             }
@@ -708,6 +794,25 @@ impl Bot {
             {
                 Ok(Some(report)) => {
                     log_cycle_report(&report);
+                    Metrics::inc(&self.metrics.opportunities);
+                    Metrics::inc(&self.metrics.simulations_ok);
+                    Metrics::set(
+                        &self.metrics.priority_fee_lamports,
+                        report
+                            .priority_fee_lamports
+                            .saturating_add(report.tip_lamports),
+                    );
+                    Metrics::set_i64(
+                        &self.metrics.net_profit_raw,
+                        i64::try_from(report.net_profit_raw).unwrap_or(
+                            if report.net_profit_raw < 0 {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            },
+                        ),
+                    );
+                    self.queue_pending(&report);
                 }
                 Ok(None) => {
                     debug!(
@@ -722,8 +827,31 @@ impl Bot {
                             .engage("state uncertainty or fork detected");
                         return Err(err);
                     }
+                    match &err {
+                        ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
+                        ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
+                        _ => Metrics::inc(&self.metrics.plans_rejected),
+                    }
                     warn!(error = %err, "loop cycle rejected");
                     cycle_had_error = true;
+                }
+            }
+        }
+
+        if self.engine.strategy.reconcile_every_n_cycles > 0 {
+            self.cycles_since_reconcile = self.cycles_since_reconcile.saturating_add(1);
+            if self.cycles_since_reconcile >= self.engine.strategy.reconcile_every_n_cycles {
+                self.cycles_since_reconcile = 0;
+                match self.reconcile_once() {
+                    Ok(_) => {}
+                    Err(err) => {
+                        if is_fatal_state_error(&err) {
+                            self.kill_switch.engage("finalized reconciliation failed");
+                            return Err(err);
+                        }
+                        warn!(error = %err, "finalized reconciliation fetch failed");
+                        cycle_had_error = true;
+                    }
                 }
             }
         }
@@ -820,11 +948,127 @@ impl Bot {
             user_mid_ata: derive_ata(wallet, &mid_mint, &mid_program),
         })
     }
+
+    /// Queues a submitted transaction/bundle for landing observation.
+    fn queue_pending(&mut self, report: &CycleReport) {
+        let reference = match &report.outcome {
+            ExecutionOutcome::Submitted { signature, .. } => {
+                Metrics::inc(&self.metrics.submissions);
+                PendingRef::Signature(signature.clone())
+            }
+            ExecutionOutcome::BundleSubmitted { bundle_id, .. } => {
+                Metrics::inc(&self.metrics.bundles);
+                PendingRef::Bundle(bundle_id.clone())
+            }
+            ExecutionOutcome::SimulatedOnly { .. } => return,
+        };
+        let net_profit_lamports = raw_to_lamports(
+            report.net_profit_raw,
+            self.engine.strategy.loan_mint_raw_per_lamport,
+        )
+        .unwrap_or(0);
+        self.pending.push(PendingSubmission {
+            reference,
+            fee_lamports: report
+                .priority_fee_lamports
+                .saturating_add(report.tip_lamports),
+            cost_lamports: report.cost_lamports,
+            net_profit_lamports,
+            submitted_at_ms: now_ms(),
+        });
+    }
+
+    /// Polls the landing status of submitted transactions/bundles and updates
+    /// the measured landing EWMA, the daily-loss ledger and metrics. Throttled
+    /// so it never dominates the event loop.
+    fn poll_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(self.last_pending_poll_ms) < 500 {
+            return;
+        }
+        self.last_pending_poll_ms = now;
+
+        let mut remaining = Vec::with_capacity(self.pending.len());
+        for pending in std::mem::take(&mut self.pending) {
+            match self
+                .landing_source
+                .status(pending.reference.as_submission_ref())
+            {
+                Ok(LandingStatus::Landed) => {
+                    self.landing_tracker.record(pending.fee_lamports, true);
+                    self.risk_ledger
+                        .record_realized_pnl(now, pending.net_profit_lamports);
+                    Metrics::inc(&self.metrics.landed);
+                    info!(
+                        fee_lamports = pending.fee_lamports,
+                        net_profit_lamports = pending.net_profit_lamports,
+                        "submission landed"
+                    );
+                }
+                Ok(LandingStatus::Failed) => {
+                    self.landing_tracker.record(pending.fee_lamports, false);
+                    let loss = i64::try_from(pending.cost_lamports).unwrap_or(i64::MAX);
+                    self.risk_ledger.record_realized_pnl(now, -loss);
+                    Metrics::inc(&self.metrics.failed);
+                    warn!(
+                        fee_lamports = pending.fee_lamports,
+                        cost_lamports = pending.cost_lamports,
+                        "submission failed on chain"
+                    );
+                }
+                Ok(LandingStatus::Pending) | Ok(LandingStatus::NotFound) => {
+                    if now.saturating_sub(pending.submitted_at_ms) < 90_000 {
+                        remaining.push(pending);
+                    } else {
+                        self.landing_tracker.record(pending.fee_lamports, false);
+                        let loss = i64::try_from(pending.cost_lamports).unwrap_or(i64::MAX);
+                        self.risk_ledger.record_realized_pnl(now, -loss);
+                        Metrics::inc(&self.metrics.failed);
+                        warn!(
+                            fee_lamports = pending.fee_lamports,
+                            "submission expired without a landing status"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "landing status poll failed");
+                    remaining.push(pending);
+                }
+            }
+        }
+        self.pending = remaining;
+    }
+
+    /// Compares the local store against finalized RPC state. A divergence
+    /// invalidates the local view and rebuilds it from confirmed HTTP; the
+    /// caller counts the event and may engage the kill switch on repetition.
+    fn reconcile_once(&mut self) -> ArbResult<bool> {
+        let remote = self.finalized_fetcher.fetch_accounts(&self.tracked_keys)?;
+        let report = reconcile(
+            &self.store,
+            &remote,
+            self.engine.strategy.max_reconcile_slot_delta,
+        );
+        if report.is_clean() {
+            return Ok(true);
+        }
+        Metrics::inc(&self.metrics.reconcile_mismatches);
+        let reason = format!("finalized reconciliation: {}", report.summary());
+        self.store.mark_uncertain_external(reason.clone());
+        warn!(reason = %reason, "finalized state divergence detected; rebuilding");
+        self.rebuild_snapshot()?;
+        self.store.set_live_feed_active(true);
+        Ok(false)
+    }
 }
 
 struct RpcFetcher {
     rpc: RpcClient,
     provider: ProviderId,
+    commitment: CommitmentConfig,
 }
 
 impl AccountFetcher for RpcFetcher {
@@ -832,7 +1076,7 @@ impl AccountFetcher for RpcFetcher {
         &self.provider
     }
 
-    /// Fetches accounts at confirmed commitment. Snapshots share the RPC
+    /// Fetches accounts at the configured commitment. Snapshots share the RPC
     /// context slot; write versions are supplied by the caller per fetch
     /// round, because the JSON-RPC account payload carries none.
     fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
@@ -840,16 +1084,13 @@ impl AccountFetcher for RpcFetcher {
         Ok(snapshots.into_iter().flatten().collect())
     }
 
-    /// Reads the clock sysvar in its own confirmed-context call. Callers must
-    /// fetch the clock BEFORE accounts so the account context slot is never
-    /// older than the head slot used for staleness accounting.
+    /// Reads the clock sysvar in its own context call. Callers must fetch the
+    /// clock BEFORE accounts so the account context slot is never older than
+    /// the head slot used for staleness accounting.
     fn fetch_clock(&self) -> ArbResult<ClockContext> {
         let response = self
             .rpc
-            .get_account_with_commitment(
-                &solana_sdk::sysvar::clock::ID,
-                CommitmentConfig::confirmed(),
-            )
+            .get_account_with_commitment(&solana_sdk::sysvar::clock::ID, self.commitment)
             .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
         let slot = Slot(response.context.slot);
         let account = response.value.ok_or_else(|| {
@@ -870,7 +1111,7 @@ impl RpcFetcher {
         }
         let response = self
             .rpc
-            .get_multiple_accounts_with_commitment(keys, CommitmentConfig::confirmed())
+            .get_multiple_accounts_with_commitment(keys, self.commitment)
             .map_err(|e| ArbError::Provider(ProviderError::Transport(e.to_string())))?;
         let slot = Slot(response.context.slot);
         let received_at_ns = arb_types::now_unix_ns();
@@ -892,6 +1133,173 @@ impl RpcFetcher {
             .collect();
         Ok((slot, snapshots))
     }
+}
+
+/// Live priority-fee source: `getRecentPrioritizationFees` returns
+/// micro-lamports per compute unit. The engine converts the percentile to a
+/// v1 total and caps it. Samples are cached for `refresh_ms` so a busy
+/// WebSocket loop does not issue one RPC per account update.
+struct RpcPriorityFeeSource {
+    rpc_url: String,
+    refresh_ms: u64,
+    cache: std::sync::Mutex<Option<(u64, Vec<u64>)>>,
+}
+
+impl PriorityFeeSource for RpcPriorityFeeSource {
+    fn recent_priority_fees(&self, writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
+        let now = now_ms();
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((fetched_at, samples)) = guard.as_ref() {
+                if now.saturating_sub(*fetched_at) < self.refresh_ms {
+                    return Ok(samples.clone());
+                }
+            }
+        }
+
+        let accounts: Vec<String> = writable_accounts.iter().map(ToString::to_string).collect();
+        let result = rpc_call(
+            &self.rpc_url,
+            "getRecentPrioritizationFees",
+            json!([accounts]),
+        )?;
+        let samples = result.as_array().ok_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(
+                "getRecentPrioritizationFees: result is not an array".to_string(),
+            ))
+        })?;
+        let samples: Vec<u64> = samples
+            .iter()
+            .filter_map(|entry| entry.get("prioritizationFee").and_then(|fee| fee.as_u64()))
+            .collect();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some((now, samples.clone()));
+        }
+        Ok(samples)
+    }
+}
+
+/// Landing status over direct RPC signatures and Jito bundle ids.
+struct RpcLandingStatusSource {
+    rpc_url: String,
+    bundle_engine_url: Option<String>,
+}
+
+impl LandingStatusSource for RpcLandingStatusSource {
+    fn status(&self, submission: SubmissionRef<'_>) -> ArbResult<LandingStatus> {
+        match submission {
+            SubmissionRef::Signature(signature) => signature_status(&self.rpc_url, signature),
+            SubmissionRef::Bundle(bundle_id) => {
+                let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
+                    ArbError::Executor(
+                        "bundle status requested but Jito bundle dispatch is disabled".into(),
+                    )
+                })?;
+                bundle_status(url, bundle_id)
+            }
+        }
+    }
+}
+
+fn signature_status(rpc_url: &str, signature: &str) -> ArbResult<LandingStatus> {
+    let result = rpc_call(
+        rpc_url,
+        "getSignatureStatuses",
+        json!([[signature], {"searchTransactionHistory": false}]),
+    )?;
+    let Some(entry) = result
+        .get("value")
+        .and_then(|value| value.as_array())
+        .and_then(|entries| entries.first())
+    else {
+        return Ok(LandingStatus::NotFound);
+    };
+    if entry.is_null() {
+        return Ok(LandingStatus::NotFound);
+    }
+    if entry.get("err").is_some_and(|err| !err.is_null()) {
+        return Ok(LandingStatus::Failed);
+    }
+    match entry.get("confirmationStatus").and_then(|s| s.as_str()) {
+        Some("confirmed") | Some("finalized") => Ok(LandingStatus::Landed),
+        Some("processed") => Ok(LandingStatus::Pending),
+        _ => Ok(LandingStatus::Pending),
+    }
+}
+
+fn bundle_status(block_engine_url: &str, bundle_id: &str) -> ArbResult<LandingStatus> {
+    let result = rpc_call(block_engine_url, "getBundleStatuses", json!([[bundle_id]]))?;
+    let Some(entry) = result
+        .get("value")
+        .and_then(|value| value.as_array())
+        .and_then(|entries| entries.first())
+    else {
+        return Ok(LandingStatus::NotFound);
+    };
+    if entry.is_null() {
+        return Ok(LandingStatus::NotFound);
+    }
+    if entry.get("err").is_some_and(|err| !err.is_null()) {
+        return Ok(LandingStatus::Failed);
+    }
+    match entry.get("confirmation_status").and_then(|s| s.as_str()) {
+        Some("confirmed") | Some("finalized") => Ok(LandingStatus::Landed),
+        Some("failed") => Ok(LandingStatus::Failed),
+        _ => Ok(LandingStatus::Pending),
+    }
+}
+
+/// Serves the Prometheus text exposition on `bind`. The endpoint is intended
+/// for an internal interface; bind it to loopback unless the network is
+/// trusted.
+fn spawn_metrics_server(bind: &str, metrics: Arc<Metrics>) -> ArbResult<()> {
+    let listener = TcpListener::bind(bind).map_err(|e| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "strategy.metrics_bind",
+            reason: format!("cannot bind {bind}: {e}"),
+        })
+    })?;
+    std::thread::Builder::new()
+        .name("metrics-endpoint".to_string())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let body = metrics.render_prometheus();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        })
+        .map_err(|e| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "strategy.metrics_bind",
+                reason: format!("cannot spawn metrics thread: {e}"),
+            })
+        })?;
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    arb_types::now_unix_ns().0 / 1_000_000
+}
+
+/// Converts a raw loan-mint profit into lamports using the configured
+/// `raw_per_lamport = num / den` valuation. `None` when no valuation exists.
+fn raw_to_lamports(raw: i128, raw_per_lamport: Option<(u64, u64)>) -> Option<i64> {
+    let (num, den) = raw_per_lamport?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let magnitude = raw.unsigned_abs();
+    let lamports = arb_math::mul_div_floor(magnitude, u128::from(den), u128::from(num)).ok()?;
+    let lamports = i64::try_from(lamports).ok()?;
+    Some(if raw < 0 { -lamports } else { lamports })
+}
+
+fn new_rpc_with_commitment(url: &str, commitment: CommitmentConfig) -> RpcClient {
+    RpcClient::new_with_commitment(url.to_string(), commitment)
 }
 
 /// Build the production DEX registry once, so route registration is shared
@@ -1152,7 +1560,11 @@ fn log_cycle_report(report: &CycleReport) {
                 signature = %signature,
                 units = units_consumed,
                 loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
                 net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "transaction submitted"
@@ -1166,7 +1578,11 @@ fn log_cycle_report(report: &CycleReport) {
                 bundle_id = %bundle_id,
                 units = units_consumed,
                 loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
                 net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "bundle dispatched (received does not imply landed; poll getBundleStatuses)"
@@ -1180,7 +1596,11 @@ fn log_cycle_report(report: &CycleReport) {
                 units = units_consumed,
                 reason = %reason,
                 loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
                 net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "profitable plan simulated (no submission)"

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use tracing::warn;
 
+pub mod reconcile;
+
 /// Canonical store of account snapshots with fork guard and uncertainty flag.
 pub struct AccountStore {
     snapshots: RwLock<HashMap<Pubkey, AccountSnapshot>>,
@@ -169,6 +171,16 @@ impl AccountStore {
 
     pub fn get(&self, key: &Pubkey) -> Option<AccountSnapshot> {
         self.snapshots.read().expect("store lock").get(key).cloned()
+    }
+
+    /// Snapshot of all tracked keys (used by finalized reconciliation).
+    pub fn keys(&self) -> Vec<Pubkey> {
+        self.snapshots
+            .read()
+            .expect("store lock")
+            .keys()
+            .copied()
+            .collect()
     }
 
     pub fn len(&self) -> usize {

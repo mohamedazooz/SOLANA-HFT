@@ -210,6 +210,16 @@ pub enum RiskRejection {
     BinArrayBound { need: usize, max: usize },
     #[error("priority fee {requested} exceeds cap {cap}")]
     PriorityFeeCap { requested: u64, cap: u64 },
+    #[error("daily loss limit reached: loss {loss} lamports >= limit {limit}")]
+    DailyLossLimit { loss: u64, limit: u64 },
+    #[error("trade rate limit reached: {count} trades in {window_ms} ms >= limit {limit}")]
+    TradeRateLimit {
+        count: u32,
+        window_ms: u64,
+        limit: u32,
+    },
+    #[error("reconciliation divergence: {0}")]
+    Reconciliation(String),
     #[error("signer/provider integrity uncertain: {0}")]
     Integrity(String),
     #[error("quote parity unproven for pinned program version")]

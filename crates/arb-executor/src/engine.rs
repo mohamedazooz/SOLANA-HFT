@@ -6,6 +6,7 @@
 //! the risk gate and executor. Each cycle is driven by injected transports, so
 //! the whole pipeline is testable offline against fixtures.
 
+use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
@@ -13,6 +14,7 @@ use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::risk::{RiskGate, RiskLedger};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
@@ -32,6 +34,12 @@ pub struct Engine {
     /// Jito tip accounts; when the dynamic tip is positive, one of these is
     /// chosen pseudorandomly per cycle (by slot) for the trailing transfer.
     pub tip_accounts: Vec<solana_pubkey::Pubkey>,
+    /// Optional live priority-fee source. When absent, the configured
+    /// per-CU price is converted to a v1 total and capped.
+    pub priority_fee_source: Option<Arc<dyn PriorityFeeSource>>,
+    /// Optional mutable risk ledger (daily loss + trade rate). When absent,
+    /// only the stateless risk gate runs.
+    pub risk_ledger: Option<Arc<RiskLedger>>,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -41,6 +49,10 @@ pub struct CycleReport {
     pub outcome: ExecutionOutcome,
     pub loan_amount: u64,
     pub net_profit_raw: i128,
+    pub gross_profit_raw: i128,
+    pub cost_lamports: u64,
+    pub priority_fee_lamports: u64,
+    pub tip_lamports: u64,
     pub candidates_evaluated: usize,
     pub candidates_infeasible: usize,
 }
@@ -98,7 +110,21 @@ impl Engine {
             strategy,
             executor,
             tip_accounts,
+            priority_fee_source: None,
+            risk_ledger: None,
         }
+    }
+
+    /// Enables dynamic priority-fee estimation from recent cluster fees.
+    pub fn with_priority_fee_source(mut self, source: Arc<dyn PriorityFeeSource>) -> Self {
+        self.priority_fee_source = Some(source);
+        self
+    }
+
+    /// Enables the mutable daily-loss and trade-rate ledger.
+    pub fn with_risk_ledger(mut self, ledger: Arc<RiskLedger>) -> Self {
+        self.risk_ledger = Some(ledger);
+        self
     }
 
     /// Build the coherent view for one loop: two discovery rounds so the
@@ -208,6 +234,37 @@ impl Engine {
         )
     }
 
+    /// Resolves the v1 total priority fee. A live source is authoritative when
+    /// it returns samples; an RPC failure propagates (an unknown fee is a
+    /// rejection, docs/07). The configured price remains the fallback and the
+    /// hard cap.
+    fn resolve_priority_fee_lamports(&self, writable: &[solana_pubkey::Pubkey]) -> ArbResult<u64> {
+        let configured_total = arb_math::mul_div_ceil(
+            u128::from(self.risk.max_compute_unit_price),
+            u128::from(self.risk.compute_unit_limit),
+            1_000_000,
+        )?;
+        let configured_total = u64::try_from(configured_total)
+            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
+            .min(self.risk.max_priority_fee_lamports);
+
+        let Some(source) = &self.priority_fee_source else {
+            return Ok(configured_total);
+        };
+        let samples = source.recent_priority_fees(writable)?;
+        let estimated = estimate_priority_fee(
+            &samples,
+            self.strategy.priority_fee_percentile_bps,
+            self.risk.compute_unit_limit,
+            configured_total,
+        )?;
+        if estimated > 0 {
+            Ok(estimated)
+        } else {
+            Ok(configured_total)
+        }
+    }
+
     /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
     /// when no profitable size exists (a normal, non-error condition).
     #[allow(clippy::too_many_arguments)]
@@ -259,17 +316,13 @@ impl Engine {
             max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
         // On Transaction v1 (SIMD-0385) the priority fee is a total in
-        // lamports carried in the message config; the configured
-        // price-per-CU cap is converted to its total and then bounded by the
+        // lamports carried in the message config. When a live fee source is
+        // configured, the estimate is a percentile of recent cluster fees
+        // converted from micro-lamports/CU; otherwise the configured per-CU
+        // cap is converted to its total. Both paths are bounded by the
         // absolute lamport cap.
-        let priority_fee_lamports = arb_math::mul_div_ceil(
-            u128::from(self.risk.max_compute_unit_price),
-            u128::from(self.risk.compute_unit_limit),
-            1_000_000,
-        )?;
-        let priority_fee_lamports = u64::try_from(priority_fee_lamports)
-            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
-            .min(self.risk.max_priority_fee_lamports);
+        let priority_fee_lamports =
+            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
         let costs = ExternalCosts {
             network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
             priority_fee_lamports,
@@ -353,8 +406,19 @@ impl Engine {
         )?;
         let min_out_b = min_out_b_slippage.max(min_out_b_profit);
 
-        self.executor
-            .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+        if let Some(ledger) = &self.risk_ledger {
+            let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger(
+                &plan,
+                &view,
+                clock.slot.0,
+                now_ms,
+                ledger,
+            )?;
+        } else {
+            self.executor
+                .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+        }
 
         let tip = if tip_lamports > 0 {
             if self.tip_accounts.is_empty() {
@@ -415,11 +479,24 @@ impl Engine {
             &self.risk,
         )?;
 
+        if matches!(
+            &outcome,
+            ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
+        ) {
+            if let Some(ledger) = &self.risk_ledger {
+                ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+            }
+        }
+
         Ok(Some(CycleReport {
             loop_def: loop_def.clone(),
             outcome,
             loan_amount: plan.loan_amount,
             net_profit_raw: plan.net_profit_raw,
+            gross_profit_raw: plan.gross_profit_raw,
+            cost_lamports: plan.cost_lamports,
+            priority_fee_lamports,
+            tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
             candidates_evaluated: report.evaluated,
             candidates_infeasible: report.infeasible,
         }))

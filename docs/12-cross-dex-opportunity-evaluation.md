@@ -63,7 +63,7 @@ $$\Pi_{\text{net}} = \Pi_{\text{gross}} - \left( F_{\text{fl}} + F_{\text{token2
 | --- | --- |
 | `F_fl` (رسوم القرض) | Kamino origination fee بت-ببت من الحالة الحية: `FlashLoanTerms.origination_fee` (arb-kamino-klend)، وتُخصم في `evaluate_loop`. |
 | `F_token2022` (ضريبة التوكن) | تُدار في طبقة الـ adapters (arb-protocol-interface): امتدادات TransferFee غير المدعومة = رفض مطبع (docs/07)، والحساب داخل أسعار المحوّلات المدعومة. |
-| `C_priority` | `ExternalCosts.priority_fee_lamports` من `RiskConfig.max_compute_unit_price × compute_unit_limit` (تقريب لأعلى). |
+| `C_priority` | `arb_executor::priority_fee` يأخذ percentile من `getRecentPrioritizationFees` (micro-lamports/CU) ويحوّله إلى **إجمالي lamports** في v1 (ceil)، مع سقف `risk.max_priority_fee_lamports`؛ وإذا غاب المصدر يرجع إلى `max_compute_unit_price × compute_unit_limit`. |
 | `C_jito_tip` | **المتغير الأهم:** بيتحسب ديناميكياً كنسبة من `Π_gross` (50–85% حسب سخونة الزوج) — `dynamic_tip_lamports`. |
 
 **الـ Tip الديناميكي — لماذا إعادة التقييم مرة واحدة سليمة رياضياً:**
@@ -108,17 +108,26 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 (حاصل ضرب كسور **exact** مع اختزال GCD؛ متجاوز أي حد = `(0, 1)`؛ حدود مُفسَدة =
 `None`.)
 
+**المسار المقاس (production):** `arb_executor::landing::LandingTracker`
+يبني `p_land` مُقاساً كـ EWMA مقسّم بحسب الـ fee المدفوع
+(priority fee + tip). `LandingStatusSource` يقرأ `getSignatureStatuses`
+للمعاملات المباشرة و`getBundleStatuses` للـ Jito bundles. لا يُعتمد الاحتمال
+المقاس قبل `landing_min_samples`، وعندها فقط يُستخدم للترتيب؛ وإلا يرجع
+الترتيب إلى `LandingFactors` كـ cold-start fallback.
+
 **الـ EV النهائي:** `expected_value(net_profit_raw, probability)` =
 `floor(P × Π_net)` مع الحفاظ على الإشارة — يُستخدم للترتيب بين الفرص فقط.
 
 **الحدود الملزمة:**
-- `landing_probability` **composite تقديري deterministic للترتيب**، وليس
+- `landing_probability` composite تقديري deterministic للترتيب، وليس
   احتمالاً مُقاساً. لا يُستخدم كبوابة قبول أبداً؛ بوابة القبول الرسمية تبقى
   الـ risk gate (docs/07).
-- التوصيل الحالي في هذا الريبو: `LandingFactors` + `expected_value` مكتبة
-  عامة في `arb-strategy::evaluation` (نقطة توصيل للتقليب بين اللوبات في طبقة
-  الـ app). الـ bot loop الحالي يقيّم كل لوب على حدة؛ ترتيب الفرص بالـ EV هو
-  نقطة التوصيل الموثقة هنا دون إعادة هيكلة للـ main loop.
+- بعد دفء `LandingTracker`، الـ EWMA المقاس هو المرجع للترتيب؛
+  `LandingFactors` يبقى fallback عند قلة العينات.
+- الـ EV ليس بوابة قبول؛ القبول يظل من `RiskGate` + `RiskLedger` (docs/07).
+- التوصيل الحالي: `LandingFactors` + `expected_value` مكتبة عامة في
+  `arb-strategy::evaluation`، والـ tracker المقاس في `arb-executor::landing`
+  مع توصيله في `apps/bot` بعد الإرسال.
 
 ---
 
@@ -138,7 +147,13 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 
 | الملف | الدور |
 | --- | --- |
-| `crates/arb-strategy/src/evaluation.rs` | `SpreadVerdict` + `marginal_spread_filter` (مرحلة 1)، `dynamic_tip_lamports` (مرحلة 3)، `LandingFactors`/`landing_probability`/`expected_value` (مرحلة 4) |
+| `crates/arb-strategy/src/evaluation.rs` | `SpreadVerdict` + `marginal_spread_filter` (مرحلة 1)، `dynamic_tip_lamports` (مرحلة 3)، `LandingFactors`/`landing_probability`/`expected_value` (مرحلة 4 cold-start) |
+| `crates/arb-executor/src/priority_fee.rs` | `PriorityFeeSource` + `estimate_priority_fee` (مرحلة 3: fee ديناميكي، v1 total + سقف) |
+| `crates/arb-executor/src/landing.rs` | `LandingTracker` (EWMA مقاس بحسب fee bucket) + `LandingStatusSource` + `LandingStatus` (مرحلة 4 مقاسة) |
+| `crates/arb-executor/src/metrics.rs` | عدادات/مقاييس Prometheus للدورات والفرص والإرسال والهبوط والرفض |
+| `crates/arb-state/src/reconcile.rs` | مصالحة الحالة مع finalized RPC (`Divergence` + `ReconciliationReport`) |
+| `crates/arb-strategy/src/risk.rs` | `RiskLedger` (خسارة يومية + معدل صفقات) + `RiskGate::admit_with_ledger` |
+| `apps/bot/src/main.rs` | توصيل `getRecentPrioritizationFees` / `getSignatureStatuses` / `getBundleStatuses` / finalized reconcile / `/metrics` |
 | `crates/arb-strategy/src/optimizer.rs` | مرحلة 2: بحث الحجم بالمرشحين + الترتيب بالمطلق (`analytic_estimate` من docs/11 warm-start) |
 | `crates/arb-strategy/src/single_bin.rs` | `Δ*` التحليلي للـ CPMM×Single-Bin (advisory) |
 | `crates/arb-protocol-interface/src/lib.rs` | `FlashLoanSource::flash_fee_fraction` (رسوم القرض الحية للمرحلة 1) |
@@ -170,10 +185,27 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 - ترتيب المرحلة 2→4: ربح صافي أكبر × احتمالية أعلى يتفوق على spread كبير
   المحتوى.
 
+إضافات طبقة الإنتاج (اختبارات وحدة):
+- `priority_fee`: nearest-rank percentile، تحويل micro-lamports/CU إلى إجمالي
+  lamports بـ ceil، السقف، عينات فارغة، percentile غير صالح، CU = 0.
+- `landing`: EWMA يتحرك نحو الملاحظات، fee bucket مع fallback للـ global،
+  alpha = 100% يتتبع آخر نتيجة، حد `min_samples`.
+- `risk::RiskLedger`: تراكم الخسارة اليومية وإعادة الضبط في اليوم التالي،
+  نافذة معدل الصفقات 60 ثانية، تعطيل الحد بصفر، والتعافي من lock مسموم.
+- `reconcile`: تطابق نفس الـ slot، اختلاف bytes، local متقدم على finalized،
+  lag يتجاوز الحد، ومفاتيح ناقصة في الاتجاهين.
+- `metrics`: أسماء/قيم Prometheus والعدادات/الـ gauges.
+
 ## 6. حدود النموذج
 
 - الـ EV composite لا يقيس منافسة فعلية (لا mempool ولا telemetry داخل المكتبة)؛
   `contention_bps` مسؤولية المنادي.
+- الـ `LandingTracker` المقاس يحتاج عينات دافئة لكل fee bucket؛ قبل
+  `landing_min_samples` يرجع الترتيب إلى `LandingFactors`. الحالة غير
+  المعروفة (`Pending`/`NotFound`) لا تُعد هبوطاً.
+- دفتر الخسارة اليومية يستخدم صافي الربح المخطط عند الهبوط والتكلفة الملتزم بها
+  عند الفشل/الانتهاء، وليس فرق رصيد محفظة مُقاساً؛ هذا تقدير محافظ وليس
+  reconciliation مالي كامل.
 - الـ tip كنسبة من gross هو استراتيجية مزاد تبادلية؛ ضبط bps المثالي يتغير مع
   السوق وهو خارج نطاق هذا الريبو.
 - إعادة تقييم اللوب بالـ tip تفترض بقاء نفس الـ view؛ تغيّر الحالة بين التقييمين
