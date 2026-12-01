@@ -70,5 +70,10 @@ The following behaviors were corrected and are locked by regression tests:
   long-division reference (a different algorithm from the implementation), never
   using the code under test to produce expectations.
 
+- **Account discovery** (`Engine::build_view`): new `discovery_tests` cover
+  multiple discovery rounds converging on the revealed account, missing required
+  accounts rejecting, missing optional accounts tolerated, non-converging sets
+  rejected, and stale / slot-incoherent snapshots rejected.
+
 Remaining limitations (unchanged): no independent on-chain / SDK differential
 parity and no transaction simulation have been run; `ARB_LIVE=0`; not merged.
