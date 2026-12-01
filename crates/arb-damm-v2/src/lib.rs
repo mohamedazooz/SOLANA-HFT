@@ -359,32 +359,51 @@ impl DammV2Adapter {
                 )
                 .unwrap_or(0),
             );
-            // Marginal rates at the active price point (`P = sqrt_price^2`):
-            // A to B trades output at `P / 2^64`, B to A at `2^128 / P`.
-            // Rates are exact when `P` fits in 128 bits, otherwise they are
-            // floor-truncated (relative error <= 2^-64); `(0, 0)` means the
-            // rate is not representable.
+            // Marginal rates at the active price point. Let
+            // `price = sqrt_price^2 = P * 2^128`, where `P` is the spot price of
+            // token A denominated in token B (`P_A_in_B`). Then:
+            //   A to B (B out per A in): rate = P     = price / 2^128
+            //   B to A (A out per B in): rate = 1 / P = 2^128 / price
+            // Both are emitted as an exact `num / den` u128 fraction. A rate is
+            // reported as unknown `(0, 0)` only when it is not representable in
+            // the chosen scale (overflow beyond u128, or a sub-2^-64 underflow).
             let price = u256::mul_u128(state.sqrt_price, state.sqrt_price);
             let marginal_rate = if a_to_b {
-                match price.to_u128_checked() {
-                    Some(p) => (p, ONE_Q64),
-                    None => (price.shr64_to_u128().unwrap_or(0), ONE_Q64),
+                // rate = P = (price >> 64) / 2^64 when `price >> 64` fits u128
+                // (i.e. P < 2^64); otherwise fall back to floor(P) / 1.
+                match price.shr64_to_u128() {
+                    Some(v) if v != 0 => (v, ONE_Q64),
+                    _ => {
+                        let hi = price.high_half();
+                        if hi == 0 {
+                            (0, 0)
+                        } else {
+                            (hi, 1)
+                        }
+                    }
+                }
+            } else if price.high_half() == 0 {
+                // P < 1: rate = 2^128 / price (>= 1), floored to a unit
+                // denominator. `price` fits u128 in this branch.
+                match u256::U256::shifted_up(1).div_rem(u256::U256::from_u128(price.lo)) {
+                    Some((q, _)) => match q.to_u128_checked() {
+                        Some(v) if v != 0 => (v, 1),
+                        _ => (0, 0),
+                    },
+                    None => (0, 0),
                 }
             } else {
-                let price_hi = price.high_half();
-                if price_hi == 0 {
-                    // P < 2^128: rate = 2^128 / P, floored to a unit
-                    // denominator when the quotient itself overflows.
-                    match u256::U256::shifted_up(1).div_rem(u256::U256::from_u128(state.sqrt_price))
-                    {
-                        Some((q, _)) => match q.to_u128_checked() {
-                            Some(v) => (v, 1),
-                            None => (0, 0),
-                        },
-                        None => (0, 0),
-                    }
-                } else {
-                    (ONE_Q64, price_hi)
+                // P >= 1: rate = 1/P in Q64.64 = floor(2^192 / price) / 2^64.
+                let two_pow_192 = u256::U256 {
+                    lo: 0,
+                    hi: 1u128 << 64,
+                };
+                match two_pow_192.div_rem(price) {
+                    Some((q, _)) => match q.to_u128_checked() {
+                        Some(v) if v != 0 => (v, ONE_Q64),
+                        _ => (0, 0),
+                    },
+                    None => (0, 0),
                 }
             };
             // First-step depth: the input that moves the marginal price by
@@ -412,8 +431,23 @@ impl DammV2Adapter {
 }
 
 impl DexAdapter for DammV2Adapter {
-    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
-        PoolMechanism::ConstantProduct
+    fn mechanism(&self, pool: &Pubkey, view: &SnapshotView) -> PoolMechanism {
+        // The mechanism is a property of the decoded pool state, not a blanket
+        // assumption: compounding pools run a constant-product curve on their
+        // tracked reserves, every other collect-fee mode runs the concentrated
+        // (single-range) liquidity curve. Mislabelling a concentrated pool as
+        // constant-product would let the optimizer apply a CPMM closed form to
+        // it, so the classification is derived from `collect_fee_mode`.
+        match view.require(pool) {
+            Ok(snap) => match self.decode_pool_snapshot(snap) {
+                Ok(state) if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING => {
+                    PoolMechanism::ConstantProduct
+                }
+                Ok(_) => PoolMechanism::ConcentratedTick,
+                Err(_) => PoolMechanism::Unknown,
+            },
+            Err(_) => PoolMechanism::Unknown,
+        }
     }
 
     fn program_id(&self) -> Pubkey {
