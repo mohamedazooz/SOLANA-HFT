@@ -283,8 +283,10 @@ fn run(args: &Args) -> ArbResult<i32> {
         executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> =
-        Arc::new(build_dex_router(risk.max_slot_skew)?);
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(build_dex_router(
+        risk.max_slot_skew,
+        risk.max_bin_arrays_per_swap,
+    )?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
     let store = Arc::new(AccountStore::new());
@@ -1816,9 +1818,15 @@ fn new_rpc_with_commitment(url: &str, commitment: CommitmentConfig) -> RpcClient
 
 /// Build the production DEX registry once, so route registration is shared
 /// by the bot and its owner-dispatch integration tests.
-fn build_dex_router(max_slot_skew: u64) -> ArbResult<MultiDexRouter> {
+fn build_dex_router(
+    max_slot_skew: u64,
+    max_bin_arrays_per_swap: usize,
+) -> ArbResult<MultiDexRouter> {
     MultiDexRouter::new(vec![
-        Arc::new(MeteoraDlmmAdapter::mainnet(max_slot_skew)?),
+        Arc::new(MeteoraDlmmAdapter::mainnet_with_bin_array_cap(
+            max_slot_skew,
+            max_bin_arrays_per_swap,
+        )?),
         Arc::new(DammV2Adapter::mainnet(max_slot_skew)?),
         Arc::new(RaydiumCpmmAdapter::mainnet(max_slot_skew)?),
         Arc::new(RaydiumClmmAdapter::mainnet(max_slot_skew)?),
@@ -2077,6 +2085,9 @@ fn log_cycle_report(report: &CycleReport) {
                 cost_lamports = report.cost_lamports,
                 priority_fee_lamports = report.priority_fee_lamports,
                 tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "transaction submitted"
@@ -2097,6 +2108,9 @@ fn log_cycle_report(report: &CycleReport) {
                 cost_lamports = report.cost_lamports,
                 priority_fee_lamports = report.priority_fee_lamports,
                 tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "bundle dispatched with locally extracted V1 signature; verify Jito correlation and finalized signature"
@@ -2115,6 +2129,9 @@ fn log_cycle_report(report: &CycleReport) {
                 cost_lamports = report.cost_lamports,
                 priority_fee_lamports = report.priority_fee_lamports,
                 tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
                 pool_a = %report.loop_def.pool_a,
                 pool_b = %report.loop_def.pool_b,
                 "profitable plan simulated (no submission)"
@@ -2181,7 +2198,7 @@ mod dex_registry_tests {
 
     #[test]
     fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
-        let router = build_dex_router(0).expect("production DEX registry");
+        let router = build_dex_router(0, 4).expect("production DEX registry");
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;

@@ -15,7 +15,7 @@ use arb_state::AccountStore;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
-use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
+use arb_strategy::{ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
@@ -62,6 +62,7 @@ pub struct CycleReport {
     pub tip_lamports: u64,
     pub candidates_evaluated: usize,
     pub candidates_infeasible: usize,
+    pub optimization_elapsed_ns: u64,
 }
 
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
@@ -403,14 +404,10 @@ impl Engine {
                 tip_lamports,
                 ..costs
             };
-            plan = evaluate_loop(
-                loop_def,
-                self.flash.as_ref(),
-                self.dex.as_ref(),
-                &view,
-                plan.loan_amount,
-                &costs,
-            )?;
+            // A Jito bid changes transaction-level cost only. Preserve the
+            // exact quote/provenance and reprice instead of decoding and
+            // quoting both pools a second time.
+            plan.reprice_external_costs(&costs)?;
         }
 
         let slippage_num = 10_000u64
@@ -535,6 +532,7 @@ impl Engine {
             tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
             candidates_evaluated: report.evaluated,
             candidates_infeasible: report.infeasible,
+            optimization_elapsed_ns: report.elapsed_ns,
         }))
     }
 }

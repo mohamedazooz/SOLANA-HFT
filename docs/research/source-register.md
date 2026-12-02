@@ -77,3 +77,30 @@ resumes.
 - `getTransaction` metadata (`meta.fee`, `preBalances`, `postBalances`, `preTokenBalances`, `postTokenBalances`) and V1 `maxSupportedTransactionVersion`: https://solana.com/docs/rpc/http/gettransaction
 - Confirmation/finality semantics and expiry/retry behavior: https://solana.com/docs/advanced/confirmation
 - Jito `getBundleStatuses` response includes transaction signatures; bundle receipt alone is not proof of landing: https://docs.jito.wtf/lowlatencytxnsend/
+
+
+## Solana runtime performance and transaction landing (Phase E)
+- Transaction pipeline stages and Agave source references: https://solana.com/developers/docs/core/transactions/transaction-pipeline
+- Transaction landing guidance (fresh blockhash, priority fee, measured CU limit, retries/idempotency): https://solana.com/developers/docs/tools/transaction-landing
+- Transaction fee structure and scheduler priority-cost formula: https://solana.com/developers/docs/core/fees/fee-structure
+- Transaction v1 compute-budget semantics: https://solana.com/developers/docs/core/fees/compute-budget
+- Yellowstone Geyser gRPC open-source implementation: https://github.com/rpcpool/yellowstone-grpc
+- Jito low-latency transaction submission, tips and bundle landing semantics: https://docs.jito.wtf/lowlatencytxnsend/
+- Jito bundle status and DBI routes: https://docs.jito.wtf/bundles/
+
+Performance notes: optimize measured CPU work and end-to-end landing probability,
+not only local quote throughput. Do not transplant legacy Compute Budget
+instructions into Transaction v1; use the v1 message config semantics. A
+Jito `bundle_id` is receipt/correlation metadata, not proof of landing.
+
+- Criterion.rs statistical microbenchmarking: https://github.com/criterion-rs/criterion.rs
+- Rust cargo-flamegraph profiling: https://github.com/flamegraph-rs/flamegraph
+- Tokio Console async task/resource diagnostics: https://github.com/tokio-rs/console
+
+
+## Meteora DLMM BinArray geometry and SDK helpers (Phase F)
+- Official DLMM account model: 70 bins per BinArray; signed array index; inline bitmap range -512..=511; positive/negative bitmap extension: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/program/accounts.mdx
+- Official Meteora Rust integration: `commons` account decoding, PDA helpers, `get_bin_array_pubkeys_for_swap`, `quote_exact_in`, and bitmap extension usage: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Official TypeScript SDK reference: directional `getBinArrayForSwap`, exact-in quote, and `binArraysPubkey` transaction-builder requirements: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/typescript-sdk/reference.mdx
+
+Phase F implementation policy: preserve the pinned Rust `commons` revision for quote/PDA/bitmap semantics; use four arrays as the default bounded directional selection count; derive actual capacity from initialized bitmap state and exact quote parity, never from a fixed count alone.

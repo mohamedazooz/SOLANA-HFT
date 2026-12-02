@@ -50,3 +50,13 @@ Static checks available in this environment: Cargo manifest parsing, source inve
 ## Safety posture
 
 The bot's existing live-submit guard remains in place. Keep `ARB_LIVE=0` and `DRY_RUN=true`. This archive is not a live-trading authorization or a production-readiness approval.
+
+
+## Phase E hot-path optimization extension
+
+See `PHASE-E-IMPLEMENTATION-REPORT.md` and
+`docs/20-phase-e-performance-engineering.md`. The optimizer now returns its
+winning cached plan rather than re-quoting it, dynamic tip changes reprice the
+external fee ledger without re-quoting both pools, and optimizer latency is
+surfaced in cycle logs. These are source-level changes only in this archive;
+Rust compilation and runtime benchmarks remain pending.

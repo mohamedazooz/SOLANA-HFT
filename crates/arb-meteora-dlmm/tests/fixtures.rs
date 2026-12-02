@@ -196,6 +196,107 @@ fn build_fixture_with_bin_price(with_transfer_hook: bool, bin_price: u128) -> Fi
     }
 }
 
+fn view_with_replacement(f: &Fixture, replacement: AccountSnapshot) -> SnapshotView {
+    let mut entries = f
+        .view
+        .keys()
+        .map(|key| (*key, f.view.get(key).expect("existing snapshot").clone()))
+        .collect::<HashMap<_, _>>();
+    entries.insert(replacement.pubkey, replacement);
+    SnapshotView::new(fixture_clock(), entries)
+}
+
+#[test]
+fn bin_array_index_uses_floor_semantics_for_negative_bin_ids() {
+    assert_eq!(BinArray::bin_id_to_bin_array_index(-1).unwrap(), -1);
+    assert_eq!(BinArray::bin_id_to_bin_array_index(-70).unwrap(), -1);
+    assert_eq!(BinArray::bin_id_to_bin_array_index(-71).unwrap(), -2);
+    assert_eq!(BinArray::bin_id_to_bin_array_index(0).unwrap(), 0);
+    assert_eq!(BinArray::bin_id_to_bin_array_index(69).unwrap(), 0);
+    assert_eq!(BinArray::bin_id_to_bin_array_index(70).unwrap(), 1);
+}
+
+#[test]
+fn depth_walk_crosses_into_next_bin_array_in_y_to_x_direction() {
+    let f = build_fixture(false);
+    let mut snapshots = f
+        .view
+        .keys()
+        .map(|key| f.view.get(key).expect("existing snapshot").clone())
+        .collect::<Vec<_>>();
+
+    let pool_snapshot = f.view.get(&f.pool).expect("pool snapshot");
+    let mut lb_pair: LbPair = bytemuck::pod_read_unaligned(&pool_snapshot.data[8..]);
+    lb_pair.active_id = 69;
+    lb_pair.bin_array_bitmap[8] |= 1 << 1; // initialized array index +1
+    let mut pool_data = LB_PAIR_DISC.to_vec();
+    pool_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+    snapshots.retain(|snapshot| snapshot.pubkey != f.pool);
+    snapshots.push(snap(&f.pool, &f.adapter.program_id(), pool_data));
+
+    let first_snapshot = f.view.get(&f.bin_array_key).expect("array 0 snapshot");
+    let mut first: BinArray = bytemuck::pod_read_unaligned(&first_snapshot.data[8..]);
+    let first_bin = first.get_bin_mut(69).expect("bin 69 in array 0");
+    first_bin.amount_x = 100;
+    first_bin.price = Q64_64_ONE;
+    let mut first_data = BIN_ARRAY_DISC.to_vec();
+    first_data.extend_from_slice(bytemuck::bytes_of(&first));
+    snapshots.retain(|snapshot| snapshot.pubkey != f.bin_array_key);
+    snapshots.push(snap(&f.bin_array_key, &f.adapter.program_id(), first_data));
+
+    let second_key = commons::derive_bin_array_pda(f.pool, 1).0;
+    let mut second: BinArray = zeroed();
+    second.index = 1;
+    second.lb_pair = f.pool;
+    let second_bin = second.get_bin_mut(70).expect("bin 70 in array 1");
+    second_bin.amount_x = 200;
+    second_bin.price = Q64_64_ONE;
+    let mut second_data = BIN_ARRAY_DISC.to_vec();
+    second_data.extend_from_slice(bytemuck::bytes_of(&second));
+    snapshots.push(snap(&second_key, &f.adapter.program_id(), second_data));
+
+    let view = view_from(snapshots);
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &view, SwapForY::Y_TO_X)
+        .expect("depth across array boundary");
+    assert_eq!(depth.absorbable_input, 300);
+    assert_eq!(depth.first_step_depth, 100);
+}
+
+#[test]
+fn rejects_bin_array_owned_by_a_different_lb_pair() {
+    let f = build_fixture(false);
+    let other_pool = Pubkey::new_unique();
+    let replacement = snap(
+        &f.bin_array_key,
+        &f.adapter.program_id(),
+        bin_array_bytes(&other_pool, 0, 0, 1_000_000_000, Q64_64_ONE),
+    );
+    let view = view_with_replacement(&f, replacement);
+    let error = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(error.to_string().contains("belongs to"), "{error}");
+}
+
+#[test]
+fn rejects_bin_array_pda_that_does_not_match_its_decoded_index() {
+    let f = build_fixture(false);
+    let replacement = snap(
+        &f.bin_array_key,
+        &f.adapter.program_id(),
+        bin_array_bytes(&f.pool, 1, 70, 1_000_000_000, Q64_64_ONE),
+    );
+    let view = view_with_replacement(&f, replacement);
+    let error = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(error.to_string().contains("PDA/index mismatch"), "{error}");
+}
+
 #[test]
 fn quote_matches_1_to_1_bin_without_fee() {
     let f = build_fixture(false);

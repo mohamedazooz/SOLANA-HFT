@@ -17,6 +17,7 @@ use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth, PoolMechanism};
 use arb_types::SnapshotView;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 /// BPS granularity of a discrete price step (`step multiplier = 1 + bps/10_000`).
 const STEP_BPS_SCALE: u128 = 10_000;
@@ -53,6 +54,8 @@ pub struct SizingReport {
     /// Linearized price-equalization estimate probed as a warm-start
     /// candidate (exact-integer Q64.64 computation; advisory only).
     pub analytic_estimate: Option<u64>,
+    /// End-to-end optimizer wall time, including depth hints and exact quotes.
+    pub elapsed_ns: u64,
 }
 
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
@@ -98,6 +101,7 @@ pub fn optimize_loan_amount(
         ));
     }
 
+    let started_at = Instant::now();
     let hint = depth_sizing_hint(loop_def, dex, flash_source, view);
     let lo = bounds.min_loan_amount;
     let hi = bounds.max_loan_amount;
@@ -113,7 +117,7 @@ pub fn optimize_loan_amount(
     let global_candidates = if head_hi < hi {
         // Concentrate ~3/4 of the budget on the depth-sustainable region;
         // retain a tail over the caller's original domain as a stale-depth guard.
-        let head_budget = (max_candidates * 3 / 4).max(2);
+        let head_budget = (max_candidates.saturating_mul(3) / 4).max(2);
         let mut set = generate_candidates(lo, head_hi, head_budget);
         let tail_budget = max_candidates
             .saturating_sub(set.len())
@@ -139,7 +143,9 @@ pub fn optimize_loan_amount(
         &global_candidates,
     );
 
-    let mut memo: HashMap<u64, Option<i128>> = HashMap::new();
+    // Retain the winning quote plan: rebuilding it after the search would
+    // repeat both protocol quotes for the selected amount.
+    let mut memo: HashMap<u64, Option<ArbPlan>> = HashMap::with_capacity(max_candidates);
     let mut best_amount: Option<u64> = None;
     let mut best_net: i128 = i128::MIN;
     let mut infeasible = 0usize;
@@ -147,7 +153,7 @@ pub fn optimize_loan_amount(
     let mut budget = max_candidates;
 
     let probe = |amount: u64,
-                 memo: &mut HashMap<u64, Option<i128>>,
+                 memo: &mut HashMap<u64, Option<ArbPlan>>,
                  best_amount: &mut Option<u64>,
                  best_net: &mut i128,
                  infeasible: &mut usize,
@@ -165,7 +171,7 @@ pub fn optimize_loan_amount(
             Ok(plan) => {
                 *evaluated += 1;
                 let net = plan.net_profit_raw;
-                memo.insert(amount, Some(net));
+                memo.insert(amount, Some(plan));
                 if net > *best_net {
                     *best_net = net;
                     *best_amount = Some(amount);
@@ -237,7 +243,9 @@ pub fn optimize_loan_amount(
         ))
     })?;
 
-    let plan = evaluate_loop(loop_def, flash_source, dex, view, chosen, costs)?;
+    let plan = memo.remove(&chosen).flatten().ok_or_else(|| {
+        ArbError::Optimizer("winning candidate missing from evaluation cache".into())
+    })?;
     Ok(SizingReport {
         plan,
         evaluated,
@@ -246,6 +254,7 @@ pub fn optimize_loan_amount(
         total_candidates,
         depth_capped_max,
         analytic_estimate: hint.and_then(|h| h.analytic_estimate),
+        elapsed_ns: u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
     })
 }
 

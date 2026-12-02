@@ -5,6 +5,9 @@
 - `Cargo.toml`
 - `README.md`
 - `PHASE-ABC-IMPLEMENTATION-REPORT.md`
+- `PHASE-E-IMPLEMENTATION-REPORT.md`
+- `PHASE-F-IMPLEMENTATION-REPORT.md`
+- `HANDOFF.md`
 - `POST-MERGE-AUDIT.md`
 - `docs/00-project-overview-ar.md`
 - `docs/01-architecture.md`
@@ -24,6 +27,8 @@
 - `docs/17-amm-models-and-fee-accounting.md`
 - `docs/18-submission-lifecycle-and-realized-pnl.md`
 - `docs/19-finalized-transaction-reconciliation.md`
+- `docs/20-phase-e-performance-engineering.md`
+- `docs/21-meteora-bin-array-engineering.md`
 - `FOLLOW-UP-IMPLEMENTATION-REPORT.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
@@ -57,3 +62,13 @@
 - `apps/bot/src/submission_journal.rs` — pre-dispatch signature journal, durable correlation, and idempotent reconciliation state
 - `apps/bot/src/realized_pnl_ledger.rs` — signature-keyed durable realized-PnL ledger
 - `apps/bot/src/transaction_reconciliation.rs` — finalized V1 transaction identity, balance, fee, and tip reconciliation
+
+
+## VPS deployment assets (Phase F)
+
+- `deploy/vps/bootstrap-ubuntu-24.04.sh` — Ubuntu dependencies, Rust stable, service user and directories
+- `deploy/vps/build-release.sh` — locked fmt/check/clippy/test/release gates
+- `deploy/vps/install-binary.sh` — privileged release-binary install and service restart
+- `deploy/vps/solana-hft.service` — hardened systemd unit
+- `deploy/vps/config.shadow.example.json` — shadow-only runtime configuration template
+- `deploy/vps/bot.env.example` — RPC/WebSocket and durable state environment template

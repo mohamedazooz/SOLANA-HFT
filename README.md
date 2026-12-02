@@ -25,11 +25,14 @@ operational, security, and shadow-validation requirements below.
 11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
 12. `docs/16-boundary-aware-sizing.md` (BAMOS boundary-aware candidate generation and validation)
 13. `docs/17-amm-models-and-fee-accounting.md` (separate DLMM/CPMM/CLMM/DAMM v2 curve and fee semantics)
-14. `docs/roadmap/phase-plan.md`
+14. `docs/20-phase-e-performance-engineering.md` (measured hot-path optimization and Phase E gates)
+15. `docs/21-meteora-bin-array-engineering.md` (BinArray geometry, active-bin direction, bitmap and hash-index policy)
+16. `HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
+17. `docs/roadmap/phase-plan.md`
 
 ## Latest implementation work
 
-See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits.
+See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits. See `PHASE-E-IMPLEMENTATION-REPORT.md` for the first hot-path optimization increment and its uncompleted benchmark/CI gates. See `PHASE-F-IMPLEMENTATION-REPORT.md` and `docs/21-meteora-bin-array-engineering.md` for BinArray hardening, and `HANDOFF.md` for the Ubuntu 24.04 VPS handoff.
 
 ## Running the bot
 
@@ -66,6 +69,18 @@ See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
 defaults. These features do **not** replace the production gates: shadow soak,
 provider fault-injection, independent review and human approval are still
 required, and live submission stays disabled by default.
+
+## Ubuntu 24.04 VPS handoff
+
+The supported shadow deployment starter lives in `deploy/vps/`. Run
+`sudo deploy/vps/bootstrap-ubuntu-24.04.sh`, edit `/etc/solana-hft/config.json`
+and `/etc/solana-hft/bot.env`, then run `deploy/vps/build-release.sh` as the
+non-root build user. Only after fmt/check/clippy/test/build all pass, install
+with `sudo deploy/vps/install-binary.sh`. The systemd unit runs with a dedicated
+user and durable state under `/var/lib/solana-hft`. See `HANDOFF.md`.
+
+The VPS template is shadow-only: `APP_MODE=shadow`, `SIGNER_BACKEND=disabled`,
+`ENABLE_LIVE_SUBMIT=false`. Do not place RPC credentials or keypairs in Git.
 
 ## Non-negotiable principles
 - Raw integer token units only in financial paths; no floating point.

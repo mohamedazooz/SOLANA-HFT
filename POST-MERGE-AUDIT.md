@@ -39,3 +39,22 @@ The durable pre-dispatch signature journal, Jito bundle correlation, finalized `
 - Differential SDK quote fixtures for every supported fee mode and direction.
 - Full `cargo fmt/check/clippy/test` on Rust 1.82+ and pinned dependencies.
 - 24-hour mainnet shadow soak; no live broadcast during this gate.
+
+
+## Phase E implementation status
+
+The first hot-path optimization increment is in `PHASE-E-IMPLEMENTATION-REPORT.md`:
+- The sizing optimizer returns its cached winning `ArbPlan` rather than
+  performing a duplicate final quote.
+- Dynamic tip changes reprice external costs without re-running both DEX quotes.
+- Optimizer wall-time telemetry and candidate counts are emitted in cycle logs.
+
+These are source changes, not measured speedup claims. Release-mode Criterion
+benchmarks, flamegraphs, and 24-hour shadow validation remain outstanding.
+
+
+## Phase F BinArray and VPS handoff status
+
+Phase F source changes and deployment assets are documented in `PHASE-F-IMPLEMENTATION-REPORT.md`, `docs/21-meteora-bin-array-engineering.md`, and `HANDOFF.md`. The adapter now validates BinArray parent pool, signed index/PDA correspondence, snapshot key and duplicate index; validates bitmap-extension parent/key; passes the configured `risk.max_bin_arrays_per_swap` to the official SDK selection helper; and traverses depth with a bounded current-array cursor. Added fixture coverage includes negative signed array-index semantics, cross-array Y->X traversal, wrong parent pool and wrong PDA/index.
+
+VPS deployment assets target Ubuntu 24.04 and keep the service in shadow mode. Static checks (Bash syntax, JSON/TOML parsing and diff whitespace checks) pass. Rust formatting, compilation, Clippy and tests have **not** been run in this container because `cargo`, `rustc` and `rustfmt` are unavailable. The VPS build script is a mandatory acceptance gate; Phase F is not compile-verified.
