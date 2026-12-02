@@ -256,7 +256,15 @@ mod tests {
             )
             .unwrap());
         assert!(!journal.insert(item()).unwrap());
-        assert!(journal.pending().is_empty());
+        // Terminal records are retained for later reconciliation (see
+        // `finalized_outcome_and_metadata_survive_restart`); they are not
+        // re-polled because their outcome is no longer `AwaitingFinality`.
+        let retained = journal.pending();
+        assert_eq!(retained.len(), 1);
+        assert_eq!(
+            retained[0].outcome,
+            JournalOutcome::FinalizedSuccessAwaitingReconciliation
+        );
         let _ = fs::remove_file(path);
     }
 
