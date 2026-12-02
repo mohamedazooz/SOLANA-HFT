@@ -16,7 +16,7 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DepthBoundary, DiscoveredKeys, PoolDepth, PoolMechanism,
+    AdapterRejection, DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism,
     ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};

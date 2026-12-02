@@ -104,8 +104,8 @@ impl ArbPlan {
             &self.loop_def.loan_mint,
             costs.raw_per_lamport,
         )?;
-        let cost_in_loan_i128 = i128::try_from(cost_in_loan_units)
-            .map_err(|_| MathError::NotU64)?;
+        let cost_in_loan_i128 =
+            i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
         let net_profit_raw = self
             .gross_profit_raw
             .checked_sub(cost_in_loan_i128)
@@ -375,7 +375,6 @@ pub fn combined_provenance<'a>(
     }
 }
 
-
 #[cfg(test)]
 mod external_cost_repricing_tests {
     use super::*;
@@ -463,15 +462,20 @@ mod external_cost_repricing_tests {
         assert_eq!(plan.fee_ledger.total_lamports(), 10);
         assert_eq!(plan.fee_ledger.total_for(&plan.loop_def.loan_mint), 2);
 
-        let updated = ExternalCosts { tip_lamports: 5, ..costs };
+        let updated = ExternalCosts {
+            tip_lamports: 5,
+            ..costs
+        };
         plan.reprice_external_costs(&updated).unwrap();
         assert_eq!(plan.cost_lamports, 12);
         assert_eq!(plan.net_profit_raw, 976);
         assert_eq!(plan.fee_ledger.total_lamports(), 12);
         assert_eq!(
-            plan.fee_ledger.entries().iter().filter(|entry|
-                entry.component == FeeComponent::JitoTipLamports
-            ).count(),
+            plan.fee_ledger
+                .entries()
+                .iter()
+                .filter(|entry| entry.component == FeeComponent::JitoTipLamports)
+                .count(),
             1,
         );
     }

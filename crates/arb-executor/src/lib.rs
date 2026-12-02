@@ -46,19 +46,30 @@ pub trait Submitter: Send + Sync {
     /// Extracts the first transaction signature from the exact signed V1 wire
     /// bytes. This allows durable bundle correlation before dispatch returns.
     fn signature_from_wire(&self, sealed: &SealedV1, wire_b64: &str) -> ArbResult<Signature> {
-        let wire = BASE64.decode(wire_b64).map_err(|e| ArbError::Executor(format!("signed V1 wire base64 decode failed: {e}")))?;
+        let wire = BASE64
+            .decode(wire_b64)
+            .map_err(|e| ArbError::Executor(format!("signed V1 wire base64 decode failed: {e}")))?;
         if wire.len() != sealed.size_bytes {
-            return Err(ArbError::Executor(format!("signed V1 wire size mismatch: expected {}, received {}", sealed.size_bytes, wire.len())));
+            return Err(ArbError::Executor(format!(
+                "signed V1 wire size mismatch: expected {}, received {}",
+                sealed.size_bytes,
+                wire.len()
+            )));
         }
-        let signature_bytes = usize::from(sealed.num_signatures).checked_mul(64)
+        let signature_bytes = usize::from(sealed.num_signatures)
+            .checked_mul(64)
             .ok_or_else(|| ArbError::Executor("V1 signature byte count overflow".into()))?;
         if sealed.num_signatures == 0 || wire.len() < signature_bytes {
-            return Err(ArbError::Executor("signed V1 wire is missing signature tail".into()));
+            return Err(ArbError::Executor(
+                "signed V1 wire is missing signature tail".into(),
+            ));
         }
         let start = wire.len() - signature_bytes;
-        let first: [u8; 64] = wire.get(start..start + 64)
+        let first: [u8; 64] = wire
+            .get(start..start + 64)
             .ok_or_else(|| ArbError::Executor("signed V1 first signature missing".into()))?
-            .try_into().map_err(|_| ArbError::Executor("signed V1 signature has invalid length".into()))?;
+            .try_into()
+            .map_err(|_| ArbError::Executor("signed V1 signature has invalid length".into()))?;
         Ok(Signature::from(first))
     }
 }
@@ -299,7 +310,10 @@ impl Executor {
 
     /// Installs the durable pre-dispatch journal hook. Live submission is
     /// rejected if the hook cannot synchronously persist the signed tx id.
-    pub fn with_submission_intent_sink(mut self, sink: std::sync::Arc<dyn SubmissionIntentSink>) -> Self {
+    pub fn with_submission_intent_sink(
+        mut self,
+        sink: std::sync::Arc<dyn SubmissionIntentSink>,
+    ) -> Self {
         self.submission_intent_sink = Some(sink);
         self
     }
@@ -355,9 +369,13 @@ impl Executor {
                 if let Some(dispatcher) = &self.bundle_dispatcher {
                     let tx_b64 = submitter.signed_wire(sealed)?;
                     let signature = submitter.signature_from_wire(sealed, &tx_b64)?.to_string();
-                    if let Some(sink) = &self.submission_intent_sink { sink.before_dispatch(&signature)?; }
+                    if let Some(sink) = &self.submission_intent_sink {
+                        sink.before_dispatch(&signature)?;
+                    }
                     let bundle_id = dispatcher.dispatch(&tx_b64)?;
-                    if let Some(sink) = &self.submission_intent_sink { sink.after_bundle_dispatch(&signature, &bundle_id)?; }
+                    if let Some(sink) = &self.submission_intent_sink {
+                        sink.after_bundle_dispatch(&signature, &bundle_id)?;
+                    }
                     return Ok(ExecutionOutcome::BundleSubmitted {
                         bundle_id,
                         signature,
@@ -366,7 +384,9 @@ impl Executor {
                 }
                 let wire = submitter.signed_wire(sealed)?;
                 let expected_signature = submitter.signature_from_wire(sealed, &wire)?;
-                if let Some(sink) = &self.submission_intent_sink { sink.before_dispatch(&expected_signature.to_string())?; }
+                if let Some(sink) = &self.submission_intent_sink {
+                    sink.before_dispatch(&expected_signature.to_string())?;
+                }
                 let signature = submitter.submit_signed_wire(sealed, &wire)?;
                 if signature != expected_signature {
                     return Err(ArbError::Executor("submitted transaction signature differs from the durably journaled signed V1 payload".into()));
@@ -442,7 +462,9 @@ mod tests {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
-            for chunk in wire[start..].chunks_exact_mut(64) { chunk.copy_from_slice(&[7u8; 64]); }
+            for chunk in wire[start..].chunks_exact_mut(64) {
+                chunk.copy_from_slice(&[7u8; 64]);
+            }
             Ok(BASE64.encode(wire))
         }
         fn submit(&self, _sealed: &SealedV1) -> ArbResult<Signature> {

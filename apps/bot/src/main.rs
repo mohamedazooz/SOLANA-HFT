@@ -12,18 +12,15 @@ use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
 use arb_executor::landing::{LandingStatus, LandingTracker};
-mod submission_journal;
 mod realized_pnl_ledger;
+mod submission_journal;
 mod transaction_reconciliation;
-use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
-use realized_pnl_ledger::{RealizedPnlLedger, RealizedPnlRecord};
-use transaction_reconciliation::reconcile_finalized_transaction;
 use arb_executor::metrics::Metrics;
 use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::{
     BlockhashContext, BlockhashSource, ExecutionOutcome, ExecutionPolicy, Executor,
-    JitoBundleDispatcher, LandingDecision, SimulationReport, Simulator, Submitter,
-    SubmissionIntentSink,
+    JitoBundleDispatcher, LandingDecision, SimulationReport, Simulator, SubmissionIntentSink,
+    Submitter,
 };
 use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
@@ -38,6 +35,7 @@ use arb_strategy::ArbLoop;
 use arb_tx::{keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
 use clap::Parser;
+use realized_pnl_ledger::{RealizedPnlLedger, RealizedPnlRecord};
 use serde_json::{json, Value};
 use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
@@ -48,7 +46,9 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use tracing::{debug, error, info, warn};
+use transaction_reconciliation::reconcile_finalized_transaction;
 
 #[derive(Debug, Parser)]
 #[command(name = "bot", about = "Solana HFT flash-loan arbitrage engine")]
@@ -239,15 +239,19 @@ fn run(args: &Args) -> ArbResult<i32> {
     let submission_journal = Arc::new(Mutex::new(
         SubmissionJournal::open(&journal_path).map_err(ArbError::Executor)?,
     ));
-    let submission_intent_sink: Arc<dyn SubmissionIntentSink> = Arc::new(
-        DurableSubmissionObserver {
+    let submission_intent_sink: Arc<dyn SubmissionIntentSink> =
+        Arc::new(DurableSubmissionObserver {
             journal: Arc::clone(&submission_journal),
             risk_ledger: Arc::clone(&risk_ledger),
             wallet: wallet.to_string(),
             raw_per_lamport: strategy.loan_mint_raw_per_lamport,
-            tip_accounts: config.jito.tip_accounts.iter().map(ToString::to_string).collect(),
-        },
-    );
+            tip_accounts: config
+                .jito
+                .tip_accounts
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        });
 
     let submitter: Option<Box<dyn Submitter>> = keypair.map(|keypair| {
         Box::new(KeypairSubmitter {
@@ -358,21 +362,31 @@ fn run(args: &Args) -> ArbResult<i32> {
     let today = now_ms() / 86_400_000;
     let mut realized_records = realized_pnl_ledger.records();
     realized_records.sort_by_key(|record| record.block_time_ms);
-    for record in realized_records.into_iter().filter(|record| record.block_time_ms / 86_400_000 == today) {
+    for record in realized_records
+        .into_iter()
+        .filter(|record| record.block_time_ms / 86_400_000 == today)
+    {
         risk_ledger.record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports);
     }
-    let all_journal_records = submission_journal.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()).pending();
+    let all_journal_records = submission_journal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .pending();
     let now = now_ms();
-    let mut recent_submission_times: Vec<u64> = all_journal_records.iter()
+    let mut recent_submission_times: Vec<u64> = all_journal_records
+        .iter()
         .map(|item| item.submitted_at_ms)
         .filter(|timestamp| *timestamp >= now.saturating_sub(TRADE_WINDOW_MS))
         .collect();
     recent_submission_times.sort_unstable();
-    for timestamp in recent_submission_times { risk_ledger.record_trade(timestamp); }
+    for timestamp in recent_submission_times {
+        risk_ledger.record_trade(timestamp);
+    }
     let _ = risk_ledger.trades_in_window(now, TRADE_WINDOW_MS);
-    let recovered_pending: Vec<_> = all_journal_records.into_iter()
-        .filter(|item| !item.reconciled).collect();
+    let recovered_pending: Vec<_> = all_journal_records
+        .into_iter()
+        .filter(|item| !item.reconciled)
+        .collect();
     info!(journal = %journal_path, pnl_ledger = %pnl_path, recovered = recovered_pending.len(),
         "durable submission and realized-PnL ledgers loaded; unresolved records restored");
 
@@ -397,7 +411,12 @@ fn run(args: &Args) -> ArbResult<i32> {
         realized_pnl_ledger,
         risk_ledger,
         wallet,
-        jito_tip_accounts: config.jito.tip_accounts.iter().map(ToString::to_string).collect(),
+        jito_tip_accounts: config
+            .jito
+            .tip_accounts
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
     };
@@ -997,67 +1016,128 @@ impl Bot {
     /// The expected quote PnL is diagnostic only and is never booked as realized.
     fn queue_pending(&mut self, report: &CycleReport) -> ArbResult<()> {
         let signature = match &report.outcome {
-            ExecutionOutcome::Submitted { signature, .. } => { Metrics::inc(&self.metrics.submissions); signature.clone() }
-            ExecutionOutcome::BundleSubmitted { signature, .. } => { Metrics::inc(&self.metrics.bundles); signature.clone() }
+            ExecutionOutcome::Submitted { signature, .. } => {
+                Metrics::inc(&self.metrics.submissions);
+                signature.clone()
+            }
+            ExecutionOutcome::BundleSubmitted { signature, .. } => {
+                Metrics::inc(&self.metrics.bundles);
+                signature.clone()
+            }
             ExecutionOutcome::SimulatedOnly { .. } => return Ok(()),
         };
         let reference = PendingRef::Signature(signature.clone());
         let expected_net_profit_lamports = raw_to_lamports(
             report.net_profit_raw,
             self.engine.strategy.loan_mint_raw_per_lamport,
-        ).unwrap_or(0);
-        let loan_program = self.store.get(&report.loop_def.loan_mint)
+        )
+        .unwrap_or(0);
+        let loan_program = self
+            .store
+            .get(&report.loop_def.loan_mint)
             .map(|snapshot| snapshot.owner)
-            .ok_or_else(|| ArbError::State(StateError::MissingSnapshot(report.loop_def.loan_mint.to_string())))?;
+            .ok_or_else(|| {
+                ArbError::State(StateError::MissingSnapshot(
+                    report.loop_def.loan_mint.to_string(),
+                ))
+            })?;
         let loan_ata = derive_ata(&self.wallet, &report.loop_def.loan_mint, &loan_program);
         let key = reference.key();
-        let mut journal = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        journal.update_context(
-            &key,
-            report.priority_fee_lamports.saturating_add(report.tip_lamports),
-            report.cost_lamports,
-            expected_net_profit_lamports,
-            &self.wallet.to_string(),
-            &loan_ata.to_string(),
-            &report.loop_def.loan_mint.to_string(),
-            self.engine.strategy.loan_mint_raw_per_lamport,
-            &self.jito_tip_accounts,
-        ).map_err(ArbError::Executor)?;
-        let pending = journal.pending().into_iter().find(|item| item.reference.key() == key)
-            .ok_or_else(|| ArbError::Executor("pre-dispatch submission intent disappeared from journal".into()))?;
+        let mut journal = self
+            .submission_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        journal
+            .update_context(
+                &key,
+                report
+                    .priority_fee_lamports
+                    .saturating_add(report.tip_lamports),
+                report.cost_lamports,
+                expected_net_profit_lamports,
+                &self.wallet.to_string(),
+                &loan_ata.to_string(),
+                &report.loop_def.loan_mint.to_string(),
+                self.engine.strategy.loan_mint_raw_per_lamport,
+                &self.jito_tip_accounts,
+            )
+            .map_err(ArbError::Executor)?;
+        let pending = journal
+            .pending()
+            .into_iter()
+            .find(|item| item.reference.key() == key)
+            .ok_or_else(|| {
+                ArbError::Executor("pre-dispatch submission intent disappeared from journal".into())
+            })?;
         drop(journal);
-        if let Some(existing) = self.pending.iter_mut().find(|item| item.reference.key() == key) {
+        if let Some(existing) = self
+            .pending
+            .iter_mut()
+            .find(|item| item.reference.key() == key)
+        {
             *existing = pending;
-        } else { self.pending.push(pending); }
+        } else {
+            self.pending.push(pending);
+        }
         Ok(())
     }
 
-    fn reconcile_pending_transaction(&mut self, pending: &PendingSubmission) -> Result<bool, String> {
-        let Some(signature) = pending.transaction_signature.as_deref() else { return Ok(false); };
+    fn reconcile_pending_transaction(
+        &mut self,
+        pending: &PendingSubmission,
+    ) -> Result<bool, String> {
+        let Some(signature) = pending.transaction_signature.as_deref() else {
+            return Ok(false);
+        };
         let response = rpc_call(&self.landing_source.rpc_url, "getTransaction", json!([
             signature,
             {"commitment":"finalized", "encoding":"jsonParsed", "maxSupportedTransactionVersion":arb_tx::MAX_SUPPORTED_TRANSACTION_VERSION}
         ])).map_err(|e| e.to_string())?;
-        if response.is_null() { return Ok(false); }
+        if response.is_null() {
+            return Ok(false);
+        }
 
         // If the process died after the pre-dispatch intent was synced but
         // before the cycle report enriched it, recover the wallet/loan ATA by
         // matching configured loop ATAs against the finalized message keys.
-        let wallet = if pending.wallet.is_empty() { self.wallet.to_string() } else { pending.wallet.clone() };
+        let wallet = if pending.wallet.is_empty() {
+            self.wallet.to_string()
+        } else {
+            pending.wallet.clone()
+        };
         let mut loan_mint = pending.loan_mint.clone();
         let mut loan_ata = pending.loan_ata.clone();
-        let raw_per_lamport = pending.raw_per_lamport.or(self.engine.strategy.loan_mint_raw_per_lamport)
-            .ok_or_else(|| "missing configured loan-mint-to-lamports valuation; cannot book realized PnL".to_string())?;
+        let raw_per_lamport = pending
+            .raw_per_lamport
+            .or(self.engine.strategy.loan_mint_raw_per_lamport)
+            .ok_or_else(|| {
+                "missing configured loan-mint-to-lamports valuation; cannot book realized PnL"
+                    .to_string()
+            })?;
         if loan_ata.is_empty() || loan_mint.is_empty() {
-            let keys = response.get("transaction").and_then(|t| t.get("message"))
-                .and_then(|m| m.get("accountKeys")).and_then(Value::as_array)
-                .ok_or_else(|| "finalized transaction accountKeys missing during context recovery".to_string())?;
-            let key_strings: Vec<&str> = keys.iter().filter_map(|v| v.as_str().or_else(|| v.get("pubkey").and_then(Value::as_str))).collect();
-            let wallet_pubkey = wallet.parse::<Pubkey>().map_err(|e| format!("invalid journaled wallet pubkey: {e}"))?;
+            let keys = response
+                .get("transaction")
+                .and_then(|t| t.get("message"))
+                .and_then(|m| m.get("accountKeys"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    "finalized transaction accountKeys missing during context recovery".to_string()
+                })?;
+            let key_strings: Vec<&str> = keys
+                .iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("pubkey").and_then(Value::as_str))
+                })
+                .collect();
+            let wallet_pubkey = wallet
+                .parse::<Pubkey>()
+                .map_err(|e| format!("invalid journaled wallet pubkey: {e}"))?;
             let mut candidates = std::collections::BTreeMap::<String, String>::new();
             for loop_def in &self.loops {
                 if let Some(snapshot) = self.store.get(&loop_def.loan_mint) {
-                    let ata = derive_ata(&wallet_pubkey, &loop_def.loan_mint, &snapshot.owner).to_string();
+                    let ata = derive_ata(&wallet_pubkey, &loop_def.loan_mint, &snapshot.owner)
+                        .to_string();
                     if key_strings.contains(&ata.as_str()) {
                         candidates.insert(loop_def.loan_mint.to_string(), ata);
                     }
@@ -1066,22 +1146,55 @@ impl Bot {
             if candidates.len() != 1 {
                 return Err(format!("cannot uniquely infer loan mint/ATA from finalized transaction: {} candidate mints", candidates.len()));
             }
-            let (mint, ata) = candidates.into_iter().next().expect("one candidate checked");
+            let (mint, ata) = candidates
+                .into_iter()
+                .next()
+                .expect("one candidate checked");
             loan_mint = mint;
             loan_ata = ata;
         }
         let (num, den) = raw_per_lamport;
-        if num == 0 || den == 0 { return Err("invalid configured raw_per_lamport valuation".into()); }
-        if pending.wallet.is_empty() || pending.loan_ata.is_empty() || pending.loan_mint.is_empty() || pending.raw_per_lamport.is_none() || !pending.tip_accounts_captured {
-            self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                .update_context(&pending.reference.key(), pending.fee_lamports, pending.cost_lamports,
-                    pending.expected_net_profit_lamports, &wallet, &loan_ata, &loan_mint, Some((num, den)),
-                    if pending.tip_accounts_captured { &pending.tip_accounts } else { &self.jito_tip_accounts })
+        if num == 0 || den == 0 {
+            return Err("invalid configured raw_per_lamport valuation".into());
+        }
+        if pending.wallet.is_empty()
+            || pending.loan_ata.is_empty()
+            || pending.loan_mint.is_empty()
+            || pending.raw_per_lamport.is_none()
+            || !pending.tip_accounts_captured
+        {
+            self.submission_journal
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .update_context(
+                    &pending.reference.key(),
+                    pending.fee_lamports,
+                    pending.cost_lamports,
+                    pending.expected_net_profit_lamports,
+                    &wallet,
+                    &loan_ata,
+                    &loan_mint,
+                    Some((num, den)),
+                    if pending.tip_accounts_captured {
+                        &pending.tip_accounts
+                    } else {
+                        &self.jito_tip_accounts
+                    },
+                )
                 .map_err(|e| format!("persist recovered transaction context: {e}"))?;
         }
         let reconciled = reconcile_finalized_transaction(
-            &response, signature, &wallet, &loan_ata, &loan_mint, (num, den),
-            if pending.tip_accounts_captured { &pending.tip_accounts } else { &self.jito_tip_accounts },
+            &response,
+            signature,
+            &wallet,
+            &loan_ata,
+            &loan_mint,
+            (num, den),
+            if pending.tip_accounts_captured {
+                &pending.tip_accounts
+            } else {
+                &self.jito_tip_accounts
+            },
         )?;
         if reconciled.block_time_ms > now_ms().saturating_add(60_000) {
             return Err("finalized transaction blockTime is unexpectedly in the future".into());
@@ -1096,8 +1209,13 @@ impl Bot {
             tip_lamports: reconciled.tip_lamports,
         };
         let inserted = self.realized_pnl_ledger.insert(record.clone())?;
-        if inserted { self.risk_ledger.record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports); }
-        self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        if inserted {
+            self.risk_ledger
+                .record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports);
+        }
+        self.submission_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .mark_reconciled(&pending.reference.key(), record.realized_pnl_lamports)
             .map_err(|e| format!("persist journal reconciliation: {e}"))?;
         info!(signature = %signature, slot = reconciled.slot,
@@ -1115,120 +1233,213 @@ impl Bot {
     fn poll_pending(&mut self) {
         // Pick up pre-dispatch intents even when a send/response error caused
         // the engine cycle to return before queue_pending could run.
-        let durable = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pending();
+        let durable = self
+            .submission_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending();
         for item in durable.into_iter().filter(|item| !item.reconciled) {
-            if let Some(current) = self.pending.iter_mut().find(|current| current.reference.key() == item.reference.key()) {
+            if let Some(current) = self
+                .pending
+                .iter_mut()
+                .find(|current| current.reference.key() == item.reference.key())
+            {
                 *current = item;
-            } else { self.pending.push(item); }
+            } else {
+                self.pending.push(item);
+            }
         }
-        if self.pending.is_empty() { return; }
+        if self.pending.is_empty() {
+            return;
+        }
         let now = now_ms();
-        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS { return; }
+        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS {
+            return;
+        }
         self.last_pending_poll_ms = now;
         let mut remaining = Vec::with_capacity(self.pending.len());
         let mut polls = 0usize;
         let mut jito_bundle_polls = 0usize;
         for mut pending in std::mem::take(&mut self.pending) {
-            if pending.reconciled { continue; }
+            if pending.reconciled {
+                continue;
+            }
             if pending.outcome != JournalOutcome::AwaitingFinality {
                 match self.reconcile_pending_transaction(&pending) {
                     Ok(true) => continue,
                     Ok(false) => remaining.push(pending),
-                    Err(err) => { warn!(error = %err, "finalized transaction reconciliation deferred; record retained"); remaining.push(pending); }
+                    Err(err) => {
+                        warn!(error = %err, "finalized transaction reconciliation deferred; record retained");
+                        remaining.push(pending);
+                    }
                 }
                 continue;
             }
-            if polls >= MAX_LANDING_POLLS_PER_TICK { remaining.push(pending); continue; }
+            if polls >= MAX_LANDING_POLLS_PER_TICK {
+                remaining.push(pending);
+                continue;
+            }
             polls += 1;
             if pending.transaction_signature.is_none() {
                 if let PendingRef::Signature(signature) = &pending.reference {
                     pending.transaction_signature = Some(signature.clone());
-                    if let Err(err) = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .set_transaction_signature(&pending.reference.key(), signature) {
-                        error!(error = %err, "legacy signature journal migration failed"); remaining.push(pending); continue;
+                    if let Err(err) = self
+                        .submission_journal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .set_transaction_signature(&pending.reference.key(), signature)
+                    {
+                        error!(error = %err, "legacy signature journal migration failed");
+                        remaining.push(pending);
+                        continue;
                     }
                 }
             }
-            let bundle_id_for_poll = pending.bundle_id.clone().or_else(|| match &pending.reference { PendingRef::Bundle(id) => Some(id.clone()), _ => None });
-            if let Some(bundle_id) = bundle_id_for_poll.filter(|_| !pending.bundle_correlation_checked) {
+            let bundle_id_for_poll =
+                pending
+                    .bundle_id
+                    .clone()
+                    .or_else(|| match &pending.reference {
+                        PendingRef::Bundle(id) => Some(id.clone()),
+                        _ => None,
+                    });
+            if let Some(bundle_id) =
+                bundle_id_for_poll.filter(|_| !pending.bundle_correlation_checked)
+            {
                 if jito_bundle_polls < 1 {
                     jito_bundle_polls += 1;
                     match self.landing_source.bundle_signatures(&bundle_id) {
-                    Ok(Some(signatures)) => {
-                        if signatures.len() != 1 {
-                            error!(count = signatures.len(), bundle_id = %bundle_id,
+                        Ok(Some(signatures)) => {
+                            if signatures.len() != 1 {
+                                error!(count = signatures.len(), bundle_id = %bundle_id,
                                 "bundle contains unexpected transaction count; refusing ambiguous PnL attribution");
-                            remaining.push(pending); continue;
+                                remaining.push(pending);
+                                continue;
+                            }
+                            let signature = signatures[0].clone();
+                            if pending
+                                .transaction_signature
+                                .as_deref()
+                                .is_some_and(|expected| expected != signature)
+                            {
+                                error!(bundle_id = %bundle_id, "Jito bundle signature does not match locally signed V1 payload");
+                                remaining.push(pending);
+                                continue;
+                            }
+                            if let Err(err) = self
+                                .submission_journal
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .set_transaction_signature(&pending.reference.key(), &signature)
+                            {
+                                error!(error = %err, "bundle signature correlation persistence failed");
+                                remaining.push(pending);
+                                continue;
+                            }
+                            pending.transaction_signature = Some(signature);
+                            if let Err(err) = self
+                                .submission_journal
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .mark_bundle_correlation_checked(&pending.reference.key())
+                            {
+                                error!(error = %err, "could not persist bundle-correlation completion");
+                                remaining.push(pending);
+                                continue;
+                            }
+                            pending.bundle_correlation_checked = true;
                         }
-                        let signature = signatures[0].clone();
-                        if pending.transaction_signature.as_deref().is_some_and(|expected| expected != signature) {
-                            error!(bundle_id = %bundle_id, "Jito bundle signature does not match locally signed V1 payload");
-                            remaining.push(pending); continue;
+                        Ok(None) => {
+                            // The local signature was extracted from the exact signed wire before dispatch;
+                            // a missing/aged-out Jito status does not block direct finalized-signature polling.
+                            if let Err(err) = self
+                                .submission_journal
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .mark_bundle_correlation_checked(&pending.reference.key())
+                            {
+                                error!(error = %err, "could not persist unavailable bundle-status observation");
+                                remaining.push(pending);
+                                continue;
+                            }
+                            pending.bundle_correlation_checked = true;
                         }
-                        if let Err(err) = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).set_transaction_signature(&pending.reference.key(), &signature) {
-                            error!(error = %err, "bundle signature correlation persistence failed"); remaining.push(pending); continue;
+                        Err(err) => {
+                            warn!(error = %err, "Jito bundle correlation lookup failed; direct signature finality remains authoritative");
+                            if let Err(persist_err) = self
+                                .submission_journal
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .mark_bundle_correlation_checked(&pending.reference.key())
+                            {
+                                error!(error = %persist_err, "could not persist bundle-correlation attempt");
+                                remaining.push(pending);
+                                continue;
+                            }
+                            pending.bundle_correlation_checked = true;
                         }
-                        pending.transaction_signature = Some(signature);
-                        if let Err(err) = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .mark_bundle_correlation_checked(&pending.reference.key()) {
-                            error!(error = %err, "could not persist bundle-correlation completion"); remaining.push(pending); continue;
-                        }
-                        pending.bundle_correlation_checked = true;
-                    }
-                    Ok(None) => {
-                        // The local signature was extracted from the exact signed wire before dispatch;
-                        // a missing/aged-out Jito status does not block direct finalized-signature polling.
-                        if let Err(err) = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .mark_bundle_correlation_checked(&pending.reference.key()) {
-                            error!(error = %err, "could not persist unavailable bundle-status observation"); remaining.push(pending); continue;
-                        }
-                        pending.bundle_correlation_checked = true;
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "Jito bundle correlation lookup failed; direct signature finality remains authoritative");
-                        if let Err(persist_err) = self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .mark_bundle_correlation_checked(&pending.reference.key()) {
-                            error!(error = %persist_err, "could not persist bundle-correlation attempt"); remaining.push(pending); continue;
-                        }
-                        pending.bundle_correlation_checked = true;
-                    }
                     }
                 }
             }
             let Some(signature) = pending.transaction_signature.as_deref() else {
-                remaining.push(pending); continue;
+                remaining.push(pending);
+                continue;
             };
             match signature_status(&self.landing_source.rpc_url, signature) {
                 Ok(LandingStatus::Landed) => {
                     let key = pending.reference.key();
-                    match self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_outcome(&key, JournalOutcome::FinalizedSuccessAwaitingReconciliation) {
+                    match self
+                        .submission_journal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .mark_outcome(&key, JournalOutcome::FinalizedSuccessAwaitingReconciliation)
+                    {
                         Ok(_) => {
-                            pending.outcome = JournalOutcome::FinalizedSuccessAwaitingReconciliation;
+                            pending.outcome =
+                                JournalOutcome::FinalizedSuccessAwaitingReconciliation;
                             self.landing_tracker.record(pending.fee_lamports, true);
                             Metrics::inc(&self.metrics.landed);
                             match self.reconcile_pending_transaction(&pending) {
-                                Ok(true) => {},
+                                Ok(true) => {}
                                 Ok(false) => remaining.push(pending),
-                                Err(err) => { warn!(error = %err, "landed transaction awaits exact balance reconciliation"); remaining.push(pending); }
+                                Err(err) => {
+                                    warn!(error = %err, "landed transaction awaits exact balance reconciliation");
+                                    remaining.push(pending);
+                                }
                             }
                         }
-                        Err(err) => { error!(error = %err, "could not persist finalized success"); remaining.push(pending); }
+                        Err(err) => {
+                            error!(error = %err, "could not persist finalized success");
+                            remaining.push(pending);
+                        }
                     }
                 }
                 Ok(LandingStatus::Failed) => {
                     let key = pending.reference.key();
-                    match self.submission_journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).mark_outcome(&key, JournalOutcome::FinalizedFailureAwaitingReconciliation) {
+                    match self
+                        .submission_journal
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .mark_outcome(&key, JournalOutcome::FinalizedFailureAwaitingReconciliation)
+                    {
                         Ok(_) => {
-                            pending.outcome = JournalOutcome::FinalizedFailureAwaitingReconciliation;
+                            pending.outcome =
+                                JournalOutcome::FinalizedFailureAwaitingReconciliation;
                             self.landing_tracker.record(pending.fee_lamports, false);
                             Metrics::inc(&self.metrics.failed);
                             match self.reconcile_pending_transaction(&pending) {
-                                Ok(true) => {},
+                                Ok(true) => {}
                                 Ok(false) => remaining.push(pending),
-                                Err(err) => { warn!(error = %err, "failed transaction awaits exact fee reconciliation"); remaining.push(pending); }
+                                Err(err) => {
+                                    warn!(error = %err, "failed transaction awaits exact fee reconciliation");
+                                    remaining.push(pending);
+                                }
                             }
                         }
-                        Err(err) => { error!(error = %err, "could not persist finalized failure"); remaining.push(pending); }
+                        Err(err) => {
+                            error!(error = %err, "could not persist finalized failure");
+                            remaining.push(pending);
+                        }
                     }
                 }
                 Ok(LandingStatus::Pending) | Ok(LandingStatus::NotFound) => {
@@ -1238,7 +1449,10 @@ impl Bot {
                     }
                     remaining.push(pending);
                 }
-                Err(err) => { warn!(error = %err, "signature finality poll failed"); remaining.push(pending); }
+                Err(err) => {
+                    warn!(error = %err, "signature finality poll failed");
+                    remaining.push(pending);
+                }
             }
         }
         self.pending = remaining;
@@ -1426,18 +1640,31 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
             reconciled: false,
             realized_pnl_lamports: None,
         };
-        let inserted = self.journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(intent).map_err(ArbError::Executor)?;
-        if !inserted { return Err(ArbError::Executor("transaction signature already exists in durable journal; refusing duplicate dispatch".into())); }
+        let inserted = self
+            .journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(intent)
+            .map_err(ArbError::Executor)?;
+        if !inserted {
+            return Err(ArbError::Executor("transaction signature already exists in durable journal; refusing duplicate dispatch".into()));
+        }
         self.risk_ledger.record_trade(now_ms());
         Ok(())
     }
 
     fn after_bundle_dispatch(&self, signature: &str, bundle_id: &str) -> ArbResult<()> {
-        let updated = self.journal.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let updated = self
+            .journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_bundle_id(&format!("sig:{signature}"), bundle_id)
             .map_err(ArbError::Executor)?;
-        if !updated { return Err(ArbError::Executor("pre-dispatch intent missing while persisting Jito bundle id".into())); }
+        if !updated {
+            return Err(ArbError::Executor(
+                "pre-dispatch intent missing while persisting Jito bundle id".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1450,15 +1677,36 @@ struct RpcLandingStatusSource {
 
 impl RpcLandingStatusSource {
     fn bundle_signatures(&self, bundle_id: &str) -> ArbResult<Option<Vec<String>>> {
-        let url = self.bundle_engine_url.as_deref().ok_or_else(|| ArbError::Executor("Jito bundle status endpoint is not configured".into()))?;
+        let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
+            ArbError::Executor("Jito bundle status endpoint is not configured".into())
+        })?;
         let result = rpc_call(url, "getBundleStatuses", json!([[bundle_id]]))?;
-        let Some(entry) = result.get("value").and_then(Value::as_array).and_then(|items| items.first()) else { return Ok(None); };
-        if entry.is_null() || entry.get("err").is_some_and(|err| !err.is_null()) { return Ok(None); }
-        let Some(items) = entry.get("transactions").and_then(Value::as_array) else { return Ok(None); };
-        let signatures = items.iter().map(|item| item.as_str().map(str::to_owned)
-            .ok_or_else(|| ArbError::Executor("Jito returned a non-string bundle transaction signature".into())))
+        let Some(entry) = result
+            .get("value")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+        else {
+            return Ok(None);
+        };
+        if entry.is_null() || entry.get("err").is_some_and(|err| !err.is_null()) {
+            return Ok(None);
+        }
+        let Some(items) = entry.get("transactions").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let signatures = items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    ArbError::Executor(
+                        "Jito returned a non-string bundle transaction signature".into(),
+                    )
+                })
+            })
             .collect::<ArbResult<Vec<_>>>()?;
-        if signatures.is_empty() { return Ok(None); }
+        if signatures.is_empty() {
+            return Ok(None);
+        }
         Ok(Some(signatures))
     }
 }
@@ -1491,7 +1739,6 @@ fn signature_status(rpc_url: &str, signature: &str) -> ArbResult<LandingStatus> 
         _ => Ok(LandingStatus::Pending),
     }
 }
-
 
 /// Serves the Prometheus text exposition on `bind`. The endpoint is intended
 /// for an internal interface; bind it to loopback unless the network is
@@ -1753,8 +2000,11 @@ impl Submitter for KeypairSubmitter {
                 { "encoding": "base64", "skipPreflight": true }
             ]),
         )?;
-        result.as_str()
-            .ok_or_else(|| ArbError::Executor("sendTransaction: result is not a signature string".to_string()))?
+        result
+            .as_str()
+            .ok_or_else(|| {
+                ArbError::Executor("sendTransaction: result is not a signature string".to_string())
+            })?
             .parse::<Signature>()
             .map_err(|e| ArbError::Executor(format!("sendTransaction: bad signature: {e}")))
     }
