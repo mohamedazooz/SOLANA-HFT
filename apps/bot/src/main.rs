@@ -2179,7 +2179,7 @@ mod dex_registry_tests {
     };
     use solana_pubkey::Pubkey;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     fn pool_snapshot(pool: Pubkey, owner: Pubkey) -> (Pubkey, AccountSnapshot) {
         (

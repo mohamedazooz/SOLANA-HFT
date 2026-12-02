@@ -21,7 +21,6 @@ use arb_tx::{
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
-use base64::Engine as _;
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -545,6 +544,7 @@ mod tests {
     use crate::{BlockhashSource, SimulationReport, Simulator, Submitter};
     use arb_strategy::risk::KillSwitch;
     use arb_types::Slot;
+    use base64::Engine as _;
     use commons::dlmm::accounts::{BinArray, LbPair};
     use commons::BinArrayExtension;
     use klend_interface::state::{Reserve, SplDiscriminate};
