@@ -789,11 +789,7 @@ fn optimizer_respects_each_pool_depth_without_linearizing_leg_b_into_a_hard_cap(
     // cap with only leg A's marginal rate: that can be wrong after price impact.
     // Instead BAMOS proposes boundary candidates and evaluate_loop performs
     // exact protocol quotes on both legs; infeasible B-side sizes are rejected.
-    let f = build_fixture_with_reserve(
-        1u128 << 63,
-        Some(None),
-        10 * BIN_LIQUIDITY,
-    );
+    let f = build_fixture_with_reserve(1u128 << 63, Some(None), 10 * BIN_LIQUIDITY);
     let report = optimize_loan_amount(
         &loop_of(&f),
         &f.flash,
@@ -815,7 +811,10 @@ fn optimizer_respects_each_pool_depth_without_linearizing_leg_b_into_a_hard_cap(
     assert!(report.plan.net_profit_raw > 0);
     assert!(report.plan.loan_amount <= BIN_LIQUIDITY);
     assert!(report.plan.leg_a.amount_out <= BIN_LIQUIDITY / 2);
-    assert_eq!(report.plan.leg_a.amount_out, report.plan.leg_b.consumed_input);
+    assert_eq!(
+        report.plan.leg_a.amount_out,
+        report.plan.leg_b.consumed_input
+    );
     assert!(report.plan.loan_amount <= BIN_LIQUIDITY / 2);
 }
 

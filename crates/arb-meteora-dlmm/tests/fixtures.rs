@@ -196,7 +196,6 @@ fn build_fixture_with_bin_price(with_transfer_hook: bool, bin_price: u128) -> Fi
     }
 }
 
-
 fn view_with_replacement(f: &Fixture, replacement: AccountSnapshot) -> SnapshotView {
     let mut entries = f
         .view

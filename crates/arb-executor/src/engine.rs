@@ -7,7 +7,6 @@
 //! the whole pipeline is testable offline against fixtures.
 
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
-use base64::Engine as _;
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
@@ -22,6 +21,7 @@ use arb_tx::{
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
+use base64::Engine as _;
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -623,7 +623,9 @@ mod tests {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
-            for chunk in wire[start..].chunks_exact_mut(64) { chunk.copy_from_slice(&[9u8; 64]); }
+            for chunk in wire[start..].chunks_exact_mut(64) {
+                chunk.copy_from_slice(&[9u8; 64]);
+            }
             Ok(base64::engine::general_purpose::STANDARD.encode(wire))
         }
         fn submit(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<Signature> {

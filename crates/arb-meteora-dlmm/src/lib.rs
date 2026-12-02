@@ -15,7 +15,7 @@
 use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    DexAdapter, DepthBoundary, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
@@ -27,9 +27,8 @@ use commons::dlmm::types::RemainingAccountsInfo;
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
     derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
-    get_bin_array_pubkeys_for_swap,
-    get_price_from_id, pod_read_unaligned_skip_disc, quote_exact_in, BinArrayExtension,
-    LbPairExtension, MAX_BIN_PER_ARRAY,
+    get_bin_array_pubkeys_for_swap, get_price_from_id, pod_read_unaligned_skip_disc,
+    quote_exact_in, BinArrayExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
 };
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -314,7 +313,10 @@ impl MeteoraDlmmAdapter {
                     decoded.index
                 )));
             }
-            if bin_arrays.values().any(|existing: &BinArray| existing.index == decoded.index) {
+            if bin_arrays
+                .values()
+                .any(|existing: &BinArray| existing.index == decoded.index)
+            {
                 return Err(ArbError::Protocol(format!(
                     "duplicate BinArray index {} for pool {pool}",
                     decoded.index
@@ -454,7 +456,11 @@ impl MeteoraDlmmAdapter {
             } else {
                 bin.price
             };
-            let out_amount = if swap_for_y.0 { bin.amount_y } else { bin.amount_x };
+            let out_amount = if swap_for_y.0 {
+                bin.amount_y
+            } else {
+                bin.amount_x
+            };
             if out_amount > 0 && price > 0 {
                 let (marginal_rate, input_for_bin) =
                     bin_rate_and_input(swap_for_y.0, out_amount, price)?;
@@ -470,7 +476,6 @@ impl MeteoraDlmmAdapter {
         }
         (!boundaries.is_empty()).then_some(boundaries)
     }
-
 }
 
 struct QuoteState {
