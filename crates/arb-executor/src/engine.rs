@@ -514,11 +514,10 @@ impl Engine {
         if matches!(
             &outcome,
             ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
-        ) {
-            if self.executor.submission_intent_sink.is_none() {
-                if let Some(ledger) = &self.risk_ledger {
-                    ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
-                }
+        ) && self.executor.submission_intent_sink.is_none()
+        {
+            if let Some(ledger) = &self.risk_ledger {
+                ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
             }
         }
 
