@@ -135,7 +135,7 @@ impl SubmissionJournal {
         } else {
             JournalState::default()
         };
-        let mut journal = Self { path, state };
+        let journal = Self { path, state };
         // Persist schema migration before accepting any new submission.
         if journal.path.exists() {
             let bytes = fs::read(&journal.path)

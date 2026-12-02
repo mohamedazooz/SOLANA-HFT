@@ -786,7 +786,17 @@ mod tests {
     impl BundleDispatcher for MockDispatcher {
         fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            assert_eq!(tx_b64, "signed-wire", "dispatcher receives the signed wire");
+            let wire = BASE64
+                .decode(tx_b64)
+                .expect("dispatcher receives valid base64 signed wire");
+            assert!(
+                wire.starts_with(&[0x81]),
+                "dispatcher receives a v1 wire payload"
+            );
+            assert!(
+                wire.ends_with(&[7u8; 64]),
+                "dispatcher receives the signed signature tail"
+            );
             Ok("bundle-abc".to_string())
         }
     }
