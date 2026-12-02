@@ -31,7 +31,7 @@ The following behaviors were corrected and are locked by regression tests:
   `rate_a * rate_b = 1` is asserted across prices above/below 1.
 - **DAMM v2 pool mechanism** (`mechanism`): classified from decoded
   `collect_fee_mode` — compounding pools are `ConstantProduct`, all other modes
-  are `ConcentratedTick` (never `ConstantProduct`), so the optimizer cannot apply
+  are `ConcentratedRange` (never `ConstantProduct`), so the optimizer cannot apply
   the CPMM closed form to a concentrated pool.
 - **DAMM v2 RateLimiter fee mode**: rejected explicitly (the dynamic rate limiter
   depends on historical volume + the current instruction sysvar, which is not

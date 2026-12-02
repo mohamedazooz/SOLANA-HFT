@@ -177,10 +177,16 @@ pub enum PoolMechanism {
     /// Adapter does not declare a mechanism (default).
     #[default]
     Unknown,
-    /// Constant-product reserves (`x * y = k`), e.g. Raydium CPMM.
+    /// Constant-product reserves (`x * y = k`), e.g. Raydium CPMM or
+    /// Meteora DAMM v2 in compounding mode. This describes curve shape only;
+    /// fee semantics remain protocol-adapter-specific.
     ConstantProduct,
-    /// Concentrated-liquidity tick ladder, e.g. Raydium CLMM.
+    /// Tick-indexed concentrated liquidity with initialized tick crossings,
+    /// e.g. Raydium CLMM. Not interchangeable with a single bounded range.
     ConcentratedTick,
+    /// A single concentrated price range bounded by sqrt_min/sqrt_max,
+    /// e.g. Meteora DAMM v2 non-compounding modes. No tick-array traversal.
+    ConcentratedRange,
     /// Discrete-bin liquidity book with fixed price per bin, e.g. Meteora DLMM.
     SingleBinLadder,
 }
@@ -193,9 +199,11 @@ pub enum PoolMechanism {
 /// Profiles are advisory hints: `None` (unknown) must never block evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolDepth {
-    /// Total input-side liquidity walkable within the view's working set
-    /// (raw input-mint units). An upper bound on what a swap in this view
-    /// can consume.
+    /// Input-side depth hint in raw input-mint units. For finite mechanisms
+    /// (DLMM bins, CLMM tick working set, DAMM v2 range) this is the hydrated
+    /// finite boundary; for ConstantProduct it is only a reserve reference
+    /// scale and MUST NOT be treated as a maximum input. Interpret by
+    /// `DexAdapter::mechanism`.
     pub absorbable_input: u128,
     /// Marginal output-per-input rate at the active price point, as an exact
     /// `num / den` fraction of raw units (`0/0` means unknown).

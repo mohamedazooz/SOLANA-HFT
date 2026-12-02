@@ -560,7 +560,6 @@ name = "arb-raydium"
 version = "0.1.0"
 dependencies = [
  "arb-errors",
- "arb-math",
  "arb-protocol-interface",
  "arb-types",
  "solana-instruction 2.3.3",
