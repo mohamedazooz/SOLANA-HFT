@@ -26,7 +26,8 @@ use spl_token_2022::state::Mint;
 
 use crate::{
     decode_mint, read_pubkey, read_u64, require_discriminator, token_account_amount, transfer_fee,
-    CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
+    CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
+    CPMM_SWAP_BASE_INPUT_IX,
 };
 
 /// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
@@ -161,6 +162,10 @@ impl CpmmAmmConfig {
                 got: data.len(),
             }));
         }
+        // AmmConfig is an Anchor account; validate its account discriminator
+        // before interpreting offsets. The discriminator is shared with the
+        // CLMM AmmConfig because both accounts use the same Anchor account name.
+        require_discriminator(data, CLMM_AMM_CONFIG_DISC)?;
         Ok(Self {
             trade_fee_rate: read_u64(data, config_layout::TRADE_FEE_RATE)?,
             protocol_fee_rate: read_u64(data, config_layout::PROTOCOL_FEE_RATE)?,
@@ -782,6 +787,29 @@ pub(crate) fn isqrt_u128(n: u128) -> Option<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amm_config_decoder_checks_anchor_discriminator() {
+        let mut data = vec![0u8; 8 + 116];
+        data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+        data[config_layout::TRADE_FEE_RATE..config_layout::TRADE_FEE_RATE + 8]
+            .copy_from_slice(&10_000u64.to_le_bytes());
+        data[config_layout::PROTOCOL_FEE_RATE..config_layout::PROTOCOL_FEE_RATE + 8]
+            .copy_from_slice(&500_000u64.to_le_bytes());
+        data[config_layout::FUND_FEE_RATE..config_layout::FUND_FEE_RATE + 8]
+            .copy_from_slice(&100_000u64.to_le_bytes());
+        data[config_layout::CREATOR_FEE_RATE..config_layout::CREATOR_FEE_RATE + 8]
+            .copy_from_slice(&2_500u64.to_le_bytes());
+
+        let decoded = CpmmAmmConfig::decode(&data).expect("valid AmmConfig");
+        assert_eq!(decoded.trade_fee_rate, 10_000);
+        assert_eq!(decoded.protocol_fee_rate, 500_000);
+        assert_eq!(decoded.fund_fee_rate, 100_000);
+        assert_eq!(decoded.creator_fee_rate, 2_500);
+
+        data[0] ^= 0xff;
+        assert!(CpmmAmmConfig::decode(&data).is_err());
+    }
 
     #[test]
     fn fees_match_program_rounding() {

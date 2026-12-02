@@ -16,7 +16,7 @@ use crate::{derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan, ExternalCosts
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth, PoolMechanism};
 use arb_types::SnapshotView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// BPS granularity of a discrete price step (`step multiplier = 1 + bps/10_000`).
 const STEP_BPS_SCALE: u128 = 10_000;
@@ -56,13 +56,17 @@ pub struct SizingReport {
 }
 
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SizingHint {
-    /// Loan amounts above this are rejected outright by the pool depth
-    /// within the view (absorbable input of the binding leg).
+    /// Tighter of the two legs' finite depth bounds (loan-size units). A CPMM
+    /// reserve scale is not a hard cap, so a discrete-ladder leg supplies the
+    /// binding bound.
     depth_cap: u128,
     /// Linearized equalization estimate of the optimal size.
     analytic_estimate: Option<u64>,
+    /// Loan-size candidates at discrete boundaries of either pool leg.
+    boundary_candidates: Vec<u64>,
+    segment_analytic_candidates: Vec<u64>,
 }
 
 /// Search the loan-size domain and return the best feasible plan.
@@ -107,10 +111,9 @@ pub fn optimize_loan_amount(
     };
     let head_hi = depth_capped_max.unwrap_or(hi);
 
-    let mut candidates = if head_hi < hi {
+    let global_candidates = if head_hi < hi {
         // Concentrate ~3/4 of the budget on the depth-sustainable region;
-        // keep a tail probing the caller's original domain so a wrong or
-        // stale depth profile can never remove sizes from the search.
+        // retain a tail over the caller's original domain as a stale-depth guard.
         let head_budget = (max_candidates * 3 / 4).max(2);
         let mut set = generate_candidates(lo, head_hi, head_budget);
         let tail_budget = max_candidates
@@ -122,16 +125,20 @@ pub fn optimize_loan_amount(
     } else {
         generate_candidates(lo, hi, max_candidates)
     };
-    if let Some(estimate) = hint.and_then(|h| h.analytic_estimate) {
-        for scaled in [estimate / 2, estimate, estimate.saturating_mul(2)] {
-            if scaled >= lo && scaled <= hi {
-                candidates.push(scaled);
-            }
-        }
-    }
-    candidates.sort_unstable();
-    candidates.dedup();
-    let total_candidates = candidates.len();
+
+    let (candidates, total_candidates) = prioritize_candidates(
+        lo,
+        hi,
+        max_candidates,
+        hint.as_ref().and_then(|h| h.analytic_estimate),
+        hint.as_ref()
+            .map(|h| h.segment_analytic_candidates.as_slice())
+            .unwrap_or(&[]),
+        hint.as_ref()
+            .map(|h| h.boundary_candidates.as_slice())
+            .unwrap_or(&[]),
+        &global_candidates,
+    );
 
     let mut memo: HashMap<u64, Option<i128>> = HashMap::new();
     let mut best_amount: Option<u64> = None;
@@ -185,38 +192,40 @@ pub fn optimize_loan_amount(
         )?;
     }
 
-    if budget > 0 {
-        if let Some(current) = best_amount {
-            let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
-            let mut improved_locally = true;
-            while budget > 0 && step >= 1 && improved_locally {
-                improved_locally = false;
-                let upsides = [
-                    current.saturating_sub(step).max(bounds.min_loan_amount),
-                    current.saturating_add(step).min(bounds.max_loan_amount),
-                ];
-                for candidate in upsides {
-                    if budget == 0 {
-                        break;
-                    }
-                    let before = best_net;
-                    probe(
-                        candidate,
-                        &mut memo,
-                        &mut best_amount,
-                        &mut best_net,
-                        &mut infeasible,
-                        &mut evaluated,
-                        &mut budget,
-                    )?;
-                    if best_net > before {
-                        improved_locally = true;
-                        break;
-                    }
+    if budget > 0 && best_amount.is_some() {
+        let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
+        let mut improved_locally = true;
+        while budget > 0 && step >= 1 && improved_locally {
+            improved_locally = false;
+            // Re-read the best point each iteration. The previous version
+            // captured the initial best amount and kept probing around it
+            // even after a better point had been found.
+            let current = best_amount.expect("checked above");
+            let upsides = [
+                current.saturating_sub(step).max(bounds.min_loan_amount),
+                current.saturating_add(step).min(bounds.max_loan_amount),
+            ];
+            for candidate in upsides {
+                if budget == 0 {
+                    break;
                 }
-                if !improved_locally {
-                    step /= 2;
+                let before = best_net;
+                probe(
+                    candidate,
+                    &mut memo,
+                    &mut best_amount,
+                    &mut best_net,
+                    &mut infeasible,
+                    &mut evaluated,
+                    &mut budget,
+                )?;
+                if best_net > before {
+                    improved_locally = true;
+                    break;
                 }
+            }
+            if !improved_locally {
+                step /= 2;
             }
         }
     }
@@ -241,12 +250,263 @@ pub fn optimize_loan_amount(
     })
 }
 
+/// Append a value once, preserving insertion priority.
+fn push_unique(values: &mut Vec<u64>, seen: &mut HashSet<u64>, value: u64) {
+    if seen.insert(value) {
+        values.push(value);
+    }
+}
+
+/// Add the exact discrete boundary and its immediate integer neighbors.
+fn push_boundary_neighborhood(values: &mut Vec<u64>, seen: &mut HashSet<u64>, boundary: u64) {
+    if boundary > 0 {
+        push_unique(values, seen, boundary - 1);
+    }
+    push_unique(values, seen, boundary);
+    if boundary < u64::MAX {
+        push_unique(values, seen, boundary + 1);
+    }
+}
+
+/// Order candidates so endpoints and analytical/boundary hints receive a
+/// deterministic share of the evaluation budget before the global grid.
+fn prioritize_candidates(
+    lo: u64,
+    hi: u64,
+    budget: usize,
+    analytic: Option<u64>,
+    segment_analytic: &[u64],
+    boundaries: &[u64],
+    global: &[u64],
+) -> (Vec<u64>, usize) {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    push_unique(&mut ordered, &mut seen, lo);
+    push_unique(&mut ordered, &mut seen, hi);
+
+    if let Some(estimate) = analytic {
+        for amount in [
+            estimate,
+            estimate.saturating_sub(1),
+            estimate.saturating_add(1),
+            estimate / 2,
+            estimate.saturating_mul(2),
+        ] {
+            if amount >= lo && amount <= hi {
+                push_unique(&mut ordered, &mut seen, amount);
+            }
+        }
+    }
+
+    let valid_segment_analytic: Vec<u64> = segment_analytic
+        .iter()
+        .copied()
+        .filter(|amount| *amount >= lo && *amount <= hi)
+        .collect();
+    let segment_budget = (budget / 3).max(1);
+    if valid_segment_analytic.len() <= segment_budget {
+        for amount in valid_segment_analytic {
+            push_unique(&mut ordered, &mut seen, amount);
+        }
+    } else {
+        for i in 0..segment_budget {
+            let index = i * valid_segment_analytic.len() / segment_budget;
+            push_unique(&mut ordered, &mut seen, valid_segment_analytic[index]);
+        }
+    }
+
+    let valid_boundaries: Vec<u64> = boundaries
+        .iter()
+        .copied()
+        .filter(|amount| *amount >= lo && *amount <= hi)
+        .collect();
+    let boundary_budget = (budget / 3).max(1);
+    if valid_boundaries.len() <= boundary_budget {
+        for amount in valid_boundaries {
+            push_unique(&mut ordered, &mut seen, amount);
+        }
+    } else {
+        for i in 0..boundary_budget {
+            let index = i * valid_boundaries.len() / boundary_budget;
+            push_unique(&mut ordered, &mut seen, valid_boundaries[index]);
+        }
+    }
+    for &amount in global {
+        push_unique(&mut ordered, &mut seen, amount);
+    }
+
+    let total = ordered.len();
+    ordered.truncate(budget);
+    (ordered, total)
+}
+
+/// Add an interior probe between adjacent cumulative segment boundaries.
+fn push_segment_midpoint(values: &mut Vec<u64>, lower: u64, upper: u64) {
+    if upper > lower.saturating_add(1) {
+        values.push(lower + (upper - lower) / 2);
+    }
+}
+
+/// Map a cumulative output amount on leg A back to an input amount.
+/// For CPMM this inverts `out = reserve_out * input / (reserve_in + input)`.
+/// The fee-free curve is an advisory sizing model; exact quotes validate it.
+fn estimate_input_for_output(
+    mechanism: PoolMechanism,
+    depth: &PoolDepth,
+    output_amount: u128,
+) -> Option<u128> {
+    let (rate_num, rate_den) = depth.rate()?;
+    if mechanism == PoolMechanism::ConstantProduct {
+        let reserve_in = depth.absorbable_input;
+        let reserve_out = arb_math::mul_div_floor(reserve_in, rate_num, rate_den).ok()?;
+        if output_amount == 0 || output_amount >= reserve_out {
+            return None;
+        }
+        let remaining = reserve_out.checked_sub(output_amount)?;
+        return arb_math::mul_div_ceil(reserve_in, output_amount, remaining).ok();
+    }
+    arb_math::mul_div_ceil(output_amount, rate_den, rate_num).ok()
+}
+
+/// Compute a closed-form optimum inside each hydrated DLMM bin segment when
+/// leg A is CPMM. The CPMM state is advanced to the preceding cumulative
+/// boundary, then the existing single-bin model is applied to the residual
+/// reserves and this segment's own rate/capacity. This is an advisory seed:
+/// protocol fees, Token-2022 fees and integer quote rounding are rechecked by
+/// `evaluate_loop` for every resulting loan size.
+fn build_segment_analytic_candidates(
+    loop_def: &ArbLoop,
+    dex: &dyn DexAdapter,
+    flash_source: &dyn FlashLoanSource,
+    view: &SnapshotView,
+    depth_a: &PoolDepth,
+    boundaries: &[arb_protocol_interface::DepthBoundary],
+) -> Vec<u64> {
+    if dex.mechanism(&loop_def.pool_a, view) != PoolMechanism::ConstantProduct
+        || dex.mechanism(&loop_def.pool_b, view) != PoolMechanism::SingleBinLadder
+    {
+        return Vec::new();
+    }
+    let Some((fee_num, fee_den)) = flash_source.flash_fee_fraction(&loop_def.flash_reserve, view)
+    else {
+        return Vec::new();
+    };
+    let Some(flash_fee) = Fraction::new(u128::from(fee_num), u128::from(fee_den)) else {
+        return Vec::new();
+    };
+    let Some((rate_a_num, rate_a_den)) = depth_a.rate() else {
+        return Vec::new();
+    };
+    let reserve_in = depth_a.absorbable_input;
+    let Some(reserve_out) = arb_math::mul_div_floor(reserve_in, rate_a_num, rate_a_den).ok() else {
+        return Vec::new();
+    };
+    if reserve_in == 0 || reserve_out == 0 {
+        return Vec::new();
+    }
+
+    let mut candidates = Vec::new();
+    let mut previous_mid_input = 0u128;
+    for boundary in boundaries {
+        // Refuse malformed/non-cumulative profiles instead of applying a
+        // segment model to inconsistent liquidity topology.
+        if previous_mid_input.checked_add(boundary.segment_input) != Some(boundary.cumulative_input)
+        {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        }
+        let lower_input = if previous_mid_input == 0 {
+            Some(0)
+        } else {
+            // Floor keeps the starting point on or just before the prior
+            // output boundary; the exact quote resolves the integer edge.
+            let remaining = reserve_out.checked_sub(previous_mid_input);
+            remaining.and_then(|remaining| {
+                arb_math::mul_div_floor(reserve_in, previous_mid_input, remaining).ok()
+            })
+        };
+        let Some(lower_input) = lower_input else {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        };
+        let Some(current_input_reserve) = reserve_in.checked_add(lower_input) else {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        };
+        let Some(output_before) =
+            arb_math::mul_div_floor(reserve_out, lower_input, current_input_reserve).ok()
+        else {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        };
+        let Some(current_output_reserve) = reserve_out.checked_sub(output_before) else {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        };
+        if boundary.marginal_rate.0 == 0 || boundary.marginal_rate.1 == 0 {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        }
+        // A raw-token exchange rate may legitimately exceed one when mint
+        // decimals differ; do not use Fraction::new's fee-fraction bound here.
+        let bin_rate = Fraction {
+            num: boundary.marginal_rate.0,
+            den: boundary.marginal_rate.1,
+        };
+        if boundary.segment_output == 0 {
+            previous_mid_input = boundary.cumulative_input;
+            continue;
+        }
+
+        let model = SingleBinModel {
+            amm: AmmLeg {
+                reserve_in: current_input_reserve,
+                reserve_out: current_output_reserve,
+                fee: Fraction::ZERO,
+            },
+            bin: SingleBinLeg {
+                rate: bin_rate,
+                bin_out: boundary.segment_output,
+                fee: Fraction::ZERO,
+            },
+            flash_fee,
+        };
+        if let Some(sizing) = optimal_single_bin_borrow(&model) {
+            if let Some(total_input) = lower_input.checked_add(sizing.optimal_final) {
+                if let Ok(amount) = u64::try_from(total_input) {
+                    candidates.push(amount);
+                    if amount > 0 {
+                        candidates.push(amount - 1);
+                    }
+                    if amount < u64::MAX {
+                        candidates.push(amount + 1);
+                    }
+                }
+            }
+        }
+        previous_mid_input = boundary.cumulative_input;
+    }
+    candidates
+}
+
+/// Compute a finite sizing cap only from mechanisms with finite hydrated
+/// liquidity. CPMM `absorbable_input` is a reserve scale, not a hard cap.
+fn depth_cap_for_mechanisms(mechanism_a: PoolMechanism, depth_a: &PoolDepth) -> u128 {
+    match mechanism_a {
+        PoolMechanism::SingleBinLadder | PoolMechanism::ConcentratedTick => {
+            depth_a.absorbable_input
+        }
+        // CPMM is asymptotic; the reserve-in reference amount is not a cap.
+        // Unknown mechanisms also do not provide a proven finite upper bound.
+        PoolMechanism::Unknown | PoolMechanism::ConstantProduct => u128::MAX,
+    }
+}
+
 /// Derive liquidity-aware sizing hints from the two legs' depth profiles.
 ///
-/// - `depth_cap`: the binding leg's absorbable input. Leg A absorbs directly
-///   in loan-mint units; leg B absorbs in mid-mint units, converted to loan
-///   units with leg A's marginal rate, which upper-bounds leg A's realized
-///   conversion (the marginal rate degrades as the swap walks the ladder).
+/// - `depth_cap`: the tighter of the two legs' finite depth bounds. A CPMM
+///   reserve scale is not a hard cap, so a discrete-ladder leg supplies the
+///   binding bound; a loan size above it cannot be absorbed pool-side.
 /// - `analytic_estimate`: the loan amount the analytic model puts at the
 ///   optimum. Preferred form: the closed-form AMM-times-single-bin optimum
 ///   `Delta*_final` of docs/11, applicable when leg A is a constant-product
@@ -283,19 +543,72 @@ fn depth_sizing_hint(
         return None;
     }
 
-    let mut depth_cap = depth_a.absorbable_input;
-    if let Some((rate_num, rate_den)) = depth_a.rate() {
-        // loan \u00d7 rate \u2264 depth_b  \u21d2  loan \u2264 depth_b \u00d7 rate_den / rate_num.
-        let cap_b = arb_math::mul_div_floor(depth_b.absorbable_input, rate_den, rate_num).ok()?;
-        depth_cap = depth_cap.min(cap_b);
+    // Depth cap is the tighter of the two legs' finite working-set caps. A
+    // CPMM reserve scale is not a hard cap (depth_cap_for_mechanisms returns
+    // u128::MAX for it), so a discrete-ladder leg (A or B) supplies the
+    // binding bound: the loop can only size a loan that both legs can absorb.
+    let depth_cap_a = depth_cap_for_mechanisms(dex.mechanism(&loop_def.pool_a, view), &depth_a);
+    let depth_cap_b = depth_cap_for_mechanisms(dex.mechanism(&loop_def.pool_b, view), &depth_b);
+    let depth_cap = depth_cap_a.min(depth_cap_b);
+
+    let mut boundary_candidates = Vec::new();
+    let mut seen = HashSet::new();
+    // Leg A boundaries are already denominated in loan-mint raw units.
+    if let Some(boundaries) = dex.depth_boundaries(&loop_def.pool_a, view, dir_a.swap_for_y) {
+        let mut previous = 0u64;
+        for boundary in boundaries {
+            if let Ok(amount) = u64::try_from(boundary.cumulative_input) {
+                push_boundary_neighborhood(&mut boundary_candidates, &mut seen, amount);
+                push_segment_midpoint(&mut boundary_candidates, previous, amount);
+                previous = amount;
+            }
+        }
     }
+    // Leg B boundaries are in mid-mint raw units. For a CPMM first leg,
+    // invert its constant-product curve to map each mid-token boundary back
+    // into loan-token input. Other mechanisms use a conservative linearized
+    // mapping. Every mapped point is only a candidate; evaluate_loop re-quotes.
+    let leg_b_boundaries = dex.depth_boundaries(&loop_def.pool_b, view, dir_b.swap_for_y);
+    if let Some(boundaries) = leg_b_boundaries.as_ref() {
+        let mut previous = 0u64;
+        for boundary in boundaries {
+            if let Some(amount) = estimate_input_for_output(
+                dex.mechanism(&loop_def.pool_a, view),
+                &depth_a,
+                boundary.cumulative_input,
+            ) {
+                if let Ok(amount) = u64::try_from(amount) {
+                    push_boundary_neighborhood(&mut boundary_candidates, &mut seen, amount);
+                    push_segment_midpoint(&mut boundary_candidates, previous, amount);
+                    previous = amount;
+                }
+            }
+        }
+    }
+    boundary_candidates.sort_unstable();
+    boundary_candidates.dedup();
 
     let analytic_estimate =
         closed_form_single_bin_estimate(loop_def, dex, flash_source, view, &depth_a, &depth_b)
             .or_else(|| equalization_estimate(&depth_a, &depth_b));
+    let segment_analytic_candidates =
+        leg_b_boundaries
+            .as_ref()
+            .map_or_else(Vec::new, |boundaries| {
+                build_segment_analytic_candidates(
+                    loop_def,
+                    dex,
+                    flash_source,
+                    view,
+                    &depth_a,
+                    boundaries,
+                )
+            });
     Some(SizingHint {
         depth_cap,
         analytic_estimate,
+        boundary_candidates,
+        segment_analytic_candidates,
     })
 }
 
@@ -336,10 +649,9 @@ fn closed_form_single_bin_estimate(
     if bin_out == 0 {
         return None;
     }
-    let flash_fee = flash_source
-        .flash_fee_fraction(&loop_def.flash_reserve, view)
-        .and_then(|(num, den)| Fraction::new(u128::from(num), u128::from(den)))
-        .unwrap_or(Fraction::ZERO);
+    let (flash_fee_num, flash_fee_den) =
+        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view)?;
+    let flash_fee = Fraction::new(u128::from(flash_fee_num), u128::from(flash_fee_den))?;
 
     let model = SingleBinModel {
         amm: AmmLeg {
@@ -459,6 +771,7 @@ fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn candidates_cover_endpoints_and_dedup() {
@@ -487,6 +800,66 @@ mod tests {
         assert_eq!(generate_candidates(7, 7, 1), vec![7]);
     }
 
+    #[test]
+    fn boundary_candidates_include_both_sides_and_deduplicate() {
+        let mut values = Vec::new();
+        let mut seen = HashSet::new();
+        push_boundary_neighborhood(&mut values, &mut seen, 100);
+        push_boundary_neighborhood(&mut values, &mut seen, 100);
+        assert_eq!(values, vec![99, 100, 101]);
+    }
+
+    #[test]
+    fn cpmm_boundary_mapping_inverts_constant_product_curve() {
+        // Reserves 1,000 input / 2,000 output: output=500 requires input=333.34,
+        // conservatively rounded up to 334 raw units.
+        let d = depth((2, 1), 1_000, 1_000, 25);
+        assert_eq!(
+            estimate_input_for_output(PoolMechanism::ConstantProduct, &d, 500),
+            Some(334)
+        );
+    }
+
+    #[test]
+    fn cpmm_boundary_mapping_rejects_asymptote() {
+        let d = depth((2, 1), 1_000, 1_000, 25);
+        assert_eq!(
+            estimate_input_for_output(PoolMechanism::ConstantProduct, &d, 2_000),
+            None
+        );
+    }
+
+    #[test]
+    fn candidate_priority_keeps_analytic_before_grid_fill() {
+        let global = generate_candidates(1, 1_000, 16);
+        let (values, total) =
+            prioritize_candidates(1, 1_000, 3, Some(777), &[], &[300, 600], &global);
+        assert_eq!(values, vec![1, 1_000, 777]);
+        assert!(total > values.len());
+    }
+
+    #[test]
+    fn segment_analytic_candidates_are_sampled_before_global_grid() {
+        let global = generate_candidates(1, 10_000, 32);
+        let segment = [400, 500, 600, 700, 800, 900];
+        let (values, _) = prioritize_candidates(1, 10_000, 8, None, &segment, &[], &global);
+        assert_eq!(values.first(), Some(&1));
+        assert_eq!(values.get(1), Some(&10_000));
+        assert!(values.contains(&400));
+        assert!(values.contains(&700));
+    }
+
+    #[test]
+    fn candidate_priority_samples_boundaries_without_losing_endpoints() {
+        let global = generate_candidates(1, 10_000, 32);
+        let boundaries: Vec<u64> = (100..=9_900).step_by(100).collect();
+        let (values, _) = prioritize_candidates(1, 10_000, 12, None, &[], &boundaries, &global);
+        assert_eq!(values.first(), Some(&1));
+        assert_eq!(values.get(1), Some(&10_000));
+        assert!(values.len() <= 12);
+        assert!(values.iter().any(|v| *v >= 100 && *v <= 9_900));
+    }
+
     fn depth(rate: (u128, u128), absorbable: u128, first: u64, bps: u16) -> PoolDepth {
         PoolDepth {
             absorbable_input: absorbable,
@@ -494,6 +867,24 @@ mod tests {
             first_step_depth: first,
             step_bps: bps,
         }
+    }
+
+    #[test]
+    fn cpmm_reference_reserve_is_not_a_hard_depth_cap() {
+        let a = depth((2, 1), 1_000, 100, 25);
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::ConstantProduct, &a),
+            u128::MAX
+        );
+    }
+
+    #[test]
+    fn hydrated_discrete_leg_a_provides_a_finite_depth_cap() {
+        let a = depth((2, 1), 1_000, 100, 25);
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a),
+            1_000
+        );
     }
 
     #[test]

@@ -16,7 +16,8 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    AdapterRejection, DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism,
+    ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -571,6 +572,28 @@ impl DexAdapter for RaydiumClmmAdapter {
             first_step_depth: in_one_tick,
             step_bps,
         })
+    }
+
+    /// Expose the first adjacent tick transition as a conservative
+    /// boundary candidate. The exact CLMM swap walker remains authoritative;
+    /// deeper initialized-tick boundaries are not synthesized until the adapter can
+    /// expose each transition with quote-parity guarantees.
+    fn depth_boundaries(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
+        let depth = self.depth_profile(pool, view, swap_for_y)?;
+        let (rate_num, rate_den) = depth.rate()?;
+        let segment_input = u128::from(depth.first_step_depth);
+        let segment_output = arb_math::mul_div_floor(segment_input, rate_num, rate_den).ok()?;
+        (segment_input > 0 && segment_output > 0).then_some(vec![DepthBoundary {
+            cumulative_input: segment_input,
+            segment_input,
+            segment_output,
+            marginal_rate: (rate_num, rate_den),
+        }])
     }
 
     fn build_swap_instruction(

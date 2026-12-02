@@ -4,6 +4,7 @@
 - `AGENTS.md`
 - `Cargo.toml`
 - `README.md`
+- `PHASE-ABC-IMPLEMENTATION-REPORT.md`
 - `docs/00-project-overview-ar.md`
 - `docs/01-architecture.md`
 - `docs/02-workspace-and-crate-ownership.md`
@@ -18,6 +19,7 @@
 - `docs/11-single-bin-flash-loan-sizing.md`
 - `docs/12-cross-dex-opportunity-evaluation.md`
 - `docs/15-execution-best-practices.md`
+- `docs/16-boundary-aware-sizing.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
 - `docs/agents/task-contract-template.md`
