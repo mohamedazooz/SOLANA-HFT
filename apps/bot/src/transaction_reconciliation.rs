@@ -1,0 +1,225 @@
+//! Finalized transaction reconciliation. All monetary values remain integer raw units.
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconciledTransaction {
+    pub signature: String,
+    pub slot: u64,
+    pub block_time_ms: u64,
+    pub loan_token_delta_raw: i128,
+    pub meta_fee_lamports: u64,
+    pub tip_lamports: u64,
+    pub realized_pnl_lamports: i64,
+    pub execution_succeeded: bool,
+}
+
+fn err(message: impl Into<String>) -> String { message.into() }
+fn parse_u64(v: &Value, field: &str) -> Result<u64, String> {
+    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| err(format!("missing/invalid {field}")))
+}
+fn account_key(v: &Value) -> Option<&str> {
+    v.as_str().or_else(|| v.get("pubkey").and_then(Value::as_str))
+}
+fn token_amount(list: &Value, index: usize, mint: &str, owner: &str) -> Result<Option<(u64, String)>, String> {
+    let Some(entries) = list.as_array() else { return Err("token balance metadata is not an array".into()); };
+    let mut matched: Option<(u64, String)> = None;
+    for item in entries {
+        if item.get("accountIndex").and_then(Value::as_u64) == Some(index as u64)
+            && item.get("mint").and_then(Value::as_str) == Some(mint)
+            && item.get("owner").and_then(Value::as_str) == Some(owner)
+        {
+            let amount = item.get("uiTokenAmount").and_then(|x| x.get("amount"))
+                .ok_or_else(|| err("token balance missing raw amount"))?;
+            let raw = parse_u64(amount, "token raw amount")?;
+            let program = item.get("programId").and_then(Value::as_str).unwrap_or("").to_string();
+            if program.is_empty() { return Err("token balance is missing its token program id".into()); }
+            if matched.is_some() { return Err("duplicate token balance entries for the same account/mint/owner".into()); }
+            matched = Some((raw, program));
+        }
+    }
+    Ok(matched)
+}
+fn signed_delta(after: u64, before: u64) -> i128 { i128::from(after) - i128::from(before) }
+
+/// Validates finalized transaction identity, derives spendable loan-token delta,
+/// attributes fee/tip and proves the fee-payer lamport delta is fully explained
+/// by fee + configured Jito tip + wallet-owned token-account rent movements.
+pub fn reconcile_finalized_transaction(
+    tx: &Value,
+    expected_signature: &str,
+    wallet: &str,
+    loan_ata: &str,
+    loan_mint: &str,
+    raw_per_lamport: (u64, u64),
+    tip_accounts: &[String],
+) -> Result<ReconciledTransaction, String> {
+    let result = tx.get("result").filter(|v| !v.is_null()).unwrap_or(tx);
+    let meta = result.get("meta").ok_or_else(|| err("getTransaction meta is null/missing"))?;
+    let execution_succeeded = meta.get("err").is_some_and(Value::is_null);
+    if meta.get("err").is_none() { return Err("finalized transaction meta.err missing".into()); }
+    let signatures = result.get("transaction").and_then(|t| t.get("signatures"))
+        .and_then(Value::as_array).ok_or_else(|| err("transaction signatures missing"))?;
+    if !signatures.iter().any(|s| s.as_str() == Some(expected_signature)) {
+        return Err("finalized transaction signature does not match submitted signature".into());
+    }
+    let message = result.get("transaction").and_then(|t| t.get("message"))
+        .ok_or_else(|| err("transaction message missing"))?;
+    let keys = message.get("accountKeys").and_then(Value::as_array)
+        .ok_or_else(|| err("message accountKeys missing"))?;
+    let key_strings: Vec<&str> = keys.iter().map(|v| account_key(v).ok_or_else(|| err("invalid account key"))).collect::<Result<_,_>>()?;
+    let wallet_index = key_strings.iter().position(|k| *k == wallet).ok_or_else(|| err("wallet is not a transaction account"))?;
+    if wallet_index != 0 { return Err("wallet is not the fee payer at account index zero".into()); }
+    let pre_balances = meta.get("preBalances").and_then(Value::as_array).ok_or_else(|| err("preBalances missing"))?;
+    let post_balances = meta.get("postBalances").and_then(Value::as_array).ok_or_else(|| err("postBalances missing"))?;
+    if pre_balances.len() != keys.len() || post_balances.len() != keys.len() {
+        return Err("pre/post lamport balance arrays do not match transaction account-key count".into());
+    }
+    let pre_wallet = parse_u64(pre_balances.get(wallet_index).ok_or("wallet preBalance index missing")?, "wallet preBalance")?;
+    let post_wallet = parse_u64(post_balances.get(wallet_index).ok_or("wallet postBalance index missing")?, "wallet postBalance")?;
+    let fee = parse_u64(meta.get("fee").ok_or("meta.fee missing")?, "meta.fee")?;
+    if !execution_succeeded {
+        if pre_balances.len() != post_balances.len() { return Err("failed transaction balance arrays have different lengths".into()); }
+        for index in 0..pre_balances.len() {
+            if index == wallet_index { continue; }
+            let before = parse_u64(&pre_balances[index], "preBalance")?;
+            let after = parse_u64(&post_balances[index], "postBalance")?;
+            if before != after { return Err("failed transaction changed a non-fee-payer lamport balance".into()); }
+        }
+        if signed_delta(post_wallet, pre_wallet) != -i128::from(fee) {
+            return Err("failed transaction fee-payer delta does not equal meta.fee".into());
+        }
+        let slot = parse_u64(result.get("slot").ok_or("transaction slot missing")?, "slot")?;
+        let block_time = parse_u64(result.get("blockTime").ok_or("transaction blockTime missing")?, "blockTime")?;
+        let block_time_ms = block_time.checked_mul(1_000).ok_or("blockTime overflow")?;
+        let fee_i64 = i64::try_from(fee).map_err(|_| "transaction fee exceeds i64")?;
+        return Ok(ReconciledTransaction { signature: expected_signature.to_string(), slot, block_time_ms,
+            loan_token_delta_raw: 0, meta_fee_lamports: fee, tip_lamports: 0,
+            realized_pnl_lamports: -fee_i64, execution_succeeded: false });
+    }
+    let loan_index = key_strings.iter().position(|k| *k == loan_ata).ok_or_else(|| err("loan ATA is not a transaction account"))?;
+    let pre_tokens = meta.get("preTokenBalances").ok_or("preTokenBalances missing")?;
+    let post_tokens = meta.get("postTokenBalances").ok_or("postTokenBalances missing")?;
+    let before = token_amount(pre_tokens, loan_index, loan_mint, wallet)?;
+    let after = token_amount(post_tokens, loan_index, loan_mint, wallet)?
+        .ok_or("post transaction loan ATA token balance missing")?;
+    if let Some((_, program)) = &before {
+        if program != &after.1 { return Err("loan ATA token program changed during transaction".into()); }
+    }
+    let before_raw = before.map(|x| x.0).unwrap_or(0);
+    let token_delta = signed_delta(after.0, before_raw);
+
+    // Account for every wallet-owned token account's lamport delta (e.g. ATA rent).
+    let mut token_account_indexes = BTreeSet::new();
+    for list in [pre_tokens, post_tokens] {
+        let entries = list.as_array().ok_or("token balance list malformed")?;
+        for item in entries {
+            if item.get("owner").and_then(Value::as_str) == Some(wallet) {
+                if let Some(index) = item.get("accountIndex").and_then(Value::as_u64) {
+                    token_account_indexes.insert(usize::try_from(index).map_err(|_| "token account index overflow")?);
+                }
+            }
+        }
+    }
+    if !token_account_indexes.contains(&loan_index) { return Err("loan ATA absent from wallet-owned token account set".into()); }
+    let mut token_account_lamport_delta = 0i128;
+    for index in token_account_indexes {
+        let pre = parse_u64(pre_balances.get(index).ok_or("token account preBalance index missing")?, "token account preBalance")?;
+        let post = parse_u64(post_balances.get(index).ok_or("token account postBalance index missing")?, "token account postBalance")?;
+        token_account_lamport_delta = token_account_lamport_delta.checked_add(signed_delta(post, pre)).ok_or("token account lamport delta overflow")?;
+    }
+
+    let mut tip_lamports = 0u64;
+    let mut tip_by_index = std::collections::BTreeMap::<usize, u64>::new();
+    let tip_set: BTreeSet<&str> = tip_accounts.iter().map(String::as_str).collect();
+    let mut instructions: Vec<&Value> = Vec::new();
+    if let Some(top) = message.get("instructions").and_then(Value::as_array) { instructions.extend(top.iter()); }
+    if let Some(inner) = meta.get("innerInstructions").and_then(Value::as_array) {
+        for group in inner { if let Some(items) = group.get("instructions").and_then(Value::as_array) { instructions.extend(items.iter()); } }
+    }
+    for ix in instructions {
+        let parsed = ix.get("parsed");
+        let is_system = ix.get("program").and_then(Value::as_str) == Some("system")
+            || ix.get("programId").and_then(Value::as_str) == Some("11111111111111111111111111111111");
+        if !is_system || parsed.and_then(|p| p.get("type")).and_then(Value::as_str) != Some("transfer") { continue; }
+        let info = parsed.and_then(|p| p.get("info")).ok_or("parsed system transfer missing info")?;
+        if info.get("source").and_then(Value::as_str) == Some(wallet) {
+            let destination = info.get("destination").and_then(Value::as_str).ok_or("system transfer destination missing")?;
+            if !tip_set.contains(destination) { continue; }
+            let amount = parse_u64(info.get("lamports").ok_or("system transfer lamports missing")?, "tip lamports")?;
+            tip_lamports = tip_lamports.checked_add(amount).ok_or("tip sum overflow")?;
+            let destination_index = key_strings.iter().position(|key| *key == destination)
+                .ok_or("configured tip destination missing from transaction account keys")?;
+            let current = tip_by_index.get(&destination_index).copied().unwrap_or(0);
+            tip_by_index.insert(destination_index, current.checked_add(amount).ok_or("per-account tip sum overflow")?);
+        }
+    }
+    for (index, expected_tip) in &tip_by_index {
+        let before = parse_u64(pre_balances.get(*index).ok_or("tip account preBalance index missing")?, "tip preBalance")?;
+        let after = parse_u64(post_balances.get(*index).ok_or("tip account postBalance index missing")?, "tip postBalance")?;
+        if signed_delta(after, before) != i128::from(*expected_tip) {
+            return Err("Jito tip account balance delta does not match parsed transfer instruction".into());
+        }
+    }
+    let wallet_delta = signed_delta(post_wallet, pre_wallet);
+    let explained = wallet_delta.checked_add(i128::from(fee))
+        .and_then(|v| v.checked_add(i128::from(tip_lamports)))
+        .and_then(|v| v.checked_add(token_account_lamport_delta))
+        .ok_or("wallet lamport reconciliation overflow")?;
+    if explained != 0 {
+        return Err(format!("unexplained wallet lamport movement: residual {explained} lamports"));
+    }
+    let (num, den) = raw_per_lamport;
+    if num == 0 || den == 0 { return Err("invalid raw_per_lamport valuation".into()); }
+    let numerator = token_delta.unsigned_abs().checked_mul(u128::from(den)).ok_or("PnL valuation overflow")?;
+    let divisor = u128::from(num);
+    // Round profits down and losses away from zero so rounding can never
+    // overstate profit or understate a realized loss.
+    let magnitude = if token_delta < 0 {
+        numerator.checked_add(divisor - 1).ok_or("negative PnL ceiling overflow")? / divisor
+    } else { numerator / divisor };
+    let magnitude = i64::try_from(magnitude).map_err(|_| "realized PnL exceeds i64")?;
+    let token_pnl = if token_delta < 0 { -magnitude } else { magnitude };
+    let realized = i128::from(token_pnl) - i128::from(fee) - i128::from(tip_lamports);
+    let realized = i64::try_from(realized).map_err(|_| "net realized PnL exceeds i64")?;
+    let slot = parse_u64(result.get("slot").ok_or("transaction slot missing")?, "slot")?;
+    let block_time = parse_u64(result.get("blockTime").ok_or("transaction blockTime missing")?, "blockTime")?;
+    let block_time_ms = block_time.checked_mul(1_000).ok_or("blockTime overflow")?;
+    Ok(ReconciledTransaction { signature: expected_signature.to_string(), slot, block_time_ms, loan_token_delta_raw: token_delta, meta_fee_lamports: fee, tip_lamports, realized_pnl_lamports: realized, execution_succeeded })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn reconciles_exact_token_delta_fee_tip_and_ata_rent() {
+        let sig = "sig1";
+        let tx = json!({"slot":9,"blockTime":100,"meta":{"err":null,"fee":5000,"preBalances":[10000000,0,0,0],"postBalances":[7953720,2039280,1000,1000],"preTokenBalances":[],"postTokenBalances":[{"accountIndex":1,"mint":"mint","owner":"wallet","programId":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","uiTokenAmount":{"amount":"150","decimals":6}},{"accountIndex":2,"mint":"mid","owner":"wallet","programId":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","uiTokenAmount":{"amount":"1","decimals":6}}],"innerInstructions":[]},"transaction":{"signatures":[sig],"message":{"accountKeys":["wallet","loan-ata","mid-ata","tip"],"instructions":[{"program":"system","parsed":{"type":"transfer","info":{"source":"wallet","destination":"tip","lamports":1000}}}]}}});
+        let result = reconcile_finalized_transaction(&tx, sig, "wallet", "loan-ata", "mint", (1,1), &["tip".into()]).unwrap();
+        assert_eq!(result.loan_token_delta_raw, 150);
+        assert_eq!(result.realized_pnl_lamports, 150 - 5_000 - 1_000);
+        assert!(result.execution_succeeded);
+    }
+
+    #[test]
+    fn negative_token_pnl_rounds_away_from_zero() {
+        let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":0,"preBalances":[100,0],"postBalances":[100,0],"preTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"2"}}],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
+        let result = reconcile_finalized_transaction(&tx,"s","w","a","m",(3,2),&[]).unwrap();
+        assert_eq!(result.realized_pnl_lamports, -1);
+    }
+    #[test]
+    fn failed_finalized_transaction_books_network_fee_only() {
+        let tx = json!({"slot":2,"blockTime":3,"meta":{"err":{"InstructionError":[0,"Custom"]},"fee":7000,"preBalances":[100000,5000],"postBalances":[93000,5000]},"transaction":{"signatures":["failed-sig"],"message":{"accountKeys":["wallet","program"]}}});
+        let result = reconcile_finalized_transaction(&tx,"failed-sig","wallet","unused-ata","unused-mint",(1,1),&[]).unwrap();
+        assert_eq!(result.realized_pnl_lamports, -7000);
+        assert!(!result.execution_succeeded);
+        assert_eq!(result.tip_lamports, 0);
+    }
+    #[test]
+    fn refuses_unexplained_wallet_movement() {
+        let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":5,"preBalances":[100,0],"postBalances":[90,10],"preTokenBalances":[],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
+        assert!(reconcile_finalized_transaction(&tx,"s","w","a","m",(1,1),&[]).is_err());
+    }
+}

@@ -7,6 +7,7 @@
 //! the whole pipeline is testable offline against fixtures.
 
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
+use base64::Engine as _;
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
@@ -518,8 +519,10 @@ impl Engine {
             &outcome,
             ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
         ) {
-            if let Some(ledger) = &self.risk_ledger {
-                ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+            if self.executor.submission_intent_sink.is_none() {
+                if let Some(ledger) = &self.risk_ledger {
+                    ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+                }
             }
         }
 
@@ -618,8 +621,12 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Submitter for CountingSubmitter {
-        fn signed_wire(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<String> {
-            Ok("signed-wire".to_string())
+        fn signed_wire(&self, sealed: &arb_tx::SealedV1) -> ArbResult<String> {
+            let mut wire = sealed.unsigned_wire();
+            let count = usize::from(sealed.num_signatures);
+            let start = wire.len().saturating_sub(count * 64);
+            for chunk in wire[start..].chunks_exact_mut(64) { chunk.copy_from_slice(&[9u8; 64]); }
+            Ok(base64::engine::general_purpose::STANDARD.encode(wire))
         }
         fn submit(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);

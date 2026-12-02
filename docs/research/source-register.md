@@ -71,3 +71,9 @@ Solana JSON-RPC account subscriptions are not a replayable event log. A
 reconnect restores subscriptions, not missed history; the application must
 reconcile the tracked account set using confirmed HTTP RPC before trading
 resumes.
+
+## Solana finalized settlement and transaction metadata
+- `getSignatureStatuses` recent-cache/history behavior and confirmationStatus fields: https://solana.com/docs/rpc/http/getsignaturestatuses
+- `getTransaction` metadata (`meta.fee`, `preBalances`, `postBalances`, `preTokenBalances`, `postTokenBalances`) and V1 `maxSupportedTransactionVersion`: https://solana.com/docs/rpc/http/gettransaction
+- Confirmation/finality semantics and expiry/retry behavior: https://solana.com/docs/advanced/confirmation
+- Jito `getBundleStatuses` response includes transaction signatures; bundle receipt alone is not proof of landing: https://docs.jito.wtf/lowlatencytxnsend/

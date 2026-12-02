@@ -28,11 +28,14 @@ Base commit: `513808532e18711bc6728b2f4f95e19cafb3d4dc` (PR #12 merge).
   `cargo` and `rustc` are not installed. No claim of compile-verified status.
 - `ARB_LIVE=0` and `DRY_RUN=true` remain mandatory.
 
-## Open work — Phase D/E
+## Phase D implementation status
 
-- Persistent pending-submission journal and restart recovery.
-- Bundle-to-transaction signature correlation.
-- Finalized-only settlement and actual loan-token/native-SOL balance deltas.
-- Realized PnL ledger with explicit handling of unrelated wallet activity.
+The durable pre-dispatch signature journal, Jito bundle correlation, finalized `getTransaction` retrieval, loan-ATA balance reconciliation, actual fee/tip attribution, wallet SOL movement identity, and signature-keyed realized-PnL ledger have been implemented in the follow-up revision. See `docs/19-finalized-transaction-reconciliation.md` for exact invariants.
+
+## Remaining Phase D/E gates
+
+- Freshness-bounded dynamic valuation for non-WSOL loan assets; the current `raw_per_lamport` remains config-supplied.
+- Token-2022 withheld-fee extension differential fixtures and explicit supported-mint policy.
 - Differential SDK quote fixtures for every supported fee mode and direction.
-- Full cargo fmt/check/clippy/test and long-running mainnet shadow soak.
+- Full `cargo fmt/check/clippy/test` on Rust 1.82+ and pinned dependencies.
+- 24-hour mainnet shadow soak; no live broadcast during this gate.
