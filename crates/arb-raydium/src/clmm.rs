@@ -587,7 +587,11 @@ impl DexAdapter for RaydiumClmmAdapter {
         let depth = self.depth_profile(pool, view, swap_for_y)?;
         let (rate_num, rate_den) = depth.rate()?;
         let segment_input = u128::from(depth.first_step_depth);
-        let segment_output = arb_math::mul_div_floor(segment_input, rate_num, rate_den).ok()?;
+        let segment_output = crate::u256::mul_div_floor_256(
+            crate::u256::U256::from_u128(segment_input),
+            rate_num,
+            crate::u256::U256::from_u128(rate_den),
+        )?;
         (segment_input > 0 && segment_output > 0).then_some(vec![DepthBoundary {
             cumulative_input: segment_input,
             segment_input,

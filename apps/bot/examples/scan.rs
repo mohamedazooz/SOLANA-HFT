@@ -1092,7 +1092,7 @@ fn print_candidates(candidates: &[CandidateLoop], valuation: (u64, u64)) {
         let flash_fee_bps =
             u128::from(candidate.flash_loan_fee_sf) * 10_000 / 1_000_000_000_000_000_000;
         println!(
-            "candidate #{index}: loan_mint {} ({}dp) reserve {} (available {}, flash-fee {}bps) mid_mint {} | pool_a {} (bin_step {}, pair_type {}, leg cap {}) | pool_b {} (leg cap {}) | loop_cap {} | gross +{}bps over par (fee floor {}bps)", 
+            "candidate #{index}: loan_mint {} ({}dp) reserve {} (available {}, flash-fee {}bps) mid_mint {} | pool_a {} (bin_step {}, pair_type {}, leg cap {}) | pool_b {} (leg cap {}) | loop_cap {} | gross +{}bps over par (fee floor {}bps)",
             candidate.loan_mint,
             candidate.loan_decimals,
             candidate.flash_reserve,

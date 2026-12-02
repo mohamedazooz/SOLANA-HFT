@@ -1,52 +1,62 @@
-# Follow-up implementation report — durable submission lifecycle
+# Follow-up implementation report — Phase D finalized transaction accounting
 
 ## Scope
 
-This archive carries forward the merged Phase A/B/C work and the post-merge AMM classification / sizing corrections, then adds a conservative first implementation of Phase D's submission lifecycle.
+This archive carries forward the already merged Phase A/B/C work, the post-merge AMM classification and optimizer corrections, the durable submission journal, and the additional Phase D transaction reconciliation implementation described below.
 
-## Changes made
+## Implemented
 
-1. Added `apps/bot/src/submission_journal.rs`:
-   - versioned JSON journal;
-   - temp-file write, `sync_all`, atomic rename;
-   - startup recovery of pending signatures and bundle IDs;
-   - duplicate insertion protection;
-   - idempotent finality transitions while retaining the complete record for future reconciliation;
-   - fail-closed behavior for corrupt, inconsistent, or unsupported journal files;
-   - hard 100,000-record capacity limit; new submissions fail closed at capacity.
-2. Integrated the journal into `apps/bot/src/main.rs`:
-   - `HFT_SUBMISSION_JOURNAL` path override; default `data/submission-journal.json`;
-   - persist before adding a new submission to the in-memory polling queue;
-   - restore pending submissions at startup;
-   - retain unresolved/not-found submissions beyond 90 seconds instead of inventing a loss;
-   - require finalized status for direct-RPC terminal success/failure;
-   - keep Jito bundle IDs unresolved until bundle-to-signature correlation exists;
-   - stop booking quote-estimated profit or plan-estimated costs as realized PnL.
-3. Added `docs/18-submission-lifecycle-and-realized-pnl.md` and updated README / inventory.
+1. **Pre-dispatch durable intent**
+   - The executor derives the first signature from the exact signed Transaction V1 wire bytes.
+   - A synchronous journal hook persists that signature before direct RPC submission or Jito bundle dispatch.
+   - A failed journal write blocks network dispatch. A failed send response leaves the durable intent available for polling/recovery.
+   - The rolling trade-rate counter is incremented before dispatch and reconstructed from recent durable intent timestamps after restart.
+   - The bot re-loads unqueued durable intents while running, not only at process startup.
+2. **Jito bundle correlation**
+   - Bundle IDs are persisted after dispatch.
+   - `getBundleStatuses.transactions` must contain exactly one signature matching the locally extracted signature for the current one-transaction bundle architecture.
+   - The Jito lookup is limited to one request per poll tick; direct signature status is the finality authority.
+3. **Finalized transaction retrieval**
+   - `getSignatureStatuses` with transaction-history search is polled until `finalized`.
+   - `getTransaction` is fetched with `commitment=finalized`, `encoding=jsonParsed`, and `maxSupportedTransactionVersion=1`.
+   - The returned signature must match the exact submitted signature.
+4. **Actual balance and fee reconciliation**
+   - The exact loan ATA/mint/wallet pre/post raw token balances are compared without floating-point UI amounts.
+   - Actual `meta.fee` and parsed configured Jito tip transfers are attributed.
+   - The wallet's lamport delta must be fully explained by fee, tip, and all wallet-owned token-account lamport movements (including ATA rent); unexplained transfers fail closed.
+   - Failed finalized transactions book only the actual fee after confirming all other lamport balances are unchanged.
+   - Positive token PnL conversion rounds down; negative conversion rounds away from zero.
+5. **Idempotent realized-PnL ledger**
+   - `HFT_REALIZED_PNL_LEDGER` (default `data/realized-pnl-ledger.json`) stores signature-keyed realized PnL records.
+   - Conflicting duplicates fail closed; identical duplicates are idempotent.
+   - The realized ledger is persisted before the journal marks a submission reconciled. Current-UTC-day records are replayed into the risk ledger after restart.
+   - Journal and ledger writes stage a cloned state, sync the temporary file, atomically rename, and only then commit in-memory state.
+6. **Crash recovery**
+   - If the process exits after dispatch but before the cycle report is handled, the signature intent remains durable and is picked up by polling.
+   - If context enrichment did not complete, the bot attempts to infer the loan mint/ATA by matching configured loan ATAs against finalized transaction account keys; ambiguous results fail closed.
 
-## Important boundary: Phase D is not fully closed
+## Explicit remaining blockers
 
-This follow-up intentionally does not claim that realized PnL accounting is complete. Still required:
+- The configured `raw_per_lamport` valuation is not independently freshness-bounded by an oracle in this patch. For non-WSOL loan assets, realized lamport PnL is only as accurate as that configured ratio. A dynamic slot/time-bounded valuation source is required before production use.
+- Token-2022 withheld transfer-fee extension amounts are not separately surfaced. The reconciler uses spendable token-account `amount`; Token-2022 differential fixtures and adapter-specific support gates remain required.
+- The reconciler intentionally supports the current single-transaction-per-bundle executor. A bundle containing multiple transaction signatures is rejected for settlement.
+- JSON journal files are single-process local durability files, not multi-host consensus storage. Each update rewrites and syncs a bounded snapshot; benchmark or replace with append-only / SQLite WAL before live use. Use one process per path, persistent storage, backups, and disk monitoring.
+- Missing `blockTime`, missing/ambiguous account metadata, unparsed tip transfers, or unexplained wallet movements leave the record pending; there is no quote-estimate fallback.
 
-- Jito bundle ID → transaction signature correlation;
-- finalized `getTransaction` fetch and transaction identity validation;
-- exact pre/post loan-mint ATA balance reconciliation;
-- exact SOL fee, tip, and rent attribution without counting unrelated wallet activity;
-- immutable realized-PnL ledger and idempotent risk-ledger integration.
+## Verification status
 
-Until those are implemented, the system records landing outcomes but does not credit realized trading PnL. The expected quote PnL remains diagnostic only.
-
-## Phase E status
-
-The Phase E test and soak gates are documented but not executed here. This environment does not have `cargo`, `rustc`, or `rustfmt`, so no Rust compile, formatting, clippy, unit/integration test, differential SDK, or 24-hour shadow-soak success is claimed.
-
-## Static validation performed
-
-- `git diff --check`: passed.
-- All workspace `Cargo.toml` files parsed with Python `tomllib`: passed.
-- ZIP archive integrity: checked during packaging.
-- Rust build/test validation: **not run** (toolchain unavailable).
+Static checks available in this environment: Cargo manifest parsing, source inventory checks, diff whitespace checks, and ZIP integrity checks. `cargo`, `rustc`, and `rustfmt` are not installed here, so no Rust compilation, Clippy, unit/integration test, differential SDK test, or 24-hour soak success is claimed.
 
 ## Safety posture
 
-Keep `ARB_LIVE=0` and `DRY_RUN=true`. Do not treat this archive as production-ready or enable live broadcast based on the journal implementation alone. Run the full Phase E CI matrix and complete the remaining Phase D accounting gates first.
+The bot's existing live-submit guard remains in place. Keep `ARB_LIVE=0` and `DRY_RUN=true`. This archive is not a live-trading authorization or a production-readiness approval.
+
+
+## Phase E hot-path optimization extension
+
+See `PHASE-E-IMPLEMENTATION-REPORT.md` and
+`docs/20-phase-e-performance-engineering.md`. The optimizer now returns its
+winning cached plan rather than re-quoting it, dynamic tip changes reprice the
+external fee ledger without re-quoting both pools, and optimizer latency is
+surfaced in cycle logs. These are source-level changes only in this archive;
+Rust compilation and runtime benchmarks remain pending.
