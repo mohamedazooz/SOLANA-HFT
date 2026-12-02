@@ -29,6 +29,7 @@ operational, security, and shadow-validation requirements below.
 15. `docs/21-meteora-bin-array-engineering.md` (BinArray geometry, active-bin direction, bitmap and hash-index policy)
 16. `HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
 17. `docs/roadmap/phase-plan.md`
+18. `docs/adr/0002-landing-aware-ranking-and-feed-batching.md` (landing-aware sizing + bounded WebSocket batches)
 
 ## Latest implementation work
 
@@ -54,8 +55,10 @@ gates, without moving I/O into protocol crates:
 - **Dynamic priority fee** from `getRecentPrioritizationFees` (percentile,
   micro-lamports/CU → v1 total lamports, hard-capped).
 - **Measured landing probability** as a fee-bucketed EWMA from
-  `getSignatureStatuses` / `getBundleStatuses`; the deterministic
-  `LandingFactors` remains the cold-start fallback.
+  `getSignatureStatuses` / `getBundleStatuses`; the configurable
+  `landing_prior_bps` (default 2,500 bps) is used until enough finalized
+  observations exist. EV influences sizing order only; the risk gate remains
+  the admission authority.
 - **Daily-loss and rolling trade-rate limits** (`RiskLedger`) composed with
   the stateless risk gate. Both must be positive for live mainnet-beta.
 - **Finalized-RPC reconciliation** every N cycles; a divergence invalidates

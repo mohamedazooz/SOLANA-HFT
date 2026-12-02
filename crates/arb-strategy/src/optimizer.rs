@@ -34,10 +34,16 @@ pub struct SizingBounds {
     pub max_loan_amount: u64,
 }
 
+/// A deterministic lexicographic candidate comparison. Expected value is
+/// the primary objective; conservative net profit breaks exact EV ties.
+fn is_better_score(candidate: (i128, i128), current: Option<(i128, i128)>) -> bool {
+    current.is_none_or(|best| candidate > best)
+}
+
 /// Result of a successful bounded sizing search.
 #[derive(Debug, Clone)]
 pub struct SizingReport {
-    /// Best feasible plan found (highest conservative net profit).
+    /// Best feasible plan under the caller's objective (legacy API uses net profit).
     pub plan: ArbPlan,
     /// Candidates actually evaluated through `evaluate_loop`.
     pub evaluated: usize,
@@ -84,6 +90,34 @@ pub fn optimize_loan_amount(
     max_candidates: usize,
     costs: &ExternalCosts,
 ) -> ArbResult<SizingReport> {
+    optimize_loan_amount_scored(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        costs,
+        |plan| (plan.net_profit_raw, plan.net_profit_raw),
+    )
+}
+
+/// Search the same bounded candidate set using a caller-provided deterministic
+/// score. The first tuple element is the primary objective; the second is a
+/// tie-breaker. The existing API above remains max-net-profit compatible.
+pub fn optimize_loan_amount_scored<F>(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &ExternalCosts,
+    score: F,
+) -> ArbResult<SizingReport>
+where
+    F: Fn(&ArbPlan) -> (i128, i128),
+{
     if bounds.min_loan_amount == 0 {
         return Err(ArbError::Optimizer(
             "sizing bounds: min_loan_amount must be >= 1".into(),
@@ -147,7 +181,7 @@ pub fn optimize_loan_amount(
     // repeat both protocol quotes for the selected amount.
     let mut memo: HashMap<u64, Option<ArbPlan>> = HashMap::with_capacity(max_candidates);
     let mut best_amount: Option<u64> = None;
-    let mut best_net: i128 = i128::MIN;
+    let mut best_score: Option<(i128, i128)> = None;
     let mut infeasible = 0usize;
     let mut evaluated = 0usize;
     let mut budget = max_candidates;
@@ -155,7 +189,7 @@ pub fn optimize_loan_amount(
     let probe = |amount: u64,
                  memo: &mut HashMap<u64, Option<ArbPlan>>,
                  best_amount: &mut Option<u64>,
-                 best_net: &mut i128,
+                 best_score: &mut Option<(i128, i128)>,
                  infeasible: &mut usize,
                  evaluated: &mut usize,
                  budget: &mut usize|
@@ -170,10 +204,10 @@ pub fn optimize_loan_amount(
         match evaluate_loop(loop_def, flash_source, dex, view, amount, costs) {
             Ok(plan) => {
                 *evaluated += 1;
-                let net = plan.net_profit_raw;
+                let candidate_score = score(&plan);
                 memo.insert(amount, Some(plan));
-                if net > *best_net {
-                    *best_net = net;
+                if is_better_score(candidate_score, *best_score) {
+                    *best_score = Some(candidate_score);
                     *best_amount = Some(amount);
                 }
             }
@@ -190,7 +224,7 @@ pub fn optimize_loan_amount(
             amount,
             &mut memo,
             &mut best_amount,
-            &mut best_net,
+            &mut best_score,
             &mut infeasible,
             &mut evaluated,
             &mut budget,
@@ -214,17 +248,17 @@ pub fn optimize_loan_amount(
                 if budget == 0 {
                     break;
                 }
-                let before = best_net;
+                let before = best_score;
                 probe(
                     candidate,
                     &mut memo,
                     &mut best_amount,
-                    &mut best_net,
+                    &mut best_score,
                     &mut infeasible,
                     &mut evaluated,
                     &mut budget,
                 )?;
-                if best_net > before {
+                if best_score != before {
                     improved_locally = true;
                     break;
                 }
@@ -783,6 +817,15 @@ fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn scored_objective_prefers_expected_value_then_net_profit() {
+        assert!(is_better_score((60, 10), Some((50, 100_000))));
+        assert!(is_better_score((60, 11), Some((60, 10))));
+        assert!(!is_better_score((60, 10), Some((60, 10))));
+        assert!(!is_better_score((59, i128::MAX), Some((60, i128::MIN))));
+        assert!(is_better_score((i128::MIN, i128::MIN), None));
+    }
 
     #[test]
     fn candidates_cover_endpoints_and_dedup() {

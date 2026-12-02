@@ -92,6 +92,9 @@ const LANDING_POLL_INTERVAL_MS: u64 = 1_000;
 /// separately limited to one request per tick to respect its default IP rate limit.
 const MAX_LANDING_POLLS_PER_TICK: usize = 4;
 
+/// Maximum number of WebSocket notifications processed before one engine cycle.
+const MAX_FEED_EVENTS_PER_TICK: usize = 256;
+
 struct Bot {
     fetcher: RpcFetcher,
     finalized_fetcher: RpcFetcher,
@@ -106,7 +109,7 @@ struct Bot {
     poll: Duration,
     max_consecutive_failures: u32,
     landing_source: RpcLandingStatusSource,
-    landing_tracker: LandingTracker,
+    landing_tracker: Arc<LandingTracker>,
     metrics: Arc<Metrics>,
     pending: Vec<PendingSubmission>,
     submission_journal: Arc<Mutex<SubmissionJournal>>,
@@ -285,6 +288,7 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(build_dex_router(
         risk.max_slot_skew,
+        config.meteora.quote_bin_arrays_take,
         risk.max_bin_arrays_per_swap,
     )?);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
@@ -299,6 +303,10 @@ fn run(args: &Args) -> ArbResult<i32> {
         engine_strategy.jito_tip_profit_bps = None;
         Vec::new()
     };
+    let landing_tracker = Arc::new(LandingTracker::new(
+        config.strategy.landing_ewma_alpha_bps,
+        config.strategy.landing_min_samples,
+    ));
     let engine = Engine::new(
         Arc::clone(&dex),
         Arc::clone(&flash),
@@ -313,7 +321,8 @@ fn run(args: &Args) -> ArbResult<i32> {
         refresh_ms: config.strategy.priority_fee_refresh_ms,
         cache: std::sync::Mutex::new(None),
     }) as Arc<dyn PriorityFeeSource>)
-    .with_risk_ledger(Arc::clone(&risk_ledger));
+    .with_risk_ledger(Arc::clone(&risk_ledger))
+    .with_landing_tracker(Arc::clone(&landing_tracker));
 
     let landing_source = RpcLandingStatusSource {
         rpc_url: rpc_url.clone(),
@@ -323,10 +332,6 @@ fn run(args: &Args) -> ArbResult<i32> {
             None
         },
     };
-    let landing_tracker = LandingTracker::new(
-        config.strategy.landing_ewma_alpha_bps,
-        config.strategy.landing_min_samples,
-    );
     if let Some(bind) = &config.strategy.metrics_bind {
         spawn_metrics_server(bind, Arc::clone(&metrics))?;
         info!(bind = %bind, "metrics endpoint enabled");
@@ -479,8 +484,8 @@ fn run(args: &Args) -> ArbResult<i32> {
 
         bot.poll_pending();
 
-        let event = match bot.feed.next_event(bot.poll) {
-            Ok(event) => event,
+        let events = match bot.feed.next_events(bot.poll, MAX_FEED_EVENTS_PER_TICK) {
+            Ok(events) => events,
             Err(err) => {
                 bot.store
                     .mark_uncertain_external(format!("feed event channel failed: {err}"));
@@ -490,178 +495,216 @@ fn run(args: &Args) -> ArbResult<i32> {
             }
         };
 
-        match event {
-            Some(FeedEvent::Disconnected { provider, reason }) => {
-                bot.store.mark_uncertain_external(format!(
-                    "WebSocket disconnected from {provider}: {reason}"
-                ));
-                has_current_snapshot = false;
-                warn!(
-                    provider = %provider,
-                    reason = %reason,
-                    "feed disconnected; trading paused until HTTP state rebuild completes"
+        if events.is_empty() {
+            if !bot.feed.is_healthy() && has_current_snapshot {
+                bot.store.mark_uncertain_external(
+                    "WebSocket disconnected without a queued notification",
                 );
+                has_current_snapshot = false;
             }
-            Some(FeedEvent::Connected { provider }) => {
-                if has_current_snapshot {
-                    debug!(provider = %provider, "WebSocket connection healthy");
-                    continue;
-                }
+            continue;
+        }
 
-                info!(provider = %provider, "WebSocket reconnected; rebuilding tracked state");
+        for event in events {
+            match event {
+                FeedEvent::Disconnected { provider, reason } => {
+                    bot.store.mark_uncertain_external(format!(
+                        "WebSocket disconnected from {provider}: {reason}"
+                    ));
+                    has_current_snapshot = false;
+                    warn!(
+                        provider = %provider,
+                        reason = %reason,
+                        "feed disconnected; trading paused until HTTP state rebuild completes"
+                    );
+                }
+                FeedEvent::Connected { provider } => {
+                    if has_current_snapshot {
+                        debug!(provider = %provider, "WebSocket connection healthy");
+                        continue;
+                    }
+
+                    info!(provider = %provider, "WebSocket reconnected; rebuilding tracked state");
+                    match bot.rebuild_snapshot() {
+                        Ok(()) => {
+                            bot.store.set_live_feed_active(true);
+                            has_current_snapshot = true;
+                        }
+                        Err(err) => {
+                            bot.store.mark_uncertain_external(format!(
+                                "HTTP state rebuild failed after WebSocket reconnect: {err}"
+                            ));
+                            consecutive_failures += 1;
+                            error!(
+                                provider = %provider,
+                                error = %err,
+                                consecutive = consecutive_failures,
+                                "state rebuild failed; no quotes will be evaluated"
+                            );
+                            if consecutive_failures >= bot.max_consecutive_failures {
+                                bot.kill_switch
+                                    .engage("repeated WebSocket recovery failures");
+                                return Ok(1);
+                            }
+                            continue;
+                        }
+                    }
+
+                    cycles += 1;
+                    match bot.run_cycle(&blockhash_source, &wallet, false) {
+                        Ok(had_error) => {
+                            if record_cycle_outcome(
+                                &bot,
+                                cycles,
+                                had_error,
+                                &mut consecutive_failures,
+                                bot.max_consecutive_failures,
+                            ) {
+                                return Ok(1);
+                            }
+                        }
+                        Err(err) => {
+                            bot.kill_switch.engage("post-reconnect engine cycle failed");
+                            error!(cycle = cycles, error = %err, "post-reconnect cycle failed");
+                            return Ok(1);
+                        }
+                    }
+                }
+                FeedEvent::Account(update) => {
+                    if process_account_updates(
+                        &mut bot,
+                        vec![update],
+                        &blockhash_source,
+                        &wallet,
+                        &mut has_current_snapshot,
+                        &mut cycles,
+                        &mut consecutive_failures,
+                    ) {
+                        return Ok(1);
+                    }
+                }
+                FeedEvent::AccountBatch(updates) => {
+                    if process_account_updates(
+                        &mut bot,
+                        updates,
+                        &blockhash_source,
+                        &wallet,
+                        &mut has_current_snapshot,
+                        &mut cycles,
+                        &mut consecutive_failures,
+                    ) {
+                        return Ok(1);
+                    }
+                }
+                FeedEvent::Slot { slot } => {
+                    debug!(slot, "WebSocket slot heartbeat");
+                }
+            }
+        }
+    }
+}
+
+/// Apply every account update in an ordered feed batch, then execute at most
+/// one expensive engine cycle for the batch. Snapshot recovery remains a hard
+/// barrier: a failed rebuild leaves the state uncertain and prevents quoting.
+fn process_account_updates(
+    bot: &mut Bot,
+    updates: Vec<AccountUpdate>,
+    blockhash_source: &dyn BlockhashSource,
+    wallet: &Pubkey,
+    has_current_snapshot: &mut bool,
+    cycles: &mut u64,
+    consecutive_failures: &mut u32,
+) -> bool {
+    if updates.is_empty() {
+        return false;
+    }
+    if !bot.feed.is_healthy() {
+        bot.store
+            .mark_uncertain_external("WebSocket health flag is down during account batch");
+        *has_current_snapshot = false;
+        return false;
+    }
+    if !*has_current_snapshot || bot.store.is_uncertain() {
+        return false;
+    }
+
+    let mut changed = false;
+    for update in updates {
+        if !bot.feed.is_healthy() {
+            bot.store
+                .mark_uncertain_external("WebSocket disconnected while applying account batch");
+            *has_current_snapshot = false;
+            return false;
+        }
+
+        if let Some(existing) = bot.store.get(&update.pubkey) {
+            if update.slot < existing.slot.0 {
+                let reason = format!(
+                    "account {} regressed from slot {} to {}",
+                    update.pubkey, existing.slot.0, update.slot
+                );
+                bot.store.mark_uncertain_external(reason.clone());
+                *has_current_snapshot = false;
+                warn!(reason = %reason, "account slot regression; rebuilding tracked state");
+
                 match bot.rebuild_snapshot() {
                     Ok(()) => {
                         bot.store.set_live_feed_active(true);
-                        has_current_snapshot = true;
+                        *has_current_snapshot = true;
+                        changed = true;
+                        // The HTTP snapshot supersedes this regressed update.
+                        continue;
                     }
                     Err(err) => {
-                        bot.store.mark_uncertain_external(format!(
-                            "HTTP state rebuild failed after WebSocket reconnect: {err}"
-                        ));
-                        consecutive_failures += 1;
+                        *consecutive_failures = (*consecutive_failures).saturating_add(1);
                         error!(
-                            provider = %provider,
                             error = %err,
-                            consecutive = consecutive_failures,
-                            "state rebuild failed; no quotes will be evaluated"
+                            consecutive = *consecutive_failures,
+                            "account regression recovery failed; state remains uncertain"
                         );
-                        if consecutive_failures >= bot.max_consecutive_failures {
+                        if *consecutive_failures >= bot.max_consecutive_failures {
                             bot.kill_switch
-                                .engage("repeated WebSocket recovery failures");
-                            return Ok(1);
+                                .engage("repeated account regression recovery failures");
+                            return true;
                         }
-                        continue;
+                        return false;
                     }
                 }
+            }
+        }
 
-                cycles += 1;
-                match bot.run_cycle(&blockhash_source, &wallet, false) {
-                    Ok(had_error) => {
-                        if record_cycle_outcome(
-                            &bot,
-                            cycles,
-                            had_error,
-                            &mut consecutive_failures,
-                            bot.max_consecutive_failures,
-                        ) {
-                            return Ok(1);
-                        }
-                    }
-                    Err(err) => {
-                        bot.kill_switch.engage("post-reconnect engine cycle failed");
-                        error!(cycle = cycles, error = %err, "post-reconnect cycle failed");
-                        return Ok(1);
-                    }
-                }
+        if let Err(err) = bot.store.apply(update) {
+            if is_fatal_state_error(&err) {
+                bot.kill_switch
+                    .engage("account feed state integrity failure");
+                error!(error = %err, "account feed state became unsafe");
+                return true;
             }
-            Some(FeedEvent::Account(update)) => {
-                if !bot.feed.is_healthy() {
-                    bot.store
-                        .mark_uncertain_external("WebSocket health flag is down");
-                    has_current_snapshot = false;
-                    continue;
-                }
-                if !has_current_snapshot || bot.store.is_uncertain() {
-                    continue;
-                }
-                // Slot ordering is per account, not global: one pool can
-                // legitimately update at a lower slot than another pool.
-                // A regression for the same account is different: invalidate
-                // the local view and rebuild it from one confirmed HTTP read.
-                if let Some(existing) = bot.store.get(&update.pubkey) {
-                    if update.slot < existing.slot.0 {
-                        let reason = format!(
-                            "account {} regressed from slot {} to {}",
-                            update.pubkey, existing.slot.0, update.slot
-                        );
-                        bot.store.mark_uncertain_external(reason.clone());
-                        has_current_snapshot = false;
-                        warn!(reason = %reason, "account slot regression; rebuilding tracked state");
-                        match bot.rebuild_snapshot() {
-                            Ok(()) => {
-                                bot.store.set_live_feed_active(true);
-                                has_current_snapshot = true;
-                                cycles += 1;
-                                match bot.run_cycle(&blockhash_source, &wallet, false) {
-                                    Ok(had_error) => {
-                                        if record_cycle_outcome(
-                                            &bot,
-                                            cycles,
-                                            had_error,
-                                            &mut consecutive_failures,
-                                            bot.max_consecutive_failures,
-                                        ) {
-                                            return Ok(1);
-                                        }
-                                    }
-                                    Err(err) => {
-                                        bot.kill_switch
-                                            .engage("post-regression recovery cycle failed");
-                                        error!(cycle = cycles, error = %err, "post-regression recovery cycle failed");
-                                        return Ok(1);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                consecutive_failures += 1;
-                                error!(
-                                    error = %err,
-                                    consecutive = consecutive_failures,
-                                    "account regression recovery failed; state remains uncertain"
-                                );
-                                if consecutive_failures >= bot.max_consecutive_failures {
-                                    bot.kill_switch
-                                        .engage("repeated account regression recovery failures");
-                                    return Ok(1);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-                if let Err(err) = bot.store.apply(update) {
-                    if is_fatal_state_error(&err) {
-                        bot.kill_switch
-                            .engage("account feed state integrity failure");
-                        error!(error = %err, "account feed state became unsafe");
-                        return Ok(1);
-                    }
-                    warn!(error = %err, "account update rejected");
-                    continue;
-                }
+            warn!(error = %err, "account update rejected");
+            continue;
+        }
+        changed = true;
+    }
 
-                cycles += 1;
-                match bot.run_cycle(&blockhash_source, &wallet, false) {
-                    Ok(had_error) => {
-                        if record_cycle_outcome(
-                            &bot,
-                            cycles,
-                            had_error,
-                            &mut consecutive_failures,
-                            bot.max_consecutive_failures,
-                        ) {
-                            return Ok(1);
-                        }
-                    }
-                    Err(err) => {
-                        bot.kill_switch
-                            .engage("WebSocket-triggered engine cycle failed");
-                        error!(cycle = cycles, error = %err, "WebSocket-triggered cycle failed");
-                        return Ok(1);
-                    }
-                }
-            }
-            Some(FeedEvent::Slot { slot }) => {
-                debug!(slot, "WebSocket slot heartbeat");
-            }
-            None => {
-                if !bot.feed.is_healthy() && has_current_snapshot {
-                    bot.store.mark_uncertain_external(
-                        "WebSocket disconnected without a queued notification",
-                    );
-                    has_current_snapshot = false;
-                }
-            }
+    if !changed {
+        return false;
+    }
+
+    *cycles = (*cycles).saturating_add(1);
+    match bot.run_cycle(blockhash_source, wallet, false) {
+        Ok(had_error) => record_cycle_outcome(
+            bot,
+            *cycles,
+            had_error,
+            consecutive_failures,
+            bot.max_consecutive_failures,
+        ),
+        Err(err) => {
+            bot.kill_switch
+                .engage("WebSocket-batch engine cycle failed");
+            error!(cycle = *cycles, error = %err, "WebSocket-batch engine cycle failed");
+            true
         }
     }
 }
@@ -1820,12 +1863,15 @@ fn new_rpc_with_commitment(url: &str, commitment: CommitmentConfig) -> RpcClient
 /// by the bot and its owner-dispatch integration tests.
 fn build_dex_router(
     max_slot_skew: u64,
+    quote_bin_arrays_take: u8,
     max_bin_arrays_per_swap: usize,
 ) -> ArbResult<MultiDexRouter> {
     MultiDexRouter::new(vec![
-        Arc::new(MeteoraDlmmAdapter::mainnet_with_bin_array_cap(
-            max_slot_skew,
+        Arc::new(MeteoraDlmmAdapter::new(
+            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+            quote_bin_arrays_take,
             max_bin_arrays_per_swap,
+            max_slot_skew,
         )?),
         Arc::new(DammV2Adapter::mainnet(max_slot_skew)?),
         Arc::new(RaydiumCpmmAdapter::mainnet(max_slot_skew)?),
@@ -2198,7 +2244,7 @@ mod dex_registry_tests {
 
     #[test]
     fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
-        let router = build_dex_router(0, 4).expect("production DEX registry");
+        let router = build_dex_router(0, 3, 4).expect("production DEX registry");
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;

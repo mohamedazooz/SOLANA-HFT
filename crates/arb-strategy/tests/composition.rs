@@ -7,7 +7,7 @@ use arb_errors::ArbError;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
-use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::optimizer::{optimize_loan_amount, optimize_loan_amount_scored, SizingBounds};
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_types::{
@@ -671,6 +671,29 @@ fn optimizer_prefers_the_profitable_pool_pair() {
     assert!(good.evaluated <= 16);
     assert!(good.plan.loan_amount >= bounds.min_loan_amount);
     assert!(good.plan.loan_amount <= bounds.max_loan_amount);
+}
+
+#[test]
+fn optimizer_scored_api_uses_the_caller_objective() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_000_000,
+    };
+
+    let report = optimize_loan_amount_scored(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        bounds,
+        16,
+        &zero_costs(),
+        |plan| (-(plan.loan_amount as i128), plan.net_profit_raw),
+    )
+    .expect("scored sizing succeeds");
+
+    assert_eq!(report.plan.loan_amount, bounds.min_loan_amount);
 }
 
 #[test]
