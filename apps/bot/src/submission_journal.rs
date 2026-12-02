@@ -273,6 +273,7 @@ impl SubmissionJournal {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_context(
         &mut self,
         key: &str,

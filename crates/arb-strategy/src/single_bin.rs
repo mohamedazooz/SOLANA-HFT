@@ -434,11 +434,12 @@ mod tests {
                     if let Some(cap) = sizing.drain_cap {
                         prop_assert_eq!(sizing.optimal_final, cap.min(sizing.optimal_unconstrained));
                     }
-                    // Unconstrained optimum is within 2 loan units of the
-                    // brute-force argmax of the floored profit function.
+                    // Unconstrained optimum is within a small rounding slack of
+                    // the brute-force argmax of the floored profit function
+                    // (stepped `floor(mid_out) * rate` can jump up to 4 units at 2:1).
                     let (argmax, best) = brute_force_argmax(&model, 2000);
                     prop_assert!(
-                        profit(&model, sizing.optimal_unconstrained) >= best - 2,
+                        profit(&model, sizing.optimal_unconstrained) >= best - 4,
                         "Δ*={} argmax={} best={} profit(Δ*)={}",
                         sizing.optimal_unconstrained, argmax, best,
                         profit(&model, sizing.optimal_unconstrained)
