@@ -217,6 +217,21 @@ impl PoolDepth {
     }
 }
 
+/// Cumulative input amount at a discrete liquidity boundary, in raw input-mint units.
+/// The value is derived from the currently loaded snapshot and is advisory only:
+/// exact protocol quotes remain authoritative.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DepthBoundary {
+    /// Cumulative raw input consumed through this segment.
+    pub cumulative_input: u128,
+    /// Raw input consumed by this segment alone.
+    pub segment_input: u128,
+    /// Raw output liquidity available in this segment.
+    pub segment_output: u128,
+    /// Exact fee-free marginal output/input rate for this segment.
+    pub marginal_rate: (u128, u128),
+}
+
 /// One DEX integration. Implemented by protocol crates (`arb-meteora-dlmm`,
 /// future `arb-raydium-cpmm`, ...); consumed by the routing/optimizer layer.
 pub trait DexAdapter: Send + Sync {
@@ -263,6 +278,18 @@ pub trait DexAdapter: Send + Sync {
         _view: &SnapshotView,
         _swap_for_y: SwapForY,
     ) -> Option<PoolDepth> {
+        None
+    }
+
+    /// Discrete liquidity boundaries in ascending cumulative input units.
+    /// `None` means the adapter cannot expose a trustworthy boundary ladder.
+    /// Implementations must use only accounts already present in `view`.
+    fn depth_boundaries(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
         None
     }
 

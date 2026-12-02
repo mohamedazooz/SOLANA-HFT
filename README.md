@@ -1,10 +1,15 @@
-# Meteora DLMM Atomic Arbitrage — Rust Blueprint
+# SOLANA-HFT — Solana Atomic Arbitrage Engine
 
-Documentation-first blueprint for atomic two-pool Solana arbitrage, including Meteora DLMM <-> Raydium CPMM routes funded by a Kamino KLend flash loan.
+Rust workspace implementing atomic two-pool Solana arbitrage, including Meteora
+DLMM <-> Raydium CPMM/CLMM routes funded by a Kamino KLend flash loan. The
+repository includes protocol adapters, integer quote/math paths, bounded
+sizing, transaction composition, ingestion/state, and bot operations.
 
 **Scope:** Borrow token A -> DEX pool 1 swaps A->B -> DEX pool 2 swaps B->A -> repay A, all in one Solana Transaction v1 (up to 4,096 bytes), subject to the exact current protocol instruction rules.
 
-This package is an engineering specification, not production-ready trading software and not a profitability guarantee.
+This repository is not certified production-ready trading software and makes
+no profitability guarantee. Mainnet live execution remains gated by the
+operational, security, and shadow-validation requirements below.
 
 ## Read in this order
 1. `AGENTS.md`
@@ -18,7 +23,12 @@ This package is an engineering specification, not production-ready trading softw
 9. `docs/agents/multi-agent-plan.md`
 10. `docs/14-dlmm-raydium-cpmm-route.md` (cross-DEX DLMM <-> Raydium CPMM route)
 11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
-12. `docs/roadmap/phase-plan.md`
+12. `docs/16-boundary-aware-sizing.md` (BAMOS boundary-aware candidate generation and validation)
+13. `docs/roadmap/phase-plan.md`
+
+## Latest implementation work
+
+See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits.
 
 ## Running the bot
 

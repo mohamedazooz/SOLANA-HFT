@@ -14,7 +14,9 @@
 
 use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
+use arb_protocol_interface::{
+    DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+};
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
 };
@@ -326,19 +328,48 @@ impl MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<PoolDepth> {
         let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        let boundaries = self.bin_ladder_boundaries_from_state(&state, swap_for_y)?;
+        let first = boundaries.first()?;
+        let last = boundaries.last()?;
+        Some(PoolDepth {
+            absorbable_input: last.cumulative_input,
+            marginal_rate: first.marginal_rate,
+            first_step_depth: u64::try_from(first.segment_input).ok()?,
+            step_bps: state.lb_pair.bin_step,
+        })
+    }
+
+    /// Return cumulative input thresholds after each non-empty bin. These are
+    /// candidate-generation hints only; the official SDK quote validates every
+    /// candidate and remains authoritative for fees and integer rounding.
+    fn bin_ladder_boundaries(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
+        let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        self.bin_ladder_boundaries_from_state(&state, swap_for_y)
+    }
+
+    /// Shared traversal for depth summaries and BAMOS boundary candidates.
+    /// It walks only the BinArrays already hydrated in this snapshot.
+    fn bin_ladder_boundaries_from_state(
+        &self,
+        state: &QuoteState,
+        swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let step: i32 = if swap_for_y.0 { -1 } else { 1 };
-
         let by_index: HashMap<i64, &BinArray> =
             state.bin_arrays.values().map(|ba| (ba.index, ba)).collect();
         if by_index.is_empty() {
             return None;
         }
 
-        let mut absorbable_input: u128 = 0;
-        let mut first_step_depth: u64 = 0;
-        let mut marginal_rate: Option<(u128, u128)> = None;
+        let mut cumulative_input = 0u128;
+        let mut boundaries = Vec::new();
         let mut bin_id = active_id;
         for _ in 0..by_index.len() * MAX_BIN_PER_ARRAY {
             let array_index = i64::from(BinArray::bin_id_to_bin_array_index(bin_id).ok()?);
@@ -357,27 +388,19 @@ impl MeteoraDlmmAdapter {
                 bin.amount_x
             };
             if out_amount > 0 && price > 0 {
-                let (rate, in_consumed) = bin_rate_and_input(swap_for_y.0, out_amount, price)?;
-                absorbable_input = absorbable_input.checked_add(in_consumed)?;
-                if first_step_depth == 0 {
-                    first_step_depth = u64::try_from(in_consumed).ok()?;
-                    marginal_rate = Some(rate);
-                }
+                let (marginal_rate, input_for_bin) =
+                    bin_rate_and_input(swap_for_y.0, out_amount, price)?;
+                cumulative_input = cumulative_input.checked_add(input_for_bin)?;
+                boundaries.push(DepthBoundary {
+                    cumulative_input,
+                    segment_input: input_for_bin,
+                    segment_output: u128::from(out_amount),
+                    marginal_rate,
+                });
             }
             bin_id = bin_id.checked_add(step)?;
         }
-
-        let rate = marginal_rate?;
-        if first_step_depth == 0 || rate.0 == 0 || rate.1 == 0 {
-            return None;
-        }
-
-        Some(PoolDepth {
-            absorbable_input,
-            marginal_rate: rate,
-            first_step_depth,
-            step_bps: bin_step,
-        })
+        (!boundaries.is_empty()).then_some(boundaries)
     }
 }
 
@@ -441,6 +464,15 @@ impl DexAdapter for MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<PoolDepth> {
         self.bin_ladder_depth(pool, view, swap_for_y)
+    }
+
+    fn depth_boundaries(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
+        self.bin_ladder_boundaries(pool, view, swap_for_y)
     }
 
     fn discover_account_keys(
