@@ -28,11 +28,26 @@ Base commit: `513808532e18711bc6728b2f4f95e19cafb3d4dc` (PR #12 merge).
   `cargo` and `rustc` are not installed. No claim of compile-verified status.
 - `ARB_LIVE=0` and `DRY_RUN=true` remain mandatory.
 
-## Open work — Phase D/E
+## Phase D implementation status
 
-- Persistent pending-submission journal and restart recovery.
-- Bundle-to-transaction signature correlation.
-- Finalized-only settlement and actual loan-token/native-SOL balance deltas.
-- Realized PnL ledger with explicit handling of unrelated wallet activity.
+The durable pre-dispatch signature journal, Jito bundle correlation, finalized `getTransaction` retrieval, loan-ATA balance reconciliation, actual fee/tip attribution, wallet SOL movement identity, and signature-keyed realized-PnL ledger have been implemented in the follow-up revision. See `docs/19-finalized-transaction-reconciliation.md` for exact invariants.
+
+## Remaining Phase D/E gates
+
+- Freshness-bounded dynamic valuation for non-WSOL loan assets; the current `raw_per_lamport` remains config-supplied.
+- Token-2022 withheld-fee extension differential fixtures and explicit supported-mint policy.
 - Differential SDK quote fixtures for every supported fee mode and direction.
-- Full cargo fmt/check/clippy/test and long-running mainnet shadow soak.
+- Full `cargo fmt/check/clippy/test` on Rust 1.82+ and pinned dependencies.
+- 24-hour mainnet shadow soak; no live broadcast during this gate.
+
+
+## Phase E implementation status
+
+The first hot-path optimization increment is in `PHASE-E-IMPLEMENTATION-REPORT.md`:
+- The sizing optimizer returns its cached winning `ArbPlan` rather than
+  performing a duplicate final quote.
+- Dynamic tip changes reprice external costs without re-running both DEX quotes.
+- Optimizer wall-time telemetry and candidate counts are emitted in cycle logs.
+
+These are source changes, not measured speedup claims. Release-mode Criterion
+benchmarks, flamegraphs, and 24-hour shadow validation remain outstanding.

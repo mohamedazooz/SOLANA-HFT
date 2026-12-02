@@ -5,3 +5,7 @@
 !.env.example
 *.keypair.json
 .agent/
+
+# Durable runtime journals contain wallet/transaction accounting state.
+/data/
+*.json.tmp

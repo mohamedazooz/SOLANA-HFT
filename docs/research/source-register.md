@@ -71,3 +71,28 @@ Solana JSON-RPC account subscriptions are not a replayable event log. A
 reconnect restores subscriptions, not missed history; the application must
 reconcile the tracked account set using confirmed HTTP RPC before trading
 resumes.
+
+## Solana finalized settlement and transaction metadata
+- `getSignatureStatuses` recent-cache/history behavior and confirmationStatus fields: https://solana.com/docs/rpc/http/getsignaturestatuses
+- `getTransaction` metadata (`meta.fee`, `preBalances`, `postBalances`, `preTokenBalances`, `postTokenBalances`) and V1 `maxSupportedTransactionVersion`: https://solana.com/docs/rpc/http/gettransaction
+- Confirmation/finality semantics and expiry/retry behavior: https://solana.com/docs/advanced/confirmation
+- Jito `getBundleStatuses` response includes transaction signatures; bundle receipt alone is not proof of landing: https://docs.jito.wtf/lowlatencytxnsend/
+
+
+## Solana runtime performance and transaction landing (Phase E)
+- Transaction pipeline stages and Agave source references: https://solana.com/developers/docs/core/transactions/transaction-pipeline
+- Transaction landing guidance (fresh blockhash, priority fee, measured CU limit, retries/idempotency): https://solana.com/developers/docs/tools/transaction-landing
+- Transaction fee structure and scheduler priority-cost formula: https://solana.com/developers/docs/core/fees/fee-structure
+- Transaction v1 compute-budget semantics: https://solana.com/developers/docs/core/fees/compute-budget
+- Yellowstone Geyser gRPC open-source implementation: https://github.com/rpcpool/yellowstone-grpc
+- Jito low-latency transaction submission, tips and bundle landing semantics: https://docs.jito.wtf/lowlatencytxnsend/
+- Jito bundle status and DBI routes: https://docs.jito.wtf/bundles/
+
+Performance notes: optimize measured CPU work and end-to-end landing probability,
+not only local quote throughput. Do not transplant legacy Compute Budget
+instructions into Transaction v1; use the v1 message config semantics. A
+Jito `bundle_id` is receipt/correlation metadata, not proof of landing.
+
+- Criterion.rs statistical microbenchmarking: https://github.com/criterion-rs/criterion.rs
+- Rust cargo-flamegraph profiling: https://github.com/flamegraph-rs/flamegraph
+- Tokio Console async task/resource diagnostics: https://github.com/tokio-rs/console

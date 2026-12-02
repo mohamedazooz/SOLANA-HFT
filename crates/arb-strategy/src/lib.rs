@@ -16,7 +16,6 @@ use arb_types::{
 };
 use solana_pubkey::Pubkey;
 
-pub mod bamos;
 pub mod evaluation;
 pub mod optimizer;
 pub mod risk;
@@ -91,6 +90,53 @@ pub struct ArbPlan {
     pub fee_ledger: FeeLedger,
     /// Combined provenance of the state used for all quotes.
     pub provenance: QuoteProvenance,
+}
+
+impl ArbPlan {
+    /// Reprice transaction-level lamport costs while preserving the exact AMM
+    /// quotes, flash-loan terms and state provenance. Safe for dynamic tip
+    /// changes because the tip does not alter either swap's input/output.
+    /// External fee entries are rebuilt so repeated calls cannot double-count.
+    pub fn reprice_external_costs(&mut self, costs: &ExternalCosts) -> ArbResult<()> {
+        let cost_lamports = costs.total_lamports()?;
+        let cost_in_loan_units = convert_costs_conservative(
+            cost_lamports,
+            &self.loop_def.loan_mint,
+            costs.raw_per_lamport,
+        )?;
+        let cost_in_loan_i128 = i128::try_from(cost_in_loan_units)
+            .map_err(|_| MathError::NotU64)?;
+        let net_profit_raw = self
+            .gross_profit_raw
+            .checked_sub(cost_in_loan_i128)
+            .ok_or(MathError::SubUnderflow)?;
+
+        self.fee_ledger.retain_non_lamport_denominated();
+        if costs.network_fee_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::NetworkFeeLamports,
+                costs.network_fee_lamports,
+                Pubkey::default(),
+            );
+        }
+        if costs.priority_fee_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::PriorityFeeLamports,
+                costs.priority_fee_lamports,
+                Pubkey::default(),
+            );
+        }
+        if costs.tip_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::JitoTipLamports,
+                costs.tip_lamports,
+                Pubkey::default(),
+            );
+        }
+        self.cost_lamports = cost_lamports;
+        self.net_profit_raw = net_profit_raw;
+        Ok(())
+    }
 }
 
 /// Derive a leg direction from pool mints. The leg must consume `input_mint`;
@@ -326,5 +372,123 @@ pub fn combined_provenance<'a>(
         provider: arb_types::ProviderId::new("strategy-composition"),
         account_digests: digests,
         computed_at_ns,
+    }
+}
+
+
+#[cfg(test)]
+mod external_cost_repricing_tests {
+    use super::*;
+    use arb_types::{ProviderId, Slot};
+
+    fn provenance() -> QuoteProvenance {
+        QuoteProvenance {
+            slot: Slot(7),
+            provider: ProviderId::new("unit-test"),
+            account_digests: Vec::new(),
+            computed_at_ns: UnixTimestampNs(1),
+        }
+    }
+
+    fn quote() -> ProtocolQuote {
+        ProtocolQuote {
+            amount_out: 100,
+            consumed_input: 100,
+            fee: 1,
+            protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_on_output: false,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: provenance(),
+        }
+    }
+
+    fn plan() -> ArbPlan {
+        let mint = Pubkey::new_unique();
+        let mut fee_ledger = FeeLedger::new();
+        fee_ledger.add(FeeComponent::DexFee, 2, mint);
+        fee_ledger.add(FeeComponent::NetworkFeeLamports, 99, Pubkey::default());
+        ArbPlan {
+            loop_def: ArbLoop {
+                flash_reserve: Pubkey::new_unique(),
+                loan_mint: mint,
+                pool_a: Pubkey::new_unique(),
+                pool_b: Pubkey::new_unique(),
+            },
+            loan_amount: 100,
+            flash_terms: FlashLoanTerms {
+                principal: 100,
+                repay_amount: 100,
+                origination_fee: 1,
+                mint,
+                required_accounts: Vec::new(),
+                provenance: provenance(),
+            },
+            leg_a: quote(),
+            leg_b: quote(),
+            leg_a_direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: mint,
+                output_mint: Pubkey::new_unique(),
+            },
+            leg_b_direction: LegDirection {
+                swap_for_y: SwapForY::Y_TO_X,
+                input_mint: Pubkey::new_unique(),
+                output_mint: mint,
+            },
+            total_repayment: 101,
+            cost_lamports: 99,
+            gross_profit_raw: 1_000,
+            net_profit_raw: 802,
+            fee_ledger,
+            provenance: provenance(),
+        }
+    }
+
+    #[test]
+    fn dynamic_tip_repricing_preserves_quote_fees_and_replaces_external_costs() {
+        let mut plan = plan();
+        let costs = ExternalCosts {
+            network_fee_lamports: 5,
+            priority_fee_lamports: 2,
+            tip_lamports: 3,
+            raw_per_lamport: Some((2, 1)),
+        };
+        plan.reprice_external_costs(&costs).unwrap();
+        assert_eq!(plan.cost_lamports, 10);
+        assert_eq!(plan.net_profit_raw, 980);
+        assert_eq!(plan.fee_ledger.total_lamports(), 10);
+        assert_eq!(plan.fee_ledger.total_for(&plan.loop_def.loan_mint), 2);
+
+        let updated = ExternalCosts { tip_lamports: 5, ..costs };
+        plan.reprice_external_costs(&updated).unwrap();
+        assert_eq!(plan.cost_lamports, 12);
+        assert_eq!(plan.net_profit_raw, 976);
+        assert_eq!(plan.fee_ledger.total_lamports(), 12);
+        assert_eq!(
+            plan.fee_ledger.entries().iter().filter(|entry|
+                entry.component == FeeComponent::JitoTipLamports
+            ).count(),
+            1,
+        );
+    }
+
+    #[test]
+    fn repricing_rejects_unvalued_nonzero_lamport_costs_without_mutation() {
+        let mut plan = plan();
+        let original_cost = plan.cost_lamports;
+        let original_net = plan.net_profit_raw;
+        let result = plan.reprice_external_costs(&ExternalCosts {
+            network_fee_lamports: 5,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: None,
+        });
+        assert!(result.is_err());
+        assert_eq!(plan.cost_lamports, original_cost);
+        assert_eq!(plan.net_profit_raw, original_net);
     }
 }

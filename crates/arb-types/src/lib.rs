@@ -283,6 +283,14 @@ impl FeeLedger {
             .sum()
     }
 
+    /// Remove only lamport-denominated entries so external costs can be
+    /// repriced without touching the already-computed protocol fee ledger.
+    /// This is used when a dynamic Jito bid changes after quote optimization.
+    pub fn retain_non_lamport_denominated(&mut self) {
+        self.entries
+            .retain(|entry| !entry.component.lamports_denominated());
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

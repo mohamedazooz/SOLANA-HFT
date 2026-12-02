@@ -5,6 +5,7 @@
 - `Cargo.toml`
 - `README.md`
 - `PHASE-ABC-IMPLEMENTATION-REPORT.md`
+- `PHASE-E-IMPLEMENTATION-REPORT.md`
 - `POST-MERGE-AUDIT.md`
 - `docs/00-project-overview-ar.md`
 - `docs/01-architecture.md`
@@ -23,6 +24,8 @@
 - `docs/16-boundary-aware-sizing.md`
 - `docs/17-amm-models-and-fee-accounting.md`
 - `docs/18-submission-lifecycle-and-realized-pnl.md`
+- `docs/19-finalized-transaction-reconciliation.md`
+- `docs/20-phase-e-performance-engineering.md`
 - `FOLLOW-UP-IMPLEMENTATION-REPORT.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
@@ -53,4 +56,6 @@
 - `crates/arb-executor/src/landing.rs` — measured landing EWMA + status interface
 - `crates/arb-executor/src/metrics.rs` — Prometheus counters/gauges
 - `crates/arb-state/src/reconcile.rs` — finalized-RPC reconciliation
-- `apps/bot/src/submission_journal.rs` — durable pending-submission journal and idempotent terminal processing
+- `apps/bot/src/submission_journal.rs` — pre-dispatch signature journal, durable correlation, and idempotent reconciliation state
+- `apps/bot/src/realized_pnl_ledger.rs` — signature-keyed durable realized-PnL ledger
+- `apps/bot/src/transaction_reconciliation.rs` — finalized V1 transaction identity, balance, fee, and tip reconciliation

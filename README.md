@@ -25,11 +25,12 @@ operational, security, and shadow-validation requirements below.
 11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
 12. `docs/16-boundary-aware-sizing.md` (BAMOS boundary-aware candidate generation and validation)
 13. `docs/17-amm-models-and-fee-accounting.md` (separate DLMM/CPMM/CLMM/DAMM v2 curve and fee semantics)
-14. `docs/roadmap/phase-plan.md`
+14. `docs/20-phase-e-performance-engineering.md` (measured hot-path optimization and Phase E gates)
+15. `docs/roadmap/phase-plan.md`
 
 ## Latest implementation work
 
-See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits.
+See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits. See `PHASE-E-IMPLEMENTATION-REPORT.md` for the first hot-path optimization increment and its uncompleted benchmark/CI gates.
 
 ## Running the bot
 
@@ -82,4 +83,4 @@ Meteora's public developer documentation describes the DLMM account model and SD
 
 ## Submission journal and realized accounting status
 
-The bot now persists pending direct-signature and Jito-bundle submissions in a versioned local journal (`HFT_SUBMISSION_JOURNAL`, default `data/submission-journal.json`) and restores them after restart. Direct-RPC outcomes are terminal only at `finalized`. Quote PnL is not booked as realized PnL. See [`docs/18-submission-lifecycle-and-realized-pnl.md`](docs/18-submission-lifecycle-and-realized-pnl.md) for implemented behavior and the remaining transaction-signature / balance-reconciliation gates. This follow-up has not been Rust-compiled in the current environment; live execution remains disabled.
+The bot now persists signed Transaction V1 signatures before network dispatch, correlates Jito bundles to the locally extracted signature, waits for finalized signature status, fetches `getTransaction` with V1 support, reconciles exact loan-ATA token deltas plus actual fees/tips and wallet SOL balance movements, and writes an idempotent signature-keyed realized-PnL ledger. See [`docs/19-finalized-transaction-reconciliation.md`](docs/19-finalized-transaction-reconciliation.md) for the accounting invariants and remaining safety gates. The configured loan-mint valuation still needs a freshness-bounded oracle for non-WSOL assets. This follow-up has not been Rust-compiled in the current environment; live execution remains disabled.

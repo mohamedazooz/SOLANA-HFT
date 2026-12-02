@@ -18,3 +18,5 @@
 | P13 | fuzz, stress, security | no unresolved critical/high findings |
 | P14 | shadow soak | stability and prediction-drift thresholds |
 | P15 | production review | human sign-off and rollback runbook |
+
+| P16 | Phase E hot-path performance and runtime hardening | release benchmarks, quote parity, p50/p95/p99 telemetry, fault-injected shadow soak |
