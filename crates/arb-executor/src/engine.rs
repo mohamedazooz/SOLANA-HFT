@@ -7,6 +7,7 @@
 //! the whole pipeline is testable offline against fixtures.
 
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
+use base64::Engine as _;
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
@@ -15,7 +16,7 @@ use arb_state::AccountStore;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
-use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
+use arb_strategy::{ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
@@ -62,6 +63,7 @@ pub struct CycleReport {
     pub tip_lamports: u64,
     pub candidates_evaluated: usize,
     pub candidates_infeasible: usize,
+    pub optimization_elapsed_ns: u64,
 }
 
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
@@ -403,14 +405,10 @@ impl Engine {
                 tip_lamports,
                 ..costs
             };
-            plan = evaluate_loop(
-                loop_def,
-                self.flash.as_ref(),
-                self.dex.as_ref(),
-                &view,
-                plan.loan_amount,
-                &costs,
-            )?;
+            // A Jito bid changes transaction-level cost only. Preserve the
+            // exact quote/provenance and reprice instead of decoding and
+            // quoting both pools a second time.
+            plan.reprice_external_costs(&costs)?;
         }
 
         let slippage_num = 10_000u64
@@ -518,8 +516,10 @@ impl Engine {
             &outcome,
             ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
         ) {
-            if let Some(ledger) = &self.risk_ledger {
-                ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+            if self.executor.submission_intent_sink.is_none() {
+                if let Some(ledger) = &self.risk_ledger {
+                    ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+                }
             }
         }
 
@@ -534,6 +534,7 @@ impl Engine {
             tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
             candidates_evaluated: report.evaluated,
             candidates_infeasible: report.infeasible,
+            optimization_elapsed_ns: report.elapsed_ns,
         }))
     }
 }
@@ -618,8 +619,12 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Submitter for CountingSubmitter {
-        fn signed_wire(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<String> {
-            Ok("signed-wire".to_string())
+        fn signed_wire(&self, sealed: &arb_tx::SealedV1) -> ArbResult<String> {
+            let mut wire = sealed.unsigned_wire();
+            let count = usize::from(sealed.num_signatures);
+            let start = wire.len().saturating_sub(count * 64);
+            for chunk in wire[start..].chunks_exact_mut(64) { chunk.copy_from_slice(&[9u8; 64]); }
+            Ok(base64::engine::general_purpose::STANDARD.encode(wire))
         }
         fn submit(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);

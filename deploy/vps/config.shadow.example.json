@@ -1,0 +1,12 @@
+{
+  "wallet_pubkey": "REPLACE_WITH_EXECUTION_WALLET_PUBKEY",
+  "risk": {
+    "max_bin_arrays_per_swap": 4,
+    "reject_on_bin_array_bound": true,
+    "max_message_size": 4096,
+    "loaded_accounts_data_size_limit": 67108864
+  },
+  "strategy": {
+    "metrics_bind": "127.0.0.1:9100"
+  }
+}

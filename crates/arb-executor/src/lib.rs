@@ -38,6 +38,36 @@ pub trait Submitter: Send + Sync {
     fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String>;
     /// Submits the sealed v1 transaction and returns its signature.
     fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature>;
+    /// Sends the exact already-signed wire bytes that were journaled. The
+    /// default preserves compatibility for deterministic test submitters.
+    fn submit_signed_wire(&self, sealed: &SealedV1, _wire_b64: &str) -> ArbResult<Signature> {
+        self.submit(sealed)
+    }
+    /// Extracts the first transaction signature from the exact signed V1 wire
+    /// bytes. This allows durable bundle correlation before dispatch returns.
+    fn signature_from_wire(&self, sealed: &SealedV1, wire_b64: &str) -> ArbResult<Signature> {
+        let wire = BASE64.decode(wire_b64).map_err(|e| ArbError::Executor(format!("signed V1 wire base64 decode failed: {e}")))?;
+        if wire.len() != sealed.size_bytes {
+            return Err(ArbError::Executor(format!("signed V1 wire size mismatch: expected {}, received {}", sealed.size_bytes, wire.len())));
+        }
+        let signature_bytes = usize::from(sealed.num_signatures).checked_mul(64)
+            .ok_or_else(|| ArbError::Executor("V1 signature byte count overflow".into()))?;
+        if sealed.num_signatures == 0 || wire.len() < signature_bytes {
+            return Err(ArbError::Executor("signed V1 wire is missing signature tail".into()));
+        }
+        let start = wire.len() - signature_bytes;
+        let first: [u8; 64] = wire.get(start..start + 64)
+            .ok_or_else(|| ArbError::Executor("signed V1 first signature missing".into()))?
+            .try_into().map_err(|_| ArbError::Executor("signed V1 signature has invalid length".into()))?;
+        Ok(Signature::from(first))
+    }
+}
+
+/// Durable intent hook invoked after signing but before any network dispatch.
+/// Implementations must synchronously persist the signature or reject submission.
+pub trait SubmissionIntentSink: Send + Sync {
+    fn before_dispatch(&self, signature: &str) -> ArbResult<()>;
+    fn after_bundle_dispatch(&self, signature: &str, bundle_id: &str) -> ArbResult<()>;
 }
 
 /// Transport-level Jito bundle dispatch. Receives the already-signed base64
@@ -220,6 +250,7 @@ pub enum ExecutionOutcome {
     },
     BundleSubmitted {
         bundle_id: String,
+        signature: String,
         units_consumed: u64,
     },
     SimulatedOnly {
@@ -238,6 +269,7 @@ pub struct Executor {
     pub simulator: Box<dyn Simulator>,
     pub submitter: Option<Box<dyn Submitter>>,
     pub bundle_dispatcher: Option<Box<dyn BundleDispatcher>>,
+    pub submission_intent_sink: Option<std::sync::Arc<dyn SubmissionIntentSink>>,
     pub kill_switch: KillSwitch,
 }
 
@@ -253,6 +285,7 @@ impl Executor {
             simulator,
             submitter,
             bundle_dispatcher: None,
+            submission_intent_sink: None,
             kill_switch,
         }
     }
@@ -261,6 +294,13 @@ impl Executor {
     /// routed as bundles instead of plain RPC sends.
     pub fn with_bundle_dispatcher(mut self, dispatcher: Box<dyn BundleDispatcher>) -> Self {
         self.bundle_dispatcher = Some(dispatcher);
+        self
+    }
+
+    /// Installs the durable pre-dispatch journal hook. Live submission is
+    /// rejected if the hook cannot synchronously persist the signed tx id.
+    pub fn with_submission_intent_sink(mut self, sink: std::sync::Arc<dyn SubmissionIntentSink>) -> Self {
+        self.submission_intent_sink = Some(sink);
         self
     }
 
@@ -314,13 +354,23 @@ impl Executor {
                 })?;
                 if let Some(dispatcher) = &self.bundle_dispatcher {
                     let tx_b64 = submitter.signed_wire(sealed)?;
+                    let signature = submitter.signature_from_wire(sealed, &tx_b64)?.to_string();
+                    if let Some(sink) = &self.submission_intent_sink { sink.before_dispatch(&signature)?; }
                     let bundle_id = dispatcher.dispatch(&tx_b64)?;
+                    if let Some(sink) = &self.submission_intent_sink { sink.after_bundle_dispatch(&signature, &bundle_id)?; }
                     return Ok(ExecutionOutcome::BundleSubmitted {
                         bundle_id,
+                        signature,
                         units_consumed: report.units_consumed,
                     });
                 }
-                let signature = submitter.submit(sealed)?;
+                let wire = submitter.signed_wire(sealed)?;
+                let expected_signature = submitter.signature_from_wire(sealed, &wire)?;
+                if let Some(sink) = &self.submission_intent_sink { sink.before_dispatch(&expected_signature.to_string())?; }
+                let signature = submitter.submit_signed_wire(sealed, &wire)?;
+                if signature != expected_signature {
+                    return Err(ArbError::Executor("submitted transaction signature differs from the durably journaled signed V1 payload".into()));
+                }
                 Ok(ExecutionOutcome::Submitted {
                     signature: signature.to_string(),
                     units_consumed: report.units_consumed,
@@ -388,8 +438,12 @@ mod tests {
     }
 
     impl Submitter for MockSubmitter {
-        fn signed_wire(&self, _sealed: &SealedV1) -> ArbResult<String> {
-            Ok("signed-wire".to_string())
+        fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String> {
+            let mut wire = sealed.unsigned_wire();
+            let count = usize::from(sealed.num_signatures);
+            let start = wire.len().saturating_sub(count * 64);
+            for chunk in wire[start..].chunks_exact_mut(64) { chunk.copy_from_slice(&[7u8; 64]); }
+            Ok(BASE64.encode(wire))
         }
         fn submit(&self, _sealed: &SealedV1) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -895,9 +949,11 @@ mod tests {
         match outcome {
             ExecutionOutcome::BundleSubmitted {
                 bundle_id,
+                signature,
                 units_consumed,
             } => {
                 assert_eq!(bundle_id, "bundle-abc");
+                assert_eq!(signature, Signature::from([7u8; 64]).to_string());
                 assert_eq!(units_consumed, 100);
             }
             _ => panic!("supported transaction must route through Jito bundle dispatcher"),
