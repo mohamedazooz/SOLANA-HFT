@@ -13,7 +13,6 @@ use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, S
 use arb_executor::engine::{CycleReport, Engine};
 use arb_executor::landing::{LandingStatus, LandingStatusSource, LandingTracker, SubmissionRef};
 mod submission_journal;
-use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use arb_executor::metrics::Metrics;
 use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::{
@@ -43,6 +42,7 @@ use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use tracing::{debug, error, info, warn};
 
 #[derive(Debug, Parser)]
@@ -328,8 +328,7 @@ fn run(args: &Args) -> ArbResult<i32> {
 
     let journal_path = std::env::var("HFT_SUBMISSION_JOURNAL")
         .unwrap_or_else(|_| "data/submission-journal.json".to_string());
-    let submission_journal = SubmissionJournal::open(&journal_path)
-        .map_err(ArbError::Executor)?;
+    let submission_journal = SubmissionJournal::open(&journal_path).map_err(ArbError::Executor)?;
     let recovered_pending = submission_journal.pending();
     info!(journal = %journal_path, recovered = recovered_pending.len(),
         "submission journal loaded; pending submissions restored");
@@ -964,16 +963,21 @@ impl Bot {
         let expected_net_profit_lamports = raw_to_lamports(
             report.net_profit_raw,
             self.engine.strategy.loan_mint_raw_per_lamport,
-        ).unwrap_or(0);
+        )
+        .unwrap_or(0);
         let pending = PendingSubmission {
             reference,
-            fee_lamports: report.priority_fee_lamports.saturating_add(report.tip_lamports),
+            fee_lamports: report
+                .priority_fee_lamports
+                .saturating_add(report.tip_lamports),
             cost_lamports: report.cost_lamports,
             expected_net_profit_lamports,
             submitted_at_ms: now_ms(),
             outcome: JournalOutcome::AwaitingFinality,
         };
-        let inserted = self.submission_journal.insert(pending.clone())
+        let inserted = self
+            .submission_journal
+            .insert(pending.clone())
             .map_err(ArbError::Executor)?;
         if inserted {
             self.pending.push(pending);
@@ -986,9 +990,13 @@ impl Bot {
     /// Polls landing state. Only finalized transaction status is terminal.
     /// A quote is not realized PnL; balance/fee reconciliation is a separate gate.
     fn poll_pending(&mut self) {
-        if self.pending.is_empty() { return; }
+        if self.pending.is_empty() {
+            return;
+        }
         let now = now_ms();
-        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS { return; }
+        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS {
+            return;
+        }
         self.last_pending_poll_ms = now;
 
         let mut remaining = Vec::with_capacity(self.pending.len());
@@ -1005,12 +1013,16 @@ impl Bot {
                 continue;
             }
             polls += 1;
-            match self.landing_source.status(pending.reference.as_submission_ref()) {
+            match self
+                .landing_source
+                .status(pending.reference.as_submission_ref())
+            {
                 Ok(LandingStatus::Landed) => {
                     let key = pending.reference.key();
-                    match self.submission_journal.mark_outcome(
-                        &key, JournalOutcome::FinalizedSuccessAwaitingReconciliation,
-                    ) {
+                    match self
+                        .submission_journal
+                        .mark_outcome(&key, JournalOutcome::FinalizedSuccessAwaitingReconciliation)
+                    {
                         Ok(true) => {
                             self.landing_tracker.record(pending.fee_lamports, true);
                             Metrics::inc(&self.metrics.landed);
@@ -1018,7 +1030,10 @@ impl Bot {
                                 planned_cost_lamports = pending.cost_lamports,
                                 expected_net_profit_lamports = pending.expected_net_profit_lamports,
                                 "submission finalized; record retained until balance reconciliation");
-                            remaining.push(PendingSubmission { outcome: JournalOutcome::FinalizedSuccessAwaitingReconciliation, ..pending });
+                            remaining.push(PendingSubmission {
+                                outcome: JournalOutcome::FinalizedSuccessAwaitingReconciliation,
+                                ..pending
+                            });
                         }
                         Ok(false) => remaining.push(pending),
                         Err(err) => {
@@ -1029,16 +1044,20 @@ impl Bot {
                 }
                 Ok(LandingStatus::Failed) => {
                     let key = pending.reference.key();
-                    match self.submission_journal.mark_outcome(
-                        &key, JournalOutcome::FinalizedFailureAwaitingReconciliation,
-                    ) {
+                    match self
+                        .submission_journal
+                        .mark_outcome(&key, JournalOutcome::FinalizedFailureAwaitingReconciliation)
+                    {
                         Ok(true) => {
                             self.landing_tracker.record(pending.fee_lamports, false);
                             Metrics::inc(&self.metrics.failed);
                             warn!(fee_lamports = pending.fee_lamports,
                                 planned_cost_lamports = pending.cost_lamports,
                                 "submission failed; record retained for exact fee/PnL reconciliation");
-                            remaining.push(PendingSubmission { outcome: JournalOutcome::FinalizedFailureAwaitingReconciliation, ..pending });
+                            remaining.push(PendingSubmission {
+                                outcome: JournalOutcome::FinalizedFailureAwaitingReconciliation,
+                                ..pending
+                            });
                         }
                         Ok(false) => remaining.push(pending),
                         Err(err) => {
