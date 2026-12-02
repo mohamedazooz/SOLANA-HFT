@@ -51,3 +51,10 @@ The first hot-path optimization increment is in `PHASE-E-IMPLEMENTATION-REPORT.m
 
 These are source changes, not measured speedup claims. Release-mode Criterion
 benchmarks, flamegraphs, and 24-hour shadow validation remain outstanding.
+
+
+## Phase F BinArray and VPS handoff status
+
+Phase F source changes and deployment assets are documented in `PHASE-F-IMPLEMENTATION-REPORT.md`, `docs/21-meteora-bin-array-engineering.md`, and `HANDOFF.md`. The adapter now validates BinArray parent pool, signed index/PDA correspondence, snapshot key and duplicate index; validates bitmap-extension parent/key; passes the configured `risk.max_bin_arrays_per_swap` to the official SDK selection helper; and traverses depth with a bounded current-array cursor. Added fixture coverage includes negative signed array-index semantics, cross-array Y->X traversal, wrong parent pool and wrong PDA/index.
+
+VPS deployment assets target Ubuntu 24.04 and keep the service in shadow mode. Static checks (Bash syntax, JSON/TOML parsing and diff whitespace checks) pass. Rust formatting, compilation, Clippy and tests have **not** been run in this container because `cargo`, `rustc` and `rustfmt` are unavailable. The VPS build script is a mandatory acceptance gate; Phase F is not compile-verified.

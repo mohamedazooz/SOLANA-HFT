@@ -26,9 +26,9 @@ use commons::dlmm::client::args::{Swap, Swap2};
 use commons::dlmm::types::RemainingAccountsInfo;
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
-    derive_bin_array_bitmap_extension, derive_event_authority_pda, get_bin_array_pubkeys_for_swap,
-    get_price_from_id, pod_read_unaligned_skip_disc, quote_exact_in, BinArrayExtension,
-    LbPairExtension, MAX_BIN_PER_ARRAY,
+    derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
+    get_bin_array_pubkeys_for_swap, get_price_from_id, pod_read_unaligned_skip_disc,
+    quote_exact_in, BinArrayExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
 };
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -50,9 +50,8 @@ fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
 #[derive(Debug, Clone)]
 pub struct MeteoraDlmmAdapter {
     program_id: Pubkey,
-    /// How many bin arrays the official quote/ix builder walks ahead of the
-    /// active one (`get_bin_array_pubkeys_for_swap` take count). The official
-    /// CLI default is 3.
+    /// Directional BinArray selection count passed to the official
+    /// `get_bin_array_pubkeys_for_swap` helper.
     bin_array_take_count: u8,
     /// Risk cap: never touch more bin arrays than this per swap.
     max_bin_arrays: usize,
@@ -91,9 +90,30 @@ impl MeteoraDlmmAdapter {
         })
     }
 
-    /// Default mainnet adapter with the official CLI bounds.
+    /// Default mainnet adapter with a bounded four-array working set.
     pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
-        Self::new(Self::DEFAULT_PROGRAM_ID, 3, 4, max_slot_skew)
+        Self::mainnet_with_bin_array_cap(max_slot_skew, 4)
+    }
+
+    /// Mainnet adapter whose directional BinArray fetch count and hard cap are
+    /// supplied by the runtime risk configuration. The configured cap is
+    /// passed to the official SDK helper; it is not inferred from a UI price.
+    pub fn mainnet_with_bin_array_cap(
+        max_slot_skew: u64,
+        max_bin_arrays: usize,
+    ) -> ArbResult<Self> {
+        let take_count = u8::try_from(max_bin_arrays).map_err(|_| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "risk.max_bin_arrays_per_swap",
+                reason: "must fit u8".into(),
+            })
+        })?;
+        Self::new(
+            Self::DEFAULT_PROGRAM_ID,
+            take_count,
+            max_bin_arrays,
+            max_slot_skew,
+        )
     }
 
     /// Decode and validate a raw `LbPair` account snapshot.
@@ -248,7 +268,22 @@ impl MeteoraDlmmAdapter {
 
         let (bitmap_ext_key, _) = derive_bin_array_bitmap_extension(*pool);
         let bitmap_ext = match view.get(&bitmap_ext_key) {
-            Some(snap) => Some(self.decode_bitmap_extension(snap)?),
+            Some(snap) => {
+                if snap.pubkey != bitmap_ext_key {
+                    return Err(ArbError::Protocol(format!(
+                        "bitmap extension snapshot key mismatch: expected {bitmap_ext_key}, got {}",
+                        snap.pubkey
+                    )));
+                }
+                let decoded = self.decode_bitmap_extension(snap)?;
+                if decoded.lb_pair != *pool {
+                    return Err(ArbError::Protocol(format!(
+                        "bitmap extension {} belongs to {}, expected pool {}",
+                        snap.pubkey, decoded.lb_pair, pool
+                    )));
+                }
+                Some(decoded)
+            }
             None => None,
         };
 
@@ -258,7 +293,35 @@ impl MeteoraDlmmAdapter {
         let mut bin_arrays = HashMap::with_capacity(bin_array_keys.len());
         for key in &bin_array_keys {
             let snap = view.require(key)?;
+            if snap.pubkey != *key {
+                return Err(ArbError::Protocol(format!(
+                    "BinArray snapshot key mismatch: requested {key}, snapshot contains {}",
+                    snap.pubkey
+                )));
+            }
             let decoded = self.decode_bin_array(snap)?;
+            if decoded.lb_pair != *pool {
+                return Err(ArbError::Protocol(format!(
+                    "BinArray {key} belongs to {}, expected pool {pool}",
+                    decoded.lb_pair
+                )));
+            }
+            let (expected_key, _) = derive_bin_array_pda(*pool, decoded.index);
+            if expected_key != *key {
+                return Err(ArbError::Protocol(format!(
+                    "BinArray PDA/index mismatch: key {key}, decoded index {}, expected {expected_key}",
+                    decoded.index
+                )));
+            }
+            if bin_arrays
+                .values()
+                .any(|existing: &BinArray| existing.index == decoded.index)
+            {
+                return Err(ArbError::Protocol(format!(
+                    "duplicate BinArray index {} for pool {pool}",
+                    decoded.index
+                )));
+            }
             bin_arrays.insert(*key, decoded);
         }
 
@@ -362,18 +425,29 @@ impl MeteoraDlmmAdapter {
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let step: i32 = if swap_for_y.0 { -1 } else { 1 };
-        let by_index: HashMap<i64, &BinArray> =
-            state.bin_arrays.values().map(|ba| (ba.index, ba)).collect();
-        if by_index.is_empty() {
+        // Keep a cursor to the current array. At most one lookup per array
+        // boundary is needed; avoid rebuilding a second HashMap on every
+        // optimizer depth query. The official quote still receives its
+        // Pubkey-keyed HashMap unchanged.
+        if state.bin_arrays.is_empty() {
             return None;
         }
 
         let mut cumulative_input = 0u128;
         let mut boundaries = Vec::new();
         let mut bin_id = active_id;
-        for _ in 0..by_index.len() * MAX_BIN_PER_ARRAY {
+        let mut current_array_index: Option<i64> = None;
+        let mut current_bin_array: Option<&BinArray> = None;
+        for _ in 0..state.bin_arrays.len() * MAX_BIN_PER_ARRAY {
             let array_index = i64::from(BinArray::bin_id_to_bin_array_index(bin_id).ok()?);
-            let Some(bin_array) = by_index.get(&array_index) else {
+            if current_array_index != Some(array_index) {
+                current_bin_array = state
+                    .bin_arrays
+                    .values()
+                    .find(|candidate| candidate.index == array_index);
+                current_array_index = Some(array_index);
+            }
+            let Some(bin_array) = current_bin_array else {
                 break;
             };
             let bin = bin_array.get_bin(bin_id).ok()?;
@@ -487,6 +561,22 @@ impl DexAdapter for MeteoraDlmmAdapter {
             .get(&bitmap_ext_key)
             .map(|s| self.decode_bitmap_extension(s))
             .transpose()?;
+        if bootstrap
+            .get(&bitmap_ext_key)
+            .is_some_and(|snapshot| snapshot.pubkey != bitmap_ext_key)
+        {
+            return Err(ArbError::Protocol(format!(
+                "bitmap extension snapshot key mismatch for {bitmap_ext_key}"
+            )));
+        }
+        if bitmap_ext
+            .as_ref()
+            .is_some_and(|extension| extension.lb_pair != *pool)
+        {
+            return Err(ArbError::Protocol(format!(
+                "bitmap extension {bitmap_ext_key} belongs to a different pool"
+            )));
+        }
 
         let bin_array_keys =
             self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y)?;
