@@ -191,42 +191,40 @@ pub fn optimize_loan_amount(
         )?;
     }
 
-    if budget > 0 {
-        if best_amount.is_some() {
-            let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
-            let mut improved_locally = true;
-            while budget > 0 && step >= 1 && improved_locally {
-                improved_locally = false;
-                // Re-read the best point each iteration. The previous version
-                // captured the initial best amount and kept probing around it
-                // even after a better point had been found.
-                let current = best_amount.expect("checked above");
-                let upsides = [
-                    current.saturating_sub(step).max(bounds.min_loan_amount),
-                    current.saturating_add(step).min(bounds.max_loan_amount),
-                ];
-                for candidate in upsides {
-                    if budget == 0 {
-                        break;
-                    }
-                    let before = best_net;
-                    probe(
-                        candidate,
-                        &mut memo,
-                        &mut best_amount,
-                        &mut best_net,
-                        &mut infeasible,
-                        &mut evaluated,
-                        &mut budget,
-                    )?;
-                    if best_net > before {
-                        improved_locally = true;
-                        break;
-                    }
+    if budget > 0 && best_amount.is_some() {
+        let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
+        let mut improved_locally = true;
+        while budget > 0 && step >= 1 && improved_locally {
+            improved_locally = false;
+            // Re-read the best point each iteration. The previous version
+            // captured the initial best amount and kept probing around it
+            // even after a better point had been found.
+            let current = best_amount.expect("checked above");
+            let upsides = [
+                current.saturating_sub(step).max(bounds.min_loan_amount),
+                current.saturating_add(step).min(bounds.max_loan_amount),
+            ];
+            for candidate in upsides {
+                if budget == 0 {
+                    break;
                 }
-                if !improved_locally {
-                    step /= 2;
+                let before = best_net;
+                probe(
+                    candidate,
+                    &mut memo,
+                    &mut best_amount,
+                    &mut best_net,
+                    &mut infeasible,
+                    &mut evaluated,
+                    &mut budget,
+                )?;
+                if best_net > before {
+                    improved_locally = true;
+                    break;
                 }
+            }
+            if !improved_locally {
+                step /= 2;
             }
         }
     }
