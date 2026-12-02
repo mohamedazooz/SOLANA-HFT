@@ -5,6 +5,7 @@
 - `Cargo.toml`
 - `README.md`
 - `PHASE-ABC-IMPLEMENTATION-REPORT.md`
+- `POST-MERGE-AUDIT.md`
 - `docs/00-project-overview-ar.md`
 - `docs/01-architecture.md`
 - `docs/02-workspace-and-crate-ownership.md`
@@ -20,6 +21,9 @@
 - `docs/12-cross-dex-opportunity-evaluation.md`
 - `docs/15-execution-best-practices.md`
 - `docs/16-boundary-aware-sizing.md`
+- `docs/17-amm-models-and-fee-accounting.md`
+- `docs/18-submission-lifecycle-and-realized-pnl.md`
+- `FOLLOW-UP-IMPLEMENTATION-REPORT.md`
 - `docs/agents/multi-agent-plan.md`
 - `docs/agents/review-checklist.md`
 - `docs/agents/task-contract-template.md`
@@ -49,3 +53,4 @@
 - `crates/arb-executor/src/landing.rs` — measured landing EWMA + status interface
 - `crates/arb-executor/src/metrics.rs` — Prometheus counters/gauges
 - `crates/arb-state/src/reconcile.rs` — finalized-RPC reconciliation
+- `apps/bot/src/submission_journal.rs` — durable pending-submission journal and idempotent terminal processing

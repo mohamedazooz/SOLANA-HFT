@@ -80,7 +80,7 @@ unimodal ولا smooth (حدود البن + الرسوم الديناميكية)
 | --- | --- | --- |
 | `mul_u256` / `u256_mul_u128` / `u256_div_rem_u128` / `u256_div_to_u256` / `u256_div_u128` / `isqrt_u128` / `isqrt_u256` | `crates/arb-math/src/lib.rs` | حسابات 256-bit checked وجذر تربيعي صحيح (binary search، بلا استدلال تقارب) |
 | `Fraction` / `AmmLeg` / `SingleBinLeg` / `SingleBinModel` / `optimal_single_bin_borrow` | `crates/arb-strategy/src/single_bin.rs` | الحل المغلق `Δ*_unc` و `Δ_drain` و `Δ*_final` كله بـ fixed-point صحيح |
-| `PoolMechanism` (`Unknown/ConstantProduct/ConcentratedTick/SingleBinLadder`) + `DexAdapter::mechanism` | `crates/arb-protocol-interface` | بوابة الصحة: الصيغة المغلقة تُطبق فقط على رجل CPMM × رجل DLMM |
+| `PoolMechanism` (`Unknown/ConstantProduct/ConcentratedTick/ConcentratedRange/SingleBinLadder`) + `DexAdapter::mechanism` | `crates/arb-protocol-interface` | بوابة الصحة: الصيغة المغلقة تُطبق فقط على رجل CPMM × رجل DLMM |
 | `FlashLoanSource::flash_fee_fraction` | `arb-protocol-interface` + `arb-kamino-klend` | قراءة `flash_loan_fee_sf/2^60` من حالة الـ reserve الحية (مع احترام sentinel التعطيل)، advisory فقط |
 | `closed_form_single_bin_estimate` + `depth_sizing_hint` | `crates/arb-strategy/src/optimizer.rs` | `Δ*_final` يصبح الـ warm-start المفضل؛ fallback التقدير الخطي القديم؛ fallback نهائي = المجال العادي |
 

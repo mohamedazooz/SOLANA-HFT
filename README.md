@@ -24,7 +24,8 @@ operational, security, and shadow-validation requirements below.
 10. `docs/14-dlmm-raydium-cpmm-route.md` (cross-DEX DLMM <-> Raydium CPMM route)
 11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
 12. `docs/16-boundary-aware-sizing.md` (BAMOS boundary-aware candidate generation and validation)
-13. `docs/roadmap/phase-plan.md`
+13. `docs/17-amm-models-and-fee-accounting.md` (separate DLMM/CPMM/CLMM/DAMM v2 curve and fee semantics)
+14. `docs/roadmap/phase-plan.md`
 
 ## Latest implementation work
 
@@ -77,3 +78,8 @@ required, and live submission stays disabled by default.
 
 ## Important protocol caveat
 Meteora's public developer documentation describes the DLMM account model and SDK integrations, but the on-chain program source is not publicly open-sourced in the developer guide. Pin and verify the deployed program ID, IDL and SDK commit. Do not assume off-chain Rust helpers are suitable for on-chain CPI.
+
+
+## Submission journal and realized accounting status
+
+The bot now persists pending direct-signature and Jito-bundle submissions in a versioned local journal (`HFT_SUBMISSION_JOURNAL`, default `data/submission-journal.json`) and restores them after restart. Direct-RPC outcomes are terminal only at `finalized`. Quote PnL is not booked as realized PnL. See [`docs/18-submission-lifecycle-and-realized-pnl.md`](docs/18-submission-lifecycle-and-realized-pnl.md) for implemented behavior and the remaining transaction-signature / balance-reconciliation gates. This follow-up has not been Rust-compiled in the current environment; live execution remains disabled.

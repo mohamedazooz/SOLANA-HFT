@@ -27,7 +27,7 @@ pub const MAX_FEE_BUCKETS: usize = 256;
 /// Observed state of one submitted transaction or bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingStatus {
-    /// Included and at least confirmed.
+    /// Transaction is finalized (not merely processed/confirmed).
     Landed,
     /// Included but failed, or the bundle reported a transaction error.
     Failed,

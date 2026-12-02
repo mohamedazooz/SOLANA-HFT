@@ -12,6 +12,8 @@ use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
 use arb_executor::landing::{LandingStatus, LandingStatusSource, LandingTracker, SubmissionRef};
+mod submission_journal;
+use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use arb_executor::metrics::Metrics;
 use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::{
@@ -85,33 +87,6 @@ const LANDING_POLL_INTERVAL_MS: u64 = 1_000;
 /// cannot exceed the block-engine rate limit in a single second.
 const MAX_LANDING_POLLS_PER_TICK: usize = 4;
 
-/// One submitted transaction/bundle whose landing outcome is not final yet.
-enum PendingRef {
-    Signature(String),
-    Bundle(String),
-}
-
-impl PendingRef {
-    fn as_submission_ref(&self) -> SubmissionRef<'_> {
-        match self {
-            PendingRef::Signature(signature) => SubmissionRef::Signature(signature),
-            PendingRef::Bundle(bundle_id) => SubmissionRef::Bundle(bundle_id),
-        }
-    }
-}
-
-struct PendingSubmission {
-    reference: PendingRef,
-    /// Priority fee + tip paid for this submission (the landing bid).
-    fee_lamports: u64,
-    /// Total external cost committed by the plan, used as a conservative loss
-    /// estimate when the submission fails or expires.
-    cost_lamports: u64,
-    /// Planned net profit in lamports at quote time.
-    net_profit_lamports: i64,
-    submitted_at_ms: u64,
-}
-
 struct Bot {
     fetcher: RpcFetcher,
     finalized_fetcher: RpcFetcher,
@@ -127,9 +102,9 @@ struct Bot {
     max_consecutive_failures: u32,
     landing_source: RpcLandingStatusSource,
     landing_tracker: LandingTracker,
-    risk_ledger: Arc<RiskLedger>,
     metrics: Arc<Metrics>,
     pending: Vec<PendingSubmission>,
+    submission_journal: SubmissionJournal,
     last_pending_poll_ms: u64,
     cycles_since_reconcile: u64,
 }
@@ -177,6 +152,12 @@ fn run(args: &Args) -> ArbResult<i32> {
         })
     })?;
     let landing = policy.decide();
+    if landing == LandingDecision::LiveSubmit {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "enable_live_submit",
+            reason: "live submission is blocked until bundle-signature correlation and finalized balance-based PnL reconciliation are implemented and verified".into(),
+        }));
+    }
     info!(
         cluster = ?config.cluster,
         app_mode = ?app_mode,
@@ -345,6 +326,14 @@ fn run(args: &Args) -> ArbResult<i32> {
         }
     }
 
+    let journal_path = std::env::var("HFT_SUBMISSION_JOURNAL")
+        .unwrap_or_else(|_| "data/submission-journal.json".to_string());
+    let submission_journal = SubmissionJournal::open(&journal_path)
+        .map_err(ArbError::Executor)?;
+    let recovered_pending = submission_journal.pending();
+    info!(journal = %journal_path, recovered = recovered_pending.len(),
+        "submission journal loaded; pending submissions restored");
+
     let mut bot = Bot {
         fetcher,
         finalized_fetcher,
@@ -360,9 +349,9 @@ fn run(args: &Args) -> ArbResult<i32> {
         max_consecutive_failures: args.max_consecutive_failures,
         landing_source,
         landing_tracker,
-        risk_ledger,
         metrics,
-        pending: Vec::new(),
+        pending: recovered_pending,
+        submission_journal,
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
     };
@@ -821,7 +810,7 @@ impl Bot {
                             },
                         ),
                     );
-                    self.queue_pending(&report);
+                    self.queue_pending(&report)?;
                 }
                 Ok(None) => {
                     debug!(
@@ -958,8 +947,9 @@ impl Bot {
         })
     }
 
-    /// Queues a submitted transaction/bundle for landing observation.
-    fn queue_pending(&mut self, report: &CycleReport) {
+    /// Persists every accepted submission before it enters the polling queue.
+    /// The expected quote PnL is diagnostic only and is never booked as realized.
+    fn queue_pending(&mut self, report: &CycleReport) -> ArbResult<()> {
         let reference = match &report.outcome {
             ExecutionOutcome::Submitted { signature, .. } => {
                 Metrics::inc(&self.metrics.submissions);
@@ -969,87 +959,100 @@ impl Bot {
                 Metrics::inc(&self.metrics.bundles);
                 PendingRef::Bundle(bundle_id.clone())
             }
-            ExecutionOutcome::SimulatedOnly { .. } => return,
+            ExecutionOutcome::SimulatedOnly { .. } => return Ok(()),
         };
-        let net_profit_lamports = raw_to_lamports(
+        let expected_net_profit_lamports = raw_to_lamports(
             report.net_profit_raw,
             self.engine.strategy.loan_mint_raw_per_lamport,
-        )
-        .unwrap_or(0);
-        self.pending.push(PendingSubmission {
+        ).unwrap_or(0);
+        let pending = PendingSubmission {
             reference,
-            fee_lamports: report
-                .priority_fee_lamports
-                .saturating_add(report.tip_lamports),
+            fee_lamports: report.priority_fee_lamports.saturating_add(report.tip_lamports),
             cost_lamports: report.cost_lamports,
-            net_profit_lamports,
+            expected_net_profit_lamports,
             submitted_at_ms: now_ms(),
-        });
+            outcome: JournalOutcome::AwaitingFinality,
+        };
+        let inserted = self.submission_journal.insert(pending.clone())
+            .map_err(ArbError::Executor)?;
+        if inserted {
+            self.pending.push(pending);
+        } else {
+            debug!("duplicate or terminal submission ignored by durable journal");
+        }
+        Ok(())
     }
 
-    /// Polls the landing status of submitted transactions/bundles and updates
-    /// the measured landing EWMA, the daily-loss ledger and metrics. Throttled
-    /// so it never dominates the event loop.
+    /// Polls landing state. Only finalized transaction status is terminal.
+    /// A quote is not realized PnL; balance/fee reconciliation is a separate gate.
     fn poll_pending(&mut self) {
-        if self.pending.is_empty() {
-            return;
-        }
+        if self.pending.is_empty() { return; }
         let now = now_ms();
-        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS {
-            return;
-        }
+        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS { return; }
         self.last_pending_poll_ms = now;
 
         let mut remaining = Vec::with_capacity(self.pending.len());
         let mut polls = 0usize;
         for pending in std::mem::take(&mut self.pending) {
-            // Jito documents a default rate limit of one request per second per
-            // IP per region on the block engine, so cap status calls per tick
-            // and let the rest wait for the next poll instead of tripping 429s.
+            if pending.outcome != JournalOutcome::AwaitingFinality {
+                // Preserve finalized metadata until the transaction-level balance
+                // reconciler is implemented; never discard it as a mere status.
+                remaining.push(pending);
+                continue;
+            }
             if polls >= MAX_LANDING_POLLS_PER_TICK {
                 remaining.push(pending);
                 continue;
             }
             polls += 1;
-            match self
-                .landing_source
-                .status(pending.reference.as_submission_ref())
-            {
+            match self.landing_source.status(pending.reference.as_submission_ref()) {
                 Ok(LandingStatus::Landed) => {
-                    self.landing_tracker.record(pending.fee_lamports, true);
-                    self.risk_ledger
-                        .record_realized_pnl(now, pending.net_profit_lamports);
-                    Metrics::inc(&self.metrics.landed);
-                    info!(
-                        fee_lamports = pending.fee_lamports,
-                        net_profit_lamports = pending.net_profit_lamports,
-                        "submission landed"
-                    );
+                    let key = pending.reference.key();
+                    match self.submission_journal.mark_outcome(
+                        &key, JournalOutcome::FinalizedSuccessAwaitingReconciliation,
+                    ) {
+                        Ok(true) => {
+                            self.landing_tracker.record(pending.fee_lamports, true);
+                            Metrics::inc(&self.metrics.landed);
+                            info!(fee_lamports = pending.fee_lamports,
+                                planned_cost_lamports = pending.cost_lamports,
+                                expected_net_profit_lamports = pending.expected_net_profit_lamports,
+                                "submission finalized; record retained until balance reconciliation");
+                            remaining.push(PendingSubmission { outcome: JournalOutcome::FinalizedSuccessAwaitingReconciliation, ..pending });
+                        }
+                        Ok(false) => remaining.push(pending),
+                        Err(err) => {
+                            error!(error = %err, "could not persist finalized submission; retaining it");
+                            remaining.push(pending);
+                        }
+                    }
                 }
                 Ok(LandingStatus::Failed) => {
-                    self.landing_tracker.record(pending.fee_lamports, false);
-                    let loss = i64::try_from(pending.cost_lamports).unwrap_or(i64::MAX);
-                    self.risk_ledger.record_realized_pnl(now, -loss);
-                    Metrics::inc(&self.metrics.failed);
-                    warn!(
-                        fee_lamports = pending.fee_lamports,
-                        cost_lamports = pending.cost_lamports,
-                        "submission failed on chain"
-                    );
+                    let key = pending.reference.key();
+                    match self.submission_journal.mark_outcome(
+                        &key, JournalOutcome::FinalizedFailureAwaitingReconciliation,
+                    ) {
+                        Ok(true) => {
+                            self.landing_tracker.record(pending.fee_lamports, false);
+                            Metrics::inc(&self.metrics.failed);
+                            warn!(fee_lamports = pending.fee_lamports,
+                                planned_cost_lamports = pending.cost_lamports,
+                                "submission failed; record retained for exact fee/PnL reconciliation");
+                            remaining.push(PendingSubmission { outcome: JournalOutcome::FinalizedFailureAwaitingReconciliation, ..pending });
+                        }
+                        Ok(false) => remaining.push(pending),
+                        Err(err) => {
+                            error!(error = %err, "could not persist failed submission; retaining it");
+                            remaining.push(pending);
+                        }
+                    }
                 }
                 Ok(LandingStatus::Pending) | Ok(LandingStatus::NotFound) => {
-                    if now.saturating_sub(pending.submitted_at_ms) < 90_000 {
-                        remaining.push(pending);
-                    } else {
-                        self.landing_tracker.record(pending.fee_lamports, false);
-                        let loss = i64::try_from(pending.cost_lamports).unwrap_or(i64::MAX);
-                        self.risk_ledger.record_realized_pnl(now, -loss);
-                        Metrics::inc(&self.metrics.failed);
-                        warn!(
-                            fee_lamports = pending.fee_lamports,
-                            "submission expired without a landing status"
-                        );
+                    if now.saturating_sub(pending.submitted_at_ms) >= 90_000 {
+                        warn!(age_ms = now.saturating_sub(pending.submitted_at_ms),
+                            "submission still unresolved; retaining durable record (not classifying as loss)");
                     }
+                    remaining.push(pending);
                 }
                 Err(err) => {
                     warn!(error = %err, "landing status poll failed");
@@ -1238,7 +1241,7 @@ fn signature_status(rpc_url: &str, signature: &str) -> ArbResult<LandingStatus> 
     let result = rpc_call(
         rpc_url,
         "getSignatureStatuses",
-        json!([[signature], {"searchTransactionHistory": false}]),
+        json!([[signature], {"searchTransactionHistory": true}]),
     )?;
     let Some(entry) = result
         .get("value")
@@ -1250,12 +1253,15 @@ fn signature_status(rpc_url: &str, signature: &str) -> ArbResult<LandingStatus> 
     if entry.is_null() {
         return Ok(LandingStatus::NotFound);
     }
-    if entry.get("err").is_some_and(|err| !err.is_null()) {
+    let confirmation = entry.get("confirmationStatus").and_then(|s| s.as_str());
+    let has_error = entry.get("err").is_some_and(|err| !err.is_null());
+    if confirmation == Some("finalized") && has_error {
         return Ok(LandingStatus::Failed);
     }
-    match entry.get("confirmationStatus").and_then(|s| s.as_str()) {
-        Some("confirmed") | Some("finalized") => Ok(LandingStatus::Landed),
-        Some("processed") => Ok(LandingStatus::Pending),
+    match confirmation {
+        Some("finalized") => Ok(LandingStatus::Landed),
+        // Confirmed is not final: wait for finalized before closing the journal.
+        Some("confirmed") | Some("processed") => Ok(LandingStatus::Pending),
         _ => Ok(LandingStatus::Pending),
     }
 }
@@ -1273,11 +1279,14 @@ fn bundle_status(block_engine_url: &str, bundle_id: &str) -> ArbResult<LandingSt
         return Ok(LandingStatus::NotFound);
     }
     if entry.get("err").is_some_and(|err| !err.is_null()) {
-        return Ok(LandingStatus::Failed);
+        // Without the transaction signature we cannot prove on-chain finality
+        // or attribute fees. Preserve the bundle record for operator review.
+        return Ok(LandingStatus::Pending);
     }
     match entry.get("confirmation_status").and_then(|s| s.as_str()) {
-        Some("confirmed") | Some("finalized") => Ok(LandingStatus::Landed),
-        Some("failed") => Ok(LandingStatus::Failed),
+        // Bundle status alone is insufficient for accounting. The bundle-to-
+        // transaction signature correlation gate is not implemented yet.
+        Some("finalized") | Some("confirmed") | Some("failed") => Ok(LandingStatus::Pending),
         _ => Ok(LandingStatus::Pending),
     }
 }
