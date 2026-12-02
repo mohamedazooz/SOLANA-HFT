@@ -1388,12 +1388,12 @@ impl Bot {
             match signature_status(&self.landing_source.rpc_url, signature) {
                 Ok(LandingStatus::Landed) => {
                     let key = pending.reference.key();
-                    match self
+                    let mark_res = self
                         .submission_journal
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .mark_outcome(&key, JournalOutcome::FinalizedSuccessAwaitingReconciliation)
-                    {
+                        .mark_outcome(&key, JournalOutcome::FinalizedSuccessAwaitingReconciliation);
+                    match mark_res {
                         Ok(_) => {
                             pending.outcome =
                                 JournalOutcome::FinalizedSuccessAwaitingReconciliation;
@@ -1416,12 +1416,12 @@ impl Bot {
                 }
                 Ok(LandingStatus::Failed) => {
                     let key = pending.reference.key();
-                    match self
+                    let mark_res = self
                         .submission_journal
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .mark_outcome(&key, JournalOutcome::FinalizedFailureAwaitingReconciliation)
-                    {
+                        .mark_outcome(&key, JournalOutcome::FinalizedFailureAwaitingReconciliation);
+                    match mark_res {
                         Ok(_) => {
                             pending.outcome =
                                 JournalOutcome::FinalizedFailureAwaitingReconciliation;
