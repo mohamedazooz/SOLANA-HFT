@@ -561,12 +561,13 @@ fn depth_sizing_hint(
     let depth_cap = depth_cap_for_mechanisms(dex.mechanism(&loop_def.pool_a, view), &depth_a);
 
     let mut boundary_candidates = Vec::new();
+    let mut boundary_seen = HashSet::new();
     // Leg A boundaries are already denominated in loan-mint raw units.
     if let Some(boundaries) = dex.depth_boundaries(&loop_def.pool_a, view, dir_a.swap_for_y) {
         let mut previous = 0u64;
         for boundary in boundaries {
             if let Ok(amount) = u64::try_from(boundary.cumulative_input) {
-                push_boundary_neighborhood(&mut boundary_candidates, amount);
+                push_boundary_neighborhood(&mut boundary_candidates, &mut boundary_seen, amount);
                 push_segment_midpoint(&mut boundary_candidates, previous, amount);
                 previous = amount;
             }
@@ -586,7 +587,11 @@ fn depth_sizing_hint(
                 boundary.cumulative_input,
             ) {
                 if let Ok(amount) = u64::try_from(amount) {
-                    push_boundary_neighborhood(&mut boundary_candidates, amount);
+                    push_boundary_neighborhood(
+                        &mut boundary_candidates,
+                        &mut boundary_seen,
+                        amount,
+                    );
                     push_segment_midpoint(&mut boundary_candidates, previous, amount);
                     previous = amount;
                 }
