@@ -443,7 +443,7 @@ impl DexAdapter for DammV2Adapter {
                 Ok(state) if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING => {
                     PoolMechanism::ConstantProduct
                 }
-                Ok(_) => PoolMechanism::ConcentratedTick,
+                Ok(_) => PoolMechanism::ConcentratedRange,
                 Err(_) => PoolMechanism::Unknown,
             },
             Err(_) => PoolMechanism::Unknown,

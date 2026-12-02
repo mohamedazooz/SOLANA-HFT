@@ -15,7 +15,7 @@
 use anchor_lang::{InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    DexAdapter, DepthBoundary, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
@@ -382,11 +382,7 @@ impl MeteoraDlmmAdapter {
             } else {
                 bin.price
             };
-            let out_amount = if swap_for_y.0 {
-                bin.amount_y
-            } else {
-                bin.amount_x
-            };
+            let out_amount = if swap_for_y.0 { bin.amount_y } else { bin.amount_x };
             if out_amount > 0 && price > 0 {
                 let (marginal_rate, input_for_bin) =
                     bin_rate_and_input(swap_for_y.0, out_amount, price)?;
@@ -402,6 +398,7 @@ impl MeteoraDlmmAdapter {
         }
         (!boundaries.is_empty()).then_some(boundaries)
     }
+
 }
 
 struct QuoteState {

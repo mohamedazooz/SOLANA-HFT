@@ -63,10 +63,21 @@ requires exposing each transition from the existing swap-step walker with
 quote-parity tests; until then the global grid and exact quote remain the
 fallback.
 
-### Raydium CPMM
+### Concentrated-range pools (Meteora DAMM v2)
 
-CPMM is continuous and does not expose discrete bin/tick boundaries. Its
-existing marginal/depth profile and analytical warm start remain applicable.
+DAMM v2 non-compounding collect-fee modes use a bounded sqrt-price range and
+liquidity parameter, not Raydium-style initialized tick arrays. They are
+classified as `ConcentratedRange`, not `ConcentratedTick`. The range endpoint
+is a finite depth boundary for the current snapshot, but it does not imply
+that CLMM tick-array discovery or crossing rules apply.
+
+### Raydium CPMM and Meteora DAMM v2 compounding mode
+
+These use constant-product curve math for sizing, but they do not share a fee
+model. CPMM is continuous and does not expose discrete bin/tick boundaries.
+Its existing marginal/depth profile and analytical warm start remain
+applicable. DAMM v2 compounding mode also uses constant-product curve shape,
+but its scheduler/dynamic fee pipeline remains entirely in its own adapter.
 
 ## Optimizer correctness changes
 

@@ -151,6 +151,14 @@ struct StrategyFixture {
 /// `pool_b_price`: Q64.64 price of the pool-B active bin. `2^64` = 1:1,
 /// `2^65` = one mid buys two loan units (profitable loop).
 fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> StrategyFixture {
+    build_fixture_with_reserve(pool_b_price, flash_loan_fee, RESERVE_AVAILABLE)
+}
+
+fn build_fixture_with_reserve(
+    pool_b_price: u128,
+    flash_loan_fee: Option<Option<u128>>,
+    reserve_available: u64,
+) -> StrategyFixture {
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
     let flash = KaminoKlendAdapter::mainnet(0);
 
@@ -172,7 +180,7 @@ fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> St
     reserve.liquidity.mint_pubkey = loan_mint;
     reserve.liquidity.supply_vault = Pubkey::new_unique();
     reserve.liquidity.fee_vault = Pubkey::new_unique();
-    reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
+    reserve.liquidity.total_available_amount = reserve_available;
     reserve.liquidity.token_program = spl_token::ID;
     reserve.config.status = 0;
     reserve.config.fees.flash_loan_fee_sf = match flash_loan_fee {
@@ -228,7 +236,7 @@ fn build_fixture(pool_b_price: u128, flash_loan_fee: Option<Option<u128>>) -> St
             token_account_bytes(
                 &reserve.liquidity.supply_vault,
                 &loan_mint,
-                RESERVE_AVAILABLE,
+                reserve_available,
             ),
         ),
         snap(&reserve_key, &flash.program_id(), reserve_data),
@@ -775,13 +783,17 @@ fn optimizer_rejects_invalid_bounds() {
 }
 
 #[test]
-fn optimizer_sizes_within_pool_depth() {
-    // Pool B trades at 0.5 mid per loan: the loop sells loan on A at 1.0 and
-    // buys it back on B at 0.5. Leg A can absorb BIN_LIQUIDITY loan; leg B
-    // can absorb BIN_LIQUIDITY/2 mid (bin.price = 2^63), which converts back
-    // to BIN_LIQUIDITY/2 loan at leg A's 1:1 marginal rate. The depth cap
-    // must bind there and every probed candidate stays feasible pool-side.
-    let f = build_fixture(1u128 << 63, Some(None));
+fn optimizer_respects_each_pool_depth_without_linearizing_leg_b_into_a_hard_cap() {
+    // Pool B's hydrated DLMM bin has a smaller input-side capacity than pool A.
+    // Phase A/B/C intentionally avoids converting leg-B depth to a hard loan
+    // cap with only leg A's marginal rate: that can be wrong after price impact.
+    // Instead BAMOS proposes boundary candidates and evaluate_loop performs
+    // exact protocol quotes on both legs; infeasible B-side sizes are rejected.
+    let f = build_fixture_with_reserve(
+        1u128 << 63,
+        Some(None),
+        10 * BIN_LIQUIDITY,
+    );
     let report = optimize_loan_amount(
         &loop_of(&f),
         &f.flash,
@@ -796,11 +808,15 @@ fn optimizer_sizes_within_pool_depth() {
     )
     .expect("sizing report");
 
-    assert_eq!(report.depth_capped_max, Some(BIN_LIQUIDITY / 2));
+    // Leg A is the only safe direct loan-denominated finite cap. Leg B's
+    // input-side boundary is in mid-mint units and is not a hard loan cap.
+    assert_eq!(report.depth_capped_max, Some(BIN_LIQUIDITY));
     assert!(report.analytic_estimate.is_some());
     assert!(report.plan.net_profit_raw > 0);
+    assert!(report.plan.loan_amount <= BIN_LIQUIDITY);
+    assert!(report.plan.leg_a.amount_out <= BIN_LIQUIDITY / 2);
+    assert_eq!(report.plan.leg_a.amount_out, report.plan.leg_b.consumed_input);
     assert!(report.plan.loan_amount <= BIN_LIQUIDITY / 2);
-    assert!(report.plan.loan_amount <= RESERVE_AVAILABLE);
 }
 
 #[test]

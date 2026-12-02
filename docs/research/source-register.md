@@ -7,6 +7,7 @@ Revalidate current revisions before implementation.
 - DLMM developer guide: https://github.com/MeteoraAg/docs/tree/main/developer-guides/dlmm
 - Rust library integration: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
 - SDK repository: https://github.com/MeteoraAg/dlmm-sdk
+- Rust library integration: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
 - Accounts: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/program/accounts.mdx
 - Instructions: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/program/instructions.mdx
 - TypeScript reference: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/typescript-sdk/reference.mdx
@@ -21,10 +22,20 @@ Revalidate current revisions before implementation.
 - Transaction v1 proposal: https://github.com/solana-foundation/solana-improvement-documents/blob/main/proposals/0385-transaction-v1.md
 - Larger transaction sizes activation and QUIC framing: https://solana.com/vi/upgrades/larger-transaction-sizes
 
+## Meteora DAMM v2
+- SDK repository: https://github.com/MeteoraAg/damm-v2-sdk
+- SDK fee/curve reference: https://github.com/MeteoraAg/meteora-sdk-skill/blob/main/meteora-sdks/references/damm-v2.md
+- Pin the SDK release and on-chain program source separately; DAMM v2 is not interchangeable with DAMM v1.
+
 ## Raydium CPMM
 - CPMM fee model (trade fee, protocol/fund shares, optional creator fee and input/output-side modes): https://docs.raydium.io/products/cpmm/fees
 - Constant-product swap math and fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
 - CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
+
+## Raydium CLMM
+- CLMM program repository: https://github.com/raydium-io/raydium-clmm
+- CLMM math and tick model: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Concentrated-liquidity derivations: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/clmm-math.mdx
 
 ## Solana JSON-RPC WebSocket
 - WebSocket PubSub protocol, request/notification format and subscription methods: https://solana.com/docs/rpc/websocket

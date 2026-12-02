@@ -225,12 +225,12 @@ fn mechanism_classifies_from_pool_state() {
         PoolMechanism::ConstantProduct
     );
 
-    // Concentrated (both-token) pool -> ConcentratedTick (never ConstantProduct,
+    // Concentrated (both-token) pool -> ConcentratedRange (never ConstantProduct,
     // so the optimizer cannot apply the CPMM closed form to it).
     let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
     assert_eq!(
         adapter.mechanism(&pool, &view),
-        PoolMechanism::ConcentratedTick
+        PoolMechanism::ConcentratedRange
     );
 }
 
@@ -255,11 +255,11 @@ const COLLECT_FEE_MODE_ONLY_B: u8 = 1;
 
 #[test]
 fn mechanism_only_b_and_malformed() {
-    // OnlyB is a concentrated (non-compounding) mode -> ConcentratedTick.
+    // OnlyB is a concentrated (non-compounding) mode -> ConcentratedRange.
     let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_ONLY_B, 0);
     assert_eq!(
         adapter.mechanism(&pool, &view),
-        PoolMechanism::ConcentratedTick
+        PoolMechanism::ConcentratedRange
     );
 
     // Wrong owner -> decode fails -> Unknown (never ConstantProduct).
