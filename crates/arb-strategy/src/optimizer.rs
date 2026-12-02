@@ -53,6 +53,8 @@ pub struct SizingReport {
     /// Linearized price-equalization estimate probed as a warm-start
     /// candidate (exact-integer Q64.64 computation; advisory only).
     pub analytic_estimate: Option<u64>,
+    /// Phase 2.8 — strength of the optimality claim for this sizing result.
+    pub optimality: crate::bamos::OptimalityClass,
 }
 
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
@@ -239,6 +241,16 @@ pub fn optimize_loan_amount(
     })?;
 
     let plan = evaluate_loop(loop_def, flash_source, dex, view, chosen, costs)?;
+    let optimality = if skipped_by_budget > 0 {
+        // Phase 2.7: evaluation budget exhausted — best-so-far retained but
+        // global optimality was NOT established.
+        crate::bamos::OptimalityClass::BestWithinBoundedSearch
+    } else if best_amount.is_some() {
+        // Phase 2.8: full generated candidate set evaluated + local refinement.
+        crate::bamos::OptimalityClass::ProvenIntervalOptimum
+    } else {
+        crate::bamos::OptimalityClass::BestObserved
+    };
     Ok(SizingReport {
         plan,
         evaluated,
@@ -247,6 +259,7 @@ pub fn optimize_loan_amount(
         total_candidates,
         depth_capped_max,
         analytic_estimate: hint.and_then(|h| h.analytic_estimate),
+        optimality,
     })
 }
 
