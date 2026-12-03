@@ -120,7 +120,7 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 للمعاملات المباشرة و`getBundleStatuses` للـ Jito bundles. لا يُعتمد الاحتمال
 المقاس قبل `landing_min_samples`، وعندها فقط يُستخدم للترتيب؛ وإلا يرجع
 الترتيب إلى `StrategyConfig.landing_prior_bps` كـ cold-start prior محافظ
-(الافتراضي 5,000 bps، قابل للضبط). `LandingFactors` يظل heuristic API مستقلاً
+(الافتراضي 2,500 bps، قابل للضبط). `LandingFactors` يظل heuristic API مستقلاً
 للتقييم/الاختبار، وليس fallback الإنتاجي الافتراضي للبوت.
 
 **الـ EV النهائي:** `expected_value(net_profit_raw, probability)` =

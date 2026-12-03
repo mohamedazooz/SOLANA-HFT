@@ -505,7 +505,15 @@ fn run(args: &Args) -> ArbResult<i32> {
             continue;
         }
 
-        for event in events {
+        // A reconnect may already have happened by the time this queue is drained.
+        // Never evaluate a pre-disconnect account batch just because the feed's
+        // current health flag has returned to healthy; the following Connected
+        // event will rebuild a coherent snapshot before quoting resumes.
+        let disconnect_after: Vec<bool> = (0..events.len())
+            .map(|index| has_disconnect_after(&events, index))
+            .collect();
+
+        for (index, event) in events.into_iter().enumerate() {
             match event {
                 FeedEvent::Disconnected { provider, reason } => {
                     bot.store.mark_uncertain_external(format!(
@@ -519,6 +527,13 @@ fn run(args: &Args) -> ArbResult<i32> {
                     );
                 }
                 FeedEvent::Connected { provider } => {
+                    if disconnect_after[index] || !bot.feed.is_healthy() {
+                        bot.store.mark_uncertain_external(
+                            "ignoring reconnect event superseded by a later disconnect",
+                        );
+                        has_current_snapshot = false;
+                        continue;
+                    }
                     if has_current_snapshot {
                         debug!(provider = %provider, "WebSocket connection healthy");
                         continue;
@@ -550,6 +565,14 @@ fn run(args: &Args) -> ArbResult<i32> {
                         }
                     }
 
+                    if !bot.feed.is_healthy() {
+                        bot.store.mark_uncertain_external(
+                            "WebSocket disconnected during reconnect snapshot recovery",
+                        );
+                        has_current_snapshot = false;
+                        continue;
+                    }
+
                     cycles += 1;
                     match bot.run_cycle(&blockhash_source, &wallet, false) {
                         Ok(had_error) => {
@@ -571,6 +594,13 @@ fn run(args: &Args) -> ArbResult<i32> {
                     }
                 }
                 FeedEvent::Account(update) => {
+                    if disconnect_after[index] {
+                        bot.store.mark_uncertain_external(
+                            "discarding account update queued before WebSocket disconnect",
+                        );
+                        has_current_snapshot = false;
+                        continue;
+                    }
                     if process_account_updates(
                         &mut bot,
                         vec![update],
@@ -584,6 +614,13 @@ fn run(args: &Args) -> ArbResult<i32> {
                     }
                 }
                 FeedEvent::AccountBatch(updates) => {
+                    if disconnect_after[index] {
+                        bot.store.mark_uncertain_external(
+                            "discarding account batch queued before WebSocket disconnect",
+                        );
+                        has_current_snapshot = false;
+                        continue;
+                    }
                     if process_account_updates(
                         &mut bot,
                         updates,
@@ -604,6 +641,40 @@ fn run(args: &Args) -> ArbResult<i32> {
     }
 }
 
+/// Returns whether a disconnect barrier appears later in this already-drained
+/// event sequence. Pre-barrier account data must be discarded because the
+/// reconnect handler will rebuild a coherent snapshot.
+fn has_disconnect_after(events: &[FeedEvent], index: usize) -> bool {
+    events
+        .iter()
+        .skip(index.saturating_add(1))
+        .any(|event| matches!(event, FeedEvent::Disconnected { .. }))
+}
+
+#[cfg(test)]
+mod feed_batch_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn queued_disconnect_invalidates_earlier_account_batches_only() {
+        let events = vec![
+            FeedEvent::AccountBatch(Vec::new()),
+            FeedEvent::Disconnected {
+                provider: "ws".into(),
+                reason: "reconnect".into(),
+            },
+            FeedEvent::Connected {
+                provider: "ws".into(),
+            },
+            FeedEvent::AccountBatch(Vec::new()),
+        ];
+
+        assert!(has_disconnect_after(&events, 0));
+        assert!(!has_disconnect_after(&events, 1));
+        assert!(!has_disconnect_after(&events, 2));
+        assert!(!has_disconnect_after(&events, 3));
+    }
+}
 /// Apply every account update in an ordered feed batch, then execute at most
 /// one expensive engine cycle for the batch. Snapshot recovery remains a hard
 /// barrier: a failed rebuild leaves the state uncertain and prevents quoting.
