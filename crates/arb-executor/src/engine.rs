@@ -437,7 +437,7 @@ impl Engine {
                 bounds,
                 max_candidates: self.strategy.optimizer_candidates,
                 costs: &costs,
-                score: |candidate| {
+                score: |candidate: &ArbPlan| {
                     landing_ev_score(
                         candidate,
                         priority_fee_lamports,
