@@ -692,7 +692,9 @@ fn optimizer_scored_api_uses_the_caller_objective() {
             bounds,
             max_candidates: 16,
             costs: &zero_costs(),
-            score: |plan| (-(plan.loan_amount as i128), plan.net_profit_raw),
+            score: |plan: &arb_strategy::ArbPlan| {
+                (-(plan.loan_amount as i128), plan.net_profit_raw)
+            },
         },
     )
     .expect("scored sizing succeeds");
