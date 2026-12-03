@@ -16,7 +16,7 @@ use arb_state::AccountStore;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_scored, SizingBounds};
+use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
@@ -433,19 +433,21 @@ impl Engine {
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
-            bounds,
-            self.strategy.optimizer_candidates,
-            &costs,
-            |candidate| {
-                landing_ev_score(
-                    candidate,
-                    priority_fee_lamports,
-                    tip_profit_bps,
-                    self.strategy.loan_mint_raw_per_lamport,
-                    self.risk.max_tip_lamports,
-                    self.strategy.landing_prior_bps,
-                    landing_tracker,
-                )
+            ScoredSizingOptions {
+                bounds,
+                max_candidates: self.strategy.optimizer_candidates,
+                costs: &costs,
+                score: |candidate| {
+                    landing_ev_score(
+                        candidate,
+                        priority_fee_lamports,
+                        tip_profit_bps,
+                        self.strategy.loan_mint_raw_per_lamport,
+                        self.risk.max_tip_lamports,
+                        self.strategy.landing_prior_bps,
+                        landing_tracker,
+                    )
+                },
             },
         )?;
 

@@ -7,7 +7,9 @@ use arb_errors::ArbError;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
-use arb_strategy::optimizer::{optimize_loan_amount, optimize_loan_amount_scored, SizingBounds};
+use arb_strategy::optimizer::{
+    optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
+};
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_types::{
@@ -686,10 +688,12 @@ fn optimizer_scored_api_uses_the_caller_objective() {
         &f.flash,
         &f.dex,
         &f.view,
-        bounds,
-        16,
-        &zero_costs(),
-        |plan| (-(plan.loan_amount as i128), plan.net_profit_raw),
+        ScoredSizingOptions {
+            bounds,
+            max_candidates: 16,
+            costs: &zero_costs(),
+            score: |plan| (-(plan.loan_amount as i128), plan.net_profit_raw),
+        },
     )
     .expect("scored sizing succeeds");
 

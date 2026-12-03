@@ -33,6 +33,14 @@ pub struct SizingBounds {
     /// the caller's responsibility to encode here).
     pub max_loan_amount: u64,
 }
+/// Inputs for scored sizing. Keeping the scoring policy with the search limits
+/// avoids an oversized positional API and makes candidate objectives explicit.
+pub struct ScoredSizingOptions<'a, F> {
+    pub bounds: SizingBounds,
+    pub max_candidates: usize,
+    pub costs: &'a ExternalCosts,
+    pub score: F,
+}
 
 /// A deterministic lexicographic candidate comparison. Expected value is
 /// the primary objective; conservative net profit breaks exact EV ties.
@@ -95,10 +103,12 @@ pub fn optimize_loan_amount(
         flash_source,
         dex,
         view,
-        bounds,
-        max_candidates,
-        costs,
-        |plan| (plan.net_profit_raw, plan.net_profit_raw),
+        ScoredSizingOptions {
+            bounds,
+            max_candidates,
+            costs,
+            score: |plan| (plan.net_profit_raw, plan.net_profit_raw),
+        },
     )
 }
 
@@ -110,14 +120,17 @@ pub fn optimize_loan_amount_scored<F>(
     flash_source: &dyn FlashLoanSource,
     dex: &dyn DexAdapter,
     view: &SnapshotView,
-    bounds: SizingBounds,
-    max_candidates: usize,
-    costs: &ExternalCosts,
-    score: F,
+    options: ScoredSizingOptions<'_, F>,
 ) -> ArbResult<SizingReport>
 where
     F: Fn(&ArbPlan) -> (i128, i128),
 {
+    let ScoredSizingOptions {
+        bounds,
+        max_candidates,
+        costs,
+        score,
+    } = options;
     if bounds.min_loan_amount == 0 {
         return Err(ArbError::Optimizer(
             "sizing bounds: min_loan_amount must be >= 1".into(),
