@@ -107,7 +107,7 @@ pub fn optimize_loan_amount(
             bounds,
             max_candidates,
             costs,
-            score: |plan| (plan.net_profit_raw, plan.net_profit_raw),
+            score: |plan: &ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
         },
     )
 }
