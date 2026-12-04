@@ -37,6 +37,10 @@ def main() -> int:
     tick_sequence_matches = 0
     dynamic_fee_matches = 0
     skipped_quotes = 0
+    sdk_fee_wrapper_zero_quotes = 0
+    execution_price_quotes = 0
+    price_impact_quotes = 0
+    next_initialized_tick_quotes = 0
     pool_summaries = []
 
     for pool_id, sdk_pool in sdk_pools.items():
@@ -84,6 +88,14 @@ def main() -> int:
         is_dynamic = bool(dynamic and int(dynamic.get("dynamicFeeControl", 0)) > 0)
 
         for key, sdk_quote in sdk_quotes.items():
+            if int(sdk_quote.get("feeRaw", "0")) > 0 and sdk_quote.get("sdkFormattedFeeRaw") == "0":
+                sdk_fee_wrapper_zero_quotes += 1
+            if sdk_quote.get("executionPriceX64") is not None:
+                execution_price_quotes += 1
+            if sdk_quote.get("priceImpact") is not None:
+                price_impact_quotes += 1
+            if sdk_quote.get("nextInitializedTick") is not None:
+                next_initialized_tick_quotes += 1
             if sdk_quote.get("error") or sdk_quote.get("allTrade") is False:
                 skipped_quotes += 1
                 continue
@@ -176,6 +188,11 @@ def main() -> int:
         "matchedQuotes": matched_quotes,
         "amountOutMatches": amount_out_matches,
         "feeMatches": fee_matches,
+        "sdkFeeWrapperZeroQuotes": sdk_fee_wrapper_zero_quotes,
+        "feeExtractionMethod": "PoolUtils.computeAmountOut().fee (raw BN)",
+        "executionPriceQuotesAvailable": execution_price_quotes,
+        "priceImpactQuotesAvailable": price_impact_quotes,
+        "nextInitializedTickQuotesAvailable": next_initialized_tick_quotes,
         "remainingAccountsMatches": remaining_accounts_matches,
         "tickArraySequenceMatches": tick_sequence_matches,
         "dynamicFeeMatchedQuotes": dynamic_fee_matches,

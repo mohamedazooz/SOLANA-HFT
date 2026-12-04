@@ -187,3 +187,42 @@ The runs also use different context slots; matching account digests reduce
 state-drift risk but do not satisfy the requested same-slot condition. Keep
 this task open until a shared immutable account snapshot feeds both engines,
 the SDK fee output is reconciled, and the three missing metrics are compared.
+
+## Follow-up: raw SDK fee extraction (2026-12-04)
+
+The earlier 3/14 fee result above was caused by reading the formatted wrapper
+field as the canonical fee. In SDK V2 `0.2.87-alpha`,
+`PoolUtils.computeAmountOutFormat(...).fee.raw` returned zero for 12 eligible
+quotes in this run, while the lower-level
+`PoolUtils.computeAmountOut(...).fee` returned the non-zero raw BN fee. The
+harness now uses the latter as the canonical SDK trade-fee field and retains
+`sdkFormattedFeeRaw` only as a diagnostic. It also records the pool's
+`tradeFeeRate`, `protocolFeeRate`, `fundFeeRate`, `feeOn`, execution price,
+`executionPriceX64`, price impact, and Token-2022 transfer-fee components.
+
+Corrected run summary:
+- SDK package: `0.2.87-alpha`.
+- Eligible quotes: 14; skipped: 2 (zero-output quotes).
+- Amount Out: 14/14 matched Rust within 1 raw unit.
+- Gross CLMM trade fee: 14/14 matched Rust within 1 raw unit.
+- TickArray account ordering and traversed sequence: 14/14 matched under the
+  existing ordered-subsequence rule.
+- Dynamic-fee-enabled quote matches: 14/14.
+- The formatted `TokenAmount` fee wrapper was zero while the raw BN fee was
+  non-zero in 12 quote rows; this is why the wrapper is not used for parity.
+- Pool 1 SDK/Rust slots: 529440587 / 529440671; pool 2: 529440611 / 529440679.
+  Shared account digests matched (5 and 4 shared non-Clock accounts
+  respectively), but the slots are not identical. This is not yet a shared
+  immutable same-slot snapshot.
+
+The SDK harness now emits execution price and price impact, but the Rust harness
+still does not emit matching structured fields. Neither harness currently
+emits a directly comparable next-initialized-tick field. These metrics remain
+open. The two pools still do not establish a swap crossing into a non-empty
+Extension bitmap. No WebSocket update-race test or transaction simulation was
+performed in this follow-up.
+
+Latest fee extraction verification (same run pair): SDK/Rust slots were
+529441229/529441425 for pool 1 and 529441263/529441461 for pool 2. Account
+digests still matched for the shared non-Clock accounts (5 and 4 respectively),
+but these independent RPC reads are not a same-slot snapshot.
