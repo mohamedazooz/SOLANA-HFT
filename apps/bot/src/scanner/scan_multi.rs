@@ -1988,6 +1988,60 @@ mod tests {
     }
 
     #[test]
+    fn account_batch_updates_dirty_every_affected_route() {
+        let pool_key = Pubkey::new_unique();
+        let dependency_key = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let pool_keys = HashSet::from([pool_key]);
+        let account_routes = HashMap::from([
+            (pool_key, vec![0usize, 2usize]),
+            (dependency_key, vec![1usize]),
+        ]);
+        let provider = ProviderId::new("test-feed");
+        let updates = vec![
+            AccountUpdate {
+                pubkey: pool_key,
+                owner,
+                data: Arc::<[u8]>::from(Vec::<u8>::new()),
+                slot: 10,
+                write_version: 1,
+                provider: provider.clone(),
+                received_at_ns: arb_types::UnixTimestampNs(1),
+            },
+            AccountUpdate {
+                pubkey: dependency_key,
+                owner,
+                data: Arc::<[u8]>::from(Vec::<u8>::new()),
+                slot: 12,
+                write_version: 2,
+                provider,
+                received_at_ns: arb_types::UnixTimestampNs(2),
+            },
+        ];
+        let mut notifications = 0;
+        let mut head_slot = 0;
+        let mut pool_slots = HashMap::new();
+        let mut dirty_routes = HashSet::new();
+
+        for update in updates {
+            mark_account_update(
+                update,
+                &pool_keys,
+                &account_routes,
+                &mut notifications,
+                &mut head_slot,
+                &mut pool_slots,
+                &mut dirty_routes,
+            );
+        }
+
+        assert_eq!(notifications, 2);
+        assert_eq!(head_slot, 12);
+        assert_eq!(pool_slots.get(&pool_key), Some(&10));
+        assert_eq!(dirty_routes, HashSet::from([0usize, 1usize, 2usize]));
+    }
+
+    #[test]
     fn positive_profit_requires_complete_cost_inputs_and_simulation() {
         assert_eq!(
             classify_profit(1, false),
