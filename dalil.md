@@ -593,7 +593,7 @@ Meteora Rust helpers توضح كيف يتم:
 - CLMM on-chain program: https://github.com/raydium-io/raydium-clmm
 - CLMM docs: https://github.com/raydium-io/raydium-docs-v1/tree/main/products/clmm
 
-**اقتباس قصير من مرجع Raydium CLMM:** “Callers pass a ranked list of tick arrays covering the expected swap walk.”
+**اقتباس قصير من مرجع Raydium CLMM:** “Liquidity is deposited into price ranges (ticks).”
 
 المغزى: اختيار Tick Arrays جزء من صحة Quote وInstruction، وليس مجرد قائمة حسابات ثابتة.
 
