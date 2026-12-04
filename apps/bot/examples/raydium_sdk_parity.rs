@@ -57,7 +57,7 @@ fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn 
             .into());
         }
         context_slot = Some(batch_slot);
-        for (key, account) in batch.iter().zip(response.value.into_iter()) {
+        for (key, account) in batch.iter().zip(response.value) {
             let Some(account) = account else { continue };
             if *key == CLOCK_SYSVAR_ID {
                 clock_data = Some(account.data.clone());
@@ -88,6 +88,29 @@ fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn 
     Ok(view)
 }
 
+fn ensure_stable_snapshot(
+    first: &SnapshotView,
+    current: &SnapshotView,
+    keys: &[Pubkey],
+) -> Result<(), Box<dyn Error>> {
+    for key in keys {
+        // Clock is intentionally time-varying between RPC reads. The final
+        // coherent view supplies the clock used for quotes; comparing its
+        // account bytes across discovery rounds rejects normal slot ticks.
+        if *key == CLOCK_SYSVAR_ID {
+            continue;
+        }
+        if let (Some(before), Some(after)) = (first.get(key), current.get(key)) {
+            if before.data_digest() != after.data_digest() {
+                return Err(format!(
+                    "account {key} changed during snapshot discovery; retry parity run"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
 fn run() -> Result<Value, Box<dyn Error>> {
     let url = std::env::var("DEVNET_RPC_HTTP_URL")
         .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
@@ -125,16 +148,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
         keys.dedup();
 
         let view = fetch_view(&rpc, &keys)?;
-        for key in &keys {
-            if let (Some(before), Some(after)) = (first.get(key), view.get(key)) {
-                if before.data_digest() != after.data_digest() {
-                    return Err(format!(
-                        "account {key} changed during snapshot discovery; retry parity run"
-                    )
-                    .into());
-                }
-            }
-        }
+        ensure_stable_snapshot(&first, &view, &keys)?;
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &view, direction)?;
             for key in found.required {
@@ -230,5 +244,51 @@ fn main() {
             eprintln!("raydium SDK parity harness failed: {error:#}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod snapshot_stability_tests {
+    use super::*;
+
+    fn snapshot(pool: Pubkey, pool_data: &[u8], clock_data: &[u8], slot: u64) -> SnapshotView {
+        let account = |pubkey: Pubkey, data: &[u8]| AccountSnapshot {
+            pubkey,
+            owner: Pubkey::default(),
+            data: Arc::from(data.to_vec()),
+            slot: Slot(slot),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("snapshot-stability-test"),
+            received_at_ns: now_unix_ns(),
+        };
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(slot),
+                epoch: 1,
+                unix_timestamp: i64::try_from(slot).unwrap_or(i64::MAX),
+            },
+            HashMap::from([
+                (pool, account(pool, pool_data)),
+                (CLOCK_SYSVAR_ID, account(CLOCK_SYSVAR_ID, clock_data)),
+            ]),
+        )
+    }
+
+    #[test]
+    fn ignores_expected_clock_account_changes_between_discovery_reads() {
+        let pool = Pubkey::new_unique();
+        let first = snapshot(pool, &[1, 2, 3], &[10], 100);
+        let current = snapshot(pool, &[1, 2, 3], &[11], 101);
+
+        assert!(ensure_stable_snapshot(&first, &current, &[pool, CLOCK_SYSVAR_ID]).is_ok());
+    }
+
+    #[test]
+    fn rejects_pool_account_changes_between_discovery_reads() {
+        let pool = Pubkey::new_unique();
+        let first = snapshot(pool, &[1, 2, 3], &[10], 100);
+        let current = snapshot(pool, &[1, 2, 4], &[11], 101);
+
+        assert!(ensure_stable_snapshot(&first, &current, &[pool, CLOCK_SYSVAR_ID]).is_err());
     }
 }
