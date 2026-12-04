@@ -45,7 +45,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use tracing::{debug, error, info, warn};
 use transaction_reconciliation::reconcile_finalized_transaction;
@@ -255,6 +255,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         execution_rpc = %redacted_url(&rpc_url),
         "HTTP RPC provider pool configured (WebSocket capture remains independent)"
     );
+    probe_rpc_endpoints(&rpc_urls);
     let finalized_fetcher = RpcFetcher {
         rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized()),
         provider: ProviderId::new("rpc-finalized"),
@@ -899,8 +900,10 @@ impl Bot {
 
         let clock = if refresh_accounts {
             // Keep clock and bootstrap account reads on one selected HTTP provider.
-            let (clock, snapshots) = match self.fetcher.fetch_clock_and_accounts(&self.tracked_keys)
-            {
+            let started = Instant::now();
+            let fetched = self.fetcher.fetch_clock_and_accounts(&self.tracked_keys);
+            Metrics::observe(&self.metrics.rpc_bootstrap_latency, started.elapsed());
+            let (clock, snapshots) = match fetched {
                 Ok(bundle) => bundle,
                 Err(err) => return self.classify_cycle_error(err),
             };
@@ -919,17 +922,27 @@ impl Bot {
             }
             clock
         } else {
-            match self.fetcher.fetch_clock() {
+            let started = Instant::now();
+            let fetched = self.fetcher.fetch_clock();
+            Metrics::observe(&self.metrics.rpc_bootstrap_latency, started.elapsed());
+            match fetched {
                 Ok(clock) => clock,
                 Err(err) => return self.classify_cycle_error(err),
             }
         };
 
-        let blockhash = match blockhash_source.latest_blockhash() {
+        let blockhash_started = Instant::now();
+        let blockhash_result = blockhash_source.latest_blockhash();
+        let blockhash = match blockhash_result {
             Ok(blockhash) => blockhash,
-            Err(err) => return self.classify_cycle_error(err),
+            Err(err) => {
+                Metrics::observe(&self.metrics.blockhash_latency, blockhash_started.elapsed());
+                return self.classify_cycle_error(err);
+            }
         };
-        let block_height = match blockhash_source.block_height() {
+        let block_height_result = blockhash_source.block_height();
+        Metrics::observe(&self.metrics.blockhash_latency, blockhash_started.elapsed());
+        let block_height = match block_height_result {
             Ok(height) => height,
             Err(err) => return self.classify_cycle_error(err),
         };
@@ -973,7 +986,10 @@ impl Bot {
                 }
             };
 
-            let discovered = match self.engine.discover_keys(loop_def, &bootstrap) {
+            let discovery_started = Instant::now();
+            let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
+            Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
+            let discovered = match discovery_result {
                 Ok(discovered) => discovered,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -995,7 +1011,11 @@ impl Bot {
                 .collect();
             if !fresh.is_empty() {
                 let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                match apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version) {
+                let fetch_started = Instant::now();
+                let fetch_result =
+                    apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version);
+                Metrics::observe(&self.metrics.account_fetch_latency, fetch_started.elapsed());
+                match fetch_result {
                     Ok(fresh_missing) => {
                         if !fresh_missing.is_empty() {
                             debug!(
@@ -1025,7 +1045,13 @@ impl Bot {
                 }
             }
 
-            let accounts = match self.build_loop_accounts(loop_def, clock, wallet) {
+            let account_derivation_started = Instant::now();
+            let account_derivation_result = self.build_loop_accounts(loop_def, clock, wallet);
+            Metrics::observe(
+                &self.metrics.account_derivation_latency,
+                account_derivation_started.elapsed(),
+            );
+            let accounts = match account_derivation_result {
                 Ok(accounts) => accounts,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -1045,10 +1071,15 @@ impl Bot {
                 return Ok(true);
             }
 
-            match self
-                .engine
-                .run_once(loop_def, clock, &accounts, &blockhash, block_height)
-            {
+            let evaluation_started = Instant::now();
+            let evaluation_result =
+                self.engine
+                    .run_once(loop_def, clock, &accounts, &blockhash, block_height);
+            Metrics::observe(
+                &self.metrics.evaluation_execution_latency,
+                evaluation_started.elapsed(),
+            );
+            match evaluation_result {
                 Ok(Some(report)) => {
                     log_cycle_report(&report);
                     Metrics::inc(&self.metrics.opportunities);
@@ -1099,7 +1130,13 @@ impl Bot {
             self.cycles_since_reconcile = self.cycles_since_reconcile.saturating_add(1);
             if self.cycles_since_reconcile >= self.engine.strategy.reconcile_every_n_cycles {
                 self.cycles_since_reconcile = 0;
-                match self.reconcile_once() {
+                let reconciliation_started = Instant::now();
+                let reconciliation_result = self.reconcile_once();
+                Metrics::observe(
+                    &self.metrics.reconciliation_latency,
+                    reconciliation_started.elapsed(),
+                );
+                match reconciliation_result {
                     Ok(_) => {}
                     Err(err) => {
                         if is_fatal_state_error(&err) {
@@ -2440,19 +2477,40 @@ fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
 
 /// Strips any query string (which may carry provider API keys) before logging.
 fn redacted_url(url: &str) -> String {
-    let without_query = url
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .split('#')
-        .next()
-        .unwrap_or(url);
-    let (scheme, rest) = without_query
-        .split_once("://")
-        .unwrap_or(("https", without_query));
-    let authority = rest.split('/').next().unwrap_or("unknown");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{host}")
+    arb_provider::probe::redact_url(url)
+}
+
+/// Read-only startup check over the configured HTTP pool: confirms each
+/// endpoint answers `getEpochInfo` and reports the cluster clock it observed.
+/// Failures are warnings, not fatal errors — the provider registry already
+/// fails over per fetch, and an offline workstation must still be able to run
+/// the simulate-only path.
+fn probe_rpc_endpoints(urls: &[String]) {
+    for (index, url) in urls.iter().enumerate() {
+        let started = std::time::Instant::now();
+        match arb_provider::probe::RpcProbe::new(url.clone()).epoch_info() {
+            Ok(info) => info!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                slot = info.absolute_slot,
+                block_height = info.block_height,
+                epoch = info.epoch,
+                slot_index = info.slot_index,
+                slots_in_epoch = info.slots_in_epoch,
+                slots_remaining = info.slots_remaining(),
+                epoch_progress_bps = info.epoch_progress_bps(),
+                latency_ms = started.elapsed().as_millis() as u64,
+                "RPC endpoint healthy (getEpochInfo)"
+            ),
+            Err(error) => warn!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                latency_ms = started.elapsed().as_millis() as u64,
+                error = %error,
+                "RPC endpoint probe failed; continuing with the failover pool"
+            ),
+        }
+    }
 }
 
 fn new_rpc(url: &str) -> RpcClient {

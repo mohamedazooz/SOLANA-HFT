@@ -57,7 +57,7 @@ fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn 
             .into());
         }
         context_slot = Some(batch_slot);
-        for (key, account) in batch.iter().zip(response.value.into_iter()) {
+        for (key, account) in batch.iter().zip(response.value) {
             let Some(account) = account else { continue };
             if *key == CLOCK_SYSVAR_ID {
                 clock_data = Some(account.data.clone());
