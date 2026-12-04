@@ -180,3 +180,18 @@ Implementation decisions:
 - The scanner runs indefinitely with periodic inventory refresh and incremental route registration when SCAN_WATCH_SECONDS=0.
 - Devnet discovery uses filtered getProgramAccounts plus on-chain decode/owner checks. The Meteora Devnet Data API is not trusted as an inventory source until its rows pass on-chain validation.
 - Optional simulation builds an unsigned v1 flash-loan/two-swap message and calls simulateTransaction only. It never signs or submits a transaction; a funded Devnet payer and pre-existing loan/mid token accounts are required.
+
+
+## Dynamic-fee boundary parity correction (2026-12-04)
+
+- Raydium CLMM math reference: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Raydium on-chain swap state and dynamic-fee tests: https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/instructions/swap.rs
+
+The reference update uses strict boundaries: no change while elapsed time is less than or equal to filter_period; reduction applies only after filter_period and through equality with decay_period; reset applies only after decay_period. The local port and regression test now assert both equality boundaries, not only interior values. This is a targeted correction to the already implemented dynamic-fee quote path, not a claim that live SDK parity or Devnet price parity has been completed.
+### Raydium SDK V2 ? CLMM quote and dynamic-fee reference
+
+- Repository: https://github.com/raydium-io/raydium-sdk-V2
+- Pinned source revision reviewed: 44d856ae7cfd2a25fa3b62724a564502978d7589
+- Reference files: src/raydium/clmm/libraries/pool.ts, src/raydium/clmm/libraries/swapMath.ts, and src/raydium/clmm/libraries/swapSimulator.ts
+- Cross-checks: dynamic-fee activation fields (reserved padding ignored), strict filter/decay time boundaries, volatility accumulator update/cap, tick-spacing index transitions, spacing-bounded sqrt-price and ceil-rounded quadratic dynamic fee.
+- The Rust dynamic-fee unit tests cover these source-level semantics. A live pool/amount differential run against SDK V2 remains a release gate; source parity is not a substitute for live quote parity.

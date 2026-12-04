@@ -8,9 +8,10 @@
 //! - `amount_calculate_specified = amount - transfer_fee(input_mint, amount)`
 //!   for base-input swaps; the walk consumes the transfer-fee-net amount.
 //! - the swapper receives `gross_out - transfer_fee(output_mint, gross_out)`.
-//! - dynamic-fee pools, disabled pools, unreached `open_time`, limit-order
-//!   ticks, and walks needing an absent bitmap extension are rejected
-//!   explicitly, never approximated.
+//! - dynamic-fee pools are quoted with Raydium's per-tick-spacing volatility
+//!   accumulator, strict filter/decay windows, quadratic surcharge and 10% cap;
+//!   disabled pools, unreached `open_time`, limit-order ticks, and walks needing
+//!   an absent bitmap extension are rejected explicitly, never approximated.
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 

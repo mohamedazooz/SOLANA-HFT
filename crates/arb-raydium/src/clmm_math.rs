@@ -10,16 +10,16 @@
 //!   shared-intermediate form, with the on-chain `MaxTokenOverflow` surfaced
 //!   as a typed error instead of a string match.
 //! - `libraries/swap_math.rs`: `compute_swap` base-input branch.
-//! - `instructions/swap.rs`: `swap_internal` main loop restricted to
-//!   `is_base_input = true` and no dynamic fee (dynamic-fee pools are
-//!   rejected upstream).
+//! - `instructions/swap.rs`: `swap_internal` exact-input walk, including
+//!   dynamic-fee reference decay, per-tick-spacing accumulator updates,
+//!   spacing-bounded fee recalculation and the quadratic fee-rate cap.
 //! - `states/tickarray_bitmap_extension.rs`: default-bitmap overflow
 //!   navigation over the 14 positive / 14 negative extension bitmaps.
 //!
-//! No floats, no approximations; every intermediate that the on-chain code
-//! computes in U256/U512 is computed here in checked `U256`/`U512` helpers
-//! (crate::u256). Behaviours that this offline port cannot reproduce - limit
-//! orders on ticks and dynamic fees - are hard typed rejections.
+//! No floats, no approximations; intermediates computed in U256/U512 by the
+//! on-chain code are reproduced here with checked `U256`/`U512` helpers
+//! (crate::u256). Behaviours not yet reproduced - limit orders on ticks -
+//! remain hard typed rejections.
 
 use arb_errors::{ArbError, ArbResult, DecodeError};
 use solana_pubkey::Pubkey;
@@ -160,11 +160,15 @@ impl ClmmDynamicFeeInfo {
     fn update_reference(&mut self, tick_spacing_index: i32, timestamp: i64) {
         let now = u64::try_from(timestamp).unwrap_or(0);
         let elapsed = now.saturating_sub(self.last_update_timestamp);
-        if elapsed < u64::from(self.filter_period) {
+        // Match Raydium's strict time windows:
+        // elapsed <= filter_period => no update;
+        // filter_period < elapsed <= decay_period => decay;
+        // elapsed > decay_period => reset.
+        if elapsed <= u64::from(self.filter_period) {
             return;
         }
         self.tick_spacing_index_reference = tick_spacing_index;
-        if elapsed < u64::from(self.decay_period) {
+        if elapsed <= u64::from(self.decay_period) {
             self.volatility_reference = (u64::from(self.volatility_accumulator)
                 * u64::from(self.reduction_factor)
                 / 10_000) as u32;
@@ -220,7 +224,7 @@ impl ClmmPoolState {
         require_discriminator(data, CLMM_POOL_DISC)?;
         let dynamic_fee_bytes = &data[pool_layout::DYNAMIC_FEE_INFO
             ..pool_layout::DYNAMIC_FEE_INFO + pool_layout::DYNAMIC_FEE_INFO_LEN];
-        let dynamic_fee_enabled = dynamic_fee_bytes.iter().any(|b| *b != 0);
+        let dynamic_fee_enabled = dynamic_fee_bytes[..34].iter().any(|b| *b != 0);
         let dynamic_fee_info = if dynamic_fee_enabled {
             Some(ClmmDynamicFeeInfo::decode(dynamic_fee_bytes)?)
         } else {
@@ -2461,6 +2465,19 @@ mod tests {
     }
 
     #[test]
+    fn zeroed_dynamic_fee_fields_ignore_reserved_padding() {
+        let mut data = vec![0u8; CLMM_POOL_STATE_LEN];
+        data[..8].copy_from_slice(&CLMM_POOL_DISC);
+        data[pool_layout::TICK_SPACING..pool_layout::TICK_SPACING + 2]
+            .copy_from_slice(&10u16.to_le_bytes());
+        data[pool_layout::DYNAMIC_FEE_INFO + pool_layout::DYNAMIC_FEE_INFO_LEN - 1] = 1;
+
+        let decoded = ClmmPoolState::decode(&data).unwrap();
+        assert!(!decoded.dynamic_fee_enabled);
+        assert!(decoded.dynamic_fee_info.is_none());
+    }
+
+    #[test]
     fn dynamic_fee_rate_is_quadratic_and_capped_like_raydium() {
         let info = ClmmDynamicFeeInfo {
             filter_period: 60,
@@ -2496,21 +2513,36 @@ mod tests {
             last_update_timestamp: 1_700_000_000,
         };
 
+        // One second before filter_period: no reference update.
         let mut filtered = initial;
         filtered.update_reference(9, 1_700_000_059);
         assert_eq!(filtered, initial);
 
+        // Equality with filter_period remains inside the filter window.
+        let mut filter_boundary = initial;
+        filter_boundary.update_reference(9, 1_700_000_060);
+        assert_eq!(filter_boundary, initial);
+
+        // Decay begins strictly after filter_period.
         let mut decayed = initial;
-        decayed.update_reference(9, 1_700_000_060);
+        decayed.update_reference(9, 1_700_000_061);
         assert_eq!(decayed.tick_spacing_index_reference, 9);
         assert_eq!(decayed.volatility_reference, 20_000);
-        assert_eq!(decayed.last_update_timestamp, 1_700_000_060);
+        assert_eq!(decayed.last_update_timestamp, 1_700_000_061);
 
+        // Equality with decay_period still applies reduction.
+        let mut decay_boundary = initial;
+        decay_boundary.update_reference(12, 1_700_003_600);
+        assert_eq!(decay_boundary.tick_spacing_index_reference, 12);
+        assert_eq!(decay_boundary.volatility_reference, 20_000);
+        assert_eq!(decay_boundary.last_update_timestamp, 1_700_003_600);
+
+        // Reset occurs strictly after decay_period.
         let mut reset = initial;
-        reset.update_reference(12, 1_700_003_600);
+        reset.update_reference(12, 1_700_003_601);
         assert_eq!(reset.tick_spacing_index_reference, 12);
         assert_eq!(reset.volatility_reference, 0);
-        assert_eq!(reset.last_update_timestamp, 1_700_003_600);
+        assert_eq!(reset.last_update_timestamp, 1_700_003_601);
     }
 
     // ------------------------------ full walk --------------------------------

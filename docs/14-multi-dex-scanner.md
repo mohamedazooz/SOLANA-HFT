@@ -43,7 +43,9 @@ The adapter decodes the 80-byte pool-local DynamicFeeInfo:
 - volatility reference and accumulator
 - last update timestamp
 
-At quote start it applies the same filter/decay reference update using the snapshot Clock timestamp. The swap walk then recalculates the dynamic fee at each tick-spacing boundary, updates the volatility accumulator, and caps the total fee rate at Raydium's maximum. It does not approximate the dynamic fee with a fixed surcharge.
+At quote start it applies the same filter/decay reference update using the snapshot Clock timestamp. The time boundaries are strict: elapsed time <= filter_period leaves the reference untouched; filter_period < elapsed time <= decay_period applies the reduction factor; only elapsed time > decay_period resets the reference to zero. The swap walk then recalculates the dynamic fee at each tick-spacing boundary, updates the volatility accumulator, and caps the total fee rate at Raydium's maximum. It does not approximate the dynamic fee with a fixed surcharge.
+
+Regression tests cover equality at both time boundaries, the decay interval, the reset interval, quadratic fee growth, the 10% cap, and dynamic-vs-static quote behavior.
 
 The quote is fail-closed for malformed dynamic-fee state, missing tick arrays/bitmap extensions, limit-order ticks, disabled pools, and unsupported Token-2022 transfer hooks.
 
@@ -157,3 +159,6 @@ The install script installs the unit but does not enable or start it. The Devnet
 - Dynamic-fee math has been ported against Raydium's on-chain implementation; differential testing against SDK/on-chain quote vectors remains a release gate.
 - Dynamic-fee support does not imply every Raydium CLMM feature is supported: limit-order ticks and unsupported transfer hooks still reject.
 - The scanner never sends a transaction. Devnet smoke mode is read-only and does not require a keypair.
+
+
+Dynamic-fee CLMM formula reference: Raydium SDK V2 source revision 44d856ae7cfd2a25fa3b62724a564502978d7589 is recorded in docs/research/source-register.md. Live pool/amount quote parity remains a release gate.
