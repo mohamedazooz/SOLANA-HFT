@@ -45,7 +45,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
 use tracing::{debug, error, info, warn};
 use transaction_reconciliation::reconcile_finalized_transaction;
@@ -899,44 +899,53 @@ impl Bot {
 
         // Clock/account reads and blockhash reads are independent network I/O.
         // Run them concurrently; keep all state mutation on this coordinator
-        // thread after both results have been collected.
-        let (clock_result, blockhash_result) = std::thread::scope(|scope| {
+        // thread after both results have been collected. Each task reports its
+        // own duration so the pipeline latency histograms stay accurate.
+        let (clock_result, clock_elapsed, blockhash_result) = std::thread::scope(|scope| {
             let clock_task = scope.spawn(|| {
-                if refresh_accounts {
+                let started = Instant::now();
+                let result = if refresh_accounts {
                     self.fetcher
                         .fetch_clock_and_accounts(&self.tracked_keys)
                         .map(|(clock, snapshots)| (clock, Some(snapshots)))
                 } else {
                     self.fetcher.fetch_clock().map(|clock| (clock, None))
-                }
+                };
+                (result, started.elapsed())
             });
             let blockhash_task = scope.spawn(|| {
+                let started = Instant::now();
                 let blockhash = blockhash_source.latest_blockhash()?;
                 let block_height = blockhash_source.block_height()?;
-                Ok::<_, ArbError>((blockhash, block_height))
+                Ok::<_, ArbError>((blockhash, block_height, started.elapsed()))
             });
 
-            let clock_result = clock_task.join().unwrap_or_else(|_| {
-                Err(ArbError::Provider(ProviderError::Transport(
-                    "clock/account fetch worker panicked".into(),
-                )))
+            let (clock_result, clock_elapsed) = clock_task.join().unwrap_or_else(|_| {
+                (
+                    Err(ArbError::Provider(ProviderError::Transport(
+                        "clock/account fetch worker panicked".into(),
+                    ))),
+                    Duration::ZERO,
+                )
             });
             let blockhash_result = blockhash_task.join().unwrap_or_else(|_| {
                 Err(ArbError::Provider(ProviderError::Transport(
                     "blockhash fetch worker panicked".into(),
                 )))
             });
-            (clock_result, blockhash_result)
+            (clock_result, clock_elapsed, blockhash_result)
         });
 
         let (clock, snapshots) = match clock_result {
             Ok(result) => result,
             Err(err) => return self.classify_cycle_error(err),
         };
-        let (blockhash, block_height) = match blockhash_result {
+        Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
+        let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
             Ok(result) => result,
             Err(err) => return self.classify_cycle_error(err),
         };
+        Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
 
         if let Some(snapshots) = snapshots {
             let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
@@ -993,7 +1002,10 @@ impl Bot {
                 }
             };
 
-            let discovered = match self.engine.discover_keys(loop_def, &bootstrap) {
+            let discovery_started = Instant::now();
+            let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
+            Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
+            let discovered = match discovery_result {
                 Ok(discovered) => discovered,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -1015,7 +1027,11 @@ impl Bot {
                 .collect();
             if !fresh.is_empty() {
                 let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                match apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version) {
+                let fetch_started = Instant::now();
+                let fetch_result =
+                    apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version);
+                Metrics::observe(&self.metrics.account_fetch_latency, fetch_started.elapsed());
+                match fetch_result {
                     Ok(fresh_missing) => {
                         if !fresh_missing.is_empty() {
                             debug!(
@@ -1045,7 +1061,13 @@ impl Bot {
                 }
             }
 
-            let accounts = match self.build_loop_accounts(loop_def, clock, wallet) {
+            let account_derivation_started = Instant::now();
+            let account_derivation_result = self.build_loop_accounts(loop_def, clock, wallet);
+            Metrics::observe(
+                &self.metrics.account_derivation_latency,
+                account_derivation_started.elapsed(),
+            );
+            let accounts = match account_derivation_result {
                 Ok(accounts) => accounts,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -1065,10 +1087,15 @@ impl Bot {
                 return Ok(true);
             }
 
-            match self
-                .engine
-                .run_once(loop_def, clock, &accounts, &blockhash, block_height)
-            {
+            let evaluation_started = Instant::now();
+            let evaluation_result =
+                self.engine
+                    .run_once(loop_def, clock, &accounts, &blockhash, block_height);
+            Metrics::observe(
+                &self.metrics.evaluation_execution_latency,
+                evaluation_started.elapsed(),
+            );
+            match evaluation_result {
                 Ok(Some(report)) => {
                     log_cycle_report(&report);
                     Metrics::inc(&self.metrics.opportunities);
@@ -1119,7 +1146,13 @@ impl Bot {
             self.cycles_since_reconcile = self.cycles_since_reconcile.saturating_add(1);
             if self.cycles_since_reconcile >= self.engine.strategy.reconcile_every_n_cycles {
                 self.cycles_since_reconcile = 0;
-                match self.reconcile_once() {
+                let reconciliation_started = Instant::now();
+                let reconciliation_result = self.reconcile_once();
+                Metrics::observe(
+                    &self.metrics.reconciliation_latency,
+                    reconciliation_started.elapsed(),
+                );
+                match reconciliation_result {
                     Ok(_) => {}
                     Err(err) => {
                         if is_fatal_state_error(&err) {

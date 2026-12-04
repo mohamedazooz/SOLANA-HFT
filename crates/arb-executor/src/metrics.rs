@@ -1,10 +1,89 @@
 //! Process metrics with a Prometheus text exposition.
 //!
-//! Counters and gauges are plain atomics: updating them is wait-free and safe
-//! from the engine thread. The HTTP endpoint lives in the binary crate, which
-//! owns I/O (AGENTS.md #4).
+//! Counters and gauges are plain atomics. Fixed-bucket latency histograms use
+//! nanoseconds internally and export cumulative Prometheus buckets. Labels are
+//! deliberately omitted here: pool IDs, signatures and candidate IDs belong in
+//! structured logs/traces, never in high-cardinality metric labels.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Upper bounds in nanoseconds: 10us through 5s.
+const LATENCY_BUCKETS_NS: [u64; 18] = [
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    2_500_000,
+    5_000_000,
+    10_000_000,
+    25_000_000,
+    50_000_000,
+    100_000_000,
+    250_000_000,
+    500_000_000,
+    1_000_000_000,
+    2_500_000_000,
+    5_000_000_000,
+];
+
+/// Fixed-bucket histogram suitable for low-overhead hot-path instrumentation.
+#[derive(Debug)]
+pub struct LatencyHistogram {
+    buckets: [AtomicU64; LATENCY_BUCKETS_NS.len() + 1],
+    count: AtomicU64,
+    sum_ns: AtomicU64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_ns: AtomicU64::new(0),
+        }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn observe(&self, duration: Duration) {
+        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+        let index = LATENCY_BUCKETS_NS
+            .iter()
+            .position(|upper| nanos <= *upper)
+            .unwrap_or(LATENCY_BUCKETS_NS.len());
+        self.buckets[index].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_ns.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    fn render(&self, out: &mut String, name: &str, help: &str) {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} histogram\n"));
+        let mut cumulative = 0u64;
+        for (index, upper) in LATENCY_BUCKETS_NS.iter().enumerate() {
+            cumulative = cumulative.saturating_add(self.buckets[index].load(Ordering::Relaxed));
+            out.push_str(&format!(
+                "{name}_bucket{{le=\"{}\"}} {cumulative}\n",
+                format_seconds(*upper)
+            ));
+        }
+        cumulative = cumulative
+            .saturating_add(self.buckets[LATENCY_BUCKETS_NS.len()].load(Ordering::Relaxed));
+        out.push_str(&format!("{name}_bucket{{le=\"+Inf\"}} {cumulative}\n"));
+        out.push_str(&format!(
+            "{name}_sum {}\n{name}_count {}\n",
+            format_seconds(self.sum_ns.load(Ordering::Relaxed)),
+            self.count.load(Ordering::Relaxed)
+        ));
+    }
+}
+
+fn format_seconds(nanos: u64) -> String {
+    format!("{}.{:09}", nanos / 1_000_000_000, nanos % 1_000_000_000)
+}
 
 /// Counters and gauges exported by the bot.
 #[derive(Debug, Default)]
@@ -23,6 +102,14 @@ pub struct Metrics {
     pub reconcile_mismatches: AtomicU64,
     pub priority_fee_lamports: AtomicU64,
     pub net_profit_raw: AtomicI64,
+
+    pub rpc_bootstrap_latency: LatencyHistogram,
+    pub blockhash_latency: LatencyHistogram,
+    pub discovery_latency: LatencyHistogram,
+    pub account_fetch_latency: LatencyHistogram,
+    pub account_derivation_latency: LatencyHistogram,
+    pub evaluation_execution_latency: LatencyHistogram,
+    pub reconciliation_latency: LatencyHistogram,
 }
 
 impl Metrics {
@@ -46,9 +133,13 @@ impl Metrics {
         gauge.store(value, Ordering::Relaxed);
     }
 
+    pub fn observe(histogram: &LatencyHistogram, duration: Duration) {
+        histogram.observe(duration);
+    }
+
     /// Prometheus text exposition (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
-        let mut out = String::with_capacity(2048);
+        let mut out = String::with_capacity(8192);
         let counters: [(&str, &AtomicU64, &str); 12] = [
             ("hft_cycles_total", &self.cycles, "Engine cycles started"),
             (
@@ -118,6 +209,42 @@ impl Metrics {
              hft_net_profit_raw {}\n",
             self.net_profit_raw.load(Ordering::Relaxed)
         ));
+
+        self.rpc_bootstrap_latency.render(
+            &mut out,
+            "hft_rpc_bootstrap_duration_seconds",
+            "Clock and bootstrap RPC duration in seconds",
+        );
+        self.blockhash_latency.render(
+            &mut out,
+            "hft_blockhash_duration_seconds",
+            "Blockhash and block height fetch duration in seconds",
+        );
+        self.discovery_latency.render(
+            &mut out,
+            "hft_discovery_duration_seconds",
+            "Per-loop account discovery duration in seconds",
+        );
+        self.account_fetch_latency.render(
+            &mut out,
+            "hft_account_fetch_duration_seconds",
+            "Newly discovered account fetch duration in seconds",
+        );
+        self.account_derivation_latency.render(
+            &mut out,
+            "hft_account_derivation_duration_seconds",
+            "Transaction account derivation duration in seconds",
+        );
+        self.evaluation_execution_latency.render(
+            &mut out,
+            "hft_evaluation_execution_duration_seconds",
+            "Quote, sizing, risk, transaction preparation and execution duration in seconds",
+        );
+        self.reconciliation_latency.render(
+            &mut out,
+            "hft_reconciliation_duration_seconds",
+            "Finalized reconciliation duration in seconds",
+        );
         out
     }
 }
@@ -125,9 +252,10 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn counters_render_prometheus_names_and_values() {
+    fn counters_and_gauges_render_prometheus_names_and_values() {
         let metrics = Metrics::new();
         Metrics::inc(&metrics.cycles);
         Metrics::inc(&metrics.cycles);
@@ -141,5 +269,24 @@ mod tests {
         assert!(text.contains("hft_priority_fee_lamports 12345"));
         assert!(text.contains("hft_net_profit_raw -7"));
         assert!(text.contains("# TYPE hft_cycles_total counter"));
+    }
+
+    #[test]
+    fn latency_histogram_exports_cumulative_buckets_count_and_sum() {
+        let histogram = LatencyHistogram::default();
+        histogram.observe(Duration::from_micros(5));
+        histogram.observe(Duration::from_micros(20));
+        histogram.observe(Duration::from_millis(7));
+
+        let metrics = Metrics {
+            discovery_latency: histogram,
+            ..Metrics::default()
+        };
+        let text = metrics.render_prometheus();
+        assert!(text.contains("hft_discovery_duration_seconds_bucket{le=\"0.000010000\"} 1"));
+        assert!(text.contains("hft_discovery_duration_seconds_bucket{le=\"0.000025000\"} 2"));
+        assert!(text.contains("hft_discovery_duration_seconds_bucket{le=\"+Inf\"} 3"));
+        assert!(text.contains("hft_discovery_duration_seconds_count 3"));
+        assert!(text.contains("hft_discovery_duration_seconds_sum 0.007025000"));
     }
 }

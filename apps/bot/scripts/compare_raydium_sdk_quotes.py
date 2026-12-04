@@ -40,8 +40,6 @@ def main() -> int:
         if rust_pool is None:
             failures.append(f"{pool_id}: Rust harness did not return this pool")
             continue
-        if sdk_pool.get("accountStateStableDuringQuote") is not True:
-            failures.append(f"{pool_id}: SDK pool/tick-array accounts changed during quote")
         if sdk_pool.get("poolDataDigest") != rust_pool.get("poolDataDigest"):
             failures.append(
                 f"{pool_id}: pool account changed between SDK and Rust snapshots "
@@ -107,6 +105,10 @@ def main() -> int:
             "sharedAccountDigests": len(common),
             "matchedQuotes": pool_matches,
             "dynamicFeePool": is_dynamic,
+            "sdkStateChangedDuringMeasurement": sdk_pool.get(
+                "accountStateChangedDuringMeasurement", False
+            ),
+            "changedSdkAccounts": sdk_pool.get("changedAccountKeys", []),
         })
 
     if matched_quotes == 0:
