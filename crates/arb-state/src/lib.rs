@@ -234,18 +234,15 @@ impl AccountStore {
             entries.insert(*key, snap.clone());
         }
         let spread = max_slot.unwrap_or(0).saturating_sub(min_slot.unwrap_or(0));
-        if !live_feed_active && spread > max_slot_skew {
+        if spread > max_slot_skew {
             return Err(ArbError::Snapshot(SnapshotRejection::Incoherent {
                 spread_slots: spread,
             }));
         }
         let view = SnapshotView::new(clock, entries);
-        view.coherent(if live_feed_active {
-            u64::MAX
-        } else {
-            max_slot_skew
-        })
-        .map_err(ArbError::Snapshot)?;
+        // A live feed does not make snapshots from different slots atomic.
+        // max_slot_skew is a hard consistency bound in every transport mode.
+        view.coherent(max_slot_skew).map_err(ArbError::Snapshot)?;
         Ok(view)
     }
 }
@@ -354,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn live_feed_keeps_unchanged_accounts_valid_across_slots() {
+    fn live_feed_never_bypasses_zero_slot_skew() {
         let store = AccountStore::new();
         let a = Pubkey::new_unique();
         let b = Pubkey::new_unique();
@@ -362,7 +359,20 @@ mod tests {
         store.apply(update(b, 10, 1)).unwrap();
         store.set_live_feed_active(true);
         store.apply(update(a, 100, 2)).unwrap();
-        assert!(store.bundle(&[a, b], clock(100), 0, 0).is_ok());
+
+        // A subscribed but unchanged account can still have an older update
+        // slot. Live-feed health must not misrepresent that mixed-slot bundle
+        // as a same-slot snapshot.
+        assert!(matches!(
+            store.bundle(&[a, b], clock(100), 0, 0),
+            Err(ArbError::Snapshot(SnapshotRejection::Incoherent {
+                spread_slots: 90
+            }))
+        ));
+
+        // A caller may explicitly permit a bounded spread, but zero remains
+        // strict even while the WebSocket feed is active.
+        assert!(store.bundle(&[a, b], clock(100), 90, 0).is_ok());
     }
 
     #[test]

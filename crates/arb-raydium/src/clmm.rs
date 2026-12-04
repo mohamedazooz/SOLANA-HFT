@@ -8,9 +8,10 @@
 //! - `amount_calculate_specified = amount - transfer_fee(input_mint, amount)`
 //!   for base-input swaps; the walk consumes the transfer-fee-net amount.
 //! - the swapper receives `gross_out - transfer_fee(output_mint, gross_out)`.
-//! - dynamic-fee pools, disabled pools, unreached `open_time`, limit-order
-//!   ticks, and walks needing an absent bitmap extension are rejected
-//!   explicitly, never approximated.
+//! - dynamic-fee pools are quoted with Raydium's per-tick-spacing volatility
+//!   accumulator, strict filter/decay windows, quadratic surcharge and 10% cap;
+//!   disabled pools, unreached `open_time`, limit-order ticks, and walks needing
+//!   an absent bitmap extension are rejected explicitly, never approximated.
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
@@ -173,12 +174,6 @@ impl RaydiumClmmAdapter {
         if !state.swap_enabled() {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: swap disabled by status bitmask"
-            ))
-            .into());
-        }
-        if state.dynamic_fee_enabled {
-            return Err(AdapterRejection::PoolState(format!(
-                "pool {pool}: dynamic fee enabled is not supported"
             ))
             .into());
         }
@@ -396,6 +391,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             extension: ext.as_ref().map(|(_, e)| e),
             load_tick_array: &mut loader,
             max_tick_arrays: self.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
             depth_mode: false,
         };
         let sqrt_price_limit = if zero_for_one {
@@ -419,6 +415,25 @@ impl DexAdapter for RaydiumClmmAdapter {
             ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
         })?;
 
+        let protocol_fee = outcome
+            .protocol_fee
+            .checked_add(outcome.fund_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?;
+        let lp_fee = outcome
+            .trade_fee
+            .checked_sub(protocol_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee exceeds trade fee".into()))?;
+        let (input_mint, output_mint) = if zero_for_one {
+            (loaded.pool.token_mint_0, loaded.pool.token_mint_1)
+        } else {
+            (loaded.pool.token_mint_1, loaded.pool.token_mint_0)
+        };
+        let fee_mint = if loaded.pool.is_fee_on_input(zero_for_one) {
+            input_mint
+        } else {
+            output_mint
+        };
+
         let mut required_accounts = digest_keys(pool, &loaded.pool);
         if let Some((ext_key, _)) = &ext {
             required_accounts.push(*ext_key);
@@ -431,29 +446,17 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // `trade_fee` is the total fee (lp + protocol + fund). Report the LP
-        // portion as `fee` and the protocol+fund portion as `protocol_fee` so
-        // the fee ledger records each unit of value exactly once (matching the
-        // DAMM v2 adapter, where `fee` is the LP share). The swapper's realized
-        // output already reflects the full fee; net PnL is computed from actual
-        // balance deltas, so this split is telemetry-only and must not
-        // double-count.
-        let protocol_fee = outcome
-            .protocol_fee
-            .checked_add(outcome.fund_fee)
-            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?;
-        let lp_fee = outcome
-            .trade_fee
-            .checked_sub(protocol_fee)
-            .ok_or_else(|| ArbError::Protocol("clmm: lp fee underflow".into()))?;
-
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
             fee: lp_fee,
+            fee_mint,
             protocol_fee,
             creator_fee: 0,
+            creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
+            input_transfer_fee: in_transfer_fee,
+            output_transfer_fee: out_transfer_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: array_keys,
@@ -540,6 +543,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             extension: ext.as_ref().map(|(_, e)| e),
             load_tick_array: &mut loader,
             max_tick_arrays: self.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
             depth_mode: true,
         };
         let sqrt_price_limit = if zero_for_one {
@@ -863,7 +867,16 @@ mod tests {
         }
         data[1080..1088].copy_from_slice(&open_time.to_le_bytes());
         if dynamic_fee {
-            data[1096..1176].fill(1);
+            // Exact packed DynamicFeeInfo field layout from Raydium's pool_fee.rs.
+            data[1096..1098].copy_from_slice(&60u16.to_le_bytes());
+            data[1098..1100].copy_from_slice(&3_600u16.to_le_bytes());
+            data[1100..1102].copy_from_slice(&5_000u16.to_le_bytes());
+            data[1102..1106].copy_from_slice(&1_000u32.to_le_bytes());
+            data[1106..1110].copy_from_slice(&100_000u32.to_le_bytes());
+            data[1110..1114].copy_from_slice(&0i32.to_le_bytes());
+            data[1114..1118].copy_from_slice(&10_000u32.to_le_bytes());
+            data[1118..1122].copy_from_slice(&10_000u32.to_le_bytes());
+            data[1122..1130].copy_from_slice(&1_700_000_000u64.to_le_bytes());
         }
         data
     }
@@ -1015,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_disabled_dynamic_fee_and_unopened_pool() {
+    fn rejects_disabled_pool_and_unopened_pool() {
         let a = adapter();
         let liquidity: u128 = 10u128.pow(15);
         let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
@@ -1048,13 +1061,6 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("swap disabled"), "{err}");
 
-        let entries = vec![snap(pool_key, crate::CLMM_PROGRAM_ID, mk(0, true, 0))];
-        let err = a
-            .quote_exact_in(&pool_key, &view(entries), 1_000, SwapForY(true))
-            .map(|_| ())
-            .unwrap_err();
-        assert!(err.to_string().contains("dynamic fee"), "{err}");
-
         let entries = vec![snap(
             pool_key,
             crate::CLMM_PROGRAM_ID,
@@ -1065,6 +1071,75 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(err.to_string().contains("open_time"), "{err}");
+    }
+
+    #[test]
+    fn decodes_raydium_dynamic_fee_pool_state() {
+        let a = adapter();
+        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let data = pool_data(
+            Pubkey::new_from_array([2u8; 32]),
+            Pubkey::new_from_array([3u8; 32]),
+            Pubkey::new_from_array([4u8; 32]),
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            get_sqrt_price_at_tick(5).unwrap(),
+            5,
+            1_000_000_000_000_000,
+            bmp1024(&[512]),
+            0,
+            0,
+            0,
+            true,
+        );
+        let decoded = a
+            .decode_pool(&snap(pool_key, crate::CLMM_PROGRAM_ID, data).1)
+            .unwrap();
+        let dynamic = decoded.dynamic_fee_info.expect("dynamic fee state");
+        assert!(decoded.dynamic_fee_enabled);
+        assert_eq!(dynamic.filter_period, 60);
+        assert_eq!(dynamic.decay_period, 3_600);
+        assert_eq!(dynamic.volatility_accumulator, 10_000);
+    }
+
+    #[test]
+    fn dynamic_fee_pool_quote_reprices_each_tick_spacing_boundary() {
+        let (fx, mut entries) = fixture(true, 0);
+        let pool_entry = entries
+            .iter_mut()
+            .find(|(key, _)| *key == fx.pool_key)
+            .unwrap();
+        let mut pool_data = pool_entry.1.data.to_vec();
+        pool_data[1096..1098].copy_from_slice(&60u16.to_le_bytes());
+        pool_data[1098..1100].copy_from_slice(&3_600u16.to_le_bytes());
+        pool_data[1100..1102].copy_from_slice(&5_000u16.to_le_bytes());
+        pool_data[1102..1106].copy_from_slice(&1_000u32.to_le_bytes());
+        pool_data[1106..1110].copy_from_slice(&100_000u32.to_le_bytes());
+        pool_data[1110..1114].copy_from_slice(&0i32.to_le_bytes());
+        pool_data[1114..1118].copy_from_slice(&10_000u32.to_le_bytes());
+        pool_data[1118..1122].copy_from_slice(&10_000u32.to_le_bytes());
+        pool_data[1122..1130].copy_from_slice(&1_700_000_000u64.to_le_bytes());
+        pool_entry.1.data = Arc::from(pool_data.into_boxed_slice());
+
+        let view = view_of(&entries);
+        let a = adapter();
+        let amount_in = 1_000_000_000;
+        let dynamic_quote = a
+            .quote_exact_in(&fx.pool_key, &view, amount_in, SwapForY(true))
+            .expect("dynamic-fee quote");
+        let (static_fx, static_entries) = fixture(true, 0);
+        let static_quote = a
+            .quote_exact_in(
+                &static_fx.pool_key,
+                &view_of(&static_entries),
+                amount_in,
+                SwapForY(true),
+            )
+            .expect("static-fee quote");
+        assert!(dynamic_quote.amount_out < static_quote.amount_out);
+        assert!(dynamic_quote.fee > static_quote.fee);
+        assert!(dynamic_quote.required_accounts.contains(&fx.array_keys[0]));
     }
 
     #[test]

@@ -26,6 +26,7 @@ use commons::dlmm::client::args::{Swap, Swap2};
 use commons::dlmm::types::RemainingAccountsInfo;
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
+    calculate_transfer_fee_excluded_amount, calculate_transfer_fee_included_amount,
     derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
     get_bin_array_pubkeys_for_swap, get_price_from_id, pod_read_unaligned_skip_disc,
     quote_exact_in, BinArrayExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
@@ -489,6 +490,16 @@ struct QuoteState {
     mint_y: Account,
 }
 
+/// The pinned commons quote exposes gross trading fee plus its protocol
+/// subset. Keep only the non-protocol share in ProtocolQuote::fee.
+fn non_protocol_fee(total_fee: u64, protocol_fee: u64) -> ArbResult<u64> {
+    total_fee.checked_sub(protocol_fee).ok_or_else(|| {
+        ArbError::Protocol(format!(
+            "dlmm: protocol fee {protocol_fee} exceeds gross trading fee {total_fee}"
+        ))
+    })
+}
+
 /// Marginal rate (raw output per raw input, exact `num / den`) and the raw
 /// input that fully consumes `out_amount` at one bin priced `price`
 /// (Q64.64 Y-raw per X-raw, matching `Bin::get_amount_in/out` semantics,
@@ -629,6 +640,42 @@ impl DexAdapter for MeteoraDlmmAdapter {
         )
         .map_err(|e| protocol_err("dlmm quote_exact_in", e))?;
 
+        let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
+            (
+                state.lb_pair.token_x_mint,
+                state.lb_pair.token_y_mint,
+                &state.mint_x,
+                &state.mint_y,
+            )
+        } else {
+            (
+                state.lb_pair.token_y_mint,
+                state.lb_pair.token_x_mint,
+                &state.mint_y,
+                &state.mint_x,
+            )
+        };
+        let input_transfer_fee =
+            calculate_transfer_fee_excluded_amount(input_mint_account, amount_in, view.clock.epoch)
+                .map_err(|e| protocol_err("dlmm input transfer fee", e))?
+                .transfer_fee;
+        let output_transfer_fee = calculate_transfer_fee_included_amount(
+            output_mint_account,
+            quote.amount_out,
+            view.clock.epoch,
+        )
+        .map_err(|e| protocol_err("dlmm output transfer fee", e))?
+        .transfer_fee;
+        let fee_mint = if state.lb_pair.fee_on_input(swap_for_y.0) {
+            input_mint
+        } else {
+            output_mint
+        };
+        // commons::quote_exact_in returns the gross trading fee and its
+        // protocol subset. The shared quote contract stores only the
+        // non-protocol portion here.
+        let non_protocol_fee = non_protocol_fee(quote.fee, quote.protocol_fee)?;
+
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
@@ -637,10 +684,14 @@ impl DexAdapter for MeteoraDlmmAdapter {
         Ok(ProtocolQuote {
             amount_out: quote.amount_out,
             consumed_input: amount_in,
-            fee: quote.fee,
+            fee: non_protocol_fee,
+            fee_mint,
             protocol_fee: quote.protocol_fee,
             creator_fee: 0,
+            creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
+            input_transfer_fee,
+            output_transfer_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: state.bin_array_keys.clone(),
@@ -766,5 +817,17 @@ impl DexAdapter for MeteoraDlmmAdapter {
             accounts,
             data,
         })
+    }
+}
+
+#[cfg(test)]
+mod fee_accounting_tests {
+    use super::non_protocol_fee;
+
+    #[test]
+    fn protocol_fee_is_a_subset_of_gross_dlmm_fee() {
+        assert_eq!(non_protocol_fee(100, 25).expect("valid split"), 75);
+        assert_eq!(non_protocol_fee(25, 25).expect("all protocol"), 0);
+        assert!(non_protocol_fee(25, 26).is_err());
     }
 }

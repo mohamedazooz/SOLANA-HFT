@@ -578,21 +578,38 @@ fn map_account_update(
 }
 
 fn provider_name(endpoint: &str) -> String {
-    let authority = endpoint
+    let without_query = endpoint
+        .split('?')
+        .next()
+        .unwrap_or(endpoint)
+        .split('#')
+        .next()
+        .unwrap_or(endpoint);
+    let authority = without_query
         .split_once("://")
         .map(|(_, rest)| rest)
-        .unwrap_or(endpoint)
+        .unwrap_or(without_query)
         .split('/')
         .next()
         .unwrap_or("unknown");
-    format!("ws:{authority}")
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("ws:{host}")
 }
 
 fn redact_url(url: &str) -> String {
-    match url.split_once('?') {
-        Some((base, _)) => format!("{base}?<redacted>"),
-        None => url.to_string(),
-    }
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .unwrap_or(("wss", without_query));
+    let authority = rest.split('/').next().unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
 }
 
 fn send_control_event(event_tx: &Sender<ArbResult<FeedEvent>>, event: FeedEvent) -> bool {
@@ -738,5 +755,21 @@ mod batch_tests {
             }
             other => panic!("expected post-reconnect batch, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod url_redaction_tests {
+    use super::{provider_name, redact_url};
+
+    #[test]
+    fn websocket_logs_keep_only_the_host() {
+        let url = "wss://user:password@stream.example/v2/path-secret?api-key=query-secret#fragment-secret";
+        let redacted = redact_url(url);
+        assert_eq!(redacted, "wss://stream.example");
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("path-secret"));
+        assert!(!redacted.contains("query-secret"));
+        assert_eq!(provider_name(url), "ws:stream.example");
     }
 }

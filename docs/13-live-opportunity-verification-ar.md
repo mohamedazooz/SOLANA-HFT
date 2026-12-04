@@ -83,7 +83,7 @@ RUST_LOG=info ./target/release/bot --config /path/to/config.json --once
   (قيمة `[1_000_000_000, 1]` تضخم التكاليف مليار مرة — خطأ موثق أثناء هذا التحقق
   وأصلح قبل استخلاص أي نتيجة.)
 - `compute_unit_limit`/`max_compute_unit_price` تحدد تكلفة المرحلة 3 فعلياً:
-  `priority = CU × price/1e6`. القيم الافتراضية (1.4M CU × 5M µlam) تعادل ~7 SOL
+  `priority = ceil(CU × price/1e6)`. القيم الافتراضية (1.4M CU × 5M µlam) تنتج 7,000,000 lamports = 0.007 SOL قبل الحد المطلق؛ وبما أن max_priority_fee_lamports الافتراضي 1,000,000 lamports، فالحد الفعلي الذي يمرره المحرك 0.001 SOL كحد أقصى
   تكلفة عليا، والقيم المجرّبة هنا: 200,000 CU × 100,000 µlam = 0.02 SOL.
 - `risk.max_slot_skew = 1` مطلوب عملياً لأي دورة حية: الاكتشاف متعدد الجولات يخلط
   context slots، و`skew = 0` يرفض كل دورة برفض `snapshot incoherent: spread 1

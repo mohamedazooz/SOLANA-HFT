@@ -40,8 +40,12 @@ pub mod off {
     pub const DYNAMIC_MAX_VOLATILITY_ACCUMULATOR: usize = 64;
     pub const DYNAMIC_VARIABLE_FEE_CONTROL: usize = 68;
     pub const DYNAMIC_BIN_STEP: usize = 72;
+    pub const DYNAMIC_FILTER_PERIOD: usize = 74;
+    pub const DYNAMIC_DECAY_PERIOD: usize = 76;
+    pub const DYNAMIC_REDUCTION_FACTOR: usize = 78;
     pub const DYNAMIC_LAST_UPDATE_TIMESTAMP: usize = 80;
     pub const DYNAMIC_BIN_STEP_U128: usize = 88;
+    pub const DYNAMIC_SQRT_PRICE_REFERENCE: usize = 104;
     pub const DYNAMIC_VOLATILITY_ACCUMULATOR: usize = 120;
     pub const DYNAMIC_VOLATILITY_REFERENCE: usize = 136;
     pub const INIT_SQRT_PRICE: usize = 152;
@@ -206,7 +210,14 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
             max_volatility_accumulator: read_u32(data, off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR),
             variable_fee_control: read_u32(data, off::DYNAMIC_VARIABLE_FEE_CONTROL),
             bin_step: read_u16(data, off::DYNAMIC_BIN_STEP),
+            filter_period: read_u16(data, off::DYNAMIC_FILTER_PERIOD),
+            decay_period: read_u16(data, off::DYNAMIC_DECAY_PERIOD),
+            reduction_factor: read_u16(data, off::DYNAMIC_REDUCTION_FACTOR),
+            last_update_timestamp: read_u64(data, off::DYNAMIC_LAST_UPDATE_TIMESTAMP),
+            bin_step_u128: read_u128(data, off::DYNAMIC_BIN_STEP_U128),
+            sqrt_price_reference: read_u128(data, off::DYNAMIC_SQRT_PRICE_REFERENCE),
             volatility_accumulator: read_u128(data, off::DYNAMIC_VOLATILITY_ACCUMULATOR),
+            volatility_reference: read_u128(data, off::DYNAMIC_VOLATILITY_REFERENCE),
         },
         init_sqrt_price: read_u128(data, off::INIT_SQRT_PRICE),
         activation_point: read_u64(data, off::ACTIVATION_POINT),
@@ -281,6 +292,48 @@ mod tests {
         assert_eq!(state.activation_type, ACTIVATION_TYPE_TIMESTAMP);
         assert_eq!(state.layout_version, LAYOUT_VERSION_TRACKED_AMOUNTS);
         assert!(state.liquidity > 0);
+    }
+
+    #[test]
+    fn decodes_complete_dynamic_fee_reference_state() {
+        let mut data = pool_bytes();
+        let q64 = 1u128 << 64;
+        data[off::DYNAMIC_FEE_INITIALIZED] = 1;
+        data[off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR..off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR + 4]
+            .copy_from_slice(&60_000u32.to_le_bytes());
+        data[off::DYNAMIC_VARIABLE_FEE_CONTROL..off::DYNAMIC_VARIABLE_FEE_CONTROL + 4]
+            .copy_from_slice(&2_500u32.to_le_bytes());
+        data[off::DYNAMIC_BIN_STEP..off::DYNAMIC_BIN_STEP + 2]
+            .copy_from_slice(&100u16.to_le_bytes());
+        data[off::DYNAMIC_FILTER_PERIOD..off::DYNAMIC_FILTER_PERIOD + 2]
+            .copy_from_slice(&10u16.to_le_bytes());
+        data[off::DYNAMIC_DECAY_PERIOD..off::DYNAMIC_DECAY_PERIOD + 2]
+            .copy_from_slice(&60u16.to_le_bytes());
+        data[off::DYNAMIC_REDUCTION_FACTOR..off::DYNAMIC_REDUCTION_FACTOR + 2]
+            .copy_from_slice(&5_000u16.to_le_bytes());
+        data[off::DYNAMIC_LAST_UPDATE_TIMESTAMP..off::DYNAMIC_LAST_UPDATE_TIMESTAMP + 8]
+            .copy_from_slice(&1_000u64.to_le_bytes());
+        data[off::DYNAMIC_BIN_STEP_U128..off::DYNAMIC_BIN_STEP_U128 + 16]
+            .copy_from_slice(&(q64 / 100).to_le_bytes());
+        data[off::DYNAMIC_SQRT_PRICE_REFERENCE..off::DYNAMIC_SQRT_PRICE_REFERENCE + 16]
+            .copy_from_slice(&q64.to_le_bytes());
+        data[off::DYNAMIC_VOLATILITY_ACCUMULATOR..off::DYNAMIC_VOLATILITY_ACCUMULATOR + 16]
+            .copy_from_slice(&100_000u128.to_le_bytes());
+        data[off::DYNAMIC_VOLATILITY_REFERENCE..off::DYNAMIC_VOLATILITY_REFERENCE + 16]
+            .copy_from_slice(&80_000u128.to_le_bytes());
+
+        let state = decode_pool(&data).expect("dynamic pool decodes");
+        let dynamic = state.fees.dynamic;
+        assert!(dynamic.initialized);
+        assert_eq!(dynamic.max_volatility_accumulator, 60_000);
+        assert_eq!(dynamic.filter_period, 10);
+        assert_eq!(dynamic.decay_period, 60);
+        assert_eq!(dynamic.reduction_factor, 5_000);
+        assert_eq!(dynamic.last_update_timestamp, 1_000);
+        assert_eq!(dynamic.bin_step_u128, q64 / 100);
+        assert_eq!(dynamic.sqrt_price_reference, q64);
+        assert_eq!(dynamic.volatility_accumulator, 100_000);
+        assert_eq!(dynamic.volatility_reference, 80_000);
     }
 
     #[test]

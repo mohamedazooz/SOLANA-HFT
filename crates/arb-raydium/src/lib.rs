@@ -12,9 +12,10 @@
 //!   bitmap math is a byte-exact port of those sources (rounding directions
 //!   included). No floats anywhere; every intermediate is checked.
 //! - Missing, stale, or unsupported state is rejected explicitly as typed
-//!   [`AdapterRejection`]s: dynamic-fee pools, limit-order ticks, pools whose
-//!   tick walk needs an absent bitmap extension, disabled pools, and transfer
-//!   hooks.
+//!   [`AdapterRejection`]s: limit-order ticks, pools whose tick walk needs an
+//!   absent bitmap extension, disabled pools, and transfer hooks. Dynamic-fee
+//!   pools use Raydium's volatility accumulator, time decay, and per-spacing
+//!   fee recalculation.
 //! - Token-2022 transfer fees are supported via the mint's `TransferFeeConfig`
 //!   at the view's epoch, exactly as the on-chain `get_transfer_fee` does.
 //! - Swap instructions are built exclusively from state that was quoted; a

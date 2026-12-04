@@ -20,25 +20,34 @@ use solana_pubkey::Pubkey;
 /// A protocol-native exact-in quote with complete accounting of what it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolQuote {
-    /// Output token units the swapper receives (transfer-fee excluded).
+    /// Net output token units the swapper receives, after output-side
+    /// protocol-native and Token-2022 transfer fees.
     pub amount_out: u64,
-    /// Input token units actually consumed, including protocol-native fees that
-    /// are charged on input. Equal to `amount_in` for fee-on-output pools.
+    /// Gross input token units debited from the swapper, including any
+    /// input-side protocol-native and Token-2022 transfer fees.
     pub consumed_input: u64,
-    /// Total LP fee charged, in input-mint units (input-fee) or output-mint
-    /// units (output-fee), matching the protocol's own accounting.
+    /// Non-protocol portion of the swap fee, denominated in `fee_mint`.
+    /// This may include LP/claiming, compounding, market-maker, and
+    /// limit-order-maker shares, depending on the protocol. It is
+    /// informational, not an extra debit.
     pub fee: u64,
-    /// Share of `fee` routed to the protocol treasury, same denomination as `fee`.
+    /// Mint in which the non-protocol and protocol/fund swap-fee shares
+    /// are charged.
+    pub fee_mint: Pubkey,
+    /// Protocol/fund share of the gross trade fee, denominated in `fee_mint`.
+    /// This is a subset of the gross trade fee, not an additional fee.
     pub protocol_fee: u64,
-    /// Pool creator fee. Denominated in input-mint units when charged on input,
-    /// or output-mint units when charged on output (`creator_fee_on_output`).
-    /// Zero when the pool charges no creator fee. Disjoint from `fee` and
-    /// `protocol_fee` (carved out of the trade fee before the LP/protocol/fund split
-    /// on input, or off the output on output).
+    /// Pool creator fee. Denominated in the mint identified by creator_fee_mint.
+    /// Zero when the pool charges no creator fee; disjoint from the trade-fee split.
     pub creator_fee: u64,
-    /// True when `creator_fee` is charged on the output mint (deducted from the
-    /// swapper's received amount); false when charged on the input mint.
+    /// Mint in which the creator fee is charged (input or output).
+    pub creator_fee_mint: Pubkey,
+    /// True when the creator fee is charged on the output mint.
     pub creator_fee_on_output: bool,
+    /// Token-2022 transfer fee withheld from the input transfer.
+    pub input_transfer_fee: u64,
+    /// Token-2022 transfer fee withheld from the output transfer.
+    pub output_transfer_fee: u64,
     /// Direction the quote was computed for; required to rebuild the exact
     /// account set of the matching swap instruction.
     pub swap_for_y: SwapForY,
@@ -414,9 +423,13 @@ mod tests {
                     amount_out: 1,
                     consumed_input: 1,
                     fee: 0,
+                    fee_mint: Pubkey::default(),
                     protocol_fee: 0,
                     creator_fee: 0,
+                    creator_fee_mint: Pubkey::default(),
                     creator_fee_on_output: false,
+                    input_transfer_fee: 0,
+                    output_transfer_fee: 0,
                     swap_for_y: SwapForY::X_TO_Y,
                     end_bin: None,
                     traversed_aux_accounts: vec![],
@@ -441,9 +454,13 @@ mod tests {
             amount_out: 90,
             consumed_input: 100,
             fee: 10,
+            fee_mint: Pubkey::default(),
             protocol_fee: 1,
             creator_fee: 0,
+            creator_fee_mint: Pubkey::default(),
             creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: Some(42),
             traversed_aux_accounts: vec![Pubkey::new_unique()],

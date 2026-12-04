@@ -37,6 +37,30 @@ Revalidate current revisions before implementation.
 - CLMM math and tick model: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
 - Concentrated-liquidity derivations: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/clmm-math.mdx
 
+## Raydium fee-accounting references (official documentation source)
+- Cross-product fee comparison (AMM v4 vs CPMM vs CLMM vs Stable AMM; denominators and splits): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/fee-comparison.mdx
+- CPMM fee model (trade fee, protocol/fund sub-shares, independent creator fee, input/output-side modes): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/fees.mdx
+- CPMM program instructions and account semantics: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/instructions.mdx
+- CLMM per-step fee math (trade fee split into protocol, fund and LP portions): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Stable AMM fee model (0.02% gross fee; 12% protocol / 88% LP; no fund or creator fee): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/stable/fees.mdx
+- Constant-product invariant and CPMM fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
+- Program addresses (distinguish CLMM program prefix from a separate AMM product): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/program-addresses.mdx
+- CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
+
+## Meteora quote and fee-accounting references
+- DLMM Rust integration (exact-in quote fields, protocol fee, bin arrays, Token-2022): https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- DLMM program events (fee-on-input flags and fee component reconciliation): https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/program/events.mdx
+- DAMM v2 Rust integration (`SwapResult2`, claiming/compounding/protocol/referral fee fields): https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/rust-integration/library.mdx
+- DAMM v2 swap events (authoritative executed amounts and included/excluded transfer-fee fields): https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/program/events.mdx
+- DAMM v2 fee and SDK behavior changes: https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/changelog.mdx
+
+## Fee-accounting implementation rules
+- `ProtocolQuote::amount_out` is the net output actually received by the swapper; fees already reflected in that amount must not be deducted again from profit.
+- `ProtocolQuote::fee` and `protocol_fee` are disjoint shares of the trading-fee total; `protocol_fee` is not additive to the gross trade fee. Creator fees are a separate CPMM fee bucket and can be charged on input or output.
+- Token-2022 transfer fees are separate from protocol trading fees and must be recorded in their actual input/output mint. For each adapter, verify whether its quote API already returns output after transfer fees before deriving ledger amounts.
+- DAMM v2 quote results distinguish claiming, compounding, protocol and optional referral fees. This adapter aggregates claiming + compounding into `ProtocolQuote::fee` (the non-protocol share), stores protocol separately, and does not currently request a referral account; referral-bearing quotes remain unsupported and must not be treated as fully modelled.
+- Stable AMM is a separate Raydium product; `CAMMC...` is the CLMM program-address prefix, not a separate `CAMM` product/adapter.
+
 ## Solana JSON-RPC WebSocket
 - WebSocket PubSub protocol, request/notification format and subscription methods: https://solana.com/docs/rpc/websocket
 - accountSubscribe parameters, base64 encoding and context-slot notification structure: https://solana.com/docs/rpc/websocket/accountsubscribe
@@ -104,3 +128,89 @@ Jito `bundle_id` is receipt/correlation metadata, not proof of landing.
 - Official TypeScript SDK reference: directional `getBinArrayForSwap`, exact-in quote, and `binArraysPubkey` transaction-builder requirements: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/typescript-sdk/reference.mdx
 
 Phase F implementation policy: preserve the pinned Rust `commons` revision for quote/PDA/bitmap semantics; use four arrays as the default bounded directional selection count; derive actual capacity from initialized bitmap state and exact quote parity, never from a fixed count alone.
+
+## 2026-12-04 — current SDK and economics references
+
+- Solana official Rust SDK catalog: https://solana.com/developers/docs/clients/official/rust
+- Solana transaction versions and size: https://solana.com/developers/docs/core/transactions
+- Solana fee structure and v1 priority-fee semantics: https://solana.com/developers/docs/core/fees/fee-structure
+- Meteora official DLMM Rust integration: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Orca Rust SDK 8.0.0 manifest and Solana 3.x dependency: https://docs.rs/crate/orca_whirlpools/8.0.0/source/Cargo.toml.orig
+- Orca low-level client 8.0.0 manifest: https://docs.rs/crate/orca_whirlpools_client/8.0.0/source/Cargo.toml.orig
+- Raydium official repositories: https://github.com/raydium-io
+- Jito bundles: https://docs.jito.wtf/bundles/
+- Jito low-latency send, minimum tip, and tip floor: https://docs.jito.wtf/lowlatencytxnsend/
+
+## Raydium AMM v4
+- Legacy AMM v4 program repository: https://github.com/raydium-io/raydium-amm
+
+## 2026-12-04 ? multi-DEX discovery and event-driven quote refresh
+
+- Solana getMultipleAccounts: one response carries a shared context slot; request limit is 100 accounts. Use one call per exact route snapshot and reject oversized account closures instead of combining independent calls: https://solana.com/docs/rpc/http/getmultipleaccounts
+- Solana accountSubscribe: notifications include the bank context slot. Notifications are per-account updates, not an atomic multi-account snapshot: https://solana.com/docs/rpc/websocket/accountsubscribe
+- Meteora DLMM Rust integration: discover direction-specific bin arrays, decode bitmap extensions, and quote exact-in against pool/bin/mint/Clock state including Token-2022 fees: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Jito bundle semantics: up to five sequential transactions, atomic all-or-none landing, simulation before auction, and bid competitiveness based on fees/tips: https://docs.jito.wtf/bundles/
+- Open-source Solana indexer pattern: reconnect with backoff, resubscribe, then reconcile missed state/history rather than assuming PubSub replays updates: https://github.com/tributary-so/soltrace
+- Open-source arbitrage architecture reference: account-cache-driven local quote evaluation, route fan-out, and fresh pre-execution quote checks: https://github.com/sanyo4ever/solana-arb-bot. This is an architecture reference only; its Yellowstone gRPC path is not adopted because this project requires WebSocket-only ingestion.
+- General WebSocket multiplexing/reconnect reference: bounded event handling, connection health and subscription restoration: https://github.com/foonetic/solana-multiplexer
+
+Implementation decisions:
+- REST protocol APIs are discovery indexes only. Pool/reserve candidates must be decoded from on-chain snapshots and checked against the configured program owner, mints, vault/token programs, pool status, and flash-loan state before quote use.
+- Immediately after subscribing, reconcile every selected route once to close the initial quote-to-subscribe race. Later WebSocket updates mark affected routes dirty; the scanner refreshes a coherent route snapshot through one HTTP getMultipleAccounts call. The WebSocket event slot is never substituted for a route-wide snapshot slot.
+- After reconnect, re-evaluate every tracked route because subscriptions restore intent but do not replay missed account changes.
+- Never publish a positive net-profit result while priority fee, Jito tip, or fee denomination conversion is unknown. Report a modeled estimate separately and require transaction simulation before execution.
+
+
+## 2026-12-04 — dynamic-fee CLMM, multi-batch snapshots, persistent scanner and Devnet
+
+- Raydium CLMM on-chain implementation: DynamicFeeInfo validation, filter/decay reference update, volatility accumulator, tick-spacing-bounded swap walk, and dynamic fee-rate calculation: https://github.com/raydium-io/raydium-clmm
+- Raydium SDK V2 source for CLMM pool decoding and quote behavior: https://github.com/raydium-io/raydium-sdk-V2
+- Solana getMultipleAccounts RPC: maximum 100 accounts per call and response context slot: https://solana.com/docs/rpc/http/getmultipleaccounts
+- Solana simulateTransaction RPC: signature verification can be disabled for unsigned simulation and recent blockhash replacement is supported: https://solana.com/docs/rpc/http/simulatetransaction
+- Solana accountSubscribe WebSocket: per-account notifications and bank context: https://solana.com/docs/rpc/websocket/accountsubscribe
+- Solana Devnet cluster and public endpoints: https://solana.com/docs/references/clusters
+- Raydium official CLMM/CPMM deployments and SDKs: https://github.com/raydium-io/raydium-clmm and https://github.com/raydium-io/raydium-sdk-V2
+- Meteora official DLMM documentation and Rust integration: https://docs.meteora.ag/ and https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Kamino kLend program and reserve account definitions: https://github.com/Kamino-Finance/klend
+
+Implementation decisions:
+- Dynamic Raydium CLMM fees are recalculated at every tick-spacing boundary using the pool's volatility accumulator and Clock timestamp; a static surcharge approximation is not accepted.
+- Quote dependency closures over 100 accounts are split into concurrent getMultipleAccounts batches of at most 100 including Clock. All returned context slots must be exactly equal or the whole snapshot is retried/rejected.
+- WebSocket subscriptions are sharded across independent connections; the former global 400-account cap is removed. Provider-specific limits remain operational configuration, not a silently incomplete route result.
+- The scanner runs indefinitely with periodic inventory refresh and incremental route registration when SCAN_WATCH_SECONDS=0.
+- Devnet discovery uses filtered getProgramAccounts plus on-chain decode/owner checks. The Meteora Devnet Data API is not trusted as an inventory source until its rows pass on-chain validation.
+- Optional simulation builds an unsigned v1 flash-loan/two-swap message and calls simulateTransaction only. It never signs or submits a transaction; a funded Devnet payer and pre-existing loan/mid token accounts are required.
+
+
+## Dynamic-fee boundary parity correction (2026-12-04)
+
+- Raydium CLMM math reference: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Raydium on-chain swap state and dynamic-fee tests: https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/instructions/swap.rs
+
+The reference update uses strict boundaries: no change while elapsed time is less than or equal to filter_period; reduction applies only after filter_period and through equality with decay_period; reset applies only after decay_period. The local port and regression test now assert both equality boundaries, not only interior values. This is a targeted correction to the already implemented dynamic-fee quote path, not a claim that live SDK parity or Devnet price parity has been completed.
+### Raydium SDK V2 ? CLMM quote and dynamic-fee reference
+
+- Repository: https://github.com/raydium-io/raydium-sdk-V2
+- Pinned source revision reviewed: 44d856ae7cfd2a25fa3b62724a564502978d7589
+- Reference files: src/raydium/clmm/libraries/pool.ts, src/raydium/clmm/libraries/swapMath.ts, and src/raydium/clmm/libraries/swapSimulator.ts
+- Cross-checks: dynamic-fee activation fields (reserved padding ignored), strict filter/decay time boundaries, volatility accumulator update/cap, tick-spacing index transitions, spacing-bounded sqrt-price and ceil-rounded quadratic dynamic fee.
+- The Rust dynamic-fee unit tests cover these source-level semantics. A live pool/amount differential run against SDK V2 remains a release gate; source parity is not a substitute for live quote parity.
+
+
+## 2026-12-04 — Discovery and Flash Sizing design references
+
+- Meteora official Rust integration: directional BinArray discovery, bitmap extension handling, exact-in/exact-out quote, Token-2022 transfer fees, and integration tests: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Meteora official SDK source repository and Rust `commons` tests: https://github.com/MeteoraAg/dlmm-sdk
+- Raydium SDK V2 CLMM quote/pool implementation: https://github.com/raydium-io/raydium-sdk-V2
+- Raydium CLMM program source for Tick Array traversal and liquidity transitions: https://github.com/raydium-io/raydium-clmm
+- Raydium CLMM account/instruction/remaining-account documentation: https://github.com/raydium-io/raydium-docs-v1/tree/main/products/clmm
+- Orca Whirlpools open-source Rust SDK and client/core separation: https://github.com/orca-so/whirlpools
+- Orca Rust swap implementation and TickArray quote path: https://github.com/orca-so/whirlpools/blob/main/rust-sdk/whirlpool/src/swap.rs
+- Jupiter Swap API routing/transaction-build separation: https://github.com/jup-ag/docs/tree/main/swap
+
+Research use:
+- Meteora is the protocol-specific reference for DLMM bins, bitmaps, dynamic fees, and Token-2022 handling.
+- Raydium is the protocol-specific reference for CLMM tick traversal, dynamic fee behavior, and SDK differential quotes.
+- Orca is a design reference for separating core quote math, client decoding, account discovery, and instruction construction; its PDAs/math must not be transplanted into Raydium.
+- Jupiter is a route/transaction-boundary reference, not a replacement for local snapshots, Kamino flash-loan composition, or protocol adapters in this repository.
+- All external repositories must be checked for license, version pinning, account-layout changes, and exact quote parity before copying implementation code.
