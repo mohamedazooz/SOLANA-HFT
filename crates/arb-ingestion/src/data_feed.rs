@@ -31,6 +31,9 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 pub enum FeedEvent {
     /// An account changed at the supplied bank slot.
     Account(AccountUpdate),
+    /// A bounded, ordered batch of account notifications drained together.
+    /// No account updates are dropped or reordered when forming this batch.
+    AccountBatch(Vec<AccountUpdate>),
     /// The WebSocket is connected and all retained subscriptions are restored.
     Connected { provider: String },
     /// The previous WebSocket session ended; account state must be rebuilt.
@@ -138,6 +141,41 @@ impl SolanaWebSocketProvider {
             .lock()
             .map(|value| redact_url(&value))
             .unwrap_or_else(|_| "<endpoint unavailable>".to_string())
+    }
+
+    /// Wait for one feed event, then drain a bounded number of immediately
+    /// available events. Consecutive account notifications are returned as
+    /// one ordered batch so consumers can update state before one expensive
+    /// evaluation cycle. Connection transitions remain hard batch barriers.
+    pub fn next_events(
+        &mut self,
+        timeout: Duration,
+        max_events: usize,
+    ) -> ArbResult<Vec<FeedEvent>> {
+        if max_events == 0 {
+            return Err(transport_error(
+                "feed batch limit must be greater than zero",
+            ));
+        }
+
+        let Some(first) = self.next_event(timeout)? else {
+            return Ok(Vec::new());
+        };
+        let mut drained = Vec::with_capacity(max_events.min(64));
+        drained.push(first);
+
+        while drained.len() < max_events {
+            match self.events.try_recv() {
+                Ok(Ok(event)) => drained.push(event),
+                Ok(Err(err)) => return Err(err),
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    return Err(transport_error("WebSocket event channel closed"));
+                }
+            }
+        }
+
+        Ok(coalesce_events(drained))
     }
 }
 
@@ -590,6 +628,43 @@ fn send_control_event(event_tx: &Sender<ArbResult<FeedEvent>>, event: FeedEvent)
     }
 }
 
+/// Coalesce account events without crossing a connection-state transition.
+/// Slot heartbeats are liveness-only, so only the newest heartbeat in each
+/// segment is retained; every account update remains present and ordered.
+fn coalesce_events(events: Vec<FeedEvent>) -> Vec<FeedEvent> {
+    fn flush_segment(
+        accounts: &mut Vec<AccountUpdate>,
+        latest_slot: &mut Option<u64>,
+        output: &mut Vec<FeedEvent>,
+    ) {
+        if !accounts.is_empty() {
+            output.push(FeedEvent::AccountBatch(std::mem::take(accounts)));
+        }
+        if let Some(slot) = latest_slot.take() {
+            output.push(FeedEvent::Slot { slot });
+        }
+    }
+
+    let mut output = Vec::with_capacity(events.len());
+    let mut accounts = Vec::new();
+    let mut latest_slot = None;
+
+    for event in events {
+        match event {
+            FeedEvent::Account(update) => accounts.push(update),
+            FeedEvent::AccountBatch(mut updates) => accounts.append(&mut updates),
+            FeedEvent::Slot { slot } => latest_slot = Some(slot),
+            control @ FeedEvent::Connected { .. } | control @ FeedEvent::Disconnected { .. } => {
+                flush_segment(&mut accounts, &mut latest_slot, &mut output);
+                output.push(control);
+            }
+        }
+    }
+
+    flush_segment(&mut accounts, &mut latest_slot, &mut output);
+    output
+}
+
 fn transport_error(message: impl Into<String>) -> ArbError {
     ArbError::Provider(ProviderError::Transport(message.into()))
 }
@@ -607,5 +682,94 @@ mod url_redaction_tests {
         assert!(!redacted.contains("path-secret"));
         assert!(!redacted.contains("query-secret"));
         assert_eq!(provider_name(url), "ws:stream.example");
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn update(slot: u64, write_version: u64, key: u8) -> AccountUpdate {
+        AccountUpdate {
+            pubkey: Pubkey::new_from_array([key; 32]),
+            owner: Pubkey::default(),
+            data: Arc::from(vec![key].into_boxed_slice()),
+            slot,
+            write_version,
+            provider: ProviderId::new("batch-test"),
+            received_at_ns: arb_types::UnixTimestampNs(write_version),
+        }
+    }
+
+    #[test]
+    fn coalescing_preserves_every_account_update_and_order() {
+        let first = update(10, 1, 1);
+        let second = update(11, 2, 2);
+        let third = update(12, 3, 1);
+
+        let events = coalesce_events(vec![
+            FeedEvent::Account(first.clone()),
+            FeedEvent::Slot { slot: 12 },
+            FeedEvent::Account(second.clone()),
+            FeedEvent::Account(third.clone()),
+            FeedEvent::Slot { slot: 14 },
+        ]);
+
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            FeedEvent::AccountBatch(batch) => {
+                assert_eq!(batch.len(), 3);
+                assert_eq!(batch[0].pubkey, first.pubkey);
+                assert_eq!(batch[1].pubkey, second.pubkey);
+                assert_eq!(batch[2].pubkey, third.pubkey);
+            }
+            other => panic!("expected account batch, got {other:?}"),
+        }
+        assert!(matches!(events[1], FeedEvent::Slot { slot: 14 }));
+    }
+
+    #[test]
+    fn connection_transitions_are_hard_batch_barriers() {
+        let before = update(10, 1, 1);
+        let after_disconnect = update(12, 2, 2);
+        let after_reconnect = update(13, 3, 3);
+
+        let events = coalesce_events(vec![
+            FeedEvent::Account(before.clone()),
+            FeedEvent::Disconnected {
+                provider: "ws:one".into(),
+                reason: "socket lost".into(),
+            },
+            FeedEvent::Account(after_disconnect.clone()),
+            FeedEvent::Connected {
+                provider: "ws:two".into(),
+            },
+            FeedEvent::Account(after_reconnect.clone()),
+        ]);
+
+        assert_eq!(events.len(), 5);
+        match &events[0] {
+            FeedEvent::AccountBatch(batch) => {
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].pubkey, before.pubkey);
+            }
+            other => panic!("expected pre-disconnect batch, got {other:?}"),
+        }
+        assert!(matches!(events[1], FeedEvent::Disconnected { .. }));
+        match &events[2] {
+            FeedEvent::AccountBatch(batch) => {
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].pubkey, after_disconnect.pubkey);
+            }
+            other => panic!("expected disconnected-session batch, got {other:?}"),
+        }
+        assert!(matches!(events[3], FeedEvent::Connected { .. }));
+        match &events[4] {
+            FeedEvent::AccountBatch(batch) => {
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].pubkey, after_reconnect.pubkey);
+            }
+            other => panic!("expected post-reconnect batch, got {other:?}"),
+        }
     }
 }
