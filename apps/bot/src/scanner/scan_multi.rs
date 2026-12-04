@@ -296,8 +296,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_notifications = 0usize;
     let mut ws_head_slot = 0u64;
     let mut ws_route_reevaluations = 0usize;
+    let mut ws_route_trigger_events = 0usize;
+    let mut ws_routes_marked_dirty = 0usize;
+    let mut ws_coalesced_dirty_marks = 0usize;
+    let mut ws_max_event_batch = 0usize;
+    let mut ws_loop_iterations = 0usize;
+    let mut reevaluation_latency_samples_us = Vec::new();
     let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
     let mut dirty_routes: HashSet<usize> = (0..exact_evaluations.len()).collect();
+    let startup_dirty_at = Instant::now();
+    let mut dirty_since: HashMap<usize, Instant> = dirty_routes
+        .iter()
+        .map(|route| (*route, startup_dirty_at))
+        .collect();
     let mut last_health_log = Instant::now();
     for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
         log_route_event("initial_route_evaluated", route_index, 0, evaluation);
@@ -320,6 +331,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
 
     while watch_seconds == 0 || Instant::now() < deadline {
+        ws_loop_iterations += 1;
         if Instant::now() >= next_rescan {
             let (fresh_pools, fresh_reserves) = if cluster == "devnet" {
                 discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
@@ -410,7 +422,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 );
                 candidates.push(candidate);
                 exact_evaluations.push(evaluation);
-                dirty_routes.insert(route_index);
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                ws_routes_marked_dirty += marked;
                 added += 1;
             }
             println!(
@@ -446,6 +464,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        ws_max_event_batch = ws_max_event_batch.max(events.len());
         for event in events {
             match event {
                 FeedEvent::Account(update) => {
@@ -455,7 +474,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         pool_slots.insert(update.pubkey, update.slot);
                     }
                     if let Some(routes) = account_routes.get(&update.pubkey) {
-                        dirty_routes.extend(routes.iter().copied());
+                        ws_route_trigger_events += routes.len();
+                        let (marked, coalesced) = mark_routes_dirty(
+                            routes.iter().copied(),
+                            &mut dirty_routes,
+                            &mut dirty_since,
+                            Instant::now(),
+                        );
+                        ws_routes_marked_dirty += marked;
+                        ws_coalesced_dirty_marks += coalesced;
                     }
                 }
                 FeedEvent::Slot { slot } => ws_head_slot = ws_head_slot.max(slot),
@@ -465,7 +492,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
                 FeedEvent::Connected { provider } => {
-                    dirty_routes.extend(0..exact_evaluations.len());
+                    let (marked, coalesced) = mark_routes_dirty(
+                        0..exact_evaluations.len(),
+                        &mut dirty_routes,
+                        &mut dirty_since,
+                        Instant::now(),
+                    );
+                    ws_routes_marked_dirty += marked;
+                    ws_coalesced_dirty_marks += coalesced;
                     eprintln!("WebSocket shard connected: {provider}; scheduling reconciliation");
                 }
             }
@@ -473,28 +507,45 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
         let all_feeds_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
         if all_feeds_healthy && !feed_healthy {
-            dirty_routes.extend(0..exact_evaluations.len());
+            let (marked, coalesced) = mark_routes_dirty(
+                0..exact_evaluations.len(),
+                &mut dirty_routes,
+                &mut dirty_since,
+                Instant::now(),
+            );
+            ws_routes_marked_dirty += marked;
+            ws_coalesced_dirty_marks += coalesced;
             eprintln!("all WebSocket shards recovered; reconciling every tracked route");
         }
         feed_healthy = all_feeds_healthy;
+        if last_health_log.elapsed() >= Duration::from_secs(30) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "scanner_heartbeat",
+                    "timestamp_unix_ns": now_unix_ns(),
+                    "healthy_ws_shards": feeds.iter().filter(|feed| feed.is_healthy()).count(),
+                    "ws_shards": feeds.len(),
+                    "ws_accounts": ws_account_keys.len(),
+                    "ws_notifications": ws_notifications,
+                    "ws_route_trigger_events": ws_route_trigger_events,
+                    "routes_marked_dirty": ws_routes_marked_dirty,
+                    "coalesced_dirty_marks": ws_coalesced_dirty_marks,
+                    "dirty_routes": dirty_routes.len(),
+                    "route_reevaluations": ws_route_reevaluations,
+                    "max_event_batch": ws_max_event_batch,
+                    "loop_iterations": ws_loop_iterations,
+                    "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
+                    "reevaluation_latency_sample_window": "last_up_to_4096_route_evaluations",
+                    "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+                    "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+                    "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "head_slot": ws_head_slot
+                })
+            );
+            last_health_log = Instant::now();
+        }
         if !feed_healthy || dirty_routes.is_empty() {
-            if last_health_log.elapsed() >= Duration::from_secs(30) {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "event": "scanner_heartbeat",
-                        "timestamp_unix_ns": now_unix_ns(),
-                        "healthy_ws_shards": feeds.iter().filter(|feed| feed.is_healthy()).count(),
-                        "ws_shards": feeds.len(),
-                        "ws_accounts": ws_account_keys.len(),
-                        "ws_notifications": ws_notifications,
-                        "dirty_routes": dirty_routes.len(),
-                        "route_reevaluations": ws_route_reevaluations,
-                        "head_slot": ws_head_slot
-                    })
-                );
-                last_health_log = Instant::now();
-            }
             continue;
         }
 
@@ -513,6 +564,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         "reason": err.to_string()
                     })
                 });
+            if let Some(started) = dirty_since.remove(&route_index) {
+                let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if reevaluation_latency_samples_us.len() >= 4_096 {
+                    reevaluation_latency_samples_us.drain(..2_048);
+                }
+                reevaluation_latency_samples_us.push(elapsed_us);
+            }
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
             // bins/tick arrays. Open another WS shard only when the last fills.
@@ -636,7 +694,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "candidate_route_count": candidates.len(),
         "ws_subscribed_account_count": ws_account_keys.len(),
         "ws_account_notifications": ws_notifications,
+        "ws_route_trigger_events": ws_route_trigger_events,
+        "ws_routes_marked_dirty": ws_routes_marked_dirty,
+        "ws_coalesced_dirty_marks": ws_coalesced_dirty_marks,
         "ws_route_reevaluations": ws_route_reevaluations,
+        "ws_max_event_batch": ws_max_event_batch,
+        "ws_loop_iterations": ws_loop_iterations,
+        "ws_reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+        "ws_reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+        "ws_reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
         "ws_subscription_shard_count": feeds.len(),
         "ws_shard_size": ws_shard_size,
         "ws_head_slot": ws_head_slot,
@@ -659,8 +725,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     println!("Multi-DEX scan report: {}", report_path.display());
     println!(
-        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route refreshes={ws_route_reevaluations}; head_slot={ws_head_slot}",
-        candidates.len()
+        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 refresh latency={}us; head_slot={ws_head_slot}",
+        candidates.len(),
+        latency_percentile_us(&reevaluation_latency_samples_us, 95).unwrap_or_default()
     );
     for (index, candidate) in candidates.iter().take(20).enumerate() {
         println!(
@@ -896,6 +963,11 @@ fn run_devnet_smoke(
     feed.subscribe(&[CLOCK_SYSVAR_ID])?;
 
     let deadline = Instant::now() + Duration::from_secs(seconds);
+    let min_notifications = std::env::var("SCAN_DEVNET_SMOKE_MIN_NOTIFICATIONS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(5)
+        .clamp(2, 60);
     let mut notification_count = 0usize;
     let mut observed_slots = HashSet::new();
     while Instant::now() < deadline {
@@ -927,12 +999,17 @@ fn run_devnet_smoke(
         }
     }
 
-    if !feed.is_healthy() || observed_slots.len() < 2 {
+    if !feed.is_healthy()
+        || notification_count < min_notifications
+        || observed_slots.len() < min_notifications
+    {
         return Err(format!(
-            "Devnet WebSocket smoke failed: healthy={}, notifications={}, distinct_slots={}",
+            "Devnet WebSocket smoke failed: healthy={}, notifications={} (minimum={}), distinct_slots={} (minimum={})",
             feed.is_healthy(),
             notification_count,
-            observed_slots.len()
+            min_notifications,
+            observed_slots.len(),
+            min_notifications
         )
         .into());
     }
@@ -944,6 +1021,7 @@ fn run_devnet_smoke(
             "snapshot_slot": snapshot_slot,
             "ws_account_notifications": notification_count,
             "distinct_notification_slots": observed_slots.len(),
+            "minimum_notifications_required": min_notifications,
             "transaction_submitted": false
         })
     );
@@ -1861,6 +1939,38 @@ fn parse_pubkey(value: &Value) -> Result<Pubkey, Box<dyn Error>> {
         .ok_or("missing public key in inventory file")?;
     Ok(Pubkey::from_str(raw)?)
 }
+fn mark_routes_dirty<I>(
+    routes: I,
+    dirty_routes: &mut HashSet<usize>,
+    dirty_since: &mut HashMap<usize, Instant>,
+    now: Instant,
+) -> (usize, usize)
+where
+    I: IntoIterator<Item = usize>,
+{
+    let mut newly_dirty = 0;
+    let mut coalesced = 0;
+    for route in routes {
+        if dirty_routes.insert(route) {
+            dirty_since.insert(route, now);
+            newly_dirty += 1;
+        } else {
+            coalesced += 1;
+        }
+    }
+    (newly_dirty, coalesced)
+}
+
+fn latency_percentile_us(samples: &[u64], percentile: usize) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let index = (sorted.len() - 1) * percentile.min(100) / 100;
+    sorted.get(index).copied()
+}
+
 fn websocket_to_http(url: &str) -> Option<String> {
     if let Some(rest) = url.strip_prefix("wss://") {
         Some(format!("https://{rest}"))
@@ -1948,6 +2058,44 @@ mod tests {
             mint_y,
             dex,
         }
+    }
+
+    #[test]
+    fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
+        const ROUTES: usize = 128;
+        const UPDATES_PER_ROUTE: usize = 500;
+        const WAVES: usize = 20;
+
+        let mut dirty_routes = HashSet::new();
+        let mut dirty_since = HashMap::new();
+        let mut newly_dirty = 0usize;
+        let mut coalesced = 0usize;
+        let mut reevaluations = 0usize;
+
+        for _ in 0..WAVES {
+            for _ in 0..UPDATES_PER_ROUTE {
+                let (marked, merged) = mark_routes_dirty(
+                    0..ROUTES,
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                newly_dirty += marked;
+                coalesced += merged;
+            }
+
+            let batch: Vec<usize> = dirty_routes.drain().collect();
+            reevaluations += batch.len();
+            for route in batch {
+                assert!(dirty_since.remove(&route).is_some());
+            }
+        }
+
+        assert_eq!(newly_dirty, ROUTES * WAVES);
+        assert_eq!(coalesced, ROUTES * WAVES * (UPDATES_PER_ROUTE - 1));
+        assert_eq!(reevaluations, ROUTES * WAVES);
+        assert!(dirty_routes.is_empty());
+        assert!(dirty_since.is_empty());
     }
 
     #[test]
@@ -2062,5 +2210,40 @@ mod tests {
         };
         let reserves = HashMap::from([(mint_x, reserve)]);
         assert!(build_candidates(&[only], &reserves).is_empty());
+    }
+
+    #[test]
+    fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
+        let now = Instant::now();
+        let mut dirty_routes = HashSet::new();
+        let mut dirty_since = HashMap::new();
+        let route_count = 1_000usize;
+        let event_count = 100_000usize;
+        let mut marked = 0usize;
+        let mut coalesced = 0usize;
+
+        for event in 0..event_count {
+            let route = event % route_count;
+            let (newly_marked, coalesced_marks) =
+                mark_routes_dirty([route], &mut dirty_routes, &mut dirty_since, now);
+            marked += newly_marked;
+            coalesced += coalesced_marks;
+        }
+
+        assert_eq!(marked, route_count);
+        assert_eq!(coalesced, event_count - route_count);
+        assert_eq!(dirty_routes.len(), route_count);
+        assert_eq!(dirty_since.len(), route_count);
+        assert!((0..route_count).all(|route| dirty_routes.contains(&route)));
+    }
+
+    #[test]
+    fn reevaluation_latency_percentiles_are_reportable() {
+        let samples = [900, 100, 500, 300, 700];
+        assert_eq!(latency_percentile_us(&samples, 0), Some(100));
+        assert_eq!(latency_percentile_us(&samples, 50), Some(500));
+        assert_eq!(latency_percentile_us(&samples, 95), Some(700));
+        assert_eq!(latency_percentile_us(&samples, 100), Some(900));
+        assert_eq!(latency_percentile_us(&[], 50), None);
     }
 }

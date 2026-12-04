@@ -5,6 +5,8 @@ on:
     paths:
       - "apps/bot/src/scanner/scan_multi.rs"
       - "apps/bot/examples/scan_multi.rs"
+      - "apps/bot/examples/raydium_sdk_parity.rs"
+      - "apps/bot/scripts/**"
       - "apps/bot/src/bin/scan_multi.rs"
       - "crates/arb-raydium/**"
       - "crates/arb-meteora-dlmm/**"
@@ -24,27 +26,56 @@ on:
 
 jobs:
   devnet-smoke:
-    name: Devnet RPC + WebSocket
+    name: Devnet RPC + WebSocket + Raydium SDK parity
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
-      - name: Compile scanner
-        run: cargo check --locked -p bot --bin scan_multi
+      - name: Compile scanner and live quote harness
+        run: |
+          cargo check --locked -p bot --bin scan_multi
+          cargo check --locked -p bot --example raydium_sdk_parity
 
-      - name: Verify Devnet RPC snapshot and live Clock account notifications
+      - name: Stress-test WebSocket route dirty-queue coalescing
+        run: cargo test --locked -p bot websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route
+
+      - name: Install pinned Raydium SDK V2
+        if: github.event_name == 'pull_request'
+        run: npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false @raydium-io/raydium-sdk-v2@0.2.87-alpha
+
+      - name: Generate live quotes with Raydium SDK V2
+        if: github.event_name == 'pull_request'
+        env:
+          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+        run: NODE_PATH="$RUNNER_TEMP/raydium-sdk-v2/node_modules" node apps/bot/scripts/raydium_sdk_v2_quote.cjs > "$RUNNER_TEMP/raydium-sdk-quotes.json"
+
+      - name: Generate live quotes with SOLANA-HFT Rust adapter
+        if: github.event_name == 'pull_request'
+        env:
+          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+        run: cargo run --locked -p bot --example raydium_sdk_parity > "$RUNNER_TEMP/raydium-rust-quotes.json"
+
+      - name: Compare SDK V2 and Rust quote outputs
+        if: github.event_name == 'pull_request'
+        run: python apps/bot/scripts/compare_raydium_sdk_quotes.py "$RUNNER_TEMP/raydium-sdk-quotes.json" "$RUNNER_TEMP/raydium-rust-quotes.json"
+
+      - name: Verify repeated Devnet RPC snapshot and live Clock account notifications
         if: github.event_name == 'pull_request' || inputs.full_scan != true
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
           DEVNET_WS_URL: wss://api.devnet.solana.com
           SCAN_DEVNET_SMOKE_ONLY: "1"
-          SCAN_DEVNET_SMOKE_SECONDS: "20"
+          SCAN_DEVNET_SMOKE_SECONDS: "30"
+          SCAN_DEVNET_SMOKE_MIN_NOTIFICATIONS: "10"
           SCAN_SIMULATE: "0"
         run: cargo run --locked -p bot --bin scan_multi
 

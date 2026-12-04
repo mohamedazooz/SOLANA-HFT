@@ -187,7 +187,7 @@ Implementation decisions:
 - Raydium CLMM math reference: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
 - Raydium on-chain swap state and dynamic-fee tests: https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/instructions/swap.rs
 
-The reference update uses strict boundaries: no change while elapsed time is less than or equal to filter_period; reduction applies only after filter_period and through equality with decay_period; reset applies only after decay_period. The local port and regression test now assert both equality boundaries, not only interior values. This is a targeted correction to the already implemented dynamic-fee quote path, not a claim that live SDK parity or Devnet price parity has been completed.
+The SDK V2 and on-chain implementations use strict `<` comparisons: no change while elapsed time is less than filter_period; reduction applies from equality with filter_period up to (but excluding) decay_period; reset applies at equality with decay_period and thereafter. The local port and regression test assert both equality boundaries and the interior windows. This is source-level alignment, not a claim that live pool/amount quote parity or Devnet price parity has been completed.
 ### Raydium SDK V2 ? CLMM quote and dynamic-fee reference
 
 - Repository: https://github.com/raydium-io/raydium-sdk-V2

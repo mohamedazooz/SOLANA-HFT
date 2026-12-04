@@ -1,0 +1,234 @@
+//! Live Devnet differential harness: Raydium CLMM Rust adapter vs SDK V2.
+use arb_protocol_interface::DexAdapter;
+use arb_raydium::RaydiumClmmAdapter;
+use arb_types::{
+    now_unix_ns, AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, SwapForY,
+    WriteVersion,
+};
+use serde_json::{json, Map, Value};
+use solana_client::rpc_client::RpcClient;
+use solana_pubkey::Pubkey;
+use solana_sdk::{commitment_config::CommitmentConfig, sysvar::clock::ID as CLOCK_SYSVAR_ID};
+use std::{collections::HashMap, error::Error, str::FromStr, sync::Arc, time::Duration};
+
+const PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
+const POOLS: [&str; 2] = [
+    "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
+    "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
+];
+
+fn digest32(data: &[u8]) -> String {
+    solana_sdk::hash::hash(data)
+        .to_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn read_i64(data: &[u8], offset: usize) -> Result<i64, Box<dyn Error>> {
+    Ok(i64::from_le_bytes(
+        data.get(offset..offset + 8)
+            .ok_or("short Clock data")?
+            .try_into()?,
+    ))
+}
+
+fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+    let mut unique = keys.to_vec();
+    unique.push(CLOCK_SYSVAR_ID);
+    unique.sort();
+    unique.dedup();
+
+    // A route may span multiple RPC batches. Reject slot drift instead of
+    // comparing quotes built from a mixed-time account set.
+    let mut context_slot = None;
+    let received = now_unix_ns();
+    let mut entries = HashMap::new();
+    let mut clock_data = None;
+    for batch in unique.chunks(100) {
+        let response =
+            rpc.get_multiple_accounts_with_commitment(batch, CommitmentConfig::confirmed())?;
+        let batch_slot = response.context.slot;
+        if context_slot.is_some_and(|slot| slot != batch_slot) {
+            return Err(format!(
+                "account snapshot crossed slots: expected {:?}, received {}",
+                context_slot, batch_slot
+            )
+            .into());
+        }
+        context_slot = Some(batch_slot);
+        for (key, account) in batch.iter().zip(response.value.into_iter()) {
+            let Some(account) = account else { continue };
+            if *key == CLOCK_SYSVAR_ID {
+                clock_data = Some(account.data.clone());
+            }
+            entries.insert(
+                *key,
+                AccountSnapshot {
+                    pubkey: *key,
+                    owner: account.owner,
+                    data: Arc::from(account.data.as_slice()),
+                    slot: Slot(batch_slot),
+                    write_version: WriteVersion(0),
+                    provider: ProviderId::new("devnet-sdk-parity"),
+                    received_at_ns: received,
+                },
+            );
+        }
+    }
+    let slot = Slot(context_slot.ok_or("empty account snapshot")?);
+    let data = clock_data.ok_or("Clock sysvar missing")?;
+    let clock = ClockContext {
+        slot,
+        epoch: u64::try_from(read_i64(&data, 16)?)?,
+        unix_timestamp: read_i64(&data, 32)?,
+    };
+    let view = SnapshotView::new(clock, entries);
+    view.coherent(0)?;
+    Ok(view)
+}
+
+fn run() -> Result<Value, Box<dyn Error>> {
+    let url = std::env::var("DEVNET_RPC_HTTP_URL")
+        .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
+    let rpc = RpcClient::new_with_timeout_and_commitment(
+        url,
+        Duration::from_secs(30),
+        CommitmentConfig::confirmed(),
+    );
+    let adapter = RaydiumClmmAdapter::new(Pubkey::from_str(PROGRAM)?, 8, 0)?;
+    let mut pools = Vec::new();
+
+    for pool_text in POOLS {
+        let pool = Pubkey::from_str(pool_text)?;
+        let bootstrap = fetch_view(&rpc, &[pool])?;
+        let pair = adapter.pool_mints(&pool, &bootstrap)?;
+        let directions = [SwapForY::X_TO_Y, SwapForY::Y_TO_X];
+        let mut keys = vec![pool, pair.x, pair.y];
+
+        for direction in directions {
+            let found = adapter.discover_account_keys(&pool, &bootstrap, direction)?;
+            keys.extend(found.required);
+            keys.extend(found.optional);
+        }
+        keys.sort();
+        keys.dedup();
+
+        let first = fetch_view(&rpc, &keys)?;
+        for direction in directions {
+            let found = adapter.discover_account_keys(&pool, &first, direction)?;
+            keys.extend(found.required);
+            keys.extend(found.optional);
+        }
+        keys.push(CLOCK_SYSVAR_ID);
+        keys.sort();
+        keys.dedup();
+
+        let view = fetch_view(&rpc, &keys)?;
+        for key in &keys {
+            if let (Some(before), Some(after)) = (first.get(key), view.get(key)) {
+                if before.data_digest() != after.data_digest() {
+                    return Err(format!(
+                        "account {key} changed during snapshot discovery; retry parity run"
+                    )
+                    .into());
+                }
+            }
+        }
+        for direction in directions {
+            let found = adapter.discover_account_keys(&pool, &view, direction)?;
+            for key in found.required {
+                if view.get(&key).is_none() {
+                    return Err(format!(
+                        "pool {pool} final coherent snapshot is missing required account {key}"
+                    )
+                    .into());
+                }
+            }
+        }
+
+        let pool_snapshot = view.get(&pool).ok_or("pool missing from final view")?;
+        let decimals_x = *view
+            .get(&pair.x)
+            .ok_or("mint X missing")?
+            .data
+            .get(44)
+            .ok_or("mint X layout short")?;
+        let decimals_y = *view
+            .get(&pair.y)
+            .ok_or("mint Y missing")?
+            .data
+            .get(44)
+            .ok_or("mint Y layout short")?;
+        let mut account_digests = Map::new();
+        for key in &keys {
+            if let Some(account) = view.get(key) {
+                account_digests.insert(key.to_string(), json!(digest32(account.data.as_ref())));
+            }
+        }
+
+        let mut quotes = Vec::new();
+        for (direction, decimals) in [
+            (SwapForY::X_TO_Y, decimals_x),
+            (SwapForY::Y_TO_X, decimals_y),
+        ] {
+            let base = 10u64
+                .checked_pow(u32::from(decimals))
+                .ok_or("decimal overflow")?;
+            for amount in [base / 1_000, base / 100, base / 10, base]
+                .into_iter()
+                .filter(|n| *n > 0)
+            {
+                let direction_name = if direction == SwapForY::X_TO_Y {
+                    "A_TO_B"
+                } else {
+                    "B_TO_A"
+                };
+                match adapter.quote_exact_in(&pool, &view, amount, direction) {
+                    Ok(q) => quotes.push(json!({
+                        "direction": direction_name,
+                        "amountInRaw": amount.to_string(),
+                        "amountOutRaw": q.amount_out.to_string(),
+                        "lpFeeRaw": q.fee.to_string(),
+                        "protocolFeeRaw": q.protocol_fee.to_string(),
+                        "feeRaw": q.fee.saturating_add(q.protocol_fee).to_string(),
+                        "inputTransferFeeRaw": q.input_transfer_fee.to_string(),
+                        "outputTransferFeeRaw": q.output_transfer_fee.to_string(),
+                        "requiredAccounts": q.required_accounts.len()
+                    })),
+                    Err(error) => quotes.push(json!({
+                        "direction": direction_name,
+                        "amountInRaw": amount.to_string(),
+                        "error": error.to_string()
+                    })),
+                }
+            }
+        }
+
+        pools.push(json!({
+            "poolId": pool.to_string(),
+            "slot": view.clock.slot.0,
+            "unixTimestamp": view.clock.unix_timestamp,
+            "poolDataDigest": digest32(pool_snapshot.data.as_ref()),
+            "accountDigests": account_digests,
+            "mintA": { "address": pair.x.to_string(), "decimals": decimals_x },
+            "mintB": { "address": pair.y.to_string(), "decimals": decimals_y },
+            "quotes": quotes
+        }));
+    }
+
+    Ok(json!({ "cluster": "devnet", "engine": "SOLANA-HFT RaydiumClmmAdapter", "pools": pools }))
+}
+
+fn main() {
+    match run() {
+        Ok(output) => println!(
+            "{}",
+            serde_json::to_string_pretty(&output).expect("serialize parity output")
+        ),
+        Err(error) => {
+            eprintln!("raydium SDK parity harness failed: {error:#}");
+            std::process::exit(1);
+        }
+    }
+}
