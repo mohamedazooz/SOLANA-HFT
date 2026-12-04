@@ -190,6 +190,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0);
 
+    let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ws_shard_size = std::env::var("SCAN_WS_SHARD_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WS_SHARD_SIZE)
+        .clamp(1, 1_000);
+    let rescan_seconds = std::env::var("SCAN_RESCAN_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(30, 3_600);
+
     // Quote each selected route once to discover its complete account closure.
     // The same closure is subscribed below; WebSocket events are triggers only.
     let mut exact_evaluations = Vec::new();
@@ -301,11 +316,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "inventory_rescan_seconds": rescan_seconds
         })
     );
-    let rescan_seconds = std::env::var("SCAN_RESCAN_SECONDS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(300)
-        .clamp(30, 3_600);
+    let deadline = Instant::now() + Duration::from_secs(watch_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
 
     while watch_seconds == 0 || Instant::now() < deadline {
@@ -1051,10 +1062,10 @@ fn simulate_flash_plan(
             ]
         });
         let response = match ureq::post(url)
-            .set("content-type", "application/json")
+            .header("content-type", "application/json")
             .send_json(&request)
         {
-            Ok(response) => match response.into_json::<Value>() {
+            Ok(response) => match response.into_body().read_json::<Value>() {
                 Ok(value) => value,
                 Err(error) => {
                     failures.push(format!(
