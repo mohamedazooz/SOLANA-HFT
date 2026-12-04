@@ -255,7 +255,6 @@ fn run(args: &Args) -> ArbResult<i32> {
         execution_rpc = %redacted_url(&rpc_url),
         "HTTP RPC provider pool configured (WebSocket capture remains independent)"
     );
-    probe_rpc_endpoints(&rpc_urls);
     let finalized_fetcher = RpcFetcher {
         rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized()),
         provider: ProviderId::new("rpc-finalized"),
@@ -2477,40 +2476,19 @@ fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
 
 /// Strips any query string (which may carry provider API keys) before logging.
 fn redacted_url(url: &str) -> String {
-    arb_provider::probe::redact_url(url)
-}
-
-/// Read-only startup check over the configured HTTP pool: confirms each
-/// endpoint answers `getEpochInfo` and reports the cluster clock it observed.
-/// Failures are warnings, not fatal errors — the provider registry already
-/// fails over per fetch, and an offline workstation must still be able to run
-/// the simulate-only path.
-fn probe_rpc_endpoints(urls: &[String]) {
-    for (index, url) in urls.iter().enumerate() {
-        let started = std::time::Instant::now();
-        match arb_provider::probe::RpcProbe::new(url.clone()).epoch_info() {
-            Ok(info) => info!(
-                provider = index + 1,
-                endpoint = %redacted_url(url),
-                slot = info.absolute_slot,
-                block_height = info.block_height,
-                epoch = info.epoch,
-                slot_index = info.slot_index,
-                slots_in_epoch = info.slots_in_epoch,
-                slots_remaining = info.slots_remaining(),
-                epoch_progress_bps = info.epoch_progress_bps(),
-                latency_ms = started.elapsed().as_millis() as u64,
-                "RPC endpoint healthy (getEpochInfo)"
-            ),
-            Err(error) => warn!(
-                provider = index + 1,
-                endpoint = %redacted_url(url),
-                latency_ms = started.elapsed().as_millis() as u64,
-                error = %error,
-                "RPC endpoint probe failed; continuing with the failover pool"
-            ),
-        }
-    }
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .unwrap_or(("https", without_query));
+    let authority = rest.split('/').next().unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
 }
 
 fn new_rpc(url: &str) -> RpcClient {
