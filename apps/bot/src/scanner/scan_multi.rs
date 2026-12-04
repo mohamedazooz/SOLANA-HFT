@@ -485,6 +485,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_coalesced_dirty_marks += coalesced;
                     }
                 }
+                FeedEvent::AccountBatch(updates) => {
+                    for update in updates {
+                        ws_notifications += 1;
+                        ws_head_slot = ws_head_slot.max(update.slot);
+                        if pool_keys.contains(&update.pubkey) {
+                            pool_slots.insert(update.pubkey, update.slot);
+                        }
+                        if let Some(routes) = account_routes.get(&update.pubkey) {
+                            dirty_routes.extend(routes.iter().copied());
+                        }
+                    }
+                }
                 FeedEvent::Slot { slot } => ws_head_slot = ws_head_slot.max(slot),
                 FeedEvent::Disconnected { provider, reason } => {
                     eprintln!(

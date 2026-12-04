@@ -119,17 +119,23 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 (priority fee + tip). `LandingStatusSource` يقرأ `getSignatureStatuses`
 للمعاملات المباشرة و`getBundleStatuses` للـ Jito bundles. لا يُعتمد الاحتمال
 المقاس قبل `landing_min_samples`، وعندها فقط يُستخدم للترتيب؛ وإلا يرجع
-الترتيب إلى `LandingFactors` كـ cold-start fallback.
+الترتيب إلى `StrategyConfig.landing_prior_bps` كـ cold-start prior محافظ
+(الافتراضي 2,500 bps، قابل للضبط). `LandingFactors` يظل heuristic API مستقلاً
+للتقييم/الاختبار، وليس fallback الإنتاجي الافتراضي للبوت.
 
 **الـ EV النهائي:** `expected_value(net_profit_raw, probability)` =
-`floor(P × Π_net)` مع الحفاظ على الإشارة — يُستخدم للترتيب بين الفرص فقط.
+`floor(P × Π_net)` مع الحفاظ على الإشارة — القيم السالبة تستخدم
+`-ceil(abs(net) × P)` حتى لا تُقرّب الخسارة نحو الصفر. يُرفض أي احتمال خارج
+`[0,1]`. يُستخدم EV للترتيب بين أحجام القرض فقط، وليس كـ admission gate.
 
 **الحدود الملزمة:**
 - `landing_probability` composite تقديري deterministic للترتيب، وليس
   احتمالاً مُقاساً. لا يُستخدم كبوابة قبول أبداً؛ بوابة القبول الرسمية تبقى
   الـ risk gate (docs/07).
-- بعد دفء `LandingTracker`، الـ EWMA المقاس هو المرجع للترتيب؛
-  `LandingFactors` يبقى fallback عند قلة العينات.
+- بعد دفء `LandingTracker`، الـ EWMA المقاس بحسب (priority fee + tip)
+  هو المرجع للترتيب؛ قبل ذلك يستخدم المحرك `landing_prior_bps` المحافظ.
+- الـ optimizer يقيم لكل مرشح tip الخاص بحجمه واحتمال الهبوط داخل EV؛ ثم يعيد
+  تسعير الخطة الفائزة بنفس tip قبل RiskGate لضمان تطابق ledger وmin-out.
 - الـ EV ليس بوابة قبول؛ القبول يظل من `RiskGate` + `RiskLedger` (docs/07).
 - التوصيل الحالي: `LandingFactors` + `expected_value` مكتبة عامة في
   `arb-strategy::evaluation`، والـ tracker المقاس في `arb-executor::landing`
@@ -143,7 +149,7 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 | --- | --- | --- |
 | الاعتماد على Spread الخام | فرق 3% على سيولة 200$ = ربح 6$ وتكلفة 7$ | القمع كله: فلتر هامشي → حجم أمثل → صافي بعد كل التكاليف → EV |
 | tip ثابت مُحكَم (hard-coded) | إما حرق ربح (tip قليل → الـ Bundle بتاعك مش بيحطّ) أو دفع زائد | `jito_tip_profit_bps` ديناميكي كنسبة من `Π_gross` مع سقف `max_tip_lamports` |
-| حساب tip قبل اختيار الحجم | يعيد تشكيل دالة الربح ويحرّك القيمة القصوى | tip بعد الـ optimizer (تكلفة ثابتة لا تُزيح argmax) + إعادة تقييم exact واحدة |
+| تجاهل landing probability أو tip أثناء sizing | قد يفوز حجم ذو ربح اسمي أعلى لكنه أقل احتمالاً للهبوط أو bid أعلى | scored optimizer يحسب tip وEV لكل مرشح، مع net profit tie-breaker ثم exact reprice للخطة الفائزة |
 | كلفة التقييم | simulation على كل إشارة سعر يحرق الـ Slot | المرحلة 1 هي رفض حسابي بحت (4 ضربات 256-bit)، `Reject` يوفّر كل اللي بعده |
 | WebSocket gap | Trading from stale state after a disconnect or missed notification | Health gate stops quoting; atomically resnapshot all tracked accounts over confirmed HTTP before resuming |
 | تكلفة فشل غير صفرية | revert عادي بيدفع fees | الإرسال عبر Jito bundles يجعل كلفة الـ revert 0 SOL (طبقة arb-tx/executor) — باب التنفيذ الوحيد للإنتاج |
@@ -160,12 +166,12 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 | `crates/arb-state/src/reconcile.rs` | مصالحة الحالة مع finalized RPC (`Divergence` + `ReconciliationReport`) |
 | `crates/arb-strategy/src/risk.rs` | `RiskLedger` (خسارة يومية + معدل صفقات) + `RiskGate::admit_with_ledger` |
 | `apps/bot/src/main.rs` | توصيل `getRecentPrioritizationFees` / `getSignatureStatuses` / `getBundleStatuses` / finalized reconcile / `/metrics` |
-| `crates/arb-strategy/src/optimizer.rs` | مرحلة 2: بحث الحجم بالمرشحين + الترتيب بالمطلق (`analytic_estimate` من docs/11 warm-start) |
+| `crates/arb-strategy/src/optimizer.rs` | مرحلة 2: بحث الحجم بالمرشحين + scored objective (EV ثم net profit) مع الحفاظ على واجهة max-net القديمة (`analytic_estimate` من docs/11 warm-start) |
 | `crates/arb-strategy/src/single_bin.rs` | `Δ*` التحليلي للـ CPMM×Single-Bin (advisory) |
 | `crates/arb-protocol-interface/src/lib.rs` | `FlashLoanSource::flash_fee_fraction` (رسوم القرض الحية للمرحلة 1) |
 | `crates/arb-kamino-klend/src/lib.rs` | قراءة `flash_loan_fee_sf` الحية من الـ Reserve |
-| `crates/arb-config/src/lib.rs` | `StrategyConfig.jito_tip_profit_bps` + validation |
-| `crates/arb-executor/src/engine.rs::run_once` | التوصيل: فلتر هامشي → optimizer → tip ديناميكي + إعادة تقييم → risk gate (min_net_profit_raw يشمل الـ tip) |
+| `crates/arb-config/src/lib.rs` | `StrategyConfig.jito_tip_profit_bps` + `landing_prior_bps` + Meteora bin-array bound validation |
+| `crates/arb-executor/src/engine.rs::run_once` | التوصيل: فلتر هامشي → scored optimizer (tip + measured/cold-prior EV) → exact reprice → risk gate (min_net_profit_raw يشمل الـ tip) |
 
 ## 4. قواعد تنفيذ ملزمة
 
@@ -186,8 +192,8 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
   = 0، رفض مطبع لتقييم مفقود/bps > 10000.
 - `P(land)`: حاصل ضرب exact مختزل ((3/4)·(6/8)·(0.8) = 9/20)، الكمال = 1/1،
   تجاوز حد = 0/1، حدود مُفسَدة = None.
-- EV: floor + إشارة (P=0.54, net=1000 → 540؛ net=-1000 → -540)، P=0 → 0،
-  مقام صفر → None.
+- EV: floor مع الإشارة (P=0.54, net=1000 → 540؛ net=-100 × 2/3 → -67)،
+  i128::MIN، P=0 → 0، مقام صفر أو P خارج [0,1] → None.
 - ترتيب المرحلة 2→4: ربح صافي أكبر × احتمالية أعلى يتفوق على spread كبير
   المحتوى.
 
@@ -207,8 +213,8 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 - الـ EV composite لا يقيس منافسة فعلية (لا mempool ولا telemetry داخل المكتبة)؛
   `contention_bps` مسؤولية المنادي.
 - الـ `LandingTracker` المقاس يحتاج عينات دافئة لكل fee bucket؛ قبل
-  `landing_min_samples` يرجع الترتيب إلى `LandingFactors`. الحالة غير
-  المعروفة (`Pending`/`NotFound`) لا تُعد هبوطاً.
+  `landing_min_samples` يرجع الترتيب إلى `landing_prior_bps` القابل للضبط.
+  الحالة غير المعروفة (`Pending`/`NotFound`) لا تُعد هبوطاً.
 - دفتر الخسارة اليومية يستخدم صافي الربح المخطط عند الهبوط والتكلفة الملتزم بها
   عند الفشل/الانتهاء، وليس فرق رصيد محفظة مُقاساً؛ هذا تقدير محافظ وليس
   reconciliation مالي كامل.

@@ -5,6 +5,7 @@ on:
     paths:
       - "apps/bot/src/scanner/scan_multi.rs"
       - "apps/bot/examples/scan_multi.rs"
+      - "apps/bot/examples/devnet_ws_smoke.rs"
       - "apps/bot/examples/raydium_sdk_parity.rs"
       - "apps/bot/scripts/**"
       - "apps/bot/src/bin/scan_multi.rs"
@@ -42,6 +43,7 @@ jobs:
       - name: Compile scanner and live quote harness
         run: |
           cargo check --locked -p bot --bin scan_multi
+          cargo check --locked -p bot --example devnet_ws_smoke
           cargo check --locked -p bot --example raydium_sdk_parity
 
       - name: Stress-test WebSocket route dirty-queue coalescing

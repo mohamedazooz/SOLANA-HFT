@@ -19,7 +19,7 @@
 
 use crate::{derive_leg_direction, ArbLoop};
 use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
-use arb_math::{mul_div_floor, mul_u256, u256_mul_u128};
+use arb_math::{mul_div_ceil, mul_div_floor, mul_u256, u256_mul_u128};
 use arb_protocol_interface::DexAdapter;
 use arb_types::SnapshotView;
 
@@ -213,20 +213,36 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-/// Stage 4 (docs/12): `EV = P(land) x Pi_net`, floored, sign-preserving.
-/// `None` on a degenerate probability denominator or an EV outside `i128`.
+/// Stage 4 (docs/12): `EV = P(land) x Pi_net`, rounded down, sign-preserving.
+/// `None` for an invalid probability or an EV outside `i128`.
 pub fn expected_value(net_profit_raw: i128, probability: (u128, u128)) -> Option<i128> {
     let (p_num, p_den) = probability;
-    if p_den == 0 {
+    if p_den == 0 || p_num > p_den {
         return None;
     }
     if p_num == 0 || net_profit_raw == 0 {
         return Some(0);
     }
+
     let negative = net_profit_raw < 0;
-    let magnitude = mul_div_floor(net_profit_raw.unsigned_abs(), p_num, p_den).ok()?;
-    let magnitude = i128::try_from(magnitude).ok()?;
-    Some(if negative { -magnitude } else { magnitude })
+    // floor(-x) = -ceil(x): flooring the magnitude would move negative EV
+    // toward zero and make losing opportunities appear less costly.
+    let magnitude = if negative {
+        mul_div_ceil(net_profit_raw.unsigned_abs(), p_num, p_den).ok()?
+    } else {
+        mul_div_floor(net_profit_raw.unsigned_abs(), p_num, p_den).ok()?
+    };
+
+    if negative {
+        let min_magnitude = i128::MAX as u128 + 1;
+        if magnitude == min_magnitude {
+            Some(i128::MIN)
+        } else {
+            Some(-i128::try_from(magnitude).ok()?)
+        }
+    } else {
+        Some(i128::try_from(magnitude).ok()?)
+    }
 }
 
 #[cfg(test)]
@@ -481,10 +497,14 @@ mod tests {
         assert_eq!(expected_value(1000, (54, 100)), Some(540));
         // Floor: P = 2/3, net = 100 -> 66.
         assert_eq!(expected_value(100, (2, 3)), Some(66));
-        // Negative nets keep the sign: EV = -54.
+        // Negative nets round down (away from zero): floor(-100 * 2/3) = -67.
+        assert_eq!(expected_value(-100, (2, 3)), Some(-67));
         assert_eq!(expected_value(-1000, (54, 100)), Some(-540));
+        // Preserve the full signed range, including i128::MIN.
+        assert_eq!(expected_value(i128::MIN, (1, 1)), Some(i128::MIN));
         assert_eq!(expected_value(1000, (0, 1)), Some(0));
         assert_eq!(expected_value(1000, (1, 0)), None);
+        assert_eq!(expected_value(1000, (2, 1)), None);
     }
 
     #[test]

@@ -6,16 +6,19 @@
 //! the risk gate and executor. Each cycle is driven by injected transports, so
 //! the whole pipeline is testable offline against fixtures.
 
+use crate::landing::LandingTracker;
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
-use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
-use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::evaluation::{
+    dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
+};
+use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
-use arb_strategy::{ArbLoop, ExternalCosts};
+use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
     BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
@@ -47,6 +50,9 @@ pub struct Engine {
     /// Optional mutable risk ledger (daily loss + trade rate). When absent,
     /// only the stateless risk gate runs.
     pub risk_ledger: Option<Arc<RiskLedger>>,
+    /// Measured fee-bucketed landing probability used only for candidate
+    /// ranking. Admission remains exclusively controlled by the risk gate.
+    pub landing_tracker: Option<Arc<LandingTracker>>,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -109,6 +115,56 @@ fn required_final_leg_output(
         .ok_or_else(|| reject("required final output overflows u64".into()))
 }
 
+/// Rank one candidate by expected value after its candidate-specific Jito tip.
+/// The first tuple member is EV; net profit is the deterministic tie-breaker.
+/// If any cost cannot be valued, the candidate receives the lowest score and
+/// the normal exact execution path will independently reject the cost input.
+fn landing_ev_score(
+    plan: &ArbPlan,
+    priority_fee_lamports: u64,
+    tip_profit_bps: u16,
+    raw_per_lamport: Option<(u64, u64)>,
+    max_tip_lamports: u64,
+    prior_landing_bps: u16,
+    tracker: Option<&LandingTracker>,
+) -> (i128, i128) {
+    let mut tip_lamports = match dynamic_tip_lamports(
+        plan.gross_profit_raw,
+        tip_profit_bps,
+        raw_per_lamport,
+        max_tip_lamports,
+    ) {
+        Ok(tip) => tip,
+        Err(_) => return (i128::MIN, i128::MIN),
+    };
+    if tip_lamports > 0 {
+        if MIN_BUNDLE_TIP_LAMPORTS > max_tip_lamports {
+            tip_lamports = 0;
+        } else {
+            tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+        }
+    }
+
+    let tip_cost_raw =
+        match convert_costs_conservative(tip_lamports, &plan.loop_def.loan_mint, raw_per_lamport) {
+            Ok(value) => match i128::try_from(value) {
+                Ok(value) => value,
+                Err(_) => return (i128::MIN, i128::MIN),
+            },
+            Err(_) => return (i128::MIN, i128::MIN),
+        };
+    let Some(net_profit_raw) = plan.net_profit_raw.checked_sub(tip_cost_raw) else {
+        return (i128::MIN, i128::MIN);
+    };
+
+    let bid_lamports = priority_fee_lamports.saturating_add(tip_lamports);
+    let probability = tracker
+        .and_then(|source| source.probability(bid_lamports))
+        .unwrap_or((u128::from(prior_landing_bps), 10_000));
+    let ev = expected_value(net_profit_raw, probability).unwrap_or(i128::MIN);
+    (ev, net_profit_raw)
+}
+
 impl Engine {
     pub fn new(
         dex: Arc<dyn DexAdapter>,
@@ -129,6 +185,7 @@ impl Engine {
             tip_accounts,
             priority_fee_source: None,
             risk_ledger: None,
+            landing_tracker: None,
         }
     }
 
@@ -141,6 +198,13 @@ impl Engine {
     /// Enables the mutable daily-loss and trade-rate ledger.
     pub fn with_risk_ledger(mut self, ledger: Arc<RiskLedger>) -> Self {
         self.risk_ledger = Some(ledger);
+        self
+    }
+
+    /// Enables measured fee-bucketed landing probability for EV ranking.
+    /// This never changes the independent risk-admission decision.
+    pub fn with_landing_tracker(mut self, tracker: Arc<LandingTracker>) -> Self {
+        self.landing_tracker = Some(tracker);
         self
     }
 
@@ -362,24 +426,38 @@ impl Engine {
             raw_per_lamport: self.strategy.loan_mint_raw_per_lamport,
         };
 
-        let report = optimize_loan_amount(
+        let landing_tracker = self.landing_tracker.as_deref();
+        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let report = optimize_loan_amount_scored(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
-            bounds,
-            self.strategy.optimizer_candidates,
-            &costs,
+            ScoredSizingOptions {
+                bounds,
+                max_candidates: self.strategy.optimizer_candidates,
+                costs: &costs,
+                score: |candidate: &ArbPlan| {
+                    landing_ev_score(
+                        candidate,
+                        priority_fee_lamports,
+                        tip_profit_bps,
+                        self.strategy.loan_mint_raw_per_lamport,
+                        self.risk.max_tip_lamports,
+                        self.strategy.landing_prior_bps,
+                        landing_tracker,
+                    )
+                },
+            },
         )?;
 
         let mut plan = report.plan;
 
         // Stage 3 (docs/12): dynamic Jito tip as a fraction of gross profit.
-        // The optimizer runs with a zero tip because a fixed cost does not
-        // shift the profit argmax; the tip is priced once at the chosen size
-        // and the plan is re-evaluated exactly, so the paid tip and the
-        // reported net profit stay consistent (docs/07: every counted cost
-        // is valued, and an unvaluable one is a typed rejection).
+        // Candidate ranking already priced this exact tip and the measured
+        // fee-bucket landing probability. Reprice the winning quote with the
+        // same tip before risk admission so the final ledger/min-out matches
+        // the transaction that would be dispatched.
         let mut tip_lamports = dynamic_tip_lamports(
             plan.gross_profit_raw,
             self.strategy.jito_tip_profit_bps.unwrap_or(0),
