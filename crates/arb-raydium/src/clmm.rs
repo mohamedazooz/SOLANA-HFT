@@ -226,23 +226,42 @@ impl RaydiumClmmAdapter {
         max: usize,
     ) -> ArbResult<Vec<i32>> {
         let spacing = state.tick_spacing;
-        let (initialized, first) = first_initialized_tick_array_start_with_ext(state, ext)?;
+        // A default-bitmap miss with tick_spacing < 15 requires the bitmap
+        // extension account. During discovery the extension may not be in the
+        // bootstrap view yet (on-chain swap_v2 reads it from the remaining
+        // accounts at execution time), so a missing extension ends the
+        // enumeration instead of failing it; discovery classifies the
+        // extension PDA as optional and the caller converges on a refetch.
+        // Quoting keeps the strict on-chain rejection.
+        let (initialized, first) = match first_initialized_tick_array_start_with_ext(state, ext) {
+            Ok(pair) => pair,
+            Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => {
+                return Ok(Vec::new())
+            }
+            Err(error) => return Err(error),
+        };
         let current_start = ClmmTickArrayState::get_array_start_index(state.tick_current, spacing);
         let first = if initialized {
             first
         } else {
-            next_initialized_tick_array_start_with_ext(
+            match next_initialized_tick_array_start_with_ext(
                 state.tick_array_bitmap,
                 spacing,
                 ext,
                 current_start,
                 zero_for_one,
-            )?
-            .ok_or_else(|| {
-                ArbError::Risk(RiskRejection::PoolState(format!(
-                    "pool {pool}: no initialized tick array in swap direction"
-                )))
-            })?
+            ) {
+                Ok(Some(next)) => next,
+                Ok(None) => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "pool {pool}: no initialized tick array in swap direction"
+                    ))))
+                }
+                Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => {
+                    return Ok(Vec::new())
+                }
+                Err(error) => return Err(error),
+            }
         };
         let mut starts = vec![first];
         while starts.len() < max {
@@ -253,9 +272,11 @@ impl RaydiumClmmAdapter {
                 ext,
                 last,
                 zero_for_one,
-            )? {
-                Some(next) => starts.push(next),
-                None => break,
+            ) {
+                Ok(Some(next)) => starts.push(next),
+                Ok(None) => break,
+                Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => break,
+                Err(error) => return Err(error),
             }
         }
         Ok(starts)
@@ -1445,5 +1466,121 @@ mod tests {
             .discover_account_keys(&fx.pool_key, &bootstrap, SwapForY(true))
             .expect("discover");
         assert!(keys.optional.contains(&fx.ext_key));
+    }
+    /// Pool pinned just inside the top of the default tick-array bitmap
+    /// (spacing 10: default arrays span start indices -512..=511, i.e. ticks
+    /// -307_200..307_199). Arrays sit at 303_600..=306_600 with the current
+    /// tick in the top array, so any further walk — and in the upward
+    /// direction even the second array — needs the bitmap extension.
+    fn boundary_pool_entries() -> (Pubkey, Vec<(Pubkey, AccountSnapshot)>) {
+        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let vault_0 = Pubkey::new_from_array([5u8; 32]);
+        let vault_1 = Pubkey::new_from_array([6u8; 32]);
+        let observation = Pubkey::new_from_array([7u8; 32]);
+        let liquidity: u128 = 1_000_000_000_000_000;
+        let sqrt = get_sqrt_price_at_tick(306_700).expect("sqrt");
+        let bitmap = bmp1024(&[1018, 1019, 1020, 1021, 1022, 1023]);
+        let data = pool_data(
+            config_key,
+            mint_0,
+            mint_1,
+            vault_0,
+            vault_1,
+            observation,
+            sqrt,
+            306_700,
+            liquidity,
+            bitmap,
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        let entries = vec![
+            snap(pool_key, crate::CLMM_PROGRAM_ID, data),
+            snap(
+                config_key,
+                crate::CLMM_PROGRAM_ID,
+                config_data(10_000, 100_000, 50_000),
+            ),
+            snap(mint_0, spl_token::ID, spl_mint_data(9)),
+            snap(mint_1, spl_token::ID, spl_mint_data(6)),
+            snap(
+                vault_0,
+                spl_token::ID,
+                token_account_data(mint_0, 10_000_000_000),
+            ),
+            snap(
+                vault_1,
+                spl_token::ID,
+                token_account_data(mint_1, 20_000_000_000),
+            ),
+            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+        ];
+        (pool_key, entries)
+    }
+
+    #[test]
+    fn discovery_survives_missing_extension_at_bitmap_boundary() {
+        let (pool_key, entries) = boundary_pool_entries();
+        let (ext_key, _bump) = derive_bitmap_extension_pda(&pool_key, &crate::CLMM_PROGRAM_ID);
+        let view = view(entries);
+        let a = RaydiumClmmAdapter::new(crate::CLMM_PROGRAM_ID, 8, 50).expect("adapter");
+
+        for zero_for_one in [true, false] {
+            let keys = a
+                .discover_account_keys(&pool_key, &view, SwapForY(zero_for_one))
+                .expect("discovery must not fail while the extension is unfetched");
+            assert!(
+                !keys.required.contains(&ext_key),
+                "extension must stay optional while absent from the view"
+            );
+            assert!(keys.optional.contains(&ext_key));
+            assert!(keys.optional.len() <= 1 + a.max_tick_arrays);
+        }
+
+        // Downward (zero_for_one) enumerates the default-bitmap arrays below
+        // the current tick before the boundary stops the walk.
+        let keys = a
+            .discover_account_keys(&pool_key, &view, SwapForY(true))
+            .expect("discover down");
+        let first_below = derive_tick_array_pda(&pool_key, 306_600, &crate::CLMM_PROGRAM_ID);
+        assert!(keys.optional.contains(&first_below));
+
+        // Upward stops immediately: the next array already lives beyond the
+        // default bitmap.
+        let keys = a
+            .discover_account_keys(&pool_key, &view, SwapForY(false))
+            .expect("discover up");
+        let above = derive_tick_array_pda(&pool_key, 307_200, &crate::CLMM_PROGRAM_ID);
+        assert!(!keys.optional.contains(&above));
+    }
+
+    #[test]
+    fn discovery_converges_with_extension_across_bitmap_boundary() {
+        let (pool_key, entries) = boundary_pool_entries();
+        let (ext_key, _bump) = derive_bitmap_extension_pda(&pool_key, &crate::CLMM_PROGRAM_ID);
+        let mut entries = entries;
+        entries.push(snap(
+            ext_key,
+            crate::CLMM_PROGRAM_ID,
+            bitmap_extension_data(&pool_key, &[0], &[]),
+        ));
+        let view = view(entries);
+        let a = RaydiumClmmAdapter::new(crate::CLMM_PROGRAM_ID, 8, 50).expect("adapter");
+
+        let keys = a
+            .discover_account_keys(&pool_key, &view, SwapForY(false))
+            .expect("discover up with extension");
+        assert!(keys.required.contains(&ext_key));
+        assert!(keys.optional.is_empty());
+        let beyond = derive_tick_array_pda(&pool_key, 307_200, &crate::CLMM_PROGRAM_ID);
+        assert!(
+            keys.required.contains(&beyond),
+            "extension must carry discovery across the default-bitmap boundary"
+        );
     }
 }
