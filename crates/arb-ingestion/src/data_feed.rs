@@ -489,21 +489,22 @@ async fn start_account_subscription(
                     match event_tx.try_send(event) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
-                            let _ = failure_tx.try_send(
-                                "WebSocket consumer queue overflowed; state is unsafe".into(),
-                            );
+                            let _ = failure_tx
+                                .send("WebSocket consumer queue overflowed; state is unsafe".into())
+                                .await;
                             return;
                         }
                         Err(TrySendError::Disconnected(_)) => return,
                     }
                 }
-                let _ =
-                    failure_tx.try_send(format!("accountSubscribe stream ended for account {key}"));
+                let _ = failure_tx
+                    .send(format!("accountSubscribe stream ended for account {key}"))
+                    .await;
             }
             Err(err) => {
                 let reason = format!("accountSubscribe failed for {key}: {err}");
                 let _ = ready_tx.send(Err(reason.clone()));
-                let _ = failure_tx.try_send(reason);
+                let _ = failure_tx.send(reason).await;
             }
         }
     });
@@ -532,18 +533,18 @@ async fn start_slot_subscription(
                         }))
                         .is_err()
                     {
-                        let _ = failure_tx.try_send(
-                            "WebSocket consumer queue overflowed on slot heartbeat".into(),
-                        );
+                        let _ = failure_tx
+                            .send("WebSocket consumer queue overflowed on slot heartbeat".into())
+                            .await;
                         return;
                     }
                 }
-                let _ = failure_tx.try_send("slotSubscribe stream ended".into());
+                let _ = failure_tx.send("slotSubscribe stream ended".into()).await;
             }
             Err(err) => {
                 let reason = format!("slotSubscribe failed: {err}");
                 let _ = ready_tx.send(Err(reason.clone()));
-                let _ = failure_tx.try_send(reason);
+                let _ = failure_tx.send(reason).await;
             }
         }
     });
