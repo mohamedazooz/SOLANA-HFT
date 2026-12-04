@@ -1614,22 +1614,47 @@ pub(crate) fn next_initialized_tick_array_start_with_ext(
     last_tick_array_start_index: i32,
     zero_for_one: bool,
 ) -> ArbResult<Option<i32>> {
+    let tick_boundary = i32::from(tick_spacing) * TICK_ARRAY_SIZE * TICK_ARRAY_BITMAP_SIZE;
+    let tick_count = ClmmTickArrayState::tick_count(tick_spacing);
+    // On-chain `next_initialized_tick_array_start_index` returns this resume
+    // point when the default bitmap holds no initialized array in the swap
+    // direction. The extension walk must continue from there: resuming from
+    // the stale `last` would query an extension bitmap for an array still
+    // inside the default boundary, which the extension never covers.
+    let default_resume = if zero_for_one {
+        -tick_boundary
+    } else {
+        tick_boundary - tick_count
+    };
     let mut last =
         ClmmTickArrayState::get_array_start_index(last_tick_array_start_index, tick_spacing);
     for _ in 0..EXTENSION_NAV_CAP {
-        if let Some(start) =
-            next_initialized_tick_array_start_index(bitmap, last, tick_spacing, zero_for_one)?
-        {
-            return Ok(Some(start));
+        let next = if zero_for_one {
+            last - tick_count
+        } else {
+            last + tick_count
+        };
+        let successor_in_default = next >= -tick_boundary && next < tick_boundary;
+        if successor_in_default {
+            if let Some(start) =
+                next_initialized_tick_array_start_index(bitmap, last, tick_spacing, zero_for_one)?
+            {
+                return Ok(Some(start));
+            }
         }
         if tick_spacing >= 15 {
             return Ok(None);
         }
+        let resume = if successor_in_default {
+            default_resume
+        } else {
+            last
+        };
         let extension = extension.ok_or_else(|| {
             ArbError::Protocol("clmm: swap walk requires the tick-array bitmap extension".into())
         })?;
         let (found, start) = extension.next_initialized_tick_array_from_one_bitmap(
-            last,
+            resume,
             tick_spacing,
             zero_for_one,
         )?;
@@ -2825,5 +2850,57 @@ mod tests {
             "budget break leaves input unspent"
         );
         assert_eq!(outcome.tick_array_starts, vec![0, -600]);
+    }
+
+    // ------------------ extension resume-point regression -------------------
+
+    fn empty_extension() -> ClmmBitmapExtension {
+        ClmmBitmapExtension {
+            pool_id: Pubkey::default(),
+            positive: [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT],
+            negative: [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT],
+        }
+    }
+
+    /// Regression for the live Devnet parity failure (pool tick_current
+    /// -62_150, spacing 10): after a default-bitmap miss inside its range,
+    /// the extension walk must resume from the default boundary, not from
+    /// the stale last array, whose successor still lies inside the default
+    /// bitmap range that the extension never covers.
+    #[test]
+    fn extension_walk_resumes_from_default_boundary_after_gap() {
+        // Arrays at -40_200, 0, 600; walking down from -73_200 the default
+        // bitmap has nothing below bit 389.
+        let bitmap = bmp1024(&[445, 512, 513]);
+        let ext = empty_extension();
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(bitmap, 10, Some(&ext), -73_200, true)
+                .expect("resume must not error"),
+            None
+        );
+    }
+
+    #[test]
+    fn extension_walk_finds_boundary_array_after_default_gap() {
+        let bitmap = bmp1024(&[445]);
+        let mut ext = empty_extension();
+        flip_ext_bit(&mut ext, -307_800, 10);
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(bitmap, 10, Some(&ext), -73_200, true)
+                .expect("found across the gap"),
+            Some(-307_800)
+        );
+    }
+
+    #[test]
+    fn extension_walk_upward_resumes_at_upper_boundary() {
+        let bitmap = bmp1024(&[419]);
+        let mut ext = empty_extension();
+        flip_ext_bit(&mut ext, 307_200, 10);
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(bitmap, 10, Some(&ext), -55_800, false)
+                .expect("found across the gap"),
+            Some(307_200)
+        );
     }
 }
