@@ -2,7 +2,7 @@
 
 ## Scope and runtime
 
-The Rust scanner lives at `apps/bot/examples/scan_multi.rs` and is also exposed as the `scan_multi` binary via `apps/bot/src/bin/scan_multi.rs`.
+The Rust scanner lives at `apps/bot/src/scanner/scan_multi.rs` and is also exposed as the `scan_multi` binary via `apps/bot/src/bin/scan_multi.rs`.
 
 It builds two-pool cross-DEX loops across:
 - Meteora DLMM
