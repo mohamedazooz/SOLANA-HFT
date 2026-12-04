@@ -43,7 +43,7 @@ The adapter decodes the 80-byte pool-local DynamicFeeInfo:
 - volatility reference and accumulator
 - last update timestamp
 
-At quote start it applies the same filter/decay reference update using the snapshot Clock timestamp. The time boundaries are strict: elapsed time <= filter_period leaves the reference untouched; filter_period < elapsed time <= decay_period applies the reduction factor; only elapsed time > decay_period resets the reference to zero. The swap walk then recalculates the dynamic fee at each tick-spacing boundary, updates the volatility accumulator, and caps the total fee rate at Raydium's maximum. It does not approximate the dynamic fee with a fixed surcharge.
+At quote start it applies the same filter/decay reference update using the snapshot Clock timestamp. It follows Raydium's on-chain and SDK V2 strict comparisons: elapsed time < filter_period leaves the reference untouched; filter_period <= elapsed time < decay_period applies the reduction factor; elapsed time >= decay_period resets the reference to zero. The swap walk then recalculates the dynamic fee at each tick-spacing boundary, updates the volatility accumulator, and caps the total fee rate at Raydium's maximum. It does not approximate the dynamic fee with a fixed surcharge.
 
 Regression tests cover equality at both time boundaries, the decay interval, the reset interval, quadratic fee growth, the 10% cap, and dynamic-vs-static quote behavior.
 

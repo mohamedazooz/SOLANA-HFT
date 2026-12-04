@@ -160,15 +160,15 @@ impl ClmmDynamicFeeInfo {
     fn update_reference(&mut self, tick_spacing_index: i32, timestamp: i64) {
         let now = u64::try_from(timestamp).unwrap_or(0);
         let elapsed = now.saturating_sub(self.last_update_timestamp);
-        // Match Raydium's strict time windows:
-        // elapsed <= filter_period => no update;
-        // filter_period < elapsed <= decay_period => decay;
-        // elapsed > decay_period => reset.
-        if elapsed <= u64::from(self.filter_period) {
+        // Match Raydium's on-chain and SDK V2 strict time windows:
+        // elapsed < filter_period => no update;
+        // filter_period <= elapsed < decay_period => decay;
+        // elapsed >= decay_period => reset.
+        if elapsed < u64::from(self.filter_period) {
             return;
         }
         self.tick_spacing_index_reference = tick_spacing_index;
-        if elapsed <= u64::from(self.decay_period) {
+        if elapsed < u64::from(self.decay_period) {
             self.volatility_reference = (u64::from(self.volatility_accumulator)
                 * u64::from(self.reduction_factor)
                 / 10_000) as u32;
@@ -2518,26 +2518,28 @@ mod tests {
         filtered.update_reference(9, 1_700_000_059);
         assert_eq!(filtered, initial);
 
-        // Equality with filter_period remains inside the filter window.
+        // Equality with filter_period starts the decay window on-chain.
         let mut filter_boundary = initial;
         filter_boundary.update_reference(9, 1_700_000_060);
-        assert_eq!(filter_boundary, initial);
+        assert_eq!(filter_boundary.tick_spacing_index_reference, 9);
+        assert_eq!(filter_boundary.volatility_reference, 20_000);
+        assert_eq!(filter_boundary.last_update_timestamp, 1_700_000_060);
 
-        // Decay begins strictly after filter_period.
+        // Decay continues strictly below decay_period.
         let mut decayed = initial;
         decayed.update_reference(9, 1_700_000_061);
         assert_eq!(decayed.tick_spacing_index_reference, 9);
         assert_eq!(decayed.volatility_reference, 20_000);
         assert_eq!(decayed.last_update_timestamp, 1_700_000_061);
 
-        // Equality with decay_period still applies reduction.
+        // Equality with decay_period resets the reference on-chain.
         let mut decay_boundary = initial;
         decay_boundary.update_reference(12, 1_700_003_600);
         assert_eq!(decay_boundary.tick_spacing_index_reference, 12);
-        assert_eq!(decay_boundary.volatility_reference, 20_000);
+        assert_eq!(decay_boundary.volatility_reference, 0);
         assert_eq!(decay_boundary.last_update_timestamp, 1_700_003_600);
 
-        // Reset occurs strictly after decay_period.
+        // Reset continues strictly after decay_period.
         let mut reset = initial;
         reset.update_reference(12, 1_700_003_601);
         assert_eq!(reset.tick_spacing_index_reference, 12);

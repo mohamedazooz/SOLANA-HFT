@@ -1,0 +1,144 @@
+const { createHash } = require("crypto");
+const { Connection, PublicKey, SYSVAR_CLOCK_PUBKEY } = require("@solana/web3.js");
+const { Raydium, PoolUtils } = require("@raydium-io/raydium-sdk-v2");
+const BN = require("bn.js");
+
+const endpoint = process.env.DEVNET_RPC_HTTP_URL || "https://api.devnet.solana.com";
+const poolIds = [
+  "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
+  "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
+];
+const rawAmount = (decimals, numerator, denominator) =>
+  new BN(10).pow(new BN(decimals)).muln(numerator).divn(denominator);
+
+function digest(data) {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+async function readDigests(connection, keys) {
+  const unique = [...new Map(keys.map((key) => [key.toBase58(), key])).values()];
+  const response = await connection.getMultipleAccountsInfoAndContext(unique, "confirmed");
+  const accounts = Object.fromEntries(unique.map((key, index) => [
+    key.toBase58(),
+    response.value[index],
+  ]));
+  const digests = Object.fromEntries(unique.map((key, index) => [
+    key.toBase58(),
+    response.value[index] ? digest(response.value[index].data) : null,
+  ]));
+  return { slot: response.context.slot, accounts, digests };
+}
+
+(async () => {
+  const connection = new Connection(endpoint, "confirmed");
+  const raydium = await Raydium.load({
+    connection,
+    owner: undefined,
+    cluster: "devnet",
+    disableFeatureCheck: true,
+    disableLoadToken: true,
+  });
+  const epochInfo = await raydium.fetchEpochInfo();
+  const out = {
+    cluster: "devnet",
+    sdk: "@raydium-io/raydium-sdk-v2",
+    sdkVersion: require("@raydium-io/raydium-sdk-v2/package.json").version,
+    pools: [],
+  };
+
+  for (const poolId of poolIds) {
+    const sdkPoolLoadSlotStart = await connection.getSlot("confirmed");
+    const { poolInfo, computePoolInfo, tickData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+    const sdkPoolLoadSlotEnd = await connection.getSlot("confirmed");
+    const dynamic = computePoolInfo.dynamicFeeInfo;
+    const tickArrays = Object.values(tickData[poolId] || {})
+      .map((entry) => entry.address)
+      .filter(Boolean);
+    const digestKeys = [new PublicKey(poolId), ...tickArrays, SYSVAR_CLOCK_PUBKEY];
+    const snapshotBefore = await readDigests(connection, digestKeys);
+    const clockAccount = snapshotBefore.accounts[SYSVAR_CLOCK_PUBKEY.toBase58()];
+    if (!clockAccount) throw new Error("Devnet Clock sysvar unavailable");
+    const blockTimestamp = Number(clockAccount.data.readBigInt64LE(32));
+    const clockEpoch = Number(clockAccount.data.readBigUInt64LE(16));
+    if (clockEpoch !== epochInfo.epoch) {
+      throw new Error("SDK epoch does not match the Clock sysvar; retry the parity run");
+    }
+    const entry = {
+      poolId,
+      slot: snapshotBefore.slot,
+      sdkPoolLoadSlotStart,
+      sdkPoolLoadSlotEnd,
+      blockTimestamp,
+      epoch: clockEpoch,
+      programId: computePoolInfo.programId.toBase58(),
+      tickSpacing: computePoolInfo.tickSpacing,
+      tickCurrent: computePoolInfo.tickCurrent,
+      sqrtPriceX64: computePoolInfo.sqrtPriceX64.toString(),
+      mintA: { address: poolInfo.mintA.address, decimals: poolInfo.mintA.decimals },
+      mintB: { address: poolInfo.mintB.address, decimals: poolInfo.mintB.decimals },
+      dynamicFeeInfo: dynamic ? {
+        filterPeriod: dynamic.filterPeriod,
+        decayPeriod: dynamic.decayPeriod,
+        reductionFactor: dynamic.reductionFactor,
+        dynamicFeeControl: dynamic.dynamicFeeControl,
+        maxVolatilityAccumulator: dynamic.maxVolatilityAccumulator,
+        tickSpacingIndexReference: dynamic.tickSpacingIndexReference,
+        volatilityReference: dynamic.volatilityReference,
+        volatilityAccumulator: dynamic.volatilityAccumulator,
+        lastUpdateTimestamp: dynamic.lastUpdateTimestamp.toString(),
+      } : null,
+      accountDigests: snapshotBefore.digests,
+      poolDataDigest: snapshotBefore.digests[poolId],
+      tickArrayCount: tickArrays.length,
+      quotes: [],
+    };
+    const directions = [
+      { name: "A_TO_B", input: poolInfo.mintA, output: poolInfo.mintB },
+      { name: "B_TO_A", input: poolInfo.mintB, output: poolInfo.mintA },
+    ];
+    for (const direction of directions) {
+      for (const [numerator, denominator] of [[1, 1000], [1, 100], [1, 10], [1, 1]]) {
+        const amountIn = rawAmount(direction.input.decimals, numerator, denominator);
+        try {
+          const quote = PoolUtils.computeAmountOutFormat({
+            poolInfo: computePoolInfo,
+            tickarrayBitmapExtension: computePoolInfo.exBitmapInfo,
+            tickArrayCache: tickData[poolId],
+            amountIn,
+            tokenOut: direction.output,
+            slippage: 0,
+            epochInfo,
+            blockTimestamp,
+          });
+          entry.quotes.push({
+            direction: direction.name,
+            amountInRaw: amountIn.toString(),
+            amountOutRaw: quote.amountOut.amount.raw.toString(),
+            feeRaw: quote.fee.raw.toString(),
+            priceImpact: quote.priceImpact.toFixed(),
+            allTrade: quote.allTrade,
+            remainingAccounts: quote.remainingAccounts.map((key) => key.toBase58()),
+          });
+        } catch (error) {
+          entry.quotes.push({
+            direction: direction.name,
+            amountInRaw: amountIn.toString(),
+            error: String(error.message || error),
+          });
+        }
+      }
+    }
+    const snapshotAfter = await readDigests(connection, digestKeys);
+    entry.slotAfter = snapshotAfter.slot;
+    entry.accountStateStableDuringQuote =
+      JSON.stringify(snapshotBefore.digests) === JSON.stringify(snapshotAfter.digests);
+    if (!entry.accountStateStableDuringQuote) {
+      throw new Error(`Pool/tick-array account state changed during SDK quote for ${poolId}; retry`);
+    }
+    out.pools.push(entry);
+  }
+  process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});
