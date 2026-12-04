@@ -897,13 +897,48 @@ impl Bot {
             return Ok(true);
         }
 
-        let clock = if refresh_accounts {
-            // Keep clock and bootstrap account reads on one selected HTTP provider.
-            let (clock, snapshots) = match self.fetcher.fetch_clock_and_accounts(&self.tracked_keys)
-            {
-                Ok(bundle) => bundle,
-                Err(err) => return self.classify_cycle_error(err),
-            };
+        // Clock/account reads and blockhash reads are independent network I/O.
+        // Run them concurrently; keep all state mutation on this coordinator
+        // thread after both results have been collected.
+        let (clock_result, blockhash_result) = std::thread::scope(|scope| {
+            let clock_task = scope.spawn(|| {
+                if refresh_accounts {
+                    self.fetcher
+                        .fetch_clock_and_accounts(&self.tracked_keys)
+                        .map(|(clock, snapshots)| (clock, Some(snapshots)))
+                } else {
+                    self.fetcher.fetch_clock().map(|clock| (clock, None))
+                }
+            });
+            let blockhash_task = scope.spawn(|| {
+                let blockhash = blockhash_source.latest_blockhash()?;
+                let block_height = blockhash_source.block_height()?;
+                Ok::<_, ArbError>((blockhash, block_height))
+            });
+
+            let clock_result = clock_task.join().unwrap_or_else(|_| {
+                Err(ArbError::Provider(ProviderError::Transport(
+                    "clock/account fetch worker panicked".into(),
+                )))
+            });
+            let blockhash_result = blockhash_task.join().unwrap_or_else(|_| {
+                Err(ArbError::Provider(ProviderError::Transport(
+                    "blockhash fetch worker panicked".into(),
+                )))
+            });
+            (clock_result, blockhash_result)
+        });
+
+        let (clock, snapshots) = match clock_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+        let (blockhash, block_height) = match blockhash_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+
+        if let Some(snapshots) = snapshots {
             let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let missing = match apply_snapshots_round(
                 snapshots,
@@ -917,22 +952,7 @@ impl Bot {
             if !missing.is_empty() {
                 debug!(count = missing.len(), "tracked accounts not present yet");
             }
-            clock
-        } else {
-            match self.fetcher.fetch_clock() {
-                Ok(clock) => clock,
-                Err(err) => return self.classify_cycle_error(err),
-            }
-        };
-
-        let blockhash = match blockhash_source.latest_blockhash() {
-            Ok(blockhash) => blockhash,
-            Err(err) => return self.classify_cycle_error(err),
-        };
-        let block_height = match blockhash_source.block_height() {
-            Ok(height) => height,
-            Err(err) => return self.classify_cycle_error(err),
-        };
+        }
 
         let mut cycle_had_error = false;
 

@@ -130,11 +130,15 @@ async function readDigests(connection, keys) {
     }
     const snapshotAfter = await readDigests(connection, digestKeys);
     entry.slotAfter = snapshotAfter.slot;
-    entry.accountStateStableDuringQuote =
-      JSON.stringify(snapshotBefore.digests) === JSON.stringify(snapshotAfter.digests);
-    if (!entry.accountStateStableDuringQuote) {
-      throw new Error(`Pool/tick-array account state changed during SDK quote for ${poolId}; retry`);
-    }
+    const changedAccountKeys = Object.keys(snapshotBefore.digests).filter(
+      (key) => snapshotBefore.digests[key] !== snapshotAfter.digests[key],
+    );
+    // This second read is diagnostic only. A live pool is expected to change;
+    // it does not invalidate a quote computed from the SDK's in-memory objects.
+    // Cross-adapter parity is gated separately using the account digests
+    // captured by both harnesses.
+    entry.accountStateChangedDuringMeasurement = changedAccountKeys.length > 0;
+    entry.changedAccountKeys = changedAccountKeys;
     out.pools.push(entry);
   }
   process.stdout.write(JSON.stringify(out, null, 2) + "\n");
