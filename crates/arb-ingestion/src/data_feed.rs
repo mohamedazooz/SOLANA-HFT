@@ -56,7 +56,7 @@ enum FeedCommand {
 
 /// A single WebSocket PubSub connection with ordered endpoint failover.
 pub struct SolanaWebSocketProvider {
-    command_tx: tokio_mpsc::UnboundedSender<FeedCommand>,
+    command_tx: tokio_mpsc::Sender<FeedCommand>,
     events: Receiver<ArbResult<FeedEvent>>,
     subscribed: BTreeSet<Pubkey>,
     active_endpoint: Arc<Mutex<String>>,
@@ -85,7 +85,7 @@ impl SolanaWebSocketProvider {
             }
         }
 
-        let (command_tx, command_rx) = tokio_mpsc::unbounded_channel();
+        let (command_tx, command_rx) = tokio_mpsc::channel(1_024);
         let (event_tx, event_rx) = bounded(16_384);
         let (first_ready_tx, first_ready_rx) = mpsc::sync_channel(1);
         let active_endpoint = Arc::new(Mutex::new(String::new()));
@@ -120,7 +120,7 @@ impl SolanaWebSocketProvider {
             }),
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let _ = command_tx.send(FeedCommand::Shutdown);
+                let _ = command_tx.try_send(FeedCommand::Shutdown);
                 Err(transport_error(
                     "timed out waiting for an initial Solana WebSocket connection",
                 ))
@@ -181,7 +181,7 @@ impl SolanaWebSocketProvider {
 
 impl Drop for SolanaWebSocketProvider {
     fn drop(&mut self) {
-        let _ = self.command_tx.send(FeedCommand::Shutdown);
+        let _ = self.command_tx.try_send(FeedCommand::Shutdown);
     }
 }
 
@@ -198,7 +198,7 @@ impl DataFeedProvider for SolanaWebSocketProvider {
 
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         self.command_tx
-            .send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
+            .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
             .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
 
         match ack_rx.recv_timeout(Duration::from_secs(60)) {
@@ -233,7 +233,7 @@ impl DataFeedProvider for SolanaWebSocketProvider {
 
 fn run_worker(
     endpoints: Vec<String>,
-    mut command_rx: tokio_mpsc::UnboundedReceiver<FeedCommand>,
+    mut command_rx: tokio_mpsc::Receiver<FeedCommand>,
     event_tx: Sender<ArbResult<FeedEvent>>,
     first_ready_tx: SyncSender<Result<(), String>>,
     active_endpoint: Arc<Mutex<String>>,
@@ -320,7 +320,7 @@ fn run_worker(
                 *active = endpoint.clone();
             }
 
-            let (failure_tx, mut failure_rx) = tokio_mpsc::unbounded_channel::<String>();
+            let (failure_tx, mut failure_rx) = tokio_mpsc::channel::<String>(128);
             // Keep every local subscription task so a failed session cannot
             // leave streams alive while the worker connects to a new endpoint.
             let mut subscription_tasks = Vec::new();
@@ -462,7 +462,7 @@ async fn start_account_subscription(
     key: Pubkey,
     provider: String,
     event_tx: Sender<ArbResult<FeedEvent>>,
-    failure_tx: tokio_mpsc::UnboundedSender<String>,
+    failure_tx: tokio_mpsc::Sender<String>,
     write_version: Arc<AtomicU64>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
@@ -489,7 +489,7 @@ async fn start_account_subscription(
                     match event_tx.try_send(event) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
-                            let _ = failure_tx.send(
+                            let _ = failure_tx.try_send(
                                 "WebSocket consumer queue overflowed; state is unsafe".into(),
                             );
                             return;
@@ -497,12 +497,13 @@ async fn start_account_subscription(
                         Err(TrySendError::Disconnected(_)) => return,
                     }
                 }
-                let _ = failure_tx.send(format!("accountSubscribe stream ended for account {key}"));
+                let _ =
+                    failure_tx.try_send(format!("accountSubscribe stream ended for account {key}"));
             }
             Err(err) => {
                 let reason = format!("accountSubscribe failed for {key}: {err}");
                 let _ = ready_tx.send(Err(reason.clone()));
-                let _ = failure_tx.send(reason);
+                let _ = failure_tx.try_send(reason);
             }
         }
     });
@@ -516,7 +517,7 @@ async fn start_account_subscription(
 async fn start_slot_subscription(
     client: Arc<PubsubClient>,
     event_tx: Sender<ArbResult<FeedEvent>>,
-    failure_tx: tokio_mpsc::UnboundedSender<String>,
+    failure_tx: tokio_mpsc::Sender<String>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -531,17 +532,18 @@ async fn start_slot_subscription(
                         }))
                         .is_err()
                     {
-                        let _ = failure_tx
-                            .send("WebSocket consumer queue overflowed on slot heartbeat".into());
+                        let _ = failure_tx.try_send(
+                            "WebSocket consumer queue overflowed on slot heartbeat".into(),
+                        );
                         return;
                     }
                 }
-                let _ = failure_tx.send("slotSubscribe stream ended".into());
+                let _ = failure_tx.try_send("slotSubscribe stream ended".into());
             }
             Err(err) => {
                 let reason = format!("slotSubscribe failed: {err}");
                 let _ = ready_tx.send(Err(reason.clone()));
-                let _ = failure_tx.send(reason);
+                let _ = failure_tx.try_send(reason);
             }
         }
     });
