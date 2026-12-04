@@ -877,7 +877,7 @@ fn mark_account_update(
     update: AccountUpdate,
     pool_keys: &HashSet<Pubkey>,
     account_routes: &HashMap<Pubkey, Vec<usize>>,
-    ws_notifications: &mut u64,
+    ws_notifications: &mut usize,
     ws_head_slot: &mut u64,
     pool_slots: &mut HashMap<Pubkey, u64>,
     dirty_routes: &mut HashSet<usize>,
