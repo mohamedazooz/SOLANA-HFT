@@ -318,16 +318,33 @@ impl DexAdapter for RaydiumClmmAdapter {
             .get(&ext_key)
             .map(|s| self.decode_bitmap_extension(pool, s))
             .transpose()?;
-        let starts = self.tick_array_starts_in_direction(
+        let mut required = digest_keys(pool, &state);
+        // Discovery starts from a bootstrap view that may contain only the
+        // pool. If the directional bitmap walk reaches the extension range,
+        // return its PDA as optional so the caller can fetch it and repeat
+        // discovery against the enriched snapshot. Do not fabricate an empty
+        // extension or mark it as present: the quote walk still rejects a
+        // genuinely missing extension when Raydium requires it.
+        let starts = match self.tick_array_starts_in_direction(
             pool,
             &state,
             ext.as_ref(),
             swap_for_y.0,
             self.max_tick_arrays,
-        )?;
+        ) {
+            Ok(starts) => starts,
+            Err(ArbError::Protocol(message))
+                if ext.is_none() && message.contains("tick-array bitmap extension") =>
+            {
+                return Ok(DiscoveredKeys {
+                    required,
+                    optional: vec![ext_key],
+                });
+            }
+            Err(error) => return Err(error),
+        };
         let array_keys = self.tick_array_pdas(pool, &starts);
 
-        let mut required = digest_keys(pool, &state);
         if ext.is_some() {
             required.push(ext_key);
         } else {
@@ -1445,5 +1462,67 @@ mod tests {
             .discover_account_keys(&fx.pool_key, &bootstrap, SwapForY(true))
             .expect("discover");
         assert!(keys.optional.contains(&fx.ext_key));
+
+        // Reproduce the live bootstrap failure: the pool's default bitmap
+        // has been exhausted in this direction, but the first snapshot has
+        // not fetched the extension yet. Discovery must return its PDA so
+        // the caller can fetch it instead of failing before RPC is reached.
+        let bootstrap = view_of(&bootstrap_entries);
+        let wide = RaydiumClmmAdapter::new(crate::CLMM_PROGRAM_ID, 8, 50).expect("adapter");
+        let deferred = wide
+            .discover_account_keys(&fx.pool_key, &bootstrap, SwapForY(true))
+            .expect("defer extension-dependent discovery until extension fetch");
+        assert!(deferred.optional.contains(&fx.ext_key));
+        assert!(!deferred.required.contains(&fx.ext_key));
+        assert!(
+            deferred.optional.len() == 1,
+            "tick arrays must wait for extension data"
+        );
+
+        // Once the extension is in the coherent view, discovery closes over
+        // the extension and the directional tick-array PDAs.
+        let enriched = view_of(&entries);
+        let complete = wide
+            .discover_account_keys(&fx.pool_key, &enriched, SwapForY(true))
+            .expect("discover with fetched extension");
+        assert!(complete.required.contains(&fx.ext_key));
+        assert!(!complete.optional.contains(&fx.ext_key));
+    }
+    #[test]
+    fn real_devnet_bitmap_extension_fixture_decodes_and_matches_derived_pda() {
+        // Captured from Raydium Devnet at slot 529433751. This is a real
+        // 1,832-byte account, not a synthetic bitmap fixture.
+        let pool = Pubkey::from_str_const("2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq");
+        let program = Pubkey::from_str_const("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
+        let (extension_key, _) = derive_bitmap_extension_pda(&pool, &program);
+        assert_eq!(
+            extension_key,
+            Pubkey::from_str_const("EST8xJ95pY8RD4a7CRjGmyJ9vsh3UkUHNRJZDGXtEtvC")
+        );
+
+        let data: Arc<[u8]> = Arc::from(
+            &include_bytes!("../tests/fixtures/raydium_devnet_pool2_bitmap_extension.bin")[..],
+        );
+        assert_eq!(data.len(), CLMM_BITMAP_EXTENSION_LEN);
+        let snapshot = AccountSnapshot {
+            pubkey: extension_key,
+            owner: program,
+            data,
+            slot: Slot(529_433_751),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("raydium-devnet-fixture"),
+            received_at_ns: now_unix_ns(),
+        };
+        let adapter = RaydiumClmmAdapter::new(program, 8, 0).expect("Devnet adapter");
+        let decoded = adapter
+            .decode_bitmap_extension(&pool, &snapshot)
+            .expect("real Devnet Extension must decode");
+        assert_eq!(decoded.pool_id, pool);
+        let empty_bitmap = crate::clmm_math::Bitmap512::from_limbs([0; 8]);
+        assert!(decoded
+            .positive
+            .iter()
+            .chain(decoded.negative.iter())
+            .all(|bitmap| *bitmap == empty_bitmap));
     }
 }

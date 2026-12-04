@@ -21,3 +21,9 @@
 
 | P16 | Phase E hot-path performance and runtime hardening | release benchmarks, quote parity, p50/p95/p99 telemetry, fault-injected shadow soak |
 | P17 | Phase F BinArray identity/direction hardening and VPS handoff | negative-index and boundary fixtures, bitmap/SDK parity, locked VPS build gates, 24-hour shadow soak |
+
+
+| P18 | Raydium CLMM TickArrayBitmapExtension discovery and boundary parity | bootstrap→PDA fetch→decode→directional bitmap traversal tests, coherent Devnet SDK V2 differential evidence, and no regressions |
+
+
+P18 remains **in progress** after the first fix: Rust boundary/discovery regression tests and a real Devnet Extension decode fixture pass. Full SDK parity is still blocked by the SDK fee result discrepancy, different RPC context slots, and missing Rust diagnostics for execution price, price impact and next initialized tick.

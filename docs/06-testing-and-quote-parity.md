@@ -77,3 +77,20 @@ The following behaviors were corrected and are locked by regression tests:
 
 Remaining limitations (unchanged): no independent on-chain / SDK differential
 parity and no transaction simulation have been run; `ARB_LIVE=0`; not merged.
+
+
+### Raydium CLMM TickArrayBitmapExtension regression
+
+- Regression coverage now exercises bootstrap discovery with the extension absent from the first snapshot, then discovery against an enriched snapshot with the extension present.
+- The default-to-extension search cursor is pinned to Raydium's boundary semantics; an in-range cursor must never be passed to `get_bitmap_offset` for an extension bitmap.
+- Existing decoder checks continue to reject incorrect owners and malformed discriminators; quote provenance continues to reject post-quote account drift.
+- Live SDK V2 parity remains an explicit gate: record the SDK version, pool, context slot, Clock, account digests, both directions, raw amounts/fees, traversed TickArray order and remaining accounts. Unit tests are not a substitute for this run.
+- Detailed source references and the complete account lifecycle are in `docs/22-raydium-clmm-bitmap-extension.md`.
+
+
+### Devnet evidence for bitmap extension
+
+- Added a raw Devnet `TickArrayBitmapExtension` fixture and a unit test proving its derived PDA, program owner, 1,832-byte layout, discriminator and embedded PoolState binding.
+- The captured extension's positive/negative bitmaps are empty; it validates real account decoding only, not a live extension-range walk.
+- SDK V2 0.2.87-alpha vs Rust Devnet run: 14/14 non-zero Amount Out quotes matched; Rust's traversed TickArrays were ordered subsets of SDK remaining arrays in 14/14. The runs used different context slots but shared pool/extension/tick-array digests matched.
+- Fee parity is still failing: SDK returned zero for 11/14 fee outputs and logged `Raydium_parseBigNumberish` errors, while Rust computed non-zero trade fees. A shared immutable same-slot snapshot and fee-field reconciliation remain blockers; do not claim complete SDK parity.

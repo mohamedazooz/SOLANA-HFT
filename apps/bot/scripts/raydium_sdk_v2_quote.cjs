@@ -54,7 +54,16 @@ async function readDigests(connection, keys) {
     const tickArrays = Object.values(tickData[poolId] || {})
       .map((entry) => entry.address)
       .filter(Boolean);
-    const digestKeys = [new PublicKey(poolId), ...tickArrays, SYSVAR_CLOCK_PUBKEY];
+    const [extensionPda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("pool_tick_array_bitmap_extension"), new PublicKey(poolId).toBuffer()],
+      computePoolInfo.programId,
+    );
+    const digestKeys = [new PublicKey(poolId), extensionPda, ...tickArrays, SYSVAR_CLOCK_PUBKEY];
+    const tickArrayStartByAddress = new Map(
+      Object.values(tickData[poolId] || {}).map((entry) => [
+        entry.address.toBase58(), entry.startTickIndex,
+      ]),
+    );
     const snapshotBefore = await readDigests(connection, digestKeys);
     const clockAccount = snapshotBefore.accounts[SYSVAR_CLOCK_PUBKEY.toBase58()];
     if (!clockAccount) throw new Error("Devnet Clock sysvar unavailable");
@@ -89,6 +98,11 @@ async function readDigests(connection, keys) {
       } : null,
       accountDigests: snapshotBefore.digests,
       poolDataDigest: snapshotBefore.digests[poolId],
+      extensionAccountData: snapshotBefore.accounts[extensionPda.toBase58()] ? {
+        owner: snapshotBefore.accounts[extensionPda.toBase58()].owner.toBase58(),
+        dataBase64: snapshotBefore.accounts[extensionPda.toBase58()].data.toString("base64"),
+      } : null,
+      extensionPda: extensionPda.toBase58(),
       tickArrayCount: tickArrays.length,
       quotes: [],
     };
@@ -118,6 +132,10 @@ async function readDigests(connection, keys) {
             priceImpact: quote.priceImpact.toFixed(),
             allTrade: quote.allTrade,
             remainingAccounts: quote.remainingAccounts.map((key) => key.toBase58()),
+            tickArraySequence: quote.remainingAccounts.map((key) => ({
+              address: key.toBase58(),
+              startTickIndex: tickArrayStartByAddress.get(key.toBase58()) ?? null,
+            })),
           });
         } catch (error) {
           entry.quotes.push({
@@ -131,7 +149,8 @@ async function readDigests(connection, keys) {
     const snapshotAfter = await readDigests(connection, digestKeys);
     entry.slotAfter = snapshotAfter.slot;
     const changedAccountKeys = Object.keys(snapshotBefore.digests).filter(
-      (key) => snapshotBefore.digests[key] !== snapshotAfter.digests[key],
+      (key) => key !== SYSVAR_CLOCK_PUBKEY.toBase58()
+        && snapshotBefore.digests[key] !== snapshotAfter.digests[key],
     );
     // This second read is diagnostic only. A live pool is expected to change;
     // it does not invalidate a quote computed from the SDK's in-memory objects.

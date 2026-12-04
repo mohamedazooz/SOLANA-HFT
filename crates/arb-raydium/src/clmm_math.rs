@@ -1625,6 +1625,19 @@ pub(crate) fn next_initialized_tick_array_start_with_ext(
         if tick_spacing >= 15 {
             return Ok(None);
         }
+        // Raydium's PoolState::next_initialized_tick_array_start_index
+        // advances the cursor to the edge returned by the default bitmap
+        // search before asking the extension to scan the next bitmap. The
+        // default helper returns only Option<start>, so reconstruct that
+        // edge here; passing `last` unchanged asks the extension to interpret
+        // an in-range tick (e.g. -1_800) as an extension offset and fails.
+        let multiplier = ClmmTickArrayState::tick_count(tick_spacing);
+        let default_boundary = max_tick_in_tickarray_bitmap(tick_spacing);
+        last = if zero_for_one {
+            -default_boundary
+        } else {
+            default_boundary - multiplier
+        };
         let extension = extension.ok_or_else(|| {
             ArbError::Protocol("clmm: swap walk requires the tick-array bitmap extension".into())
         })?;
@@ -2289,6 +2302,63 @@ mod tests {
         assert!(ext
             .next_initialized_tick_array_from_one_bitmap(30720, 1, true)
             .is_err());
+    }
+
+    #[test]
+    fn default_bitmap_exhaustion_transitions_to_extension_boundary() {
+        let mut positive = [0u64; 8];
+        positive[0] = 1; // first positive extension TickArray
+        let mut negative = [0u64; 8];
+        negative[7] = 1u64 << 63; // first negative extension TickArray
+        let extension = ClmmBitmapExtension {
+            pool_id: Pubkey::default(),
+            positive: {
+                let mut maps = [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT];
+                maps[0] = Bitmap512::from_limbs(positive);
+                maps
+            },
+            negative: {
+                let mut maps = [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT];
+                maps[0] = Bitmap512::from_limbs(negative);
+                maps
+            },
+        };
+        let empty_default = Bitmap1024::from_limbs([0; 16]);
+
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                Some(&extension),
+                0,
+                false,
+            )
+            .expect("positive extension transition"),
+            Some(307_200),
+        );
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                Some(&extension),
+                0,
+                true,
+            )
+            .expect("negative extension transition"),
+            Some(-307_800),
+        );
+
+        for zero_for_one in [false, true] {
+            let error = next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                None,
+                0,
+                zero_for_one,
+            )
+            .expect_err("extension is mandatory after the default bitmap is exhausted");
+            assert!(error.to_string().contains("bitmap extension"), "{error}");
+        }
     }
 
     #[test]
