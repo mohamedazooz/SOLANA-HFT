@@ -897,15 +897,57 @@ impl Bot {
             return Ok(true);
         }
 
-        let clock = if refresh_accounts {
-            // Keep clock and bootstrap account reads on one selected HTTP provider.
-            let started = Instant::now();
-            let fetched = self.fetcher.fetch_clock_and_accounts(&self.tracked_keys);
-            Metrics::observe(&self.metrics.rpc_bootstrap_latency, started.elapsed());
-            let (clock, snapshots) = match fetched {
-                Ok(bundle) => bundle,
-                Err(err) => return self.classify_cycle_error(err),
-            };
+        // Clock/account reads and blockhash reads are independent network I/O.
+        // Run them concurrently; keep all state mutation on this coordinator
+        // thread after both results have been collected. Each task reports its
+        // own duration so the pipeline latency histograms stay accurate.
+        let (clock_result, clock_elapsed, blockhash_result) = std::thread::scope(|scope| {
+            let clock_task = scope.spawn(|| {
+                let started = Instant::now();
+                let result = if refresh_accounts {
+                    self.fetcher
+                        .fetch_clock_and_accounts(&self.tracked_keys)
+                        .map(|(clock, snapshots)| (clock, Some(snapshots)))
+                } else {
+                    self.fetcher.fetch_clock().map(|clock| (clock, None))
+                };
+                (result, started.elapsed())
+            });
+            let blockhash_task = scope.spawn(|| {
+                let started = Instant::now();
+                let blockhash = blockhash_source.latest_blockhash()?;
+                let block_height = blockhash_source.block_height()?;
+                Ok::<_, ArbError>((blockhash, block_height, started.elapsed()))
+            });
+
+            let (clock_result, clock_elapsed) = clock_task.join().unwrap_or_else(|_| {
+                (
+                    Err(ArbError::Provider(ProviderError::Transport(
+                        "clock/account fetch worker panicked".into(),
+                    ))),
+                    Duration::ZERO,
+                )
+            });
+            let blockhash_result = blockhash_task.join().unwrap_or_else(|_| {
+                Err(ArbError::Provider(ProviderError::Transport(
+                    "blockhash fetch worker panicked".into(),
+                )))
+            });
+            (clock_result, clock_elapsed, blockhash_result)
+        });
+
+        let (clock, snapshots) = match clock_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+        Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
+        let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+        Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
+
+        if let Some(snapshots) = snapshots {
             let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let missing = match apply_snapshots_round(
                 snapshots,
@@ -919,32 +961,7 @@ impl Bot {
             if !missing.is_empty() {
                 debug!(count = missing.len(), "tracked accounts not present yet");
             }
-            clock
-        } else {
-            let started = Instant::now();
-            let fetched = self.fetcher.fetch_clock();
-            Metrics::observe(&self.metrics.rpc_bootstrap_latency, started.elapsed());
-            match fetched {
-                Ok(clock) => clock,
-                Err(err) => return self.classify_cycle_error(err),
-            }
-        };
-
-        let blockhash_started = Instant::now();
-        let blockhash_result = blockhash_source.latest_blockhash();
-        let blockhash = match blockhash_result {
-            Ok(blockhash) => blockhash,
-            Err(err) => {
-                Metrics::observe(&self.metrics.blockhash_latency, blockhash_started.elapsed());
-                return self.classify_cycle_error(err);
-            }
-        };
-        let block_height_result = blockhash_source.block_height();
-        Metrics::observe(&self.metrics.blockhash_latency, blockhash_started.elapsed());
-        let block_height = match block_height_result {
-            Ok(height) => height,
-            Err(err) => return self.classify_cycle_error(err),
-        };
+        }
 
         let mut cycle_had_error = false;
 
