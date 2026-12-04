@@ -51,7 +51,27 @@ until their evidence exists. Submission must remain disabled by configuration un
 
 Dynamic priority fee, measured landing EWMA, daily-loss/trade-rate ledger,
 finalized reconciliation and Prometheus metrics are implemented (see
-`docs/adr/0001-production-ops-layer.md`). These close the "tooling exists" gap
-for gates 6/9/10 but are **not** gate evidence: no provider fault-injection,
+docs/adr/0001-production-ops-layer.md). These close the "tooling exists" gap
+for gates 6/9/10 but are not gate evidence: no provider fault-injection,
 no shadow soak, no independent review and no human approval. Live submission
 remains disabled by default.
+
+## HTTP provider and provenance gate (2026-11-30)
+
+- [x] Wire the existing health-aware `ProviderRegistry` into bootstrap,
+  recovery and newly discovered account reads.
+- [x] Keep HTTP account reads out of the WebSocket notification hot path.
+- [x] Keep each `getMultipleAccounts` response bound to one provider and
+  reject malformed response cardinality before key mapping.
+- [x] Redact endpoint query credentials from provider IDs/logs.
+- [ ] Validate primary/backup RPC and WebSocket endpoints with the operator's
+  current `.env` on the deployment host and record date/latency.
+- [x] Unit-test primary provider account failure and verify the registry
+  retries the complete Clock + account bundle on one backup provider.
+- [ ] Fault-inject a real HTTP endpoint failure on the deployment host and
+  verify backup recovery/latency with the actual provider credentials.
+- [ ] Run a WebSocket disconnect/reconnect soak; verify all tracked accounts
+  are resnapshotted before quote evaluation resumes.
+- [ ] Obtain actual Geyser write-version provenance if required. Standard
+  JSON-RPC PubSub exposes context slot but not Geyser `write_version`; the
+  local monotonic sequence remains an arrival-order tie-breaker only.

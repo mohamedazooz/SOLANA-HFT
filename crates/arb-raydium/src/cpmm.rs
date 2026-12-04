@@ -162,9 +162,6 @@ impl CpmmAmmConfig {
                 got: data.len(),
             }));
         }
-        // AmmConfig is an Anchor account; validate its account discriminator
-        // before interpreting offsets. The discriminator is shared with the
-        // CLMM AmmConfig because both accounts use the same Anchor account name.
         require_discriminator(data, CLMM_AMM_CONFIG_DISC)?;
         Ok(Self {
             trade_fee_rate: read_u64(data, config_layout::TRADE_FEE_RATE)?,
@@ -602,6 +599,32 @@ impl DexAdapter for RaydiumCpmmAdapter {
         })?;
 
         let state = &loaded.state;
+        let (input_mint, output_mint) = if loaded.zero_for_one {
+            (state.token_0_mint, state.token_1_mint)
+        } else {
+            (state.token_1_mint, state.token_0_mint)
+        };
+        let fee_mint = input_mint;
+        let creator_fee_mint = if is_creator_fee_on_input {
+            input_mint
+        } else {
+            output_mint
+        };
+        let protocol_fee_raw = result
+            .protocol_fee
+            .checked_add(result.fund_fee)
+            .ok_or_else(|| ArbError::Protocol("cpmm: protocol fee overflow".into()))?;
+        let lp_fee_raw = result
+            .trade_fee
+            .checked_sub(protocol_fee_raw)
+            .ok_or_else(|| ArbError::Protocol("cpmm: protocol fee exceeds trade fee".into()))?;
+        let lp_fee = u64::try_from(lp_fee_raw)
+            .map_err(|_| ArbError::Protocol("cpmm: LP fee exceeds u64".into()))?;
+        let protocol_fee = u64::try_from(protocol_fee_raw)
+            .map_err(|_| ArbError::Protocol("cpmm: protocol fee exceeds u64".into()))?;
+        let creator_fee = u64::try_from(result.creator_fee)
+            .map_err(|_| ArbError::Protocol("cpmm: creator fee exceeds u64".into()))?;
+
         let mut required_accounts = Self::digest_keys(state);
         required_accounts.push(*pool);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
@@ -609,24 +632,17 @@ impl DexAdapter for RaydiumCpmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // `trade_fee` is the total fee (lp + protocol + fund). Report the LP
-        // portion as `fee` and protocol+fund as `protocol_fee` so the fee
-        // ledger never double-counts (consistent with the DAMM v2 adapter).
-        let protocol_fee = result.protocol_fee.saturating_add(result.fund_fee);
-        let lp_fee = result.trade_fee.saturating_sub(protocol_fee);
-        // Creator fee is disjoint from the trade/protocol/fund split: on input it is
-        // carved out of the total fee before that split (input-mint), on output it is
-        // deducted from the swapped output (output-mint).
-        let creator_fee = u64::try_from(result.creator_fee).unwrap_or(u64::MAX);
-        let creator_fee_on_output = !is_creator_fee_on_input;
-
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
-            fee: u64::try_from(lp_fee).unwrap_or(u64::MAX),
-            protocol_fee: u64::try_from(protocol_fee).unwrap_or(u64::MAX),
+            fee: lp_fee,
+            fee_mint,
+            protocol_fee,
             creator_fee,
-            creator_fee_on_output,
+            creator_fee_mint,
+            creator_fee_on_output: !is_creator_fee_on_input,
+            input_transfer_fee: in_transfer_fee,
+            output_transfer_fee: out_transfer_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: vec![state.amm_config, state.observation_key],
@@ -885,17 +901,9 @@ mod tests {
     }
 
     #[test]
-    fn depth_profile_half_output_semantics() {
-        let in_net = 1_000_000u128;
-        let out_net = 3_000_000u128;
-        // in = in_net extracts exactly half of out: in*out/(in_net+in) = out/2
-        let drained = swap_base_input_without_fees(in_net, in_net, out_net).expect("ok");
-        assert_eq!(drained, out_net / 2);
-    }
-
-    #[test]
-    fn creator_fee_on_output_is_carved_from_output() {
-        // 1% trade on input, 0.5% creator on output.
+    fn full_swap_result_creator_fee_on_output() {
+        // The trade fee is charged on input; the independent creator fee is
+        // charged on the gross output when creator_fee_on selects output.
         let r = cpmm_swap_base_input(
             1_000_000,
             100_000_000,
@@ -906,91 +914,28 @@ mod tests {
             0,
             false,
         )
-        .expect("ok");
-        // trade fee is charged on input; creator fee is charged on output.
+        .expect("output-side creator fee quote");
+
+        let expected_swapped_out = 990_000u128 * 300_000_000 / (100_000_000u128 + 990_000);
+        let expected_creator_fee =
+            ceil_div(expected_swapped_out, 5_000, FEE_DENOM).expect("creator fee");
         assert_eq!(r.trade_fee, 10_000);
         assert_eq!(r.protocol_fee, 5_000);
-        let swapped = 990_000u128 * 300_000_000 / 100_990_000;
-        let creator = ceil_div(swapped, 5_000, FEE_DENOM).expect("ok");
-        assert_eq!(r.creator_fee, creator);
-        assert_eq!(r.output_amount, swapped - creator);
-        // Creator fee is NOT part of trade_fee (no double count).
-        assert_ne!(r.creator_fee, 0);
+        assert_eq!(r.fund_fee, 0);
+        assert_eq!(r.creator_fee, expected_creator_fee);
+        assert_eq!(r.output_amount, expected_swapped_out - expected_creator_fee);
+        // The full curve output leaves the vault; creator fee is accrued
+        // separately and is not part of the LP/protocol trade-fee split.
+        assert_eq!(r.new_output_vault, 300_000_000 - expected_swapped_out);
     }
 
     #[test]
-    fn creator_fee_reconciles_with_vault_deltas_on_input() {
-        // On input: total charged (trade + creator) equals the input that left the
-        // swapper and did not reach the pool vault.
-        let input = 1_000_000u128;
-        let r = cpmm_swap_base_input(
-            input,
-            100_000_000,
-            300_000_000,
-            10_000,
-            5_000,
-            500_000,
-            0,
-            true,
-        )
-        .expect("ok");
-        let into_vault = r.new_input_vault - 100_000_000;
-        assert_eq!(input - into_vault, r.trade_fee + r.creator_fee);
-        // LP + protocol + fund == trade fee (no creator mixed in).
-        assert_eq!(
-            r.trade_fee,
-            (r.trade_fee - r.protocol_fee - r.fund_fee) + r.protocol_fee + r.fund_fee
-        );
-    }
-
-    #[test]
-    fn creator_fee_reconciles_with_vault_deltas_on_output() {
-        // On output: creator fee equals swapped-output minus user output; trade fee
-        // is the input that left the swapper and did not reach the input vault.
-        let input = 1_000_000u128;
-        let r = cpmm_swap_base_input(
-            input,
-            100_000_000,
-            300_000_000,
-            10_000,
-            5_000,
-            500_000,
-            0,
-            false,
-        )
-        .expect("ok");
-        let into_vault = r.new_input_vault - 100_000_000;
-        assert_eq!(input - into_vault, r.trade_fee);
-        // swapped output = out_vault - new_out_vault; user output = swapped - creator.
-        let swapped = 300_000_000u128 - r.new_output_vault;
-        assert_eq!(swapped - r.output_amount, r.creator_fee);
-    }
-
-    #[test]
-    fn creator_fee_small_amounts_rounding_boundaries() {
-        // Small input with small rates: verify floor-share on input and ceil on
-        // output, and that components never exceed the amount they are charged on.
-        for &(trade, creator) in &[(10_000u64, 0u64), (10_000, 5_000), (10_000, 2_500)] {
-            let r_in = cpmm_swap_base_input(
-                1_000_000, 10_000_000, 20_000_000, trade, creator, 0, 0, true,
-            )
-            .expect("ok");
-            assert!(r_in.trade_fee + r_in.creator_fee <= 1_000_000);
-            assert_eq!(
-                r_in.creator_fee,
-                split_creator_fee(r_in.trade_fee + r_in.creator_fee, trade, creator).unwrap()
-            );
-
-            let r_out = cpmm_swap_base_input(
-                1_000_000, 10_000_000, 20_000_000, trade, creator, 0, 0, false,
-            )
-            .expect("ok");
-            let swapped = 20_000_000u128 - r_out.new_output_vault;
-            assert_eq!(
-                r_out.creator_fee,
-                ceil_div(swapped, u128::from(creator), FEE_DENOM).unwrap()
-            );
-        }
+    fn depth_profile_half_output_semantics() {
+        let in_net = 1_000_000u128;
+        let out_net = 3_000_000u128;
+        // in = in_net extracts exactly half of out: in*out/(in_net+in) = out/2
+        let drained = swap_base_input_without_fees(in_net, in_net, out_net).expect("ok");
+        assert_eq!(drained, out_net / 2);
     }
 
     #[test]

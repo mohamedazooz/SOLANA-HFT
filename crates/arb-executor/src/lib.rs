@@ -103,6 +103,26 @@ struct JitoDbiEndpoint {
     auth_uuid: String,
 }
 
+fn redacted_endpoint(url: &str) -> String {
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let (scheme, rest) = without_query
+        .split_once("://")
+        .unwrap_or(("https", without_query));
+    let authority = rest.split('/').next().unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
+}
+
+fn redacted_transport_error(url: &str, error: impl std::fmt::Display) -> String {
+    error.to_string().replace(url, &redacted_endpoint(url))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum JitoBundleRoute {
     BlockEngine,
@@ -157,9 +177,12 @@ impl JitoBundleDispatcher {
         if let Some(uuid) = auth_uuid {
             request = request.header("x-jito-auth", uuid);
         }
-        let response = request
-            .send_json(&body)
-            .map_err(|e| ArbError::Executor(format!("Jito sendBundle transport error: {e}")))?;
+        let response = request.send_json(&body).map_err(|e| {
+            ArbError::Executor(format!(
+                "Jito sendBundle transport error: {}",
+                redacted_transport_error(url, e)
+            ))
+        })?;
         if !response.status().is_success() {
             return Err(ArbError::Executor(format!(
                 "Jito sendBundle HTTP status {}",
@@ -802,6 +825,17 @@ mod tests {
     }
 
     #[test]
+    fn jito_transport_errors_redact_path_query_and_userinfo() {
+        let url = "https://user:password@dbi.example/api/secret?auth=query-secret";
+        let error = format!("connection failed for {url}");
+        let redacted = redacted_transport_error(url, error);
+        assert!(redacted.contains("https://dbi.example"));
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("/api/secret"));
+        assert!(!redacted.contains("query-secret"));
+    }
+
+    #[test]
     fn jito_transaction_size_limits_follow_wire_version() {
         assert_eq!(
             classify_bundle_wire(&vec![0x81; 1_232]).unwrap(),
@@ -1060,9 +1094,13 @@ mod tests {
             amount_out: 1,
             consumed_input: 1,
             fee: 0,
+            fee_mint: Pubkey::default(),
             protocol_fee: 0,
             creator_fee: 0,
+            creator_fee_mint: Pubkey::default(),
             creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
             traversed_aux_accounts: vec![],

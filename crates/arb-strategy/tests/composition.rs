@@ -6,19 +6,20 @@ use arb_config::RiskConfig;
 use arb_errors::ArbError;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_protocol_interface::DexAdapter;
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, ProtocolQuote};
 use arb_strategy::optimizer::{
     optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
 };
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_types::{
-    AccountSnapshot, ClockContext, FeeComponent, ProviderId, Slot, SnapshotView, SwapForY,
-    UnixTimestampNs, WriteVersion,
+    AccountSnapshot, ClockContext, FeeComponent, ProviderId, QuoteProvenance, Slot, SnapshotView,
+    SwapForY, TokenPair, UnixTimestampNs, WriteVersion,
 };
 use commons::dlmm::accounts::{BinArray, LbPair};
 use commons::BinArrayExtension;
 use klend_interface::state::{Reserve, SplDiscriminate};
+use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -137,6 +138,119 @@ fn push_snaps(view: &SnapshotView, snaps: Vec<AccountSnapshot>) -> SnapshotView 
         entries.insert(s.pubkey, s);
     }
     SnapshotView::new(clock, entries)
+}
+
+struct FeeBearingDex {
+    pool_a: Pubkey,
+    pool_b: Pubkey,
+    loan_mint: Pubkey,
+    mid_mint: Pubkey,
+}
+
+impl DexAdapter for FeeBearingDex {
+    fn program_id(&self) -> Pubkey {
+        Pubkey::new_from_array([7; 32])
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, _view: &SnapshotView) -> arb_errors::ArbResult<TokenPair> {
+        if pool != &self.pool_a && pool != &self.pool_b {
+            return Err(ArbError::Routing(format!("unknown test pool {pool}")));
+        }
+        Ok(TokenPair {
+            x: self.loan_mint,
+            y: self.mid_mint,
+        })
+    }
+
+    fn discover_account_keys(
+        &self,
+        _pool: &Pubkey,
+        _bootstrap: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> arb_errors::ArbResult<DiscoveredKeys> {
+        Ok(DiscoveredKeys {
+            required: Vec::new(),
+            optional: Vec::new(),
+        })
+    }
+
+    fn quote_exact_in(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
+    ) -> arb_errors::ArbResult<ProtocolQuote> {
+        let (
+            amount_out,
+            fee,
+            protocol_fee,
+            creator_fee,
+            input_transfer_fee,
+            output_transfer_fee,
+            fee_mint,
+            creator_fee_mint,
+        ) = if pool == &self.pool_a {
+            (
+                900_000,
+                10_000,
+                2_000,
+                3_000,
+                1_000,
+                2_000,
+                self.loan_mint,
+                self.mid_mint,
+            )
+        } else if pool == &self.pool_b {
+            (
+                1_800_000,
+                20_000,
+                4_000,
+                5_000,
+                3_000,
+                4_000,
+                self.mid_mint,
+                self.loan_mint,
+            )
+        } else {
+            return Err(ArbError::Routing(format!("unknown test pool {pool}")));
+        };
+
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee,
+            fee_mint,
+            protocol_fee,
+            creator_fee,
+            creator_fee_mint,
+            creator_fee_on_output: true,
+            input_transfer_fee,
+            output_transfer_fee,
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: QuoteProvenance::from_snapshots(&view.clock, UnixTimestampNs(0), []),
+        })
+    }
+
+    fn build_swap_instruction(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _quote: &ProtocolQuote,
+        _min_amount_out: u64,
+        _user: &Pubkey,
+        _user_token_in: &Pubkey,
+        _user_token_out: &Pubkey,
+    ) -> arb_errors::ArbResult<Instruction> {
+        Ok(Instruction {
+            program_id: self.program_id(),
+            accounts: Vec::new(),
+            data: Vec::new(),
+        })
+    }
 }
 
 struct StrategyFixture {
@@ -312,6 +426,68 @@ fn profitable_loop_net_equals_gross_minus_costs() {
     assert_eq!(plan.leg_b_direction.swap_for_y, SwapForY::Y_TO_X);
     assert_eq!(plan.provenance.provider.to_string(), "strategy-composition");
     assert_eq!(plan.provenance.slot, Slot(SLOT));
+}
+
+#[test]
+fn dex_fee_ledger_is_observability_only_and_never_double_subtracted() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let dex = FeeBearingDex {
+        pool_a: f.pool_a,
+        pool_b: f.pool_b,
+        loan_mint: f.loan_mint,
+        mid_mint: f.mid_mint,
+    };
+
+    let plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("fee-bearing loop");
+
+    // The synthetic quotes already return net output after DEX, creator and
+    // Token-2022 fees: 1,800,000 - 1,000,000 repayment = 800,000.
+    assert_eq!(plan.gross_profit_raw, 800_000);
+    assert_eq!(plan.net_profit_raw, 800_000);
+
+    let entries = plan.fee_ledger.entries();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::DexFee)
+            .count(),
+        2
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::DexProtocolFee)
+            .count(),
+        2
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::DexCreatorFee)
+            .count(),
+        2
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::TokenTransferFee)
+            .count(),
+        4
+    );
+    assert!(entries.iter().any(|e| e.raw > 0));
+
+    // Explicitly guard against the former accounting error: subtracting
+    // ledger entries again would make the reported net smaller than the
+    // quote-derived profit.
+    assert_eq!(plan.net_profit_raw, plan.gross_profit_raw);
 }
 
 #[test]

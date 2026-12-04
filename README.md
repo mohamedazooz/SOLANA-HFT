@@ -101,3 +101,7 @@ Meteora's public developer documentation describes the DLMM account model and SD
 ## Submission journal and realized accounting status
 
 The bot now persists signed Transaction V1 signatures before network dispatch, correlates Jito bundles to the locally extracted signature, waits for finalized signature status, fetches `getTransaction` with V1 support, reconciles exact loan-ATA token deltas plus actual fees/tips and wallet SOL balance movements, and writes an idempotent signature-keyed realized-PnL ledger. See [`docs/19-finalized-transaction-reconciliation.md`](docs/19-finalized-transaction-reconciliation.md) for the accounting invariants and remaining safety gates. The configured loan-mint valuation still needs a freshness-bounded oracle for non-WSOL assets. This follow-up has not been Rust-compiled in the current environment; live execution remains disabled.
+
+## Discovery and Flash Sizing guide
+
+See [`dalil.md`](dalil.md) for the end-to-end explanation of Multi-DEX pool/route discovery, protocol account discovery, WebSocket-triggered refresh, coherent snapshots, the production Flash Sizing optimizer, BAMOS implementation status, SDK/Open Source references, and the test/release gates.

@@ -14,6 +14,17 @@ pub trait AccountFetcher: Send + Sync {
     fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>>;
 
     fn fetch_clock(&self) -> ArbResult<ClockContext>;
+
+    /// Fetch clock and account snapshots through the same provider instance.
+    /// Providers with context-aware batch APIs should override this method.
+    fn fetch_clock_and_accounts(
+        &self,
+        keys: &[Pubkey],
+    ) -> ArbResult<(ClockContext, Vec<AccountSnapshot>)> {
+        let clock = self.fetch_clock()?;
+        let accounts = self.fetch_accounts(keys)?;
+        Ok((clock, accounts))
+    }
 }
 
 #[derive(Debug)]
@@ -102,6 +113,35 @@ impl ProviderRegistry {
                         provider = %self.providers[idx].provider_id(),
                         error = %e,
                         "provider fetch failed; failing over"
+                    );
+                    self.mark_failure(idx);
+                }
+            }
+        }
+        Err(ArbError::Provider(ProviderError::NoProvider))
+    }
+
+    /// Select one provider for both parts of a bootstrap/recovery snapshot.
+    /// A provider is accepted only when its clock and account fetch both succeed;
+    /// the registry never combines data from different providers.
+    pub fn fetch_clock_and_accounts(
+        &mut self,
+        keys: &[Pubkey],
+    ) -> ArbResult<(ClockContext, Vec<AccountSnapshot>)> {
+        for idx in 0..self.providers.len() {
+            if !self.available(idx) {
+                continue;
+            }
+            match self.providers[idx].fetch_clock_and_accounts(keys) {
+                Ok(bundle) => {
+                    self.mark_success(idx);
+                    return Ok(bundle);
+                }
+                Err(e) => {
+                    warn!(
+                        provider = %self.providers[idx].provider_id(),
+                        error = %e,
+                        "provider snapshot bundle failed; failing over without mixing providers"
                     );
                     self.mark_failure(idx);
                 }
@@ -250,5 +290,68 @@ mod tests {
             reg.fetch_accounts(&keys),
             Err(ArbError::Provider(ProviderError::NoProvider))
         ));
+    }
+    struct SplitFailureFetcher {
+        id: ProviderId,
+        fail_accounts: bool,
+        slot: u64,
+    }
+
+    impl AccountFetcher for SplitFailureFetcher {
+        fn provider_id(&self) -> &ProviderId {
+            &self.id
+        }
+
+        fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
+            if self.fail_accounts {
+                return Err(ArbError::Provider(ProviderError::Transport(
+                    "accounts down".into(),
+                )));
+            }
+            Ok(keys
+                .iter()
+                .map(|key| {
+                    snapshot_from_parts(
+                        *key,
+                        Pubkey::default(),
+                        vec![1],
+                        self.slot,
+                        1,
+                        self.id.clone(),
+                    )
+                })
+                .collect())
+        }
+
+        fn fetch_clock(&self) -> ArbResult<ClockContext> {
+            Ok(ClockContext {
+                slot: Slot(self.slot),
+                epoch: 0,
+                unix_timestamp: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn clock_and_accounts_fail_over_as_one_provider_bundle() {
+        let key = Pubkey::new_unique();
+        let mut registry = ProviderRegistry::new(vec![
+            Box::new(SplitFailureFetcher {
+                id: ProviderId::new("primary"),
+                fail_accounts: true,
+                slot: 10,
+            }),
+            Box::new(SplitFailureFetcher {
+                id: ProviderId::new("backup"),
+                fail_accounts: false,
+                slot: 20,
+            }),
+        ])
+        .unwrap();
+        let (clock, accounts) = registry.fetch_clock_and_accounts(&[key]).unwrap();
+        assert_eq!(clock.slot, Slot(20));
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].provider, ProviderId::new("backup"));
+        assert_eq!(accounts[0].slot, clock.slot);
     }
 }

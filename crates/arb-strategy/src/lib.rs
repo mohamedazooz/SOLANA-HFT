@@ -86,7 +86,9 @@ pub struct ArbPlan {
     pub gross_profit_raw: i128,
     /// Conservative net profit in raw loan-mint units after lamport costs.
     pub net_profit_raw: i128,
-    /// Dex-fee ledger for observability (protocol quote values, both legs).
+    /// Fee breakdown for observability and reconciliation only. Swap and
+    /// Token-2022 fees already affect each quote's net `amount_out`; this
+    /// ledger must never be subtracted from `net_profit_raw` again.
     pub fee_ledger: FeeLedger,
     /// Combined provenance of the state used for all quotes.
     pub provenance: QuoteProvenance,
@@ -258,44 +260,39 @@ pub fn evaluate_loop(
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
     let cost_lamports = costs.total_lamports()?;
+    // Both quote.amount_out values are already net of the fees charged by
+    // their adapters. Therefore DEX/transfer fee ledger entries below are
+    // diagnostic only; only flash repayment and external lamport costs are
+    // subtracted here.
     let gross = i128::from(leg_b.amount_out) - i128::from(total_repayment);
     let cost_in_loan_units =
         convert_costs_conservative(cost_lamports, &loop_def.loan_mint, costs.raw_per_lamport)?;
     let net = gross - i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
 
     let mut fee_ledger = FeeLedger::new();
-    fee_ledger.add(FeeComponent::DexFee, leg_a.fee, dir_a.input_mint);
-    fee_ledger.add(FeeComponent::DexFee, leg_b.fee, dir_b.input_mint);
-    fee_ledger.add(
-        FeeComponent::DexProtocolFee,
-        leg_a.protocol_fee,
-        dir_a.input_mint,
-    );
-    fee_ledger.add(
-        FeeComponent::DexProtocolFee,
-        leg_b.protocol_fee,
-        dir_b.input_mint,
-    );
-    // Creator fee (Raydium CPMM): attributed to the mint that actually bears it -
-    // the output mint when charged on output, otherwise the input mint.
-    fee_ledger.add(
-        FeeComponent::DexCreatorFee,
-        leg_a.creator_fee,
-        if leg_a.creator_fee_on_output {
-            dir_a.output_mint
-        } else {
-            dir_a.input_mint
-        },
-    );
-    fee_ledger.add(
-        FeeComponent::DexCreatorFee,
-        leg_b.creator_fee,
-        if leg_b.creator_fee_on_output {
-            dir_b.output_mint
-        } else {
-            dir_b.input_mint
-        },
-    );
+    for (quote, direction) in [(&leg_a, &dir_a), (&leg_b, &dir_b)] {
+        fee_ledger.add(FeeComponent::DexFee, quote.fee, quote.fee_mint);
+        fee_ledger.add(
+            FeeComponent::DexProtocolFee,
+            quote.protocol_fee,
+            quote.fee_mint,
+        );
+        fee_ledger.add(
+            FeeComponent::DexCreatorFee,
+            quote.creator_fee,
+            quote.creator_fee_mint,
+        );
+        fee_ledger.add(
+            FeeComponent::TokenTransferFee,
+            quote.input_transfer_fee,
+            direction.input_mint,
+        );
+        fee_ledger.add(
+            FeeComponent::TokenTransferFee,
+            quote.output_transfer_fee,
+            direction.output_mint,
+        );
+    }
     fee_ledger.add(
         FeeComponent::KaminoOriginationFee,
         flash_terms.origination_fee,
@@ -396,7 +393,11 @@ mod external_cost_repricing_tests {
             fee: 1,
             protocol_fee: 0,
             creator_fee: 0,
+            fee_mint: Pubkey::default(),
+            creator_fee_mint: Pubkey::default(),
             creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
             traversed_aux_accounts: Vec::new(),

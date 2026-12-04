@@ -3,6 +3,7 @@
 use arb_errors::{ArbResult, ConfigError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use solana_pubkey::Pubkey;
+use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
@@ -343,7 +344,10 @@ impl JitoConfig {
 pub struct Config {
     pub cluster: Cluster,
     pub app_mode: AppMode,
+    /// Primary HTTP JSON-RPC endpoint.
     pub rpc_http_url: Option<String>,
+    /// Ordered HTTP providers for bootstrap/recovery/account hydration.
+    pub rpc_http_fallback_urls: Vec<String>,
     pub ws_url: Option<String>,
     /// Ordered backup WebSocket endpoints used after the primary disconnects.
     pub ws_fallback_urls: Vec<String>,
@@ -368,6 +372,7 @@ impl Default for Config {
             cluster: Cluster::MainnetBeta,
             app_mode: AppMode::ReadOnly,
             rpc_http_url: None,
+            rpc_http_fallback_urls: Vec::new(),
             ws_url: None,
             ws_fallback_urls: Vec::new(),
             signer_backend: SignerBackend::Disabled,
@@ -422,24 +427,137 @@ impl Config {
                 }
             };
         }
-        if let Ok(v) = std::env::var("RPC_HTTP_URL") {
-            if !v.is_empty() {
-                self.rpc_http_url = Some(v);
+        // Canonical names win; SOLANA_* aliases support the operator's shared .env.
+        for key in [
+            "RPC_HTTP_URL",
+            "SOLANA_RPC_PRIMARY",
+            "SOLANA_RPC_URL",
+            "ALCHEMY_RPC_URL",
+            "ALCHEMY_SOLANA_RPC_1",
+            "HELIUS_RPC_URL",
+            "HELIUS_RPC_URL_1",
+            "SOLAMI_RPC_2",
+            "SHYFT_RPC_URL",
+            "NODIT_SOLANA_RPC_URL",
+            "SOLANA_PUBLICNODE_RPC",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    self.rpc_http_url = Some(value.trim().to_string());
+                    break;
+                }
             }
         }
-        if let Ok(v) = std::env::var("WS_URL") {
-            if !v.is_empty() {
-                self.ws_url = Some(v);
+        let mut rpc_fallbacks = self.rpc_http_fallback_urls.clone();
+        for key in ["RPC_HTTP_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS"] {
+            if let Ok(value) = std::env::var(key) {
+                rpc_fallbacks.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_string),
+                );
             }
         }
-        if let Ok(v) = std::env::var("WS_FALLBACK_URLS") {
-            self.ws_fallback_urls = v
-                .split(',')
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
-                .map(str::to_string)
-                .collect();
+        for index in 1..=8 {
+            if let Ok(value) = std::env::var(format!("SOLANA_RPC_FALLBACK_{index}")) {
+                if !value.trim().is_empty() {
+                    rpc_fallbacks.push(value.trim().to_string());
+                }
+            }
         }
+        // Provider-specific keys from the local key-filter inventory. Only
+        // HTTP JSON-RPC endpoints belong here; non-RPC feeds are excluded.
+        for key in [
+            "SOLAMI_RPC_2",
+            "ALCHEMY_SOLANA_RPC_1",
+            "HELIUS_RPC_URL_1",
+            "HELIUS_RPC_URL_2",
+            "SHYFT_RPC_URL",
+            "NODIT_SOLANA_RPC_URL",
+            "SOLANA_PUBLICNODE_RPC",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    rpc_fallbacks.push(value.trim().to_string());
+                }
+            }
+        }
+        let primary_rpc = self.rpc_http_url.clone();
+        let mut seen_rpc = HashSet::new();
+        self.rpc_http_fallback_urls = rpc_fallbacks
+            .into_iter()
+            .filter(|u| Some(u.as_str()) != primary_rpc.as_deref())
+            .filter(|u| seen_rpc.insert(u.clone()))
+            .collect();
+        for key in [
+            "WS_URL",
+            "SOLANA_WS_PRIMARY",
+            "HELIUS_WS_URL",
+            "HELIUS_WS_URL_1",
+            "SOLANA_MAINNET_PUBLIC_WS",
+            "SOLANA_PUBLICNODE_WS",
+            "ALCHEMY_WS_URL",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    self.ws_url = Some(value.trim().to_string());
+                    break;
+                }
+            }
+        }
+        let mut ws_fallbacks = self.ws_fallback_urls.clone();
+        for key in ["WS_FALLBACK_URLS", "SOLANA_WS_RPC_FALLBACK_URLS"] {
+            if let Ok(value) = std::env::var(key) {
+                ws_fallbacks.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        }
+        // The supplied SOLANA_WS_FALLBACK_2 is a PumpPortal event socket, not JSON-RPC PubSub.
+        for key in ["SOLANA_WS_FALLBACK_1", "SOLANA_WS_RPC_FALLBACK_1"] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    ws_fallbacks.push(value.trim().to_string());
+                }
+            }
+        }
+        for index in 2..=8 {
+            if let Ok(value) = std::env::var(format!("SOLANA_WS_RPC_FALLBACK_{index}")) {
+                if !value.trim().is_empty() {
+                    ws_fallbacks.push(value.trim().to_string());
+                }
+            }
+        }
+        // Only known JSON-RPC PubSub endpoints are eligible WS failovers.
+        // Shyft/Alchemy custom sockets and PumpPortal event feeds are not
+        // interchangeable with Solana accountSubscribe/slotSubscribe.
+        for key in [
+            "HELIUS_WS_URL",
+            "HELIUS_WS_URL_1",
+            "HELIUS_WS_URL_2",
+            "SOLANA_MAINNET_PUBLIC_WS",
+            "SOLANA_PUBLICNODE_WS",
+            "ALCHEMY_WS_URL",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    ws_fallbacks.push(value.trim().to_string());
+                }
+            }
+        }
+        let primary_ws = self.ws_url.clone();
+        let mut seen_ws = HashSet::new();
+        self.ws_fallback_urls = ws_fallbacks
+            .into_iter()
+            .filter(|u| Some(u.as_str()) != primary_ws.as_deref())
+            .filter(|u| seen_ws.insert(u.clone()))
+            .collect();
         if let Ok(v) = std::env::var("SIGNER_BACKEND") {
             self.signer_backend = match v.as_str() {
                 "disabled" => SignerBackend::Disabled,
@@ -457,8 +575,19 @@ impl Config {
             self.enable_live_submit = v == "true";
         }
         if let Ok(v) = std::env::var("KEYPAIR_PATH") {
-            if !v.is_empty() {
-                self.keypair_path = Some(v);
+            if !v.trim().is_empty() {
+                self.keypair_path = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("WALLET_PUBKEY") {
+            if !v.trim().is_empty() {
+                self.wallet_pubkey =
+                    Some(
+                        Pubkey::from_str(v.trim()).map_err(|err| ConfigError::InvalidValue {
+                            field: "WALLET_PUBKEY",
+                            reason: format!("invalid public key: {err}"),
+                        })?,
+                    );
             }
         }
         if let Ok(v) = std::env::var("JITO_BLOCK_ENGINE_URL") {
@@ -514,6 +643,24 @@ impl Config {
     }
 
     pub fn validate(&self) -> ArbResult<Self> {
+        for (field, url) in self
+            .rpc_http_url
+            .iter()
+            .map(|url| ("RPC_HTTP_URL", url))
+            .chain(
+                self.rpc_http_fallback_urls
+                    .iter()
+                    .map(|url| ("RPC_HTTP_FALLBACK_URLS", url)),
+            )
+        {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(ConfigError::InvalidValue {
+                    field,
+                    reason: "must use http:// or https://".to_string(),
+                }
+                .into());
+            }
+        }
         for (field, url) in self.ws_url.iter().map(|url| ("WS_URL", url)).chain(
             self.ws_fallback_urls
                 .iter()
@@ -772,6 +919,108 @@ mod tests {
         let cfg = Config::default().validate().unwrap();
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
+    }
+
+    #[test]
+    fn operator_env_aliases_build_distinct_rpc_and_pubsub_pools() {
+        let keys = [
+            "RPC_HTTP_URL",
+            "SOLANA_RPC_PRIMARY",
+            "SOLANA_RPC_URL",
+            "ALCHEMY_RPC_URL",
+            "HELIUS_RPC_URL",
+            "RPC_HTTP_FALLBACK_URLS",
+            "SOLANA_RPC_FALLBACK_URLS",
+            "SOLANA_RPC_FALLBACK_1",
+            "SOLANA_RPC_FALLBACK_2",
+            "SOLANA_RPC_FALLBACK_3",
+            "SOLANA_RPC_FALLBACK_4",
+            "SOLANA_RPC_FALLBACK_5",
+            "SOLANA_RPC_FALLBACK_6",
+            "SOLANA_RPC_FALLBACK_7",
+            "SOLANA_RPC_FALLBACK_8",
+            "WS_URL",
+            "SOLANA_WS_PRIMARY",
+            "HELIUS_WS_URL",
+            "ALCHEMY_WS_URL",
+            "WS_FALLBACK_URLS",
+            "SOLANA_WS_RPC_FALLBACK_URLS",
+            "SOLANA_WS_FALLBACK_1",
+            "SOLANA_WS_FALLBACK_2",
+            "SOLANA_WS_RPC_FALLBACK_2",
+            "SOLANA_WS_RPC_FALLBACK_3",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        unsafe {
+            for key in keys {
+                std::env::set_var(key, "");
+            }
+            std::env::set_var("SOLANA_RPC_PRIMARY", "https://rpc.primary.example");
+            std::env::set_var("SOLANA_RPC_FALLBACK_1", "https://rpc.backup.example");
+            std::env::set_var("SOLANA_RPC_FALLBACK_2", "https://rpc.backup-2.example");
+            std::env::set_var("SOLANA_WS_PRIMARY", "wss://ws.primary.example");
+            std::env::set_var("SOLANA_WS_RPC_FALLBACK_URLS", "wss://ws.alt.example");
+            std::env::set_var("SOLANA_WS_FALLBACK_1", "wss://ws.solami.example");
+            std::env::set_var(
+                "SOLANA_WS_FALLBACK_2",
+                "wss://pumpportal.example/product-stream",
+            );
+            std::env::set_var("HELIUS_WS_URL", "wss://ws.helius.example");
+        }
+        let result = Config::default().with_env_overrides();
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        let cfg = result.expect("operator endpoint aliases should validate");
+        assert_eq!(
+            cfg.rpc_http_url.as_deref(),
+            Some("https://rpc.primary.example")
+        );
+        assert_eq!(
+            cfg.rpc_http_fallback_urls,
+            vec!["https://rpc.backup.example", "https://rpc.backup-2.example"]
+        );
+        assert_eq!(cfg.ws_url.as_deref(), Some("wss://ws.primary.example"));
+        assert_eq!(
+            cfg.ws_fallback_urls,
+            vec![
+                "wss://ws.alt.example",
+                "wss://ws.solami.example",
+                "wss://ws.helius.example"
+            ]
+        );
+        assert!(!cfg
+            .ws_fallback_urls
+            .iter()
+            .any(|url| url.contains("pumpportal")));
+    }
+
+    #[test]
+    fn http_rpc_primary_and_fallbacks_require_http_schemes() {
+        let valid = Config {
+            rpc_http_url: Some("https://primary.example".into()),
+            rpc_http_fallback_urls: vec!["https://backup.example".into()],
+            ..Config::default()
+        };
+        assert!(valid.validate().is_ok());
+        let invalid = Config {
+            rpc_http_url: Some("wss://wrong.example".into()),
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
+        let invalid_backup = Config {
+            rpc_http_fallback_urls: vec!["wss://wrong.example".into()],
+            ..Config::default()
+        };
+        assert!(invalid_backup.validate().is_err());
     }
 
     #[test]

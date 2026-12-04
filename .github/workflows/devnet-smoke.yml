@@ -1,0 +1,86 @@
+name: Devnet Scanner Smoke
+
+on:
+  pull_request:
+    paths:
+      - "apps/bot/src/scanner/scan_multi.rs"
+      - "apps/bot/examples/scan_multi.rs"
+      - "apps/bot/src/bin/scan_multi.rs"
+      - "crates/arb-raydium/**"
+      - "crates/arb-meteora-dlmm/**"
+      - "crates/arb-kamino-klend/**"
+      - "crates/arb-tx/**"
+      - "apps/bot/Cargo.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/devnet-smoke.yml"
+  workflow_dispatch:
+    inputs:
+      full_scan:
+        description: "Run a bounded Devnet pool/reserve inventory and route scan"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  devnet-smoke:
+    name: Devnet RPC + WebSocket
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compile scanner
+        run: cargo check --locked -p bot --bin scan_multi
+
+      - name: Verify Devnet RPC snapshot and live Clock account notifications
+        if: github.event_name == 'pull_request' || inputs.full_scan != true
+        env:
+          SOLANA_CLUSTER: devnet
+          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+          DEVNET_WS_URL: wss://api.devnet.solana.com
+          SCAN_DEVNET_SMOKE_ONLY: "1"
+          SCAN_DEVNET_SMOKE_SECONDS: "20"
+          SCAN_SIMULATE: "0"
+        run: cargo run --locked -p bot --bin scan_multi
+
+      - name: Probe full Devnet inventory and live quote pipeline (diagnostic)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          SOLANA_CLUSTER: devnet
+          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+          DEVNET_WS_URL: wss://api.devnet.solana.com
+          SCAN_DEVNET_SMOKE_ONLY: "0"
+          SCAN_WATCH_SECONDS: "60"
+          SCAN_RESCAN_SECONDS: "30"
+          SCAN_WS_SHARD_SIZE: "100"
+          # Discover the full inventory/route graph, but bound expensive exact quotes in PR CI.
+          SCAN_MAX_EXACT_ROUTES: "12"
+          SCAN_SIMULATE: "0"
+          SCAN_BASE_FEE_LAMPORTS: "5000"
+          SCAN_PRIORITY_FEE_LAMPORTS: "0"
+          SCAN_JITO_TIP_LAMPORTS: "0"
+        run: cargo run --locked -p bot --bin scan_multi
+
+      - name: Run full bounded Devnet inventory and route scanner
+        if: github.event_name == 'workflow_dispatch' && inputs.full_scan == true
+        env:
+          SOLANA_CLUSTER: devnet
+          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+          DEVNET_WS_URL: wss://api.devnet.solana.com
+          SCAN_DEVNET_SMOKE_ONLY: "0"
+          SCAN_WATCH_SECONDS: "60"
+          SCAN_RESCAN_SECONDS: "30"
+          SCAN_WS_SHARD_SIZE: "100"
+          # Manual full-scan runs still cap exact quotes to avoid unbounded public-RPC load.
+          SCAN_MAX_EXACT_ROUTES: "50"
+          SCAN_SIMULATE: "0"
+          SCAN_BASE_FEE_LAMPORTS: "5000"
+          SCAN_PRIORITY_FEE_LAMPORTS: "0"
+          SCAN_JITO_TIP_LAMPORTS: "0"
+        run: cargo run --locked -p bot --bin scan_multi

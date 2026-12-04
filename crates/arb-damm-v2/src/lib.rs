@@ -496,10 +496,24 @@ impl DexAdapter for DammV2Adapter {
             )));
         }
 
+        // Quote the current swap from the accumulator already stored in
+        // this snapshot. update_pre_swap advances the reference for the next
+        // state transition; applying it here would charge this swap using a
+        // post-update volatility reference and diverge from on-chain order.
         let total_numerator = state
             .fees
             .total_trading_fee_numerator(current_point, state.sqrt_price)?;
         let fees_on_input = Self::fees_on_input(&state, a_to_b);
+        let (input_mint, output_mint) = if a_to_b {
+            (state.token_a_mint, state.token_b_mint)
+        } else {
+            (state.token_b_mint, state.token_a_mint)
+        };
+        let fee_mint = if fees_on_input {
+            input_mint
+        } else {
+            output_mint
+        };
 
         let (lp_net_out, trading_fee) = if fees_on_input {
             let (net_after_fee, fee) = fees::fee_on_amount(net_in, total_numerator)?;
@@ -513,6 +527,12 @@ impl DexAdapter for DammV2Adapter {
             fees::split_lp_and_protocol(trading_fee, state.fees.protocol_fee_percent)?;
 
         let amount_out = Self::transfer_fee_excluded(&mint_out, lp_net_out)?;
+        let input_transfer_fee = amount_in
+            .checked_sub(net_in)
+            .ok_or_else(|| ArbError::Protocol("input transfer fee underflow".into()))?;
+        let output_transfer_fee = lp_net_out
+            .checked_sub(amount_out)
+            .ok_or_else(|| ArbError::Protocol("output transfer fee underflow".into()))?;
 
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
@@ -524,9 +544,13 @@ impl DexAdapter for DammV2Adapter {
             amount_out,
             consumed_input: amount_in,
             fee: lp_fee,
+            fee_mint,
             protocol_fee,
             creator_fee: 0,
+            creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
+            input_transfer_fee,
+            output_transfer_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: Vec::new(),

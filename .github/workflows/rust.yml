@@ -1,4 +1,4 @@
-﻿name: Rust CI
+name: Rust CI
 
 on:
   push:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   test:
-    name: Format, resolve, and workspace tests
+    name: Format, locked workspace check, tests, and Clippy
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,16 +28,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Resolve dependencies and refresh lockfile
-        run: cargo check --workspace
-      - name: Run workspace tests with refreshed lockfile
+      - name: Check workspace with locked dependencies
+        run: cargo check --workspace --locked
+      - name: Run workspace tests with locked dependencies
         run: cargo test --workspace --locked
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Upload refreshed Cargo.lock
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: refreshed-cargo-lock
-          path: Cargo.lock
-          if-no-files-found: error
