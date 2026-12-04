@@ -1624,8 +1624,9 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 fn build_candidates(pools: &[Pool], reserves: &HashMap<Pubkey, LoanReserve>) -> Vec<Candidate> {
     let mut groups: HashMap<(Pubkey, Pubkey), Vec<&Pool>> = HashMap::new();
+    let mut seen_pool_keys = HashSet::new();
     for pool in pools {
-        if pool.mint_x == pool.mint_y {
+        if !seen_pool_keys.insert(pool.key) || pool.mint_x == pool.mint_y {
             continue;
         }
         let pair = if pool.mint_x < pool.mint_y {

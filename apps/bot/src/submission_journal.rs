@@ -411,6 +411,8 @@ impl SubmissionJournal {
     }
 
     fn persist_state(&self, state: &JournalState) -> Result<(), String> {
+        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
+        #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("create journal directory {}: {e}", parent.display()))?;
@@ -429,6 +431,8 @@ impl SubmissionJournal {
             .map_err(|e| format!("write/sync journal temp {}: {e}", temp.display()))?;
         fs::rename(&temp, &self.path)
             .map_err(|e| format!("replace journal {}: {e}", self.path.display()))?;
+        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
+        #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let dir = File::open(parent)
                 .map_err(|e| format!("open journal parent directory for sync: {e}"))?;

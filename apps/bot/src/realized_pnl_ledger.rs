@@ -84,6 +84,8 @@ impl RealizedPnlLedger {
         self.state.records.values().cloned().collect()
     }
     fn persist_state(&self, state: &State) -> Result<(), String> {
+        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
+        #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| format!("create PnL ledger directory: {e}"))?;
         }
@@ -100,6 +102,8 @@ impl RealizedPnlLedger {
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("sync PnL ledger: {e}"))?;
         fs::rename(&temp, &self.path).map_err(|e| format!("replace PnL ledger: {e}"))?;
+        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
+        #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let dir = File::open(parent)
                 .map_err(|e| format!("open PnL ledger parent directory for sync: {e}"))?;
