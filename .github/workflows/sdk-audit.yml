@@ -1,0 +1,60 @@
+name: SDK Currency Audit
+
+# Confirms that the SDK revisions the on-chain adapters build against are the
+# latest upstream ones (Meteora DLMM `commons`, Kamino `klend-interface`) and
+# reports crates.io / npm reference-SDK drift. Report-first: it only fails when
+# `--enforce` is set (manual dispatch) or a git pin is behind upstream HEAD.
+
+on:
+  schedule:
+    # Weekly, Monday 06:17 UTC — catches upstream SDK releases.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      enforce:
+        description: "Fail the run if a pinned git SDK is behind upstream HEAD"
+        type: boolean
+        required: false
+        default: false
+  pull_request:
+    paths:
+      - "**/Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/sdk-audit.yml"
+      - ".github/scripts/sdk_audit.mjs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: Audit DLMM / CLMM / CPMM SDK currency
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run SDK currency audit
+        env:
+          # `inputs.enforce` is only set for workflow_dispatch; empty -> false.
+          SDK_AUDIT_ENFORCE: ${{ inputs.enforce == true }}
+        run: |
+          node .github/scripts/sdk_audit.mjs --output sdk-audit-report.md
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-audit-report
+          path: sdk-audit-report.md
+          if-no-files-found: error
