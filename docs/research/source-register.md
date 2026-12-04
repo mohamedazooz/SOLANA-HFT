@@ -159,3 +159,24 @@ Implementation decisions:
 - Immediately after subscribing, reconcile every selected route once to close the initial quote-to-subscribe race. Later WebSocket updates mark affected routes dirty; the scanner refreshes a coherent route snapshot through one HTTP getMultipleAccounts call. The WebSocket event slot is never substituted for a route-wide snapshot slot.
 - After reconnect, re-evaluate every tracked route because subscriptions restore intent but do not replay missed account changes.
 - Never publish a positive net-profit result while priority fee, Jito tip, or fee denomination conversion is unknown. Report a modeled estimate separately and require transaction simulation before execution.
+
+
+## 2026-12-04 — dynamic-fee CLMM, multi-batch snapshots, persistent scanner and Devnet
+
+- Raydium CLMM on-chain implementation: DynamicFeeInfo validation, filter/decay reference update, volatility accumulator, tick-spacing-bounded swap walk, and dynamic fee-rate calculation: https://github.com/raydium-io/raydium-clmm
+- Raydium SDK V2 source for CLMM pool decoding and quote behavior: https://github.com/raydium-io/raydium-sdk-V2
+- Solana getMultipleAccounts RPC: maximum 100 accounts per call and response context slot: https://solana.com/docs/rpc/http/getmultipleaccounts
+- Solana simulateTransaction RPC: signature verification can be disabled for unsigned simulation and recent blockhash replacement is supported: https://solana.com/docs/rpc/http/simulatetransaction
+- Solana accountSubscribe WebSocket: per-account notifications and bank context: https://solana.com/docs/rpc/websocket/accountsubscribe
+- Solana Devnet cluster and public endpoints: https://solana.com/docs/references/clusters
+- Raydium official CLMM/CPMM deployments and SDKs: https://github.com/raydium-io/raydium-clmm and https://github.com/raydium-io/raydium-sdk-V2
+- Meteora official DLMM documentation and Rust integration: https://docs.meteora.ag/ and https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Kamino kLend program and reserve account definitions: https://github.com/Kamino-Finance/klend
+
+Implementation decisions:
+- Dynamic Raydium CLMM fees are recalculated at every tick-spacing boundary using the pool's volatility accumulator and Clock timestamp; a static surcharge approximation is not accepted.
+- Quote dependency closures over 100 accounts are split into concurrent getMultipleAccounts batches of at most 100 including Clock. All returned context slots must be exactly equal or the whole snapshot is retried/rejected.
+- WebSocket subscriptions are sharded across independent connections; the former global 400-account cap is removed. Provider-specific limits remain operational configuration, not a silently incomplete route result.
+- The scanner runs indefinitely with periodic inventory refresh and incremental route registration when SCAN_WATCH_SECONDS=0.
+- Devnet discovery uses filtered getProgramAccounts plus on-chain decode/owner checks. The Meteora Devnet Data API is not trusted as an inventory source until its rows pass on-chain validation.
+- Optional simulation builds an unsigned v1 flash-loan/two-swap message and calls simulateTransaction only. It never signs or submits a transaction; a funded Devnet payer and pre-existing loan/mid token accounts are required.

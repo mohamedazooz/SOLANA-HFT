@@ -1,12 +1,15 @@
 param(
     [int]$MeteoraPageSize = 1000,
     [int]$RaydiumPageSize = 200,
-    [int]$MaxPages = 200,
-    [int]$WatchSeconds = 3,
-    [int]$MaxExactRoutes = 8
+    [int]$MaxPages = 0,
+    [int]$WatchSeconds = 30,
+    [int]$MaxExactRoutes = 0
 )
 
 $ErrorActionPreference = 'Stop'
+if ($MeteoraPageSize -lt 1 -or $RaydiumPageSize -lt 1 -or $MaxPages -lt 0 -or $WatchSeconds -lt 0 -or $MaxExactRoutes -lt 0) {
+    throw 'Page sizes must be positive; MaxPages, WatchSeconds and MaxExactRoutes must be zero (unlimited) or positive.'
+}
 
 function Invoke-JsonWithRetry {
     param(
@@ -34,8 +37,8 @@ $reserves = [System.Collections.Generic.List[object]]::new()
 Write-Host 'Discovering Meteora DLMM pools...'
 $firstMeteora = Invoke-JsonWithRetry -Uri "https://dlmm.datapi.meteora.ag/pools?page=1&page_size=$MeteoraPageSize" -TimeoutSec 30
 $meteoraReportedPages = [Math]::Max(1, [int]$firstMeteora.pages)
-$meteoraPages = [Math]::Min($meteoraReportedPages, $MaxPages)
-if ($meteoraReportedPages -gt $MaxPages) {
+$meteoraPages = if ($MaxPages -gt 0) { [Math]::Min($meteoraReportedPages, $MaxPages) } else { $meteoraReportedPages }
+if ($MaxPages -gt 0 -and $meteoraReportedPages -gt $MaxPages) {
     Write-Warning "Meteora inventory truncated: API reports $meteoraReportedPages pages; MaxPages=$MaxPages"
 }
 for ($page = 1; $page -le $meteoraPages; $page++) {
@@ -59,7 +62,7 @@ for ($page = 1; $page -le $meteoraPages; $page++) {
 
 Write-Host 'Discovering Raydium CLMM/CPMM pools...'
 $raydiumHasNextPage = $false
-for ($page = 1; $page -le $MaxPages; $page++) {
+for ($page = 1; ; $page++) {
     Write-Host "Raydium page $page"
     $url = "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=default&sortType=desc&pageSize=$RaydiumPageSize&page=$page"
     $response = Invoke-JsonWithRetry -Uri $url -TimeoutSec 30
@@ -77,8 +80,9 @@ for ($page = 1; $page -le $MaxPages; $page++) {
     }
     $raydiumHasNextPage = [bool]$response.data.hasNextPage
     if (-not $raydiumHasNextPage) { break }
+    if ($MaxPages -gt 0 -and $page -ge $MaxPages) { break }
 }
-if ($raydiumHasNextPage) {
+if ($raydiumHasNextPage -and $MaxPages -gt 0) {
     Write-Warning "Raydium inventory truncated at MaxPages=$MaxPages; API reports more pages"
 }
 
@@ -130,5 +134,5 @@ $env:SCAN_WATCH_SECONDS = [string]$WatchSeconds
 $env:SCAN_MAX_EXACT_ROUTES = [string]$MaxExactRoutes
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'
-& cargo run -p bot --example scan_multi
+& cargo run --locked -p bot --bin scan_multi
 exit $LASTEXITCODE

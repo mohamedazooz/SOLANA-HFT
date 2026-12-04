@@ -82,6 +82,7 @@ pub struct ClmmPoolState {
     pub open_time: u64,
     /// `dynamic_fee_info != default` (pool has dynamic fee enabled).
     pub dynamic_fee_enabled: bool,
+    pub dynamic_fee_info: Option<ClmmDynamicFeeInfo>,
     /// `tick_array_bitmap`: 1024 bits of initialized tick-array starts.
     pub tick_array_bitmap: Bitmap1024,
 }
@@ -105,6 +106,109 @@ mod pool_layout {
     pub const DYNAMIC_FEE_INFO_LEN: usize = 80;
 }
 
+/// Raydium CLMM's packed 80-byte DynamicFeeInfo pool field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClmmDynamicFeeInfo {
+    pub filter_period: u16,
+    pub decay_period: u16,
+    pub reduction_factor: u16,
+    pub dynamic_fee_control: u32,
+    pub max_volatility_accumulator: u32,
+    pub tick_spacing_index_reference: i32,
+    pub volatility_reference: u32,
+    pub volatility_accumulator: u32,
+    pub last_update_timestamp: u64,
+}
+
+impl ClmmDynamicFeeInfo {
+    fn decode(data: &[u8]) -> ArbResult<Self> {
+        if data.len() < pool_layout::DYNAMIC_FEE_INFO_LEN {
+            return Err(ArbError::Decode(DecodeError::TooShort {
+                need: pool_layout::DYNAMIC_FEE_INFO_LEN,
+                got: data.len(),
+            }));
+        }
+        let u16_at = |o: usize| u16::from_le_bytes(data[o..o + 2].try_into().expect("2 bytes"));
+        let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().expect("4 bytes"));
+        let i32_at = |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().expect("4 bytes"));
+        let info = Self {
+            filter_period: u16_at(0),
+            decay_period: u16_at(2),
+            reduction_factor: u16_at(4),
+            dynamic_fee_control: u32_at(6),
+            max_volatility_accumulator: u32_at(10),
+            tick_spacing_index_reference: i32_at(14),
+            volatility_reference: u32_at(18),
+            volatility_accumulator: u32_at(22),
+            last_update_timestamp: u64::from_le_bytes(data[26..34].try_into().expect("8 bytes")),
+        };
+        if info.filter_period == 0
+            || info.decay_period <= info.filter_period
+            || info.reduction_factor == 0
+            || info.reduction_factor >= 10_000
+            || info.dynamic_fee_control == 0
+            || info.dynamic_fee_control >= 100_000
+        {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "dynamic_fee_info",
+                reason: "invalid Raydium dynamic-fee parameters".into(),
+            }));
+        }
+        Ok(info)
+    }
+
+    fn update_reference(&mut self, tick_spacing_index: i32, timestamp: i64) {
+        let now = u64::try_from(timestamp).unwrap_or(0);
+        let elapsed = now.saturating_sub(self.last_update_timestamp);
+        if elapsed < u64::from(self.filter_period) {
+            return;
+        }
+        self.tick_spacing_index_reference = tick_spacing_index;
+        if elapsed < u64::from(self.decay_period) {
+            self.volatility_reference = (u64::from(self.volatility_accumulator)
+                * u64::from(self.reduction_factor)
+                / 10_000) as u32;
+        } else {
+            self.volatility_reference = 0;
+        }
+        self.last_update_timestamp = now;
+    }
+
+    fn update_accumulator(&mut self, tick_spacing_index: i32) -> ArbResult<()> {
+        let delta = self
+            .tick_spacing_index_reference
+            .abs_diff(tick_spacing_index);
+        let accumulator = u64::from(self.volatility_reference)
+            .checked_add(u64::from(delta).checked_mul(10_000).ok_or_else(|| {
+                ArbError::Protocol("clmm: dynamic volatility multiplication overflow".into())
+            })?)
+            .ok_or_else(|| ArbError::Protocol("clmm: dynamic volatility overflow".into()))?;
+        self.volatility_accumulator =
+            accumulator.min(u64::from(self.max_volatility_accumulator)) as u32;
+        Ok(())
+    }
+
+    fn fee_rate(&self, tick_spacing: u16, base_fee_rate: u32) -> ArbResult<u32> {
+        let crossed = self
+            .volatility_accumulator
+            .checked_mul(u32::from(tick_spacing))
+            .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee input overflow".into()))?;
+        let squared = u128::from(crossed) * u128::from(crossed);
+        let denominator = 100_000u128 * 10_000u128 * 10_000u128;
+        let numerator = u128::from(self.dynamic_fee_control) * squared;
+        let surcharge = numerator
+            .checked_add(denominator - 1)
+            .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rounding overflow".into()))?
+            / denominator;
+        let surcharge = u32::try_from(surcharge.min(100_000)).unwrap_or(100_000);
+        Ok(base_fee_rate.saturating_add(surcharge).min(100_000))
+    }
+}
+
+fn tick_spacing_index_from_tick(tick: i32, spacing: u16) -> i32 {
+    tick.div_euclid(i32::from(spacing))
+}
+
 impl ClmmPoolState {
     pub fn decode(data: &[u8]) -> ArbResult<Self> {
         if data.len() < CLMM_POOL_STATE_LEN {
@@ -114,10 +218,35 @@ impl ClmmPoolState {
             }));
         }
         require_discriminator(data, CLMM_POOL_DISC)?;
-        let dynamic_fee_enabled = data[pool_layout::DYNAMIC_FEE_INFO
-            ..pool_layout::DYNAMIC_FEE_INFO + pool_layout::DYNAMIC_FEE_INFO_LEN]
-            .iter()
-            .any(|b| *b != 0);
+        let dynamic_fee_bytes = &data[pool_layout::DYNAMIC_FEE_INFO
+            ..pool_layout::DYNAMIC_FEE_INFO + pool_layout::DYNAMIC_FEE_INFO_LEN];
+        let dynamic_fee_enabled = dynamic_fee_bytes.iter().any(|b| *b != 0);
+        let dynamic_fee_info = if dynamic_fee_enabled {
+            Some(ClmmDynamicFeeInfo::decode(dynamic_fee_bytes)?)
+        } else {
+            None
+        };
+        let tick_spacing = u16::from_le_bytes(
+            data[pool_layout::TICK_SPACING..pool_layout::TICK_SPACING + 2]
+                .try_into()
+                .expect("2 bytes"),
+        );
+        if tick_spacing == 0 {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "tick_spacing",
+                reason: "must be non-zero".into(),
+            }));
+        }
+        if let Some(info) = dynamic_fee_info {
+            if u64::from(info.max_volatility_accumulator) * u64::from(tick_spacing)
+                > u64::from(u32::MAX)
+            {
+                return Err(ArbError::Decode(DecodeError::Malformed {
+                    field: "dynamic_fee_info",
+                    reason: "max volatility accumulator times tick spacing overflows u32".into(),
+                }));
+            }
+        }
         Ok(Self {
             amm_config: read_pubkey(data, pool_layout::AMM_CONFIG)?,
             token_mint_0: read_pubkey(data, pool_layout::TOKEN_MINT_0)?,
@@ -125,11 +254,7 @@ impl ClmmPoolState {
             token_vault_0: read_pubkey(data, pool_layout::TOKEN_VAULT_0)?,
             token_vault_1: read_pubkey(data, pool_layout::TOKEN_VAULT_1)?,
             observation_key: read_pubkey(data, pool_layout::OBSERVATION_KEY)?,
-            tick_spacing: u16::from_le_bytes(
-                data[pool_layout::TICK_SPACING..pool_layout::TICK_SPACING + 2]
-                    .try_into()
-                    .expect("2 bytes"),
-            ),
+            tick_spacing,
             liquidity: read_u128(data, pool_layout::LIQUIDITY)?,
             sqrt_price_x64: read_u128(data, pool_layout::SQRT_PRICE)?,
             tick_current: read_i32(data, pool_layout::TICK_CURRENT)?,
@@ -137,6 +262,7 @@ impl ClmmPoolState {
             fee_on: data[pool_layout::FEE_ON],
             open_time: read_u64(data, pool_layout::OPEN_TIME)?,
             dynamic_fee_enabled,
+            dynamic_fee_info,
             tick_array_bitmap: Bitmap1024::decode(data, pool_layout::TICK_ARRAY_BITMAP)?,
         })
     }
@@ -1392,6 +1518,8 @@ pub struct ClmmSwapContext<'a> {
     pub extension: Option<&'a ClmmBitmapExtension>,
     pub load_tick_array: &'a mut dyn FnMut(i32) -> ArbResult<ClmmTickArrayState>,
     pub max_tick_arrays: usize,
+    /// Snapshot Clock unix_timestamp; dynamic-fee reference updates are time-dependent.
+    pub unix_timestamp: i64,
     /// Depth-profiling mode: direction exhaustion and tick-array budget
     /// exhaustion end the walk and return the partial result instead of
     /// failing (the walk then measures absorbable depth with the accounts
@@ -1552,7 +1680,12 @@ fn next_tick_array_start(
         last_tick_array_start_index,
         zero_for_one,
     )
-    .map_err(ClmmWalkError::Fatal)
+    .map_err(|error| match error {
+        ArbError::Protocol(message) if message.contains("bitmap extension") => {
+            ClmmWalkError::MissingExtension
+        }
+        other => ClmmWalkError::Fatal(other),
+    })
 }
 
 fn first_tick_array(
@@ -1665,6 +1798,11 @@ pub fn clmm_swap_exact_base_input(
                         return Err(ClmmWalkError::Exhausted);
                     }
                     Err(ClmmWalkError::MissingExtension) if ctx.depth_mode => break 'walk,
+                    Err(ClmmWalkError::Fatal(ArbError::Protocol(message)))
+                        if ctx.depth_mode && message.contains("bitmap extension") =>
+                    {
+                        break 'walk
+                    }
                     Err(e) => return Err(e),
                 };
                 if tick_array_starts.len() >= ctx.max_tick_arrays {
@@ -1673,7 +1811,13 @@ pub fn clmm_swap_exact_base_input(
                     }
                     return Err(ClmmWalkError::ArrayBudgetExceeded);
                 }
-                tick_array = load_tick_array_checked(ctx, next_start)?;
+                tick_array = match load_tick_array_checked(ctx, next_start) {
+                    Ok(array) => array,
+                    Err(ClmmWalkError::Fatal(ArbError::Snapshot(
+                        arb_types::SnapshotRejection::Missing { .. },
+                    ))) if ctx.depth_mode => break 'walk,
+                    Err(error) => return Err(error),
+                };
                 tick_array_starts.push(next_start);
                 current_start = next_start;
                 tick_array
@@ -1712,78 +1856,165 @@ pub fn clmm_swap_exact_base_input(
             )));
         }
 
-        let step = compute_swap_step(
-            sqrt,
-            target,
-            liquidity,
-            remaining,
-            trade_fee_rate,
-            zero_for_one,
-            fee_on_input,
-        )?;
+        let mut dynamic_fee = pool.dynamic_fee_info;
+        let mut tick_spacing_index = tick_spacing_index_from_tick(tick, spacing);
+        if let Some(info) = dynamic_fee.as_mut() {
+            info.update_reference(tick_spacing_index, ctx.unix_timestamp);
+        }
 
-        let consumed = if fee_on_input {
-            step.amount_in
-                .checked_add(step.fee_amount)
+        // Raydium's dynamic-fee path may split one initialized-tick interval
+        // into multiple tick-spacing-bounded steps, recalculating fee each time.
+        loop {
+            let (fee_rate, bounded_price, bounded_tick, skipped_spacing) = if let Some(info) =
+                dynamic_fee.as_mut()
+            {
+                info.update_accumulator(tick_spacing_index)
+                    .map_err(ClmmWalkError::Fatal)?;
+                let fee_rate = info
+                    .fee_rate(spacing, trade_fee_rate)
+                    .map_err(ClmmWalkError::Fatal)?;
+                if liquidity == 0 || info.volatility_accumulator == info.max_volatility_accumulator
+                {
+                    (fee_rate, target, None, true)
+                } else {
+                    let spacing_i32 = i32::from(spacing);
+                    let raw_boundary = if zero_for_one {
+                        tick_spacing_index.saturating_mul(spacing_i32)
+                    } else {
+                        tick_spacing_index
+                            .saturating_add(1)
+                            .saturating_mul(spacing_i32)
+                    };
+                    let boundary_tick = raw_boundary.clamp(MIN_TICK, MAX_TICK);
+                    let boundary_sqrt =
+                        get_sqrt_price_at_tick(boundary_tick).map_err(ClmmWalkError::Fatal)?;
+                    if (zero_for_one && target > boundary_sqrt)
+                        || (!zero_for_one && target < boundary_sqrt)
+                    {
+                        (fee_rate, target, None, false)
+                    } else {
+                        (fee_rate, boundary_sqrt, Some(boundary_tick), false)
+                    }
+                }
+            } else {
+                (trade_fee_rate, target, None, true)
+            };
+
+            let previous_sqrt = sqrt;
+            let step = compute_swap_step(
+                sqrt,
+                bounded_price,
+                liquidity,
+                remaining,
+                fee_rate,
+                zero_for_one,
+                fee_on_input,
+            )?;
+
+            let consumed = if fee_on_input {
+                step.amount_in
+                    .checked_add(step.fee_amount)
+                    .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
+                        "clmm: step consumption overflow".into(),
+                    )))?
+            } else {
+                step.amount_in
+            };
+            remaining =
+                remaining
+                    .checked_sub(consumed)
+                    .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
+                        "clmm: step consumed more than remaining".into(),
+                    )))?;
+            calculated = calculated
+                .checked_add(step.amount_out)
                 .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                    "clmm: step consumption overflow".into(),
-                )))?
-        } else {
-            step.amount_in
-        };
-        remaining =
-            remaining
-                .checked_sub(consumed)
-                .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                    "clmm: step consumed more than remaining".into(),
+                    "clmm: output accumulation overflow".into(),
                 )))?;
-        calculated = calculated
-            .checked_add(step.amount_out)
-            .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                "clmm: output accumulation overflow".into(),
-            )))?;
-        split_fees(
-            step.fee_amount,
-            protocol_rate,
-            fund_rate,
-            liquidity,
-            &mut protocol_fee,
-            &mut fund_fee,
-            &mut lp_fee,
-        )
-        .map_err(ClmmWalkError::Fatal)?;
+            split_fees(
+                step.fee_amount,
+                protocol_rate,
+                fund_rate,
+                liquidity,
+                &mut protocol_fee,
+                &mut fund_fee,
+                &mut lp_fee,
+            )
+            .map_err(ClmmWalkError::Fatal)?;
 
-        if step.sqrt_price_next_x64 == sqrt_price_next_tick {
-            // Crossed the initialized tick.
-            if next_initialized_tick.has_limit_orders() {
+            if step.sqrt_price_next_x64 == sqrt_price_next_tick {
+                // Crossed the initialized tick. Limit-order ticks remain
+                // unsupported and are rejected conservatively.
+                if next_initialized_tick.has_limit_orders() {
+                    return Err(ClmmWalkError::Fatal(ArbError::Protocol(
+                        "clmm: tick with limit orders crossed".into(),
+                    )));
+                }
+                if next_initialized_tick.has_liquidity() {
+                    let mut net = next_initialized_tick.liquidity_net;
+                    if zero_for_one {
+                        net = net
+                            .checked_neg()
+                            .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
+                                "clmm: liquidity_net negation overflow".into(),
+                            )))?;
+                    }
+                    liquidity = add_delta(liquidity, net).map_err(ClmmWalkError::Fatal)?;
+                }
+                tick = if zero_for_one {
+                    tick_next - 1
+                } else {
+                    tick_next
+                };
+            } else if previous_sqrt != step.sqrt_price_next_x64 {
+                tick = if let Some(boundary) = bounded_tick {
+                    if step.sqrt_price_next_x64 == bounded_price {
+                        boundary
+                    } else {
+                        get_tick_at_sqrt_price(step.sqrt_price_next_x64)
+                            .map_err(ClmmWalkError::Fatal)?
+                    }
+                } else {
+                    get_tick_at_sqrt_price(step.sqrt_price_next_x64)
+                        .map_err(ClmmWalkError::Fatal)?
+                };
+            }
+            sqrt = step.sqrt_price_next_x64;
+
+            if let Some(info) = dynamic_fee.as_mut() {
+                if skipped_spacing {
+                    let tick_index = if sqrt == sqrt_price_next_tick {
+                        tick_next
+                    } else {
+                        tick
+                    };
+                    tick_spacing_index = tick_spacing_index_from_tick(tick_index, spacing);
+                    if !zero_for_one && tick_index % i32::from(spacing) == 0 {
+                        tick_spacing_index = tick_spacing_index.saturating_sub(1);
+                    }
+                    if info.volatility_accumulator != info.max_volatility_accumulator {
+                        info.update_accumulator(tick_spacing_index)
+                            .map_err(ClmmWalkError::Fatal)?;
+                    }
+                }
+                tick_spacing_index =
+                    tick_spacing_index.saturating_add(if zero_for_one { -1 } else { 1 });
+            }
+
+            if remaining == 0 || sqrt == target {
+                break;
+            }
+            if previous_sqrt == sqrt && bounded_tick.is_none() {
                 return Err(ClmmWalkError::Fatal(ArbError::Protocol(
-                    "clmm: tick with limit orders crossed".into(),
+                    "clmm: dynamic-fee walk made no price progress".into(),
                 )));
             }
-            if next_initialized_tick.has_liquidity() {
-                let mut net = next_initialized_tick.liquidity_net;
-                if zero_for_one {
-                    net = net
-                        .checked_neg()
-                        .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                            "clmm: liquidity_net negation overflow".into(),
-                        )))?;
-                }
-                liquidity = add_delta(liquidity, net).map_err(ClmmWalkError::Fatal)?;
+            steps += 1;
+            if steps > MAX_WALK_STEPS {
+                return Err(ClmmWalkError::Fatal(ArbError::Protocol(
+                    "clmm: dynamic-fee inner walk step bound exceeded".into(),
+                )));
             }
-            tick = if zero_for_one {
-                tick_next - 1
-            } else {
-                tick_next
-            };
-        } else if sqrt != step.sqrt_price_next_x64 {
-            tick =
-                get_tick_at_sqrt_price(step.sqrt_price_next_x64).map_err(ClmmWalkError::Fatal)?;
-        }
-        sqrt = step.sqrt_price_next_x64;
-
-        if remaining == 0 || sqrt == target {
-            break 'walk;
         }
     }
 
@@ -2229,6 +2460,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dynamic_fee_rate_is_quadratic_and_capped_like_raydium() {
+        let info = ClmmDynamicFeeInfo {
+            filter_period: 60,
+            decay_period: 3_600,
+            reduction_factor: 5_000,
+            dynamic_fee_control: 1_000,
+            max_volatility_accumulator: 100_000,
+            tick_spacing_index_reference: 0,
+            volatility_reference: 0,
+            volatility_accumulator: 10_000,
+            last_update_timestamp: 1_700_000_000,
+        };
+        assert_eq!(info.fee_rate(10, 10_000).unwrap(), 10_001);
+
+        let capped = ClmmDynamicFeeInfo {
+            volatility_accumulator: 100_000,
+            ..info
+        };
+        assert_eq!(capped.fee_rate(10, 120_000).unwrap(), 100_000);
+    }
+
+    #[test]
+    fn dynamic_fee_reference_obeys_filter_decay_and_reset_windows() {
+        let initial = ClmmDynamicFeeInfo {
+            filter_period: 60,
+            decay_period: 3_600,
+            reduction_factor: 5_000,
+            dynamic_fee_control: 1_000,
+            max_volatility_accumulator: 100_000,
+            tick_spacing_index_reference: 3,
+            volatility_reference: 20_000,
+            volatility_accumulator: 40_000,
+            last_update_timestamp: 1_700_000_000,
+        };
+
+        let mut filtered = initial;
+        filtered.update_reference(9, 1_700_000_059);
+        assert_eq!(filtered, initial);
+
+        let mut decayed = initial;
+        decayed.update_reference(9, 1_700_000_060);
+        assert_eq!(decayed.tick_spacing_index_reference, 9);
+        assert_eq!(decayed.volatility_reference, 20_000);
+        assert_eq!(decayed.last_update_timestamp, 1_700_000_060);
+
+        let mut reset = initial;
+        reset.update_reference(12, 1_700_003_600);
+        assert_eq!(reset.tick_spacing_index_reference, 12);
+        assert_eq!(reset.volatility_reference, 0);
+        assert_eq!(reset.last_update_timestamp, 1_700_003_600);
+    }
+
     // ------------------------------ full walk --------------------------------
 
     fn walk_pool(spacing: u16) -> ClmmPoolState {
@@ -2247,6 +2531,7 @@ mod tests {
             fee_on: FEE_ON_FROM_INPUT,
             open_time: 1,
             dynamic_fee_enabled: false,
+            dynamic_fee_info: None,
             tick_array_bitmap: Bitmap1024::from_limbs([0; 16]),
         }
     }
@@ -2332,6 +2617,7 @@ mod tests {
             extension: None,
             load_tick_array: &mut loader,
             max_tick_arrays: 8,
+            unix_timestamp: 1_700_000_000,
             depth_mode: false,
         };
 
@@ -2388,6 +2674,7 @@ mod tests {
             extension: None,
             load_tick_array: &mut loader,
             max_tick_arrays: 8,
+            unix_timestamp: 1_700_000_000,
             depth_mode: false,
         };
 
@@ -2443,6 +2730,7 @@ mod tests {
             extension: None,
             load_tick_array: &mut loader,
             max_tick_arrays: 8,
+            unix_timestamp: 1_700_000_000,
             depth_mode: false,
         };
         let err = clmm_swap_exact_base_input(
@@ -2491,6 +2779,7 @@ mod tests {
             extension: None,
             load_tick_array: &mut loader,
             max_tick_arrays: 2,
+            unix_timestamp: 1_700_000_000,
             depth_mode: true,
         };
         let outcome =
