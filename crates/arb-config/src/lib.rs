@@ -257,6 +257,9 @@ pub struct StrategyConfig {
     pub landing_ewma_alpha_bps: u16,
     /// Minimum observations before a measured landing probability is trusted.
     pub landing_min_samples: u32,
+    /// Conservative cold-start landing prior (basis points) used until the
+    /// fee-bucket/global EWMA has enough finalized observations.
+    pub landing_prior_bps: u16,
     /// Optional `host:port` Prometheus metrics endpoint. `None` disables it.
     pub metrics_bind: Option<String>,
     /// Candidate loops to evaluate each cycle.
@@ -276,6 +279,7 @@ impl Default for StrategyConfig {
             max_reconcile_slot_delta: 5,
             landing_ewma_alpha_bps: 2_000,
             landing_min_samples: 8,
+            landing_prior_bps: 2_500,
             metrics_bind: None,
             loops: Vec::new(),
         }
@@ -604,6 +608,15 @@ impl Config {
             }
             .into());
         }
+        if self.meteora.quote_bin_arrays_take == 0
+            || usize::from(self.meteora.quote_bin_arrays_take) > self.risk.max_bin_arrays_per_swap
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "meteora.quote_bin_arrays_take",
+                reason: "must be in 1..=risk.max_bin_arrays_per_swap".to_string(),
+            }
+            .into());
+        }
         if let Some(bps) = self.strategy.jito_tip_profit_bps {
             if bps > 10_000 {
                 return Err(ConfigError::InvalidValue {
@@ -638,6 +651,13 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 field: "strategy.landing_min_samples",
                 reason: "must be >= 1".to_string(),
+            }
+            .into());
+        }
+        if self.strategy.landing_prior_bps > 10_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.landing_prior_bps",
+                reason: "must be in 0..=10_000 bps".to_string(),
             }
             .into());
         }
@@ -870,6 +890,56 @@ mod tests {
         );
         assert_eq!(cfg.risk.min_net_profit_raw, 1000);
         assert_eq!(cfg.app_mode, AppMode::Shadow);
+    }
+
+    #[test]
+    fn meteora_quote_bin_array_count_is_bounded_by_risk_cap() {
+        let valid = Config {
+            meteora: MeteoraConfig {
+                quote_bin_arrays_take: 3,
+                ..MeteoraConfig::default()
+            },
+            risk: RiskConfig {
+                max_bin_arrays_per_swap: 4,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid = Config {
+            meteora: MeteoraConfig {
+                quote_bin_arrays_take: 5,
+                ..MeteoraConfig::default()
+            },
+            risk: RiskConfig {
+                max_bin_arrays_per_swap: 4,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn landing_prior_must_be_a_probability() {
+        let valid = Config {
+            strategy: StrategyConfig {
+                landing_prior_bps: 10_000,
+                ..StrategyConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(valid.validate().is_ok());
+
+        let invalid = Config {
+            strategy: StrategyConfig {
+                landing_prior_bps: 10_001,
+                ..StrategyConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
