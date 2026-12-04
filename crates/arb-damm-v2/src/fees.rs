@@ -45,16 +45,124 @@ pub const BASE_FEE_MODE_MARKET_CAP_LINEAR: u8 = 3;
 pub const BASE_FEE_MODE_MARKET_CAP_EXPONENTIAL: u8 = 4;
 
 /// Dynamic-fee (`DynamicFeeStruct`) fields the fee numerator depends on.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DynamicFeeParams {
     /// `initialized != 0`: dynamic fee is active for this pool.
     pub initialized: bool,
     pub max_volatility_accumulator: u32,
     pub variable_fee_control: u32,
     pub bin_step: u16,
-    /// Stored (post-decay) volatility accumulator; the swap path charges the
-    /// fee from this stored value before any post-swap reference update.
+    pub filter_period: u16,
+    pub decay_period: u16,
+    pub reduction_factor: u16,
+    pub last_update_timestamp: u64,
+    /// Q64.64 representation of `bin_step / 10_000`.
+    pub bin_step_u128: u128,
+    pub sqrt_price_reference: u128,
+    /// Stored accumulator used by the current swap's fee calculation.
     pub volatility_accumulator: u128,
+    /// Decayed accumulator used to build the next post-swap accumulator.
+    pub volatility_reference: u128,
+}
+
+impl DynamicFeeParams {
+    /// Mirrors Meteora's pre-swap reference update. This intentionally does
+    /// not change `volatility_accumulator`: the current swap is priced from
+    /// the stored accumulator, and the new accumulator is written post-swap.
+    pub fn update_pre_swap(
+        &mut self,
+        current_sqrt_price: u128,
+        current_timestamp: u64,
+    ) -> ArbResult<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let elapsed = current_timestamp.saturating_sub(self.last_update_timestamp);
+        if elapsed >= u64::from(self.filter_period) {
+            self.sqrt_price_reference = current_sqrt_price;
+            self.volatility_reference = if elapsed < u64::from(self.decay_period) {
+                arb_math::mul_div_floor(
+                    self.volatility_accumulator,
+                    u128::from(self.reduction_factor),
+                    MAX_BASIS_POINT,
+                )?
+            } else {
+                0
+            };
+        }
+        Ok(())
+    }
+
+    /// Mirrors Meteora's post-swap volatility accumulator update.
+    pub fn update_post_swap(
+        &mut self,
+        old_sqrt_price: u128,
+        new_sqrt_price: u128,
+        current_timestamp: u64,
+    ) -> ArbResult<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        self.update_volatility_accumulator(new_sqrt_price)?;
+        if self.delta_bin_id(old_sqrt_price, new_sqrt_price)? > 0 {
+            self.last_update_timestamp = current_timestamp;
+        }
+        Ok(())
+    }
+
+    /// Rebuilds the accumulator from the stored decayed reference and the
+    /// current square-root price, capped exactly like the on-chain program.
+    pub fn update_volatility_accumulator(&mut self, sqrt_price: u128) -> ArbResult<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let delta = self.delta_bin_id(sqrt_price, self.sqrt_price_reference)?;
+        let volatility = delta
+            .checked_mul(MAX_BASIS_POINT)
+            .ok_or(MathError::MulOverflow)
+            .map_err(math_err)?;
+        let next = self
+            .volatility_reference
+            .checked_add(volatility)
+            .ok_or(MathError::AddOverflow)
+            .map_err(math_err)?;
+        self.volatility_accumulator = next.min(u128::from(self.max_volatility_accumulator));
+        Ok(())
+    }
+
+    fn delta_bin_id(&self, sqrt_price_a: u128, sqrt_price_b: u128) -> ArbResult<u128> {
+        if self.bin_step_u128 == 0 {
+            return Err(protocol_err("dynamic fee bin_step_u128 is zero".into()));
+        }
+        let (upper, lower) = if sqrt_price_a >= sqrt_price_b {
+            (sqrt_price_a, sqrt_price_b)
+        } else {
+            (sqrt_price_b, sqrt_price_a)
+        };
+        if lower == 0 {
+            return Err(protocol_err(
+                "dynamic fee sqrt price reference is zero".into(),
+            ));
+        }
+        let ratio = mul_u128(upper, ONE_Q64)
+            .div_rem(U256::from_u128(lower))
+            .ok_or(MathError::DivByZero)
+            .map_err(math_err)?
+            .0
+            .to_u128_checked()
+            .ok_or_else(|| protocol_err("dynamic fee price ratio exceeds u128".into()))?;
+        let delta = ratio
+            .checked_sub(ONE_Q64)
+            .ok_or(MathError::SubUnderflow)
+            .map_err(math_err)?;
+        delta
+            .checked_div(self.bin_step_u128)
+            .ok_or(MathError::DivByZero)
+            .map_err(math_err)?
+            .checked_mul(2)
+            .ok_or(MathError::MulOverflow)
+            .map_err(math_err)
+    }
 }
 
 /// Everything the total trading-fee numerator needs, decoded from the pool.
@@ -260,12 +368,59 @@ fn fee_linear(cliff: u64, reduction_factor: u64, period: u16) -> ArbResult<u64> 
         .map_err(math_err)
 }
 
-/// Q64.64 multiply of two values below `2^64` (products cannot overflow).
+/// Q64.64 multiply with checked 256-bit intermediate semantics.
 fn q64_mul(a: u128, b: u128) -> ArbResult<u128> {
     a.checked_mul(b)
         .ok_or(MathError::MulOverflow)
         .map_err(math_err)
         .map(|p| p >> 64)
+}
+
+/// Meteora's Q64.64 binary exponentiation. The reciprocal branch mirrors the
+/// upstream implementation and the zero-result guard preserves its fail-closed
+/// behavior for powers that underflow the Q64.64 representation.
+fn q64_pow(base: u128, exponent: u32) -> ArbResult<u128> {
+    const MAX_EXPONENTIAL: u32 = 0x80000;
+    if exponent >= MAX_EXPONENTIAL {
+        return Err(protocol_err(
+            "exponential fee period exceeds Meteora limit".into(),
+        ));
+    }
+
+    let mut invert = false;
+    let mut squared_base = base;
+    let mut result = ONE_Q64;
+    if squared_base >= result {
+        squared_base = u128::MAX
+            .checked_div(squared_base)
+            .ok_or(MathError::DivByZero)
+            .map_err(math_err)?;
+        invert = !invert;
+    }
+
+    let mut remaining = exponent;
+    while remaining > 0 {
+        if remaining & 1 == 1 {
+            result = q64_mul(result, squared_base)?;
+        }
+        remaining >>= 1;
+        if remaining > 0 {
+            squared_base = q64_mul(squared_base, squared_base)?;
+        }
+    }
+
+    if result == 0 {
+        return Err(protocol_err(
+            "exponential fee power underflowed Q64.64".into(),
+        ));
+    }
+    if invert {
+        result = u128::MAX
+            .checked_div(result)
+            .ok_or(MathError::DivByZero)
+            .map_err(math_err)?;
+    }
+    Ok(result)
 }
 
 /// `get_fee_in_period`: `cliff * (1 - reduction_factor / 10_000)^period` in
@@ -283,19 +438,8 @@ pub fn fee_in_period(cliff: u64, reduction_factor: u64, passed_period: u16) -> A
         .checked_sub(bps)
         .ok_or(MathError::SubUnderflow)
         .map_err(math_err)?;
-    let mut acc = ONE_Q64;
-    let mut base_power = base;
-    let mut exponent = u32::from(passed_period);
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            acc = q64_mul(acc, base_power)?;
-        }
-        exponent >>= 1;
-        if exponent > 0 {
-            base_power = q64_mul(base_power, base_power)?;
-        }
-    }
-    let fee = q64_mul(acc, u128::from(cliff))?;
+    let power = q64_pow(base, u32::from(passed_period))?;
+    let fee = q64_mul(power, u128::from(cliff))?;
     u64::try_from(fee).map_err(|_| protocol_err("exponential fee numerator exceeds u64".into()))
 }
 
@@ -360,13 +504,7 @@ mod tests {
             reduction_factor,
             protocol_fee_percent: 0,
             compounding_fee_bps: 0,
-            dynamic: DynamicFeeParams {
-                initialized: false,
-                max_volatility_accumulator: 0,
-                variable_fee_control: 0,
-                bin_step: 0,
-                volatility_accumulator: 0,
-            },
+            dynamic: DynamicFeeParams::default(),
             init_sqrt_price: 0,
             activation_point: 1_700_000_000,
             fee_version: 0,
@@ -410,6 +548,14 @@ mod tests {
         assert_eq!(p.base_fee_numerator(1_700_000_100, 0).expect("ok"), 500_000);
         assert_eq!(p.base_fee_numerator(1_700_000_200, 0).expect("ok"), 250_000);
         assert_eq!(p.base_fee_numerator(1_700_000_300, 0).expect("ok"), 125_000);
+    }
+
+    #[test]
+    fn exponential_fee_fails_closed_when_q64_power_underflows() {
+        assert_eq!(fee_in_period(400_000, 5_000, 1).expect("ok"), 200_000);
+        // Meteora's Q64.64 pow rejects a zero result instead of returning a
+        // zero fee after the fixed-point power has underflowed.
+        assert!(fee_in_period(400_000, 10_000, 1).is_err());
     }
 
     #[test]
@@ -466,12 +612,82 @@ mod tests {
             variable_fee_control: 2_500,
             bin_step: 1,
             volatility_accumulator: 200_000,
+            ..DynamicFeeParams::default()
         };
         // v = 100e12 -> (100e12 + 99.999999999e9) / 100e9 = 1000 (exact ceiling)
         assert_eq!(p.variable_fee().expect("ok"), 1_000);
         // one step above exact -> ceiling bumps to 1001
         p.dynamic.variable_fee_control = 2_501;
         assert_eq!(p.variable_fee().expect("ok"), 1_001);
+    }
+
+    #[test]
+    fn dynamic_fee_pre_and_post_swap_reference_cycle_matches_meteora() {
+        const Q64: u128 = 1u128 << 64;
+        let mut dynamic = DynamicFeeParams {
+            initialized: true,
+            max_volatility_accumulator: 60_000,
+            variable_fee_control: 2_500,
+            bin_step: 100,
+            filter_period: 10,
+            decay_period: 60,
+            reduction_factor: 5_000,
+            last_update_timestamp: 1_000,
+            bin_step_u128: Q64 / 100,
+            sqrt_price_reference: Q64,
+            volatility_accumulator: 100_000,
+            volatility_reference: 80_000,
+        };
+        let mut fees = linear_params(BASE_FEE_MODE_TIME_LINEAR, 400_000, 0, 0, 0);
+        fees.dynamic = dynamic.clone();
+        let current_swap_fee = fees.total_trading_fee_numerator(1_000, Q64).expect("fee");
+
+        // Pre-swap reference update: decay the reference, but keep the
+        // currently stored accumulator and therefore this swap's fee.
+        dynamic
+            .update_pre_swap(Q64, 1_015)
+            .expect("pre-swap update");
+        assert_eq!(dynamic.sqrt_price_reference, Q64);
+        assert_eq!(dynamic.volatility_reference, 50_000);
+        assert_eq!(dynamic.volatility_accumulator, 100_000);
+        fees.dynamic = dynamic.clone();
+        assert_eq!(
+            fees.total_trading_fee_numerator(1_000, Q64).expect("fee"),
+            current_swap_fee,
+            "updating the reference must not change the current swap fee"
+        );
+
+        // A 2% sqrt-price move is four half-bin steps at a 1% bin step.
+        // The next accumulator is reference + 4 * 10_000, capped at 60_000.
+        let next_sqrt_price = Q64 * 102 / 100;
+        dynamic
+            .update_post_swap(Q64, next_sqrt_price, 1_020)
+            .expect("post-swap update");
+        assert_eq!(dynamic.volatility_accumulator, 60_000);
+        assert_eq!(dynamic.last_update_timestamp, 1_020);
+    }
+
+    #[test]
+    fn dynamic_fee_reference_fully_decays_after_decay_period() {
+        const Q64: u128 = 1u128 << 64;
+        let mut dynamic = DynamicFeeParams {
+            initialized: true,
+            filter_period: 10,
+            decay_period: 60,
+            last_update_timestamp: 1_000,
+            sqrt_price_reference: Q64,
+            volatility_accumulator: 100_000,
+            volatility_reference: 80_000,
+            ..DynamicFeeParams::default()
+        };
+        dynamic
+            .update_pre_swap(Q64 * 101 / 100, 1_061)
+            .expect("pre-swap update");
+        assert_eq!(dynamic.sqrt_price_reference, Q64 * 101 / 100);
+        assert_eq!(dynamic.volatility_reference, 0);
+        // The fee accumulator remains the on-chain stored value until the
+        // post-swap phase writes its replacement.
+        assert_eq!(dynamic.volatility_accumulator, 100_000);
     }
 
     #[test]
@@ -483,6 +699,7 @@ mod tests {
             variable_fee_control: 2,
             bin_step: 1,
             volatility_accumulator: 1_000_000_000,
+            ..DynamicFeeParams::default()
         };
         // dynamic = (1e9^2 * 2 + 99999999999) / 100e9 = 20e6
         // => base 490M + 20M = 510M > the 500M v0 cap

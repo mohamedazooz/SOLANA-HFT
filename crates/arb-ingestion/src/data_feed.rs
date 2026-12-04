@@ -574,22 +574,6 @@ fn redact_url(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
-#[cfg(test)]
-mod url_redaction_tests {
-    use super::{provider_name, redact_url};
-
-    #[test]
-    fn websocket_logs_keep_only_the_host() {
-        let url = "wss://user:password@stream.example/v2/path-secret?api-key=query-secret#fragment-secret";
-        let redacted = redact_url(url);
-        assert_eq!(redacted, "wss://stream.example");
-        assert!(!redacted.contains("password"));
-        assert!(!redacted.contains("path-secret"));
-        assert!(!redacted.contains("query-secret"));
-        assert_eq!(provider_name(url), "ws:stream.example");
-    }
-}
-
 fn send_control_event(event_tx: &Sender<ArbResult<FeedEvent>>, event: FeedEvent) -> bool {
     // Connection state transitions must never be silently dropped when the
     // bounded account-update queue is busy. Backpressure here is intentional:
@@ -608,4 +592,20 @@ fn send_control_event(event_tx: &Sender<ArbResult<FeedEvent>>, event: FeedEvent)
 
 fn transport_error(message: impl Into<String>) -> ArbError {
     ArbError::Provider(ProviderError::Transport(message.into()))
+}
+
+#[cfg(test)]
+mod url_redaction_tests {
+    use super::{provider_name, redact_url};
+
+    #[test]
+    fn websocket_logs_keep_only_the_host() {
+        let url = "wss://user:password@stream.example/v2/path-secret?api-key=query-secret#fragment-secret";
+        let redacted = redact_url(url);
+        assert_eq!(redacted, "wss://stream.example");
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("path-secret"));
+        assert!(!redacted.contains("query-secret"));
+        assert_eq!(provider_name(url), "ws:stream.example");
+    }
 }

@@ -419,6 +419,25 @@ impl DexAdapter for RaydiumClmmAdapter {
             ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
         })?;
 
+        let protocol_fee = outcome
+            .protocol_fee
+            .checked_add(outcome.fund_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?;
+        let lp_fee = outcome
+            .trade_fee
+            .checked_sub(protocol_fee)
+            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee exceeds trade fee".into()))?;
+        let (input_mint, output_mint) = if zero_for_one {
+            (loaded.pool.token_mint_0, loaded.pool.token_mint_1)
+        } else {
+            (loaded.pool.token_mint_1, loaded.pool.token_mint_0)
+        };
+        let fee_mint = if loaded.pool.is_fee_on_input(zero_for_one) {
+            input_mint
+        } else {
+            output_mint
+        };
+
         let mut required_accounts = digest_keys(pool, &loaded.pool);
         if let Some((ext_key, _)) = &ext {
             required_accounts.push(*ext_key);
@@ -431,29 +450,17 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // `trade_fee` is the total fee (lp + protocol + fund). Report the LP
-        // portion as `fee` and the protocol+fund portion as `protocol_fee` so
-        // the fee ledger records each unit of value exactly once (matching the
-        // DAMM v2 adapter, where `fee` is the LP share). The swapper's realized
-        // output already reflects the full fee; net PnL is computed from actual
-        // balance deltas, so this split is telemetry-only and must not
-        // double-count.
-        let protocol_fee = outcome
-            .protocol_fee
-            .checked_add(outcome.fund_fee)
-            .ok_or_else(|| ArbError::Protocol("clmm: protocol fee overflow".into()))?;
-        let lp_fee = outcome
-            .trade_fee
-            .checked_sub(protocol_fee)
-            .ok_or_else(|| ArbError::Protocol("clmm: lp fee underflow".into()))?;
-
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
             fee: lp_fee,
+            fee_mint,
             protocol_fee,
             creator_fee: 0,
+            creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
+            input_transfer_fee: in_transfer_fee,
+            output_transfer_fee: out_transfer_fee,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: array_keys,

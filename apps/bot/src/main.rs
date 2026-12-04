@@ -119,7 +119,60 @@ struct Bot {
     cycles_since_reconcile: u64,
 }
 
+/// Loads the ignored local .env file before config resolution. Existing
+/// process environment variables always win over file values.
+fn load_dotenv_file() -> std::io::Result<()> {
+    let raw = match std::fs::read_to_string(".env") {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+
+    for (index, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let (key, raw_value) = line.split_once('=').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(".env line {} is missing '='", index + 1),
+            )
+        })?;
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(".env line {} has an empty key", index + 1),
+            ));
+        }
+        if std::env::var_os(key).is_some() {
+            continue;
+        }
+
+        let value = raw_value.trim();
+        let value = if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value[1..value.len() - 1].to_string()
+        } else {
+            value
+                .split_once(" #")
+                .map(|(value, _)| value.trim_end().to_string())
+                .unwrap_or_else(|| value.to_string())
+        };
+        std::env::set_var(key, value);
+    }
+    Ok(())
+}
+
 fn main() {
+    if let Err(err) = load_dotenv_file() {
+        eprintln!("failed to load local .env: {err}");
+        std::process::exit(2);
+    }
     let args = Args::parse();
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -206,7 +259,6 @@ fn run(args: &Args) -> ArbResult<i32> {
     };
     let metrics = Arc::new(Metrics::new());
     let risk_ledger = Arc::new(RiskLedger::new(now_ms()));
-
 
     let mut ws_endpoints: Vec<String> = config.ws_url.clone().into_iter().collect();
     ws_endpoints.extend(config.ws_fallback_urls.iter().cloned());

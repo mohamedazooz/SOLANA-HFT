@@ -429,7 +429,13 @@ impl Config {
             "SOLANA_RPC_PRIMARY",
             "SOLANA_RPC_URL",
             "ALCHEMY_RPC_URL",
+            "ALCHEMY_SOLANA_RPC_1",
             "HELIUS_RPC_URL",
+            "HELIUS_RPC_URL_1",
+            "SOLAMI_RPC_2",
+            "SHYFT_RPC_URL",
+            "NODIT_SOLANA_RPC_URL",
+            "SOLANA_PUBLICNODE_RPC",
         ] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
@@ -457,6 +463,23 @@ impl Config {
                 }
             }
         }
+        // Provider-specific keys from the local key-filter inventory. Only
+        // HTTP JSON-RPC endpoints belong here; non-RPC feeds are excluded.
+        for key in [
+            "SOLAMI_RPC_2",
+            "ALCHEMY_SOLANA_RPC_1",
+            "HELIUS_RPC_URL_1",
+            "HELIUS_RPC_URL_2",
+            "SHYFT_RPC_URL",
+            "NODIT_SOLANA_RPC_URL",
+            "SOLANA_PUBLICNODE_RPC",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                if !value.trim().is_empty() {
+                    rpc_fallbacks.push(value.trim().to_string());
+                }
+            }
+        }
         let primary_rpc = self.rpc_http_url.clone();
         let mut seen_rpc = HashSet::new();
         self.rpc_http_fallback_urls = rpc_fallbacks
@@ -468,6 +491,9 @@ impl Config {
             "WS_URL",
             "SOLANA_WS_PRIMARY",
             "HELIUS_WS_URL",
+            "HELIUS_WS_URL_1",
+            "SOLANA_MAINNET_PUBLIC_WS",
+            "SOLANA_PUBLICNODE_WS",
             "ALCHEMY_WS_URL",
         ] {
             if let Ok(value) = std::env::var(key) {
@@ -504,7 +530,17 @@ impl Config {
                 }
             }
         }
-        for key in ["HELIUS_WS_URL", "ALCHEMY_WS_URL"] {
+        // Only known JSON-RPC PubSub endpoints are eligible WS failovers.
+        // Shyft/Alchemy custom sockets and PumpPortal event feeds are not
+        // interchangeable with Solana accountSubscribe/slotSubscribe.
+        for key in [
+            "HELIUS_WS_URL",
+            "HELIUS_WS_URL_1",
+            "HELIUS_WS_URL_2",
+            "SOLANA_MAINNET_PUBLIC_WS",
+            "SOLANA_PUBLICNODE_WS",
+            "ALCHEMY_WS_URL",
+        ] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
                     ws_fallbacks.push(value.trim().to_string());
@@ -535,8 +571,19 @@ impl Config {
             self.enable_live_submit = v == "true";
         }
         if let Ok(v) = std::env::var("KEYPAIR_PATH") {
-            if !v.is_empty() {
-                self.keypair_path = Some(v);
+            if !v.trim().is_empty() {
+                self.keypair_path = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("WALLET_PUBKEY") {
+            if !v.trim().is_empty() {
+                self.wallet_pubkey =
+                    Some(
+                        Pubkey::from_str(v.trim()).map_err(|err| ConfigError::InvalidValue {
+                            field: "WALLET_PUBKEY",
+                            reason: format!("invalid public key: {err}"),
+                        })?,
+                    );
             }
         }
         if let Ok(v) = std::env::var("JITO_BLOCK_ENGINE_URL") {

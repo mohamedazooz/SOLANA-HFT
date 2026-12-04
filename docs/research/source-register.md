@@ -37,6 +37,30 @@ Revalidate current revisions before implementation.
 - CLMM math and tick model: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
 - Concentrated-liquidity derivations: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/clmm-math.mdx
 
+## Raydium fee-accounting references (official documentation source)
+- Cross-product fee comparison (AMM v4 vs CPMM vs CLMM vs Stable AMM; denominators and splits): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/fee-comparison.mdx
+- CPMM fee model (trade fee, protocol/fund sub-shares, independent creator fee, input/output-side modes): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/fees.mdx
+- CPMM program instructions and account semantics: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/instructions.mdx
+- CLMM per-step fee math (trade fee split into protocol, fund and LP portions): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Stable AMM fee model (0.02% gross fee; 12% protocol / 88% LP; no fund or creator fee): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/stable/fees.mdx
+- Constant-product invariant and CPMM fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
+- Program addresses (distinguish CLMM program prefix from a separate AMM product): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/program-addresses.mdx
+- CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
+
+## Meteora quote and fee-accounting references
+- DLMM Rust integration (exact-in quote fields, protocol fee, bin arrays, Token-2022): https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- DLMM program events (fee-on-input flags and fee component reconciliation): https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/program/events.mdx
+- DAMM v2 Rust integration (`SwapResult2`, claiming/compounding/protocol/referral fee fields): https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/rust-integration/library.mdx
+- DAMM v2 swap events (authoritative executed amounts and included/excluded transfer-fee fields): https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/program/events.mdx
+- DAMM v2 fee and SDK behavior changes: https://github.com/MeteoraAg/docs/blob/main/developer-guides/damm-v2/changelog.mdx
+
+## Fee-accounting implementation rules
+- `ProtocolQuote::amount_out` is the net output actually received by the swapper; fees already reflected in that amount must not be deducted again from profit.
+- `ProtocolQuote::fee` and `protocol_fee` are disjoint shares of the trading-fee total; `protocol_fee` is not additive to the gross trade fee. Creator fees are a separate CPMM fee bucket and can be charged on input or output.
+- Token-2022 transfer fees are separate from protocol trading fees and must be recorded in their actual input/output mint. For each adapter, verify whether its quote API already returns output after transfer fees before deriving ledger amounts.
+- DAMM v2 quote results distinguish claiming, compounding, protocol and optional referral fees. This adapter aggregates claiming + compounding into `ProtocolQuote::fee` (the non-protocol share), stores protocol separately, and does not currently request a referral account; referral-bearing quotes remain unsupported and must not be treated as fully modelled.
+- Stable AMM is a separate Raydium product; `CAMMC...` is the CLMM program-address prefix, not a separate `CAMM` product/adapter.
+
 ## Solana JSON-RPC WebSocket
 - WebSocket PubSub protocol, request/notification format and subscription methods: https://solana.com/docs/rpc/websocket
 - accountSubscribe parameters, base64 encoding and context-slot notification structure: https://solana.com/docs/rpc/websocket/accountsubscribe
@@ -104,3 +128,34 @@ Jito `bundle_id` is receipt/correlation metadata, not proof of landing.
 - Official TypeScript SDK reference: directional `getBinArrayForSwap`, exact-in quote, and `binArraysPubkey` transaction-builder requirements: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/typescript-sdk/reference.mdx
 
 Phase F implementation policy: preserve the pinned Rust `commons` revision for quote/PDA/bitmap semantics; use four arrays as the default bounded directional selection count; derive actual capacity from initialized bitmap state and exact quote parity, never from a fixed count alone.
+
+## 2026-12-04 — current SDK and economics references
+
+- Solana official Rust SDK catalog: https://solana.com/developers/docs/clients/official/rust
+- Solana transaction versions and size: https://solana.com/developers/docs/core/transactions
+- Solana fee structure and v1 priority-fee semantics: https://solana.com/developers/docs/core/fees/fee-structure
+- Meteora official DLMM Rust integration: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Orca Rust SDK 8.0.0 manifest and Solana 3.x dependency: https://docs.rs/crate/orca_whirlpools/8.0.0/source/Cargo.toml.orig
+- Orca low-level client 8.0.0 manifest: https://docs.rs/crate/orca_whirlpools_client/8.0.0/source/Cargo.toml.orig
+- Raydium official repositories: https://github.com/raydium-io
+- Jito bundles: https://docs.jito.wtf/bundles/
+- Jito low-latency send, minimum tip, and tip floor: https://docs.jito.wtf/lowlatencytxnsend/
+
+## Raydium AMM v4
+- Legacy AMM v4 program repository: https://github.com/raydium-io/raydium-amm
+
+## 2026-12-04 ? multi-DEX discovery and event-driven quote refresh
+
+- Solana getMultipleAccounts: one response carries a shared context slot; request limit is 100 accounts. Use one call per exact route snapshot and reject oversized account closures instead of combining independent calls: https://solana.com/docs/rpc/http/getmultipleaccounts
+- Solana accountSubscribe: notifications include the bank context slot. Notifications are per-account updates, not an atomic multi-account snapshot: https://solana.com/docs/rpc/websocket/accountsubscribe
+- Meteora DLMM Rust integration: discover direction-specific bin arrays, decode bitmap extensions, and quote exact-in against pool/bin/mint/Clock state including Token-2022 fees: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
+- Jito bundle semantics: up to five sequential transactions, atomic all-or-none landing, simulation before auction, and bid competitiveness based on fees/tips: https://docs.jito.wtf/bundles/
+- Open-source Solana indexer pattern: reconnect with backoff, resubscribe, then reconcile missed state/history rather than assuming PubSub replays updates: https://github.com/tributary-so/soltrace
+- Open-source arbitrage architecture reference: account-cache-driven local quote evaluation, route fan-out, and fresh pre-execution quote checks: https://github.com/sanyo4ever/solana-arb-bot. This is an architecture reference only; its Yellowstone gRPC path is not adopted because this project requires WebSocket-only ingestion.
+- General WebSocket multiplexing/reconnect reference: bounded event handling, connection health and subscription restoration: https://github.com/foonetic/solana-multiplexer
+
+Implementation decisions:
+- REST protocol APIs are discovery indexes only. Pool/reserve candidates must be decoded from on-chain snapshots and checked against the configured program owner, mints, vault/token programs, pool status, and flash-loan state before quote use.
+- Immediately after subscribing, reconcile every selected route once to close the initial quote-to-subscribe race. Later WebSocket updates mark affected routes dirty; the scanner refreshes a coherent route snapshot through one HTTP getMultipleAccounts call. The WebSocket event slot is never substituted for a route-wide snapshot slot.
+- After reconnect, re-evaluate every tracked route because subscriptions restore intent but do not replay missed account changes.
+- Never publish a positive net-profit result while priority fee, Jito tip, or fee denomination conversion is unknown. Report a modeled estimate separately and require transaction simulation before execution.

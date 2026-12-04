@@ -209,7 +209,9 @@ impl SnapshotView {
     }
 }
 
-/// Cost components that must all be counted exactly once (docs/04).
+/// Fee/cost categories recorded for reconciliation (docs/04).
+/// Some entries describe fees already embedded in a protocol quote's net
+/// output; only independent external costs may be subtracted from profit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FeeComponent {
     KaminoPrincipal,
@@ -220,9 +222,10 @@ pub enum FeeComponent {
     JitoTipLamports,
     DexFee,
     DexProtocolFee,
-    /// Pool creator fee (Raydium CPMM); denomination depends on the pool's
-    /// creator-fee-on-input/output setting and is carried by the entry's mint.
+    /// Pool creator fee, denominated in the actual creator-fee mint.
     DexCreatorFee,
+    /// Token-2022 transfer fee withheld on an input or output transfer.
+    TokenTransferFee,
     Other,
 }
 
@@ -260,7 +263,9 @@ impl FeeLedger {
     }
 
     pub fn add(&mut self, component: FeeComponent, raw: u64, mint: Pubkey) {
-        self.entries.push(FeeEntry::new(component, raw, mint));
+        if raw > 0 {
+            self.entries.push(FeeEntry::new(component, raw, mint));
+        }
     }
 
     pub fn entries(&self) -> &[FeeEntry] {
