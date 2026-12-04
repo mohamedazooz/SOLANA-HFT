@@ -5,7 +5,7 @@
 //! account updates dirty only affected routes; exact quotes are refreshed from
 //! a coherent single-context HTTP snapshot. This tool never submits transactions.
 
-use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
+use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter};
@@ -448,14 +448,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         for event in events {
             match event {
-                FeedEvent::Account(update) => {
-                    ws_notifications += 1;
-                    ws_head_slot = ws_head_slot.max(update.slot);
-                    if pool_keys.contains(&update.pubkey) {
-                        pool_slots.insert(update.pubkey, update.slot);
-                    }
-                    if let Some(routes) = account_routes.get(&update.pubkey) {
-                        dirty_routes.extend(routes.iter().copied());
+                FeedEvent::Account(update) => mark_account_update(
+                    update,
+                    &pool_keys,
+                    &account_routes,
+                    &mut ws_notifications,
+                    &mut ws_head_slot,
+                    &mut pool_slots,
+                    &mut dirty_routes,
+                ),
+                FeedEvent::AccountBatch(updates) => {
+                    for update in updates {
+                        mark_account_update(
+                            update,
+                            &pool_keys,
+                            &account_routes,
+                            &mut ws_notifications,
+                            &mut ws_head_slot,
+                            &mut pool_slots,
+                            &mut dirty_routes,
+                        );
                     }
                 }
                 FeedEvent::Slot { slot } => ws_head_slot = ws_head_slot.max(slot),
@@ -859,6 +871,25 @@ fn evaluate_candidate(
         "analytic_estimate_raw": sizing.analytic_estimate,
         "monitored_account_keys": final_keys.iter().map(ToString::to_string).collect::<Vec<_>>()
     }))
+}
+
+fn mark_account_update(
+    update: AccountUpdate,
+    pool_keys: &HashSet<Pubkey>,
+    account_routes: &HashMap<Pubkey, Vec<usize>>,
+    ws_notifications: &mut u64,
+    ws_head_slot: &mut u64,
+    pool_slots: &mut HashMap<Pubkey, u64>,
+    dirty_routes: &mut HashSet<usize>,
+) {
+    *ws_notifications = ws_notifications.saturating_add(1);
+    *ws_head_slot = (*ws_head_slot).max(update.slot);
+    if pool_keys.contains(&update.pubkey) {
+        pool_slots.insert(update.pubkey, update.slot);
+    }
+    if let Some(routes) = account_routes.get(&update.pubkey) {
+        dirty_routes.extend(routes.iter().copied());
+    }
 }
 
 fn log_route_event(event: &str, route_index: usize, slot: u64, evaluation: &Value) {
