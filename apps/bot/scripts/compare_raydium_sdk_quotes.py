@@ -29,7 +29,6 @@ def main() -> int:
     failures = []
     # Clock is intentionally sampled independently by the SDK and Rust
     # harnesses; it is time-varying and must not be treated as pool-state drift.
-    clock_sysvar = "SysvarC1ock11111111111111111111111111111111"
     matched_quotes = 0
     amount_out_matches = 0
     fee_matches = 0
@@ -42,6 +41,9 @@ def main() -> int:
     price_impact_quotes = 0
     next_initialized_tick_quotes = 0
     pool_summaries = []
+    # The Clock sysvar is sampled independently by each harness and changes
+    # every slot; it is not pool state, so it must not be treated as drift.
+    time_varying_accounts = {"SysvarC1ock11111111111111111111111111111111"}
 
     for pool_id, sdk_pool in sdk_pools.items():
         rust_pool = rust_pools.get(pool_id)
@@ -72,7 +74,7 @@ def main() -> int:
 
         sdk_digests = sdk_pool.get("accountDigests", {})
         rust_digests = rust_pool.get("accountDigests", {})
-        common = (set(sdk_digests) & set(rust_digests)) - {clock_sysvar}
+        common = (set(sdk_digests) & set(rust_digests)) - time_varying_accounts
         mismatched = [key for key in common if sdk_digests[key] != rust_digests[key]]
         if mismatched:
             failures.append(
