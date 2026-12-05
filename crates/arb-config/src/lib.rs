@@ -123,8 +123,8 @@ pub struct RiskConfig {
     pub min_net_profit_raw: i128,
     /// Maximum borrowed principal per transaction (raw units of the loan
     /// asset). Denominated in the loan mint's on-chain decimals: for WSOL
-    /// (9 decimals) 1_000_000_000 equals 1 SOL. Sized so the default can
-    /// express a real two-pool flash loop; override per deployment risk.
+    /// (9 decimals) 50_000_000_000 equals 50 SOL. Sized so the default can
+    /// express deep two-pool flash loops; override per deployment risk.
     pub max_notional_raw: u64,
     /// Maximum compute-budget priority fee per transaction (lamports).
     pub max_priority_fee_lamports: u64,
@@ -168,7 +168,7 @@ impl Default for RiskConfig {
     fn default() -> Self {
         Self {
             min_net_profit_raw: 1,
-            max_notional_raw: 1_000_000_000,
+            max_notional_raw: 50_000_000_000,
             max_priority_fee_lamports: 1_000_000,
             max_tip_lamports: 1_000_000,
             max_staleness_slots: 2,
@@ -961,7 +961,7 @@ mod tests {
         let cfg = Config::default().validate().unwrap();
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
-        assert_eq!(cfg.risk.max_notional_raw, 1_000_000_000);
+        assert_eq!(cfg.risk.max_notional_raw, 50_000_000_000);
         assert_eq!(cfg.strategy.optimizer_candidates, 128);
     }
 
