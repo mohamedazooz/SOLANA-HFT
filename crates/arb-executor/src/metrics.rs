@@ -100,6 +100,7 @@ pub struct Metrics {
     pub failed: AtomicU64,
     pub state_uncertain: AtomicU64,
     pub reconcile_mismatches: AtomicU64,
+    pub program_log_events: AtomicU64,
     pub priority_fee_lamports: AtomicU64,
     pub net_profit_raw: AtomicI64,
 
@@ -140,7 +141,7 @@ impl Metrics {
     /// Prometheus text exposition (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
         let mut out = String::with_capacity(8192);
-        let counters: [(&str, &AtomicU64, &str); 12] = [
+        let counters: [(&str, &AtomicU64, &str); 13] = [
             ("hft_cycles_total", &self.cycles, "Engine cycles started"),
             (
                 "hft_opportunities_total",
@@ -188,6 +189,11 @@ impl Metrics {
                 "hft_reconcile_mismatches_total",
                 &self.reconcile_mismatches,
                 "Finalized reconciliation divergences",
+            ),
+            (
+                "hft_program_log_events_total",
+                &self.program_log_events,
+                "DEX program log notifications received",
             ),
         ];
         for (name, value, help) in counters {
@@ -263,8 +269,11 @@ mod tests {
         Metrics::set(&metrics.priority_fee_lamports, 12_345);
         Metrics::set_i64(&metrics.net_profit_raw, -7);
 
+        Metrics::inc(&metrics.program_log_events);
+
         let text = metrics.render_prometheus();
         assert!(text.contains("hft_cycles_total 2"));
+        assert!(text.contains("hft_program_log_events_total 1"));
         assert!(text.contains("hft_landed_total 1"));
         assert!(text.contains("hft_priority_fee_lamports 12345"));
         assert!(text.contains("hft_net_profit_raw -7"));

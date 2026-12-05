@@ -209,3 +209,61 @@ pub fn adaptive_interval_search(
     // explicit, testable boundary.
     Vec::new()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth(absorbable: u128, first_step: u64) -> arb_protocol_interface::PoolDepth {
+        arb_protocol_interface::PoolDepth {
+            absorbable_input: absorbable,
+            marginal_rate: (1, 1),
+            first_step_depth: first_step,
+            step_bps: 100,
+        }
+    }
+
+    #[test]
+    fn dlmm_boundaries_empty_when_no_absorbable_input() {
+        assert!(dlmm_boundary_candidates(&depth(0, 100), 0, u64::MAX, 4).is_empty());
+    }
+
+    #[test]
+    fn dlmm_boundaries_empty_when_first_step_is_zero() {
+        assert!(dlmm_boundary_candidates(&depth(1_000, 0), 0, u64::MAX, 4).is_empty());
+    }
+
+    #[test]
+    fn dlmm_boundaries_empty_when_first_step_exceeds_total() {
+        assert!(dlmm_boundary_candidates(&depth(1_000, 2_000), 0, u64::MAX, 4).is_empty());
+    }
+
+    #[test]
+    fn dlmm_boundaries_geometric_ladder() {
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), 0, 10_000, 3);
+        assert_eq!(out, vec![100, 200, 400]);
+    }
+
+    #[test]
+    fn dlmm_boundaries_filter_to_lo_hi() {
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), 250, 500, 16);
+        assert_eq!(out, vec![400]);
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), 1_500, 2_000, 16);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn dlmm_boundaries_cap_at_max_boundaries() {
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), 0, 10_000, 1);
+        assert_eq!(out, vec![100]);
+    }
+
+    #[test]
+    fn clmm_boundaries_match_dlmm_boundaries() {
+        let d = depth(64_000, 800);
+        assert_eq!(
+            clmm_boundary_candidates(&d, 0, u64::MAX, 8),
+            dlmm_boundary_candidates(&d, 0, u64::MAX, 8)
+        );
+    }
+}

@@ -16,6 +16,7 @@ use arb_types::{
 };
 use solana_pubkey::Pubkey;
 
+pub mod bamos;
 pub mod evaluation;
 pub mod optimizer;
 pub mod risk;

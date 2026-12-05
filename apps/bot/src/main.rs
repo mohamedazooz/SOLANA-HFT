@@ -23,7 +23,8 @@ use arb_executor::{
     Submitter,
 };
 use arb_ingestion::{
-    AccountUpdate, DataFeedProvider, DedupTracker, FeedEvent, SolanaWebSocketProvider,
+    AccountUpdate, DataFeedProvider, DedupTracker, FeedEvent, IngestionPipeline,
+    SolanaWebSocketProvider,
 };
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
@@ -111,6 +112,7 @@ struct Bot {
     store: Arc<AccountStore>,
     engine: Engine,
     dedup: DedupTracker,
+    pipeline: IngestionPipeline,
     risk: arb_config::RiskConfig,
     loops: Vec<ArbLoop>,
     tracked_keys: Vec<Pubkey>,
@@ -368,12 +370,19 @@ fn run(args: &Args) -> ArbResult<i32> {
         executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(build_dex_router(
+    let dex_router = build_dex_router(
         risk.max_slot_skew,
         config.meteora.quote_bin_arrays_take,
         risk.max_bin_arrays_per_swap,
         config.cluster,
-    )?);
+        config.damm.program_id,
+    )?;
+    let feed_programs: Vec<Pubkey> = dex_router
+        .adapters()
+        .iter()
+        .map(|adapter| adapter.program_id())
+        .collect();
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(dex_router);
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(
         KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew),
     );
@@ -488,6 +497,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         store,
         engine,
         dedup: DedupTracker::new(),
+        pipeline: IngestionPipeline::new(16_384),
         risk,
         loops,
         tracked_keys,
@@ -525,6 +535,11 @@ fn run(args: &Args) -> ArbResult<i32> {
         accounts = bot.tracked_keys.len(),
         websocket = %bot.feed.describe(),
         "live account subscriptions installed"
+    );
+    bot.feed.subscribe_logs(&feed_programs)?;
+    info!(
+        programs = feed_programs.len(),
+        "live program log telemetry subscriptions installed"
     );
 
     // The feed is already connected and the base accounts are subscribed;
@@ -721,6 +736,21 @@ fn run(args: &Args) -> ArbResult<i32> {
                 FeedEvent::Slot { slot } => {
                     debug!(slot, "WebSocket slot heartbeat");
                 }
+                FeedEvent::ProgramLogs {
+                    program,
+                    slot,
+                    signature,
+                    failed,
+                } => {
+                    Metrics::inc(&bot.metrics.program_log_events);
+                    debug!(
+                        program = %program,
+                        slot,
+                        signature = %signature,
+                        failed,
+                        "program log activity"
+                    );
+                }
             }
         }
     }
@@ -785,8 +815,28 @@ fn process_account_updates(
         return false;
     }
 
-    let mut changed = false;
     for update in updates {
+        if !bot.feed.is_healthy() {
+            bot.store
+                .mark_uncertain_external("WebSocket disconnected while applying account batch");
+            *has_current_snapshot = false;
+            return false;
+        }
+
+        if let Err(err) = bot.pipeline.publish(update) {
+            bot.store
+                .mark_uncertain_external(format!("ingestion pipeline backpressure: {err}"));
+            *has_current_snapshot = false;
+            error!(
+                error = %err,
+                "ingestion pipeline rejected an account update; state is uncertain"
+            );
+            return false;
+        }
+    }
+
+    let mut changed = false;
+    for update in bot.pipeline.drain() {
         if !bot.feed.is_healthy() {
             bot.store
                 .mark_uncertain_external("WebSocket disconnected while applying account batch");
@@ -2200,6 +2250,7 @@ fn build_dex_router(
     quote_bin_arrays_take: u8,
     max_bin_arrays_per_swap: usize,
     cluster: Cluster,
+    damm_program_id: Pubkey,
 ) -> ArbResult<MultiDexRouter> {
     if cluster == Cluster::Devnet {
         return MultiDexRouter::new(vec![
@@ -2220,7 +2271,7 @@ fn build_dex_router(
             max_bin_arrays_per_swap,
             max_slot_skew,
         )?),
-        Arc::new(DammV2Adapter::mainnet(max_slot_skew)?),
+        Arc::new(DammV2Adapter::new(damm_program_id, max_slot_skew, 25)?),
         Arc::new(RaydiumCpmmAdapter::mainnet(max_slot_skew)?),
         Arc::new(RaydiumClmmAdapter::mainnet(max_slot_skew)?),
     ])
@@ -2666,8 +2717,14 @@ mod dex_registry_tests {
 
     #[test]
     fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
-        let router =
-            build_dex_router(0, 3, 4, Cluster::MainnetBeta).expect("production DEX registry");
+        let router = build_dex_router(
+            0,
+            3,
+            4,
+            Cluster::MainnetBeta,
+            arb_config::pins::damm_program_id(),
+        )
+        .expect("production DEX registry");
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
@@ -2709,7 +2766,14 @@ mod dex_registry_tests {
 
     #[test]
     fn devnet_registry_binds_devnet_raydium_programs_and_skips_damm() {
-        let router = build_dex_router(0, 3, 4, Cluster::Devnet).expect("devnet DEX registry");
+        let router = build_dex_router(
+            0,
+            3,
+            4,
+            Cluster::Devnet,
+            arb_config::pins::damm_program_id(),
+        )
+        .expect("devnet DEX registry");
         assert_eq!(
             router.adapters().len(),
             3,
