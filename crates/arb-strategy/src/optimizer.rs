@@ -37,7 +37,16 @@ pub struct SizingBounds {
 /// avoids an oversized positional API and makes candidate objectives explicit.
 pub struct ScoredSizingOptions<'a, F> {
     pub bounds: SizingBounds,
+    /// Exact evaluation budget. `0` selects the adaptive policy: the budget
+    /// is derived from the domain width and the search still terminates on
+    /// convergence, so an unbounded setting can never loop or grow memory.
     pub max_candidates: usize,
+    /// Fraction (bps of 10_000) of the executable leg-A depth the depth-cap
+    /// hint may target. 10_000 = the full absorbable depth.
+    pub depth_utilization_bps: u64,
+    /// Additional safety discount (bps of 10_000) applied on top of the
+    /// utilization fraction. 10_000 = no extra discount.
+    pub depth_safety_bps: u64,
     pub costs: &'a ExternalCosts,
     pub score: F,
 }
@@ -106,6 +115,8 @@ pub fn optimize_loan_amount(
         ScoredSizingOptions {
             bounds,
             max_candidates,
+            depth_utilization_bps: 10_000,
+            depth_safety_bps: 10_000,
             costs,
             score: |plan: &ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
         },
@@ -128,6 +139,8 @@ where
     let ScoredSizingOptions {
         bounds,
         max_candidates,
+        depth_utilization_bps,
+        depth_safety_bps,
         costs,
         score,
     } = options;
@@ -142,14 +155,30 @@ where
             bounds.max_loan_amount, bounds.min_loan_amount
         )));
     }
-    if max_candidates == 0 {
+    if max_candidates == 0 && (bounds.max_loan_amount == bounds.min_loan_amount) {
         return Err(ArbError::Optimizer(
-            "sizing bounds: candidate budget must be >= 1".into(),
+            "sizing bounds: adaptive budget requires a non-degenerate domain".into(),
         ));
     }
+    // Adaptive policy (max_candidates == 0): scale the exact-evaluation
+    // budget with the domain width (log2), clamped to a finite range so the
+    // search always terminates with bounded CPU and memory.
+    let budget = if max_candidates == 0 {
+        adaptive_candidate_budget(bounds.max_loan_amount - bounds.min_loan_amount)
+    } else {
+        max_candidates
+    };
+    let max_candidates = budget;
 
     let started_at = Instant::now();
-    let hint = depth_sizing_hint(loop_def, dex, flash_source, view);
+    let hint = depth_sizing_hint(
+        loop_def,
+        dex,
+        flash_source,
+        view,
+        depth_utilization_bps,
+        depth_safety_bps,
+    );
     let lo = bounds.min_loan_amount;
     let hi = bounds.max_loan_amount;
     let depth_capped_max = match hint.as_ref() {
@@ -546,15 +575,40 @@ fn build_segment_analytic_candidates(
 
 /// Compute a finite sizing cap only from mechanisms with finite hydrated
 /// liquidity. CPMM `absorbable_input` is a reserve scale, not a hard cap.
-fn depth_cap_for_mechanisms(mechanism_a: PoolMechanism, depth_a: &PoolDepth) -> u128 {
-    match mechanism_a {
+fn depth_cap_for_mechanisms(
+    mechanism_a: PoolMechanism,
+    depth_a: &PoolDepth,
+    utilization_bps: u64,
+    safety_bps: u64,
+) -> u128 {
+    let raw_cap = match mechanism_a {
         PoolMechanism::SingleBinLadder
         | PoolMechanism::ConcentratedTick
         | PoolMechanism::ConcentratedRange => depth_a.absorbable_input,
         // CPMM is asymptotic; the reserve-in reference amount is not a cap.
         // Unknown mechanisms also do not provide a proven finite upper bound.
         PoolMechanism::Unknown | PoolMechanism::ConstantProduct => u128::MAX,
-    }
+    };
+    // Scale the raw executable depth by the operator's utilization fraction
+    // and the safety discount. Checked: on any overflow the tighter floor of
+    // the two denominators wins via successive scaling; u128::MAX scaled
+    // down stays far above any representable u64 loan amount.
+    let utilization = arb_math::mul_div_ceil(
+        raw_cap,
+        u128::from(utilization_bps.clamp(1, 10_000)),
+        10_000,
+    )
+    .unwrap_or(raw_cap);
+    arb_math::mul_div_ceil(utilization, u128::from(safety_bps.clamp(1, 10_000)), 10_000)
+        .unwrap_or(utilization)
+}
+
+/// Adaptive exact-evaluation budget for `max_candidates == 0`: grows with the
+/// log2 of the domain width and is hard-clamped to `[64, 512]` so an
+/// "unlimited" configuration can never cause uncontrolled CPU or memory use.
+fn adaptive_candidate_budget(span: u64) -> usize {
+    let span_bits = u64::BITS - span.max(1).leading_zeros();
+    (64 + 16 * usize::try_from(span_bits).unwrap_or(28)).min(512)
 }
 
 /// Derive liquidity-aware sizing hints from the two legs' depth profiles.
@@ -578,6 +632,8 @@ fn depth_sizing_hint(
     dex: &dyn DexAdapter,
     flash_source: &dyn FlashLoanSource,
     view: &SnapshotView,
+    utilization_bps: u64,
+    safety_bps: u64,
 ) -> Option<SizingHint> {
     let dir_a =
         derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None).ok()?;
@@ -603,7 +659,12 @@ fn depth_sizing_hint(
     // For CPMM it is the reserve-in reference scale (the amount that extracts
     // half the output reserve), NOT a maximum executable input: the curve is
     // asymptotic. Never use a CPMM reference reserve as a hard loan-size cap.
-    let depth_cap = depth_cap_for_mechanisms(dex.mechanism(&loop_def.pool_a, view), &depth_a);
+    let depth_cap = depth_cap_for_mechanisms(
+        dex.mechanism(&loop_def.pool_a, view),
+        &depth_a,
+        utilization_bps,
+        safety_bps,
+    );
 
     let mut boundary_candidates = Vec::new();
     let mut boundary_seen = HashSet::new();
@@ -940,16 +1001,48 @@ mod tests {
     fn cpmm_reference_reserve_is_not_a_hard_depth_cap() {
         let a = depth((2, 1), 1_000, 100, 25);
         assert_eq!(
-            depth_cap_for_mechanisms(PoolMechanism::ConstantProduct, &a),
+            depth_cap_for_mechanisms(PoolMechanism::ConstantProduct, &a, 10_000, 10_000),
             u128::MAX
         );
+    }
+
+    #[test]
+    fn depth_cap_scales_with_utilization_and_safety_bps() {
+        let a = depth((2, 1), 1_000, 100, 25);
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a, 10_000, 10_000),
+            1_000
+        );
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a, 5_000, 10_000),
+            500
+        );
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a, 5_000, 8_000),
+            400
+        );
+        assert_eq!(
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a, 2_500, 8_000),
+            200
+        );
+    }
+
+    #[test]
+    fn adaptive_budget_is_bounded_and_grows_with_domain_width() {
+        assert!(adaptive_candidate_budget(0) <= 512);
+        assert_eq!(adaptive_candidate_budget(u64::MAX), 512);
+        let small = adaptive_candidate_budget(1_000);
+        let large = adaptive_candidate_budget(1_000_000_000_000);
+        assert!(small < large);
+        assert!(small >= 64);
+        assert!(large <= 512);
     }
 
     #[test]
     fn hydrated_discrete_leg_a_provides_a_finite_depth_cap() {
         let a = depth((2, 1), 1_000, 100, 25);
         assert_eq!(
-            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a),
+            depth_cap_for_mechanisms(PoolMechanism::SingleBinLadder, &a, 10_000, 10_000),
             1_000
         );
     }
@@ -958,7 +1051,7 @@ mod tests {
     fn concentrated_range_has_a_finite_range_endpoint_cap() {
         let a = depth((2, 1), 1_000, 100, 25);
         assert_eq!(
-            depth_cap_for_mechanisms(PoolMechanism::ConcentratedRange, &a),
+            depth_cap_for_mechanisms(PoolMechanism::ConcentratedRange, &a, 10_000, 10_000),
             1_000
         );
     }

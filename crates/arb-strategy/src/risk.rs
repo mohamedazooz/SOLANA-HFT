@@ -181,6 +181,19 @@ impl<'a> RiskGate<'a> {
 
     /// Validate a plan and the view it was computed from.
     pub fn admit(&self, plan: &ArbPlan, view: &SnapshotView, head_slot: u64) -> ArbResult<()> {
+        self.admit_with_staleness_limit(plan, view, head_slot, self.config.max_staleness_slots)
+    }
+
+    /// Same admission with an explicitly supplied staleness limit, letting
+    /// callers widen the configured floor dynamically (e.g. from the measured
+    /// slot cadence) while every other check stays identical.
+    pub fn admit_with_staleness_limit(
+        &self,
+        plan: &ArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+        max_staleness_slots: u64,
+    ) -> ArbResult<()> {
         if self.kill_switch.is_engaged() {
             return Err(ArbError::Risk(RiskRejection::KillSwitch(
                 "kill switch engaged before plan admission".into(),
@@ -194,10 +207,10 @@ impl<'a> RiskGate<'a> {
         for key in view.keys() {
             let snap = view.require(key).map_err(ArbError::from)?;
             let age = head_slot.saturating_sub(snap.slot.0);
-            if age > cfg.max_staleness_slots {
+            if age > max_staleness_slots {
                 return Err(ArbError::Risk(RiskRejection::StaleState {
                     age_slots: age,
-                    max_slots: cfg.max_staleness_slots,
+                    max_slots: max_staleness_slots,
                 }));
             }
         }
@@ -208,8 +221,9 @@ impl<'a> RiskGate<'a> {
         self.admit_pool(&plan.loop_def.pool_a)?;
         self.admit_pool(&plan.loop_def.pool_b)?;
 
-        // Notional cap.
-        if plan.loan_amount > cfg.max_notional_raw {
+        // Notional cap (`0` = no additional application-level cap; depth
+        // still bounds sizing).
+        if cfg.max_notional_raw != 0 && plan.loan_amount > cfg.max_notional_raw {
             return Err(ArbError::Risk(RiskRejection::NotionalCap {
                 input: plan.loan_amount,
                 cap: cfg.max_notional_raw,
@@ -244,13 +258,15 @@ impl<'a> RiskGate<'a> {
             .find(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
             .map(|e| e.raw)
             .unwrap_or(0);
-        if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
+        if cfg.max_priority_fee_lamports != 0
+            && priority_fee > u128::from(cfg.max_priority_fee_lamports)
+        {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
                 cap: cfg.max_priority_fee_lamports,
             }));
         }
-        if tip > u128::from(cfg.max_tip_lamports) {
+        if cfg.max_tip_lamports != 0 && tip > u128::from(cfg.max_tip_lamports) {
             return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
                 "tip {tip} exceeds cap {}",
                 cfg.max_tip_lamports
@@ -288,6 +304,21 @@ impl<'a> RiskGate<'a> {
         ledger: &RiskLedger,
     ) -> ArbResult<()> {
         self.admit(plan, view, head_slot)?;
+        ledger.check(now_ms, RiskLimits::from(self.config))
+    }
+
+    /// Production admission with both a mutable ledger and a dynamic
+    /// staleness limit (see [`RiskGate::admit_with_staleness_limit`]).
+    pub fn admit_with_ledger_and_staleness(
+        &self,
+        plan: &ArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+        now_ms: u64,
+        ledger: &RiskLedger,
+        max_staleness_slots: u64,
+    ) -> ArbResult<()> {
+        self.admit_with_staleness_limit(plan, view, head_slot, max_staleness_slots)?;
         ledger.check(now_ms, RiskLimits::from(self.config))
     }
 

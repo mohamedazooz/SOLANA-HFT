@@ -1,122 +1,12 @@
-//! BAMOS — Boundary-Aware Multi-Objective Search (Phase Two).
+//! BAMOS — Boundary-Aware Multi-Objective Search (design vocabulary).
 //!
-//! Modular optimization architecture for the two-pool flash-loan arbitrage
-//! sizing problem. BAMOS does **not** assume that AMM profit functions are
-//! smooth or globally unimodal: candidate generation is boundary-aware
-//! (analytical seeds + per-interval boundary probes), evaluation is layered
-//! (fast conservative approximation first, exact SDK quote only for the final
-//! candidate set), and the result is classified by the strength of the
-//! optimality claim rather than reported as a global optimum without proof.
-
-use crate::{ArbLoop, ArbPlan, ExternalCosts};
-use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth};
-use arb_types::SnapshotView;
-use solana_pubkey::Pubkey;
-
-/// Route-level state: the immutable topology under evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteState {
-    /// Two-pool loop definition (flash reserve, loan mint, pool A, pool B).
-    pub loop_def: ArbLoop,
-}
-
-/// One pool's contribution to the route snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolSnapshot {
-    /// Pool account.
-    pub pool: Pubkey,
-    /// Absorbable input and marginal rate for the direction used.
-    pub depth: PoolDepth,
-    /// Swap direction for this leg.
-    pub swap_for_y: arb_types::SwapForY,
-}
-
-/// A candidate loan amount (raw loan-mint units).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CandidateAmount {
-    pub amount: u64,
-}
-
-/// Fast, conservative approximate quote for one candidate.
-///
-/// Used only to reject candidates that provably cannot be profitable; never
-/// trusted as an exact result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ApproximateQuote {
-    pub amount_out: u64,
-    pub consumed_input: u64,
-    pub fee: u64,
-    pub protocol_fee: u64,
-}
-
-/// Exact SDK-quoted result for one candidate (both legs + costs).
-#[derive(Debug, Clone)]
-pub struct ExactQuote {
-    pub plan: ArbPlan,
-}
-
-/// One auditable cost-accounting breakdown (Phase Three canonical module).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CostBreakdown {
-    pub network_fee_lamports: u64,
-    pub priority_fee_lamports: u64,
-    pub tip_lamports: u64,
-    /// Valuation of one lamport in loan-mint raw units as `num / den`.
-    pub raw_per_lamport: Option<(u64, u64)>,
-}
-
-/// Risk estimate attached to a candidate (Phase Five).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RiskEstimate {
-    /// Conservative lower-confidence-bound net profit, if computable.
-    pub lcb_net_profit_raw: Option<i128>,
-}
-
-/// Strength of the optimality claim for a search result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptimalityClass {
-    /// A mathematical global-optimality proof exists for the result.
-    ProvenGlobalOptimum,
-    /// Proven optimum within a verified interval.
-    ProvenIntervalOptimum,
-    /// Best candidate observed within a bounded search.
-    BestWithinBoundedSearch,
-    /// Best candidate observed (no bound established).
-    BestObserved,
-}
-
-/// Final optimization result.
-#[derive(Debug, Clone)]
-pub struct OptimizationResult {
-    pub best: Option<ArbPlan>,
-    pub optimality: OptimalityClass,
-    pub evaluated: usize,
-    pub infeasible: usize,
-    pub skipped_by_budget: usize,
-    pub exact_quote_calls: usize,
-}
-
-/// Separate the concerns BAMOS requires: candidate generation, approximate
-/// evaluation, exact SDK evaluation, cost calculation, risk evaluation and
-/// final selection are distinct stages behind one evaluation interface.
-pub trait CandidateEvaluator {
-    fn approximate(&self, candidate: CandidateAmount) -> Option<ApproximateQuote>;
-    fn exact(&self, candidate: CandidateAmount, costs: &ExternalCosts) -> Option<ExactQuote>;
-    fn costs(&self) -> CostBreakdown;
-    fn risk(&self, quote: &ExactQuote) -> RiskEstimate;
-}
-
-/// Run the boundary-aware search. The concrete driver lives in `search`.
-pub fn optimize_bamos(
-    _route: &RouteState,
-    _view: &SnapshotView,
-    _dex: &dyn DexAdapter,
-    _flash: &dyn FlashLoanSource,
-    _costs: &ExternalCosts,
-    _budget: usize,
-) -> Option<OptimizationResult> {
-    None
-}
+//! The production optimizer lives in [`crate::optimizer`]; it implements this
+//! module's layered architecture for real: boundary-aware candidate
+//! generation (analytical seeds + per-interval boundary probes from both
+//! legs' depth profiles), memoized exact evaluation, budgeted adaptive local
+//! refinement, and depth-derived candidate ceilings. This module keeps the
+//! shared boundary-generation helpers; there are no competing search engines
+//! and no placeholder entry points.
 
 /// Phase 2.3 — DLMM boundary generation.
 ///
@@ -184,30 +74,6 @@ pub fn clmm_boundary_candidates(
     max_boundaries: usize,
 ) -> Vec<u64> {
     dlmm_boundary_candidates(depth, lo, hi, max_boundaries)
-}
-
-/// Phase 2.5 — Adaptive interval search.
-///
-/// After analytical + boundary candidate generation: evaluate all valid
-/// candidates with fast conservative approximations, group by liquidity
-/// interval, identify promising intervals, refine those intervals adaptively,
-/// recompute the local search center after every improvement, retain the best
-/// candidates from every interval, evaluate the final candidate set with
-/// exact SDK quotes, and stop when the remaining interval width reaches the
-/// raw-unit tolerance, the evaluation budget is exhausted, or further
-/// improvement is mathematically bounded. The optimizer never assumes global
-/// unimodality: binary/ternary search may only be used inside an interval
-/// after monotonicity/unimodality is demonstrated.
-pub fn adaptive_interval_search(
-    _candidates: &[CandidateAmount],
-    _interval_width_raw: u64,
-    _tolerance_raw: u64,
-    _budget: usize,
-) -> Vec<CandidateAmount> {
-    // Candidate generation + boundary walk live in the optimizer; this hook
-    // is the seam where the adaptive interval loop plugs in. Kept as an
-    // explicit, testable boundary.
-    Vec::new()
 }
 
 #[cfg(test)]

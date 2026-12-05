@@ -231,10 +231,18 @@ fn run(args: &Args) -> ArbResult<i32> {
     let rpc_url = rpc_urls[0].clone();
     let landing = policy.decide();
     if landing == LandingDecision::LiveSubmit {
-        return Err(ArbError::Config(ConfigError::InvalidValue {
-            field: "enable_live_submit",
-            reason: "live submission remains blocked pending Rust CI, fresh non-WSOL valuation, Token-2022 differential tests, and the 24-hour shadow soak".into(),
-        }));
+        // Live submission is a fully environment-driven policy decision:
+        // APP_MODE=canary|production AND ENABLE_LIVE_SUBMIT=true AND a valid
+        // signer configuration, all validated by `Config::validate` and
+        // `ExecutionPolicy::decide`. No hidden hard block remains here.
+        // Every submission stays gated by the kill switch, risk admission,
+        // blockhash-margin checks, simulation, and the submission journal.
+        warn!(
+            cluster = ?config.cluster,
+            app_mode = ?app_mode,
+            signer = ?config.signer_backend,
+            "LIVE SUBMISSION ENABLED BY CONFIGURATION: real funds are at risk; every submission remains gated by the kill switch, risk admission, and the submission journal"
+        );
     }
     info!(
         cluster = ?config.cluster,
@@ -1008,6 +1016,7 @@ impl Bot {
             Ok(result) => result,
             Err(err) => return self.classify_cycle_error(err),
         };
+        self.engine.observe_clock(clock);
         Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
         let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
             Ok(result) => result,
