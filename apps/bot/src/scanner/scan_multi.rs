@@ -46,12 +46,6 @@ use std::time::{Duration, Instant};
 const MAX_REPORT_ROUTES: usize = 200;
 const DEFAULT_WS_SHARD_SIZE: usize = 100;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
-const DEVNET_RAYDIUM_CLMM_PROGRAM_ID: Pubkey =
-    Pubkey::from_str_const("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
-const DEVNET_RAYDIUM_CPMM_PROGRAM_ID: Pubkey =
-    Pubkey::from_str_const("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
-const DEVNET_KAMINO_KLEND_PROGRAM_ID: Pubkey =
-    Pubkey::from_str_const("KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
 
 #[derive(Debug, Clone)]
 struct Pool {
@@ -146,9 +140,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let dlmm = MeteoraDlmmAdapter::new(MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID, 4, 16, 0)?;
     let (clmm, cpmm, flash_source) = if cluster == "devnet" {
         (
-            RaydiumClmmAdapter::new(DEVNET_RAYDIUM_CLMM_PROGRAM_ID, 8, 0)?,
-            RaydiumCpmmAdapter::new(DEVNET_RAYDIUM_CPMM_PROGRAM_ID, 0)?,
-            KaminoKlendAdapter::new(DEVNET_KAMINO_KLEND_PROGRAM_ID, 0),
+            RaydiumClmmAdapter::devnet(0)?,
+            RaydiumCpmmAdapter::devnet(0)?,
+            KaminoKlendAdapter::devnet(0),
         )
     } else {
         (
@@ -1730,21 +1724,21 @@ fn discover_devnet_inventory(
     )?;
     let clmm_rows = fetch_program_accounts(
         rpc_urls,
-        DEVNET_RAYDIUM_CLMM_PROGRAM_ID,
+        RaydiumClmmAdapter::DEVNET_PROGRAM_ID,
         &CLMM_POOL_DISC,
         CLMM_POOL_STATE_LEN,
         "Raydium devnet CLMM PoolState",
     )?;
     let cpmm_rows = fetch_program_accounts(
         rpc_urls,
-        DEVNET_RAYDIUM_CPMM_PROGRAM_ID,
+        RaydiumCpmmAdapter::DEVNET_PROGRAM_ID,
         &CPMM_POOL_DISC,
         CPMM_POOL_STATE_LEN,
         "Raydium devnet CPMM PoolState",
     )?;
     let reserve_rows = fetch_program_accounts(
         rpc_urls,
-        DEVNET_KAMINO_KLEND_PROGRAM_ID,
+        KaminoKlendAdapter::devnet_program_id(),
         Reserve::SPL_DISCRIMINATOR_SLICE,
         8 + std::mem::size_of::<Reserve>(),
         "Kamino devnet Reserve",

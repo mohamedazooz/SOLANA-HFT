@@ -47,6 +47,11 @@ impl KaminoKlendAdapter {
         self.program_id
     }
 
+    /// KLend program address (identical on mainnet and devnet).
+    pub fn devnet_program_id() -> Pubkey {
+        KLEND_PROGRAM_ID
+    }
+
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> Self {
         Self {
             program_id,
@@ -56,6 +61,11 @@ impl KaminoKlendAdapter {
 
     /// Mainnet adapter.
     pub fn mainnet(max_slot_skew: u64) -> Self {
+        Self::new(KLEND_PROGRAM_ID, max_slot_skew)
+    }
+
+    /// Devnet adapter. KLend deploys at the same program address on devnet.
+    pub fn devnet(max_slot_skew: u64) -> Self {
         Self::new(KLEND_PROGRAM_ID, max_slot_skew)
     }
 
