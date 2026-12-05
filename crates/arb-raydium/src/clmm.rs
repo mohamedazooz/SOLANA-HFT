@@ -50,6 +50,10 @@ pub struct RaydiumClmmAdapter {
 impl RaydiumClmmAdapter {
     pub const DEFAULT_PROGRAM_ID: Pubkey = CLMM_PROGRAM_ID;
 
+    /// Raydium CLMM devnet program id.
+    pub const DEVNET_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
+
     pub fn new(program_id: Pubkey, max_tick_arrays: usize, max_slot_skew: u64) -> ArbResult<Self> {
         if max_tick_arrays == 0 {
             return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -68,6 +72,11 @@ impl RaydiumClmmAdapter {
     /// walkable range, matching the prefetch working set of the scanner.
     pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
         Self::new(Self::DEFAULT_PROGRAM_ID, 8, max_slot_skew)
+    }
+
+    /// Devnet adapter. Same tick-array working set as mainnet.
+    pub fn devnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEVNET_PROGRAM_ID, 8, max_slot_skew)
     }
 
     /// Decode and validate a raw `PoolState` snapshot.

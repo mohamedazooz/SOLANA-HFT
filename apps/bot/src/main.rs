@@ -7,7 +7,7 @@
 //! submission, simulates before every submission, and engages the kill switch
 //! after repeated consecutive failures instead of retrying blindly.
 
-use arb_config::{Config, SignerBackend};
+use arb_config::{Cluster, Config, SignerBackend};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
@@ -369,9 +369,11 @@ fn run(args: &Args) -> ArbResult<i32> {
         risk.max_slot_skew,
         config.meteora.quote_bin_arrays_take,
         risk.max_bin_arrays_per_swap,
+        config.cluster,
     )?);
-    let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
-        Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
+    let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(
+        KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew),
+    );
     let store = Arc::new(AccountStore::new());
     let mut engine_strategy = strategy.clone();
     let engine_tip_accounts = if config.jito.bundle_enabled {
@@ -2153,7 +2155,20 @@ fn build_dex_router(
     max_slot_skew: u64,
     quote_bin_arrays_take: u8,
     max_bin_arrays_per_swap: usize,
+    cluster: Cluster,
 ) -> ArbResult<MultiDexRouter> {
+    if cluster == Cluster::Devnet {
+        return MultiDexRouter::new(vec![
+            Arc::new(MeteoraDlmmAdapter::new(
+                MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+                quote_bin_arrays_take,
+                max_bin_arrays_per_swap,
+                max_slot_skew,
+            )?),
+            Arc::new(RaydiumClmmAdapter::devnet(max_slot_skew)?),
+            Arc::new(RaydiumCpmmAdapter::devnet(max_slot_skew)?),
+        ]);
+    }
     MultiDexRouter::new(vec![
         Arc::new(MeteoraDlmmAdapter::new(
             MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -2579,7 +2594,9 @@ fn new_rpc(url: &str) -> RpcClient {
 
 #[cfg(test)]
 mod dex_registry_tests {
-    use super::{build_dex_router, MeteoraDlmmAdapter, RaydiumCpmmAdapter};
+    use super::{
+        build_dex_router, Cluster, MeteoraDlmmAdapter, RaydiumClmmAdapter, RaydiumCpmmAdapter,
+    };
     use arb_protocol_interface::{DexAdapter, PoolMechanism};
     use arb_types::{
         AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion,
@@ -2605,7 +2622,8 @@ mod dex_registry_tests {
 
     #[test]
     fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
-        let router = build_dex_router(0, 3, 4).expect("production DEX registry");
+        let router =
+            build_dex_router(0, 3, 4, Cluster::MainnetBeta).expect("production DEX registry");
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
@@ -2643,6 +2661,24 @@ mod dex_registry_tests {
             PoolMechanism::ConstantProduct,
             "the Raydium CPMM-owned pool must be dispatched to the CPMM adapter"
         );
+    }
+
+    #[test]
+    fn devnet_registry_binds_devnet_raydium_programs_and_skips_damm() {
+        let router = build_dex_router(0, 3, 4, Cluster::Devnet).expect("devnet DEX registry");
+        assert_eq!(
+            router.adapters().len(),
+            3,
+            "DAMM v2 has no wired devnet deployment and must be absent"
+        );
+        assert!(router
+            .adapters()
+            .iter()
+            .any(|adapter| adapter.program_id() == RaydiumClmmAdapter::DEVNET_PROGRAM_ID));
+        assert!(router
+            .adapters()
+            .iter()
+            .any(|adapter| adapter.program_id() == RaydiumCpmmAdapter::DEVNET_PROGRAM_ID));
     }
 }
 
