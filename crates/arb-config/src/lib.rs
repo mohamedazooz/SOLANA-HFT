@@ -52,6 +52,8 @@ pub mod pins {
     pub const DLMM_PROGRAM_ID: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
     /// Kamino KLend mainnet.
     pub const KLEND_PROGRAM_ID: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+    /// Meteora DAMM v2 `cp-amm` (mainnet).
+    pub const DAMM_PROGRAM_ID: &str = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
     /// SPL Token program.
     pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
     /// SPL Token-2022 program.
@@ -65,6 +67,10 @@ pub mod pins {
 
     pub fn klend_program_id() -> Pubkey {
         Pubkey::from_str(KLEND_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn damm_program_id() -> Pubkey {
+        Pubkey::from_str(DAMM_PROGRAM_ID).expect("valid constant")
     }
 
     pub fn token_program_id() -> Pubkey {
@@ -216,6 +222,21 @@ impl Default for KaminoConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DammConfig {
+    #[serde(with = "pubkey_serde")]
+    pub program_id: Pubkey,
+}
+
+impl Default for DammConfig {
+    fn default() -> Self {
+        Self {
+            program_id: pins::damm_program_id(),
+        }
+    }
+}
+
 /// One candidate arbitrage loop (reserve -> pool A -> pool B -> repay).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArbLoopSpec {
@@ -363,6 +384,7 @@ pub struct Config {
     pub jito: JitoConfig,
     pub meteora: MeteoraConfig,
     pub kamino: KaminoConfig,
+    pub damm: DammConfig,
     pub strategy: StrategyConfig,
 }
 
@@ -383,6 +405,7 @@ impl Default for Config {
             jito: JitoConfig::default(),
             meteora: MeteoraConfig::default(),
             kamino: KaminoConfig::default(),
+            damm: DammConfig::default(),
             strategy: StrategyConfig::default(),
         }
     }
@@ -827,6 +850,20 @@ impl Config {
             }
             .into());
         }
+        if self.kamino.reserve != Pubkey::default()
+            && !self.strategy.loops.is_empty()
+            && !self
+                .strategy
+                .loops
+                .iter()
+                .any(|l| l.flash_reserve == self.kamino.reserve)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "kamino.reserve",
+                reason: "configured reserve is not used by any strategy.loops entry".to_string(),
+            }
+            .into());
+        }
         Ok(self.clone())
     }
 
@@ -1206,5 +1243,46 @@ mod tests {
     fn unknown_fields_rejected() {
         let json = r#"{ "not_a_field": true }"#;
         assert!(parse_json(json).is_err());
+    }
+
+    fn loop_json(reserve: &str) -> String {
+        format!(
+            r#"{{"flash_reserve":"{reserve}","loan_mint":"So11111111111111111111111111111111111111112","pool_a":"LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo","pool_b":"LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"}}"#
+        )
+    }
+
+    #[test]
+    fn damm_config_defaults_to_pinned_program() {
+        let cfg = Config::default().validate().unwrap();
+        assert_eq!(cfg.damm.program_id, pins::damm_program_id());
+    }
+
+    #[test]
+    fn damm_config_program_id_overridable_and_unknown_fields_rejected() {
+        let custom = "11111111111111111111111111111111";
+        let json = format!(r#"{{"damm":{{"program_id":"{custom}"}}}}"#);
+        let cfg = parse_json(&json).unwrap();
+        assert_eq!(cfg.damm.program_id.to_string(), custom);
+
+        let json = r#"{"damm":{"reserve":"11111111111111111111111111111111"}}"#;
+        assert!(parse_json(json).is_err());
+    }
+
+    #[test]
+    fn kamino_reserve_must_match_a_loop() {
+        let reserve = "9yMwSDDbW3gcuLZmJbaTBuKpTkuEFGgcPM2rUVwXq1dr";
+        let ok = format!(
+            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            loop_json(reserve)
+        );
+        assert!(parse_json(&ok).is_ok());
+
+        let other = "3rBZ9qmWPNdfHFRD6pkGzmSHcSCpjpcrMHJkvG6UM7iw";
+        let bad = format!(
+            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            loop_json(other)
+        );
+        let err = parse_json(&bad).unwrap_err();
+        assert!(format!("{err}").contains("kamino.reserve"));
     }
 }

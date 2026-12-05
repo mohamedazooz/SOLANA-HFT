@@ -61,6 +61,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         format!("Devnet WebSocket disconnected: {provider}: {reason}").into(),
                     );
                 }
+                FeedEvent::ProgramLogs { .. } => {
+                    // Telemetry only; the smoke check requires slot and account
+                    // traffic, not program log notifications.
+                }
             }
         }
     }

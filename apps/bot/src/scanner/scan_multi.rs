@@ -521,6 +521,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ws_coalesced_dirty_marks += coalesced;
                     eprintln!("WebSocket shard connected: {provider}; scheduling reconciliation");
                 }
+                FeedEvent::ProgramLogs { .. } => {
+                    // Telemetry only; scanner state is driven by account updates
+                    // and slot heartbeats.
+                }
             }
         }
 
