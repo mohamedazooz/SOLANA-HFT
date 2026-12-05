@@ -423,6 +423,8 @@ impl Engine {
             ScoredSizingOptions {
                 bounds,
                 max_candidates: self.strategy.optimizer_candidates,
+                depth_utilization_bps: self.strategy.borrow_liquidity_utilization_bps,
+                depth_safety_bps: self.strategy.borrow_depth_safety_bps,
                 costs: &costs,
                 score: |candidate: &ArbPlan| {
                     landing_ev_score(
