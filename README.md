@@ -27,13 +27,13 @@ operational, security, and shadow-validation requirements below.
 13. `docs/17-amm-models-and-fee-accounting.md` (separate DLMM/CPMM/CLMM/DAMM v2 curve and fee semantics)
 14. `docs/20-phase-e-performance-engineering.md` (measured hot-path optimization and Phase E gates)
 15. `docs/21-meteora-bin-array-engineering.md` (BinArray geometry, active-bin direction, bitmap and hash-index policy)
-16. `HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
+16. `docs/reports/HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
 17. `docs/roadmap/phase-plan.md`
 18. `docs/adr/0002-landing-aware-ranking-and-feed-batching.md` (landing-aware sizing + bounded WebSocket batches)
 
 ## Latest implementation work
 
-See `PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits. See `PHASE-E-IMPLEMENTATION-REPORT.md` for the first hot-path optimization increment and its uncompleted benchmark/CI gates. See `PHASE-F-IMPLEMENTATION-REPORT.md` and `docs/21-meteora-bin-array-engineering.md` for BinArray hardening, and `HANDOFF.md` for the Ubuntu 24.04 VPS handoff.
+See `docs/reports/PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits. See `docs/reports/PHASE-E-IMPLEMENTATION-REPORT.md` for the first hot-path optimization increment and its uncompleted benchmark/CI gates. See `docs/reports/PHASE-F-IMPLEMENTATION-REPORT.md` and `docs/21-meteora-bin-array-engineering.md` for BinArray hardening, and `docs/reports/HANDOFF.md` for the Ubuntu 24.04 VPS handoff.
 
 ## Running the bot
 
@@ -80,7 +80,7 @@ The supported shadow deployment starter lives in `deploy/vps/`. Run
 and `/etc/solana-hft/bot.env`, then run `deploy/vps/build-release.sh` as the
 non-root build user. Only after fmt/check/clippy/test/build all pass, install
 with `sudo deploy/vps/install-binary.sh`. The systemd unit runs with a dedicated
-user and durable state under `/var/lib/solana-hft`. See `HANDOFF.md`.
+user and durable state under `/var/lib/solana-hft`. See `docs/reports/HANDOFF.md`.
 
 The VPS template is shadow-only: `APP_MODE=shadow`, `SIGNER_BACKEND=disabled`,
 `ENABLE_LIVE_SUBMIT=false`. Do not place RPC credentials or keypairs in Git.
@@ -104,4 +104,4 @@ The bot now persists signed Transaction V1 signatures before network dispatch, c
 
 ## Discovery and Flash Sizing guide
 
-See [`dalil.md`](dalil.md) for the end-to-end explanation of Multi-DEX pool/route discovery, protocol account discovery, WebSocket-triggered refresh, coherent snapshots, the production Flash Sizing optimizer, BAMOS implementation status, SDK/Open Source references, and the test/release gates.
+See [`dalil.md`](docs/reports/dalil.md) for the end-to-end explanation of Multi-DEX pool/route discovery, protocol account discovery, WebSocket-triggered refresh, coherent snapshots, the production Flash Sizing optimizer, BAMOS implementation status, SDK/Open Source references, and the test/release gates.

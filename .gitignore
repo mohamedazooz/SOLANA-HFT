@@ -5,6 +5,7 @@
 !.env.example
 *.keypair.json
 .agent/
+.antigravity/
 
 # Durable runtime journals contain wallet/transaction accounting state.
 /data/
