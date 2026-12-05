@@ -21,6 +21,7 @@ pub mod evaluation;
 pub mod optimizer;
 pub mod risk;
 pub mod single_bin;
+pub mod tx_limits;
 
 /// External per-transaction costs the executor intends to pay. Each component
 /// is recorded in the plan's fee ledger exactly once and converted
