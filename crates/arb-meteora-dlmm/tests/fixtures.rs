@@ -579,3 +579,817 @@ fn depth_profile_absorbable_input_matches_quote_consumption() {
         .expect("quote at depth cap");
     assert_eq!(quote.amount_out, 1_000_000_000);
 }
+
+// ---------------------------------------------------------------------------
+// Gap coverage: bin-array boundary crossing (both directions), negative bin
+// ids end-to-end, bitmap-extension range, sparse/zero-liquidity bins,
+// Token-2022 transfer fees, volatility-accumulator fees, and SDK parity on a
+// fee-enabled snapshot (adapter output vs independently recomputed SDK math).
+// ---------------------------------------------------------------------------
+
+const BIN_ARRAY_BITMAP_EXTENSION_DISC: [u8; 8] = [80, 111, 124, 113, 55, 237, 18, 5];
+
+fn token_2022_mint_bytes_with_transfer_fee(
+    supply: u64,
+    decimals: u8,
+    fee_bps: u16,
+    max_fee: u64,
+) -> Vec<u8> {
+    use spl_token_2022::extension::transfer_fee::{TransferFee, TransferFeeConfig};
+
+    // Classic mint layout + multisig padding + account type byte + TLV,
+    // exactly as StateWithExtensions::<Mint>::unpack expects it.
+    let mut data = classic_mint_bytes(supply, decimals);
+    data.extend_from_slice(&[0u8; 83]);
+    data.push(spl_token_2022::extension::AccountType::Mint as u8);
+
+    let fee = TransferFee {
+        epoch: u64::MAX.into(),
+        maximum_fee: max_fee.into(),
+        transfer_fee_basis_points: fee_bps.into(),
+    };
+    let config = TransferFeeConfig {
+        older_transfer_fee: fee,
+        newer_transfer_fee: fee,
+        ..TransferFeeConfig::default()
+    };
+    let payload = bytemuck::bytes_of(&config);
+    let tlv_type = spl_token_2022::extension::ExtensionType::TransferFeeConfig as u16;
+    data.extend_from_slice(&tlv_type.to_le_bytes());
+    data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    data.extend_from_slice(payload);
+    data
+}
+
+/// One bin inside a custom bin array: (bin_id, amount_x, amount_y, price).
+type CustomBinSpec = (i32, u64, u64, u128);
+
+/// One custom bin array: (array_index, bins).
+type CustomArraySpec = (i64, Vec<CustomBinSpec>);
+
+/// Custom fixture with an arbitrary active id, arbitrary bin arrays (sparse
+/// friendly), optional lb_pair mutations, and an optional bitmap extension.
+struct CustomFixture {
+    adapter: MeteoraDlmmAdapter,
+    pool: Pubkey,
+    extension_key: Option<Pubkey>,
+    view: SnapshotView,
+}
+
+fn custom_fixture(
+    active_id: i32,
+    arrays: &[CustomArraySpec],
+    mutate_lb_pair: impl FnOnce(&mut LbPair),
+    extension_positive_bits: Option<u64>,
+    extension_negative_bits: Option<u64>,
+) -> CustomFixture {
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = active_id;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    for (index, bins) in arrays {
+        let array_index = *index;
+        let offset = array_index + 512;
+        if (0..1024).contains(&offset) {
+            let word = (offset / 64) as usize;
+            let bit = (offset % 64) as u32;
+            lb_pair.bin_array_bitmap[word] |= 1u64 << bit;
+        } else {
+            // Arrays beyond the base U1024 bitmap live only in the extension.
+        }
+        let _ = bins;
+    }
+    mutate_lb_pair(&mut lb_pair);
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let mut snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(
+            &mint_x,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000_000, 9),
+        ),
+        snap(
+            &mint_y,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000_000, 9),
+        ),
+        snap(
+            &lb_pair.reserve_x,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+    ];
+
+    for (index, bins) in arrays {
+        let key = commons::derive_bin_array_pda(pool, *index).0;
+        let mut bin_array: BinArray = zeroed();
+        bin_array.index = *index;
+        bin_array.lb_pair = pool;
+        for (bin_id, amount_x, amount_y, price) in bins {
+            let bin = bin_array.get_bin_mut(*bin_id).expect("bin inside array");
+            bin.amount_x = *amount_x;
+            bin.amount_y = *amount_y;
+            bin.price = *price;
+        }
+        let mut data = BIN_ARRAY_DISC.to_vec();
+        data.extend_from_slice(bytemuck::bytes_of(&bin_array));
+        snaps.push(snap(&key, &adapter.program_id(), data));
+    }
+
+    let mut extension_key = None;
+    if extension_positive_bits.is_some() || extension_negative_bits.is_some() {
+        let (key, _) = commons::derive_bin_array_bitmap_extension(pool);
+        let mut extension: commons::dlmm::accounts::BinArrayBitmapExtension =
+            bytemuck::pod_read_unaligned(&vec![
+                0u8;
+                std::mem::size_of::<
+                    commons::dlmm::accounts::BinArrayBitmapExtension,
+                >()
+            ]);
+        extension.lb_pair = pool;
+        if let Some(bits) = extension_positive_bits {
+            let mut page = [0u64; 8];
+            page[0] = bits;
+            extension.positive_bin_array_bitmap[0] = page;
+        }
+        if let Some(bits) = extension_negative_bits {
+            let mut page = [0u64; 8];
+            page[0] = bits;
+            extension.negative_bin_array_bitmap[0] = page;
+        }
+        let mut data = BIN_ARRAY_BITMAP_EXTENSION_DISC.to_vec();
+        data.extend_from_slice(bytemuck::bytes_of(&extension));
+        snaps.push(snap(&key, &adapter.program_id(), data));
+        extension_key = Some(key);
+    }
+
+    CustomFixture {
+        adapter,
+        pool,
+        extension_key,
+        view: view_from(snaps),
+    }
+}
+
+#[test]
+fn depth_walk_and_quote_cross_bin_array_boundary_downward_into_negative_array() {
+    // X -> Y moves the active id downward across the array -1 boundary.
+    // Bin 0 lives in array 0, bin -1 in array -1 (floor semantics).
+    let f = custom_fixture(
+        0,
+        &[
+            (0, vec![(0, 0, 100, Q64_64_ONE)]),
+            (-1, vec![(-1, 0, 200, Q64_64_ONE)]),
+        ],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
+        },
+        None,
+        None,
+    );
+
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth across negative boundary");
+    assert_eq!(depth.absorbable_input, 300, "bin 0 (100) + bin -1 (200)");
+    assert_eq!(depth.first_step_depth, 100);
+
+    let boundaries = f
+        .adapter
+        .depth_boundaries(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("boundaries across negative boundary");
+    assert_eq!(boundaries.len(), 2);
+    assert_eq!(boundaries[1].cumulative_input, 300);
+
+    // End-to-end quote across the boundary: total output = 100 + 200 = 300
+    // with zero fee at price 1.0, input fully consumed from both arrays.
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect("quote crosses into negative array");
+    assert_eq!(quote.amount_out, 300);
+    assert_eq!(quote.consumed_input, 300);
+    assert_eq!(quote.fee, 0);
+    assert_eq!(
+        quote.traversed_aux_accounts.len(),
+        2,
+        "both arrays traversed"
+    );
+}
+
+#[test]
+fn quote_with_negative_active_id_prices_below_one() {
+    // Active bin id -35 with bin_step 10 bps: price = (1 - 10/10000)^35
+    // via get_price_from_id; a 1:1 liquidity pool at that price must quote
+    // amount_out = amount_in * price (no fees).
+    let active_id = -35i32;
+    let price = commons::get_price_from_id(active_id, 10).expect("negative-id price");
+    assert!(price < Q64_64_ONE, "negative bin id prices below 1.0");
+
+    let f = custom_fixture(
+        active_id,
+        &[(-1, vec![(active_id, 1_000_000_000, 1_000_000_000, price)])],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= 1u64 << 63;
+        },
+        None,
+        None,
+    );
+
+    let amount_in = 500_000u64;
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, amount_in, SwapForY::X_TO_Y)
+        .expect("quote at negative active id");
+    let expected_out = ((amount_in as u128) * price / Q64_64_ONE) as u64;
+    assert_eq!(quote.amount_out, expected_out);
+    assert_eq!(quote.fee, 0);
+
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth at negative active id");
+    assert!(depth.absorbable_input > 0);
+    assert_eq!(depth.marginal_rate, (price, Q64_64_ONE));
+}
+
+#[test]
+fn sparse_interior_bins_are_skipped_by_quote_and_depth() {
+    // Bins 1 and 0 hold liquidity, bin -1 is an interior hole, bin -2 holds
+    // liquidity: both the quote and the depth walk must skip the hole
+    // without failing or mispricing. X->Y from active id 1 consumes bins
+    // 1, 0, then skips -1 and drains -2.
+    let f = custom_fixture(
+        1,
+        &[
+            (0, vec![(1, 0, 100, Q64_64_ONE), (0, 0, 50, Q64_64_ONE)]),
+            (-1, vec![(-1, 0, 0, Q64_64_ONE), (-2, 0, 25, Q64_64_ONE)]),
+        ],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
+        },
+        None,
+        None,
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 150, SwapForY::X_TO_Y)
+        .expect("quote skips sparse interior bins");
+    assert_eq!(
+        quote.amount_out, 150,
+        "100 (bin 1) + 50 (bin 0); hole -1 not reached at this size"
+    );
+    assert_eq!(quote.consumed_input, 150);
+
+    let boundaries = f
+        .adapter
+        .depth_boundaries(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth boundaries skip holes");
+    let outputs: Vec<u128> = boundaries.iter().map(|b| b.segment_output).collect();
+    assert_eq!(
+        outputs,
+        vec![100, 50, 25],
+        "hole -1 skipped, order by distance"
+    );
+
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("depth profile across sparse bins");
+    assert_eq!(depth.absorbable_input, 175, "100 + 50 + 25 across the hole");
+    assert_eq!(depth.first_step_depth, 100);
+}
+
+#[test]
+fn quote_fails_closed_when_pool_has_no_liquidity() {
+    // Every bin exists but all are empty: quote must be an explicit
+    // rejection, never a fabricated success.
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 0, 0, Q64_64_ONE), (1, 0, 0, Q64_64_ONE)])],
+        |_| {},
+        None,
+        None,
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("out of liquidity")
+            || err.to_string().to_lowercase().contains("liquidity"),
+        "expected liquidity rejection, got: {err}"
+    );
+}
+
+#[test]
+fn bitmap_extension_serves_active_bins_beyond_the_base_bitmap() {
+    // Active id 70*512 = 35840 lives in array 512, outside the base bitmap
+    // (which covers arrays -512..=511). The extension bitmap marks arrays
+    // 512 and 513; a Y->X quote must cross 512 -> 513 using them.
+    let array512_bin = 70 * 512;
+    let array513_bin = 70 * 513;
+    let f = custom_fixture(
+        array512_bin,
+        &[
+            (512, vec![(array512_bin, 1_000_000_000, 0, Q64_64_ONE)]),
+            (513, vec![(array513_bin, 500_000_000, 0, Q64_64_ONE)]),
+        ],
+        |_| {},
+        Some(0b11),
+        None,
+    );
+
+    let ext_key = f.extension_key.expect("extension installed");
+    let discovered = f
+        .adapter
+        .discover_account_keys(&f.pool, &f.view, SwapForY::Y_TO_X)
+        .expect("discovery with extension");
+    assert!(
+        discovered.required.contains(&ext_key),
+        "extension is required, not optional, when the active array is beyond the base bitmap"
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_500_000_000, SwapForY::Y_TO_X)
+        .expect("quote uses bitmap extension arrays");
+    assert_eq!(
+        quote.amount_out, 1_500_000_000,
+        "1e9 from array 512 + 0.5e9 from array 513"
+    );
+    assert_eq!(
+        quote.traversed_aux_accounts.len(),
+        2,
+        "both extension-range arrays traversed"
+    );
+}
+
+#[test]
+fn quote_crosses_the_minus_seventy_to_minus_seventy_one_array_boundary_downward() {
+    // Array -1 holds bins -70..-1 and array -2 holds bins -140..-71. An
+    // X -> Y walk from active id -70 must cross into array -2 at bin -71,
+    // consuming both arrays in one quote.
+    let f = custom_fixture(
+        -70,
+        &[
+            (-1, vec![(-70, 0, 100, Q64_64_ONE)]),
+            (-2, vec![(-71, 0, 200, Q64_64_ONE)]),
+        ],
+        |_| {},
+        None,
+        None,
+    );
+
+    let boundaries = f
+        .adapter
+        .depth_boundaries(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("boundaries across the -70/-71 boundary");
+    assert_eq!(
+        boundaries
+            .iter()
+            .map(|b| b.segment_output)
+            .collect::<Vec<_>>(),
+        vec![100, 200],
+        "bin -70 in array -1, then bin -71 in array -2"
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect("quote crosses array -1 into array -2");
+    assert_eq!(quote.amount_out, 300);
+    assert_eq!(quote.consumed_input, 300);
+    assert_eq!(quote.fee, 0);
+    assert_eq!(quote.traversed_aux_accounts.len(), 2);
+}
+
+#[test]
+fn bitmap_extension_serves_negative_arrays_below_the_base_bitmap() {
+    // Active id -35910 is the first bin of array -513, outside the base
+    // bitmap (which covers arrays -512..=511). The extension's negative
+    // page 0 marks arrays -513 (bit 0) and -514 (bit 1); an X -> Y walk
+    // must cross from array -513 into array -514 at bin -35911.
+    let f = custom_fixture(
+        -35_910,
+        &[
+            (-513, vec![(-35_910, 0, 100, Q64_64_ONE)]),
+            (-514, vec![(-35_911, 0, 200, Q64_64_ONE)]),
+        ],
+        |_| {},
+        None,
+        Some(0b11),
+    );
+
+    let ext_key = f.extension_key.expect("extension installed");
+    let discovered = f
+        .adapter
+        .discover_account_keys(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("discovery with negative extension pages");
+    assert!(
+        discovered.required.contains(&ext_key),
+        "extension is required when the active array is below the base bitmap"
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect("quote uses negative extension-range arrays");
+    assert_eq!(quote.amount_out, 300, "100 (bin -35910) + 200 (bin -35911)");
+    assert_eq!(quote.traversed_aux_accounts.len(), 2);
+}
+
+#[test]
+fn token_2022_transfer_fees_on_the_y_side_apply_to_input_and_output() {
+    // Y mint carries a 100 bps (1%) transfer fee and is the Token-2022
+    // mint: a Y -> X quote pays the input fee on Y (1_000 raw -> 990
+    // swapped), and the reverse X -> Y quote reports the output-side fee
+    // on the Y received. X is a classic mint on both paths.
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+    // Y side is Token-2022.
+    lb_pair.token_mint_y_program_flag = 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let token_2022_id = spl_token_2022::ID;
+    let y_mint = token_2022_mint_bytes_with_transfer_fee(1_000_000_000_000, 9, 100, u64::MAX);
+    let bin_array_key = commons::derive_bin_array_pda(pool, 0).0;
+    let snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(
+            &mint_x,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000_000, 9),
+        ),
+        snap(&mint_y, &token_2022_id, y_mint),
+        snap(
+            &lb_pair.reserve_x,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &token_2022_id,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(
+            &bin_array_key,
+            &adapter.program_id(),
+            bin_array_bytes(&pool, 0, 0, 10_000_000_000, Q64_64_ONE),
+        ),
+    ];
+    let view = view_from(snaps);
+
+    let amount_in = 1_000u64;
+    let quote = adapter
+        .quote_exact_in(&pool, &view, amount_in, SwapForY::Y_TO_X)
+        .expect("token-2022 Y-side input transfer fee");
+    assert_eq!(quote.input_transfer_fee, 10, "1% of 1_000 raw Y input");
+    assert_eq!(quote.output_transfer_fee, 0, "X has no transfer fee");
+    assert_eq!(
+        quote.amount_out, 990,
+        "990 raw swapped at price 1.0, zero pool fee"
+    );
+    assert_eq!(quote.consumed_input, amount_in);
+
+    let quote_reverse = adapter
+        .quote_exact_in(&pool, &view, 900, SwapForY::X_TO_Y)
+        .expect("token-2022 Y-side output transfer fee");
+    assert_eq!(quote_reverse.input_transfer_fee, 0);
+    assert_eq!(
+        quote_reverse.output_transfer_fee, 9,
+        "1% output transfer fee on Y"
+    );
+    assert_eq!(
+        quote_reverse.amount_out, 891,
+        "900 minus 1% output transfer fee"
+    );
+}
+
+#[test]
+fn token_2022_transfer_fees_are_applied_on_both_legs() {
+    // X mint carries a 100 bps (1%) transfer fee: 1_000 raw in -> 900 after
+    // input fee; the quote reports the 100 raw input fee and the output-side
+    // fee is zero because Y is a classic mint.
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+    // X side is Token-2022.
+    lb_pair.token_mint_x_program_flag = 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let token_2022_id = spl_token_2022::ID;
+    let x_mint = token_2022_mint_bytes_with_transfer_fee(1_000_000_000_000, 9, 100, u64::MAX);
+    let bin_array_key = commons::derive_bin_array_pda(pool, 0).0;
+    let snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(&mint_x, &token_2022_id, x_mint),
+        snap(
+            &mint_y,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000_000, 9),
+        ),
+        snap(
+            &lb_pair.reserve_x,
+            &token_2022_id,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(
+            &bin_array_key,
+            &adapter.program_id(),
+            bin_array_bytes(&pool, 0, 0, 10_000_000_000, Q64_64_ONE),
+        ),
+    ];
+    let view = view_from(snaps);
+
+    let amount_in = 1_000u64;
+    let quote = adapter
+        .quote_exact_in(&pool, &view, amount_in, SwapForY::X_TO_Y)
+        .expect("token-2022 transfer-fee quote");
+    assert_eq!(quote.input_transfer_fee, 10, "1% of 1_000 raw input");
+    assert_eq!(quote.output_transfer_fee, 0, "Y has no transfer fee");
+    assert_eq!(
+        quote.amount_out, 990,
+        "990 raw swapped at price 1.0, zero pool fee"
+    );
+    assert_eq!(quote.consumed_input, amount_in);
+
+    // Output-side: swap Y -> X; the 900 raw X received carries a 1% output
+    // transfer fee reported by the quote.
+    let quote_reverse = adapter
+        .quote_exact_in(&pool, &view, 900, SwapForY::Y_TO_X)
+        .expect("reverse quote");
+    assert_eq!(
+        quote_reverse.output_transfer_fee, 9,
+        "1% output transfer fee on X"
+    );
+    assert_eq!(quote_reverse.input_transfer_fee, 0);
+    assert_eq!(
+        quote_reverse.amount_out, 891,
+        "900 minus 1% output transfer fee"
+    );
+}
+
+#[test]
+fn volatility_accumulator_raises_fee_monotonically_and_matches_sdk_formula() {
+    // Drive the pinned SDK's LbPairExtension fee functions directly and
+    // compare against the independent recomputation of the official
+    // formulas:
+    //   base  = base_factor * bin_step * 10 * 10^base_fee_power_factor
+    //   v_fee = control * (va * bin_step)^2 / 1e11 (floor)
+    //   total = min(base + v_fee, 1e8)
+    //   fee   = ceil(amount * total / (1e9 - total))
+    // The quote path cannot vary the accumulator on a static snapshot
+    // (update_references resets it at the active bin), so accumulator
+    // growth is exercised through update_volatility_accumulator plus the
+    // cross-bin quote parity test below.
+    use commons::LbPairExtension;
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.bin_step = 10;
+    lb_pair.parameters.base_factor = 3_000;
+    lb_pair.parameters.filter_period = 600;
+    lb_pair.parameters.decay_period = 600;
+    lb_pair.parameters.variable_fee_control = 5_000;
+    lb_pair.parameters.max_volatility_accumulator = 150_000;
+
+    assert_eq!(
+        lb_pair.get_base_fee().expect("base fee"),
+        300_000,
+        "base = 3000 * 10 * 10 * 10^0"
+    );
+
+    let expected_v_fee = |va: u128| (5_000u128 * (va * 10).pow(2)).div_ceil(100_000_000_000);
+    let mut previous = 0u128;
+    for va in [10_000u32, 50_000, 150_000] {
+        let v_fee = lb_pair.compute_variable_fee(va).expect("variable fee");
+        assert_eq!(v_fee, expected_v_fee(u128::from(va)), "va = {va}");
+        assert!(v_fee >= previous, "variable fee monotonic in accumulator");
+        previous = v_fee;
+    }
+
+    // Accumulator update: va = min(reference + |index - active| * 10_000,
+    // max_volatility_accumulator).
+    lb_pair.active_id = 0;
+    lb_pair.v_parameters.index_reference = 3;
+    lb_pair.v_parameters.volatility_reference = 0;
+    lb_pair
+        .update_volatility_accumulator()
+        .expect("accumulator update");
+    assert_eq!(
+        lb_pair.v_parameters.volatility_accumulator, 30_000,
+        "3 bins of drift at 10_000 each"
+    );
+    lb_pair.parameters.max_volatility_accumulator = 25_000;
+    lb_pair
+        .update_volatility_accumulator()
+        .expect("clamped accumulator update");
+    assert_eq!(
+        lb_pair.v_parameters.volatility_accumulator, 25_000,
+        "accumulator clamped by max_volatility_accumulator"
+    );
+
+    // Total fee cap at MAX_FEE_RATE (10%).
+    lb_pair.v_parameters.volatility_accumulator = u32::MAX;
+    assert_eq!(
+        lb_pair.get_total_fee().expect("total fee"),
+        100_000_000,
+        "total fee capped at 1e8"
+    );
+
+    // compute_fee ceil-division formula at the capped rate.
+    let rate: u128 = 100_000_000;
+    let den: u128 = 1_000_000_000 - rate;
+    let expected = (1_000_000u128 * rate).div_ceil(den);
+    assert_eq!(
+        lb_pair.compute_fee(1_000_000).expect("compute fee"),
+        expected as u64,
+        "compute_fee matches ceil(amount * rate / (1e9 - rate))"
+    );
+}
+
+#[test]
+fn adapter_quote_matches_independent_sdk_math_with_fees_across_bins() {
+    // Differential parity on one fee-enabled snapshot: the official quote
+    // walks the bin ladder charging, per bin, the base rate plus a variable
+    // rate that grows with the drift from index_reference (10_000 per bin
+    // crossed). The manual walk below re-implements exactly that loop from
+    // the published formulas (compute_fee_from_amount and compute_fee
+    // ceil-division, shl_div/mul_shr price math, 20% protocol share) and
+    // requires the adapter to reproduce amount_out, fee, and protocol_fee
+    // exactly, including the rising per-bin rate.
+    let base_factor: u16 = 2_500;
+    let variable_fee_control: u32 = 4_000;
+    let bin_step: u16 = 10;
+    let q64: u128 = 1 << 64;
+    let fee_precision: u128 = 1_000_000_000;
+    let max_fee_rate: u128 = 100_000_000;
+    let max_volatility_accumulator: u128 = 150_000;
+
+    let price_active = commons::get_price_from_id(1, bin_step).expect("price id 1");
+    let price_below = commons::get_price_from_id(0, bin_step).expect("price id 0");
+
+    let f = custom_fixture(
+        1,
+        &[(
+            0,
+            vec![
+                (1, 0, 1_200_000, price_active),
+                (0, 0, 800_000, price_below),
+            ],
+        )],
+        |lb_pair| {
+            lb_pair.parameters.base_factor = base_factor;
+            lb_pair.parameters.filter_period = 600;
+            lb_pair.parameters.decay_period = 600;
+            lb_pair.parameters.variable_fee_control = variable_fee_control;
+            lb_pair.parameters.max_volatility_accumulator = 150_000;
+            lb_pair.parameters.protocol_share = 2_000;
+            lb_pair.parameters.function_type = 0;
+        },
+        None,
+        None,
+    );
+
+    let base_rate: u128 = u128::from(base_factor) * u128::from(bin_step) * 10;
+    let variable_rate = |drift_bins: u32| -> u128 {
+        let va = (u128::from(drift_bins) * 10_000).min(max_volatility_accumulator);
+        (u128::from(variable_fee_control) * (va * u128::from(bin_step)).pow(2))
+            .div_ceil(100_000_000_000)
+    };
+
+    // Exact input that fully drains both bins: per bin, the full-output
+    // input (shl_div Up) plus its compute_fee charge.
+    let rate1 = base_rate + variable_rate(0);
+    let rate0 = base_rate + variable_rate(1);
+    let max_in1 = (1_200_000u128 * q64).div_ceil(price_active);
+    let max_in0 = (800_000u128 * q64).div_ceil(price_below);
+    let full_fee = |max_in: u128, rate: u128| (max_in * rate).div_ceil(fee_precision - rate);
+    let amount_in =
+        (max_in1 + full_fee(max_in1, rate1) + max_in0 + full_fee(max_in0, rate0)) as u64;
+
+    // Mirror of the official exact-in loop (fee on input, no limit orders,
+    // mm-only fills so the protocol share splits the whole bin fee).
+    let mirror = |amount_in: u64| -> (u128, u128, u128, u128) {
+        let mut amount_left = u128::from(amount_in);
+        let mut total_out = 0u128;
+        let mut total_fee = 0u128;
+        let mut total_protocol = 0u128;
+        for (drift_bins, price, out_liquidity) in [
+            (0u32, price_active, 1_200_000u128),
+            (1, price_below, 800_000),
+        ] {
+            if amount_left == 0 {
+                break;
+            }
+            let rate = (base_rate + variable_rate(drift_bins)).min(max_fee_rate);
+            let fee_from_amount = (amount_left * rate).div_ceil(fee_precision);
+            let excluded = amount_left - fee_from_amount;
+            let max_in = (out_liquidity * q64).div_ceil(price);
+            let (bin_out, bin_fee, consumed) = if excluded >= max_in {
+                let fee = full_fee(max_in, rate);
+                (out_liquidity, fee, max_in + fee)
+            } else {
+                ((price * excluded) >> 64, fee_from_amount, amount_left)
+            };
+            amount_left -= consumed;
+            total_out += bin_out;
+            total_fee += bin_fee;
+            total_protocol += bin_fee * 2_000 / 10_000;
+        }
+        (total_out, total_fee, total_protocol, amount_left)
+    };
+
+    let (expected_out, expected_gross_fee, expected_protocol, remaining) = mirror(amount_in);
+    assert_eq!(remaining, 0, "test amount exactly consumes the ladder");
+    assert_eq!(expected_out, 2_000_000, "both bins fully drained");
+    assert!(expected_protocol > 0, "2_000 protocol share splits the fee");
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, amount_in, SwapForY::X_TO_Y)
+        .expect("fee-enabled cross-bin quote");
+    assert_eq!(
+        u128::from(quote.amount_out),
+        expected_out,
+        "amount_out parity with independent SDK math"
+    );
+    assert_eq!(
+        u128::from(quote.fee),
+        expected_gross_fee - expected_protocol,
+        "non-protocol fee parity"
+    );
+    assert_eq!(
+        u128::from(quote.protocol_fee),
+        expected_protocol,
+        "protocol fee parity"
+    );
+    assert_eq!(quote.consumed_input, amount_in);
+    assert!(rate0 > rate1, "variable rate rises with bin drift");
+}

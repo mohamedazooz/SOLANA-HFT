@@ -4,7 +4,11 @@
 mod scanner;
 
 fn main() {
-    if let Err(err) = scanner::run() {
+    let result = match std::env::args().nth(1).as_deref() {
+        Some("cu-probe") => scanner::run_cu_probe(),
+        _ => scanner::run(),
+    };
+    if let Err(err) = result {
         eprintln!("multi-DEX scanner failed: {err:#}");
         std::process::exit(1);
     }

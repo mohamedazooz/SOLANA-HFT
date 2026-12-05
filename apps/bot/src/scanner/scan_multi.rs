@@ -5,6 +5,7 @@
 //! account updates dirty only affected routes; exact quotes are refreshed from
 //! a coherent single-context HTTP snapshot. This tool never submits transactions.
 
+use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
@@ -152,6 +153,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         )
     };
 
+    // DAMM v2 has no wired devnet deployment; bind it on mainnet only,
+    // mirroring the bot's production DEX registry.
+    let damm = if cluster == "devnet" {
+        None
+    } else {
+        Some(DammV2Adapter::new(
+            arb_config::pins::damm_program_id(),
+            0,
+            25,
+        )?)
+    };
+
     let (mut pools, reserves) = if cluster == "devnet" {
         discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
     } else {
@@ -161,9 +174,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     pools.dedup_by_key(|pool| pool.key);
 
     let dlmm_count = pools.iter().filter(|p| p.dex == "Meteora-DLMM").count();
+    let damm_count = pools.iter().filter(|p| p.dex == "DAMM-V2").count();
     let clmm_count = pools.iter().filter(|p| p.dex == "Raydium-CLMM").count();
     let cpmm_count = pools.iter().filter(|p| p.dex == "Raydium-CPMM").count();
-    eprintln!("Inventory file: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}");
+    eprintln!(
+        "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
+    );
 
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     eprintln!(
@@ -173,15 +189,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let mut candidates = build_candidates(&pools, &best_reserve);
     eprintln!(
-        "built {} two-pool routes across all three DEX families",
+        "built {} two-pool routes across all DEX families",
         candidates.len()
     );
 
-    let adapters: Vec<Arc<dyn DexAdapter>> = vec![
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
         Arc::new(dlmm.clone()),
         Arc::new(clmm.clone()),
         Arc::new(cpmm.clone()),
     ];
+    if let Some(damm) = &damm {
+        adapters.push(Arc::new(damm.clone()));
+    }
     let dex_router = MultiDexRouter::new(adapters)?;
     let exact_limit = std::env::var("SCAN_MAX_EXACT_ROUTES")
         .ok()
@@ -873,6 +892,7 @@ fn evaluate_candidate(
         match std::env::var("SCAN_SIMULATE").as_deref() {
             Ok("1") | Ok("true") | Ok("yes") => match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
+                    ensure_simulation_prerequisites(urls, &payer, &plan, &view)?;
                     match simulate_flash_plan(urls, &payer, flash, dex, &view, &plan, &costs) {
                         Ok(result) => {
                             if result["status"].as_str() == Some("passed") {
@@ -1069,6 +1089,30 @@ fn associated_token_address(
     .0)
 }
 
+/// Fetch and verify the payer + loan/mid ATAs that a flash-arb simulation
+/// needs on-chain. The CU probe skips this gate on purpose: the RPC-side
+/// failure (missing account load) and its `unitsConsumed` are the thing
+/// being measured, and nothing is signed either way.
+fn ensure_simulation_prerequisites(
+    rpc_urls: &[String],
+    payer_raw: &str,
+    plan: &arb_strategy::ArbPlan,
+    view: &SnapshotView,
+) -> Result<(), Box<dyn Error>> {
+    let payer = Pubkey::from_str(payer_raw)?;
+    let loan_ata = associated_token_address(&payer, &plan.loop_def.loan_mint, view)?;
+    let mid_ata = associated_token_address(&payer, &plan.leg_a_direction.output_mint, view)?;
+    let user_accounts = fetch_snapshot_view(rpc_urls, &[payer, loan_ata, mid_ata])?;
+    for key in [payer, loan_ata, mid_ata] {
+        if user_accounts.get(&key).is_none() {
+            return Err(
+                format!("simulation prerequisite account is not initialized: {key}").into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 fn simulate_flash_plan(
     rpc_urls: &[String],
     payer_raw: &str,
@@ -1081,14 +1125,6 @@ fn simulate_flash_plan(
     let payer = Pubkey::from_str(payer_raw)?;
     let loan_ata = associated_token_address(&payer, &plan.loop_def.loan_mint, view)?;
     let mid_ata = associated_token_address(&payer, &plan.leg_a_direction.output_mint, view)?;
-    let user_accounts = fetch_snapshot_view(rpc_urls, &[payer, loan_ata, mid_ata])?;
-    for key in [payer, loan_ata, mid_ata] {
-        if user_accounts.get(&key).is_none() {
-            return Err(
-                format!("simulation prerequisite account is not initialized: {key}").into(),
-            );
-        }
-    }
 
     let slippage_bps = std::env::var("SCAN_SIMULATION_SLIPPAGE_BPS")
         .ok()
@@ -1218,6 +1254,269 @@ fn simulate_flash_plan(
         failures.join(" | ")
     )
     .into())
+}
+
+/// Phase 3 measurement probe: re-quotes live candidates through the exact
+/// scan path, then builds the full flash-arb v1 transaction for the best plan
+/// (positive or not) and simulates it via `simulateTransaction` with
+/// `sigVerify:false, replaceRecentBlockhash:true`. Read-only by construction:
+/// only a public payer key is consumed, nothing is ever signed or submitted,
+/// and `units_consumed` plus the raw simulation failure are reported as-is.
+pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
+    load_dotenv()?;
+    let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "devnet".into());
+    if cluster != "mainnet-beta" && cluster != "devnet" {
+        return Err(
+            format!("unsupported SOLANA_CLUSTER={cluster}; use mainnet-beta or devnet").into(),
+        );
+    }
+    let rpc_urls = if cluster == "devnet" {
+        env_urls_or_default(
+            "DEVNET_RPC_HTTP_URL",
+            &["DEVNET_RPC_HTTP_FALLBACK_URLS"],
+            "https://api.devnet.solana.com",
+        )
+    } else {
+        env_urls(
+            "RPC_HTTP_URL",
+            &[
+                "RPC_HTTP_FALLBACK_URLS",
+                "SOLANA_RPC_FALLBACK_URLS",
+                "ONFINALITY_RPC_URL",
+            ],
+        )?
+    };
+
+    let dlmm = MeteoraDlmmAdapter::new(MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID, 4, 16, 0)?;
+    let (clmm, cpmm, flash_source) = if cluster == "devnet" {
+        (
+            RaydiumClmmAdapter::devnet(0)?,
+            RaydiumCpmmAdapter::devnet(0)?,
+            KaminoKlendAdapter::devnet(0),
+        )
+    } else {
+        (
+            RaydiumClmmAdapter::mainnet(0)?,
+            RaydiumCpmmAdapter::mainnet(0)?,
+            KaminoKlendAdapter::mainnet(0),
+        )
+    };
+    let damm = if cluster == "devnet" {
+        None
+    } else {
+        Some(DammV2Adapter::new(
+            arb_config::pins::damm_program_id(),
+            0,
+            25,
+        )?)
+    };
+
+    let (pools, reserves) = if cluster == "devnet" {
+        discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
+    } else {
+        load_inventory()?
+    };
+    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let candidates = build_candidates(&pools, &best_reserve);
+    eprintln!(
+        "cu_probe: {} two-pool candidates available",
+        candidates.len()
+    );
+
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
+        Arc::new(dlmm.clone()),
+        Arc::new(clmm.clone()),
+        Arc::new(cpmm.clone()),
+    ];
+    if let Some(damm) = &damm {
+        adapters.push(Arc::new(damm.clone()));
+    }
+    let dex_router = MultiDexRouter::new(adapters)?;
+
+    // Devnet DLMM pools are mostly empty, so probe Raydium-legged routes
+    // first: pairs are ordered by how many DLMM legs they contain, then by
+    // keys, keeping the walk deterministic.
+    let mut probe_order: Vec<&Candidate> = candidates.iter().collect();
+    probe_order.sort_by_key(|candidate| {
+        let dlmm_legs = usize::from(candidate.pool_a_dex == "Meteora-DLMM")
+            + usize::from(candidate.pool_b_dex == "Meteora-DLMM");
+        (dlmm_legs, candidate.pool_a_dex, candidate.pool_b_dex)
+    });
+    let probe_limit = std::env::var("CUPROBE_MAX_CANDIDATES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(probe_order.len().min(64));
+    let payer_raw =
+        std::env::var("CUPROBE_PAYER").or_else(|_| std::env::var("SCAN_SIMULATION_PAYER"))?;
+    if payer_raw.trim().is_empty() {
+        return Err("CUPROBE_PAYER (public key only) is required".into());
+    }
+
+    let mut results = Vec::new();
+    for (index, candidate) in probe_order.into_iter().take(probe_limit).enumerate() {
+        eprintln!(
+            "cu_probe: candidate {}/{} pool_a={} pool_b={}",
+            index + 1,
+            probe_limit,
+            candidate.pool_a,
+            candidate.pool_b
+        );
+        let outcome = probe_candidate_cu(
+            &rpc_urls,
+            candidate,
+            &dex_router,
+            &flash_source,
+            payer_raw.trim(),
+        );
+        match outcome {
+            Ok(report) => {
+                eprintln!("cu_probe: candidate {} done", index + 1);
+                results.push(report)
+            }
+            Err(error) => {
+                eprintln!("cu_probe: candidate {} failed: {error}", index + 1);
+                results.push(serde_json::json!({
+                    "event": "cu_probe_candidate_error",
+                    "pool_a": candidate.pool_a.to_string(),
+                    "pool_b": candidate.pool_b.to_string(),
+                    "loan_mint": candidate.loan_mint.to_string(),
+                    "error": error.to_string(),
+                }));
+            }
+        }
+    }
+
+    let best = results
+        .iter()
+        .filter_map(|report| {
+            let profit = report["net_profit_raw"].as_i64()? as i128;
+            Some((profit, report))
+        })
+        .max_by_key(|(profit, _)| *profit);
+    let summary = serde_json::json!({
+        "event": "cu_probe_summary",
+        "cluster": cluster,
+        "candidates_probed": results.len(),
+        "results": results,
+        "best": best.map(|(_, report)| report.clone()).unwrap_or(Value::Null),
+        "transaction_submitted": false,
+    });
+    println!("{}", serde_json::to_string_pretty(&summary)?);
+    Ok(())
+}
+
+/// Quote one live candidate, size its loan, build the flash-arb v1 message
+/// from a public payer key, and simulate it. The simulation result is
+/// reported verbatim: `units_consumed` even when the run fails (missing ATAs
+/// and liquidity failures are expected and must not be hidden).
+fn probe_candidate_cu(
+    urls: &[String],
+    candidate: &Candidate,
+    dex: &dyn DexAdapter,
+    flash: &KaminoKlendAdapter,
+    payer_raw: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let base_keys = [
+        candidate.pool_a,
+        candidate.pool_b,
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.mid_mint,
+        CLOCK_SYSVAR_ID,
+    ];
+    let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    bootstrap.coherent(0)?;
+
+    let pair_a = dex.pool_mints(&candidate.pool_a, &bootstrap)?;
+    let pair_b = dex.pool_mints(&candidate.pool_b, &bootstrap)?;
+    if pair_a.other(&candidate.loan_mint) != Some(candidate.mid_mint)
+        || pair_b.other(&candidate.mid_mint) != Some(candidate.loan_mint)
+    {
+        return Err("candidate pool mints do not form a closed two-pool cycle".into());
+    }
+    let direction_a = swap_for_input(pair_a, candidate.loan_mint)?;
+    let direction_b = swap_for_input(pair_b, candidate.mid_mint)?;
+
+    let initial_a = dex.discover_account_keys(&candidate.pool_a, &bootstrap, direction_a)?;
+    let initial_b = dex.discover_account_keys(&candidate.pool_b, &bootstrap, direction_b)?;
+    let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
+    let first_keys = merge_discovered_keys(&base_keys, &initial_a, &initial_b, &initial_flash);
+    let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
+    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_a)?;
+    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_b)?;
+
+    let refined_a = dex.discover_account_keys(&candidate.pool_a, &discovery_view, direction_a)?;
+    let refined_b = dex.discover_account_keys(&candidate.pool_b, &discovery_view, direction_b)?;
+    let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
+    let final_keys = merge_discovered_keys(&first_keys, &refined_a, &refined_b, &refined_flash);
+    let view = fetch_snapshot_view(urls, &final_keys)?;
+    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_a)?;
+    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_b)?;
+    view.coherent(0)?;
+
+    let loop_def = ArbLoop {
+        flash_reserve: candidate.flash_reserve,
+        loan_mint: candidate.loan_mint,
+        pool_a: candidate.pool_a,
+        pool_b: candidate.pool_b,
+    };
+    let reserve_snapshot = view
+        .get(&candidate.flash_reserve)
+        .ok_or("Kamino reserve missing from coherent snapshot")?;
+    let reserve_state = flash.decode_reserve(reserve_snapshot)?;
+    let reserve_available = reserve_state.available_liquidity();
+    if reserve_state.status() != 0
+        || reserve_state.is_emergency_mode()
+        || reserve_state.config.fees.flash_loan_fee_sf == u64::MAX
+    {
+        return Err(
+            "Kamino reserve is inactive, in emergency mode, or has flash loans disabled".into(),
+        );
+    }
+    if reserve_available == 0 {
+        return Err("Kamino reserve has no available liquidity".into());
+    }
+    let (costs, costs_complete) = external_costs(dex, &view, &loop_def, candidate.mid_mint)?;
+    let sizing = optimize_loan_amount(
+        &loop_def,
+        flash,
+        dex,
+        &view,
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: reserve_available,
+        },
+        128,
+        &costs,
+    )?;
+    let plan = sizing.plan;
+
+    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, &costs) {
+        Ok(result) => result,
+        Err(error) => serde_json::json!({
+            "status": "failed",
+            "reason": error.to_string(),
+            "transaction_submitted": false,
+        }),
+    };
+
+    Ok(serde_json::json!({
+        "event": "cu_probe_candidate",
+        "pool_a": candidate.pool_a.to_string(),
+        "pool_a_dex": candidate.pool_a_dex,
+        "pool_b": candidate.pool_b.to_string(),
+        "pool_b_dex": candidate.pool_b_dex,
+        "loan_mint": candidate.loan_mint.to_string(),
+        "mid_mint": candidate.mid_mint.to_string(),
+        "reserve_available": reserve_available.to_string(),
+        "loan_amount": plan.loan_amount.to_string(),
+        "total_repayment": plan.total_repayment.to_string(),
+        "net_profit_raw": plan.net_profit_raw,
+        "costs_complete": costs_complete,
+        "status": classify_profit(plan.net_profit_raw, costs_complete),
+        "simulation": simulation,
+    }))
 }
 
 fn select_active_kamino_reserves(
@@ -1918,6 +2217,8 @@ fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
                 "Raydium-CLMM"
             } else if program_id == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
                 "Raydium-CPMM"
+            } else if program_id == DammV2Adapter::DEFAULT_PROGRAM_ID {
+                "DAMM-V2"
             } else {
                 continue;
             }
@@ -1950,7 +2251,7 @@ fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
     }
 
     if pools.is_empty() {
-        return Err("inventory file contained no supported DLMM/CLMM/CPMM pools".into());
+        return Err("inventory file contained no supported DLMM/DAMM/CLMM/CPMM pools".into());
     }
     if reserves.is_empty() {
         return Err("inventory file contained no Kamino reserve entries".into());
