@@ -549,10 +549,12 @@ version = "0.1.0"
 dependencies = [
  "arb-errors",
  "arb-types",
+ "serde_json",
  "solana-client",
  "solana-pubkey 2.4.0",
  "solana-sdk",
  "tracing",
+ "ureq",
 ]
 
 [[package]]

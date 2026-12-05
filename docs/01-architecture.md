@@ -12,3 +12,8 @@ Crate boundaries:
 - Operations: observability and apps.
 
 Only ingestion owns external streams. State owns canonical account snapshots. Protocol adapters consume immutable snapshots and return deterministic quotes/instructions. The executor accepts only a risk-approved transaction object.
+
+
+## Raydium CLMM bitmap extension lifecycle
+
+Raydium CLMM account discovery is two-phase: bootstrap decodes PoolState and derives the `pool_tick_array_bitmap_extension` PDA; if directional bitmap traversal reaches the extension range before its snapshot is present, discovery returns that PDA as optional so the existing batched RPC fetch can load it. Discovery then repeats against the enriched snapshot. Extension owner, discriminator, embedded pool ID and slot coherence are mandatory; missing data is never synthesized. The default-bitmap cursor must be advanced to its boundary before extension traversal. See [Raydium CLMM bitmap extension integration](22-raydium-clmm-bitmap-extension.md).

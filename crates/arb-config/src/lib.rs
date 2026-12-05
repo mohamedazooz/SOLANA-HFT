@@ -440,6 +440,7 @@ impl Config {
             "SHYFT_RPC_URL",
             "NODIT_SOLANA_RPC_URL",
             "SOLANA_PUBLICNODE_RPC",
+            "ONFINALITY_RPC_URL",
         ] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
@@ -477,6 +478,7 @@ impl Config {
             "SHYFT_RPC_URL",
             "NODIT_SOLANA_RPC_URL",
             "SOLANA_PUBLICNODE_RPC",
+            "ONFINALITY_RPC_URL",
         ] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
@@ -929,6 +931,7 @@ mod tests {
             "SOLANA_RPC_URL",
             "ALCHEMY_RPC_URL",
             "HELIUS_RPC_URL",
+            "ONFINALITY_RPC_URL",
             "RPC_HTTP_FALLBACK_URLS",
             "SOLANA_RPC_FALLBACK_URLS",
             "SOLANA_RPC_FALLBACK_1",
@@ -961,6 +964,10 @@ mod tests {
             std::env::set_var("SOLANA_RPC_PRIMARY", "https://rpc.primary.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_1", "https://rpc.backup.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_2", "https://rpc.backup-2.example");
+            std::env::set_var(
+                "ONFINALITY_RPC_URL",
+                "https://solana.api.onfinality.example/rpc?apikey=test",
+            );
             std::env::set_var("SOLANA_WS_PRIMARY", "wss://ws.primary.example");
             std::env::set_var("SOLANA_WS_RPC_FALLBACK_URLS", "wss://ws.alt.example");
             std::env::set_var("SOLANA_WS_FALLBACK_1", "wss://ws.solami.example");
@@ -986,7 +993,11 @@ mod tests {
         );
         assert_eq!(
             cfg.rpc_http_fallback_urls,
-            vec!["https://rpc.backup.example", "https://rpc.backup-2.example"]
+            vec![
+                "https://rpc.backup.example",
+                "https://rpc.backup-2.example",
+                "https://solana.api.onfinality.example/rpc?apikey=test"
+            ]
         );
         assert_eq!(cfg.ws_url.as_deref(), Some("wss://ws.primary.example"));
         assert_eq!(

@@ -112,7 +112,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             )?,
             env_urls(
                 "RPC_HTTP_URL",
-                &["RPC_HTTP_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS"],
+                &[
+                    "RPC_HTTP_FALLBACK_URLS",
+                    "SOLANA_RPC_FALLBACK_URLS",
+                    "ONFINALITY_RPC_URL",
+                ],
             )?,
         )
     };

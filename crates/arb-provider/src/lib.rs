@@ -199,6 +199,179 @@ pub fn snapshot_from_parts(
     }
 }
 
+/// Read-only JSON-RPC endpoint health probe.
+///
+/// The probe only issues read methods (`getEpochInfo`, `getSlot`), so it needs
+/// no signing material and cannot mutate cluster state. Provider API keys live
+/// in query strings on most paid endpoints, so every message produced here is
+/// passed through [`redact_url`] before it can reach a log or an error.
+pub mod probe {
+    use super::*;
+    use serde_json::Value;
+    use std::time::Duration;
+
+    /// Per-request ceiling for startup probes. A healthy endpoint answers in
+    /// tens of milliseconds; anything slower is not usable as a quote source.
+    pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Strips query string, fragment and any userinfo (which may carry provider
+    /// API keys) so an endpoint can be logged safely.
+    pub fn redact_url(url: &str) -> String {
+        let without_query = url.split('?').next().unwrap_or(url);
+        let without_fragment = without_query.split('#').next().unwrap_or(without_query);
+        let (scheme, rest) = without_fragment
+            .split_once("://")
+            .unwrap_or(("https", without_fragment));
+        let authority = rest.split('/').next().unwrap_or("unknown");
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        format!("{scheme}://{host}")
+    }
+
+    /// Typed `getEpochInfo` result.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct EpochInfo {
+        pub absolute_slot: u64,
+        pub block_height: u64,
+        pub epoch: u64,
+        pub slot_index: u64,
+        pub slots_in_epoch: u64,
+        /// Absent on nodes that do not report a cumulative transaction count.
+        pub transaction_count: Option<u64>,
+    }
+
+    impl EpochInfo {
+        /// Slots left before the epoch boundary.
+        pub fn slots_remaining(&self) -> u64 {
+            self.slots_in_epoch.saturating_sub(self.slot_index)
+        }
+
+        /// Epoch progress in basis points, saturating at 10_000.
+        pub fn epoch_progress_bps(&self) -> u16 {
+            if self.slots_in_epoch == 0 {
+                return 0;
+            }
+            let scaled = u128::from(self.slot_index).saturating_mul(10_000);
+            let bps = scaled / u128::from(self.slots_in_epoch);
+            u16::try_from(bps).unwrap_or(10_000)
+        }
+    }
+
+    fn u64_field(value: &Value, field: &str) -> ArbResult<u64> {
+        value.get(field).and_then(Value::as_u64).ok_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(format!(
+                "getEpochInfo response missing or non-numeric field `{field}`"
+            )))
+        })
+    }
+
+    /// Parses a `getEpochInfo` `result` object. Unknown extra fields are
+    /// ignored, but a missing or zero-width epoch is rejected rather than
+    /// silently producing a nonsensical progress value.
+    pub fn parse_epoch_info(result: &Value) -> ArbResult<EpochInfo> {
+        let slots_in_epoch = u64_field(result, "slotsInEpoch")?;
+        if slots_in_epoch == 0 {
+            return Err(ArbError::Provider(ProviderError::Transport(
+                "getEpochInfo response reports slotsInEpoch = 0".to_string(),
+            )));
+        }
+        let epoch = EpochInfo {
+            absolute_slot: u64_field(result, "absoluteSlot")?,
+            block_height: u64_field(result, "blockHeight")?,
+            epoch: u64_field(result, "epoch")?,
+            slot_index: u64_field(result, "slotIndex")?,
+            slots_in_epoch,
+            transaction_count: result.get("transactionCount").and_then(Value::as_u64),
+        };
+        if epoch.slot_index > epoch.slots_in_epoch {
+            return Err(ArbError::Provider(ProviderError::Transport(format!(
+                "getEpochInfo response has slotIndex {} beyond slotsInEpoch {}",
+                epoch.slot_index, epoch.slots_in_epoch
+            ))));
+        }
+        Ok(epoch)
+    }
+
+    /// Blocking read-only probe for one HTTP JSON-RPC endpoint.
+    pub struct RpcProbe {
+        url: String,
+        timeout: Duration,
+    }
+
+    impl RpcProbe {
+        pub fn new(url: impl Into<String>) -> Self {
+            Self {
+                url: url.into(),
+                timeout: DEFAULT_PROBE_TIMEOUT,
+            }
+        }
+
+        pub fn with_timeout(mut self, timeout: Duration) -> Self {
+            self.timeout = timeout;
+            self
+        }
+
+        pub fn endpoint(&self) -> &str {
+            &self.url
+        }
+
+        pub fn epoch_info(&self) -> ArbResult<EpochInfo> {
+            parse_epoch_info(&self.call("getEpochInfo")?)
+        }
+
+        pub fn slot(&self) -> ArbResult<u64> {
+            self.call("getSlot")?.as_u64().ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(format!(
+                    "getSlot on {}: response is not an integer",
+                    redact_url(&self.url)
+                )))
+            })
+        }
+
+        fn call(&self, method: &str) -> ArbResult<Value> {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [],
+            });
+            let response = ureq::post(&self.url)
+                .config()
+                .timeout_global(Some(self.timeout))
+                .build()
+                .header("content-type", "application/json")
+                .send_json(&body)
+                .map_err(|error| self.transport(method, error))?;
+            if !response.status().is_success() {
+                return Err(self.transport(method, format!("http status {}", response.status())));
+            }
+            let value: Value = response
+                .into_body()
+                .read_json()
+                .map_err(|error| self.transport(method, error))?;
+            if let Some(error) = value.get("error") {
+                return Err(ArbError::Provider(ProviderError::Transport(format!(
+                    "{method} on {}: rpc error {error}",
+                    redact_url(&self.url)
+                ))));
+            }
+            value.get("result").cloned().ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(format!(
+                    "{method} on {}: response missing `result`",
+                    redact_url(&self.url)
+                )))
+            })
+        }
+
+        fn transport(&self, method: &str, error: impl std::fmt::Display) -> ArbError {
+            let message = error.to_string().replace(&self.url, &redact_url(&self.url));
+            ArbError::Provider(ProviderError::Transport(format!(
+                "{method} on {}: {message}",
+                redact_url(&self.url)
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,5 +526,77 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].provider, ProviderId::new("backup"));
         assert_eq!(accounts[0].slot, clock.slot);
+    }
+
+    #[test]
+    fn epoch_info_parses_mainnet_payload() {
+        let payload = serde_json::json!({
+            "absoluteSlot": 477_386_922u64,
+            "blockHeight": 455_397_532u64,
+            "epoch": 1_105u64,
+            "slotIndex": 26_922u64,
+            "slotsInEpoch": 432_000u64,
+            "transactionCount": 569_652_020_947u64
+        });
+        let info = probe::parse_epoch_info(&payload).unwrap();
+        assert_eq!(info.epoch, 1_105);
+        assert_eq!(info.slot_index, 26_922);
+        assert_eq!(info.slots_in_epoch, 432_000);
+        assert_eq!(info.slots_remaining(), 405_078);
+        assert_eq!(info.epoch_progress_bps(), 623);
+        assert_eq!(info.transaction_count, Some(569_652_020_947));
+    }
+
+    #[test]
+    fn epoch_info_rejects_malformed_or_impossible_payloads() {
+        let missing = serde_json::json!({"absoluteSlot": 1, "slotsInEpoch": 432_000});
+        assert!(probe::parse_epoch_info(&missing).is_err());
+
+        let zero_epoch = serde_json::json!({
+            "absoluteSlot": 1,
+            "blockHeight": 1,
+            "epoch": 1,
+            "slotIndex": 0,
+            "slotsInEpoch": 0
+        });
+        assert!(probe::parse_epoch_info(&zero_epoch).is_err());
+
+        let out_of_range = serde_json::json!({
+            "absoluteSlot": 1,
+            "blockHeight": 1,
+            "epoch": 1,
+            "slotIndex": 432_001,
+            "slotsInEpoch": 432_000
+        });
+        assert!(probe::parse_epoch_info(&out_of_range).is_err());
+    }
+
+    #[test]
+    fn epoch_info_tolerates_absent_transaction_count() {
+        let payload = serde_json::json!({
+            "absoluteSlot": 10,
+            "blockHeight": 10,
+            "epoch": 0,
+            "slotIndex": 10,
+            "slotsInEpoch": 432_000
+        });
+        let info = probe::parse_epoch_info(&payload).unwrap();
+        assert_eq!(info.transaction_count, None);
+    }
+
+    #[test]
+    fn redact_url_strips_provider_credentials() {
+        assert_eq!(
+            probe::redact_url("https://solana.api.onfinality.io/rpc?apikey=secret"),
+            "https://solana.api.onfinality.io"
+        );
+        assert_eq!(
+            probe::redact_url("https://mainnet.helius-rpc.com/?api-key=secret"),
+            "https://mainnet.helius-rpc.com"
+        );
+        assert_eq!(
+            probe::redact_url("https://user:pass@rpc.example/path#frag"),
+            "https://rpc.example"
+        );
     }
 }

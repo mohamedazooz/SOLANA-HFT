@@ -70,6 +70,12 @@ struct Args {
     #[arg(long, value_name = "N")]
     max_cycles: Option<u64>,
 
+    /// Probe every configured HTTP RPC endpoint with a read-only
+    /// `getEpochInfo` call, print the result, and exit without starting the
+    /// engine. Loads no signing material and submits nothing.
+    #[arg(long)]
+    probe_rpc: bool,
+
     /// Engage the kill switch and exit after this many consecutive cycles
     /// that failed at the process level.
     #[arg(long, default_value_t = 10)]
@@ -204,6 +210,11 @@ fn run(args: &Args) -> ArbResult<i32> {
         enable_live_submit: config.enable_live_submit,
     };
 
+    if args.probe_rpc {
+        probe_rpc_endpoints(&rpc_pool(&config)?, probe_timeout_from_env());
+        return Ok(0);
+    }
+
     if strategy.loops.is_empty() {
         return Err(ArbError::Config(ConfigError::InvalidValue {
             field: "strategy.loops",
@@ -211,12 +222,8 @@ fn run(args: &Args) -> ArbResult<i32> {
         }));
     }
 
-    let rpc_url = config.rpc_http_url.clone().ok_or_else(|| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "rpc_http_url",
-            reason: "required: the engine needs an RPC endpoint".into(),
-        })
-    })?;
+    let rpc_urls = rpc_pool(&config)?;
+    let rpc_url = rpc_urls[0].clone();
     let landing = policy.decide();
     if landing == LandingDecision::LiveSubmit {
         return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -255,6 +262,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         execution_rpc = %redacted_url(&rpc_url),
         "HTTP RPC provider pool configured (WebSocket capture remains independent)"
     );
+    probe_rpc_endpoints(&rpc_urls[..1], STARTUP_PROBE_TIMEOUT);
     let finalized_fetcher = RpcFetcher {
         rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized()),
         provider: ProviderId::new("rpc-finalized"),
@@ -2493,19 +2501,76 @@ fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
 
 /// Strips any query string (which may carry provider API keys) before logging.
 fn redacted_url(url: &str) -> String {
-    let without_query = url
-        .split('?')
-        .next()
-        .unwrap_or(url)
-        .split('#')
-        .next()
-        .unwrap_or(url);
-    let (scheme, rest) = without_query
-        .split_once("://")
-        .unwrap_or(("https", without_query));
-    let authority = rest.split('/').next().unwrap_or("unknown");
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("{scheme}://{host}")
+    arb_provider::probe::redact_url(url)
+}
+
+/// Primary HTTP endpoint plus ordered, de-duplicated failovers from config.
+fn rpc_pool(config: &arb_config::Config) -> ArbResult<Vec<String>> {
+    let primary = config.rpc_http_url.clone().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "rpc_http_url",
+            reason: "required: the engine needs an RPC endpoint".into(),
+        })
+    })?;
+    let mut urls = vec![primary];
+    for url in &config.rpc_http_fallback_urls {
+        if !urls.contains(url) {
+            urls.push(url.clone());
+        }
+    }
+    Ok(urls)
+}
+
+/// Ceiling for the single primary-endpoint probe at startup. Bounded so a dead
+/// endpoint cannot stall boot; the whole pool is checked on demand with
+/// `--probe-rpc`.
+const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `RPC_PROBE_TIMEOUT_MS` (default 10s, clamped to 0.5-30s) bounds each
+/// `--probe-rpc` request; slow links need more than the startup budget.
+fn probe_timeout_from_env() -> Duration {
+    let ms = std::env::var("RPC_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(10_000)
+        .clamp(500, 30_000);
+    Duration::from_millis(ms)
+}
+
+/// Read-only check over the configured HTTP pool: confirms each endpoint
+/// answers `getEpochInfo` and reports the cluster clock it observed, so a
+/// stalled or stale node is visible before it is trusted for quotes. Failures
+/// are warnings, not fatal errors: the provider registry already fails over per
+/// fetch, and offline/simulate-only mode must remain usable.
+fn probe_rpc_endpoints(urls: &[String], timeout: Duration) {
+    for (index, url) in urls.iter().enumerate() {
+        let started = Instant::now();
+        match arb_provider::probe::RpcProbe::new(url.clone())
+            .with_timeout(timeout)
+            .epoch_info()
+        {
+            Ok(info) => info!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                slot = info.absolute_slot,
+                block_height = info.block_height,
+                epoch = info.epoch,
+                slot_index = info.slot_index,
+                slots_in_epoch = info.slots_in_epoch,
+                slots_remaining = info.slots_remaining(),
+                epoch_progress_bps = info.epoch_progress_bps(),
+                latency_ms = started.elapsed().as_millis() as u64,
+                "RPC endpoint healthy (getEpochInfo)"
+            ),
+            Err(error) => warn!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                latency_ms = started.elapsed().as_millis() as u64,
+                error = %error,
+                "RPC endpoint probe failed; continuing with the failover pool"
+            ),
+        }
+    }
 }
 
 fn new_rpc(url: &str) -> RpcClient {

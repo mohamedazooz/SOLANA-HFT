@@ -2317,6 +2317,63 @@ mod tests {
     }
 
     #[test]
+    fn default_bitmap_exhaustion_transitions_to_extension_boundary() {
+        let mut positive = [0u64; 8];
+        positive[0] = 1; // first positive extension TickArray
+        let mut negative = [0u64; 8];
+        negative[7] = 1u64 << 63; // first negative extension TickArray
+        let extension = ClmmBitmapExtension {
+            pool_id: Pubkey::default(),
+            positive: {
+                let mut maps = [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT];
+                maps[0] = Bitmap512::from_limbs(positive);
+                maps
+            },
+            negative: {
+                let mut maps = [Bitmap512::from_limbs([0; 8]); EXTENSION_BITMAP_COUNT];
+                maps[0] = Bitmap512::from_limbs(negative);
+                maps
+            },
+        };
+        let empty_default = Bitmap1024::from_limbs([0; 16]);
+
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                Some(&extension),
+                0,
+                false,
+            )
+            .expect("positive extension transition"),
+            Some(307_200),
+        );
+        assert_eq!(
+            next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                Some(&extension),
+                0,
+                true,
+            )
+            .expect("negative extension transition"),
+            Some(-307_800),
+        );
+
+        for zero_for_one in [false, true] {
+            let error = next_initialized_tick_array_start_with_ext(
+                empty_default,
+                10,
+                None,
+                0,
+                zero_for_one,
+            )
+            .expect_err("extension is mandatory after the default bitmap is exhausted");
+            assert!(error.to_string().contains("bitmap extension"), "{error}");
+        }
+    }
+
+    #[test]
     fn extension_next_array_negative_vectors() {
         let mut ext = ClmmBitmapExtension {
             pool_id: Pubkey::default(),

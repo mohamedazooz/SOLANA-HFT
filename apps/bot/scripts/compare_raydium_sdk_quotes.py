@@ -27,9 +27,19 @@ def main() -> int:
     sdk_pools = {pool["poolId"]: pool for pool in sdk.get("pools", [])}
     rust_pools = {pool["poolId"]: pool for pool in rust.get("pools", [])}
     failures = []
+    # Clock is intentionally sampled independently by the SDK and Rust
+    # harnesses; it is time-varying and must not be treated as pool-state drift.
     matched_quotes = 0
+    amount_out_matches = 0
+    fee_matches = 0
+    remaining_accounts_matches = 0
+    tick_sequence_matches = 0
     dynamic_fee_matches = 0
     skipped_quotes = 0
+    sdk_fee_wrapper_zero_quotes = 0
+    execution_price_quotes = 0
+    price_impact_quotes = 0
+    next_initialized_tick_quotes = 0
     pool_summaries = []
     # The Clock sysvar is sampled independently by each harness and changes
     # every slot; it is not pool state, so it must not be treated as drift.
@@ -40,12 +50,27 @@ def main() -> int:
         if rust_pool is None:
             failures.append(f"{pool_id}: Rust harness did not return this pool")
             continue
+        for field in ("tickSpacing", "tickCurrent", "sqrtPriceX64"):
+            if sdk_pool.get(field) != rust_pool.get(field):
+                failures.append(
+                    f"{pool_id}: {field} differs SDK={sdk_pool.get(field)} Rust={rust_pool.get(field)}"
+                )
         if sdk_pool.get("poolDataDigest") != rust_pool.get("poolDataDigest"):
             failures.append(
                 f"{pool_id}: pool account changed between SDK and Rust snapshots "
                 f"(SDK slot={sdk_pool.get('slot')}, Rust slot={rust_pool.get('slot')})"
             )
             continue
+
+        sdk_extension = sdk_pool.get("extensionPda")
+        sdk_extension_present = sdk_pool.get("accountDigests", {}).get(sdk_extension) is not None
+        rust_extension_accounts = {
+            quote.get("extensionAccount")
+            for quote in rust_pool.get("quotes", [])
+            if quote.get("extensionAccount")
+        }
+        if sdk_extension_present and rust_extension_accounts and rust_extension_accounts != {sdk_extension}:
+            failures.append(f"{pool_id}: Rust extension fixed account does not match SDK PDA")
 
         sdk_digests = sdk_pool.get("accountDigests", {})
         rust_digests = rust_pool.get("accountDigests", {})
@@ -65,6 +90,14 @@ def main() -> int:
         is_dynamic = bool(dynamic and int(dynamic.get("dynamicFeeControl", 0)) > 0)
 
         for key, sdk_quote in sdk_quotes.items():
+            if int(sdk_quote.get("feeRaw", "0")) > 0 and sdk_quote.get("sdkFormattedFeeRaw") == "0":
+                sdk_fee_wrapper_zero_quotes += 1
+            if sdk_quote.get("executionPriceX64") is not None:
+                execution_price_quotes += 1
+            if sdk_quote.get("priceImpact") is not None:
+                price_impact_quotes += 1
+            if sdk_quote.get("nextInitializedTick") is not None:
+                next_initialized_tick_quotes += 1
             if sdk_quote.get("error") or sdk_quote.get("allTrade") is False:
                 skipped_quotes += 1
                 continue
@@ -87,16 +120,51 @@ def main() -> int:
                     f"{pool_id} {key}: amountOut differs SDK={sdk_out} Rust={rust_out} diff={out_diff}"
                 )
                 continue
+            amount_out_matches += 1
+
+            quote_ok = True
             if fee_diff > 1:
                 failures.append(
                     f"{pool_id} {key}: fee differs SDK={sdk_fee} Rust={rust_fee} diff={fee_diff}"
                 )
-                continue
+                quote_ok = False
+            else:
+                fee_matches += 1
 
-            matched_quotes += 1
-            pool_matches += 1
-            if is_dynamic:
-                dynamic_fee_matches += 1
+            sdk_remaining = sdk_quote.get("remainingAccounts", [])
+            rust_remaining = rust_quote.get("remainingAccounts", [])
+            # SDK V2 deliberately appends extra TickArrays for swap execution.
+            # Rust may quote with the exact subset it traversed; require that
+            # subset to appear in SDK's walk order, not an identical list size.
+            def is_ordered_subsequence(needles, haystack):
+                it = iter(haystack)
+                return all(any(candidate == needle for candidate in it) for needle in needles)
+
+            if not is_ordered_subsequence(rust_remaining, sdk_remaining):
+                failures.append(
+                    f"{pool_id} {key}: Rust TickArrays are not an ordered subset of SDK accounts "
+                    f"SDK={sdk_remaining} Rust={rust_remaining}"
+                )
+                quote_ok = False
+            else:
+                remaining_accounts_matches += 1
+
+            sdk_sequence = [entry.get("address") for entry in sdk_quote.get("tickArraySequence", [])]
+            rust_sequence = [entry.get("address") for entry in rust_quote.get("tickArraySequence", [])]
+            if not is_ordered_subsequence(rust_sequence, sdk_sequence):
+                failures.append(
+                    f"{pool_id} {key}: Rust TickArray sequence is not an ordered subset of SDK "
+                    f"SDK={sdk_sequence} Rust={rust_sequence}"
+                )
+                quote_ok = False
+            else:
+                tick_sequence_matches += 1
+
+            if quote_ok:
+                matched_quotes += 1
+                pool_matches += 1
+                if is_dynamic:
+                    dynamic_fee_matches += 1
 
         pool_summaries.append({
             "poolId": pool_id,
@@ -120,6 +188,15 @@ def main() -> int:
         "result": "passed" if not failures else "failed",
         "sdkVersion": sdk.get("sdkVersion"),
         "matchedQuotes": matched_quotes,
+        "amountOutMatches": amount_out_matches,
+        "feeMatches": fee_matches,
+        "sdkFeeWrapperZeroQuotes": sdk_fee_wrapper_zero_quotes,
+        "feeExtractionMethod": "PoolUtils.computeAmountOut().fee (raw BN)",
+        "executionPriceQuotesAvailable": execution_price_quotes,
+        "priceImpactQuotesAvailable": price_impact_quotes,
+        "nextInitializedTickQuotesAvailable": next_initialized_tick_quotes,
+        "remainingAccountsMatches": remaining_accounts_matches,
+        "tickArraySequenceMatches": tick_sequence_matches,
         "dynamicFeeMatchedQuotes": dynamic_fee_matches,
         "skippedQuotes": skipped_quotes,
         "pools": pool_summaries,

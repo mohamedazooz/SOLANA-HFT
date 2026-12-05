@@ -119,11 +119,16 @@ fn run() -> Result<Value, Box<dyn Error>> {
         Duration::from_secs(30),
         CommitmentConfig::confirmed(),
     );
-    let adapter = RaydiumClmmAdapter::new(Pubkey::from_str(PROGRAM)?, 8, 0)?;
+    let program_id = Pubkey::from_str(PROGRAM)?;
+    let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
     for pool_text in POOLS {
         let pool = Pubkey::from_str(pool_text)?;
+        let (extension_key, _) = Pubkey::find_program_address(
+            &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
+            &program_id,
+        );
         let bootstrap = fetch_view(&rpc, &[pool])?;
         let pair = adapter.pool_mints(&pool, &bootstrap)?;
         let directions = [SwapForY::X_TO_Y, SwapForY::Y_TO_X];
@@ -162,6 +167,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
         }
 
         let pool_snapshot = view.get(&pool).ok_or("pool missing from final view")?;
+        let pool_state = adapter.decode_pool(pool_snapshot)?;
         let decimals_x = *view
             .get(&pair.x)
             .ok_or("mint X missing")?
@@ -199,17 +205,47 @@ fn run() -> Result<Value, Box<dyn Error>> {
                     "B_TO_A"
                 };
                 match adapter.quote_exact_in(&pool, &view, amount, direction) {
-                    Ok(q) => quotes.push(json!({
-                        "direction": direction_name,
-                        "amountInRaw": amount.to_string(),
-                        "amountOutRaw": q.amount_out.to_string(),
-                        "lpFeeRaw": q.fee.to_string(),
-                        "protocolFeeRaw": q.protocol_fee.to_string(),
-                        "feeRaw": q.fee.saturating_add(q.protocol_fee).to_string(),
-                        "inputTransferFeeRaw": q.input_transfer_fee.to_string(),
-                        "outputTransferFeeRaw": q.output_transfer_fee.to_string(),
-                        "requiredAccounts": q.required_accounts.len()
-                    })),
+                    Ok(q) => {
+                        // TickArray accounts are the remaining-account list.
+                        // The bitmap extension is a distinct fixed account in
+                        // swap_v2 and must not be mixed into that ordered list.
+                        let remaining_accounts: Vec<String> = q
+                            .traversed_aux_accounts
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect();
+                        let extension_account = q
+                            .required_accounts
+                            .contains(&extension_key)
+                            .then(|| extension_key.to_string());
+                        let tick_array_sequence = q
+                            .traversed_aux_accounts
+                            .iter()
+                            .map(|key| {
+                                let snapshot =
+                                    view.get(key).ok_or("traversed TickArray missing")?;
+                                let tick_array = adapter.decode_tick_array(snapshot)?;
+                                Ok(json!({
+                                    "address": key.to_string(),
+                                    "startTickIndex": tick_array.start_tick_index,
+                                }))
+                            })
+                            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                        quotes.push(json!({
+                            "direction": direction_name,
+                            "amountInRaw": amount.to_string(),
+                            "amountOutRaw": q.amount_out.to_string(),
+                            "lpFeeRaw": q.fee.to_string(),
+                            "protocolFeeRaw": q.protocol_fee.to_string(),
+                            "feeRaw": q.fee.saturating_add(q.protocol_fee).to_string(),
+                            "inputTransferFeeRaw": q.input_transfer_fee.to_string(),
+                            "outputTransferFeeRaw": q.output_transfer_fee.to_string(),
+                            "requiredAccounts": q.required_accounts.len(),
+                            "extensionAccount": extension_account,
+                            "remainingAccounts": remaining_accounts,
+                            "tickArraySequence": tick_array_sequence
+                        }));
+                    }
                     Err(error) => quotes.push(json!({
                         "direction": direction_name,
                         "amountInRaw": amount.to_string(),
@@ -227,6 +263,9 @@ fn run() -> Result<Value, Box<dyn Error>> {
             "accountDigests": account_digests,
             "mintA": { "address": pair.x.to_string(), "decimals": decimals_x },
             "mintB": { "address": pair.y.to_string(), "decimals": decimals_y },
+            "tickSpacing": pool_state.tick_spacing,
+            "tickCurrent": pool_state.tick_current,
+            "sqrtPriceX64": pool_state.sqrt_price_x64.to_string(),
             "quotes": quotes
         }));
     }
