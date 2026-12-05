@@ -54,6 +54,15 @@ struct Pool {
     mint_x: Pubkey,
     mint_y: Pubkey,
     dex: &'static str,
+    /// Reserve/vault token accounts; `Pubkey::default()` when unknown
+    /// (inventory-file entries), which marks the pool as unverifiable.
+    vault_x: Pubkey,
+    vault_y: Pubkey,
+    /// Measured executable-liquidity proxy used to prioritize monitoring:
+    /// CLMM = on-chain in-range liquidity, DLMM/CPMM = sum of both vault
+    /// balances (raw units; cross-mint comparison is a heuristic).
+    /// `0` = unknown (inventory-file entries sort last).
+    rank: u128,
 }
 
 #[derive(Debug, Clone)]
@@ -172,6 +181,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
+    let per_dex_limit = monitored_pools_per_dex();
+    let (pools, monitor_dropped) = keep_most_liquid_per_dex(pools, per_dex_limit);
+    eprintln!(
+        "monitoring the most liquid pools per DEX (limit {per_dex_limit}): kept {}, dropped {monitor_dropped}",
+        pools.len()
+    );
 
     let dlmm_count = pools.iter().filter(|p| p.dex == "Meteora-DLMM").count();
     let damm_count = pools.iter().filter(|p| p.dex == "DAMM-V2").count();
@@ -350,11 +365,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
         if Instant::now() >= next_rescan {
-            let (fresh_pools, fresh_reserves) = if cluster == "devnet" {
+            let (mut fresh_pools, fresh_reserves) = if cluster == "devnet" {
                 discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
             } else {
                 load_inventory()?
             };
+            fresh_pools.sort_by_key(|pool| (pool.dex, pool.key));
+            fresh_pools.dedup_by_key(|pool| pool.key);
+            let (fresh_pools, _) = keep_most_liquid_per_dex(fresh_pools, monitored_pools_per_dex());
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
             let fresh_candidates = build_candidates(&fresh_pools, &fresh_best);
@@ -2055,6 +2073,7 @@ fn discover_devnet_inventory(
 
     let provider = ProviderId::new("devnet-program-account-discovery");
     let mut pools = Vec::new();
+    let mut empty_clmm = 0usize;
     for (key, account) in dlmm_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
         if let Ok(state) = dlmm.decode_lb_pair(&snapshot) {
@@ -2064,6 +2083,9 @@ fn discover_devnet_inventory(
                     mint_x: state.token_x_mint,
                     mint_y: state.token_y_mint,
                     dex: "Meteora-DLMM",
+                    vault_x: state.reserve_x,
+                    vault_y: state.reserve_y,
+                    rank: 0,
                 });
             }
         }
@@ -2072,11 +2094,18 @@ fn discover_devnet_inventory(
         let snapshot = discovery_snapshot(key, account, &provider);
         if let Ok(state) = clmm.decode_pool(&snapshot) {
             if state.token_mint_0 != state.token_mint_1 {
+                if state.liquidity == 0 {
+                    empty_clmm += 1;
+                    continue;
+                }
                 pools.push(Pool {
                     key,
                     mint_x: state.token_mint_0,
                     mint_y: state.token_mint_1,
                     dex: "Raydium-CLMM",
+                    vault_x: state.token_vault_0,
+                    vault_y: state.token_vault_1,
+                    rank: state.liquidity,
                 });
             }
         }
@@ -2090,6 +2119,9 @@ fn discover_devnet_inventory(
                     mint_x: state.token_0_mint,
                     mint_y: state.token_1_mint,
                     dex: "Raydium-CPMM",
+                    vault_x: state.token_0_vault,
+                    vault_y: state.token_1_vault,
+                    rank: 0,
                 });
             }
         }
@@ -2105,12 +2137,22 @@ fn discover_devnet_inventory(
             });
         }
     }
+    // Empty vaults poison route candidates: every exact-quote evaluation
+    // spent on a dead pool is budget lost for a live one. Only pools that
+    // share a mint pair with another pool can form a route, so vault
+    // balances are fetched just for those (CLMM pools were already filtered
+    // by on-chain `liquidity`, which implies funded vaults).
+    let before = pools.len();
+    let (pools, dropped_dead) = filter_pools_without_vault_liquidity(pools, rpc_urls)?;
     eprintln!(
-        "Devnet on-chain inventory: DLMM={}, CLMM={}, CPMM={}, Kamino reserves={}",
+        "Devnet on-chain inventory: DLMM={}, CLMM={}, CPMM={}, Kamino reserves={} | liquidity filter: empty CLMM={}, dead DLMM/CPMM dropped={} of {}",
         pools.iter().filter(|p| p.dex == "Meteora-DLMM").count(),
         pools.iter().filter(|p| p.dex == "Raydium-CLMM").count(),
         pools.iter().filter(|p| p.dex == "Raydium-CPMM").count(),
-        reserves.len()
+        reserves.len(),
+        empty_clmm,
+        dropped_dead,
+        before
     );
     if pools.is_empty() {
         return Err("Devnet on-chain discovery found no supported Meteora/Raydium pools".into());
@@ -2180,6 +2222,161 @@ fn fetch_program_accounts(
     .into())
 }
 
+/// Fetch SPL token account amounts (8 bytes at offset 64) in batches of 100.
+/// A missing or unparsable account is treated as a zero balance.
+fn fetch_token_account_amounts(
+    rpc_urls: &[String],
+    keys: &[Pubkey],
+) -> Result<HashMap<Pubkey, u64>, Box<dyn Error>> {
+    const BATCH: usize = 100;
+    let mut amounts = HashMap::with_capacity(keys.len());
+    for batch in keys.chunks(BATCH) {
+        let mut failures = Vec::new();
+        for url in rpc_urls {
+            let rpc = RpcClient::new_with_timeout_and_commitment(
+                url.clone(),
+                Duration::from_secs(30),
+                CommitmentConfig::confirmed(),
+            );
+            let mut attempt = 0;
+            loop {
+                match rpc
+                    .get_multiple_accounts_with_commitment(batch, CommitmentConfig::confirmed())
+                {
+                    Ok(response) => {
+                        for (key, account) in batch.iter().zip(response.value.iter()) {
+                            let amount = account
+                                .as_ref()
+                                .and_then(|acc| {
+                                    let data = &acc.data;
+                                    if data.len() >= 72 {
+                                        Some(u64::from_le_bytes(data[64..72].try_into().unwrap()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            amounts.insert(*key, amount);
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        attempt += 1;
+                        if attempt >= 3 {
+                            failures.push(format!("{url}: {err}"));
+                            break;
+                        }
+                    }
+                }
+            }
+            if failures.is_empty() {
+                break;
+            }
+        }
+        if !failures.is_empty() {
+            return Err(format!(
+                "token account amount fetch failed across providers: {}",
+                failures.join(" | ")
+            )
+            .into());
+        }
+    }
+    Ok(amounts)
+}
+
+/// Drop pools whose reserve/vault token accounts are empty. Only pools that
+/// share a normalized mint pair with at least one other pool can form a
+/// candidate route, so vault balances are fetched only for those. Pools with
+/// unknown vaults (`Pubkey::default()`, inventory-file entries) are kept but
+/// counted. Returns the surviving pools and the number dropped.
+fn filter_pools_without_vault_liquidity(
+    pools: Vec<Pool>,
+    rpc_urls: &[String],
+) -> Result<(Vec<Pool>, usize), Box<dyn Error>> {
+    let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
+    for pool in &pools {
+        let pair = if pool.mint_x < pool.mint_y {
+            (pool.mint_x, pool.mint_y)
+        } else {
+            (pool.mint_y, pool.mint_x)
+        };
+        *pair_counts.entry(pair).or_default() += 1;
+    }
+
+    let mut vault_keys: Vec<Pubkey> = Vec::new();
+    let mut checked = Vec::with_capacity(pools.len());
+    for pool in &pools {
+        let pair = if pool.mint_x < pool.mint_y {
+            (pool.mint_x, pool.mint_y)
+        } else {
+            (pool.mint_y, pool.mint_x)
+        };
+        let routable = pair_counts.get(&pair).copied().unwrap_or(0) > 1;
+        let known = pool.vault_x != Pubkey::default() && pool.vault_y != Pubkey::default();
+        if routable && known {
+            vault_keys.push(pool.vault_x);
+            vault_keys.push(pool.vault_y);
+            checked.push(true);
+        } else {
+            checked.push(false);
+        }
+    }
+
+    let amounts = fetch_token_account_amounts(rpc_urls, &vault_keys)?;
+    let mut kept = Vec::with_capacity(pools.len());
+    let mut dropped = 0usize;
+    for (mut pool, needs_check) in pools.into_iter().zip(checked) {
+        if needs_check {
+            let amount = |vault: Pubkey| amounts.get(&vault).copied().unwrap_or(0u64);
+            let (x, y) = (amount(pool.vault_x), amount(pool.vault_y));
+            if x > 0 && y > 0 {
+                pool.rank = u128::from(x) + u128::from(y);
+                kept.push(pool);
+            } else {
+                dropped += 1;
+            }
+        } else {
+            kept.push(pool);
+        }
+    }
+    Ok((kept, dropped))
+}
+
+/// Keep at most `limit` pools per DEX family, prioritized by measured
+/// liquidity rank (unknown ranks sort last, tie-broken by pool key for a
+/// deterministic walk). Returns the number of pools dropped.
+fn keep_most_liquid_per_dex(pools: Vec<Pool>, limit: usize) -> (Vec<Pool>, usize) {
+    let mut ordered = pools;
+    ordered.sort_by(|a, b| {
+        a.dex
+            .cmp(b.dex)
+            .then(b.rank.cmp(&a.rank))
+            .then(a.key.cmp(&b.key))
+    });
+    let mut kept = Vec::with_capacity(ordered.len());
+    let mut per_dex: HashMap<&'static str, usize> = HashMap::new();
+    let mut dropped = 0usize;
+    for pool in ordered {
+        let count = per_dex.entry(pool.dex).or_default();
+        if *count < limit {
+            *count += 1;
+            kept.push(pool);
+        } else {
+            dropped += 1;
+        }
+    }
+    kept.sort_by_key(|pool| (pool.dex, pool.key));
+    (kept, dropped)
+}
+
+fn monitored_pools_per_dex() -> usize {
+    std::env::var("SCAN_MAX_POOLS_PER_DEX")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 500)
+}
+
 fn discovery_snapshot(
     pubkey: Pubkey,
     account: solana_sdk::account::Account,
@@ -2239,6 +2436,9 @@ fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
             mint_x,
             mint_y,
             dex,
+            vault_x: Pubkey::default(),
+            vault_y: Pubkey::default(),
+            rank: 0,
         });
     }
 
@@ -2389,6 +2589,9 @@ mod tests {
             mint_x,
             mint_y,
             dex,
+            vault_x: Pubkey::default(),
+            vault_y: Pubkey::default(),
+            rank: 0,
         }
     }
 
