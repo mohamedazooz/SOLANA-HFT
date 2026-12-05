@@ -18,6 +18,7 @@ use arb_strategy::evaluation::{
 };
 use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
+use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
@@ -82,37 +83,6 @@ fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Compute the closing swap's on-chain `min_amount_out` needed to guarantee
-/// the risk-configured net-profit floor. `gross - net` is the exact external
-/// cost valuation already committed by `evaluate_loop`, denominated in raw
-/// units of the loan mint. All arithmetic is checked before instruction build.
-fn required_final_leg_output(
-    total_repayment: u64,
-    gross_profit_raw: i128,
-    net_profit_raw: i128,
-    min_net_profit_raw: i128,
-) -> ArbResult<u64> {
-    let reject =
-        |reason: String| ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(reason));
-    if min_net_profit_raw < 0 {
-        return Err(reject("min_net_profit_raw cannot be negative".into()));
-    }
-    let external_costs_raw = gross_profit_raw
-        .checked_sub(net_profit_raw)
-        .filter(|cost| *cost >= 0)
-        .ok_or_else(|| {
-            reject("net profit exceeds gross profit or cost valuation overflowed".into())
-        })?;
-    let required_profit_raw = external_costs_raw
-        .checked_add(min_net_profit_raw)
-        .ok_or_else(|| reject("required profit floor overflowed".into()))?;
-    let required_profit = u64::try_from(required_profit_raw)
-        .map_err(|_| reject("required profit floor does not fit u64".into()))?;
-    total_repayment
-        .checked_add(required_profit)
-        .ok_or_else(|| reject("required final output overflows u64".into()))
 }
 
 /// Rank one candidate by expected value after its candidate-specific Jito tip.
@@ -488,29 +458,16 @@ impl Engine {
             plan.reprice_external_costs(&costs)?;
         }
 
-        let slippage_num = 10_000u64
-            .checked_sub(self.risk.max_slippage_bps)
-            .ok_or_else(|| {
-                ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(
-                    "max_slippage_bps >= 10000".into(),
-                ))
-            })?;
-        let min_out_a = arb_math::ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
-        let min_out_b_slippage =
-            arb_math::ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
         // Enforce the configured *net* profit floor on-chain through the
         // closing swap's min_amount_out. The required output includes the
         // flash-loan repayment, the already-priced external costs converted
         // into loan-mint raw units, and the operator's minimum net-profit
         // threshold. A stale quote or adverse execution therefore reverts
         // atomically instead of merely repaying the loan at zero/low profit.
-        let min_out_b_profit = required_final_leg_output(
-            plan.total_repayment,
-            plan.gross_profit_raw,
-            plan.net_profit_raw,
-            self.risk.min_net_profit_raw,
-        )?;
-        let min_out_b = min_out_b_slippage.max(min_out_b_profit);
+        // Limits come from the shared tx_limits module so the scanner
+        // simulates under the exact same constraints.
+        let limits = TxExecutionLimits::from(&self.risk);
+        let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
 
         if let Some(ledger) = &self.risk_ledger {
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
@@ -565,8 +522,8 @@ impl Engine {
         )?;
 
         let budget = V1Budget {
-            compute_unit_limit: self.risk.compute_unit_limit,
-            loaded_accounts_data_size_limit: self.risk.loaded_accounts_data_size_limit,
+            compute_unit_limit: limits.compute_unit_limit,
+            loaded_accounts_data_size_limit: limits.loaded_accounts_data_size_limit,
             priority_fee_lamports,
             heap_size: None,
         };
@@ -1034,7 +991,7 @@ mod tests {
 
 #[cfg(test)]
 mod final_output_floor_tests {
-    use super::required_final_leg_output;
+    use arb_strategy::tx_limits::required_final_leg_output;
 
     #[test]
     fn final_swap_floor_covers_repayment_costs_and_minimum_net_profit() {
