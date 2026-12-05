@@ -1090,17 +1090,23 @@ fn simulate_flash_plan(
         }
     }
 
-    let slippage_bps = std::env::var("SCAN_SIMULATION_SLIPPAGE_BPS")
+    // Mirror the live engine's constraints exactly: same slippage floor
+    // default, same on-chain net-profit floor, same budgets. A scanner
+    // simulation must exercise the transaction the engine would submit.
+    let mut limits = arb_strategy::tx_limits::TxExecutionLimits::scanner_defaults();
+    if let Some(value) = std::env::var("SCAN_SIMULATION_SLIPPAGE_BPS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(100)
-        .clamp(0, 5_000);
-    let min_out_a = u64::try_from(
-        u128::from(plan.leg_a.amount_out) * u128::from(10_000 - slippage_bps) / 10_000,
-    )?;
-    let min_out_b = u64::try_from(
-        u128::from(plan.leg_b.amount_out) * u128::from(10_000 - slippage_bps) / 10_000,
-    )?;
+    {
+        limits.max_slippage_bps = value.clamp(0, 5_000);
+    }
+    if let Some(value) = std::env::var("SCAN_MIN_NET_PROFIT_RAW")
+        .ok()
+        .and_then(|value| value.parse::<i128>().ok())
+    {
+        limits.min_net_profit_raw = value;
+    }
+    let (min_out_a, min_out_b) = limits.closing_min_outputs(plan)?;
 
     let tip = if costs.tip_lamports == 0 {
         None
@@ -1133,10 +1139,10 @@ fn simulate_flash_plan(
         min_out_b,
     )?;
     let budget = V1Budget {
-        compute_unit_limit: 1_400_000,
-        loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        compute_unit_limit: limits.compute_unit_limit,
+        loaded_accounts_data_size_limit: limits.loaded_accounts_data_size_limit,
         priority_fee_lamports: costs.priority_fee_lamports,
-        heap_size: Some(256 * 1024),
+        heap_size: None,
     };
     let sealed = seal_message_v1(
         &payer,

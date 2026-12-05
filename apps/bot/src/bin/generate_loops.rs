@@ -61,29 +61,23 @@ struct LoopKey {
     flash_reserve: Pubkey,
 }
 
-fn normalize_pair(a: &Pubkey, b: &Pubkey) -> (Pubkey, Pubkey) {
-    if a <= b {
-        (*a, *b)
-    } else {
-        (*b, *a)
-    }
-}
-
 fn loops_from_report(report: &ScanReport, max_loops: usize) -> (Vec<serde_json::Value>, usize) {
     let mut seen = BTreeSet::new();
     let mut loops = Vec::new();
     for route in &report.candidate_routes {
-        let (pool_a, pool_b) = normalize_pair(&route.pool_a.0, &route.pool_b.0);
+        // The route is directed: A->B and B->A are distinct arbitrage
+        // directions that can differ in profitability, so deduplication
+        // keys on the exact scanned tuple instead of a sorted pair.
         let key = LoopKey {
             loan_mint: route.loan_mint.0,
-            pool_a,
-            pool_b,
+            pool_a: route.pool_a.0,
+            pool_b: route.pool_b.0,
             flash_reserve: route.flash_reserve.0,
         };
         if !seen.insert(key) {
             continue;
         }
-        let (pool_a_str, pool_b_str) = (pool_a.to_string(), pool_b.to_string());
+        let (pool_a_str, pool_b_str) = (route.pool_a.0.to_string(), route.pool_b.0.to_string());
         loops.push(serde_json::json!({
             "flash_reserve": route.flash_reserve.0.to_string(),
             "loan_mint": route.loan_mint.0.to_string(),
@@ -164,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn dedupes_symmetric_pairs_and_caps_output() {
+    fn keeps_both_directions_and_caps_output() {
         let a = Pubkey::new_from_array([1u8; 32]);
         let b = Pubkey::new_from_array([2u8; 32]);
         let c = Pubkey::new_from_array([3u8; 32]);
@@ -183,16 +177,45 @@ mod tests {
 
         let (loops, total) = loops_from_report(&report, 10);
         assert_eq!(total, 3);
-        assert_eq!(loops.len(), 2, "a<->b and b<->a collapse into one loop");
-        let first = &loops[0];
-        let (p1, p2) = (a.to_string(), b.to_string());
-        let expected_first = if p1 < p2 { p1.clone() } else { p2.clone() };
-        let expected_second = if p1 < p2 { p2 } else { p1 };
-        assert_eq!(first["pool_a"], serde_json::json!(expected_first));
-        assert_eq!(first["pool_b"], serde_json::json!(expected_second));
+        assert_eq!(
+            loops.len(),
+            3,
+            "a->b, b->a and a->c are three distinct directed loops"
+        );
+        assert_eq!(loops[0]["pool_a"], serde_json::json!(a.to_string()));
+        assert_eq!(loops[0]["pool_b"], serde_json::json!(b.to_string()));
+        assert_eq!(loops[1]["pool_a"], serde_json::json!(b.to_string()));
+        assert_eq!(loops[1]["pool_b"], serde_json::json!(a.to_string()));
+        assert_eq!(loops[2]["pool_a"], serde_json::json!(a.to_string()));
+        assert_eq!(loops[2]["pool_b"], serde_json::json!(c.to_string()));
 
         let (capped, _) = loops_from_report(&report, 1);
         assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn drops_only_exact_duplicate_directed_routes() {
+        let a = Pubkey::new_from_array([1u8; 32]);
+        let b = Pubkey::new_from_array([2u8; 32]);
+        let reserve = Pubkey::new_from_array([4u8; 32]);
+        let mint = Pubkey::new_from_array([5u8; 32]);
+        let bytes = |k: &Pubkey| k.as_ref().to_vec();
+
+        let report = parse_report(serde_json::json!({
+            "cluster": "devnet",
+            "candidate_routes": [
+                route_json(&bytes(&reserve), &bytes(&mint), &bytes(&a), &bytes(&b)),
+                route_json(&bytes(&reserve), &bytes(&mint), &bytes(&a), &bytes(&b)),
+            ],
+        }));
+
+        let (loops, total) = loops_from_report(&report, 10);
+        assert_eq!(total, 2);
+        assert_eq!(
+            loops.len(),
+            1,
+            "an exact duplicate directed tuple collapses"
+        );
     }
 
     #[test]

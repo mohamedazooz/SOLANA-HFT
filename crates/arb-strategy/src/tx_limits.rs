@@ -1,0 +1,255 @@
+//! Shared transaction execution limits for every path that builds or
+//! simulates a flash-arb transaction (engine, scanner, probe).
+//!
+//! Both consumers must derive their limits from this single source so a
+//! scanner simulation exercises the exact constraints the live engine would
+//! apply: slippage floor, on-chain net-profit floor, compute budget, and
+//! loaded-accounts data budget. Any divergence between the simulated
+//! transaction and the submitted one is a correctness bug, not a tuning
+//! detail.
+
+use crate::ArbPlan;
+use arb_config::RiskConfig;
+use arb_errors::{ArbError, ArbResult, RiskRejection};
+use arb_math::ratio_floor_u64;
+
+/// Execution limits shared by transaction builders and simulators.
+///
+/// Defaults match `RiskConfig::default()`; construct from a live
+/// [`RiskConfig`] via `From` so the engine and the scanner can never drift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TxExecutionLimits {
+    /// Maximum closing-leg slippage (basis points).
+    pub max_slippage_bps: u64,
+    /// On-chain net-profit floor enforced through the closing swap's
+    /// `min_amount_out` (raw units of the loan mint).
+    pub min_net_profit_raw: i128,
+    /// Compute-unit cap submitted with the transaction.
+    pub compute_unit_limit: u32,
+    /// Loaded-accounts data budget (bytes).
+    pub loaded_accounts_data_size_limit: u32,
+}
+
+impl TxExecutionLimits {
+    /// Defaults mirroring `RiskConfig::default()` for paths that run without
+    /// a full bot config (scanner, probes).
+    pub const fn scanner_defaults() -> Self {
+        Self {
+            max_slippage_bps: 50,
+            min_net_profit_raw: 1,
+            compute_unit_limit: 1_400_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Slippage-only floors for both legs plus the risk-derived profit floor
+    /// on the closing leg, combined with `max`. The closing swap therefore
+    /// reverts atomically unless it covers repayment, every modeled external
+    /// cost, and the configured minimum net profit.
+    pub fn closing_min_outputs(&self, plan: &ArbPlan) -> ArbResult<(u64, u64)> {
+        let slippage_num = 10_000u64
+            .checked_sub(self.max_slippage_bps)
+            .ok_or_else(|| {
+                ArbError::Risk(RiskRejection::TransactionConstraints(
+                    "max_slippage_bps >= 10000".into(),
+                ))
+            })?;
+        let min_out_a = ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
+        let min_out_b_slippage = ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
+        let min_out_b_profit = required_final_leg_output(
+            plan.total_repayment,
+            plan.gross_profit_raw,
+            plan.net_profit_raw,
+            self.min_net_profit_raw,
+        )?;
+        Ok((min_out_a, min_out_b_slippage.max(min_out_b_profit)))
+    }
+}
+
+impl From<&RiskConfig> for TxExecutionLimits {
+    fn from(risk: &RiskConfig) -> Self {
+        Self {
+            max_slippage_bps: risk.max_slippage_bps,
+            min_net_profit_raw: risk.min_net_profit_raw,
+            compute_unit_limit: risk.compute_unit_limit,
+            loaded_accounts_data_size_limit: risk.loaded_accounts_data_size_limit,
+        }
+    }
+}
+
+/// Compute the closing swap's on-chain `min_amount_out` needed to guarantee
+/// the risk-configured net-profit floor. `gross - net` is the exact external
+/// cost valuation already committed by `evaluate_loop`, denominated in raw
+/// units of the loan mint. All arithmetic is checked before instruction build.
+pub fn required_final_leg_output(
+    total_repayment: u64,
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+    min_net_profit_raw: i128,
+) -> ArbResult<u64> {
+    let reject = |reason: String| ArbError::Risk(RiskRejection::TransactionConstraints(reason));
+    if min_net_profit_raw < 0 {
+        return Err(reject("min_net_profit_raw cannot be negative".into()));
+    }
+    let external_costs_raw = gross_profit_raw
+        .checked_sub(net_profit_raw)
+        .filter(|cost| *cost >= 0)
+        .ok_or_else(|| {
+            reject("net profit exceeds gross profit or cost valuation overflowed".into())
+        })?;
+    let required_profit_raw = external_costs_raw
+        .checked_add(min_net_profit_raw)
+        .ok_or_else(|| reject("required profit floor overflowed".into()))?;
+    let required_profit = u64::try_from(required_profit_raw)
+        .map_err(|_| reject("required profit floor does not fit u64".into()))?;
+    total_repayment
+        .checked_add(required_profit)
+        .ok_or_else(|| reject("required final output overflows u64".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ArbLoop, FlashLoanTerms, LegDirection, ProtocolQuote};
+    use arb_types::{FeeLedger, ProviderId, QuoteProvenance, Slot, SwapForY, UnixTimestampNs};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn final_swap_floor_covers_repayment_costs_and_minimum_net_profit() {
+        // Gross = 100, net = 70 means 30 raw units of external costs.
+        assert_eq!(
+            required_final_leg_output(1_000, 100, 70, 20).unwrap(),
+            1_050
+        );
+    }
+
+    #[test]
+    fn final_swap_floor_rejects_inconsistent_profit_ledger() {
+        assert!(required_final_leg_output(1_000, 70, 100, 20).is_err());
+    }
+
+    #[test]
+    fn final_swap_floor_checks_negative_threshold_and_overflow() {
+        assert!(required_final_leg_output(1_000, 100, 70, -1).is_err());
+        assert!(required_final_leg_output(u64::MAX, 100, 70, 20).is_err());
+        assert!(required_final_leg_output(1_000, i128::MAX, i128::MIN, 1).is_err());
+    }
+
+    #[test]
+    fn scanner_defaults_match_risk_config_defaults() {
+        let risk = RiskConfig::default();
+        let limits = TxExecutionLimits::from(&risk);
+        assert_eq!(limits, TxExecutionLimits::scanner_defaults());
+    }
+
+    #[test]
+    fn risk_config_overrides_propagate_into_limits() {
+        let risk = RiskConfig {
+            max_slippage_bps: 120,
+            min_net_profit_raw: 7,
+            compute_unit_limit: 900_000,
+            loaded_accounts_data_size_limit: 1024,
+            ..RiskConfig::default()
+        };
+        let limits = TxExecutionLimits::from(&risk);
+        assert_eq!(limits.max_slippage_bps, 120);
+        assert_eq!(limits.min_net_profit_raw, 7);
+        assert_eq!(limits.compute_unit_limit, 900_000);
+        assert_eq!(limits.loaded_accounts_data_size_limit, 1024);
+    }
+
+    #[test]
+    fn engine_risk_path_and_scanner_env_path_produce_identical_min_outputs() {
+        let plan = ArbPlan {
+            loop_def: ArbLoop {
+                flash_reserve: Pubkey::new_unique(),
+                loan_mint: Pubkey::new_unique(),
+                pool_a: Pubkey::new_unique(),
+                pool_b: Pubkey::new_unique(),
+            },
+            loan_amount: 100,
+            flash_terms: FlashLoanTerms {
+                principal: 100,
+                repay_amount: 100,
+                origination_fee: 1,
+                mint: Pubkey::new_unique(),
+                required_accounts: Vec::new(),
+                provenance: provenance(),
+            },
+            leg_a: quote(900),
+            leg_b: quote(1_000),
+            leg_a_direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: Pubkey::new_unique(),
+                output_mint: Pubkey::new_unique(),
+            },
+            leg_b_direction: LegDirection {
+                swap_for_y: SwapForY::Y_TO_X,
+                input_mint: Pubkey::new_unique(),
+                output_mint: Pubkey::new_unique(),
+            },
+            total_repayment: 101,
+            cost_lamports: 99,
+            gross_profit_raw: 1_000,
+            net_profit_raw: 802,
+            fee_ledger: FeeLedger::new(),
+            provenance: provenance(),
+        };
+
+        for (slippage_bps, min_net_profit_raw) in [(50u64, 1i128), (0, 0), (120, 7), (250, 999)] {
+            let risk = RiskConfig {
+                max_slippage_bps: slippage_bps,
+                min_net_profit_raw,
+                ..RiskConfig::default()
+            };
+            let engine_limits = TxExecutionLimits::from(&risk);
+            let mut scanner_limits = TxExecutionLimits::scanner_defaults();
+            scanner_limits.max_slippage_bps = slippage_bps.clamp(0, 5_000);
+            scanner_limits.min_net_profit_raw = min_net_profit_raw;
+
+            assert_eq!(engine_limits, scanner_limits);
+            assert_eq!(
+                engine_limits.closing_min_outputs(&plan).unwrap(),
+                scanner_limits.closing_min_outputs(&plan).unwrap(),
+                "engine and scanner must derive identical min_amount_out floors"
+            );
+            assert_eq!(
+                engine_limits.compute_unit_limit,
+                scanner_limits.compute_unit_limit
+            );
+            assert_eq!(
+                engine_limits.loaded_accounts_data_size_limit,
+                scanner_limits.loaded_accounts_data_size_limit
+            );
+        }
+    }
+
+    fn provenance() -> QuoteProvenance {
+        QuoteProvenance {
+            slot: Slot(7),
+            provider: ProviderId::new("unit-test"),
+            account_digests: Vec::new(),
+            computed_at_ns: UnixTimestampNs(1),
+        }
+    }
+
+    fn quote(amount_out: u64) -> ProtocolQuote {
+        ProtocolQuote {
+            amount_out,
+            consumed_input: 100,
+            fee: 1,
+            protocol_fee: 0,
+            creator_fee: 0,
+            fee_mint: Pubkey::default(),
+            creator_fee_mint: Pubkey::default(),
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: provenance(),
+        }
+    }
+}
