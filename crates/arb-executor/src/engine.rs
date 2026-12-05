@@ -54,6 +54,9 @@ pub struct Engine {
     /// Measured fee-bucketed landing probability used only for candidate
     /// ranking. Admission remains exclusively controlled by the risk gate.
     pub landing_tracker: Option<Arc<LandingTracker>>,
+    /// Observed slot cadence; widens the staleness floor dynamically on slow
+    /// clusters while every other risk check stays at its configured value.
+    pub slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -156,6 +159,7 @@ impl Engine {
             priority_fee_source: None,
             risk_ledger: None,
             landing_tracker: None,
+            slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator::default(),
         }
     }
 
@@ -183,6 +187,19 @@ impl Engine {
     /// the new view, and repeat until the key set reaches a fixpoint (no new
     /// accounts) or `MAX_DISCOVERY_ROUNDS` is hit. A set that never converges
     /// is rejected so the loop is never quoted on partial pool state.
+    /// Feed one clock observation into the cadence estimator. Call once per
+    /// engine cycle with the freshly fetched consensus clock.
+    pub fn observe_clock(&self, clock: ClockContext) {
+        self.slot_cadence.observe(&clock);
+    }
+
+    /// Configured staleness floor widened by the measured slot cadence.
+    /// Never below the configured value, capped at 4x on degraded clusters.
+    pub fn effective_max_staleness_slots(&self) -> u64 {
+        self.slot_cadence
+            .effective_max_staleness_slots(self.risk.max_staleness_slots)
+    }
+
     pub fn build_view(&self, loop_def: &ArbLoop, clock: ClockContext) -> ArbResult<SnapshotView> {
         let bootstrap_keys = [
             loop_def.flash_reserve,
@@ -194,7 +211,7 @@ impl Engine {
             &bootstrap_keys,
             clock,
             self.risk.max_slot_skew,
-            self.risk.max_staleness_slots,
+            self.effective_max_staleness_slots(),
         )?;
 
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
@@ -296,7 +313,7 @@ impl Engine {
             &all,
             clock,
             self.risk.max_slot_skew,
-            self.risk.max_staleness_slots,
+            self.effective_max_staleness_slots(),
         )
     }
 
@@ -469,18 +486,25 @@ impl Engine {
         let limits = TxExecutionLimits::from(&self.risk);
         let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
 
+        let effective_staleness = self.effective_max_staleness_slots();
         if let Some(ledger) = &self.risk_ledger {
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger(
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
                 &plan,
                 &view,
                 clock.slot.0,
                 now_ms,
                 ledger,
+                effective_staleness,
             )?;
         } else {
-            self.executor
-                .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+            self.executor.admit_only(
+                &plan,
+                &view,
+                clock.slot.0,
+                &self.risk,
+                effective_staleness,
+            )?;
         }
 
         let tip = if tip_lamports > 0 {
@@ -535,6 +559,8 @@ impl Engine {
             &constraints,
         )?;
 
+        let mut execution_risk = self.risk.clone();
+        execution_risk.max_staleness_slots = effective_staleness;
         let outcome = self.executor.execute(
             &plan,
             &view,
@@ -543,7 +569,7 @@ impl Engine {
             &sealed,
             blockhash,
             block_height,
-            &self.risk,
+            &execution_risk,
         )?;
 
         if matches!(

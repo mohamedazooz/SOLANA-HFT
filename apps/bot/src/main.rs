@@ -1008,6 +1008,7 @@ impl Bot {
             Ok(result) => result,
             Err(err) => return self.classify_cycle_error(err),
         };
+        self.engine.observe_clock(clock);
         Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
         let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
             Ok(result) => result,
