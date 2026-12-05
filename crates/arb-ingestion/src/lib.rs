@@ -147,10 +147,12 @@ pub fn run_source_into_pipeline(
     Ok(published)
 }
 
-/// Keyed dedup tracker: suppresses (pubkey, slot, write_version) repeats.
+/// Keyed dedup tracker: suppresses (pubkey, slot, write_version) repeats and
+/// byte-identical re-deliveries of the same payload within a slot.
 #[derive(Default)]
 pub struct DedupTracker {
     seen: std::collections::HashMap<Pubkey, (u64, u64)>,
+    last_payload: std::collections::HashMap<Pubkey, (u64, std::sync::Arc<[u8]>)>,
 }
 
 impl DedupTracker {
@@ -180,6 +182,23 @@ impl DedupTracker {
     /// Detects a fork: a strictly lower slot than previously observed.
     pub fn is_fork_regression(&self, update: &AccountUpdate) -> bool {
         matches!(self.seen.get(&update.pubkey), Some((stored_slot, _)) if update.slot < *stored_slot)
+    }
+
+    /// Content-aware acceptance: rejects a re-delivery that carries the exact
+    /// same account bytes for a key at the same slot, even when the transport
+    /// stamps a fresh monotonic write version on each notification. Returns
+    /// `true` when the update should be applied downstream.
+    pub fn accept_identical(&mut self, update: &AccountUpdate) -> bool {
+        if let Some((slot, data)) = self.last_payload.get(&update.pubkey) {
+            if *slot == update.slot && data.as_ref() == update.data.as_ref() {
+                return false;
+            }
+        }
+        self.last_payload.insert(
+            update.pubkey,
+            (update.slot, std::sync::Arc::clone(&update.data)),
+        );
+        true
     }
 }
 
@@ -223,6 +242,18 @@ mod tests {
         assert!(dedup.accept(&update(key, 6, 1)));
         assert!(dedup.is_fork_regression(&update(key, 4, 9)));
         assert!(!dedup.is_fork_regression(&update(key, 7, 1)));
+    }
+
+    #[test]
+    fn identical_redelivery_within_slot_is_suppressed() {
+        let mut dedup = DedupTracker::new();
+        let key = Pubkey::new_unique();
+        assert!(dedup.accept_identical(&update(key, 5, 1)));
+        assert!(!dedup.accept_identical(&update(key, 5, 2)));
+        let mut changed = update(key, 5, 3);
+        changed.data = std::sync::Arc::from(vec![9u8; 4].into_boxed_slice());
+        assert!(dedup.accept_identical(&changed));
+        assert!(dedup.accept_identical(&update(key, 6, 4)));
     }
 
     #[test]

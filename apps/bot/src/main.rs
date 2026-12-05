@@ -11,7 +11,7 @@ use arb_config::{Config, SignerBackend};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError, StateError};
 use arb_executor::engine::{CycleReport, Engine};
-use arb_executor::landing::{LandingStatus, LandingTracker};
+use arb_executor::landing::{LandingStatus, LandingStatusSource, LandingTracker, SubmissionRef};
 mod realized_pnl_ledger;
 mod submission_journal;
 mod transaction_reconciliation;
@@ -22,7 +22,9 @@ use arb_executor::{
     JitoBundleDispatcher, LandingDecision, SimulationReport, Simulator, SubmissionIntentSink,
     Submitter,
 };
-use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
+use arb_ingestion::{
+    AccountUpdate, DataFeedProvider, DedupTracker, FeedEvent, SolanaWebSocketProvider,
+};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
@@ -108,6 +110,7 @@ struct Bot {
     feed: SolanaWebSocketProvider,
     store: Arc<AccountStore>,
     engine: Engine,
+    dedup: DedupTracker,
     risk: arb_config::RiskConfig,
     loops: Vec<ArbLoop>,
     tracked_keys: Vec<Pubkey>,
@@ -482,6 +485,7 @@ fn run(args: &Args) -> ArbResult<i32> {
         feed,
         store,
         engine,
+        dedup: DedupTracker::new(),
         risk,
         loops,
         tracked_keys,
@@ -786,6 +790,10 @@ fn process_account_updates(
                 .mark_uncertain_external("WebSocket disconnected while applying account batch");
             *has_current_snapshot = false;
             return false;
+        }
+
+        if !bot.dedup.accept_identical(&update) {
+            continue;
         }
 
         if let Some(existing) = bot.store.get(&update.pubkey) {
@@ -1639,7 +1647,10 @@ impl Bot {
                 remaining.push(pending);
                 continue;
             };
-            match signature_status(&self.landing_source.rpc_url, signature) {
+            match self
+                .landing_source
+                .status(SubmissionRef::Signature(signature))
+            {
                 Ok(LandingStatus::Landed) => {
                     let key = pending.reference.key();
                     let mark_res = self
@@ -2008,7 +2019,40 @@ struct RpcLandingStatusSource {
     bundle_engine_url: Option<String>,
 }
 
+impl LandingStatusSource for RpcLandingStatusSource {
+    fn status(&self, submission: SubmissionRef<'_>) -> ArbResult<LandingStatus> {
+        match submission {
+            SubmissionRef::Signature(signature) => signature_status(&self.rpc_url, signature),
+            SubmissionRef::Bundle(bundle_id) => self.bundle_status(bundle_id),
+        }
+    }
+}
+
 impl RpcLandingStatusSource {
+    /// Maps a Jito bundle status to a landing state. Finality for PnL is
+    /// always tracked through the bundle's transaction signature; this
+    /// mapping only reports what the block-engine endpoint actually asserts.
+    fn bundle_status(&self, bundle_id: &str) -> ArbResult<LandingStatus> {
+        let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
+            ArbError::Executor("Jito bundle status endpoint is not configured".into())
+        })?;
+        let result = rpc_call(url, "getBundleStatuses", json!([[bundle_id]]))?;
+        let Some(entry) = result
+            .get("value")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+        else {
+            return Ok(LandingStatus::NotFound);
+        };
+        if entry.is_null() {
+            return Ok(LandingStatus::NotFound);
+        }
+        if entry.get("err").is_some_and(|err| !err.is_null()) {
+            return Ok(LandingStatus::Failed);
+        }
+        Ok(LandingStatus::Pending)
+    }
+
     fn bundle_signatures(&self, bundle_id: &str) -> ArbResult<Option<Vec<String>>> {
         let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
             ArbError::Executor("Jito bundle status endpoint is not configured".into())
