@@ -637,7 +637,10 @@ fn risk_gate_rejects_below_threshold() {
     .expect("plan");
     assert_eq!(plan.net_profit_raw, 0);
 
-    let cfg = gate_cfg();
+    let cfg = RiskConfig {
+        min_net_profit_raw: 1,
+        ..gate_cfg()
+    };
     let ks = KillSwitch::new();
     let err = RiskGate::new(&cfg, &ks)
         .admit(&plan, &f.view, SLOT)
