@@ -1,0 +1,56 @@
+[2m2026-12-05T18:15:32.813519Z[0m [32m INFO[0m starting bot [3mcluster[0m[2m=[0mDevnet [3mapp_mode[0m[2m=[0mShadow [3mrpc[0m[2m=[0mhttps://api.devnet.solana.com [3mloops[0m[2m=[0m50 [3mlanding[0m[2m=[0mSimulateOnly { reason: "live submission disabled by configuration" }
+[2m2026-12-05T18:15:32.816032Z[0m [32m INFO[0m HTTP RPC provider pool configured (WebSocket capture remains independent) [3maccount_rpc_providers[0m[2m=[0m1 [3mexecution_rpc[0m[2m=[0mhttps://api.devnet.solana.com
+[2m2026-12-05T18:15:32.876141Z[0m [32m INFO[0m RPC endpoint healthy (getEpochInfo) [3mprovider[0m[2m=[0m1 [3mendpoint[0m[2m=[0mhttps://api.devnet.solana.com [3mslot[0m[2m=[0m529830189 [3mblock_height[0m[2m=[0m516885216 [3mepoch[0m[2m=[0m1226 [3mslot_index[0m[2m=[0m198189 [3mslots_in_epoch[0m[2m=[0m432000 [3mslots_remaining[0m[2m=[0m233811 [3mepoch_progress_bps[0m[2m=[0m4587 [3mlatency_ms[0m[2m=[0m60
+[2m2026-12-05T18:15:32.991562Z[0m [32m INFO[0m durable submission and realized-PnL ledgers loaded; unresolved records restored [3mjournal[0m[2m=[0mdata/submission-journal.json [3mpnl_ledger[0m[2m=[0mdata/realized-pnl-ledger.json [3mrecovered[0m[2m=[0m0
+[2m2026-12-05T18:15:34.970135Z[0m [32m INFO[0m live account subscriptions installed [3maccounts[0m[2m=[0m43 [3mwebsocket[0m[2m=[0msolana-websocket(wss://api.devnet.solana.com)
+[2m2026-12-05T18:15:35.107915Z[0m [32m INFO[0m live program log telemetry subscriptions installed [3mprograms[0m[2m=[0m3
+[2m2026-12-05T18:15:35.807058Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 3 slots
+[2m2026-12-05T18:15:36.228962Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 4 slots
+[2m2026-12-05T18:15:36.229132Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 4 slots
+[2m2026-12-05T18:15:36.836106Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 6 slots
+[2m2026-12-05T18:15:36.836507Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 6 slots
+[2m2026-12-05T18:15:37.210894Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 8 slots
+[2m2026-12-05T18:15:37.211032Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 8 slots
+[2m2026-12-05T18:15:37.632051Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 10 slots
+[2m2026-12-05T18:15:37.632471Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 10 slots
+[2m2026-12-05T18:15:38.145984Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 11 slots
+[2m2026-12-05T18:15:38.146223Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 11 slots
+[2m2026-12-05T18:15:38.382626Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 12 slots
+[2m2026-12-05T18:15:38.435413Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 14 slots
+[2m2026-12-05T18:15:38.435620Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 12 slots
+[2m2026-12-05T18:15:38.435762Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 14 slots
+[2m2026-12-05T18:15:38.809914Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 14 slots
+[2m2026-12-05T18:15:38.810067Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 14 slots
+[2m2026-12-05T18:15:39.231186Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 16 slots
+[2m2026-12-05T18:15:39.282907Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 18 slots
+[2m2026-12-05T18:15:39.622385Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 18 slots
+[2m2026-12-05T18:15:39.622802Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 18 slots
+[2m2026-12-05T18:15:39.952080Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 19 slots
+[2m2026-12-05T18:15:39.952418Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 19 slots
+[2m2026-12-05T18:15:40.513114Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 20 slots
+[2m2026-12-05T18:15:40.612169Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 23 slots
+[2m2026-12-05T18:15:41.125129Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 24 slots
+[2m2026-12-05T18:15:41.223089Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 26 slots
+[2m2026-12-05T18:15:41.552076Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 26 slots
+[2m2026-12-05T18:15:41.552520Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 26 slots
+[2m2026-12-05T18:15:41.697094Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 27 slots
+[2m2026-12-05T18:15:41.697246Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 27 slots
+[2m2026-12-05T18:15:41.697311Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 27 slots
+[2m2026-12-05T18:15:41.697365Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 27 slots
+[2m2026-12-05T18:15:42.026039Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 28 slots
+[2m2026-12-05T18:15:42.026225Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 28 slots
+[2m2026-12-05T18:15:42.540134Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 30 slots
+[2m2026-12-05T18:15:42.540624Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 30 slots
+[2m2026-12-05T18:15:43.147527Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 32 slots
+[2m2026-12-05T18:15:43.147909Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 32 slots
+[2m2026-12-05T18:15:43.476030Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 34 slots
+[2m2026-12-05T18:15:43.476385Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 34 slots
+[2m2026-12-05T18:15:43.987818Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 36 slots
+[2m2026-12-05T18:15:44.039945Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 38 slots
+[2m2026-12-05T18:15:44.368738Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 38 slots
+[2m2026-12-05T18:15:44.368866Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 38 slots
+[2m2026-12-05T18:15:44.513006Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 39 slots
+[2m2026-12-05T18:15:44.513199Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 39 slots
+[2m2026-12-05T18:15:44.513275Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 39 slots
+[2m2026-12-05T18:15:44.513390Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: snapshot incoherent: spread 39 slots
+[2m2026-12-05T18:15:44.513462Z[0m [33m WARN[0m cycle completed with errors [3mcycle[0m[2m=[0m1 [3mconsecutive[0m[2m=[0m1
