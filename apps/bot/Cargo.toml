@@ -10,6 +10,10 @@ description = "Solana HFT arbitrage bot: config-driven engine loop over RPC tran
 name = "bot"
 path = "src/main.rs"
 
+[[bin]]
+name = "generate_loops"
+path = "src/bin/generate_loops.rs"
+
 [dependencies]
 arb-config = { workspace = true }
 arb-errors = { workspace = true }
