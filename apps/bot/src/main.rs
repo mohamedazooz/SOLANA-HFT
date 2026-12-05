@@ -2728,11 +2728,19 @@ mod dex_registry_tests {
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
+        let damm_program = arb_config::pins::damm_program_id();
         let cpmm_program = RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID;
         assert!(router
             .adapters()
             .iter()
             .any(|adapter| adapter.program_id() == dlmm_program));
+        assert!(
+            router
+                .adapters()
+                .iter()
+                .any(|adapter| adapter.program_id() == damm_program),
+            "DAMM v2 must be explicitly bound in the production registry"
+        );
         assert!(router
             .adapters()
             .iter()

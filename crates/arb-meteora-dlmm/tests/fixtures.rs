@@ -641,6 +641,7 @@ fn custom_fixture(
     arrays: &[CustomArraySpec],
     mutate_lb_pair: impl FnOnce(&mut LbPair),
     extension_positive_bits: Option<u64>,
+    extension_negative_bits: Option<u64>,
 ) -> CustomFixture {
     let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
     let pool = Pubkey::new_unique();
@@ -718,7 +719,7 @@ fn custom_fixture(
     }
 
     let mut extension_key = None;
-    if let Some(bits) = extension_positive_bits {
+    if extension_positive_bits.is_some() || extension_negative_bits.is_some() {
         let (key, _) = commons::derive_bin_array_bitmap_extension(pool);
         let mut extension: commons::dlmm::accounts::BinArrayBitmapExtension =
             bytemuck::pod_read_unaligned(&vec![
@@ -728,9 +729,16 @@ fn custom_fixture(
                 >()
             ]);
         extension.lb_pair = pool;
-        let mut page = [0u64; 8];
-        page[0] = bits;
-        extension.positive_bin_array_bitmap[0] = page;
+        if let Some(bits) = extension_positive_bits {
+            let mut page = [0u64; 8];
+            page[0] = bits;
+            extension.positive_bin_array_bitmap[0] = page;
+        }
+        if let Some(bits) = extension_negative_bits {
+            let mut page = [0u64; 8];
+            page[0] = bits;
+            extension.negative_bin_array_bitmap[0] = page;
+        }
         let mut data = BIN_ARRAY_BITMAP_EXTENSION_DISC.to_vec();
         data.extend_from_slice(bytemuck::bytes_of(&extension));
         snaps.push(snap(&key, &adapter.program_id(), data));
@@ -758,6 +766,7 @@ fn depth_walk_and_quote_cross_bin_array_boundary_downward_into_negative_array() 
         |lb_pair| {
             lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
         },
+        None,
         None,
     );
 
@@ -807,6 +816,7 @@ fn quote_with_negative_active_id_prices_below_one() {
             lb_pair.bin_array_bitmap[7] |= 1u64 << 63;
         },
         None,
+        None,
     );
 
     let amount_in = 500_000u64;
@@ -841,6 +851,7 @@ fn sparse_interior_bins_are_skipped_by_quote_and_depth() {
         |lb_pair| {
             lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
         },
+        None,
         None,
     );
 
@@ -882,6 +893,7 @@ fn quote_fails_closed_when_pool_has_no_liquidity() {
         &[(0, vec![(0, 0, 0, Q64_64_ONE), (1, 0, 0, Q64_64_ONE)])],
         |_| {},
         None,
+        None,
     );
     let err = f
         .adapter
@@ -909,6 +921,7 @@ fn bitmap_extension_serves_active_bins_beyond_the_base_bitmap() {
         ],
         |_| {},
         Some(0b11),
+        None,
     );
 
     let ext_key = f.extension_key.expect("extension installed");
@@ -933,6 +946,166 @@ fn bitmap_extension_serves_active_bins_beyond_the_base_bitmap() {
         quote.traversed_aux_accounts.len(),
         2,
         "both extension-range arrays traversed"
+    );
+}
+
+#[test]
+fn quote_crosses_the_minus_seventy_to_minus_seventy_one_array_boundary_downward() {
+    // Array -1 holds bins -70..-1 and array -2 holds bins -140..-71. An
+    // X -> Y walk from active id -70 must cross into array -2 at bin -71,
+    // consuming both arrays in one quote.
+    let f = custom_fixture(
+        -70,
+        &[
+            (-1, vec![(-70, 0, 100, Q64_64_ONE)]),
+            (-2, vec![(-71, 0, 200, Q64_64_ONE)]),
+        ],
+        |_| {},
+        None,
+        None,
+    );
+
+    let boundaries = f
+        .adapter
+        .depth_boundaries(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("boundaries across the -70/-71 boundary");
+    assert_eq!(
+        boundaries
+            .iter()
+            .map(|b| b.segment_output)
+            .collect::<Vec<_>>(),
+        vec![100, 200],
+        "bin -70 in array -1, then bin -71 in array -2"
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect("quote crosses array -1 into array -2");
+    assert_eq!(quote.amount_out, 300);
+    assert_eq!(quote.consumed_input, 300);
+    assert_eq!(quote.fee, 0);
+    assert_eq!(quote.traversed_aux_accounts.len(), 2);
+}
+
+#[test]
+fn bitmap_extension_serves_negative_arrays_below_the_base_bitmap() {
+    // Active id -35910 is the first bin of array -513, outside the base
+    // bitmap (which covers arrays -512..=511). The extension's negative
+    // page 0 marks arrays -513 (bit 0) and -514 (bit 1); an X -> Y walk
+    // must cross from array -513 into array -514 at bin -35911.
+    let f = custom_fixture(
+        -35_910,
+        &[
+            (-513, vec![(-35_910, 0, 100, Q64_64_ONE)]),
+            (-514, vec![(-35_911, 0, 200, Q64_64_ONE)]),
+        ],
+        |_| {},
+        None,
+        Some(0b11),
+    );
+
+    let ext_key = f.extension_key.expect("extension installed");
+    let discovered = f
+        .adapter
+        .discover_account_keys(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("discovery with negative extension pages");
+    assert!(
+        discovered.required.contains(&ext_key),
+        "extension is required when the active array is below the base bitmap"
+    );
+
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect("quote uses negative extension-range arrays");
+    assert_eq!(quote.amount_out, 300, "100 (bin -35910) + 200 (bin -35911)");
+    assert_eq!(quote.traversed_aux_accounts.len(), 2);
+}
+
+#[test]
+fn token_2022_transfer_fees_on_the_y_side_apply_to_input_and_output() {
+    // Y mint carries a 100 bps (1%) transfer fee and is the Token-2022
+    // mint: a Y -> X quote pays the input fee on Y (1_000 raw -> 990
+    // swapped), and the reverse X -> Y quote reports the output-side fee
+    // on the Y received. X is a classic mint on both paths.
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+    // Y side is Token-2022.
+    lb_pair.token_mint_y_program_flag = 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let token_2022_id = spl_token_2022::ID;
+    let y_mint = token_2022_mint_bytes_with_transfer_fee(1_000_000_000_000, 9, 100, u64::MAX);
+    let bin_array_key = commons::derive_bin_array_pda(pool, 0).0;
+    let snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(
+            &mint_x,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000_000, 9),
+        ),
+        snap(&mint_y, &token_2022_id, y_mint),
+        snap(
+            &lb_pair.reserve_x,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &token_2022_id,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(
+            &bin_array_key,
+            &adapter.program_id(),
+            bin_array_bytes(&pool, 0, 0, 10_000_000_000, Q64_64_ONE),
+        ),
+    ];
+    let view = view_from(snaps);
+
+    let amount_in = 1_000u64;
+    let quote = adapter
+        .quote_exact_in(&pool, &view, amount_in, SwapForY::Y_TO_X)
+        .expect("token-2022 Y-side input transfer fee");
+    assert_eq!(quote.input_transfer_fee, 10, "1% of 1_000 raw Y input");
+    assert_eq!(quote.output_transfer_fee, 0, "X has no transfer fee");
+    assert_eq!(
+        quote.amount_out, 990,
+        "990 raw swapped at price 1.0, zero pool fee"
+    );
+    assert_eq!(quote.consumed_input, amount_in);
+
+    let quote_reverse = adapter
+        .quote_exact_in(&pool, &view, 900, SwapForY::X_TO_Y)
+        .expect("token-2022 Y-side output transfer fee");
+    assert_eq!(quote_reverse.input_transfer_fee, 0);
+    assert_eq!(
+        quote_reverse.output_transfer_fee, 9,
+        "1% output transfer fee on Y"
+    );
+    assert_eq!(
+        quote_reverse.amount_out, 891,
+        "900 minus 1% output transfer fee"
     );
 }
 
@@ -1140,6 +1313,7 @@ fn adapter_quote_matches_independent_sdk_math_with_fees_across_bins() {
             lb_pair.parameters.protocol_share = 2_000;
             lb_pair.parameters.function_type = 0;
         },
+        None,
         None,
     );
 
