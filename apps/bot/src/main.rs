@@ -36,7 +36,7 @@ use arb_state::AccountStore;
 use arb_strategy::risk::{KillSwitch, RiskLedger, TRADE_WINDOW_MS};
 use arb_strategy::ArbLoop;
 use arb_tx::{keypair_v1_from_bytes, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1};
-use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
+use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotRejection, WriteVersion};
 use clap::Parser;
 use realized_pnl_ledger::{RealizedPnlLedger, RealizedPnlRecord};
 use serde_json::{json, Value};
@@ -131,6 +131,8 @@ struct Bot {
     jito_tip_accounts: Vec<String>,
     last_pending_poll_ms: u64,
     cycles_since_reconcile: u64,
+    account_refresh_period: Option<Duration>,
+    last_account_refresh: Instant,
 }
 
 /// Loads the ignored local .env file before config resolution. Existing
@@ -529,6 +531,11 @@ fn run(args: &Args) -> ArbResult<i32> {
             .collect(),
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
+        account_refresh_period: match config.strategy.account_refresh_secs {
+            0 => None,
+            secs => Some(Duration::from_secs(secs)),
+        },
+        last_account_refresh: Instant::now(),
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
@@ -909,8 +916,9 @@ fn process_account_updates(
         return false;
     }
 
+    let refresh_accounts = bot.account_refresh_due();
     *cycles = (*cycles).saturating_add(1);
-    match bot.run_cycle(blockhash_source, wallet, false) {
+    match bot.run_cycle(blockhash_source, wallet, refresh_accounts) {
         Ok(had_error) => record_cycle_outcome(
             bot,
             *cycles,
@@ -955,6 +963,30 @@ fn record_cycle_outcome(
 }
 
 impl Bot {
+    /// Whether this WebSocket-driven cycle should also refetch every tracked
+    /// account over HTTP. Keeps idle accounts from drifting behind
+    /// WebSocket-updated ones when a period is configured.
+    fn account_refresh_due(&mut self) -> bool {
+        match self.account_refresh_period {
+            Some(period) if self.last_account_refresh.elapsed() >= period => {
+                self.last_account_refresh = Instant::now();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Refetch accounts in one same-context HTTP round so their slots
+    /// realign, then the caller can retry a bundle that failed only because
+    /// WebSocket-updated accounts ran ahead of HTTP-fetched ones.
+    fn refresh_loop_keys(&self, keys: &[Pubkey]) -> ArbResult<()> {
+        let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let started = Instant::now();
+        let result = apply_fetch_round(&self.fetcher, &self.store, keys, fresh_version);
+        Metrics::observe(&self.metrics.account_fetch_latency, started.elapsed());
+        result.map(|_| ())
+    }
+
     /// One engine cycle: clock, account fetch, key discovery, account
     /// derivation, blockhash, and one `run_once` per configured loop.
     /// Returns whether any loop errored. Transport failures are soft (counted
@@ -1066,6 +1098,21 @@ impl Bot {
                 self.risk.max_slot_skew,
                 self.risk.max_staleness_slots,
             ) {
+                Err(err) if is_incoherent_snapshot_error(&err) => {
+                    if self.refresh_loop_keys(&bootstrap_keys).is_ok() {
+                        self.store.bundle(
+                            &bootstrap_keys,
+                            clock,
+                            self.risk.max_slot_skew,
+                            self.risk.max_staleness_slots,
+                        )
+                    } else {
+                        Err(err)
+                    }
+                }
+                result => result,
+            };
+            let bootstrap = match bootstrap {
                 Ok(bootstrap) => bootstrap,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -1145,6 +1192,20 @@ impl Bot {
                 account_derivation_started.elapsed(),
             );
             let accounts = match account_derivation_result {
+                Ok(accounts) => Ok(accounts),
+                Err(err) if is_incoherent_snapshot_error(&err) => {
+                    let mut refresh: Vec<Pubkey> = bootstrap_keys.to_vec();
+                    refresh.extend(discovered.required.iter().copied());
+                    refresh.extend(discovered.optional.iter().copied());
+                    if self.refresh_loop_keys(&refresh).is_ok() {
+                        self.build_loop_accounts(loop_def, clock, wallet)
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let accounts = match accounts {
                 Ok(accounts) => accounts,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -2527,6 +2588,13 @@ fn is_fatal_state_error(err: &ArbError) -> bool {
     matches!(
         err,
         ArbError::State(StateError::Uncertain) | ArbError::State(StateError::ForkDetected { .. })
+    )
+}
+
+fn is_incoherent_snapshot_error(err: &ArbError) -> bool {
+    matches!(
+        err,
+        ArbError::Snapshot(SnapshotRejection::Incoherent { .. })
     )
 }
 

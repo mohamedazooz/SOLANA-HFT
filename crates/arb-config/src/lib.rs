@@ -292,6 +292,10 @@ pub struct StrategyConfig {
     pub priority_fee_refresh_ms: u64,
     /// Run a finalized-RPC reconciliation every N engine cycles. `0` disables.
     pub reconcile_every_n_cycles: u64,
+    /// Refetch every tracked account over HTTP every N seconds so idle
+    /// accounts stop drifting behind WebSocket-updated ones. `0` keeps the
+    /// default cadence: one full refresh at startup and after each reconnect.
+    pub account_refresh_secs: u64,
     /// Maximum tolerated gap between local state and finalized RPC state.
     pub max_reconcile_slot_delta: u64,
     /// EWMA smoothing weight (bps) for measured landing probability.
@@ -319,6 +323,7 @@ impl Default for StrategyConfig {
             priority_fee_percentile_bps: 7_500,
             priority_fee_refresh_ms: 1_000,
             reconcile_every_n_cycles: 30,
+            account_refresh_secs: 0,
             max_reconcile_slot_delta: 5,
             landing_ewma_alpha_bps: 2_000,
             landing_min_samples: 8,
@@ -678,6 +683,9 @@ impl Config {
         }
         if let Some(v) = env_u64("MAX_SLOT_SKEW", "MAX_SLOT_SKEW")? {
             self.risk.max_slot_skew = v;
+        }
+        if let Some(v) = env_u64("ACCOUNT_REFRESH_SECS", "ACCOUNT_REFRESH_SECS")? {
+            self.strategy.account_refresh_secs = v;
         }
         if let Some(v) = env_u64("MAX_PRIORITY_FEE_LAMPORTS", "MAX_PRIORITY_FEE_LAMPORTS")? {
             self.risk.max_priority_fee_lamports = v;
@@ -1087,6 +1095,7 @@ mod tests {
             "MAX_SLIPPAGE_BPS",
             "MAX_STALENESS_SLOTS",
             "MAX_SLOT_SKEW",
+            "ACCOUNT_REFRESH_SECS",
             "BORROW_OPTIMIZER_MAX_EVALUATIONS",
             "BORROW_LIQUIDITY_UTILIZATION_BPS",
             "BORROW_DEPTH_SAFETY_BPS",
@@ -1107,6 +1116,7 @@ mod tests {
             std::env::set_var("MAX_SLIPPAGE_BPS", "120");
             std::env::set_var("MAX_STALENESS_SLOTS", "4");
             std::env::set_var("MAX_SLOT_SKEW", "1");
+            std::env::set_var("ACCOUNT_REFRESH_SECS", "30");
             std::env::set_var("BORROW_OPTIMIZER_MAX_EVALUATIONS", "0");
             std::env::set_var("BORROW_LIQUIDITY_UTILIZATION_BPS", "2500");
             std::env::set_var("BORROW_DEPTH_SAFETY_BPS", "8000");
@@ -1128,6 +1138,7 @@ mod tests {
         assert_eq!(cfg.risk.max_slippage_bps, 120);
         assert_eq!(cfg.risk.max_staleness_slots, 4);
         assert_eq!(cfg.risk.max_slot_skew, 1);
+        assert_eq!(cfg.strategy.account_refresh_secs, 30);
         assert_eq!(cfg.strategy.optimizer_candidates, 0);
         assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 2_500);
         assert_eq!(cfg.strategy.borrow_depth_safety_bps, 8_000);
