@@ -119,16 +119,22 @@ pub enum SignerBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
-    /// Reject when conservative net profit (raw units of the loop loan mint) is below this.
+    /// Reject when conservative net profit (raw units of the loop loan mint)
+    /// is below this. `0` (default) imposes no margin beyond full cost
+    /// coverage: a plan still needs to repay principal plus every modeled
+    /// fee to be admitted. Live mainnet-beta requires a positive value.
     pub min_net_profit_raw: i128,
     /// Maximum borrowed principal per transaction (raw units of the loan
-    /// asset). Denominated in the loan mint's on-chain decimals: for WSOL
-    /// (9 decimals) 50_000_000_000 equals 50 SOL. Sized so the default can
-    /// express deep two-pool flash loops; override per deployment risk.
+    /// asset). `0` (default) means no additional application-level cap:
+    /// sizing is bounded by measured executable route depth. Live
+    /// mainnet-beta requires a positive explicit value.
     pub max_notional_raw: u64,
     /// Maximum compute-budget priority fee per transaction (lamports).
+    /// `0` (default) means no additional cap beyond
+    /// `max_compute_unit_price x compute_unit_limit`.
     pub max_priority_fee_lamports: u64,
-    /// Maximum validator tip per transaction (lamports).
+    /// Maximum validator tip per transaction (lamports). `0` (default) means
+    /// no cap; the Jito minimum bundle tip is still enforced when tips are on.
     pub max_tip_lamports: u64,
     /// Maximum snapshot age tolerated for any required account (slots).
     pub max_staleness_slots: u64,
@@ -150,7 +156,9 @@ pub struct RiskConfig {
     pub mint_allowlist: Vec<Pubkey>,
     /// Reject quotes whose required bin-array count exceeds the bound.
     pub reject_on_bin_array_bound: bool,
-    /// Maximum slippage tolerated per swap leg, in basis points.
+    /// Maximum slippage tolerated per swap leg, in basis points. `0`
+    /// (default) is fail-closed: closing legs require the exact quoted
+    /// output. Set an operating tolerance via `MAX_SLIPPAGE_BPS`.
     pub max_slippage_bps: u64,
     /// Maximum realized daily loss in lamports before new trades are blocked.
     /// `0` disables the check; live mainnet-beta requires a positive value.
@@ -167,10 +175,10 @@ pub struct RiskConfig {
 impl Default for RiskConfig {
     fn default() -> Self {
         Self {
-            min_net_profit_raw: 1,
-            max_notional_raw: 50_000_000_000,
-            max_priority_fee_lamports: 1_000_000,
-            max_tip_lamports: 1_000_000,
+            min_net_profit_raw: 0,
+            max_notional_raw: 0,
+            max_priority_fee_lamports: 0,
+            max_tip_lamports: 0,
             max_staleness_slots: 2,
             max_slot_skew: 0,
             max_bin_arrays_per_swap: 4,
@@ -180,7 +188,7 @@ impl Default for RiskConfig {
             pool_allowlist: Vec::new(),
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
-            max_slippage_bps: 50,
+            max_slippage_bps: 0,
             max_daily_loss_lamports: 0,
             max_trades_per_minute: 0,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
@@ -671,6 +679,12 @@ impl Config {
         if let Some(v) = env_u64("MAX_SLOT_SKEW", "MAX_SLOT_SKEW")? {
             self.risk.max_slot_skew = v;
         }
+        if let Some(v) = env_u64("MAX_PRIORITY_FEE_LAMPORTS", "MAX_PRIORITY_FEE_LAMPORTS")? {
+            self.risk.max_priority_fee_lamports = v;
+        }
+        if let Some(v) = env_u64("MAX_TIP_LAMPORTS", "MAX_TIP_LAMPORTS")? {
+            self.risk.max_tip_lamports = v;
+        }
         if let Some(v) = env_u64(
             "BORROW_OPTIMIZER_MAX_EVALUATIONS",
             "BORROW_OPTIMIZER_MAX_EVALUATIONS",
@@ -1048,7 +1062,11 @@ mod tests {
         let cfg = Config::default().validate().unwrap();
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
-        assert_eq!(cfg.risk.max_notional_raw, 50_000_000_000);
+        assert_eq!(cfg.risk.min_net_profit_raw, 0);
+        assert_eq!(cfg.risk.max_notional_raw, 0);
+        assert_eq!(cfg.risk.max_slippage_bps, 0);
+        assert_eq!(cfg.risk.max_priority_fee_lamports, 0);
+        assert_eq!(cfg.risk.max_tip_lamports, 0);
         assert_eq!(cfg.strategy.optimizer_candidates, 128);
         assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 5_000);
         assert_eq!(cfg.strategy.borrow_depth_safety_bps, 10_000);
