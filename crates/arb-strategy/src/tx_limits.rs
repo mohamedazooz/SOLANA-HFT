@@ -32,11 +32,12 @@ pub struct TxExecutionLimits {
 
 impl TxExecutionLimits {
     /// Defaults mirroring `RiskConfig::default()` for paths that run without
-    /// a full bot config (scanner, probes).
+    /// a full bot config (scanner, probes): no margin beyond cost coverage
+    /// and exact-quote closing floors. Operating values come from env.
     pub const fn scanner_defaults() -> Self {
         Self {
-            max_slippage_bps: 50,
-            min_net_profit_raw: 1,
+            max_slippage_bps: 0,
+            min_net_profit_raw: 0,
             compute_unit_limit: 1_400_000,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
         }

@@ -221,8 +221,9 @@ impl<'a> RiskGate<'a> {
         self.admit_pool(&plan.loop_def.pool_a)?;
         self.admit_pool(&plan.loop_def.pool_b)?;
 
-        // Notional cap.
-        if plan.loan_amount > cfg.max_notional_raw {
+        // Notional cap (`0` = no additional application-level cap; depth
+        // still bounds sizing).
+        if cfg.max_notional_raw != 0 && plan.loan_amount > cfg.max_notional_raw {
             return Err(ArbError::Risk(RiskRejection::NotionalCap {
                 input: plan.loan_amount,
                 cap: cfg.max_notional_raw,
@@ -257,13 +258,15 @@ impl<'a> RiskGate<'a> {
             .find(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
             .map(|e| e.raw)
             .unwrap_or(0);
-        if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
+        if cfg.max_priority_fee_lamports != 0
+            && priority_fee > u128::from(cfg.max_priority_fee_lamports)
+        {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
                 cap: cfg.max_priority_fee_lamports,
             }));
         }
-        if tip > u128::from(cfg.max_tip_lamports) {
+        if cfg.max_tip_lamports != 0 && tip > u128::from(cfg.max_tip_lamports) {
             return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
                 "tip {tip} exceeds cap {}",
                 cfg.max_tip_lamports
