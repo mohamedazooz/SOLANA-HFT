@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+
+### Added
+- Workflow demonstration: git push triggers VPS deployment pipeline
+
 ### Added — 2026-12-06 (Phase 1 settlement edge tests, T1.6 + T1.7)
 - **Tests (`arb-strategy::costs`)**: failed-tx settles fees only with zero residual (multi-sig base fee 3×5000), zero-tip omits the `expense:jito_tip` posting, ATA rent opening/refund both balance, and a Token-2022 ceiling/cap sweep against on-chain `get_transfer_fee` semantics (A6).
 - **Tests (`arb-tx`)**: exact base fee for 3 required signers and for a secp256k1 precompile carrying 3 embedded signatures (payer + 3 → 20 000 lamports).
