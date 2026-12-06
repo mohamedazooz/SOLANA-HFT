@@ -48,6 +48,12 @@ pub struct ProtocolQuote {
     pub input_transfer_fee: u64,
     /// Token-2022 transfer fee withheld from the output transfer.
     pub output_transfer_fee: u64,
+    /// Raw output/input execution price encoded as Q64.64 when supported.
+    pub execution_price_x64: Option<u128>,
+    /// Signed price impact in basis points when supported (diagnostic only).
+    pub price_impact_bps: Option<i32>,
+    /// First initialized tick selected by the quote walk when supported.
+    pub next_initialized_tick: Option<i32>,
     /// Direction the quote was computed for; required to rebuild the exact
     /// account set of the matching swap instruction.
     pub swap_for_y: SwapForY,
@@ -430,6 +436,9 @@ mod tests {
                     creator_fee_on_output: false,
                     input_transfer_fee: 0,
                     output_transfer_fee: 0,
+                    execution_price_x64: None,
+                    price_impact_bps: None,
+                    next_initialized_tick: None,
                     swap_for_y: SwapForY::X_TO_Y,
                     end_bin: None,
                     traversed_aux_accounts: vec![],
@@ -461,6 +470,9 @@ mod tests {
             creator_fee_on_output: false,
             input_transfer_fee: 0,
             output_transfer_fee: 0,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: Some(42),
             traversed_aux_accounts: vec![Pubkey::new_unique()],

@@ -79,6 +79,8 @@ pub struct ClmmSwapOutcome {
     pub sqrt_price_end_x64: u128,
     /// Tick-array start indices consumed by the walk, in order.
     pub tick_array_starts: Vec<i32>,
+    /// First initialized tick selected by the swap walk.
+    pub next_initialized_tick: Option<i32>,
 }
 
 /// Everything the walk needs beyond the decoded pool state. `load_tick_array`
@@ -258,6 +260,7 @@ pub fn clmm_swap_exact_base_input(
     let mut current_start = first_start;
     let mut tick_array = load_tick_array_checked(ctx, first_start)?;
     let mut tick_array_starts = vec![first_start];
+    let mut first_next_initialized_tick = None;
 
     let mut remaining: u64 = amount_specified;
     let mut calculated: u64 = 0;
@@ -328,6 +331,9 @@ pub fn clmm_swap_exact_base_input(
                         "clmm: advanced tick array has no initialized tick".into(),
                     )))?
             };
+        if first_next_initialized_tick.is_none() {
+            first_next_initialized_tick = Some(next_initialized_tick.tick);
+        }
 
         if !next_initialized_tick.is_initialized() {
             return Err(ClmmWalkError::Fatal(ArbError::Protocol(
@@ -544,6 +550,7 @@ pub fn clmm_swap_exact_base_input(
         fund_fee,
         sqrt_price_end_x64: sqrt,
         tick_array_starts,
+        next_initialized_tick: first_next_initialized_tick,
     })
 }
 

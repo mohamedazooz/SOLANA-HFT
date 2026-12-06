@@ -493,6 +493,35 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let execution_price_x64 = if amount_in == 0 {
+            None
+        } else {
+            Some(((u128::from(amount_out)) << 64) / u128::from(amount_in))
+        };
+        // Raydium SDK V2 defines CLMM price impact from the pool's terminal
+        // sqrt price versus its initial spot price, not from average amountOut/amountIn.
+        // Keep both prices in raw pool units; decimal scaling cancels in the ratio.
+        let initial_sqrt_price =
+            loaded.pool.sqrt_price_x64 as f64 / 18_446_744_073_709_551_616.0_f64;
+        let terminal_sqrt_price =
+            outcome.sqrt_price_end_x64 as f64 / 18_446_744_073_709_551_616.0_f64;
+        let spot_price = if zero_for_one {
+            initial_sqrt_price * initial_sqrt_price
+        } else {
+            1.0 / (initial_sqrt_price * initial_sqrt_price)
+        };
+        let terminal_price = if zero_for_one {
+            terminal_sqrt_price * terminal_sqrt_price
+        } else {
+            1.0 / (terminal_sqrt_price * terminal_sqrt_price)
+        };
+        let price_impact_bps =
+            if spot_price.is_finite() && spot_price > 0.0 && terminal_price.is_finite() {
+                Some((((terminal_price - spot_price).abs() / spot_price) * 10_000.0).round() as i32)
+            } else {
+                None
+            };
+
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
@@ -504,6 +533,9 @@ impl DexAdapter for RaydiumClmmAdapter {
             creator_fee_on_output: false,
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
+            execution_price_x64,
+            price_impact_bps,
+            next_initialized_tick: outcome.next_initialized_tick,
             swap_for_y,
             end_bin: None,
             traversed_aux_accounts: array_keys,

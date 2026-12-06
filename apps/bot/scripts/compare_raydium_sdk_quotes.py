@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from decimal import Decimal
 
 
 def load(path: str) -> dict:
@@ -83,6 +84,12 @@ def main() -> int:
             )
             continue
 
+        if sdk_pool.get("slot") != rust_pool.get("slot"):
+            failures.append("shared snapshot slot differs for " + pool_id)
+            continue
+        if sdk_pool.get("sharedSnapshot", {}).get("slot") != sdk_pool.get("slot"):
+            failures.append("SDK shared snapshot metadata slot mismatch for " + pool_id)
+            continue
         sdk_quotes = index_quotes(sdk_pool)
         rust_quotes = index_quotes(rust_pool)
         pool_matches = 0
@@ -92,9 +99,9 @@ def main() -> int:
         for key, sdk_quote in sdk_quotes.items():
             if int(sdk_quote.get("feeRaw", "0")) > 0 and sdk_quote.get("sdkFormattedFeeRaw") == "0":
                 sdk_fee_wrapper_zero_quotes += 1
-            if sdk_quote.get("executionPriceX64") is not None:
+            if sdk_quote.get("executionPriceQ64") is not None:
                 execution_price_quotes += 1
-            if sdk_quote.get("priceImpact") is not None:
+            if sdk_quote.get("priceImpactBps") is not None:
                 price_impact_quotes += 1
             if sdk_quote.get("nextInitializedTick") is not None:
                 next_initialized_tick_quotes += 1
@@ -160,6 +167,22 @@ def main() -> int:
             else:
                 tick_sequence_matches += 1
 
+            sdk_exec = sdk_quote.get("executionPriceQ64")
+            rust_exec = rust_quote.get("executionPriceQ64")
+            if sdk_exec is not None and rust_exec is not None and abs(int(sdk_exec) - int(rust_exec)) > 1:
+                failures.append("executionPriceQ64 differs for " + pool_id + " " + str(key))
+                quote_ok = False
+            sdk_impact = sdk_quote.get("priceImpactBps")
+            rust_impact = rust_quote.get("priceImpactBps")
+            if sdk_impact is not None and rust_impact is not None and abs(int(Decimal(str(sdk_impact))) - int(rust_impact)) > 3:
+                failures.append("priceImpactBps differs for " + pool_id + " " + str(key))
+                quote_ok = False
+            sdk_next = sdk_quote.get("nextInitializedTick")
+            rust_next = rust_quote.get("nextInitializedTick")
+            if sdk_next != rust_next and (sdk_next is not None or rust_next is not None):
+                failures.append("next initialized tick differs for " + pool_id + " " + str(key))
+                quote_ok = False
+
             if quote_ok:
                 matched_quotes += 1
                 pool_matches += 1
@@ -195,6 +218,7 @@ def main() -> int:
         "executionPriceQuotesAvailable": execution_price_quotes,
         "priceImpactQuotesAvailable": price_impact_quotes,
         "nextInitializedTickQuotesAvailable": next_initialized_tick_quotes,
+        "sharedSlotMatches": all(p.get("sdkSlot") == p.get("rustSlot") for p in pool_summaries),
         "remainingAccountsMatches": remaining_accounts_matches,
         "tickArraySequenceMatches": tick_sequence_matches,
         "dynamicFeeMatchedQuotes": dynamic_fee_matches,
