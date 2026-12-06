@@ -5,11 +5,13 @@ use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, SwapForY,
     WriteVersion,
 };
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::{json, Map, Value};
 use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::{commitment_config::CommitmentConfig, sysvar::clock::ID as CLOCK_SYSVAR_ID};
-use std::{collections::HashMap, error::Error, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, error::Error, fs, str::FromStr, sync::Arc, time::Duration};
 
 const PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
 const POOLS: [&str; 2] = [
@@ -33,7 +35,85 @@ fn read_i64(data: &[u8], offset: usize) -> Result<i64, Box<dyn Error>> {
     ))
 }
 
+fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+    let root: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
+    let pool_key = keys
+        .iter()
+        .find(|key| {
+            root.get("pools")
+                .and_then(Value::as_array)
+                .is_some_and(|pools| pools.iter().any(|pool| pool["poolId"] == key.to_string()))
+        })
+        .ok_or("shared snapshot does not contain requested pool")?;
+    let pool = root["pools"]
+        .as_array()
+        .and_then(|pools| {
+            pools
+                .iter()
+                .find(|pool| pool["poolId"] == pool_key.to_string())
+        })
+        .ok_or("shared snapshot pool entry missing")?;
+    let snapshot = &pool["sharedSnapshot"];
+    if snapshot["format"] != "solana-hft-raydium-snapshot-v1" {
+        return Err("unsupported shared snapshot format".into());
+    }
+    let slot = Slot(snapshot["slot"].as_u64().ok_or("snapshot slot missing")?);
+    let epoch = snapshot["epoch"].as_u64().ok_or("snapshot epoch missing")?;
+    let unix_timestamp = snapshot["blockTimestamp"]
+        .as_i64()
+        .ok_or("snapshot timestamp missing")?;
+    let received = now_unix_ns();
+    let mut entries = HashMap::new();
+    for account in snapshot["accounts"]
+        .as_array()
+        .ok_or("snapshot accounts missing")?
+    {
+        let pubkey = Pubkey::from_str(
+            account["pubkey"]
+                .as_str()
+                .ok_or("snapshot pubkey missing")?,
+        )?;
+        let owner = Pubkey::from_str(account["owner"].as_str().ok_or("snapshot owner missing")?)?;
+        let encoded = account["dataBase64"]
+            .as_str()
+            .ok_or("snapshot account data missing")?;
+        let data = BASE64.decode(encoded)?;
+        entries.insert(
+            pubkey,
+            AccountSnapshot {
+                pubkey,
+                owner,
+                data: Arc::from(data),
+                slot,
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("shared-devnet-snapshot"),
+                received_at_ns: received,
+            },
+        );
+    }
+    for key in keys {
+        if !entries.contains_key(key) {
+            return Err(
+                format!("shared immutable snapshot missing requested account {key}").into(),
+            );
+        }
+    }
+    let view = SnapshotView::new(
+        ClockContext {
+            slot,
+            epoch,
+            unix_timestamp,
+        },
+        entries,
+    );
+    view.coherent(0)?;
+    Ok(view)
+}
+
 fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+    if let Ok(path) = std::env::var("RAYDIUM_SHARED_SNAPSHOT") {
+        return fetch_shared_view(&path, keys);
+    }
     let mut unique = keys.to_vec();
     unique.push(CLOCK_SYSVAR_ID);
     unique.sort();
@@ -123,8 +203,18 @@ fn run() -> Result<Value, Box<dyn Error>> {
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
-    for pool_text in POOLS {
-        let pool = Pubkey::from_str(pool_text)?;
+    let pool_texts: Vec<String> = std::env::var("RAYDIUM_PARITY_POOL_IDS")
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|_| POOLS.iter().map(|item| (*item).to_owned()).collect());
+    for pool_text in pool_texts {
+        let pool = Pubkey::from_str(&pool_text)?;
         let (extension_key, _) = Pubkey::find_program_address(
             &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
             &program_id,
@@ -240,6 +330,9 @@ fn run() -> Result<Value, Box<dyn Error>> {
                             "feeRaw": q.fee.saturating_add(q.protocol_fee).to_string(),
                             "inputTransferFeeRaw": q.input_transfer_fee.to_string(),
                             "outputTransferFeeRaw": q.output_transfer_fee.to_string(),
+                            "executionPriceQ64": q.execution_price_x64.map(|v| v.to_string()),
+                            "priceImpactBps": q.price_impact_bps,
+                            "nextInitializedTick": q.next_initialized_tick,
                             "requiredAccounts": q.required_accounts.len(),
                             "extensionAccount": extension_account,
                             "remainingAccounts": remaining_accounts,
@@ -259,6 +352,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
             "poolId": pool.to_string(),
             "slot": view.clock.slot.0,
             "unixTimestamp": view.clock.unix_timestamp,
+            "epoch": view.clock.epoch,
             "poolDataDigest": digest32(pool_snapshot.data.as_ref()),
             "accountDigests": account_digests,
             "mintA": { "address": pair.x.to_string(), "decimals": decimals_x },
@@ -275,10 +369,14 @@ fn run() -> Result<Value, Box<dyn Error>> {
 
 fn main() {
     match run() {
-        Ok(output) => println!(
-            "{}",
-            serde_json::to_string_pretty(&output).expect("serialize parity output")
-        ),
+        Ok(output) => {
+            let serialized =
+                serde_json::to_string_pretty(&output).expect("serialize parity output");
+            if let Ok(path) = std::env::var("RAYDIUM_SNAPSHOT_OUT") {
+                std::fs::write(&path, &serialized).expect("write immutable Raydium snapshot");
+            }
+            println!("{}", serialized);
+        }
         Err(error) => {
             eprintln!("raydium SDK parity harness failed: {error:#}");
             std::process::exit(1);

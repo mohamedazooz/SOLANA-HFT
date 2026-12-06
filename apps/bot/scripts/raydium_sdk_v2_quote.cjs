@@ -1,14 +1,15 @@
 const { createHash } = require("crypto");
+const fs = require("fs");
 const { Connection, PublicKey, SYSVAR_CLOCK_PUBKEY } = require("@solana/web3.js");
 const { Raydium, PoolUtils } = require("@raydium-io/raydium-sdk-v2");
 const BN = require("bn.js");
 const Decimal = require("decimal.js");
 
 const endpoint = process.env.DEVNET_RPC_HTTP_URL || "https://api.devnet.solana.com";
-const poolIds = [
+const poolIds = (process.env.RAYDIUM_PARITY_POOL_IDS || [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
-];
+].join(",")).split(",").map((value) => value.trim()).filter(Boolean);
 const rawAmount = (decimals, numerator, denominator) =>
   new BN(10).pow(new BN(decimals)).muln(numerator).divn(denominator);
 
@@ -16,8 +17,23 @@ function digest(data) {
   return createHash("sha256").update(data).digest("hex");
 }
 
+function findNextInitializedTick(tickArrayCache, tickCurrent, tickSpacing, zeroForOne) {
+  const candidates = [];
+  for (const array of Object.values(tickArrayCache || {})) {
+    for (let index = 0; index < (array.ticks || []).length; index += 1) {
+      const tick = array.ticks[index];
+      const gross = tick.liquidityGross;
+      if (!gross || new BN(gross.toString()).isZero()) continue;
+      const tickIndex = array.startTickIndex + index * tickSpacing;
+      if (zeroForOne ? tickIndex <= tickCurrent : tickIndex > tickCurrent) candidates.push(tickIndex);
+    }
+  }
+  candidates.sort(zeroForOne ? (a, b) => b - a : (a, b) => a - b);
+  return candidates.length ? candidates[0] : null;
+}
 async function readDigests(connection, keys) {
   const unique = [...new Map(keys.map((key) => [key.toBase58(), key])).values()];
+  if (unique.length > 100) throw new Error("shared snapshot has " + unique.length + " accounts; RPC getMultipleAccounts limit is 100");
   const response = await connection.getMultipleAccountsInfoAndContext(unique, "confirmed");
   const accounts = Object.fromEntries(unique.map((key, index) => [
     key.toBase58(),
@@ -30,16 +46,66 @@ async function readDigests(connection, keys) {
   return { slot: response.context.slot, accounts, digests };
 }
 
+
+function nextInitializedTickFromCache(tickData, currentTick, zeroForOne) {
+  const candidates = [];
+  for (const array of Object.values(tickData || {})) {
+    for (const tick of array.ticks || []) {
+      const gross = tick.liquidityGross;
+      const orders = tick.ordersAmount;
+      const partial = tick.partFilledOrdersRemaining;
+      const initialized = (gross && !gross.isZero())
+        || (orders && !orders.isZero())
+        || (partial && !partial.isZero());
+      if (initialized) candidates.push(Number(tick.tick));
+    }
+  }
+  const unique = [...new Set(candidates)];
+  const directional = unique.filter((tick) => zeroForOne ? tick <= currentTick : tick > currentTick);
+  directional.sort((a, b) => zeroForOne ? b - a : a - b);
+  return directional.length ? directional[0] : null;
+}
+
+function installImmutableSnapshotRpc(connection, snapshot) {
+  const methodNames = ["getMultipleAccountsInfo", "getMultipleAccountsInfoAndContext", "getAccountInfo", "getAccountInfoAndContext", "getSlot", "getProgramAccounts"];
+  const originalMethods = Object.fromEntries(methodNames.map((name) => [name, connection[name]]));
+  const accountMap = new Map(snapshot.accounts.map((entry) => [entry.pubkey, entry]));
+  const toAccountInfo = (pubkey) => {
+    const key = pubkey.toBase58();
+    const entry = accountMap.get(key);
+    if (!entry) throw new Error("shared immutable snapshot missing account " + key);
+    return {
+      data: Buffer.from(entry.dataBase64, "base64"),
+      executable: entry.executable,
+      lamports: entry.lamports,
+      owner: new PublicKey(entry.owner),
+      rentEpoch: entry.rentEpoch,
+    };
+  };
+  connection.getMultipleAccountsInfo = async (pubkeys) => pubkeys.map(toAccountInfo);
+  connection.getMultipleAccountsInfoAndContext = async (pubkeys) => ({
+    context: { slot: snapshot.slot },
+    value: pubkeys.map(toAccountInfo),
+  });
+  connection.getAccountInfo = async (pubkey) => toAccountInfo(pubkey);
+  connection.getAccountInfoAndContext = async (pubkey) => ({
+    context: { slot: snapshot.slot },
+    value: toAccountInfo(pubkey),
+  });
+  connection.getSlot = async () => snapshot.slot;
+  connection.getProgramAccounts = async () => {
+    throw new Error("getProgramAccounts is forbidden after shared snapshot freeze");
+  };
+  return () => {
+    for (const name of methodNames) connection[name] = originalMethods[name];
+  };
+}
+
 (async () => {
   const connection = new Connection(endpoint, "confirmed");
-  const raydium = await Raydium.load({
-    connection,
-    owner: undefined,
-    cluster: "devnet",
-    disableFeatureCheck: true,
-    disableLoadToken: true,
-  });
+  const raydium = await Raydium.load({ connection, owner: undefined, cluster: "devnet", disableFeatureCheck: true, disableLoadToken: true });
   const epochInfo = await raydium.fetchEpochInfo();
+  const liveRpc = Object.fromEntries(["getMultipleAccountsInfo", "getMultipleAccountsInfoAndContext", "getAccountInfo", "getAccountInfoAndContext", "getSlot", "getProgramAccounts"].map((name) => [name, connection[name].bind(connection)]));
   const out = {
     cluster: "devnet",
     sdk: "@raydium-io/raydium-sdk-v2",
@@ -48,10 +114,11 @@ async function readDigests(connection, keys) {
   };
 
   for (const poolId of poolIds) {
+    // Restore live RPC methods before starting a new pool snapshot.
+    Object.assign(connection, liveRpc);
     const sdkPoolLoadSlotStart = await connection.getSlot("confirmed");
-    const { poolInfo, computePoolInfo, tickData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
+    let { poolInfo, computePoolInfo, tickData } = await raydium.clmm.getPoolInfoFromRpc(poolId);
     const sdkPoolLoadSlotEnd = await connection.getSlot("confirmed");
-    const dynamic = computePoolInfo.dynamicFeeInfo;
     const tickArrays = Object.values(tickData[poolId] || {})
       .map((entry) => entry.address)
       .filter(Boolean);
@@ -59,7 +126,18 @@ async function readDigests(connection, keys) {
       [Buffer.from("pool_tick_array_bitmap_extension"), new PublicKey(poolId).toBuffer()],
       computePoolInfo.programId,
     );
-    const digestKeys = [new PublicKey(poolId), extensionPda, ...tickArrays, SYSVAR_CLOCK_PUBKEY];
+    const fixedSnapshotKeys = [
+      new PublicKey(poolId),
+      computePoolInfo.ammConfig.id,
+      computePoolInfo.observationId,
+      new PublicKey(poolInfo.mintA.address),
+      new PublicKey(poolInfo.mintB.address),
+      computePoolInfo.vaultA,
+      computePoolInfo.vaultB,
+      computePoolInfo.exBitmapAccount,
+      ...computePoolInfo.rewardInfos.map((reward) => reward.mint).filter((mint) => !mint.equals(PublicKey.default)),
+    ];
+    const digestKeys = [...fixedSnapshotKeys, extensionPda, ...tickArrays, SYSVAR_CLOCK_PUBKEY];
     const tickArrayStartByAddress = new Map(
       Object.values(tickData[poolId] || {}).map((entry) => [
         entry.address.toBase58(), entry.startTickIndex,
@@ -72,6 +150,31 @@ async function readDigests(connection, keys) {
     const clockEpoch = Number(clockAccount.data.readBigUInt64LE(16));
     if (clockEpoch !== epochInfo.epoch) {
       throw new Error("SDK epoch does not match the Clock sysvar; retry the parity run");
+    }
+    const sharedSnapshot = {
+      format: "solana-hft-raydium-snapshot-v1",
+      poolId,
+      slot: snapshotBefore.slot,
+      blockTimestamp,
+      epoch: clockEpoch,
+      accounts: Object.entries(snapshotBefore.accounts).filter(([, account]) => account !== null).map(([pubkey, account]) => ({
+        pubkey,
+        owner: account.owner.toBase58(),
+        dataBase64: account.data.toString("base64"),
+        lamports: account.lamports,
+        executable: account.executable,
+        rentEpoch: account.rentEpoch,
+      })),
+    };
+    const restoreSnapshotRpc = installImmutableSnapshotRpc(connection, sharedSnapshot);
+    const sharedLoaded = await raydium.clmm.getPoolInfoFromRpc(poolId);
+    poolInfo = sharedLoaded.poolInfo;
+    computePoolInfo = sharedLoaded.computePoolInfo;
+    tickData = sharedLoaded.tickData;
+    const dynamic = computePoolInfo.dynamicFeeInfo;
+    const sharedPoolAccount = sharedSnapshot.accounts.find((account) => account.pubkey === poolId);
+    if (!sharedPoolAccount || digest(Buffer.from(sharedPoolAccount.dataBase64, "base64")) !== snapshotBefore.digests[poolId]) {
+      throw new Error("immutable snapshot pool digest changed while freezing");
     }
     const entry = {
       poolId,
@@ -103,6 +206,7 @@ async function readDigests(connection, keys) {
         lastUpdateTimestamp: dynamic.lastUpdateTimestamp.toString(),
       } : null,
       accountDigests: snapshotBefore.digests,
+      sharedSnapshot,
       poolDataDigest: snapshotBefore.digests[poolId],
       extensionAccountData: snapshotBefore.accounts[extensionPda.toBase58()] ? {
         owner: snapshotBefore.accounts[extensionPda.toBase58()].owner.toBase58(),
@@ -119,23 +223,24 @@ async function readDigests(connection, keys) {
     for (const direction of directions) {
       for (const [numerator, denominator] of [[1, 1000], [1, 100], [1, 10], [1, 1]]) {
         const amountIn = rawAmount(direction.input.decimals, numerator, denominator);
+        // The raw SDK result is canonical for amount, fee and swap traversal.
+        const sdkRawQuote = PoolUtils.computeAmountOut({
+          poolInfo: computePoolInfo,
+          tickarrayBitmapExtension: computePoolInfo.exBitmapInfo,
+          tickArrayCache: tickData[poolId],
+          baseMint: new PublicKey(direction.input.address),
+          amountIn,
+          slippage: 0,
+          epochInfo,
+          catchLiquidityInsufficient: false,
+          blockTimestamp,
+          priceLimit: new Decimal(0),
+        });
+        // The formatted wrapper is diagnostic only: SDK V2 may expose a zero
+        // TokenAmount fee even when the raw BN fee is non-zero.
+        let sdkFormattedFeeRaw = null;
         try {
-          // Use the raw BN fee from computeAmountOut. In SDK V2 0.2.87-alpha,
-          // computeAmountOutFormat wraps that BN in TokenAmount and its `fee.raw`
-          // currently resolves to zero on these pools, while the raw fee is non-zero.
-          const sdkRawQuote = PoolUtils.computeAmountOut({
-            poolInfo: computePoolInfo,
-            tickarrayBitmapExtension: computePoolInfo.exBitmapInfo,
-            tickArrayCache: tickData[poolId],
-            baseMint: new PublicKey(direction.input.address),
-            amountIn,
-            slippage: 0,
-            epochInfo,
-            catchLiquidityInsufficient: false,
-            blockTimestamp,
-            priceLimit: new Decimal(0),
-          });
-          const quote = PoolUtils.computeAmountOutFormat({
+          const formattedQuote = PoolUtils.computeAmountOutFormat({
             poolInfo: computePoolInfo,
             tickarrayBitmapExtension: computePoolInfo.exBitmapInfo,
             tickArrayCache: tickData[poolId],
@@ -145,37 +250,48 @@ async function readDigests(connection, keys) {
             epochInfo,
             blockTimestamp,
           });
-          entry.quotes.push({
-            direction: direction.name,
-            amountInRaw: amountIn.toString(),
-            amountOutRaw: sdkRawQuote.amountOut.amount.toString(),
-            feeRaw: sdkRawQuote.fee.toString(),
-            sdkFormattedFeeRaw: quote.fee.raw.toString(),
-            executionPrice: sdkRawQuote.executionPrice.toString(),
-            executionPriceX64: sdkRawQuote.executionPriceX64.toString(),
-            priceImpact: sdkRawQuote.priceImpact.toFixed(),
-            feeOn: computePoolInfo.accInfo.feeOn,
-            feeObjectType: quote.fee.constructor.name,
-            feeRawType: typeof quote.fee.raw,
-            feeString: quote.fee.toString(),
-            realInputFeeRaw: quote.realAmountIn.fee?.raw?.toString() ?? null,
-            outputTransferFeeRaw: quote.amountOut.fee?.raw?.toString() ?? null,
-            realInputRaw: quote.realAmountIn.amount.raw.toString(),
-
-            allTrade: quote.allTrade,
-            remainingAccounts: quote.remainingAccounts.map((key) => key.toBase58()),
-            tickArraySequence: quote.remainingAccounts.map((key) => ({
-              address: key.toBase58(),
-              startTickIndex: tickArrayStartByAddress.get(key.toBase58()) ?? null,
-            })),
-          });
-        } catch (error) {
-          entry.quotes.push({
-            direction: direction.name,
-            amountInRaw: amountIn.toString(),
-            error: String(error.message || error),
-          });
+          sdkFormattedFeeRaw = formattedQuote.fee.raw.toString();
+        } catch (formatError) {
+          sdkFormattedFeeRaw = "FORMAT_ERROR:" + formatError.message;
         }
+        const zeroForOne = direction.name === "A_TO_B";
+        const nextInitializedTick = findNextInitializedTick(
+          tickData[poolId],
+          computePoolInfo.tickCurrent,
+          computePoolInfo.tickSpacing,
+          zeroForOne,
+        );
+        const executionPriceQ64 = sdkRawQuote.amountOut.amount
+          .mul(new BN(2).pow(new BN(64)))
+          .div(amountIn);
+        const priceImpactBps = new Decimal(sdkRawQuote.priceImpact.numerator.toString())
+          .div(sdkRawQuote.priceImpact.denominator.toString())
+          .mul(10000)
+          .toDecimalPlaces(0, Decimal.ROUND_HALF_UP)
+          .toNumber();
+        const effectiveExecutionPrice = new Decimal(sdkRawQuote.amountOut.amount.toString())
+          .div(amountIn.toString())
+          .mul(new Decimal(10).pow(direction.input.decimals))
+          .div(new Decimal(10).pow(direction.output.decimals))
+          .toFixed(18);
+        entry.quotes.push({
+          direction: direction.name,
+          amountInRaw: amountIn.toString(),
+          amountOutRaw: sdkRawQuote.amountOut.amount.toString(),
+          feeRaw: sdkRawQuote.fee.toString(),
+          sdkFormattedFeeRaw,
+          executionPriceQ64: executionPriceQ64.toString(),
+          effectiveExecutionPrice,
+          terminalSqrtPriceX64: sdkRawQuote.executionPriceX64.toString(),
+          priceImpactBps,
+          nextInitializedTick,
+          allTrade: sdkRawQuote.allTrade,
+          remainingAccounts: sdkRawQuote.remainingAccounts.map((key) => key.toBase58()),
+          tickArraySequence: sdkRawQuote.remainingAccounts.map((key) => ({
+            address: key.toBase58(),
+            startTickIndex: tickArrayStartByAddress.get(key.toBase58()) ?? null,
+          })),
+        });
       }
     }
     const snapshotAfter = await readDigests(connection, digestKeys);
@@ -191,8 +307,13 @@ async function readDigests(connection, keys) {
     entry.accountStateChangedDuringMeasurement = changedAccountKeys.length > 0;
     entry.changedAccountKeys = changedAccountKeys;
     out.pools.push(entry);
+    restoreSnapshotRpc();
   }
-  process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+  const serialized = JSON.stringify(out, null, 2) + "\n";
+  if (process.env.RAYDIUM_SHARED_SNAPSHOT_OUT) {
+    fs.writeFileSync(process.env.RAYDIUM_SHARED_SNAPSHOT_OUT, serialized);
+  }
+  process.stdout.write(serialized);
 })().catch((error) => {
   console.error(error);
   process.exit(1);
