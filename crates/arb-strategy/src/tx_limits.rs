@@ -8,6 +8,7 @@
 //! transaction and the submitted one is a correctness bug, not a tuning
 //! detail.
 
+use crate::graph::MultiHopArbPlan;
 use crate::ArbPlan;
 use arb_config::RiskConfig;
 use arb_errors::{ArbError, ArbResult, RiskRejection};
@@ -65,6 +66,38 @@ impl TxExecutionLimits {
         )?;
         Ok((min_out_a, min_out_b_slippage.max(min_out_b_profit)))
     }
+
+    /// Slippage floors for every multi-hop leg plus the risk-derived profit
+    /// floor on the closing hop, combined with `max`. Intermediate floors stay
+    /// slippage-only: a shortfall upstream propagates into the closing hop's
+    /// actual output, which the closing floor reverts atomically.
+    pub fn multi_hop_min_outputs(&self, plan: &MultiHopArbPlan) -> ArbResult<Vec<u64>> {
+        let slippage_num = 10_000u64
+            .checked_sub(self.max_slippage_bps)
+            .ok_or_else(|| {
+                ArbError::Risk(RiskRejection::TransactionConstraints(
+                    "max_slippage_bps >= 10000".into(),
+                ))
+            })?;
+        let hop_count = plan.legs.len();
+        let mut min_amounts_out = Vec::with_capacity(hop_count);
+        for (idx, leg) in plan.legs.iter().enumerate() {
+            let floor = ratio_floor_u64(leg.amount_out, slippage_num, 10_000)?;
+            let min_out = if idx + 1 == hop_count {
+                let profit_floor = required_final_leg_output(
+                    plan.total_repayment,
+                    plan.gross_profit_raw,
+                    plan.net_profit_raw,
+                    self.min_net_profit_raw,
+                )?;
+                floor.max(profit_floor)
+            } else {
+                floor
+            };
+            min_amounts_out.push(min_out);
+        }
+        Ok(min_amounts_out)
+    }
 }
 
 impl From<&RiskConfig> for TxExecutionLimits {
@@ -111,6 +144,7 @@ pub fn required_final_leg_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::{MultiHopRoute, RouteHop};
     use crate::{ArbLoop, FlashLoanTerms, LegDirection, ProtocolQuote};
     use arb_types::{FeeLedger, ProviderId, QuoteProvenance, Slot, SwapForY, UnixTimestampNs};
     use solana_pubkey::Pubkey;
@@ -136,6 +170,78 @@ mod tests {
         assert!(required_final_leg_output(1_000, i128::MAX, i128::MIN, 1).is_err());
     }
 
+    fn multi_hop_plan(
+        legs: &[u64],
+        total_repayment: u64,
+        gross: i128,
+        net: i128,
+    ) -> MultiHopArbPlan {
+        MultiHopArbPlan {
+            route: MultiHopRoute {
+                flash_reserve: Pubkey::new_unique(),
+                loan_mint: Pubkey::new_unique(),
+                hops: legs
+                    .iter()
+                    .map(|_| RouteHop {
+                        pool: Pubkey::new_unique(),
+                        direction: LegDirection {
+                            swap_for_y: SwapForY::X_TO_Y,
+                            input_mint: Pubkey::new_unique(),
+                            output_mint: Pubkey::new_unique(),
+                        },
+                    })
+                    .collect(),
+            },
+            loan_amount: 100,
+            flash_terms: FlashLoanTerms {
+                principal: 100,
+                repay_amount: total_repayment,
+                origination_fee: 1,
+                mint: Pubkey::new_unique(),
+                required_accounts: Vec::new(),
+                provenance: provenance(),
+            },
+            legs: legs.iter().map(|out| quote(*out)).collect(),
+            total_repayment,
+            cost_lamports: 99,
+            gross_profit_raw: gross,
+            net_profit_raw: net,
+            max_price_impact_bps: None,
+            total_required_accounts: 8,
+            fee_ledger: FeeLedger::new(),
+            provenance: provenance(),
+        }
+    }
+
+    #[test]
+    fn multi_hop_floors_are_slippage_only_upstream_and_profit_floored_on_closing_hop() {
+        let limits = TxExecutionLimits {
+            max_slippage_bps: 100,
+            min_net_profit_raw: 20,
+            compute_unit_limit: 1_400_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        };
+        let plan = multi_hop_plan(&[900, 800, 1_050], 1_010, 40, 20);
+        let floors = limits.multi_hop_min_outputs(&plan).unwrap();
+        assert_eq!(floors.len(), 3);
+        assert_eq!(floors[0], 891);
+        assert_eq!(floors[1], 792);
+        assert_eq!(floors[2], 1_050);
+    }
+
+    #[test]
+    fn multi_hop_closing_floor_reverts_when_profit_floor_is_not_met() {
+        let limits = TxExecutionLimits {
+            max_slippage_bps: 30,
+            min_net_profit_raw: 0,
+            compute_unit_limit: 1_400_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        };
+        let plan = multi_hop_plan(&[900, 1_000], 1_010, 0, 0);
+        let floors = limits.multi_hop_min_outputs(&plan).unwrap();
+        assert_eq!(floors[0], 897);
+        assert_eq!(floors[1], 1_010);
+    }
     #[test]
     fn scanner_defaults_match_risk_config_defaults() {
         let risk = RiskConfig::default();
