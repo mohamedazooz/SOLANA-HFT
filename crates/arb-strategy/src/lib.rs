@@ -19,11 +19,18 @@ use solana_pubkey::Pubkey;
 pub mod bamos;
 pub mod costs;
 pub mod evaluation;
+pub mod graph;
 pub mod optimizer;
 pub mod risk;
 pub mod single_bin;
 pub mod slot_cadence;
 pub mod tx_limits;
+
+pub use graph::{
+    evaluate_multi_hop_route, optimize_multi_hop_loan_amount, rank_multi_hop_plans,
+    MultiHopArbPlan, MultiHopRoute, MultiHopSizingReport, PoolEdge, RouteGraph, RouteHop,
+    RouteRankingScore,
+};
 
 /// External per-transaction costs the executor intends to pay. Each component
 /// is recorded in the plan's fee ledger exactly once and converted
@@ -226,6 +233,12 @@ pub fn evaluate_loop(
 ) -> ArbResult<ArbPlan> {
     if loan_amount == 0 {
         return Err(ArbError::Protocol("loan amount is zero".into()));
+    }
+    if loop_def.pool_a == loop_def.pool_b {
+        return Err(ArbError::Routing(format!(
+            "pool_a and pool_b cannot be identical ({})",
+            loop_def.pool_a
+        )));
     }
 
     let flash_terms = flash_source.flash_loan_terms(&loop_def.flash_reserve, view, loan_amount)?;

@@ -340,6 +340,12 @@ impl<'a> RiskGate<'a> {
         }
 
         // Allowlists (loan asset, intermediate asset, both pools).
+        if plan.loop_def.pool_a == plan.loop_def.pool_b {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "duplicate pool {} in loop",
+                plan.loop_def.pool_a
+            ))));
+        }
         self.admit_mint(&plan.loop_def.loan_mint)?;
         self.admit_mint(&plan.leg_a_direction.output_mint)?;
         self.admit_pool(&plan.loop_def.pool_a)?;
@@ -367,20 +373,20 @@ impl<'a> RiskGate<'a> {
         }
 
         // Priority-fee / tip caps (literal caps; never treat 0 as unlimited).
-        let priority_fee = plan
+        let priority_fee: u128 = plan
             .fee_ledger
             .entries()
             .iter()
-            .find(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
+            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
             .map(|e| e.raw)
-            .unwrap_or(0);
-        let tip = plan
+            .sum();
+        let tip: u128 = plan
             .fee_ledger
             .entries()
             .iter()
-            .find(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
+            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
             .map(|e| e.raw)
-            .unwrap_or(0);
+            .sum();
         if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
@@ -441,6 +447,121 @@ impl<'a> RiskGate<'a> {
     ) -> ArbResult<()> {
         self.admit_with_staleness_limit(plan, view, head_slot, max_staleness_slots)?;
         ledger.check(now_ms, RiskLimits::from(self.config))
+    }
+
+    /// Validate a multi-hop arbitrage plan against all risk limits.
+    pub fn admit_multi_hop(
+        &self,
+        plan: &crate::graph::MultiHopArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+    ) -> ArbResult<()> {
+        if self.kill_switch.is_engaged() {
+            let reason = self
+                .kill_switch
+                .reason()
+                .unwrap_or_else(|| "engaged".to_string());
+            return Err(ArbError::Risk(RiskRejection::KillSwitch(reason)));
+        }
+
+        let cfg = self.config;
+        view.coherent(cfg.max_slot_skew)?;
+        if head_slot > view.clock.slot.0 {
+            let lag = head_slot - view.clock.slot.0;
+            if lag > cfg.max_staleness_slots {
+                return Err(ArbError::Risk(RiskRejection::StaleState {
+                    age_slots: lag,
+                    max_slots: cfg.max_staleness_slots,
+                }));
+            }
+        }
+        if head_slot > plan.provenance.slot.0 {
+            let lag = head_slot - plan.provenance.slot.0;
+            if lag > cfg.max_staleness_slots {
+                return Err(ArbError::Risk(RiskRejection::StaleState {
+                    age_slots: lag,
+                    max_slots: cfg.max_staleness_slots,
+                }));
+            }
+        }
+
+        if plan.route.hops.len() < 2 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(
+                "multi-hop plan has fewer than 2 hops".into(),
+            )));
+        }
+        let mut seen_pools = std::collections::HashSet::with_capacity(plan.route.hops.len());
+        self.admit_mint(&plan.route.loan_mint)?;
+        for hop in &plan.route.hops {
+            if !seen_pools.insert(hop.pool) {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "duplicate pool {} in multi-hop plan",
+                    hop.pool
+                ))));
+            }
+            self.admit_pool(&hop.pool)?;
+            self.admit_mint(&hop.direction.output_mint)?;
+        }
+
+        if plan.loan_amount > cfg.max_notional_raw {
+            return Err(ArbError::Risk(RiskRejection::NotionalCap {
+                input: plan.loan_amount,
+                cap: cfg.max_notional_raw,
+            }));
+        }
+
+        if cfg.reject_on_bin_array_bound {
+            for leg in &plan.legs {
+                let need = leg.traversed_aux_accounts.len();
+                if need > cfg.max_bin_arrays_per_swap {
+                    return Err(ArbError::Risk(RiskRejection::BinArrayBound {
+                        need,
+                        max: cfg.max_bin_arrays_per_swap,
+                    }));
+                }
+            }
+        }
+
+        let priority_fee: u128 = plan
+            .fee_ledger
+            .entries()
+            .iter()
+            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
+            .map(|e| e.raw)
+            .sum();
+        let tip: u128 = plan
+            .fee_ledger
+            .entries()
+            .iter()
+            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
+            .map(|e| e.raw)
+            .sum();
+        if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
+            return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
+                requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
+                cap: cfg.max_priority_fee_lamports,
+            }));
+        }
+        if tip > u128::from(cfg.max_tip_lamports) {
+            return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
+                "tip {tip} exceeds cap {}",
+                cfg.max_tip_lamports
+            ))));
+        }
+
+        if plan.net_profit_raw < cfg.min_net_profit_raw {
+            return Err(ArbError::Risk(RiskRejection::NetProfitBelowThreshold {
+                net: plan.net_profit_raw,
+                threshold: cfg.min_net_profit_raw,
+            }));
+        }
+        if plan.gross_profit_raw < 0 {
+            return Err(ArbError::Risk(RiskRejection::NetProfitBelowThreshold {
+                net: plan.gross_profit_raw,
+                threshold: 0,
+            }));
+        }
+        Ok(())
     }
 
     pub fn admit_mint(&self, mint: &Pubkey) -> ArbResult<()> {

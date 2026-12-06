@@ -125,13 +125,11 @@ impl KaminoKlendAdapter {
     /// Advisory fee fraction for the sizing model (docs/11):
     /// `fee ≈ amount * flash_loan_fee_sf / 2^60` before the on-chain minimum
     /// (1 unit) and rounding are applied, so it slightly underestimates the
-    /// fee on tiny borrows. `None` when flash loans are disabled or the fee
-    /// is zero.
+    /// fee on tiny borrows. Returns `Some((0, 1 << 60))` when the reserve is
+    /// flash-loanable at 0% fee, and `None` when disabled/inactive/emergency.
     fn flash_fee_fraction_for(reserve: &Reserve) -> Option<(u64, u64)> {
+        Self::validate_flash_loanable(reserve).ok()?;
         let sf = reserve.config.fees.flash_loan_fee_sf;
-        if sf == 0 || sf == FLASH_LOAN_DISABLED_SENTINEL {
-            return None;
-        }
         Some((sf, 1u64 << 60))
     }
 
