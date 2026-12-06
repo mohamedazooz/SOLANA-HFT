@@ -22,8 +22,8 @@
 - [x] T1.3 Introduce double-entry ledger (`hft-settle`); zero-residual identity test (priority not double-counted). → **verified** (`arb-strategy::costs::build_double_entry_journal` + `verify_double_entry_zero_sum`; persisted in bot ledger + residual kill-switch wiring).
 - [x] T1.4 (A4) Measure/set `compute_unit_limit` from simulation. → **verified** (`ComputeUnitLimitMode::Measured`, `measured_cu_limit`, tuning/clamp paths).
 - [x] T1.5 (A5) Auto compare estimate vs actual; surface drift. → **verified** (`hft_deviation_last_lamports` / `hft_deviation_cumulative_lamports` metrics + reconciliation expected-vs-actual path).
-- [ ] T1.6 Edge tests: failed tx = fees only; zero tip; multi-sig; new ATA; Token-2022 fee (A6); loan-fee parity (A7).
-- [ ] T1.7 Sync API_DOCS (error codes), ARCHITECTURE (settle), CHANGELOG.
+- [x] T1.6 Edge tests: failed tx = fees only; zero tip; multi-sig; new ATA; Token-2022 fee (A6); loan-fee parity (A7). → **verified** (`arb-strategy::costs` tests: failed-tx fees-only, zero-tip omission, ATA rent open/refund, Token-2022 ceiling/cap sweep; `arb-tx` tests: 3 required signers + secp256k1 precompile; `arb-kamino-klend` tests: sizing estimate ≤ exact origination fee, gap ≤ 1 unit across sf/amount sweep).
+- [x] T1.7 Sync API_DOCS (error codes), ARCHITECTURE (settle), CHANGELOG. → **verified** (error-code catalog re-checked against `arb-errors` enums; ARCHITECTURE §3.3 gained implemented settlement semantics; CHANGELOG updated).
 
 ## Phase 2 — Fees & Valuation (gate: predicted≈actual; sourced valuation)
 - [ ] T2.1 Implement `EV(q)` formula in `hft-costs`.

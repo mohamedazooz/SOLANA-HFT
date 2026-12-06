@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Added — 2026-12-06 (Phase 1 settlement edge tests, T1.6 + T1.7)
+- **Tests (`arb-strategy::costs`)**: failed-tx settles fees only with zero residual (multi-sig base fee 3×5000), zero-tip omits the `expense:jito_tip` posting, ATA rent opening/refund both balance, and a Token-2022 ceiling/cap sweep against on-chain `get_transfer_fee` semantics (A6).
+- **Tests (`arb-tx`)**: exact base fee for 3 required signers and for a secp256k1 precompile carrying 3 embedded signatures (payer + 3 → 20 000 lamports).
+- **Tests (`arb-kamino-klend`)**: A7 loan-fee parity — exact origination fee (round-half-away, min 1 unit) exceeds the sizing estimate `amount × sf / 2^60` by at most 1 unit across a rate/amount sweep.
+- **Docs**: `docs/ARCHITECTURE.md` §3.3 now documents the implemented settlement semantics (zero-sum identity, fees-only failures, ATA rent, Token-2022 ceiling, loan-fee parity); `API_DOCS.md` error-code catalog re-verified against `arb-errors` enums.
+
 ### Changed — 2026-12-06 (Phase 0 signer hardening, T0.3 partial)
 - **Security**: Removed the `ALLOW_FILE_KEYPAIR_MAINNET` escape hatch — `SIGNER_BACKEND=file` is now rejected outright in mainnet-beta live `production` mode. Disk keypairs remain available for devnet/local runs only. `file` → `env` migration guidance updated in `.env.example` and `docs/security/branch-protection-and-secrets.md`.
 - Added T0.10 to `docs/TASKS.md`: external KMS/HSM signer backend (`SIGNER_BACKEND=kms`), pending the OD decision on provider selection.

@@ -421,4 +421,123 @@ mod tests {
             1_000
         );
     }
+
+    #[test]
+    fn failed_tx_settles_fees_only_with_zero_residual() {
+        let q = OracleQuote::wsol_identity(77, 1_000);
+        let network = 15_000u64;
+        let priority = 1_000u64;
+        let tip = 0u64;
+        let loss = i64::try_from(network + priority + tip).unwrap();
+        let lines = build_double_entry_journal(
+            "sig-failed",
+            77,
+            &q,
+            0,
+            0,
+            network,
+            priority,
+            tip,
+            0,
+            -loss,
+        )
+        .unwrap();
+        assert!(verify_double_entry_zero_sum(&lines).is_ok());
+        assert!(!lines
+            .iter()
+            .any(|l| matches!(l.account, LedgerAccount::AssetLoanToken)));
+        assert!(!lines
+            .iter()
+            .any(|l| matches!(l.account, LedgerAccount::ExpenseFlashFee)));
+        assert!(!lines
+            .iter()
+            .any(|l| matches!(l.account, LedgerAccount::AssetAtaRent)));
+        let fees: i128 = lines
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.account,
+                    LedgerAccount::ExpenseNetworkFee | LedgerAccount::ExpensePriorityFee
+                )
+            })
+            .map(|l| l.signed_amount)
+            .sum();
+        assert_eq!(fees, i128::from(network + priority));
+    }
+
+    #[test]
+    fn zero_tip_omits_jito_tip_line_and_still_balances() {
+        let q = OracleQuote::wsol_identity(78, 1_000);
+        let lines =
+            build_double_entry_journal("sig-notip", 78, &q, 5_000, 10, 5_000, 500, 0, 0, 4_490)
+                .unwrap();
+        assert!(!lines
+            .iter()
+            .any(|l| matches!(l.account, LedgerAccount::ExpenseJitoTip)));
+        assert!(verify_double_entry_zero_sum(&lines).is_ok());
+    }
+
+    #[test]
+    fn new_ata_rent_opening_and_refund_both_balance() {
+        let q = OracleQuote::wsol_identity(79, 1_000);
+        let opened = build_double_entry_journal(
+            "sig-open", 79, &q, 0, 0, 5_000, 0, 0, 2_039_280, -2_044_280,
+        )
+        .unwrap();
+        assert!(opened
+            .iter()
+            .any(|l| l.account == LedgerAccount::AssetAtaRent && l.signed_amount == 2_039_280));
+        assert!(verify_double_entry_zero_sum(&opened).is_ok());
+
+        let refunded = build_double_entry_journal(
+            "sig-refund",
+            79,
+            &q,
+            0,
+            0,
+            5_000,
+            0,
+            0,
+            -2_039_280,
+            2_034_280,
+        )
+        .unwrap();
+        assert!(refunded
+            .iter()
+            .any(|l| l.account == LedgerAccount::AssetAtaRent && l.signed_amount == -2_039_280));
+        assert!(verify_double_entry_zero_sum(&refunded).is_ok());
+    }
+
+    #[test]
+    fn token2022_fee_matches_onchain_ceiling_and_cap_semantics() {
+        assert_eq!(token2022_transfer_fee_ceil(0, 500, 10_000).unwrap(), 0);
+        assert_eq!(token2022_transfer_fee_ceil(9_999, 0, 10_000).unwrap(), 0);
+        assert_eq!(token2022_transfer_fee_ceil(1, 1, 10_000).unwrap(), 1);
+        assert_eq!(token2022_transfer_fee_ceil(7, 10_000, 10_000).unwrap(), 7);
+        assert_eq!(
+            token2022_transfer_fee_ceil(50_000, 10_000, 1_000).unwrap(),
+            1_000
+        );
+        for amount in [
+            1u64,
+            2,
+            3,
+            9_999,
+            10_000,
+            10_001,
+            123_456,
+            u64::from(u16::MAX),
+        ] {
+            for bps in [1u16, 25, 30, 500, 1_000, 10_000] {
+                let expected = (u128::from(amount) * u128::from(bps))
+                    .div_ceil(10_000)
+                    .min(u128::from(10_000u64));
+                assert_eq!(
+                    token2022_transfer_fee_ceil(amount, bps, 10_000).unwrap(),
+                    u64::try_from(expected).unwrap(),
+                    "amount={amount} bps={bps}"
+                );
+            }
+        }
+    }
 }

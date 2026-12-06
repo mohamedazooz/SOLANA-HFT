@@ -152,6 +152,15 @@ C4Component
   Rel(settle, ledger, "entries")
 ```
 
+#### Settlement semantics (implemented, edge-tested)
+
+- **Double-entry zero-sum:** every finalized tx produces `DoubleEntryLine` postings (`arb-strategy::costs::build_double_entry_journal`) that sum to zero in each unit (`Lamports`, `LoanTokenRaw`); a residual ≠ 0 engages the kill switch.
+- **Failed tx = fees only:** no loan-token delta, no flash fee, no ATA rent; realized PnL equals exactly `-(base_fee + priority_fee + tip)` (multi-signature base fee = `signers × lamports_per_signature`, precompile signatures billed the same way via `arb-tx::estimate_signature_fee`).
+- **Zero tip:** with `tip = 0` no `expense:jito_tip` posting is emitted and the identity still holds.
+- **New/closed ATA:** rent delta posts to `asset:ata_rent` (positive on creation, negative on refund).
+- **Token-2022 transfer fee:** settlement uses ceiling division capped by `maximum_fee` (`token2022_transfer_fee_ceil`), matching the on-chain `get_transfer_fee` semantics the DLMM and Raydium adapters apply to their quotes.
+- **Loan-fee parity:** the Kamino exact origination fee (round-half-away, minimum 1 unit) never under-counts the sizing estimate `amount × flash_loan_fee_sf / 2^60` by more than 1 unit (parity test in `crates/arb-kamino-klend/tests/fixtures.rs`).
+
 ---
 
 ## Current → Target delta (what changes)
