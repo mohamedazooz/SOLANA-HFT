@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Pre-Deploy Format, Clippy & Workspace Tests
+  verify-and-build:
+    name: Format, Clippy, Tests & Build Release Binary
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -31,14 +31,29 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace Tests
         run: cargo test --workspace --locked
+      - name: Build Release Bot Binary
+        run: cargo build --release --locked -p bot --bin bot
+      - name: Upload Release Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: solana-hft-bot-linux-x86_64
+          path: target/release/bot
+          retention-days: 3
 
   deploy:
-    name: Build & Restart Bot on VPS
-    needs: verify
+    name: Deploy Prebuilt Binary to VPS & Restart
+    needs: verify-and-build
     if: vars.VPS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
-      - name: Deploy over SSH
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Download Release Binary Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: solana-hft-bot-linux-x86_64
+          path: dist
+      - name: Deploy Binary & Restart Service over SSH
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -50,8 +65,12 @@ jobs:
             echo "VPS_HOST, VPS_USER, or VPS_SSH_KEY secret is not configured; skipping SSH deploy."
             exit 0
           fi
+          chmod +x dist/bot
           mkdir -p ~/.ssh
           printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
           chmod 600 ~/.ssh/id_deploy
           ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \
-            "cd $VPS_APP_DIR && git pull --ff-only origin main && bash deploy/vps/build-release.sh && sudo bash deploy/vps/install-binary.sh && sudo systemctl restart solana-hft"
+            "mkdir -p $VPS_APP_DIR/bin $VPS_APP_DIR/logs $VPS_APP_DIR/data && cd $VPS_APP_DIR && git pull --ff-only origin main"
+          scp -i ~/.ssh/id_deploy -P "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new dist/bot "$VPS_USER@$VPS_HOST:$VPS_APP_DIR/bin/bot.new"
+          ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \
+            "mv $VPS_APP_DIR/bin/bot.new $VPS_APP_DIR/bin/bot && chmod 755 $VPS_APP_DIR/bin/bot && sudo systemctl restart solana-hft && sudo systemctl is-active solana-hft"
