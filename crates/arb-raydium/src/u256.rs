@@ -126,6 +126,35 @@ impl U256 {
         if divisor.is_zero() {
             return None;
         }
+        if divisor.hi < (1u128 << 127) {
+            // divisor <= 2^255 keeps every running remainder below 2^256, so
+            // the exact division is total and matches the reference loop.
+            let u = [
+                self.lo as u64,
+                (self.lo >> 64) as u64,
+                self.hi as u64,
+                (self.hi >> 64) as u64,
+            ];
+            let v = [
+                divisor.lo as u64,
+                (divisor.lo >> 64) as u64,
+                divisor.hi as u64,
+                (divisor.hi >> 64) as u64,
+            ];
+            let un = trim_len(&u);
+            let vn = trim_len(&v);
+            if un < vn {
+                return Some((U256::ZERO, self));
+            }
+            let (q, qn, r, rn) = knuth_div_rem_limbwise(&u[..un], &v[..vn]);
+            return Some((u256_from_limbs(&q[..qn]), u256_from_limbs(&r[..rn])));
+        }
+        self.checked_div_rem_reference(divisor)
+    }
+
+    /// Original bit-by-bit loop, kept for the pathological `divisor > 2^255`
+    /// regime whose `None`-on-overflow pattern is part of the observed API.
+    fn checked_div_rem_reference(self, divisor: U256) -> Option<(U256, U256)> {
         let mut quotient = U256::ZERO;
         let mut remainder = U256::ZERO;
         for index in (0..256).rev() {
@@ -256,6 +285,7 @@ impl U512 {
         hi: U256::ZERO,
     };
 
+    #[cfg(test)]
     fn bit(&self, index: usize) -> bool {
         if index < 256 {
             self.lo.bit(index)
@@ -264,6 +294,7 @@ impl U512 {
         }
     }
 
+    #[cfg(test)]
     fn set_bit(&mut self, index: usize) {
         if index < 256 {
             self.lo.set_bit(index);
@@ -325,23 +356,176 @@ pub fn wide_div_rem(x: U512, d: U256) -> Option<(U512, U256)> {
     if d.hi >= (1u128 << 127) {
         return None;
     }
-    let mut quotient = U512::ZERO;
-    let mut remainder = U256::ZERO;
-    for index in (0..512).rev() {
-        let top = remainder.hi >> 127;
-        remainder = remainder.checked_shl(1)?;
-        if top != 0 {
-            return None;
-        }
-        if x.bit(index) {
-            remainder.lo |= 1;
-        }
-        if remainder >= d {
-            remainder = remainder.checked_sub(d)?;
-            quotient.set_bit(index);
-        }
+    let x_l = x_limbs(x);
+    let d_l = d_limbs(d);
+    let un = trim_len(&x_l);
+    let vn = trim_len(&d_l);
+    if un == 0 {
+        return Some((U512::ZERO, U256::ZERO));
     }
-    Some((quotient, remainder))
+    if un < vn {
+        return Some((U512::ZERO, u256_from_limbs(&x_l[..un])));
+    }
+    let (q, qn, r, rn) = knuth_div_rem_limbwise(&x_l[..un], &d_l[..vn]);
+    Some((u512_from_limbs(&q[..qn]), u256_from_limbs(&r[..rn])))
+}
+
+fn x_limbs(x: U512) -> [u64; 8] {
+    [
+        x.lo.lo as u64,
+        (x.lo.lo >> 64) as u64,
+        x.lo.hi as u64,
+        (x.lo.hi >> 64) as u64,
+        x.hi.lo as u64,
+        (x.hi.lo >> 64) as u64,
+        x.hi.hi as u64,
+        (x.hi.hi >> 64) as u64,
+    ]
+}
+
+fn d_limbs(d: U256) -> [u64; 4] {
+    [
+        d.lo as u64,
+        (d.lo >> 64) as u64,
+        d.hi as u64,
+        (d.hi >> 64) as u64,
+    ]
+}
+
+/// Length of the significant (most-significant nonzero) prefix of the limbs.
+fn trim_len(limbs: &[u64]) -> usize {
+    let mut end = limbs.len();
+    while end > 0 && limbs[end - 1] == 0 {
+        end -= 1;
+    }
+    end
+}
+
+fn u256_from_limbs(limbs: &[u64]) -> U256 {
+    let mut lo = 0u128;
+    let mut hi = 0u128;
+    for (i, &l) in limbs.iter().enumerate().take(2) {
+        lo |= u128::from(l) << (64 * i);
+    }
+    for (i, &l) in limbs.iter().enumerate().skip(2).take(2) {
+        hi |= u128::from(l) << (64 * (i - 2));
+    }
+    U256 { lo, hi }
+}
+
+fn u512_from_limbs(limbs: &[u64]) -> U512 {
+    let part = |from: usize| -> U256 {
+        let mut lo = 0u128;
+        let mut hi = 0u128;
+        for (i, &l) in limbs.iter().enumerate().skip(from).take(2) {
+            lo |= u128::from(l) << (64 * (i - from));
+        }
+        for (i, &l) in limbs.iter().enumerate().skip(from + 2).take(2) {
+            hi |= u128::from(l) << (64 * (i - from - 2));
+        }
+        U256 { lo, hi }
+    };
+    U512 {
+        lo: part(0),
+        hi: part(4),
+    }
+}
+
+/// Knuth Algorithm D (TAOCP 4.3.1) on 64-bit little-endian limbs: normalized
+/// two-limb quotient estimates with add-back correction, as used by GMP and
+/// ruint-style big integers. Exact for arbitrary inputs; both slices must be
+/// trimmed, `v` nonzero, and `u.len() >= v.len()`. Returns trimmed
+/// `(quotient, quotient_len, remainder, remainder_len)`.
+fn knuth_div_rem_limbwise(u: &[u64], v: &[u64]) -> ([u64; 8], usize, [u64; 4], usize) {
+    const BASE: u128 = 1u128 << 64;
+    let n = v.len();
+    let m = u.len();
+    debug_assert!((1..=4).contains(&n) && m >= n && m <= 8);
+    if n == 1 {
+        let d = u128::from(v[0]);
+        let mut q = [0u64; 8];
+        let mut rem: u128 = 0;
+        for i in (0..m).rev() {
+            let cur = (rem << 64) | u128::from(u[i]);
+            q[i] = (cur / d) as u64;
+            rem = cur % d;
+        }
+        let qn = trim_len(&q);
+        let mut r = [0u64; 4];
+        r[0] = rem as u64;
+        let rn = usize::from(rem != 0);
+        return (q, qn, r, rn);
+    }
+    let s = v[n - 1].leading_zeros();
+    let mut vn = [0u64; 4];
+    if s == 0 {
+        vn[..n].copy_from_slice(v);
+    } else {
+        for i in (1..n).rev() {
+            vn[i] = (v[i] << s) | (v[i - 1] >> (64 - s));
+        }
+        vn[0] = v[0] << s;
+    }
+    let mut un = [0u64; 9];
+    if s == 0 {
+        un[..m].copy_from_slice(u);
+    } else {
+        un[m] = u[m - 1] >> (64 - s);
+        for i in (1..m).rev() {
+            un[i] = (u[i] << s) | (u[i - 1] >> (64 - s));
+        }
+        un[0] = u[0] << s;
+    }
+    let mut q = [0u64; 8];
+    for j in (0..=m - n).rev() {
+        let num = ((u128::from(un[j + n])) << 64) | u128::from(un[j + n - 1]);
+        let d1 = u128::from(vn[n - 1]);
+        let mut qhat = num / d1;
+        let mut rhat = num % d1;
+        while qhat >= BASE
+            || qhat * u128::from(vn[n - 2]) > ((rhat << 64) | u128::from(un[j + n - 2]))
+        {
+            qhat -= 1;
+            rhat += d1;
+            if rhat >= BASE {
+                break;
+            }
+        }
+        let mut borrow: i128 = 0;
+        let mut carry: u128 = 0;
+        for i in 0..n {
+            let p = qhat * u128::from(vn[i]) + carry;
+            carry = p >> 64;
+            let t = i128::from(un[i + j]) - i128::from(p as u64) - borrow;
+            un[i + j] = t as u64;
+            borrow = i128::from(t < 0);
+        }
+        let t = i128::from(un[j + n]) - i128::from(carry as u64) - borrow;
+        un[j + n] = t as u64;
+        if t < 0 {
+            qhat -= 1;
+            let mut carry2: u128 = 0;
+            for i in 0..n {
+                let sum = u128::from(un[i + j]) + u128::from(vn[i]) + carry2;
+                un[i + j] = sum as u64;
+                carry2 = sum >> 64;
+            }
+            un[j + n] = un[j + n].wrapping_add(carry2 as u64);
+        }
+        q[j] = qhat as u64;
+    }
+    let mut r = [0u64; 4];
+    if s == 0 {
+        r[..n].copy_from_slice(&un[..n]);
+    } else {
+        for i in 0..n - 1 {
+            r[i] = (un[i] >> s) | (un[i + 1] << (64 - s));
+        }
+        r[n - 1] = un[n - 1] >> s;
+    }
+    let qn = trim_len(&q);
+    let rn = trim_len(&r);
+    (q, qn, r, rn)
 }
 
 /// Exact `(a * b) / d` with a 512-bit intermediate, floored, result must fit
@@ -412,5 +596,196 @@ mod wide_tests {
             mul_div_ceil_256(U256::from_u128(10), 1, U256::from_u128(3)),
             Some(4)
         );
+    }
+}
+
+#[cfg(test)]
+mod equivalence_tests {
+    use super::*;
+
+    struct XorShift(u64);
+    impl XorShift {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn next_u128(&mut self) -> u128 {
+            (u128::from(self.next_u64()) << 64) | u128::from(self.next_u64())
+        }
+        fn next_u256(&mut self) -> U256 {
+            U256 {
+                lo: self.next_u128(),
+                hi: self.next_u128(),
+            }
+        }
+    }
+
+    fn wide_div_rem_reference(x: U512, d: U256) -> Option<(U512, U256)> {
+        if d.is_zero() {
+            return None;
+        }
+        if d.hi >= (1u128 << 127) {
+            return None;
+        }
+        let mut quotient = U512::ZERO;
+        let mut remainder = U256::ZERO;
+        for index in (0..512).rev() {
+            let top = remainder.hi >> 127;
+            remainder = remainder.checked_shl(1)?;
+            if top != 0 {
+                return None;
+            }
+            if x.bit(index) {
+                remainder.lo |= 1;
+            }
+            if remainder >= d {
+                remainder = remainder.checked_sub(d)?;
+                quotient.set_bit(index);
+            }
+        }
+        Some((quotient, remainder))
+    }
+
+    #[test]
+    fn u256_div_matches_bit_loop() {
+        let mut rng = XorShift(0x243F_6A88_85A3_08D3);
+        for _ in 0..20_000 {
+            let x = rng.next_u256();
+            let d = rng.next_u256();
+            if d.hi >= (1u128 << 127) {
+                continue;
+            }
+            let fast = x.checked_div_rem(d);
+            let reference = x.checked_div_rem_reference(d);
+            assert_eq!(fast, reference, "x={x:?} d={d:?}");
+            if let Some((q, r)) = fast {
+                assert!(r < d);
+                assert!(q <= x, "quotient out of range: x={x:?} d={d:?} q={q:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn u256_div_edge_cases() {
+        let cases: &[(U256, U256)] = &[
+            (U256::ZERO, U256::from_u128(1)),
+            (U256::from_u128(1), U256::from_u128(1)),
+            (U256::from_u128(7), U256::from_u128(1)),
+            (U256::from_u128(5), U256::from_u128(9)),
+            (U256 { lo: 0, hi: 1 }, U256::from_u128(2)),
+            (
+                U256 {
+                    lo: u128::MAX,
+                    hi: u128::MAX,
+                },
+                U256 { lo: 0, hi: 1 },
+            ),
+            (
+                U256 {
+                    lo: u128::MAX,
+                    hi: u128::MAX,
+                },
+                U256 {
+                    lo: u128::MAX,
+                    hi: u128::MAX,
+                },
+            ),
+            (U256 { lo: 0, hi: 1 }, U256 { lo: 1, hi: 0 }),
+        ];
+        for &(x, d) in cases {
+            assert_eq!(
+                x.checked_div_rem(d),
+                x.checked_div_rem_reference(d),
+                "x={x:?} d={d:?}"
+            );
+        }
+        assert!(U256::from_u128(1).checked_div_rem(U256::ZERO).is_none());
+    }
+
+    #[test]
+    fn wide_div_matches_bit_loop() {
+        let mut rng = XorShift(0x1319_8A2E_0370_7344);
+        for _ in 0..20_000 {
+            let a = rng.next_u256();
+            let b = rng.next_u256();
+            let x = U512 { lo: a, hi: b };
+            let d = rng.next_u256();
+            if d.hi >= (1u128 << 127) {
+                continue;
+            }
+            let fast = wide_div_rem(x, d);
+            let reference = wide_div_rem_reference(x, d);
+            assert_eq!(fast, reference, "x={x:?} d={d:?}");
+            if let Some((_q, r)) = fast {
+                assert!(r < d);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_div_edge_cases() {
+        let one = U256::from_u128(1);
+        let max = U256 {
+            lo: u128::MAX,
+            hi: u128::MAX,
+        };
+        let big_x = U512 {
+            lo: U256::ZERO,
+            hi: U256 { lo: 0, hi: 1 },
+        };
+        let cases: &[(U512, U256)] = &[
+            (U512::ZERO, one),
+            (
+                U512 {
+                    lo: max,
+                    hi: U256::ZERO,
+                },
+                one,
+            ),
+            (
+                U512 {
+                    lo: max,
+                    hi: U256::ZERO,
+                },
+                max,
+            ),
+            (big_x, U256 { lo: 0, hi: 1 }),
+            (big_x, U256 { lo: 0, hi: 1 << 63 }),
+            (
+                U512 {
+                    lo: U256 { lo: 3, hi: 0 },
+                    hi: U256::ZERO,
+                },
+                U256::from_u128(2),
+            ),
+        ];
+        for &(x, d) in cases {
+            assert_eq!(
+                wide_div_rem(x, d),
+                wide_div_rem_reference(x, d),
+                "x={x:?} d={d:?}"
+            );
+        }
+        assert!(wide_div_rem(U512::ZERO, U256::ZERO).is_none());
+    }
+
+    #[test]
+    fn pathological_divisor_regime_parity() {
+        let mut rng = XorShift(0xA409_3822_299F_31D0);
+        for _ in 0..2_000 {
+            let x = rng.next_u256();
+            let mut d = rng.next_u256();
+            d.hi = (1u128 << 127) | (d.hi >> 1);
+            assert!(d.hi >= (1u128 << 127));
+            assert_eq!(
+                x.checked_div_rem(d),
+                x.checked_div_rem_reference(d),
+                "x={x:?} d={d:?}"
+            );
+        }
     }
 }
