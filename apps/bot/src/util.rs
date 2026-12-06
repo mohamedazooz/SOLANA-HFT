@@ -1,0 +1,109 @@
+//! Small cross-module helpers: time, unit conversion, error
+//! classification, and cycle-report logging.
+
+use arb_errors::{ArbError, StateError};
+use arb_executor::engine::CycleReport;
+use arb_executor::ExecutionOutcome;
+use arb_types::SnapshotRejection;
+use tracing::info;
+
+pub(crate) fn now_ms() -> u64 {
+    arb_types::now_unix_ns().0 / 1_000_000
+}
+
+/// Converts a raw loan-mint profit into lamports using the configured
+/// `raw_per_lamport = num / den` valuation. `None` when no valuation exists.
+pub(crate) fn raw_to_lamports(raw: i128, raw_per_lamport: Option<(u64, u64)>) -> Option<i64> {
+    let (num, den) = raw_per_lamport?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let magnitude = raw.unsigned_abs();
+    let lamports = arb_math::mul_div_floor(magnitude, u128::from(den), u128::from(num)).ok()?;
+    let lamports = i64::try_from(lamports).ok()?;
+    Some(if raw < 0 { -lamports } else { lamports })
+}
+
+pub(crate) fn is_fatal_state_error(err: &ArbError) -> bool {
+    matches!(
+        err,
+        ArbError::State(StateError::Uncertain) | ArbError::State(StateError::ForkDetected { .. })
+    )
+}
+
+pub(crate) fn is_incoherent_snapshot_error(err: &ArbError) -> bool {
+    matches!(
+        err,
+        ArbError::Snapshot(SnapshotRejection::Incoherent { .. })
+    )
+}
+
+pub(crate) fn log_cycle_report(report: &CycleReport) {
+    match &report.outcome {
+        ExecutionOutcome::Submitted {
+            signature,
+            units_consumed,
+        } => {
+            info!(
+                signature = %signature,
+                units = units_consumed,
+                loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
+                net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
+                pool_a = %report.loop_def.pool_a,
+                pool_b = %report.loop_def.pool_b,
+                "transaction submitted"
+            );
+        }
+        ExecutionOutcome::BundleSubmitted {
+            bundle_id,
+            signature,
+            units_consumed,
+        } => {
+            info!(
+                bundle_id = %bundle_id,
+                signature = %signature,
+                units = units_consumed,
+                loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
+                net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
+                pool_a = %report.loop_def.pool_a,
+                pool_b = %report.loop_def.pool_b,
+                "bundle dispatched with locally extracted V1 signature; verify Jito correlation and finalized signature"
+            );
+        }
+        ExecutionOutcome::SimulatedOnly {
+            units_consumed,
+            reason,
+        } => {
+            info!(
+                units = units_consumed,
+                reason = %reason,
+                loan_amount = report.loan_amount,
+                gross_profit_raw = report.gross_profit_raw,
+                net_profit_raw = report.net_profit_raw,
+                cost_lamports = report.cost_lamports,
+                priority_fee_lamports = report.priority_fee_lamports,
+                tip_lamports = report.tip_lamports,
+                optimization_elapsed_ns = report.optimization_elapsed_ns,
+                candidates_evaluated = report.candidates_evaluated,
+                candidates_infeasible = report.candidates_infeasible,
+                pool_a = %report.loop_def.pool_a,
+                pool_b = %report.loop_def.pool_b,
+                "profitable plan simulated (no submission)"
+            );
+        }
+    }
+}

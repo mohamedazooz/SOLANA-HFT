@@ -1,0 +1,430 @@
+//! One engine cycle: clock/account/blockhash fetch, key discovery, account
+//! derivation, and one `run_once` per configured loop.
+
+use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
+use arb_executor::metrics::Metrics;
+use arb_executor::BlockhashSource;
+use arb_ingestion::{AccountUpdate, DataFeedProvider};
+use arb_provider::AccountFetcher;
+use arb_strategy::ArbLoop;
+use arb_tx::FlashArbAccounts;
+use arb_types::ClockContext;
+use solana_pubkey::Pubkey;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tracing::{debug, warn};
+
+use crate::bot::Bot;
+use crate::feed::{apply_fetch_round, apply_snapshots_round};
+use crate::transports::derive_ata;
+use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
+
+impl Bot {
+    /// derivation, blockhash, and one `run_once` per configured loop.
+    /// Returns whether any loop errored. Transport failures are soft (counted
+    /// by the caller against the failure threshold); state uncertainty and
+    /// fork regressions are fatal and propagate as `Err`.
+    pub(crate) fn run_cycle(
+        &mut self,
+        blockhash_source: &dyn BlockhashSource,
+        wallet: &Pubkey,
+        refresh_accounts: bool,
+    ) -> ArbResult<bool> {
+        Metrics::inc(&self.metrics.cycles);
+        if !self.feed.is_healthy() {
+            self.store
+                .mark_uncertain_external("WebSocket feed unhealthy before engine cycle");
+            return Ok(true);
+        }
+
+        // Clock/account reads and blockhash reads are independent network I/O.
+        // Run them concurrently; keep all state mutation on this coordinator
+        // thread after both results have been collected. Each task reports its
+        // own duration so the pipeline latency histograms stay accurate.
+        let (clock_result, clock_elapsed, blockhash_result) = std::thread::scope(|scope| {
+            let clock_task = scope.spawn(|| {
+                let started = Instant::now();
+                let result = if refresh_accounts {
+                    self.fetcher
+                        .fetch_clock_and_accounts(&self.tracked_keys)
+                        .map(|(clock, snapshots)| (clock, Some(snapshots)))
+                } else {
+                    self.fetcher.fetch_clock().map(|clock| (clock, None))
+                };
+                (result, started.elapsed())
+            });
+            let blockhash_task = scope.spawn(|| {
+                let started = Instant::now();
+                let blockhash = blockhash_source.latest_blockhash()?;
+                let block_height = blockhash_source.block_height()?;
+                Ok::<_, ArbError>((blockhash, block_height, started.elapsed()))
+            });
+
+            let (clock_result, clock_elapsed) = clock_task.join().unwrap_or_else(|_| {
+                (
+                    Err(ArbError::Provider(ProviderError::Transport(
+                        "clock/account fetch worker panicked".into(),
+                    ))),
+                    Duration::ZERO,
+                )
+            });
+            let blockhash_result = blockhash_task.join().unwrap_or_else(|_| {
+                Err(ArbError::Provider(ProviderError::Transport(
+                    "blockhash fetch worker panicked".into(),
+                )))
+            });
+            (clock_result, clock_elapsed, blockhash_result)
+        });
+
+        let (clock, snapshots) = match clock_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+        self.engine.observe_clock(clock);
+        Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
+        let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
+            Ok(result) => result,
+            Err(err) => return self.classify_cycle_error(err),
+        };
+        Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
+
+        if let Some(snapshots) = snapshots {
+            let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            let missing = match apply_snapshots_round(
+                snapshots,
+                &self.store,
+                &self.tracked_keys,
+                round_version,
+            ) {
+                Ok(missing) => missing,
+                Err(err) => return self.classify_cycle_error(err),
+            };
+            if !missing.is_empty() {
+                debug!(count = missing.len(), "tracked accounts not present yet");
+            }
+        }
+
+        let mut cycle_had_error = false;
+
+        // Clone the small loop list so the cycle can update pending/metrics
+        // state while iterating (no long-lived immutable borrow of `self`).
+        let loops = self.loops.clone();
+        for loop_def in &loops {
+            if self.kill_switch.is_engaged() {
+                break;
+            }
+            if !self.feed.is_healthy() {
+                self.store
+                    .mark_uncertain_external("WebSocket feed disconnected during engine cycle");
+                return Ok(true);
+            }
+            let bootstrap_keys = [
+                loop_def.flash_reserve,
+                loop_def.loan_mint,
+                loop_def.pool_a,
+                loop_def.pool_b,
+            ];
+            let bootstrap = match self.store.bundle(
+                &bootstrap_keys,
+                clock,
+                self.risk.max_slot_skew,
+                self.risk.max_staleness_slots,
+            ) {
+                Err(err) if is_incoherent_snapshot_error(&err) => {
+                    if self.refresh_loop_keys(&bootstrap_keys).is_ok() {
+                        self.store.bundle(
+                            &bootstrap_keys,
+                            clock,
+                            self.risk.max_slot_skew,
+                            self.risk.max_staleness_slots,
+                        )
+                    } else {
+                        Err(err)
+                    }
+                }
+                result => result,
+            };
+            let bootstrap = match bootstrap {
+                Ok(bootstrap) => bootstrap,
+                Err(err) => {
+                    if is_fatal_state_error(&err) {
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
+                        return Err(err);
+                    }
+                    warn!(error = %err, "loop bootstrap incomplete");
+                    cycle_had_error = true;
+                    continue;
+                }
+            };
+
+            let discovery_started = Instant::now();
+            let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
+            Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
+            let discovered = match discovery_result {
+                Ok(discovered) => discovered,
+                Err(err) => {
+                    if is_fatal_state_error(&err) {
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
+                        return Err(err);
+                    }
+                    warn!(error = %err, "loop key discovery failed");
+                    cycle_had_error = true;
+                    continue;
+                }
+            };
+            let fresh: Vec<Pubkey> = discovered
+                .required
+                .iter()
+                .chain(discovered.optional.iter())
+                .filter(|key| !self.tracked_keys.contains(key))
+                .copied()
+                .collect();
+            if !fresh.is_empty() {
+                let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let fetch_started = Instant::now();
+                let fetch_result =
+                    apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version);
+                Metrics::observe(&self.metrics.account_fetch_latency, fetch_started.elapsed());
+                match fetch_result {
+                    Ok(fresh_missing) => {
+                        if !fresh_missing.is_empty() {
+                            debug!(
+                                count = fresh_missing.len(),
+                                "discovered accounts not present yet"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if is_fatal_state_error(&err) {
+                            self.kill_switch
+                                .engage("state uncertainty or fork detected");
+                            return Err(err);
+                        }
+                        warn!(error = %err, "fresh-key fetch failed");
+                        cycle_had_error = true;
+                        continue;
+                    }
+                }
+                if let Err(err) = self.feed.subscribe(&fresh) {
+                    warn!(error = %err, "failed to subscribe to newly discovered accounts");
+                    cycle_had_error = true;
+                    continue;
+                }
+                for key in fresh {
+                    self.tracked_keys.push(key);
+                }
+            }
+
+            let account_derivation_started = Instant::now();
+            let account_derivation_result = self.build_loop_accounts(loop_def, clock, wallet);
+            Metrics::observe(
+                &self.metrics.account_derivation_latency,
+                account_derivation_started.elapsed(),
+            );
+            let accounts = match account_derivation_result {
+                Ok(accounts) => Ok(accounts),
+                Err(err) if is_incoherent_snapshot_error(&err) => {
+                    let mut refresh: Vec<Pubkey> = bootstrap_keys.to_vec();
+                    refresh.extend(discovered.required.iter().copied());
+                    refresh.extend(discovered.optional.iter().copied());
+                    if self.refresh_loop_keys(&refresh).is_ok() {
+                        self.build_loop_accounts(loop_def, clock, wallet)
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            let accounts = match accounts {
+                Ok(accounts) => accounts,
+                Err(err) => {
+                    if is_fatal_state_error(&err) {
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
+                        return Err(err);
+                    }
+                    warn!(error = %err, "loop account derivation failed");
+                    cycle_had_error = true;
+                    continue;
+                }
+            };
+
+            if !self.feed.is_healthy() {
+                self.store
+                    .mark_uncertain_external("WebSocket feed disconnected before evaluation");
+                return Ok(true);
+            }
+
+            let evaluation_started = Instant::now();
+            let evaluation_result =
+                self.engine
+                    .run_once(loop_def, clock, &accounts, &blockhash, block_height);
+            Metrics::observe(
+                &self.metrics.evaluation_execution_latency,
+                evaluation_started.elapsed(),
+            );
+            match evaluation_result {
+                Ok(Some(report)) => {
+                    log_cycle_report(&report);
+                    Metrics::inc(&self.metrics.opportunities);
+                    Metrics::inc(&self.metrics.simulations_ok);
+                    Metrics::set(
+                        &self.metrics.priority_fee_lamports,
+                        report
+                            .priority_fee_lamports
+                            .saturating_add(report.tip_lamports),
+                    );
+                    Metrics::set_i64(
+                        &self.metrics.net_profit_raw,
+                        i64::try_from(report.net_profit_raw).unwrap_or(
+                            if report.net_profit_raw < 0 {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            },
+                        ),
+                    );
+                    self.queue_pending(&report)?;
+                }
+                Ok(None) => {
+                    debug!(
+                        pool_a = %loop_def.pool_a,
+                        pool_b = %loop_def.pool_b,
+                        "no profitable size this cycle"
+                    );
+                }
+                Err(err) => {
+                    if is_fatal_state_error(&err) {
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
+                        return Err(err);
+                    }
+                    match &err {
+                        ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
+                        ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
+                        _ => Metrics::inc(&self.metrics.plans_rejected),
+                    }
+                    warn!(error = %err, "loop cycle rejected");
+                    cycle_had_error = true;
+                }
+            }
+        }
+
+        if self.engine.strategy.reconcile_every_n_cycles > 0 {
+            self.cycles_since_reconcile = self.cycles_since_reconcile.saturating_add(1);
+            if self.cycles_since_reconcile >= self.engine.strategy.reconcile_every_n_cycles {
+                self.cycles_since_reconcile = 0;
+                let reconciliation_started = Instant::now();
+                let reconciliation_result = self.reconcile_once();
+                Metrics::observe(
+                    &self.metrics.reconciliation_latency,
+                    reconciliation_started.elapsed(),
+                );
+                match reconciliation_result {
+                    Ok(_) => {}
+                    Err(err) => {
+                        if is_fatal_state_error(&err) {
+                            self.kill_switch.engage("finalized reconciliation failed");
+                            return Err(err);
+                        }
+                        warn!(error = %err, "finalized reconciliation fetch failed");
+                        cycle_had_error = true;
+                    }
+                }
+            }
+        }
+
+        Ok(cycle_had_error)
+    }
+
+    /// Fetches every retained subscription through confirmed HTTP RPC and
+    /// atomically replaces the store before live quoting resumes.
+    pub(crate) fn rebuild_snapshot(&mut self) -> ArbResult<()> {
+        // Keep clock and all recovery accounts on one selected HTTP provider;
+        // the registry fails over the whole bundle rather than mixing providers.
+        let (_clock, snapshots) = self.fetcher.fetch_clock_and_accounts(&self.tracked_keys)?;
+        let returned: std::collections::HashSet<Pubkey> =
+            snapshots.iter().map(|snapshot| snapshot.pubkey).collect();
+        let missing: Vec<Pubkey> = self
+            .tracked_keys
+            .iter()
+            .filter(|key| !returned.contains(key))
+            .copied()
+            .collect();
+        if !missing.is_empty() {
+            return Err(ArbError::Provider(ProviderError::Transport(format!(
+                "recovery snapshot missing {} tracked account(s): {}",
+                missing.len(),
+                missing
+                    .iter()
+                    .take(8)
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))));
+        }
+
+        let updates = snapshots
+            .into_iter()
+            .map(|snapshot| AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: snapshot.data,
+                slot: snapshot.slot.0,
+                write_version: self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1,
+                provider: snapshot.provider,
+                received_at_ns: snapshot.received_at_ns,
+            })
+            .collect();
+        self.store.replace_all(updates)?;
+        Ok(())
+    }
+
+    /// Soft errors return `Ok(true)` for the failure counter; state
+    /// uncertainty and fork regressions engage the kill switch and abort.
+    fn classify_cycle_error(&self, err: ArbError) -> ArbResult<bool> {
+        if is_fatal_state_error(&err) {
+            self.kill_switch
+                .engage("state uncertainty or fork detected");
+            return Err(err);
+        }
+        warn!(error = %err, "cycle step failed (soft)");
+        Ok(true)
+    }
+
+    /// Builds the transaction-level account set for one loop from the stored
+    /// view: the wallet plus its associated token accounts for the loan and
+    /// mid mints, each derived under the mint's owning token program.
+    fn build_loop_accounts(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> ArbResult<FlashArbAccounts> {
+        let view = self.engine.build_view(loop_def, clock)?;
+        let pair_a = self.engine.dex.pool_mints(&loop_def.pool_a, &view)?;
+        let mid_mint = pair_a.other(&loop_def.loan_mint).ok_or_else(|| {
+            ArbError::Routing(format!(
+                "pool {}: loan mint {} is not a pool side",
+                loop_def.pool_a, loop_def.loan_mint
+            ))
+        })?;
+        let loan_program = view
+            .get(&loop_def.loan_mint)
+            .map(|snapshot| snapshot.owner)
+            .ok_or_else(|| {
+                ArbError::State(StateError::MissingSnapshot(loop_def.loan_mint.to_string()))
+            })?;
+        let mid_program = view
+            .get(&mid_mint)
+            .map(|snapshot| snapshot.owner)
+            .ok_or_else(|| ArbError::State(StateError::MissingSnapshot(mid_mint.to_string())))?;
+        Ok(FlashArbAccounts {
+            user: *wallet,
+            user_loan_ata: derive_ata(wallet, &loop_def.loan_mint, &loan_program),
+            user_mid_ata: derive_ata(wallet, &mid_mint, &mid_program),
+        })
+    }
+}
