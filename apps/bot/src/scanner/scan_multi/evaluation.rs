@@ -1,0 +1,205 @@
+use super::*;
+
+pub(super) fn evaluate_candidate(
+    urls: &[String],
+    candidate: &Candidate,
+    dex: &dyn DexAdapter,
+    flash: &KaminoKlendAdapter,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let base_keys = [
+        candidate.pool_a,
+        candidate.pool_b,
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.mid_mint,
+        CLOCK_SYSVAR_ID,
+    ];
+    let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    bootstrap.coherent(0)?;
+
+    let pair_a = dex.pool_mints(&candidate.pool_a, &bootstrap)?;
+    let pair_b = dex.pool_mints(&candidate.pool_b, &bootstrap)?;
+    if pair_a.other(&candidate.loan_mint) != Some(candidate.mid_mint)
+        || pair_b.other(&candidate.mid_mint) != Some(candidate.loan_mint)
+    {
+        return Err("candidate pool mints do not form a closed two-pool cycle".into());
+    }
+    let direction_a = swap_for_input(pair_a, candidate.loan_mint)?;
+    let direction_b = swap_for_input(pair_b, candidate.mid_mint)?;
+
+    let initial_a = dex.discover_account_keys(&candidate.pool_a, &bootstrap, direction_a)?;
+    let initial_b = dex.discover_account_keys(&candidate.pool_b, &bootstrap, direction_b)?;
+    let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
+    let first_keys = merge_discovered_keys(&base_keys, &initial_a, &initial_b, &initial_flash);
+    let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
+    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_a)?;
+    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_b)?;
+
+    // Re-discover after loading optional bitmap extensions. CLMM/DLMM can
+    // select a different auxiliary-account working set when the extension
+    // exists, so the final account set is closed over this second pass.
+    let refined_a = dex.discover_account_keys(&candidate.pool_a, &discovery_view, direction_a)?;
+    let refined_b = dex.discover_account_keys(&candidate.pool_b, &discovery_view, direction_b)?;
+    let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
+    let final_keys = merge_discovered_keys(&first_keys, &refined_a, &refined_b, &refined_flash);
+    let view = fetch_snapshot_view(urls, &final_keys)?;
+    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_a)?;
+    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_b)?;
+    view.coherent(0)?;
+
+    for key in refined_a
+        .required
+        .iter()
+        .chain(refined_b.required.iter())
+        .chain(refined_flash.iter())
+    {
+        if view.get(key).is_none() {
+            return Err(
+                format!("required quote account missing from coherent snapshot: {key}").into(),
+            );
+        }
+    }
+
+    let loop_def = ArbLoop {
+        flash_reserve: candidate.flash_reserve,
+        loan_mint: candidate.loan_mint,
+        pool_a: candidate.pool_a,
+        pool_b: candidate.pool_b,
+    };
+    let reserve_snapshot = view
+        .get(&candidate.flash_reserve)
+        .ok_or("Kamino reserve missing from coherent snapshot")?;
+    let reserve_state = flash.decode_reserve(reserve_snapshot)?;
+    let reserve_available = reserve_state.available_liquidity();
+    if reserve_state.status() != 0
+        || reserve_state.is_emergency_mode()
+        || reserve_state.config.fees.flash_loan_fee_sf == u64::MAX
+    {
+        return Err(
+            "Kamino reserve is inactive, in emergency mode, or has flash loans disabled".into(),
+        );
+    }
+    if reserve_available == 0 {
+        return Err("Kamino reserve has no available liquidity".into());
+    }
+    let (costs, costs_complete) = external_costs(dex, &view, &loop_def, candidate.mid_mint)?;
+    let sizing = optimize_loan_amount(
+        &loop_def,
+        flash,
+        dex,
+        &view,
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: reserve_available,
+        },
+        128,
+        &costs,
+    )?;
+    let plan = sizing.plan;
+    let mut status = classify_profit(plan.net_profit_raw, costs_complete);
+    let net_profit = if costs_complete {
+        serde_json::Value::String(plan.net_profit_raw.to_string())
+    } else {
+        serde_json::Value::Null
+    };
+    let simulation = if costs_complete && plan.net_profit_raw > 0 {
+        match std::env::var("SCAN_SIMULATE").as_deref() {
+            Ok("1") | Ok("true") | Ok("yes") => match std::env::var("SCAN_SIMULATION_PAYER") {
+                Ok(payer) if !payer.trim().is_empty() => {
+                    ensure_simulation_prerequisites(urls, &payer, &plan, &view)?;
+                    match simulate_flash_plan(urls, &payer, flash, dex, &view, &plan, &costs) {
+                        Ok(result) => {
+                            if result["status"].as_str() == Some("passed") {
+                                status = "positive_candidate_simulation_passed";
+                            } else {
+                                status = "positive_candidate_simulation_failed";
+                            }
+                            result
+                        }
+                        Err(error) => {
+                            status = "positive_candidate_simulation_failed";
+                            serde_json::json!({"status":"failed","reason":error.to_string()})
+                        }
+                    }
+                }
+                _ => serde_json::json!({
+                    "status":"not_configured",
+                    "reason":"SCAN_SIMULATION_PAYER is required; use a funded Devnet test wallet with both token ATAs"
+                }),
+            },
+            _ => serde_json::json!({"status":"not_requested"}),
+        }
+    } else {
+        serde_json::json!({"status":"skipped","reason":"candidate is not positive after complete modeled costs"})
+    };
+
+    Ok(serde_json::json!({
+        "status": status,
+        "simulation": simulation,
+        "loan_mint": candidate.loan_mint,
+        "intermediate_mint": candidate.mid_mint,
+        "flash_reserve": candidate.flash_reserve,
+        "pool_a": candidate.pool_a,
+        "pool_a_dex": candidate.pool_a_dex,
+        "pool_b": candidate.pool_b,
+        "pool_b_dex": candidate.pool_b_dex,
+        "quote_slot": view.clock.slot.0,
+        "all_quote_accounts_same_slot": true,
+        "snapshot_account_count": view.len(),
+        "flash_reserve_available_raw": reserve_available,
+        "flash_loan_fee_sf": reserve_state.config.fees.flash_loan_fee_sf,
+        "optimal_loan_amount_raw": plan.loan_amount,
+        "leg_a_amount_out_raw": plan.leg_a.amount_out,
+        "leg_b_amount_out_raw": plan.leg_b.amount_out,
+        "total_repayment_raw": plan.total_repayment,
+        "flash_loan_fee_raw": plan.flash_terms.origination_fee,
+        "gross_profit_raw": plan.gross_profit_raw.to_string(),
+        "profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
+        "net_profit_raw": net_profit,
+        "costs_complete": costs_complete,
+        "profit_semantics": if costs_complete {
+            "after_dex_fees_flash_fee_base_priority_and_jito_costs; still requires transaction simulation"
+        } else {
+            "after_dex_fees_flash_fee_and_only_configured_lamport_costs; incomplete and not net profit"
+        },
+        "network_fee_lamports": costs.network_fee_lamports,
+        "priority_fee_lamports": costs.priority_fee_lamports,
+        "jito_tip_lamports": costs.tip_lamports,
+        "leg_a_fee_raw": plan.leg_a.fee,
+        "leg_a_protocol_fee_raw": plan.leg_a.protocol_fee,
+        "leg_a_creator_fee_raw": plan.leg_a.creator_fee,
+        "leg_a_input_transfer_fee_raw": plan.leg_a.input_transfer_fee,
+        "leg_a_output_transfer_fee_raw": plan.leg_a.output_transfer_fee,
+        "leg_b_fee_raw": plan.leg_b.fee,
+        "leg_b_protocol_fee_raw": plan.leg_b.protocol_fee,
+        "leg_b_creator_fee_raw": plan.leg_b.creator_fee,
+        "leg_b_input_transfer_fee_raw": plan.leg_b.input_transfer_fee,
+        "leg_b_output_transfer_fee_raw": plan.leg_b.output_transfer_fee,
+        "optimizer_evaluated": sizing.evaluated,
+        "optimizer_infeasible": sizing.infeasible,
+        "optimizer_skipped_by_budget": sizing.skipped_by_budget,
+        "optimizer_total_candidates": sizing.total_candidates,
+        "depth_capped_max_raw": sizing.depth_capped_max,
+        "analytic_estimate_raw": sizing.analytic_estimate,
+        "monitored_account_keys": final_keys.iter().map(ToString::to_string).collect::<Vec<_>>()
+    }))
+}
+
+pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evaluation: &Value) {
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": event,
+            "timestamp_unix_ns": now_unix_ns(),
+            "route_index": route_index,
+            "slot": slot,
+            "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_raw": evaluation
+                .get("profit_after_modeled_costs_raw")
+                .cloned()
+                .unwrap_or(Value::Null),
+            "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null)
+        })
+    );
+}
