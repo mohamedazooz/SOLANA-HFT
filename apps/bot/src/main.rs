@@ -20,6 +20,7 @@ mod realized_pnl_ledger;
 mod router;
 mod rpc;
 mod submission_journal;
+mod telegram;
 mod transaction_reconciliation;
 mod transports;
 mod util;

@@ -58,6 +58,7 @@ pub(crate) struct Bot {
     pub(crate) jito_block_engine_url: String,
     pub(crate) jito_tip_accounts: Vec<String>,
     pub(crate) jito_tip_allowlist: HashSet<String>,
+    pub(crate) telegram: std::sync::Mutex<crate::telegram::TelegramReporter>,
     pub(crate) jito_tip_refresh_secs: u64,
     pub(crate) last_jito_tip_refresh: Instant,
     pub(crate) last_pending_poll_ms: u64,

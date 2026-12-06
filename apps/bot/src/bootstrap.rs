@@ -565,6 +565,7 @@ pub(crate) fn bootstrap(
         jito_block_engine_url: config.jito.block_engine_url.clone(),
         jito_tip_accounts,
         jito_tip_allowlist,
+        telegram: std::sync::Mutex::new(crate::telegram::TelegramReporter::from_env()),
         jito_tip_refresh_secs: config.jito.tip_accounts_refresh_secs,
         last_jito_tip_refresh: Instant::now()
             .checked_sub(Duration::from_secs(config.jito.tip_accounts_refresh_secs))

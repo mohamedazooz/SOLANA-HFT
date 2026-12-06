@@ -106,6 +106,10 @@ impl Bot {
             }
         }
 
+        if let Ok(mut tg) = self.telegram.lock() {
+            tg.maybe_flush();
+        }
+
         let mut cycle_had_error = false;
         let loops = self.loops.clone();
         let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
@@ -260,6 +264,10 @@ impl Bot {
             }
         }
 
+        if let Ok(mut tg) = self.telegram.lock() {
+            tg.maybe_flush();
+        }
+
         if !self.feed.is_healthy() {
             self.store
                 .mark_uncertain_external("WebSocket feed disconnected before evaluation");
@@ -361,6 +369,19 @@ impl Bot {
             };
             match evaluation_result {
                 Ok(Some(report)) => {
+                    if let Ok(mut tg) = self.telegram.lock() {
+                        tg.record(crate::telegram::OpportunitySummary {
+                            dex_a: "DEX-A".to_string(),
+                            dex_b: "DEX-B".to_string(),
+                            pool_a: loop_def.pool_a.to_string(),
+                            pool_b: loop_def.pool_b.to_string(),
+                            loan_mint: loop_def.loan_mint.to_string(),
+                            borrow_amount: report.loan_amount,
+                            net_profit_raw: report.net_profit_raw,
+                            outcome: format!("{:?}", report.outcome),
+                            failure_reason: None,
+                        });
+                    }
                     log_cycle_report(&report, &self.audit);
                     Metrics::inc(&self.metrics.opportunities);
                     Metrics::inc(&self.metrics.simulations_ok);
@@ -414,10 +435,27 @@ impl Bot {
                         ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
                         _ => Metrics::inc(&self.metrics.plans_rejected),
                     }
+                    if let Ok(mut tg) = self.telegram.lock() {
+                        tg.record(crate::telegram::OpportunitySummary {
+                            dex_a: "DEX-A".to_string(),
+                            dex_b: "DEX-B".to_string(),
+                            pool_a: loop_def.pool_a.to_string(),
+                            pool_b: loop_def.pool_b.to_string(),
+                            loan_mint: loop_def.loan_mint.to_string(),
+                            borrow_amount: 0,
+                            net_profit_raw: 0,
+                            outcome: "Rejected".to_string(),
+                            failure_reason: Some(err.to_string()),
+                        });
+                    }
                     warn!(error = %err, "loop cycle rejected");
                     cycle_had_error = true;
                 }
             }
+        }
+
+        if let Ok(mut tg) = self.telegram.lock() {
+            tg.maybe_flush();
         }
 
         if self.engine.strategy.reconcile_every_n_cycles > 0 {
@@ -462,6 +500,10 @@ impl Bot {
                     }
                 }
             }
+        }
+
+        if let Ok(mut tg) = self.telegram.lock() {
+            tg.maybe_flush();
         }
 
         Ok(cycle_had_error)
