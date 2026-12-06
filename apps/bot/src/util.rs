@@ -4,8 +4,12 @@
 use arb_errors::{ArbError, StateError};
 use arb_executor::engine::CycleReport;
 use arb_executor::ExecutionOutcome;
+use arb_strategy::risk::KillSwitch;
 use arb_types::SnapshotRejection;
+use serde_json::json;
 use tracing::info;
+
+use crate::audit::AuditLogger;
 
 pub(crate) fn now_ms() -> u64 {
     arb_types::now_unix_ns().0 / 1_000_000
@@ -38,7 +42,42 @@ pub(crate) fn is_incoherent_snapshot_error(err: &ArbError) -> bool {
     )
 }
 
-pub(crate) fn log_cycle_report(report: &CycleReport) {
+/// Engages the kill switch and records it on the durable audit trail.
+pub(crate) fn engage_kill_switch(kill_switch: &KillSwitch, audit: &AuditLogger, reason: &str) {
+    kill_switch.engage(reason);
+    audit.emit("kill_switch", json!({ "reason": reason }));
+}
+
+pub(crate) fn log_cycle_report(report: &CycleReport, audit: &AuditLogger) {
+    let outcome_tag = match &report.outcome {
+        ExecutionOutcome::Submitted { .. } => "submitted",
+        ExecutionOutcome::BundleSubmitted { .. } => "bundle_submitted",
+        ExecutionOutcome::SimulatedOnly { .. } => "simulated_only",
+    };
+    audit.emit(
+        "cycle_outcome",
+        json!({
+            "outcome": outcome_tag,
+            "signature": match &report.outcome {
+                ExecutionOutcome::Submitted { signature, .. }
+                | ExecutionOutcome::BundleSubmitted { signature, .. } => {
+                    Some(signature.to_string())
+                }
+                ExecutionOutcome::SimulatedOnly { .. } => None,
+            },
+            "loan_amount": report.loan_amount,
+            "gross_profit_raw": report.gross_profit_raw,
+            "net_profit_raw": report.net_profit_raw,
+            "cost_lamports": report.cost_lamports,
+            "priority_fee_lamports": report.priority_fee_lamports,
+            "tip_lamports": report.tip_lamports,
+            "optimization_elapsed_ns": report.optimization_elapsed_ns,
+            "candidates_evaluated": report.candidates_evaluated,
+            "candidates_infeasible": report.candidates_infeasible,
+            "pool_a": report.loop_def.pool_a.to_string(),
+            "pool_b": report.loop_def.pool_b.to_string(),
+        }),
+    );
     match &report.outcome {
         ExecutionOutcome::Submitted {
             signature,

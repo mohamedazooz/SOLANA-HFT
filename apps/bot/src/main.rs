@@ -7,6 +7,7 @@
 //! submission, simulates before every submission, and engages the kill switch
 //! after repeated consecutive failures instead of retrying blindly.
 
+mod audit;
 mod bootstrap;
 mod bot;
 mod clock;
@@ -24,7 +25,13 @@ mod transports;
 mod util;
 
 use clap::Parser;
+use std::sync::Arc;
 use tracing::error;
+use tracing_subscriber::layer::Layer as _;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::audit::{AuditConfig, AuditLogger, FileLogWriter};
 
 #[derive(Debug, Parser)]
 #[command(name = "bot", about = "Solana HFT flash-loan arbitrage engine")]
@@ -56,6 +63,30 @@ struct Args {
     /// that failed at the process level.
     #[arg(long, default_value_t = 10)]
     max_consecutive_failures: u32,
+}
+
+/// Mirrors the tracing stream to stdout and a rotating `bot.log` file. The
+/// file layer shares the audit directory and never propagates write errors.
+fn init_logging(config: &AuditConfig) -> anyhow::Result<FileLogWriter> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let file_writer = FileLogWriter::open(&config.dir, "bot.log", config)?;
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_writer(std::io::stdout)
+                .with_filter(filter.clone()),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(file_writer.clone())
+                .with_filter(filter),
+        )
+        .init();
+    Ok(file_writer)
 }
 
 fn load_dotenv_file() -> std::io::Result<()> {
@@ -111,14 +142,37 @@ fn main() {
         std::process::exit(2);
     }
     let args = Args::parse();
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    let audit_config = AuditConfig::from_env();
+    let file_writer = match init_logging(&audit_config) {
+        Ok(writer) => writer,
+        Err(err) => {
+            eprintln!(
+                "failed to open log directory {}: {err}",
+                audit_config.dir.display()
+            );
+            std::process::exit(2);
+        }
+    };
+    let audit = match AuditLogger::open(&audit_config.dir, &audit_config) {
+        Ok(audit) => audit,
+        Err(err) => {
+            eprintln!("failed to open audit log: {err}");
+            std::process::exit(2);
+        }
+    };
+    audit.emit(
+        "startup",
+        serde_json::json!({
+            "pid": std::process::id(),
+            "config_path": args.config.clone(),
+            "poll_ms": args.poll_ms,
+            "once": args.once,
+            "max_cycles": args.max_cycles,
+            "probe_rpc": args.probe_rpc,
+        }),
+    );
 
-    let code = match bootstrap::bootstrap(&args) {
+    let code = match bootstrap::bootstrap(&args, Arc::clone(&audit)) {
         Ok(None) => 0,
         Ok(Some(runtime)) => match lifecycle::run(runtime) {
             Ok(code) => code,
@@ -132,5 +186,15 @@ fn main() {
             1
         }
     };
+    audit.emit(
+        "shutdown",
+        serde_json::json!({
+            "exit_code": code,
+            "log_write_errors": file_writer.write_errors(),
+            "audit_write_errors": audit.write_errors(),
+            "audit_dropped": audit.dropped(),
+        }),
+    );
+    audit.flush();
     std::process::exit(code);
 }

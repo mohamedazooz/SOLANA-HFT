@@ -49,6 +49,7 @@ pub(crate) struct Bot {
     pub(crate) cycles_since_reconcile: u64,
     pub(crate) account_refresh_period: Option<Duration>,
     pub(crate) last_account_refresh: Instant,
+    pub(crate) audit: Arc<crate::audit::AuditLogger>,
 }
 
 impl Bot {

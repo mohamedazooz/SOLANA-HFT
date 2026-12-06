@@ -267,7 +267,7 @@ impl Bot {
             );
             match evaluation_result {
                 Ok(Some(report)) => {
-                    log_cycle_report(&report);
+                    log_cycle_report(&report, &self.audit);
                     Metrics::inc(&self.metrics.opportunities);
                     Metrics::inc(&self.metrics.simulations_ok);
                     Metrics::set(
@@ -326,7 +326,11 @@ impl Bot {
                     Ok(_) => {}
                     Err(err) => {
                         if is_fatal_state_error(&err) {
-                            self.kill_switch.engage("finalized reconciliation failed");
+                            crate::util::engage_kill_switch(
+                                &self.kill_switch,
+                                &self.audit,
+                                "finalized reconciliation failed",
+                            );
                             return Err(err);
                         }
                         warn!(error = %err, "finalized reconciliation fetch failed");

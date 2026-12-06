@@ -10,3 +10,6 @@
 # Durable runtime journals contain wallet/transaction accounting state.
 /data/
 *.json.tmp
+
+# Rotating process log and decision audit trail.
+/logs/

@@ -52,7 +52,10 @@ pub(crate) struct Runtime {
     pub(crate) cycle_limit: Option<u64>,
 }
 
-pub(crate) fn bootstrap(args: &Args) -> ArbResult<Option<Runtime>> {
+pub(crate) fn bootstrap(
+    args: &Args,
+    audit: Arc<crate::audit::AuditLogger>,
+) -> ArbResult<Option<Runtime>> {
     let config = Config::load_or_default(args.config.as_deref())?;
     let risk = config.risk.clone();
     let strategy = config.strategy.clone();
@@ -381,6 +384,7 @@ pub(crate) fn bootstrap(args: &Args) -> ArbResult<Option<Runtime>> {
             secs => Some(Duration::from_secs(secs)),
         },
         last_account_refresh: Instant::now(),
+        audit,
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
