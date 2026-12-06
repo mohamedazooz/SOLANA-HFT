@@ -46,7 +46,11 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet, true) {
         Ok(had_error) => had_error,
         Err(err) => {
-            bot.kill_switch.engage("initial bootstrap cycle failed");
+            crate::util::engage_kill_switch(
+                &bot.kill_switch,
+                &bot.audit,
+                "initial bootstrap cycle failed",
+            );
             error!(error = %err, "initial bootstrap failed");
             return Ok(1);
         }
@@ -85,7 +89,11 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             Err(err) => {
                 bot.store
                     .mark_uncertain_external(format!("feed event channel failed: {err}"));
-                bot.kill_switch.engage("WebSocket event channel failed");
+                crate::util::engage_kill_switch(
+                    &bot.kill_switch,
+                    &bot.audit,
+                    "WebSocket event channel failed",
+                );
                 error!(error = %err, "cannot safely continue without feed events");
                 return Ok(1);
             }
@@ -183,7 +191,11 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                             }
                         }
                         Err(err) => {
-                            bot.kill_switch.engage("post-reconnect engine cycle failed");
+                            crate::util::engage_kill_switch(
+                                &bot.kill_switch,
+                                &bot.audit,
+                                "post-reconnect engine cycle failed",
+                            );
                             error!(cycle = cycles, error = %err, "post-reconnect cycle failed");
                             return Ok(1);
                         }
