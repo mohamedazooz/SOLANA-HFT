@@ -63,6 +63,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
+          RAYDIUM_SHARED_SNAPSHOT: ${{ runner.temp }}/raydium-sdk-quotes.json
         run: cargo run --locked -p bot --example raydium_sdk_parity > "$RUNNER_TEMP/raydium-rust-quotes.json"
 
       - name: Compare SDK V2 and Rust quote outputs

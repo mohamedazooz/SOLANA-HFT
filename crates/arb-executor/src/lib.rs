@@ -433,13 +433,19 @@ impl Executor {
         view: &SnapshotView,
         head_slot: u64,
         risk: &arb_config::RiskConfig,
+        max_staleness_slots: u64,
     ) -> ArbResult<()> {
         if self.kill_switch.is_engaged() {
             return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
                 "kill switch engaged before admission".into(),
             )));
         }
-        RiskGate::new(risk, &self.kill_switch).admit(plan, view, head_slot)
+        RiskGate::new(risk, &self.kill_switch).admit_with_staleness_limit(
+            plan,
+            view,
+            head_slot,
+            max_staleness_slots,
+        )
     }
 }
 

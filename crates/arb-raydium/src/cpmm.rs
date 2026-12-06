@@ -290,6 +290,10 @@ pub struct RaydiumCpmmAdapter {
 impl RaydiumCpmmAdapter {
     pub const DEFAULT_PROGRAM_ID: Pubkey = CPMM_PROGRAM_ID;
 
+    /// Raydium CPMM devnet program id.
+    pub const DEVNET_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
+
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> ArbResult<Self> {
         Ok(Self {
             program_id,
@@ -301,6 +305,11 @@ impl RaydiumCpmmAdapter {
     /// Default mainnet adapter.
     pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
         Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew)
+    }
+
+    /// Devnet adapter.
+    pub fn devnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEVNET_PROGRAM_ID, max_slot_skew)
     }
 
     /// Decode and validate a raw `PoolState` snapshot.

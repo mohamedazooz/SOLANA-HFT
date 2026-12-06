@@ -50,6 +50,10 @@ pub struct RaydiumClmmAdapter {
 impl RaydiumClmmAdapter {
     pub const DEFAULT_PROGRAM_ID: Pubkey = CLMM_PROGRAM_ID;
 
+    /// Raydium CLMM devnet program id.
+    pub const DEVNET_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
+
     pub fn new(program_id: Pubkey, max_tick_arrays: usize, max_slot_skew: u64) -> ArbResult<Self> {
         if max_tick_arrays == 0 {
             return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -68,6 +72,11 @@ impl RaydiumClmmAdapter {
     /// walkable range, matching the prefetch working set of the scanner.
     pub fn mainnet(max_slot_skew: u64) -> ArbResult<Self> {
         Self::new(Self::DEFAULT_PROGRAM_ID, 8, max_slot_skew)
+    }
+
+    /// Devnet adapter. Same tick-array working set as mainnet.
+    pub fn devnet(max_slot_skew: u64) -> ArbResult<Self> {
+        Self::new(Self::DEVNET_PROGRAM_ID, 8, max_slot_skew)
     }
 
     /// Decode and validate a raw `PoolState` snapshot.
@@ -873,12 +882,12 @@ mod tests {
         array_keys: Vec<Pubkey>,
     }
 
-    fn bmp1024(bits: &[usize]) -> crate::clmm_math::Bitmap1024 {
+    fn bmp1024(bits: &[usize]) -> crate::clmm_math::bitmap::Bitmap1024 {
         let mut limbs = [0u64; 16];
         for &b in bits {
             limbs[b / 64] |= 1u64 << (b % 64);
         }
-        crate::clmm_math::Bitmap1024::from_limbs(limbs)
+        crate::clmm_math::bitmap::Bitmap1024::from_limbs(limbs)
     }
 
     fn bitmap_extension_data(pool: &Pubkey, positive: &[usize], negative: &[usize]) -> Vec<u8> {
@@ -912,7 +921,7 @@ mod tests {
         sqrt_price: u128,
         tick_current: i32,
         liquidity: u128,
-        bitmap: crate::clmm_math::Bitmap1024,
+        bitmap: crate::clmm_math::bitmap::Bitmap1024,
         status: u8,
         fee_on: u8,
         open_time: u64,
@@ -1569,7 +1578,7 @@ mod tests {
             .decode_bitmap_extension(&pool, &snapshot)
             .expect("real Devnet Extension must decode");
         assert_eq!(decoded.pool_id, pool);
-        let empty_bitmap = crate::clmm_math::Bitmap512::from_limbs([0; 8]);
+        let empty_bitmap = crate::clmm_math::bitmap::Bitmap512::from_limbs([0; 8]);
         assert!(decoded
             .positive
             .iter()

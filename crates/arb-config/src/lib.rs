@@ -52,6 +52,8 @@ pub mod pins {
     pub const DLMM_PROGRAM_ID: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
     /// Kamino KLend mainnet.
     pub const KLEND_PROGRAM_ID: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
+    /// Meteora DAMM v2 `cp-amm` (mainnet).
+    pub const DAMM_PROGRAM_ID: &str = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
     /// SPL Token program.
     pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
     /// SPL Token-2022 program.
@@ -65,6 +67,10 @@ pub mod pins {
 
     pub fn klend_program_id() -> Pubkey {
         Pubkey::from_str(KLEND_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn damm_program_id() -> Pubkey {
+        Pubkey::from_str(DAMM_PROGRAM_ID).expect("valid constant")
     }
 
     pub fn token_program_id() -> Pubkey {
@@ -113,13 +119,22 @@ pub enum SignerBackend {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
-    /// Reject when conservative net profit (raw units of the loop loan mint) is below this.
+    /// Reject when conservative net profit (raw units of the loop loan mint)
+    /// is below this. `0` (default) imposes no margin beyond full cost
+    /// coverage: a plan still needs to repay principal plus every modeled
+    /// fee to be admitted. Live mainnet-beta requires a positive value.
     pub min_net_profit_raw: i128,
-    /// Maximum borrowed principal per transaction (raw units of the loan asset).
+    /// Maximum borrowed principal per transaction (raw units of the loan
+    /// asset). `0` (default) means no additional application-level cap:
+    /// sizing is bounded by measured executable route depth. Live
+    /// mainnet-beta requires a positive explicit value.
     pub max_notional_raw: u64,
     /// Maximum compute-budget priority fee per transaction (lamports).
+    /// `0` (default) means no additional cap beyond
+    /// `max_compute_unit_price x compute_unit_limit`.
     pub max_priority_fee_lamports: u64,
-    /// Maximum validator tip per transaction (lamports).
+    /// Maximum validator tip per transaction (lamports). `0` (default) means
+    /// no cap; the Jito minimum bundle tip is still enforced when tips are on.
     pub max_tip_lamports: u64,
     /// Maximum snapshot age tolerated for any required account (slots).
     pub max_staleness_slots: u64,
@@ -141,7 +156,9 @@ pub struct RiskConfig {
     pub mint_allowlist: Vec<Pubkey>,
     /// Reject quotes whose required bin-array count exceeds the bound.
     pub reject_on_bin_array_bound: bool,
-    /// Maximum slippage tolerated per swap leg, in basis points.
+    /// Maximum slippage tolerated per swap leg, in basis points. `0`
+    /// (default) is fail-closed: closing legs require the exact quoted
+    /// output. Set an operating tolerance via `MAX_SLIPPAGE_BPS`.
     pub max_slippage_bps: u64,
     /// Maximum realized daily loss in lamports before new trades are blocked.
     /// `0` disables the check; live mainnet-beta requires a positive value.
@@ -158,10 +175,10 @@ pub struct RiskConfig {
 impl Default for RiskConfig {
     fn default() -> Self {
         Self {
-            min_net_profit_raw: 1,
-            max_notional_raw: 10_000,
-            max_priority_fee_lamports: 1_000_000,
-            max_tip_lamports: 1_000_000,
+            min_net_profit_raw: 0,
+            max_notional_raw: 0,
+            max_priority_fee_lamports: 0,
+            max_tip_lamports: 0,
             max_staleness_slots: 2,
             max_slot_skew: 0,
             max_bin_arrays_per_swap: 4,
@@ -171,7 +188,7 @@ impl Default for RiskConfig {
             pool_allowlist: Vec::new(),
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
-            max_slippage_bps: 50,
+            max_slippage_bps: 0,
             max_daily_loss_lamports: 0,
             max_trades_per_minute: 0,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
@@ -216,6 +233,21 @@ impl Default for KaminoConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DammConfig {
+    #[serde(with = "pubkey_serde")]
+    pub program_id: Pubkey,
+}
+
+impl Default for DammConfig {
+    fn default() -> Self {
+        Self {
+            program_id: pins::damm_program_id(),
+        }
+    }
+}
+
 /// One candidate arbitrage loop (reserve -> pool A -> pool B -> repay).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArbLoopSpec {
@@ -235,8 +267,16 @@ pub struct StrategyConfig {
     /// Cost asset into which lamport costs are conservatively converted.
     #[serde(with = "pubkey_opt_serde")]
     pub cost_asset_mint: Option<Pubkey>,
-    /// Candidate search granularity for the optimizer.
+    /// Candidate search granularity for the optimizer. `0` selects the
+    /// adaptive budget: the search terminates on convergence instead of a
+    /// fixed evaluation count (bounded to keep CPU/memory finite).
     pub optimizer_candidates: usize,
+    /// Fraction (bps of 10_000) of the executable leg-A depth the sizing
+    /// optimizer may target before exact quotes decide the winner.
+    pub borrow_liquidity_utilization_bps: u64,
+    /// Additional safety discount (bps of 10_000) applied to the
+    /// depth-derived candidate ceiling on top of the utilization fraction.
+    pub borrow_depth_safety_bps: u64,
     /// Fixed valuation of one lamport in loan-mint raw units (num / den).
     /// Required (non-null) whenever lamport costs are paid at all; the engine
     /// rejects cycles with lamport costs and no valuation.
@@ -252,6 +292,10 @@ pub struct StrategyConfig {
     pub priority_fee_refresh_ms: u64,
     /// Run a finalized-RPC reconciliation every N engine cycles. `0` disables.
     pub reconcile_every_n_cycles: u64,
+    /// Refetch every tracked account over HTTP every N seconds so idle
+    /// accounts stop drifting behind WebSocket-updated ones. `0` keeps the
+    /// default cadence: one full refresh at startup and after each reconnect.
+    pub account_refresh_secs: u64,
     /// Maximum tolerated gap between local state and finalized RPC state.
     pub max_reconcile_slot_delta: u64,
     /// EWMA smoothing weight (bps) for measured landing probability.
@@ -271,12 +315,15 @@ impl Default for StrategyConfig {
     fn default() -> Self {
         Self {
             cost_asset_mint: None,
-            optimizer_candidates: 64,
+            optimizer_candidates: 128,
+            borrow_liquidity_utilization_bps: 5_000,
+            borrow_depth_safety_bps: 10_000,
             loan_mint_raw_per_lamport: None,
             jito_tip_profit_bps: None,
             priority_fee_percentile_bps: 7_500,
             priority_fee_refresh_ms: 1_000,
             reconcile_every_n_cycles: 30,
+            account_refresh_secs: 0,
             max_reconcile_slot_delta: 5,
             landing_ewma_alpha_bps: 2_000,
             landing_min_samples: 8,
@@ -363,6 +410,7 @@ pub struct Config {
     pub jito: JitoConfig,
     pub meteora: MeteoraConfig,
     pub kamino: KaminoConfig,
+    pub damm: DammConfig,
     pub strategy: StrategyConfig,
 }
 
@@ -383,6 +431,7 @@ impl Default for Config {
             jito: JitoConfig::default(),
             meteora: MeteoraConfig::default(),
             kamino: KaminoConfig::default(),
+            damm: DammConfig::default(),
             strategy: StrategyConfig::default(),
         }
     }
@@ -403,7 +452,7 @@ impl Config {
                 "read-only" => AppMode::ReadOnly,
                 "shadow" => AppMode::Shadow,
                 "canary" => AppMode::Canary,
-                "production" => AppMode::Production,
+                "production" | "live" => AppMode::Production,
                 other => {
                     return Err(ConfigError::InvalidValue {
                         field: "APP_MODE",
@@ -620,6 +669,49 @@ impl Config {
                     reason: "must fit u32".to_string(),
                 })?;
         }
+        if let Some(v) = env_i128("MIN_NET_PROFIT_RAW", "MIN_NET_PROFIT_RAW")? {
+            self.risk.min_net_profit_raw = v;
+        }
+        if let Some(v) = env_u64("MAX_NOTIONAL_RAW", "MAX_NOTIONAL_RAW")? {
+            self.risk.max_notional_raw = v;
+        }
+        if let Some(v) = env_u64("MAX_SLIPPAGE_BPS", "MAX_SLIPPAGE_BPS")? {
+            self.risk.max_slippage_bps = v;
+        }
+        if let Some(v) = env_u64("MAX_STALENESS_SLOTS", "MAX_STALENESS_SLOTS")? {
+            self.risk.max_staleness_slots = v;
+        }
+        if let Some(v) = env_u64("MAX_SLOT_SKEW", "MAX_SLOT_SKEW")? {
+            self.risk.max_slot_skew = v;
+        }
+        if let Some(v) = env_u64("ACCOUNT_REFRESH_SECS", "ACCOUNT_REFRESH_SECS")? {
+            self.strategy.account_refresh_secs = v;
+        }
+        if let Some(v) = env_u64("MAX_PRIORITY_FEE_LAMPORTS", "MAX_PRIORITY_FEE_LAMPORTS")? {
+            self.risk.max_priority_fee_lamports = v;
+        }
+        if let Some(v) = env_u64("MAX_TIP_LAMPORTS", "MAX_TIP_LAMPORTS")? {
+            self.risk.max_tip_lamports = v;
+        }
+        if let Some(v) = env_u64(
+            "BORROW_OPTIMIZER_MAX_EVALUATIONS",
+            "BORROW_OPTIMIZER_MAX_EVALUATIONS",
+        )? {
+            self.strategy.optimizer_candidates =
+                usize::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                    field: "BORROW_OPTIMIZER_MAX_EVALUATIONS",
+                    reason: "must fit usize".to_string(),
+                })?;
+        }
+        if let Some(v) = env_u64(
+            "BORROW_LIQUIDITY_UTILIZATION_BPS",
+            "BORROW_LIQUIDITY_UTILIZATION_BPS",
+        )? {
+            self.strategy.borrow_liquidity_utilization_bps = v;
+        }
+        if let Some(v) = env_u64("BORROW_DEPTH_SAFETY_BPS", "BORROW_DEPTH_SAFETY_BPS")? {
+            self.strategy.borrow_depth_safety_bps = v;
+        }
         if let Some(v) = env_u64("PRIORITY_FEE_PERCENTILE_BPS", "PRIORITY_FEE_PERCENTILE_BPS")? {
             self.strategy.priority_fee_percentile_bps =
                 u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
@@ -699,6 +791,27 @@ impl Config {
             return Err(ConfigError::InvalidValue {
                 field: "risk.max_message_size",
                 reason: "v1 envelope limit is 4096 bytes".to_string(),
+            }
+            .into());
+        }
+        if self.risk.max_slippage_bps >= 10_000 {
+            return Err(ConfigError::InvalidValue {
+                field: "risk.max_slippage_bps",
+                reason: "must be in 0..10_000 bps".to_string(),
+            }
+            .into());
+        }
+        if !(1..=10_000).contains(&self.strategy.borrow_liquidity_utilization_bps) {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.borrow_liquidity_utilization_bps",
+                reason: "must be in 1..=10_000 bps".to_string(),
+            }
+            .into());
+        }
+        if !(1..=10_000).contains(&self.strategy.borrow_depth_safety_bps) {
+            return Err(ConfigError::InvalidValue {
+                field: "strategy.borrow_depth_safety_bps",
+                reason: "must be in 1..=10_000 bps".to_string(),
             }
             .into());
         }
@@ -827,6 +940,20 @@ impl Config {
             }
             .into());
         }
+        if self.kamino.reserve != Pubkey::default()
+            && !self.strategy.loops.is_empty()
+            && !self
+                .strategy
+                .loops
+                .iter()
+                .any(|l| l.flash_reserve == self.kamino.reserve)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "kamino.reserve",
+                reason: "configured reserve is not used by any strategy.loops entry".to_string(),
+            }
+            .into());
+        }
         Ok(self.clone())
     }
 
@@ -855,6 +982,19 @@ fn env_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
             ConfigError::InvalidValue {
                 field,
                 reason: format!("invalid u64: {raw}"),
+            }
+            .into()
+        }),
+        _ => Ok(None),
+    }
+}
+
+fn env_i128(name: &str, field: &'static str) -> ArbResult<Option<i128>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.is_empty() => raw.parse::<i128>().map(Some).map_err(|_| {
+            ConfigError::InvalidValue {
+                field,
+                reason: format!("invalid i128: {raw}"),
             }
             .into()
         }),
@@ -915,16 +1055,119 @@ mod tests {
     use super::*;
     use arb_errors::ArbError;
     use std::str::FromStr;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_test_lock() -> MutexGuard<'static, ()> {
+        ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn defaults_are_read_only_and_safe() {
         let cfg = Config::default().validate().unwrap();
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
+        assert_eq!(cfg.risk.min_net_profit_raw, 0);
+        assert_eq!(cfg.risk.max_notional_raw, 0);
+        assert_eq!(cfg.risk.max_slippage_bps, 0);
+        assert_eq!(cfg.risk.max_priority_fee_lamports, 0);
+        assert_eq!(cfg.risk.max_tip_lamports, 0);
+        assert_eq!(cfg.strategy.optimizer_candidates, 128);
+        assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 5_000);
+        assert_eq!(cfg.strategy.borrow_depth_safety_bps, 10_000);
+    }
+
+    #[test]
+    fn runtime_env_overrides_drive_the_full_unlock_policy() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "SOLANA_CLUSTER",
+            "RPC_HTTP_URL",
+            "SIGNER_BACKEND",
+            "KEYPAIR_PATH",
+            "ENABLE_LIVE_SUBMIT",
+            "MIN_NET_PROFIT_RAW",
+            "MAX_NOTIONAL_RAW",
+            "MAX_SLIPPAGE_BPS",
+            "MAX_STALENESS_SLOTS",
+            "MAX_SLOT_SKEW",
+            "ACCOUNT_REFRESH_SECS",
+            "BORROW_OPTIMIZER_MAX_EVALUATIONS",
+            "BORROW_LIQUIDITY_UTILIZATION_BPS",
+            "BORROW_DEPTH_SAFETY_BPS",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        unsafe {
+            std::env::set_var("APP_MODE", "live");
+            std::env::set_var("SOLANA_CLUSTER", "devnet");
+            std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
+            std::env::set_var("SIGNER_BACKEND", "file");
+            std::env::set_var("KEYPAIR_PATH", "/tmp/keypair.json");
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
+            std::env::set_var("MIN_NET_PROFIT_RAW", "123456789");
+            std::env::set_var("MAX_NOTIONAL_RAW", "42000000000");
+            std::env::set_var("MAX_SLIPPAGE_BPS", "120");
+            std::env::set_var("MAX_STALENESS_SLOTS", "4");
+            std::env::set_var("MAX_SLOT_SKEW", "1");
+            std::env::set_var("ACCOUNT_REFRESH_SECS", "30");
+            std::env::set_var("BORROW_OPTIMIZER_MAX_EVALUATIONS", "0");
+            std::env::set_var("BORROW_LIQUIDITY_UTILIZATION_BPS", "2500");
+            std::env::set_var("BORROW_DEPTH_SAFETY_BPS", "8000");
+        }
+        let result = Config::default().with_env_overrides();
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        let cfg = result.expect("live-unlock config validates");
+        assert_eq!(cfg.app_mode, AppMode::Production, "APP_MODE=live alias");
+        assert!(cfg.enable_live_submit);
+        assert_eq!(cfg.risk.min_net_profit_raw, 123_456_789);
+        assert_eq!(cfg.risk.max_notional_raw, 42_000_000_000);
+        assert_eq!(cfg.risk.max_slippage_bps, 120);
+        assert_eq!(cfg.risk.max_staleness_slots, 4);
+        assert_eq!(cfg.risk.max_slot_skew, 1);
+        assert_eq!(cfg.strategy.account_refresh_secs, 30);
+        assert_eq!(cfg.strategy.optimizer_candidates, 0);
+        assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 2_500);
+        assert_eq!(cfg.strategy.borrow_depth_safety_bps, 8_000);
+    }
+
+    #[test]
+    fn underscores_are_rejected_in_numeric_env_values() {
+        let _env_guard = env_test_lock();
+        let key = "MIN_NET_PROFIT_RAW";
+        let previous = std::env::var_os(key);
+        unsafe {
+            std::env::set_var(key, "42_000_000_000");
+        }
+        let result = Config::default().with_env_overrides();
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        assert!(
+            result.is_err(),
+            "underscore literals are invalid i128 env values"
+        );
     }
 
     #[test]
     fn operator_env_aliases_build_distinct_rpc_and_pubsub_pools() {
+        let _env_guard = env_test_lock();
         let keys = [
             "RPC_HTTP_URL",
             "SOLANA_RPC_PRIMARY",
@@ -1206,5 +1449,46 @@ mod tests {
     fn unknown_fields_rejected() {
         let json = r#"{ "not_a_field": true }"#;
         assert!(parse_json(json).is_err());
+    }
+
+    fn loop_json(reserve: &str) -> String {
+        format!(
+            r#"{{"flash_reserve":"{reserve}","loan_mint":"So11111111111111111111111111111111111111112","pool_a":"LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo","pool_b":"LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo"}}"#
+        )
+    }
+
+    #[test]
+    fn damm_config_defaults_to_pinned_program() {
+        let cfg = Config::default().validate().unwrap();
+        assert_eq!(cfg.damm.program_id, pins::damm_program_id());
+    }
+
+    #[test]
+    fn damm_config_program_id_overridable_and_unknown_fields_rejected() {
+        let custom = "11111111111111111111111111111111";
+        let json = format!(r#"{{"damm":{{"program_id":"{custom}"}}}}"#);
+        let cfg = parse_json(&json).unwrap();
+        assert_eq!(cfg.damm.program_id.to_string(), custom);
+
+        let json = r#"{"damm":{"reserve":"11111111111111111111111111111111"}}"#;
+        assert!(parse_json(json).is_err());
+    }
+
+    #[test]
+    fn kamino_reserve_must_match_a_loop() {
+        let reserve = "9yMwSDDbW3gcuLZmJbaTBuKpTkuEFGgcPM2rUVwXq1dr";
+        let ok = format!(
+            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            loop_json(reserve)
+        );
+        assert!(parse_json(&ok).is_ok());
+
+        let other = "3rBZ9qmWPNdfHFRD6pkGzmSHcSCpjpcrMHJkvG6UM7iw";
+        let bad = format!(
+            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            loop_json(other)
+        );
+        let err = parse_json(&bad).unwrap_err();
+        assert!(format!("{err}").contains("kamino.reserve"));
     }
 }

@@ -12,7 +12,10 @@ use arb_types::ProviderId;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use futures_util::StreamExt;
 use solana_account_decoder_client_types::UiAccount;
-use solana_client::{nonblocking::pubsub_client::PubsubClient, rpc_config::RpcAccountInfoConfig};
+use solana_client::{
+    nonblocking::pubsub_client::PubsubClient,
+    rpc_config::{RpcAccountInfoConfig, RpcTransactionLogsConfig, RpcTransactionLogsFilter},
+};
 use solana_sdk::{commitment_config::CommitmentConfig, pubkey::Pubkey};
 use std::{
     collections::BTreeSet,
@@ -40,6 +43,14 @@ pub enum FeedEvent {
     Disconnected { provider: String, reason: String },
     /// Slot heartbeat. It is not an account update and must not change account state.
     Slot { slot: u64 },
+    /// DEX program log notification. Telemetry only: it must never change
+    /// account state or invalidate a snapshot.
+    ProgramLogs {
+        program: Pubkey,
+        slot: u64,
+        signature: String,
+        failed: bool,
+    },
 }
 
 /// Push-capable account feed. Subscription intent is retained across reconnects.
@@ -51,6 +62,7 @@ pub trait DataFeedProvider: Send {
 
 enum FeedCommand {
     Subscribe(Vec<Pubkey>, SyncSender<Result<(), String>>),
+    SubscribeLogs(Vec<Pubkey>, SyncSender<Result<(), String>>),
     Shutdown,
 }
 
@@ -59,6 +71,7 @@ pub struct SolanaWebSocketProvider {
     command_tx: tokio_mpsc::Sender<FeedCommand>,
     events: Receiver<ArbResult<FeedEvent>>,
     subscribed: BTreeSet<Pubkey>,
+    log_programs: BTreeSet<Pubkey>,
     active_endpoint: Arc<Mutex<String>>,
     healthy: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -115,6 +128,7 @@ impl SolanaWebSocketProvider {
                 command_tx,
                 events: event_rx,
                 subscribed: BTreeSet::new(),
+                log_programs: BTreeSet::new(),
                 active_endpoint,
                 healthy,
             }),
@@ -231,6 +245,40 @@ impl DataFeedProvider for SolanaWebSocketProvider {
     }
 }
 
+impl SolanaWebSocketProvider {
+    /// Subscribe to DEX program log notifications (telemetry only). The intent
+    /// is retained across reconnects like account subscriptions.
+    pub fn subscribe_logs(&mut self, programs: &[Pubkey]) -> ArbResult<()> {
+        let fresh: Vec<Pubkey> = programs
+            .iter()
+            .filter(|key| !self.log_programs.contains(key))
+            .copied()
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(FeedCommand::SubscribeLogs(fresh.clone(), ack_tx))
+            .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
+
+        match ack_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(())) => {
+                self.log_programs.extend(fresh);
+                Ok(())
+            }
+            Ok(Err(reason)) => Err(transport_error(reason)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
+                "timed out waiting for logsSubscribe acknowledgements (60 seconds)",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(transport_error("WebSocket subscription worker stopped"))
+            }
+        }
+    }
+}
+
 fn run_worker(
     endpoints: Vec<String>,
     mut command_rx: tokio_mpsc::Receiver<FeedCommand>,
@@ -254,6 +302,7 @@ fn run_worker(
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
         let mut subscribed = BTreeSet::<Pubkey>::new();
+        let mut log_programs = BTreeSet::<Pubkey>::new();
         let mut endpoint_index = 0usize;
         let mut backoff = Duration::from_millis(500);
         let mut first_ready_tx = Some(first_ready_tx);
@@ -307,6 +356,11 @@ fn run_worker(
                                 subscribed.extend(keys);
                                 let _ = ack.send(Ok(()));
                             }
+                            Some(FeedCommand::SubscribeLogs(programs, ack)) => {
+                                // Retain log subscription intent while disconnected.
+                                log_programs.extend(programs);
+                                let _ = ack.send(Ok(()));
+                            }
                         }
                     }
                 }
@@ -343,6 +397,25 @@ fn run_worker(
                         &mut subscription_tasks,
                     )
                     .await?;
+                }
+                // Log notifications are telemetry: a failed logsSubscribe must
+                // not tear down the account feed, so its errors stay non-fatal.
+                for program in log_programs.iter().copied() {
+                    if let Err(err) = start_logs_subscription(
+                        Arc::clone(&client),
+                        program,
+                        event_tx.clone(),
+                        &mut subscription_tasks,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            provider = %provider_name,
+                            program = %program,
+                            error = %err,
+                            "logsSubscribe failed; continuing without program log telemetry"
+                        );
+                    }
                 }
                 Ok::<(), String>(())
             }
@@ -421,6 +494,32 @@ fn run_worker(
                                         let _ = ack.send(Ok(()));
                                     }
                                 }
+                            }
+                            Some(FeedCommand::SubscribeLogs(programs, ack)) => {
+                                for program in programs {
+                                    if log_programs.contains(&program) {
+                                        continue;
+                                    }
+                                    if let Err(err) = start_logs_subscription(
+                                        Arc::clone(&client),
+                                        program,
+                                        event_tx.clone(),
+                                        &mut subscription_tasks,
+                                    )
+                                    .await
+                                    {
+                                        // Telemetry failures never tear down the feed.
+                                        tracing::warn!(
+                                            provider = %provider_name,
+                                            program = %program,
+                                            error = %err,
+                                            "logsSubscribe failed; continuing without program log telemetry"
+                                        );
+                                        continue;
+                                    }
+                                    log_programs.insert(program);
+                                }
+                                let _ = ack.send(Ok(()));
                             }
                         }
                     }
@@ -513,6 +612,48 @@ async fn start_account_subscription(
     ready_rx
         .await
         .map_err(|_| "account subscription task exited before acknowledgement".to_string())?
+}
+
+/// Starts a program-log subscription. Returns the startup error to the caller
+/// but never feeds `failure_tx`: log telemetry must not tear down the account
+/// feed, and a full consumer queue silently drops log events.
+async fn start_logs_subscription(
+    client: Arc<PubsubClient>,
+    program: Pubkey,
+    event_tx: Sender<ArbResult<FeedEvent>>,
+    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+) -> Result<(), String> {
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let task = tokio::task::spawn_local(async move {
+        let config = RpcTransactionLogsConfig {
+            commitment: Some(CommitmentConfig::confirmed()),
+        };
+        let filter = RpcTransactionLogsFilter::Mentions(vec![program.to_string()]);
+        match client.logs_subscribe(filter, config).await {
+            Ok((mut notifications, _unsubscribe)) => {
+                let _ = ready_tx.send(Ok(()));
+                while let Some(notification) = notifications.next().await {
+                    let event = Ok(FeedEvent::ProgramLogs {
+                        program,
+                        slot: notification.context.slot,
+                        signature: notification.value.signature.clone(),
+                        failed: notification.value.err.is_some(),
+                    });
+                    if event_tx.try_send(event).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("logsSubscribe failed for {program}: {err}")));
+            }
+        }
+    });
+    tasks.push(task);
+
+    ready_rx
+        .await
+        .map_err(|_| "logs subscription task exited before acknowledgement".to_string())?
 }
 
 async fn start_slot_subscription(
@@ -660,6 +801,10 @@ fn coalesce_events(events: Vec<FeedEvent>) -> Vec<FeedEvent> {
             control @ FeedEvent::Connected { .. } | control @ FeedEvent::Disconnected { .. } => {
                 flush_segment(&mut accounts, &mut latest_slot, &mut output);
                 output.push(control);
+            }
+            telemetry @ FeedEvent::ProgramLogs { .. } => {
+                flush_segment(&mut accounts, &mut latest_slot, &mut output);
+                output.push(telemetry);
             }
         }
     }

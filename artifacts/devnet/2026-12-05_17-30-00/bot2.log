@@ -1,0 +1,52 @@
+[2m2026-12-05T18:29:21.892900Z[0m [32m INFO[0m starting bot [3mcluster[0m[2m=[0mDevnet [3mapp_mode[0m[2m=[0mShadow [3mrpc[0m[2m=[0mhttps://api.devnet.solana.com [3mloops[0m[2m=[0m50 [3mlanding[0m[2m=[0mSimulateOnly { reason: "live submission disabled by configuration" }
+[2m2026-12-05T18:29:21.895224Z[0m [32m INFO[0m HTTP RPC provider pool configured (WebSocket capture remains independent) [3maccount_rpc_providers[0m[2m=[0m1 [3mexecution_rpc[0m[2m=[0mhttps://api.devnet.solana.com
+[2m2026-12-05T18:29:21.971766Z[0m [32m INFO[0m RPC endpoint healthy (getEpochInfo) [3mprovider[0m[2m=[0m1 [3mendpoint[0m[2m=[0mhttps://api.devnet.solana.com [3mslot[0m[2m=[0m529833639 [3mblock_height[0m[2m=[0m516888635 [3mepoch[0m[2m=[0m1226 [3mslot_index[0m[2m=[0m201639 [3mslots_in_epoch[0m[2m=[0m432000 [3mslots_remaining[0m[2m=[0m230361 [3mepoch_progress_bps[0m[2m=[0m4667 [3mlatency_ms[0m[2m=[0m76
+[2m2026-12-05T18:29:22.086053Z[0m [32m INFO[0m durable submission and realized-PnL ledgers loaded; unresolved records restored [3mjournal[0m[2m=[0mdata/submission-journal.json [3mpnl_ledger[0m[2m=[0mdata/realized-pnl-ledger.json [3mrecovered[0m[2m=[0m0
+[2m2026-12-05T18:29:24.068256Z[0m [32m INFO[0m live account subscriptions installed [3maccounts[0m[2m=[0m43 [3mwebsocket[0m[2m=[0msolana-websocket(wss://api.devnet.solana.com)
+[2m2026-12-05T18:29:24.205929Z[0m [32m INFO[0m live program log telemetry subscriptions installed [3mprograms[0m[2m=[0m3
+[2m2026-12-05T18:29:24.931580Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 128
+[2m2026-12-05T18:29:25.372168Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:25.389801Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:25.988065Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 127
+[2m2026-12-05T18:29:26.341677Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:26.359594Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:26.759391Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:26.778552Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:27.251033Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for 6F2iYfrWARv4VVHqzfV7nsqz3AVuXwtP9wV2XKGYGJqe
+[2m2026-12-05T18:29:27.251346Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for DNEjX73iYT6eEEuWZn3DVuNGtSLcAYczQXR7xEBy4JG3
+[2m2026-12-05T18:29:27.488240Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for 6F2iYfrWARv4VVHqzfV7nsqz3AVuXwtP9wV2XKGYGJqe
+[2m2026-12-05T18:29:27.540177Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for DdbZuACZCELHx7UtjbiEAXfPe1bWgE3U1dQ1dSnDpUcK
+[2m2026-12-05T18:29:27.540565Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for DNEjX73iYT6eEEuWZn3DVuNGtSLcAYczQXR7xEBy4JG3
+[2m2026-12-05T18:29:27.540891Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for 9aUS7SAPWkLB3S3UXyK83cmGAfqYtesXwjRU6Sqcqyih
+[2m2026-12-05T18:29:27.916030Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for D6xJPMNbm1wrrbwXn1CsPQ5y9sTjW2sPP2eKVxq4U3bU
+[2m2026-12-05T18:29:27.916345Z[0m [33m WARN[0m loop account derivation failed [3merror[0m[2m=[0msnapshot: missing snapshot for E2E3Z9z1UwjyxHAbvjpF2FZvgHDzGc76BhaGxYJKEb9c
+[2m2026-12-05T18:29:28.360706Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:28.431780Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:28.782963Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:28.802577Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:29.151337Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:29.169052Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:29.726081Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 128
+[2m2026-12-05T18:29:30.335707Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 128
+[2m2026-12-05T18:29:40.722541Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:40.742663Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:40.907040Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:40.927178Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:40.947118Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:40.967255Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:41.275910Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:41.294605Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:41.788987Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:41.808269Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:42.397426Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:42.419156Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:42.728808Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:42.748276Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:43.248084Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 128
+[2m2026-12-05T18:29:43.650422Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:43.668239Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:43.788765Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:43.806274Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0moptimizer: no feasible loan amount in [2, 18446744073709551615]: evaluated 0, infeasible 126
+[2m2026-12-05T18:29:43.825002Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0mprovider: rpc transport: getRecentPrioritizationFees: http status: 429
+[2m2026-12-05T18:29:43.842830Z[0m [33m WARN[0m loop cycle rejected [3merror[0m[2m=[0mprovider: rpc transport: getRecentPrioritizationFees: http status: 429
+[2m2026-12-05T18:29:43.842951Z[0m [33m WARN[0m cycle completed with errors [3mcycle[0m[2m=[0m1 [3mconsecutive[0m[2m=[0m1

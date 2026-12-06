@@ -190,7 +190,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 println!("WS_CONNECTED provider={provider}");
                 continue;
             }
-            FeedEvent::Slot { .. } => continue,
+            FeedEvent::Slot { .. } | FeedEvent::ProgramLogs { .. } => continue,
             FeedEvent::Account(update) => (update.slot, 1u64),
             FeedEvent::AccountBatch(updates) => {
                 if updates.is_empty() {

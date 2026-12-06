@@ -640,7 +640,10 @@ fn risk_gate_rejects_below_threshold() {
     .expect("plan");
     assert_eq!(plan.net_profit_raw, 0);
 
-    let cfg = gate_cfg();
+    let cfg = RiskConfig {
+        min_net_profit_raw: 1,
+        ..gate_cfg()
+    };
     let ks = KillSwitch::new();
     let err = RiskGate::new(&cfg, &ks)
         .admit(&plan, &f.view, SLOT)
@@ -870,6 +873,8 @@ fn optimizer_scored_api_uses_the_caller_objective() {
         ScoredSizingOptions {
             bounds,
             max_candidates: 16,
+            depth_utilization_bps: 10_000,
+            depth_safety_bps: 10_000,
             costs: &zero_costs(),
             score: |plan: &arb_strategy::ArbPlan| {
                 (-(plan.loan_amount as i128), plan.net_profit_raw)
@@ -1054,4 +1059,78 @@ fn optimizer_falls_back_without_depth_profiles() {
         &zero_costs(),
     );
     assert!(result.is_err());
+}
+
+#[test]
+fn depth_utilization_bps_monotonically_tightens_the_candidate_ceiling() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_000_000,
+    };
+    let run = |utilization: u64| {
+        optimize_loan_amount_scored(
+            &loop_of(&f),
+            &f.flash,
+            &f.dex,
+            &f.view,
+            ScoredSizingOptions {
+                bounds,
+                max_candidates: 16,
+                depth_utilization_bps: utilization,
+                depth_safety_bps: 10_000,
+                costs: &zero_costs(),
+                score: |plan: &arb_strategy::ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
+            },
+        )
+        .expect("sizing succeeds")
+    };
+    let full = run(10_000);
+    let half = run(5_000);
+
+    match (half.depth_capped_max, full.depth_capped_max) {
+        (Some(h), Some(c)) => assert!(
+            h <= c,
+            "utilization must never widen the depth cap: {h} > {c}"
+        ),
+        (Some(_), None) => {
+            panic!("scaling only shrinks: a capped half run implies a capped full run")
+        }
+        _ => {}
+    }
+    assert!(full.plan.loan_amount <= bounds.max_loan_amount);
+    assert!(half.plan.loan_amount <= bounds.max_loan_amount);
+}
+
+#[test]
+fn adaptive_zero_budget_terminates_with_bounded_evaluations() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_000_000_000,
+    };
+
+    let report = optimize_loan_amount_scored(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        ScoredSizingOptions {
+            bounds,
+            max_candidates: 0,
+            depth_utilization_bps: 10_000,
+            depth_safety_bps: 10_000,
+            costs: &zero_costs(),
+            score: |plan: &arb_strategy::ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
+        },
+    )
+    .expect("adaptive sizing succeeds");
+
+    assert!(
+        report.evaluated <= 512,
+        "adaptive budget must stay bounded: {}",
+        report.evaluated
+    );
+    assert!(report.plan.loan_amount >= bounds.min_loan_amount);
+    assert!(report.plan.loan_amount <= bounds.max_loan_amount);
 }

@@ -970,6 +970,165 @@ mod tests {
         );
     }
 
+    struct ScriptedFlash;
+    impl FlashLoanSource for ScriptedFlash {
+        fn program_id(&self) -> Pubkey {
+            CLOCK_ID
+        }
+        fn flash_loan_terms(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _amount: u64,
+        ) -> ArbResult<FlashLoanTerms> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn build_flash_instructions(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _terms: &FlashLoanTerms,
+            user: &Pubkey,
+            _user_destination_liquidity: &Pubkey,
+            _repay_source_liquidity: &Pubkey,
+            _borrow_instruction_index: u8,
+        ) -> ArbResult<(Instruction, Instruction)> {
+            let account = vec![AccountMeta::new(*user, false)];
+            Ok((
+                Instruction::new_with_bytes(CLOCK_ID, &[1], account.clone()),
+                Instruction::new_with_bytes(CLOCK_ID, &[2], account),
+            ))
+        }
+        fn required_accounts(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<Vec<Pubkey>> {
+            Ok(vec![])
+        }
+    }
+
+    struct ScriptedDex;
+    impl DexAdapter for ScriptedDex {
+        fn program_id(&self) -> Pubkey {
+            CLOCK_ID
+        }
+        fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn quote_exact_in(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _amount_in: u64,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<ProtocolQuote> {
+            Err(ArbError::Protocol("not used in this test".to_string()))
+        }
+        fn build_swap_instruction(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _user_token_in: &Pubkey,
+            _user_token_out: &Pubkey,
+        ) -> ArbResult<Instruction> {
+            Ok(Instruction::new_with_bytes(CLOCK_ID, pool.as_ref(), vec![]))
+        }
+    }
+
+    #[test]
+    fn composed_flash_arb_orders_tip_borrow_swap_a_swap_b_repay_and_seals_v1() {
+        let flash = ScriptedFlash;
+        let dex = ScriptedDex;
+        // 5_000 network base fee + 1_000 bundle tip.
+        let plan = plan_with_cost(6_000);
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+        let tip_account = Pubkey::new_unique();
+        let composed = compose_flash_arb(
+            &flash,
+            &dex,
+            &empty_view(),
+            &plan,
+            &accounts,
+            &constraints(),
+            0,
+            Some(TipTransfer {
+                tip_account,
+                lamports: 1_000,
+            }),
+            1,
+            1,
+        )
+        .expect("compose the full flash-arb instruction chain");
+
+        assert_eq!(
+            composed.borrow_index, 1,
+            "tip occupies index 0; borrow is index 1"
+        );
+        assert_eq!(composed.instructions.len(), 5);
+        assert_eq!(
+            composed.instructions[0].program_id,
+            solana_sdk::system_program::ID,
+            "the Jito tip transfer leads the transaction"
+        );
+        assert_eq!(
+            composed.instructions[0]
+                .accounts
+                .last()
+                .expect("tip dest")
+                .pubkey,
+            tip_account
+        );
+        assert_eq!(
+            composed.instructions[1].data,
+            vec![1],
+            "flash borrow comes right after the tip"
+        );
+        assert_eq!(
+            composed.instructions[2].data,
+            plan.loop_def.pool_a.to_bytes().to_vec(),
+            "leg A swap consumes the borrowed funds"
+        );
+        assert_eq!(
+            composed.instructions[3].data,
+            plan.loop_def.pool_b.to_bytes().to_vec(),
+            "leg B swap closes the cycle"
+        );
+        assert_eq!(
+            composed.instructions[4].data,
+            vec![2],
+            "flash repay terminates the transaction"
+        );
+
+        let sealed = seal_message_v1(
+            &accounts.user,
+            &composed.instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .expect("the composed chain compiles into a v1 message");
+        assert_eq!(
+            sealed.num_signatures, 1,
+            "only the fee payer signs; the tip source is the payer"
+        );
+    }
+
     #[test]
     fn keypair_material_round_trips_into_the_v1_signer() {
         let seed = [9u8; 32];

@@ -18,6 +18,7 @@ use arb_strategy::evaluation::{
 };
 use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
 use arb_strategy::risk::{RiskGate, RiskLedger};
+use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
@@ -53,6 +54,9 @@ pub struct Engine {
     /// Measured fee-bucketed landing probability used only for candidate
     /// ranking. Admission remains exclusively controlled by the risk gate.
     pub landing_tracker: Option<Arc<LandingTracker>>,
+    /// Observed slot cadence; widens the staleness floor dynamically on slow
+    /// clusters while every other risk check stays at its configured value.
+    pub slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -75,6 +79,17 @@ pub struct CycleReport {
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 const MIN_LOAN_AMOUNT: u64 = 2;
 
+/// `0` in a risk cap means "no additional application-level cap"; consumers
+/// that need a numeric ceiling translate it to the largest possible value so
+/// the measured protocol depth remains the only binding bound.
+fn effective_cap(cap: u64) -> u64 {
+    if cap == 0 {
+        u64::MAX
+    } else {
+        cap
+    }
+}
+
 /// SplitMix64 finalizer: a cheap, well-distributed integer mix used to pick a
 /// Jito tip account per cycle without an RNG dependency or any float math.
 fn mix64(x: u64) -> u64 {
@@ -82,37 +97,6 @@ fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Compute the closing swap's on-chain `min_amount_out` needed to guarantee
-/// the risk-configured net-profit floor. `gross - net` is the exact external
-/// cost valuation already committed by `evaluate_loop`, denominated in raw
-/// units of the loan mint. All arithmetic is checked before instruction build.
-fn required_final_leg_output(
-    total_repayment: u64,
-    gross_profit_raw: i128,
-    net_profit_raw: i128,
-    min_net_profit_raw: i128,
-) -> ArbResult<u64> {
-    let reject =
-        |reason: String| ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(reason));
-    if min_net_profit_raw < 0 {
-        return Err(reject("min_net_profit_raw cannot be negative".into()));
-    }
-    let external_costs_raw = gross_profit_raw
-        .checked_sub(net_profit_raw)
-        .filter(|cost| *cost >= 0)
-        .ok_or_else(|| {
-            reject("net profit exceeds gross profit or cost valuation overflowed".into())
-        })?;
-    let required_profit_raw = external_costs_raw
-        .checked_add(min_net_profit_raw)
-        .ok_or_else(|| reject("required profit floor overflowed".into()))?;
-    let required_profit = u64::try_from(required_profit_raw)
-        .map_err(|_| reject("required profit floor does not fit u64".into()))?;
-    total_repayment
-        .checked_add(required_profit)
-        .ok_or_else(|| reject("required final output overflows u64".into()))
 }
 
 /// Rank one candidate by expected value after its candidate-specific Jito tip.
@@ -128,17 +112,18 @@ fn landing_ev_score(
     prior_landing_bps: u16,
     tracker: Option<&LandingTracker>,
 ) -> (i128, i128) {
+    let tip_cap = effective_cap(max_tip_lamports);
     let mut tip_lamports = match dynamic_tip_lamports(
         plan.gross_profit_raw,
         tip_profit_bps,
         raw_per_lamport,
-        max_tip_lamports,
+        tip_cap,
     ) {
         Ok(tip) => tip,
         Err(_) => return (i128::MIN, i128::MIN),
     };
     if tip_lamports > 0 {
-        if MIN_BUNDLE_TIP_LAMPORTS > max_tip_lamports {
+        if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
             tip_lamports = 0;
         } else {
             tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
@@ -186,6 +171,7 @@ impl Engine {
             priority_fee_source: None,
             risk_ledger: None,
             landing_tracker: None,
+            slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator::default(),
         }
     }
 
@@ -213,6 +199,19 @@ impl Engine {
     /// the new view, and repeat until the key set reaches a fixpoint (no new
     /// accounts) or `MAX_DISCOVERY_ROUNDS` is hit. A set that never converges
     /// is rejected so the loop is never quoted on partial pool state.
+    /// Feed one clock observation into the cadence estimator. Call once per
+    /// engine cycle with the freshly fetched consensus clock.
+    pub fn observe_clock(&self, clock: ClockContext) {
+        self.slot_cadence.observe(&clock);
+    }
+
+    /// Configured staleness floor widened by the measured slot cadence.
+    /// Never below the configured value, capped at 4x on degraded clusters.
+    pub fn effective_max_staleness_slots(&self) -> u64 {
+        self.slot_cadence
+            .effective_max_staleness_slots(self.risk.max_staleness_slots)
+    }
+
     pub fn build_view(&self, loop_def: &ArbLoop, clock: ClockContext) -> ArbResult<SnapshotView> {
         let bootstrap_keys = [
             loop_def.flash_reserve,
@@ -224,7 +223,7 @@ impl Engine {
             &bootstrap_keys,
             clock,
             self.risk.max_slot_skew,
-            self.risk.max_staleness_slots,
+            self.effective_max_staleness_slots(),
         )?;
 
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
@@ -326,7 +325,7 @@ impl Engine {
             &all,
             clock,
             self.risk.max_slot_skew,
-            self.risk.max_staleness_slots,
+            self.effective_max_staleness_slots(),
         )
     }
 
@@ -342,7 +341,7 @@ impl Engine {
         )?;
         let configured_total = u64::try_from(configured_total)
             .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
-            .min(self.risk.max_priority_fee_lamports);
+            .min(effective_cap(self.risk.max_priority_fee_lamports));
 
         let Some(source) = &self.priority_fee_source else {
             return Ok(configured_total);
@@ -403,12 +402,12 @@ impl Engine {
 
         let bounds = SizingBounds {
             min_loan_amount: MIN_LOAN_AMOUNT,
-            max_loan_amount: self.risk.max_notional_raw,
+            max_loan_amount: effective_cap(self.risk.max_notional_raw),
         };
 
         let constraints = TxConstraints {
-            max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
-            max_tip_lamports: self.risk.max_tip_lamports,
+            max_priority_fee_lamports: effective_cap(self.risk.max_priority_fee_lamports),
+            max_tip_lamports: effective_cap(self.risk.max_tip_lamports),
             max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
         // On Transaction v1 (SIMD-0385) the priority fee is a total in
@@ -436,6 +435,8 @@ impl Engine {
             ScoredSizingOptions {
                 bounds,
                 max_candidates: self.strategy.optimizer_candidates,
+                depth_utilization_bps: self.strategy.borrow_liquidity_utilization_bps,
+                depth_safety_bps: self.strategy.borrow_depth_safety_bps,
                 costs: &costs,
                 score: |candidate: &ArbPlan| {
                     landing_ev_score(
@@ -443,7 +444,7 @@ impl Engine {
                         priority_fee_lamports,
                         tip_profit_bps,
                         self.strategy.loan_mint_raw_per_lamport,
-                        self.risk.max_tip_lamports,
+                        effective_cap(self.risk.max_tip_lamports),
                         self.strategy.landing_prior_bps,
                         landing_tracker,
                     )
@@ -458,11 +459,12 @@ impl Engine {
         // fee-bucket landing probability. Reprice the winning quote with the
         // same tip before risk admission so the final ledger/min-out matches
         // the transaction that would be dispatched.
+        let tip_cap = effective_cap(self.risk.max_tip_lamports);
         let mut tip_lamports = dynamic_tip_lamports(
             plan.gross_profit_raw,
             self.strategy.jito_tip_profit_bps.unwrap_or(0),
             self.strategy.loan_mint_raw_per_lamport,
-            self.risk.max_tip_lamports,
+            tip_cap,
         )?;
         // Jito ignores bundle tips below its enforced minimum, so a sub-
         // minimum tip is pure fee loss. Round a positive dynamic tip up to
@@ -471,7 +473,7 @@ impl Engine {
         // cannot even fund the minimum, no auction-eligible tip exists and
         // the tip is dropped entirely.
         if tip_lamports > 0 {
-            if MIN_BUNDLE_TIP_LAMPORTS > self.risk.max_tip_lamports {
+            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
                 tip_lamports = 0;
             } else {
                 tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
@@ -488,42 +490,36 @@ impl Engine {
             plan.reprice_external_costs(&costs)?;
         }
 
-        let slippage_num = 10_000u64
-            .checked_sub(self.risk.max_slippage_bps)
-            .ok_or_else(|| {
-                ArbError::Risk(arb_errors::RiskRejection::TransactionConstraints(
-                    "max_slippage_bps >= 10000".into(),
-                ))
-            })?;
-        let min_out_a = arb_math::ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
-        let min_out_b_slippage =
-            arb_math::ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
         // Enforce the configured *net* profit floor on-chain through the
         // closing swap's min_amount_out. The required output includes the
         // flash-loan repayment, the already-priced external costs converted
         // into loan-mint raw units, and the operator's minimum net-profit
         // threshold. A stale quote or adverse execution therefore reverts
         // atomically instead of merely repaying the loan at zero/low profit.
-        let min_out_b_profit = required_final_leg_output(
-            plan.total_repayment,
-            plan.gross_profit_raw,
-            plan.net_profit_raw,
-            self.risk.min_net_profit_raw,
-        )?;
-        let min_out_b = min_out_b_slippage.max(min_out_b_profit);
+        // Limits come from the shared tx_limits module so the scanner
+        // simulates under the exact same constraints.
+        let limits = TxExecutionLimits::from(&self.risk);
+        let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
 
+        let effective_staleness = self.effective_max_staleness_slots();
         if let Some(ledger) = &self.risk_ledger {
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger(
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
                 &plan,
                 &view,
                 clock.slot.0,
                 now_ms,
                 ledger,
+                effective_staleness,
             )?;
         } else {
-            self.executor
-                .admit_only(&plan, &view, clock.slot.0, &self.risk)?;
+            self.executor.admit_only(
+                &plan,
+                &view,
+                clock.slot.0,
+                &self.risk,
+                effective_staleness,
+            )?;
         }
 
         let tip = if tip_lamports > 0 {
@@ -565,8 +561,8 @@ impl Engine {
         )?;
 
         let budget = V1Budget {
-            compute_unit_limit: self.risk.compute_unit_limit,
-            loaded_accounts_data_size_limit: self.risk.loaded_accounts_data_size_limit,
+            compute_unit_limit: limits.compute_unit_limit,
+            loaded_accounts_data_size_limit: limits.loaded_accounts_data_size_limit,
             priority_fee_lamports,
             heap_size: None,
         };
@@ -578,6 +574,8 @@ impl Engine {
             &constraints,
         )?;
 
+        let mut execution_risk = self.risk.clone();
+        execution_risk.max_staleness_slots = effective_staleness;
         let outcome = self.executor.execute(
             &plan,
             &view,
@@ -586,7 +584,7 @@ impl Engine {
             &sealed,
             blockhash,
             block_height,
-            &self.risk,
+            &execution_risk,
         )?;
 
         if matches!(
@@ -1034,7 +1032,7 @@ mod tests {
 
 #[cfg(test)]
 mod final_output_floor_tests {
-    use super::required_final_leg_output;
+    use arb_strategy::tx_limits::required_final_leg_output;
 
     #[test]
     fn final_swap_floor_covers_repayment_costs_and_minimum_net_profit() {

@@ -1,0 +1,723 @@
+use super::*;
+
+pub fn run() -> Result<(), Box<dyn Error>> {
+    load_dotenv()?;
+    let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
+    if cluster != "mainnet-beta" && cluster != "devnet" {
+        return Err(
+            format!("unsupported SOLANA_CLUSTER={cluster}; use mainnet-beta or devnet").into(),
+        );
+    }
+    let (ws_urls, mut rpc_urls) = if cluster == "devnet" {
+        (
+            env_urls_or_default(
+                "DEVNET_WS_URL",
+                &["DEVNET_WS_FALLBACK_URLS"],
+                "wss://api.devnet.solana.com",
+            ),
+            env_urls_or_default(
+                "DEVNET_RPC_HTTP_URL",
+                &["DEVNET_RPC_HTTP_FALLBACK_URLS"],
+                "https://api.devnet.solana.com",
+            ),
+        )
+    } else {
+        (
+            env_urls(
+                "WS_URL",
+                &[
+                    "WS_FALLBACK_URLS",
+                    "HELIUS_WS_URL_1",
+                    "HELIUS_WS_URL_2",
+                    "ALCHEMY_WS_URL",
+                ],
+            )?,
+            env_urls(
+                "RPC_HTTP_URL",
+                &[
+                    "RPC_HTTP_FALLBACK_URLS",
+                    "SOLANA_RPC_FALLBACK_URLS",
+                    "ONFINALITY_RPC_URL",
+                ],
+            )?,
+        )
+    };
+    for ws_url in &ws_urls {
+        if let Some(http_url) = websocket_to_http(ws_url) {
+            if !rpc_urls.contains(&http_url) {
+                rpc_urls.push(http_url);
+            }
+        }
+    }
+
+    if cluster == "devnet"
+        && matches!(
+            std::env::var("SCAN_DEVNET_SMOKE_ONLY").as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        )
+    {
+        let smoke_seconds = std::env::var("SCAN_DEVNET_SMOKE_SECONDS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(20)
+            .clamp(5, 60);
+        run_devnet_smoke(&rpc_urls, &ws_urls, smoke_seconds)?;
+        return Ok(());
+    }
+
+    let dlmm = MeteoraDlmmAdapter::new(MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID, 4, 16, 0)?;
+    let (clmm, cpmm, flash_source) = if cluster == "devnet" {
+        (
+            RaydiumClmmAdapter::devnet(0)?,
+            RaydiumCpmmAdapter::devnet(0)?,
+            KaminoKlendAdapter::devnet(0),
+        )
+    } else {
+        (
+            RaydiumClmmAdapter::mainnet(0)?,
+            RaydiumCpmmAdapter::mainnet(0)?,
+            KaminoKlendAdapter::mainnet(0),
+        )
+    };
+
+    // DAMM v2 has no wired devnet deployment; bind it on mainnet only,
+    // mirroring the bot's production DEX registry.
+    let damm = if cluster == "devnet" {
+        None
+    } else {
+        Some(DammV2Adapter::new(
+            arb_config::pins::damm_program_id(),
+            0,
+            25,
+        )?)
+    };
+
+    let (mut pools, reserves) = if cluster == "devnet" {
+        discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
+    } else {
+        load_inventory()?
+    };
+    pools.sort_by_key(|pool| (pool.dex, pool.key));
+    pools.dedup_by_key(|pool| pool.key);
+    let per_dex_limit = monitored_pools_per_dex();
+    let (pools, monitor_dropped) = keep_most_liquid_per_dex(pools, per_dex_limit);
+    eprintln!(
+        "monitoring the most liquid pools per DEX (limit {per_dex_limit}): kept {}, dropped {monitor_dropped}",
+        pools.len()
+    );
+
+    let dlmm_count = pools.iter().filter(|p| p.dex == "Meteora-DLMM").count();
+    let damm_count = pools.iter().filter(|p| p.dex == "DAMM-V2").count();
+    let clmm_count = pools.iter().filter(|p| p.dex == "Raydium-CLMM").count();
+    let cpmm_count = pools.iter().filter(|p| p.dex == "Raydium-CPMM").count();
+    eprintln!(
+        "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
+    );
+
+    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    eprintln!(
+        "{} flash-loanable Kamino reserve mints discovered",
+        best_reserve.len()
+    );
+
+    let mut candidates = build_candidates(&pools, &best_reserve);
+    eprintln!(
+        "built {} two-pool routes across all DEX families",
+        candidates.len()
+    );
+
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
+        Arc::new(dlmm.clone()),
+        Arc::new(clmm.clone()),
+        Arc::new(cpmm.clone()),
+    ];
+    if let Some(damm) = &damm {
+        adapters.push(Arc::new(damm.clone()));
+    }
+    let dex_router = MultiDexRouter::new(adapters)?;
+    let exact_limit = std::env::var("SCAN_MAX_EXACT_ROUTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0);
+
+    let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let ws_shard_size = std::env::var("SCAN_WS_SHARD_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_WS_SHARD_SIZE)
+        .clamp(1, 1_000);
+    let rescan_seconds = std::env::var("SCAN_RESCAN_SECONDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(30, 3_600);
+
+    // Quote each selected route once to discover its complete account closure.
+    // The same closure is subscribed below; WebSocket events are triggers only.
+    let mut exact_evaluations = Vec::new();
+    let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::new();
+    for candidate in candidates
+        .iter()
+        .take(exact_limit.unwrap_or(candidates.len()))
+    {
+        let evaluation = evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
+            .unwrap_or_else(|err| {
+                serde_json::json!({
+                    "status": "quote_rejected",
+                    "loan_mint": candidate.loan_mint,
+                    "pool_a": candidate.pool_a,
+                    "pool_b": candidate.pool_b,
+                    "reason": err.to_string()
+                })
+            });
+        let mut monitored = HashSet::from([
+            candidate.pool_a,
+            candidate.pool_b,
+            candidate.flash_reserve,
+            candidate.loan_mint,
+            candidate.mid_mint,
+            CLOCK_SYSVAR_ID,
+        ]);
+        if let Some(keys) = evaluation
+            .get("monitored_account_keys")
+            .and_then(Value::as_array)
+        {
+            for raw in keys.iter().filter_map(Value::as_str) {
+                if let Ok(key) = Pubkey::from_str(raw) {
+                    monitored.insert(key);
+                }
+            }
+        }
+        route_monitor_accounts.push(monitored);
+        exact_evaluations.push(evaluation);
+    }
+
+    // Index every quote dependency back to the routes it can dirty. There is
+    // no global account cap: subscriptions are sharded across independent WS
+    // connections to respect provider per-connection limits.
+    let mut account_routes: HashMap<Pubkey, Vec<usize>> = HashMap::new();
+    let mut ws_account_keys = Vec::new();
+    let mut subscribed_keys = HashSet::new();
+    let mut route_monitor_complete = vec![true; route_monitor_accounts.len()];
+    for (route_index, keys) in route_monitor_accounts.iter().enumerate() {
+        for key in keys {
+            if subscribed_keys.insert(*key) {
+                ws_account_keys.push(*key);
+            }
+            let routes = account_routes.entry(*key).or_default();
+            if !routes.contains(&route_index) {
+                routes.push(route_index);
+            }
+        }
+    }
+    if subscribed_keys.insert(CLOCK_SYSVAR_ID) {
+        ws_account_keys.push(CLOCK_SYSVAR_ID);
+    }
+
+    let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
+    let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    for chunk in ws_account_keys.chunks(ws_shard_size) {
+        let mut feed = SolanaWebSocketProvider::connect(ws_urls.clone()).map_err(|_| {
+            std::io::Error::other("could not connect to configured WebSocket endpoints")
+        })?;
+        feed.subscribe(chunk)?;
+        feeds.push(feed);
+        feed_shard_sizes.push(chunk.len());
+    }
+    if feeds.is_empty() {
+        return Err("scanner has no WebSocket account dependencies to monitor".into());
+    }
+    eprintln!(
+        "WebSocket service ready: accounts={}, shards={}, shard_size={}, cluster={}",
+        ws_account_keys.len(),
+        feeds.len(),
+        ws_shard_size,
+        cluster
+    );
+
+    let mut pool_keys: HashSet<Pubkey> = candidates
+        .iter()
+        .flat_map(|candidate| [candidate.pool_a, candidate.pool_b])
+        .collect();
+    let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
+    let mut ws_notifications = 0usize;
+    let mut ws_head_slot = 0u64;
+    let mut ws_route_reevaluations = 0usize;
+    let mut ws_route_trigger_events = 0usize;
+    let mut ws_routes_marked_dirty = 0usize;
+    let mut ws_coalesced_dirty_marks = 0usize;
+    let mut ws_max_event_batch = 0usize;
+    let mut ws_loop_iterations = 0usize;
+    let mut reevaluation_latency_samples_us = Vec::new();
+    let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
+    let mut dirty_routes: HashSet<usize> = (0..exact_evaluations.len()).collect();
+    let startup_dirty_at = Instant::now();
+    let mut dirty_since: HashMap<usize, Instant> = dirty_routes
+        .iter()
+        .map(|route| (*route, startup_dirty_at))
+        .collect();
+    let mut last_health_log = Instant::now();
+    for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
+        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "scanner_started",
+            "timestamp_unix_ns": now_unix_ns(),
+            "cluster": cluster,
+            "candidate_routes": candidates.len(),
+            "evaluated_routes": exact_evaluations.len(),
+            "ws_accounts": ws_account_keys.len(),
+            "ws_shards": feeds.len(),
+            "ws_shard_size": ws_shard_size,
+            "inventory_rescan_seconds": rescan_seconds
+        })
+    );
+    let deadline = Instant::now() + Duration::from_secs(watch_seconds);
+    let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+
+    while watch_seconds == 0 || Instant::now() < deadline {
+        ws_loop_iterations += 1;
+        if Instant::now() >= next_rescan {
+            let (mut fresh_pools, fresh_reserves) = if cluster == "devnet" {
+                discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
+            } else {
+                load_inventory()?
+            };
+            fresh_pools.sort_by_key(|pool| (pool.dex, pool.key));
+            fresh_pools.dedup_by_key(|pool| pool.key);
+            let (fresh_pools, _) = keep_most_liquid_per_dex(fresh_pools, monitored_pools_per_dex());
+            let fresh_best =
+                select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
+            let fresh_candidates = build_candidates(&fresh_pools, &fresh_best);
+            let mut added = 0usize;
+            for candidate in fresh_candidates {
+                if candidates.iter().any(|existing| {
+                    existing.flash_reserve == candidate.flash_reserve
+                        && existing.loan_mint == candidate.loan_mint
+                        && existing.pool_a == candidate.pool_a
+                        && existing.pool_b == candidate.pool_b
+                }) {
+                    continue;
+                }
+                if exact_limit.is_some_and(|limit| exact_evaluations.len() >= limit) {
+                    break;
+                }
+                let evaluation =
+                    evaluate_candidate(&rpc_urls, &candidate, &dex_router, &flash_source)
+                        .unwrap_or_else(|error| {
+                            serde_json::json!({
+                                "status":"quote_rejected",
+                                "loan_mint":candidate.loan_mint,
+                                "pool_a":candidate.pool_a,
+                                "pool_b":candidate.pool_b,
+                                "reason":error.to_string()
+                            })
+                        });
+                let route_index = candidates.len();
+                let mut monitored = HashSet::from([
+                    candidate.pool_a,
+                    candidate.pool_b,
+                    candidate.flash_reserve,
+                    candidate.loan_mint,
+                    candidate.mid_mint,
+                    CLOCK_SYSVAR_ID,
+                ]);
+                if let Some(keys) = evaluation
+                    .get("monitored_account_keys")
+                    .and_then(Value::as_array)
+                {
+                    for raw in keys.iter().filter_map(Value::as_str) {
+                        if let Ok(key) = Pubkey::from_str(raw) {
+                            monitored.insert(key);
+                        }
+                    }
+                }
+                for key in &monitored {
+                    let routes = account_routes.entry(*key).or_default();
+                    if !routes.contains(&route_index) {
+                        routes.push(route_index);
+                    }
+                    if subscribed_keys.insert(*key) {
+                        ws_account_keys.push(*key);
+                        if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size)
+                            >= ws_shard_size
+                        {
+                            let mut feed = SolanaWebSocketProvider::connect(ws_urls.clone())
+                                .map_err(|_| {
+                                    std::io::Error::other(
+                                        "could not connect an inventory-rescan WebSocket shard",
+                                    )
+                                })?;
+                            feed.subscribe(&[*key])?;
+                            feeds.push(feed);
+                            feed_shard_sizes.push(1);
+                        } else {
+                            let shard = feeds.len() - 1;
+                            feeds[shard].subscribe(&[*key])?;
+                            feed_shard_sizes[shard] += 1;
+                        }
+                    }
+                }
+                pool_keys.insert(candidate.pool_a);
+                pool_keys.insert(candidate.pool_b);
+                route_monitor_accounts.push(monitored);
+                route_monitor_complete.push(true);
+                log_route_event(
+                    "inventory_route_added",
+                    route_index,
+                    ws_head_slot,
+                    &evaluation,
+                );
+                candidates.push(candidate);
+                exact_evaluations.push(evaluation);
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                ws_routes_marked_dirty += marked;
+                added += 1;
+            }
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "inventory_rescan_complete",
+                    "timestamp_unix_ns": now_unix_ns(),
+                    "pool_count": fresh_pools.len(),
+                    "new_routes": added,
+                    "total_routes": candidates.len(),
+                    "ws_accounts": ws_account_keys.len(),
+                    "ws_shards": feeds.len()
+                })
+            );
+            next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+        }
+        // Drain a bounded burst from every shard. Repeated updates coalesce
+        // into one refresh per affected route without starving other shards.
+        let mut events = Vec::with_capacity(512);
+        for (shard_index, feed) in feeds.iter_mut().enumerate() {
+            let timeout = if shard_index == 0 {
+                Duration::from_millis(50)
+            } else {
+                Duration::ZERO
+            };
+            if let Some(event) = feed.next_event(timeout)? {
+                events.push(event);
+                for _ in 1..256 {
+                    match feed.next_event(Duration::ZERO)? {
+                        Some(event) => events.push(event),
+                        None => break,
+                    }
+                }
+            }
+        }
+        ws_max_event_batch = ws_max_event_batch.max(events.len());
+        for event in events {
+            match event {
+                FeedEvent::Account(update) => {
+                    ws_notifications += 1;
+                    ws_head_slot = ws_head_slot.max(update.slot);
+                    if pool_keys.contains(&update.pubkey) {
+                        pool_slots.insert(update.pubkey, update.slot);
+                    }
+                    if let Some(routes) = account_routes.get(&update.pubkey) {
+                        ws_route_trigger_events += routes.len();
+                        let (marked, coalesced) = mark_routes_dirty(
+                            routes.iter().copied(),
+                            &mut dirty_routes,
+                            &mut dirty_since,
+                            Instant::now(),
+                        );
+                        ws_routes_marked_dirty += marked;
+                        ws_coalesced_dirty_marks += coalesced;
+                    }
+                }
+                FeedEvent::AccountBatch(updates) => {
+                    for update in updates {
+                        ws_notifications += 1;
+                        ws_head_slot = ws_head_slot.max(update.slot);
+                        if pool_keys.contains(&update.pubkey) {
+                            pool_slots.insert(update.pubkey, update.slot);
+                        }
+                        if let Some(routes) = account_routes.get(&update.pubkey) {
+                            ws_route_trigger_events += routes.len();
+                            let (marked, coalesced) = mark_routes_dirty(
+                                routes.iter().copied(),
+                                &mut dirty_routes,
+                                &mut dirty_since,
+                                Instant::now(),
+                            );
+                            ws_routes_marked_dirty += marked;
+                            ws_coalesced_dirty_marks += coalesced;
+                        }
+                    }
+                }
+                FeedEvent::Slot { slot } => ws_head_slot = ws_head_slot.max(slot),
+                FeedEvent::Disconnected { provider, reason } => {
+                    eprintln!(
+                        "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
+                    );
+                }
+
+                FeedEvent::Connected { provider } => {
+                    let (marked, coalesced) = mark_routes_dirty(
+                        0..exact_evaluations.len(),
+                        &mut dirty_routes,
+                        &mut dirty_since,
+                        Instant::now(),
+                    );
+                    ws_routes_marked_dirty += marked;
+                    ws_coalesced_dirty_marks += coalesced;
+                    eprintln!("WebSocket shard connected: {provider}; scheduling reconciliation");
+                }
+                FeedEvent::ProgramLogs { .. } => {
+                    // Telemetry only; scanner state is driven by account updates
+                    // and slot heartbeats.
+                }
+            }
+        }
+
+        let all_feeds_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
+        if all_feeds_healthy && !feed_healthy {
+            let (marked, coalesced) = mark_routes_dirty(
+                0..exact_evaluations.len(),
+                &mut dirty_routes,
+                &mut dirty_since,
+                Instant::now(),
+            );
+            ws_routes_marked_dirty += marked;
+            ws_coalesced_dirty_marks += coalesced;
+            eprintln!("all WebSocket shards recovered; reconciling every tracked route");
+        }
+        feed_healthy = all_feeds_healthy;
+        if last_health_log.elapsed() >= Duration::from_secs(30) {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "event": "scanner_heartbeat",
+                    "timestamp_unix_ns": now_unix_ns(),
+                    "healthy_ws_shards": feeds.iter().filter(|feed| feed.is_healthy()).count(),
+                    "ws_shards": feeds.len(),
+                    "ws_accounts": ws_account_keys.len(),
+                    "ws_notifications": ws_notifications,
+                    "ws_route_trigger_events": ws_route_trigger_events,
+                    "routes_marked_dirty": ws_routes_marked_dirty,
+                    "coalesced_dirty_marks": ws_coalesced_dirty_marks,
+                    "dirty_routes": dirty_routes.len(),
+                    "route_reevaluations": ws_route_reevaluations,
+                    "max_event_batch": ws_max_event_batch,
+                    "loop_iterations": ws_loop_iterations,
+                    "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
+                    "reevaluation_latency_sample_window": "last_up_to_4096_route_evaluations",
+                    "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+                    "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+                    "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "head_slot": ws_head_slot
+                })
+            );
+            last_health_log = Instant::now();
+        }
+        if !feed_healthy || dirty_routes.is_empty() {
+            continue;
+        }
+
+        let dirty: Vec<usize> = dirty_routes.drain().collect();
+        for route_index in dirty {
+            let Some(candidate) = candidates.get(route_index) else {
+                continue;
+            };
+            let evaluation = evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
+                .unwrap_or_else(|err| {
+                    serde_json::json!({
+                        "status": "quote_rejected",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b,
+                        "reason": err.to_string()
+                    })
+                });
+            if let Some(started) = dirty_since.remove(&route_index) {
+                let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if reevaluation_latency_samples_us.len() >= 4_096 {
+                    reevaluation_latency_samples_us.drain(..2_048);
+                }
+                reevaluation_latency_samples_us.push(elapsed_us);
+            }
+
+            // Keep old keys (safe, sometimes noisy) and add newly selected
+            // bins/tick arrays. Open another WS shard only when the last fills.
+            let mut newly_discovered = Vec::new();
+            if let Some(keys) = evaluation
+                .get("monitored_account_keys")
+                .and_then(Value::as_array)
+            {
+                for raw in keys.iter().filter_map(Value::as_str) {
+                    let Ok(key) = Pubkey::from_str(raw) else {
+                        continue;
+                    };
+                    if subscribed_keys.insert(key) {
+                        ws_account_keys.push(key);
+                        newly_discovered.push(key);
+                    }
+                    let routes = account_routes.entry(key).or_default();
+                    if !routes.contains(&route_index) {
+                        routes.push(route_index);
+                    }
+                }
+            }
+            for key in newly_discovered {
+                if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
+                    let mut feed =
+                        SolanaWebSocketProvider::connect(ws_urls.clone()).map_err(|_| {
+                            std::io::Error::other("could not connect an additional WebSocket shard")
+                        })?;
+                    feed.subscribe(&[key])?;
+                    feeds.push(feed);
+                    feed_shard_sizes.push(1);
+                } else {
+                    let shard = feeds.len() - 1;
+                    feeds[shard].subscribe(&[key])?;
+                    feed_shard_sizes[shard] += 1;
+                }
+            }
+            log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
+            exact_evaluations[route_index] = evaluation;
+            ws_route_reevaluations += 1;
+        }
+    }
+
+    let positive_candidate_count = exact_evaluations
+        .iter()
+        .filter(|item| {
+            item.get("status")
+                .and_then(Value::as_str)
+                .is_some_and(|status| status.starts_with("positive_"))
+        })
+        .count();
+    let fully_costed_candidate_count = exact_evaluations
+        .iter()
+        .filter(|item| {
+            item.get("status").and_then(Value::as_str)
+                == Some("positive_candidate_requires_simulation")
+        })
+        .count();
+    let positive_estimate_count = exact_evaluations
+        .iter()
+        .filter(|item| {
+            item.get("status").and_then(Value::as_str) == Some("positive_estimate_costs_incomplete")
+        })
+        .count();
+    for (index, item) in exact_evaluations.iter().enumerate() {
+        if item
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.starts_with("positive_"))
+        {
+            println!(
+                "POSITIVE CANDIDATE #{index}: loan={} amount_raw={} modeled_profit_raw={} net_profit_raw={} slot={}",
+                item.get("loan_mint").unwrap_or(&Value::Null),
+                item.get("optimal_loan_amount_raw").unwrap_or(&Value::Null),
+                item.get("profit_after_modeled_costs_raw").unwrap_or(&Value::Null),
+                item.get("net_profit_raw").unwrap_or(&Value::Null),
+                item.get("quote_slot").unwrap_or(&Value::Null)
+            );
+        }
+    }
+
+    let report_routes: Vec<serde_json::Value> = candidates
+        .iter()
+        .take(MAX_REPORT_ROUTES)
+        .enumerate()
+        .map(|(route_index, candidate)| {
+            let slot_a = pool_slots.get(&candidate.pool_a).copied();
+            let slot_b = pool_slots.get(&candidate.pool_b).copied();
+            let pool_accounts_same_slot = matches!((slot_a, slot_b), (Some(a), Some(b)) if a == b);
+            serde_json::json!({
+                "flash_reserve": candidate.flash_reserve,
+                "loan_mint": candidate.loan_mint,
+                "intermediate_mint": candidate.mid_mint,
+                "pool_a": candidate.pool_a,
+                "pool_a_dex": candidate.pool_a_dex,
+                "pool_b": candidate.pool_b,
+                "pool_b_dex": candidate.pool_b_dex,
+                "pool_a_ws_slot": slot_a,
+                "pool_b_ws_slot": slot_b,
+                "pool_accounts_same_slot": pool_accounts_same_slot,
+                "ws_monitor_coverage_complete": route_monitor_complete.get(route_index).copied().unwrap_or(false),
+                "status": "candidate_requires_exact_quote"
+            })
+        })
+        .collect();
+
+    let report = serde_json::json!({
+        "scanner": "multi-dex-hft-service-v2",
+        "cluster": cluster,
+        "service_mode": watch_seconds == 0,
+        "discovery_transport": "official-meteora-raydium-kamino-rest-inventory",
+        "live_monitor_transport": "solana-websocket-accountSubscribe",
+        "pool_counts": {
+            "meteora_dlmm": dlmm_count,
+            "raydium_clmm": clmm_count,
+            "raydium_cpmm": cpmm_count
+        },
+        "unique_pool_count": pools.len(),
+        "mint_pairs_with_multiple_pools": count_multi_pool_pairs(&pools),
+        "kamino_loanable_mints": best_reserve.len(),
+        "candidate_route_count": candidates.len(),
+        "ws_subscribed_account_count": ws_account_keys.len(),
+        "ws_account_notifications": ws_notifications,
+        "ws_route_trigger_events": ws_route_trigger_events,
+        "ws_routes_marked_dirty": ws_routes_marked_dirty,
+        "ws_coalesced_dirty_marks": ws_coalesced_dirty_marks,
+        "ws_route_reevaluations": ws_route_reevaluations,
+        "ws_max_event_batch": ws_max_event_batch,
+        "ws_loop_iterations": ws_loop_iterations,
+        "ws_reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+        "ws_reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+        "ws_reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+        "ws_subscription_shard_count": feeds.len(),
+        "ws_shard_size": ws_shard_size,
+        "ws_head_slot": ws_head_slot,
+        "ws_watch_seconds": watch_seconds,
+        "inventory_rescan_seconds": rescan_seconds,
+        "candidate_routes": report_routes,
+        "exact_quote_evaluations": exact_evaluations,
+        "positive_candidate_count": positive_candidate_count,
+        "fully_costed_candidate_count": fully_costed_candidate_count,
+        "positive_estimate_costs_incomplete_count": positive_estimate_count,
+        "important": [
+            "WebSocket account updates trigger re-evaluation of affected routes; the quote itself is refreshed from one coherent HTTP getMultipleAccounts context",
+            "WebSocket subscriptions are sharded; no application-level global account cap is applied",
+            "a positive estimate is not a confirmed net opportunity unless base, priority, and Jito costs are all configured and priced",
+            "no transaction is signed, simulated, or submitted by this scanner"
+        ]
+    });
+
+    let report_path = std::env::temp_dir().join("solana-hft-multi-dex-scan.json");
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    println!("Multi-DEX scan report: {}", report_path.display());
+    println!(
+        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 refresh latency={}us; head_slot={ws_head_slot}",
+        candidates.len(),
+        latency_percentile_us(&reevaluation_latency_samples_us, 95).unwrap_or_default()
+    );
+    for (index, candidate) in candidates.iter().take(20).enumerate() {
+        println!(
+            "#{index} {} -> {} | reserve {} | {} ({}) -> {} ({})",
+            candidate.loan_mint,
+            candidate.mid_mint,
+            candidate.flash_reserve,
+            candidate.pool_a,
+            candidate.pool_a_dex,
+            candidate.pool_b,
+            candidate.pool_b_dex,
+        );
+    }
+    Ok(())
+}
