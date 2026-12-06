@@ -1,0 +1,492 @@
+//! HTTP RPC transports: account fetching with provider failover, raw
+//! JSON-RPC calls, priority-fee and landing-status sources, keypair loading,
+//! and the startup endpoint probes.
+
+use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError};
+use arb_executor::landing::{LandingStatus, LandingStatusSource, SubmissionRef};
+use arb_executor::priority_fee::PriorityFeeSource;
+use arb_provider::{AccountFetcher, ProviderRegistry};
+use arb_tx::{keypair_v1_from_bytes, KeypairV1};
+use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
+use serde_json::{json, Value};
+use solana_client::rpc_client::RpcClient;
+use solana_pubkey::Pubkey;
+use solana_sdk::commitment_config::CommitmentConfig;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+use crate::clock::parse_clock_payload;
+use crate::util::now_ms;
+
+/// bootstrap/recovery/new-account HTTP reads; WebSocket capture remains
+/// independent and is never blocked behind an HTTP provider health probe.
+pub(crate) struct FailoverRpcFetcher {
+    pub(crate) registry: Mutex<ProviderRegistry>,
+    pub(crate) provider: ProviderId,
+}
+
+impl FailoverRpcFetcher {
+    pub(crate) fn new(fetchers: Vec<Box<dyn AccountFetcher>>) -> ArbResult<Self> {
+        Ok(Self {
+            registry: Mutex::new(ProviderRegistry::new(fetchers)?),
+            provider: ProviderId::new("http-rpc-failover"),
+        })
+    }
+
+    fn lock_registry(&self) -> ArbResult<std::sync::MutexGuard<'_, ProviderRegistry>> {
+        self.registry.lock().map_err(|_| {
+            ArbError::Provider(ProviderError::Transport(
+                "HTTP RPC provider registry lock poisoned".into(),
+            ))
+        })
+    }
+}
+
+impl AccountFetcher for FailoverRpcFetcher {
+    fn provider_id(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
+        self.lock_registry()?.fetch_accounts(keys)
+    }
+
+    fn fetch_clock(&self) -> ArbResult<ClockContext> {
+        self.lock_registry()?.fetch_clock()
+    }
+
+    fn fetch_clock_and_accounts(
+        &self,
+        keys: &[Pubkey],
+    ) -> ArbResult<(ClockContext, Vec<AccountSnapshot>)> {
+        self.lock_registry()?.fetch_clock_and_accounts(keys)
+    }
+}
+
+pub(crate) fn provider_transport_error(url: &str, error: impl std::fmt::Display) -> ArbError {
+    let message = error.to_string().replace(url, &redacted_url(url));
+    ArbError::Provider(ProviderError::Transport(message))
+}
+
+pub(crate) fn rpc_provider_id(url: &str) -> ProviderId {
+    let without_query = url
+        .split('?')
+        .next()
+        .unwrap_or(url)
+        .split('#')
+        .next()
+        .unwrap_or(url);
+    let authority = without_query
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_query)
+        .split('/')
+        .next()
+        .unwrap_or("unknown");
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    ProviderId::new(&format!("http:{host}"))
+}
+
+pub(crate) struct RpcFetcher {
+    pub(crate) rpc: RpcClient,
+    pub(crate) provider: ProviderId,
+    pub(crate) commitment: CommitmentConfig,
+}
+
+impl AccountFetcher for RpcFetcher {
+    fn provider_id(&self) -> &ProviderId {
+        &self.provider
+    }
+
+    /// Fetches accounts at the configured commitment. Snapshots share the RPC
+    /// context slot; write versions are supplied by the caller per fetch
+    /// round, because the JSON-RPC account payload carries none.
+    fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
+        let (_, snapshots) = self.get_multiple(keys)?;
+        Ok(snapshots.into_iter().flatten().collect())
+    }
+
+    /// Reads the clock sysvar in its own context call. Callers must fetch the
+    /// clock BEFORE accounts so the account context slot is never older than
+    /// the head slot used for staleness accounting.
+    fn fetch_clock(&self) -> ArbResult<ClockContext> {
+        let response = self
+            .rpc
+            .get_account_with_commitment(&solana_sdk::sysvar::clock::ID, self.commitment)
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
+
+        let slot = Slot(response.context.slot);
+        let account = response.value.ok_or_else(|| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "clock sysvar",
+                reason: "missing on this cluster".into(),
+            })
+        })?;
+        parse_clock_payload(&account.data, slot)
+    }
+}
+
+impl RpcFetcher {
+    /// Returns the raw per-key results plus the RPC context slot.
+    fn get_multiple(&self, keys: &[Pubkey]) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
+        if keys.is_empty() {
+            return Ok((Slot(0), Vec::new()));
+        }
+        let response = self
+            .rpc
+            .get_multiple_accounts_with_commitment(keys, self.commitment)
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
+
+        let slot = Slot(response.context.slot);
+        if response.value.len() != keys.len() {
+            return Err(ArbError::Provider(ProviderError::Transport(format!(
+                "getMultipleAccounts returned {} values for {} requested keys",
+                response.value.len(),
+                keys.len()
+            ))));
+        }
+        let received_at_ns = arb_types::now_unix_ns();
+        let snapshots = response
+            .value
+            .into_iter()
+            .zip(keys.iter())
+            .map(|(account, key)| {
+                account.map(|account| AccountSnapshot {
+                    pubkey: *key,
+                    owner: account.owner,
+                    data: Arc::from(account.data.as_slice()),
+                    slot,
+                    write_version: WriteVersion(0),
+                    provider: self.provider.clone(),
+                    received_at_ns,
+                })
+            })
+            .collect();
+        Ok((slot, snapshots))
+    }
+}
+
+/// Live priority-fee source: `getRecentPrioritizationFees` returns
+/// micro-lamports per compute unit. The engine converts the percentile to a
+/// v1 total and caps it. Samples are cached for `refresh_ms` so a busy
+/// WebSocket loop does not issue one RPC per account update.
+pub(crate) struct RpcPriorityFeeSource {
+    pub(crate) rpc_url: String,
+    pub(crate) refresh_ms: u64,
+    pub(crate) cache: std::sync::Mutex<Option<PriorityFeeCache>>,
+}
+
+/// Cached samples plus the exact account set they were sampled for. Fee
+/// markets are per-account, so a cache entry is only valid for the same
+/// writable set; otherwise a hot pool pair would silently reuse another
+/// pair's fee distribution.
+pub(crate) struct PriorityFeeCache {
+    accounts: Vec<Pubkey>,
+    fetched_at_ms: u64,
+    samples: Vec<u64>,
+}
+
+impl PriorityFeeSource for RpcPriorityFeeSource {
+    fn recent_priority_fees(&self, writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
+        let now = now_ms();
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.accounts == writable_accounts
+                    && now.saturating_sub(cached.fetched_at_ms) < self.refresh_ms
+                {
+                    return Ok(cached.samples.clone());
+                }
+            }
+        }
+
+        let accounts: Vec<String> = writable_accounts.iter().map(ToString::to_string).collect();
+        let result = rpc_call(
+            &self.rpc_url,
+            "getRecentPrioritizationFees",
+            json!([accounts]),
+        )?;
+        let samples = result.as_array().ok_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(
+                "getRecentPrioritizationFees: result is not an array".to_string(),
+            ))
+        })?;
+        let samples: Vec<u64> = samples
+            .iter()
+            .filter_map(|entry| entry.get("prioritizationFee").and_then(|fee| fee.as_u64()))
+            .collect();
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some(PriorityFeeCache {
+                accounts: writable_accounts.to_vec(),
+                fetched_at_ms: now,
+                samples: samples.clone(),
+            });
+        }
+        Ok(samples)
+    }
+}
+
+/// Landing status over direct RPC signatures and Jito bundle ids.
+pub(crate) struct RpcLandingStatusSource {
+    pub(crate) rpc_url: String,
+    pub(crate) bundle_engine_url: Option<String>,
+}
+
+impl LandingStatusSource for RpcLandingStatusSource {
+    fn status(&self, submission: SubmissionRef<'_>) -> ArbResult<LandingStatus> {
+        match submission {
+            SubmissionRef::Signature(signature) => signature_status(&self.rpc_url, signature),
+            SubmissionRef::Bundle(bundle_id) => self.bundle_status(bundle_id),
+        }
+    }
+}
+
+impl RpcLandingStatusSource {
+    /// Maps a Jito bundle status to a landing state. Finality for PnL is
+    /// always tracked through the bundle's transaction signature; this
+    /// mapping only reports what the block-engine endpoint actually asserts.
+    fn bundle_status(&self, bundle_id: &str) -> ArbResult<LandingStatus> {
+        let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
+            ArbError::Executor("Jito bundle status endpoint is not configured".into())
+        })?;
+        let result = rpc_call(url, "getBundleStatuses", json!([[bundle_id]]))?;
+        let Some(entry) = result
+            .get("value")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+        else {
+            return Ok(LandingStatus::NotFound);
+        };
+        if entry.is_null() {
+            return Ok(LandingStatus::NotFound);
+        }
+        if entry.get("err").is_some_and(|err| !err.is_null()) {
+            return Ok(LandingStatus::Failed);
+        }
+        Ok(LandingStatus::Pending)
+    }
+
+    pub(crate) fn bundle_signatures(&self, bundle_id: &str) -> ArbResult<Option<Vec<String>>> {
+        let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
+            ArbError::Executor("Jito bundle status endpoint is not configured".into())
+        })?;
+        let result = rpc_call(url, "getBundleStatuses", json!([[bundle_id]]))?;
+        let Some(entry) = result
+            .get("value")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+        else {
+            return Ok(None);
+        };
+        if entry.is_null() || entry.get("err").is_some_and(|err| !err.is_null()) {
+            return Ok(None);
+        }
+        let Some(items) = entry.get("transactions").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+        let signatures = items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    ArbError::Executor(
+                        "Jito returned a non-string bundle transaction signature".into(),
+                    )
+                })
+            })
+            .collect::<ArbResult<Vec<_>>>()?;
+        if signatures.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(signatures))
+    }
+}
+
+fn signature_status(rpc_url: &str, signature: &str) -> ArbResult<LandingStatus> {
+    let result = rpc_call(
+        rpc_url,
+        "getSignatureStatuses",
+        json!([[signature], {"searchTransactionHistory": true, "commitment": "finalized"}]),
+    )?;
+    let Some(entry) = result
+        .get("value")
+        .and_then(|value| value.as_array())
+        .and_then(|entries| entries.first())
+    else {
+        return Ok(LandingStatus::NotFound);
+    };
+    if entry.is_null() {
+        return Ok(LandingStatus::NotFound);
+    }
+    let confirmation = entry.get("confirmationStatus").and_then(|s| s.as_str());
+    let has_error = entry.get("err").is_some_and(|err| !err.is_null());
+    if confirmation == Some("finalized") && has_error {
+        return Ok(LandingStatus::Failed);
+    }
+    match confirmation {
+        Some("finalized") => Ok(LandingStatus::Landed),
+        // Confirmed is not final: wait for finalized before closing the journal.
+        Some("confirmed") | Some("processed") => Ok(LandingStatus::Pending),
+        _ => Ok(LandingStatus::Pending),
+    }
+}
+
+pub(crate) fn new_rpc_with_commitment(url: &str, commitment: CommitmentConfig) -> RpcClient {
+    RpcClient::new_with_commitment(url.to_string(), commitment)
+}
+
+/// One JSON-RPC round trip over ureq. The 2.x `solana-client` cannot build or
+/// serialize Transaction v1 envelopes, so v1 simulate/send calls use this raw
+/// transport with the base64 wire envelope. `maxSupportedTransactionVersion`
+/// is only a read-response option for methods such as getTransaction/getBlock;
+/// it is not part of simulateTransaction or sendTransaction config.
+pub(crate) fn rpc_call(
+    url: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> ArbResult<serde_json::Value> {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": params,
+    });
+    let response = ureq::post(url)
+        .header("content-type", "application/json")
+        .send_json(&body)
+        .map_err(|e| provider_transport_error(url, format!("{method}: {e}")))?;
+    if !response.status().is_success() {
+        return Err(ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: http status {}",
+            response.status()
+        ))));
+    }
+    let value: serde_json::Value = response
+        .into_body()
+        .read_json()
+        .map_err(|e| provider_transport_error(url, format!("{method}: {e}")))?;
+    if let Some(err) = value.get("error") {
+        return Err(ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: rpc error {err}"
+        ))));
+    }
+    value.get("result").cloned().ok_or_else(|| {
+        ArbError::Provider(ProviderError::Transport(format!(
+            "{method}: response missing result"
+        )))
+    })
+}
+
+/// Loads a signing keypair from a JSON file (solana-keygen format: a JSON
+/// array of 64 bytes) as a v1-line `KeypairV1`.
+pub(crate) fn load_keypair(path: &str) -> ArbResult<KeypairV1> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "keypair_path",
+            reason: format!("failed to read keypair file: {e}"),
+        })
+    })?;
+    let bytes: Vec<u8> = serde_json::from_str(&raw).map_err(|e| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "keypair_path",
+            reason: format!("keypair file is not a JSON byte array: {e}"),
+        })
+    })?;
+    keypair_v1_from_bytes(&bytes)
+}
+
+/// Strips any query string (which may carry provider API keys) before logging.
+pub(crate) fn redacted_url(url: &str) -> String {
+    arb_provider::probe::redact_url(url)
+}
+
+/// Primary HTTP endpoint plus ordered, de-duplicated failovers from config.
+pub(crate) fn rpc_pool(config: &arb_config::Config) -> ArbResult<Vec<String>> {
+    let primary = config.rpc_http_url.clone().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "rpc_http_url",
+            reason: "required: the engine needs an RPC endpoint".into(),
+        })
+    })?;
+    let mut urls = vec![primary];
+    for url in &config.rpc_http_fallback_urls {
+        if !urls.contains(url) {
+            urls.push(url.clone());
+        }
+    }
+    Ok(urls)
+}
+
+/// Ceiling for the single primary-endpoint probe at startup. Bounded so a dead
+/// endpoint cannot stall boot; the whole pool is checked on demand with
+/// `--probe-rpc`.
+pub(crate) const STARTUP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `RPC_PROBE_TIMEOUT_MS` (default 10s, clamped to 0.5-30s) bounds each
+/// `--probe-rpc` request; slow links need more than the startup budget.
+pub(crate) fn probe_timeout_from_env() -> Duration {
+    let ms = std::env::var("RPC_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(10_000)
+        .clamp(500, 30_000);
+    Duration::from_millis(ms)
+}
+
+/// Read-only check over the configured HTTP pool: confirms each endpoint
+/// answers `getEpochInfo` and reports the cluster clock it observed, so a
+/// stalled or stale node is visible before it is trusted for quotes. Failures
+/// are warnings, not fatal errors: the provider registry already fails over per
+/// fetch, and offline/simulate-only mode must remain usable.
+pub(crate) fn probe_rpc_endpoints(urls: &[String], timeout: Duration) {
+    for (index, url) in urls.iter().enumerate() {
+        let started = Instant::now();
+        match arb_provider::probe::RpcProbe::new(url.clone())
+            .with_timeout(timeout)
+            .epoch_info()
+        {
+            Ok(info) => info!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                slot = info.absolute_slot,
+                block_height = info.block_height,
+                epoch = info.epoch,
+                slot_index = info.slot_index,
+                slots_in_epoch = info.slots_in_epoch,
+                slots_remaining = info.slots_remaining(),
+                epoch_progress_bps = info.epoch_progress_bps(),
+                latency_ms = started.elapsed().as_millis() as u64,
+                "RPC endpoint healthy (getEpochInfo)"
+            ),
+            Err(error) => warn!(
+                provider = index + 1,
+                endpoint = %redacted_url(url),
+                latency_ms = started.elapsed().as_millis() as u64,
+                error = %error,
+                "RPC endpoint probe failed; continuing with the failover pool"
+            ),
+        }
+    }
+}
+
+pub(crate) fn new_rpc(url: &str) -> RpcClient {
+    RpcClient::new_with_commitment(url.to_string(), CommitmentConfig::confirmed())
+}
+
+#[cfg(test)]
+mod rpc_provider_tests {
+    use super::*;
+
+    #[test]
+    fn provider_ids_never_include_query_or_userinfo_credentials() {
+        for url in [
+            "https://rpc.example/path?api-key=secret",
+            "https://rpc.example?api-key=secret",
+            "https://user:password@rpc.example/path",
+        ] {
+            let id = rpc_provider_id(url);
+            assert_eq!(id.to_string(), "http:rpc.example");
+            assert!(!id.to_string().contains("secret"));
+            assert!(!id.to_string().contains("password"));
+        }
+    }
+}

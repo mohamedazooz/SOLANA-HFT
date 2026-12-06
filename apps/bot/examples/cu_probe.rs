@@ -1,6 +1,6 @@
 #![recursion_limit = "256"]
 
-#[path = "../src/scanner/scan_multi.rs"]
+#[path = "../src/scanner/scan_multi/mod.rs"]
 mod scanner;
 
 fn main() {
