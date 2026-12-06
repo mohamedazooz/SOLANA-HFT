@@ -5,7 +5,22 @@ all-features = true
 version = 2
 db-path = "~/.cargo/advisory-db"
 yanked = "warn"
-ignore = []
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 3.2.0 / 4.1.3 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2024-0344", reason = "curve25519-dalek 3.2.0 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2022-0093", reason = "ed25519-dalek 1.0.1 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21.12 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21.12 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101.7 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101.7 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101.7 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101.7 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.24.0 / 0.25.4 transitive via solana-sdk 2.3" },
+    { id = "RUSTSEC-2021-0145", reason = "atty 0.2.14 transitive unsound via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0186", reason = "memmap2 0.5.10 transitive unsound via solana-sdk 2.3" },
+    { id = "RUSTSEC-2026-0097", reason = "rand 0.7.3 transitive unsound via solana-sdk 2.3" },
+]
 
 [licenses]
 version = 2
