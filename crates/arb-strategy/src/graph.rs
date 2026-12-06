@@ -10,7 +10,7 @@
 use crate::{
     combined_provenance, convert_costs_conservative, derive_leg_direction,
     optimizer::{generate_candidates, SizingBounds},
-    ExternalCosts, LegDirection,
+    ArbLoop, ArbPlan, ExternalCosts, LegDirection,
 };
 use arb_errors::{ArbError, ArbResult, MathError};
 use arb_protocol_interface::{
@@ -455,6 +455,35 @@ pub struct RouteRankingScore {
 }
 
 impl MultiHopArbPlan {
+    /// 2-pool projection of this multi-hop plan for the V1-only executor
+    /// surface (`Executor::execute` admission, observability, pending
+    /// tracking). `pool_a`/`leg_a` are the first hop and `pool_b`/`leg_b` the
+    /// closing hop; all totals are the exact multi-hop values, so every risk
+    /// check on the shim is conservative and consistent with the real route.
+    pub fn execution_shim(&self) -> ArbPlan {
+        let hop_count = self.route.hops.len();
+        ArbPlan {
+            loop_def: ArbLoop {
+                flash_reserve: self.route.flash_reserve,
+                loan_mint: self.route.loan_mint,
+                pool_a: self.route.hops[0].pool,
+                pool_b: self.route.hops[hop_count - 1].pool,
+            },
+            loan_amount: self.loan_amount,
+            flash_terms: self.flash_terms.clone(),
+            leg_a: self.legs[0].clone(),
+            leg_b: self.legs[hop_count - 1].clone(),
+            leg_a_direction: self.route.hops[0].direction,
+            leg_b_direction: self.route.hops[hop_count - 1].direction,
+            total_repayment: self.total_repayment,
+            cost_lamports: self.cost_lamports,
+            gross_profit_raw: self.gross_profit_raw,
+            net_profit_raw: self.net_profit_raw,
+            fee_ledger: self.fee_ledger.clone(),
+            provenance: self.provenance.clone(),
+        }
+    }
+
     pub fn ranking_score(&self) -> RouteRankingScore {
         RouteRankingScore {
             net_profit_raw: self.net_profit_raw,
@@ -969,5 +998,94 @@ mod tests {
         };
         let err = evaluate_multi_hop_route(&route, &flash, &dex, &view, 1_000, &costs).unwrap_err();
         assert!(err.to_string().contains("repeated"), "{err}");
+    }
+
+    #[test]
+    fn execution_shim_projects_first_and_last_hops_with_exact_totals() {
+        let loan_mint = Pubkey::new_unique();
+        let flash_reserve = Pubkey::new_unique();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let pool_c = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let provenance = QuoteProvenance {
+            slot: Slot(7),
+            provider: ProviderId::new("unit-test"),
+            account_digests: Vec::new(),
+            computed_at_ns: UnixTimestampNs(1),
+        };
+        let leg = |amount_out: u64| ProtocolQuote {
+            amount_out,
+            consumed_input: 100,
+            fee: 0,
+            protocol_fee: 0,
+            creator_fee: 0,
+            fee_mint: Pubkey::default(),
+            creator_fee_mint: Pubkey::default(),
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: provenance.clone(),
+        };
+        let hop = |pool: Pubkey, input_mint: Pubkey, output_mint: Pubkey| RouteHop {
+            pool,
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint,
+                output_mint,
+            },
+        };
+        let plan = MultiHopArbPlan {
+            route: MultiHopRoute {
+                flash_reserve,
+                loan_mint,
+                hops: vec![
+                    hop(pool_a, loan_mint, mint_b),
+                    hop(pool_b, mint_b, mint_c),
+                    hop(pool_c, mint_c, loan_mint),
+                ],
+            },
+            loan_amount: 1_000,
+            flash_terms: arb_protocol_interface::FlashLoanTerms {
+                principal: 1_000,
+                repay_amount: 1_001,
+                origination_fee: 1,
+                mint: loan_mint,
+                required_accounts: Vec::new(),
+                provenance: provenance.clone(),
+            },
+            legs: vec![leg(990), leg(1_020), leg(1_050)],
+            total_repayment: 1_001,
+            cost_lamports: 50,
+            gross_profit_raw: 49,
+            net_profit_raw: 20,
+            max_price_impact_bps: Some(12),
+            total_required_accounts: 24,
+            fee_ledger: FeeLedger::new(),
+            provenance,
+        };
+
+        let shim = plan.execution_shim();
+        assert_eq!(shim.loop_def.flash_reserve, flash_reserve);
+        assert_eq!(shim.loop_def.loan_mint, loan_mint);
+        assert_eq!(shim.loop_def.pool_a, pool_a);
+        assert_eq!(shim.loop_def.pool_b, pool_c);
+        assert_eq!(shim.leg_a.amount_out, 990);
+        assert_eq!(shim.leg_b.amount_out, 1_050);
+        assert_eq!(shim.leg_a_direction.input_mint, loan_mint);
+        assert_eq!(shim.leg_b_direction.output_mint, loan_mint);
+        assert_eq!(shim.loan_amount, 1_000);
+        assert_eq!(shim.total_repayment, 1_001);
+        assert_eq!(shim.cost_lamports, 50);
+        assert_eq!(shim.gross_profit_raw, 49);
+        assert_eq!(shim.net_profit_raw, 20);
     }
 }
