@@ -850,12 +850,12 @@ mod tests {
         array_keys: Vec<Pubkey>,
     }
 
-    fn bmp1024(bits: &[usize]) -> crate::clmm_math::Bitmap1024 {
+    fn bmp1024(bits: &[usize]) -> crate::clmm_math::bitmap::Bitmap1024 {
         let mut limbs = [0u64; 16];
         for &b in bits {
             limbs[b / 64] |= 1u64 << (b % 64);
         }
-        crate::clmm_math::Bitmap1024::from_limbs(limbs)
+        crate::clmm_math::bitmap::Bitmap1024::from_limbs(limbs)
     }
 
     fn bitmap_extension_data(pool: &Pubkey, positive: &[usize], negative: &[usize]) -> Vec<u8> {
@@ -889,7 +889,7 @@ mod tests {
         sqrt_price: u128,
         tick_current: i32,
         liquidity: u128,
-        bitmap: crate::clmm_math::Bitmap1024,
+        bitmap: crate::clmm_math::bitmap::Bitmap1024,
         status: u8,
         fee_on: u8,
         open_time: u64,
@@ -1546,7 +1546,7 @@ mod tests {
             .decode_bitmap_extension(&pool, &snapshot)
             .expect("real Devnet Extension must decode");
         assert_eq!(decoded.pool_id, pool);
-        let empty_bitmap = crate::clmm_math::Bitmap512::from_limbs([0; 8]);
+        let empty_bitmap = crate::clmm_math::bitmap::Bitmap512::from_limbs([0; 8]);
         assert!(decoded
             .positive
             .iter()
