@@ -47,3 +47,6 @@ solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+bytemuck = { workspace = true }

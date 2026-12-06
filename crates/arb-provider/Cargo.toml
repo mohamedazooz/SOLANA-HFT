@@ -12,9 +12,3 @@ solana-pubkey = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
-
-solana-client = { version = "2.1", optional = true }
-solana-sdk = { version = "2.1", optional = true }
-
-[features]
-live = ["dep:solana-client", "dep:solana-sdk"]

@@ -524,8 +524,8 @@ fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.origins
             .insert("signer_max_tx_value_lamports", ConfigOrigin::Env);
     }
-    if let Ok(v) = std::env::var("ENABLE_LIVE_SUBMIT") {
-        cfg.enable_live_submit = v == "true";
+    if let Some(enabled) = env_bool("ENABLE_LIVE_SUBMIT", "ENABLE_LIVE_SUBMIT")? {
+        cfg.enable_live_submit = enabled;
         cfg.origins.insert("enable_live_submit", ConfigOrigin::Env);
     }
     if let Ok(v) = std::env::var("KEYPAIR_PATH") {
@@ -558,8 +558,8 @@ fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.origins
             .insert("jito.block_engine_fallback_urls", ConfigOrigin::Env);
     }
-    if let Ok(v) = std::env::var("JITO_BUNDLE_ENABLED") {
-        cfg.jito.bundle_enabled = v == "true";
+    if let Some(enabled) = env_bool("JITO_BUNDLE_ENABLED", "JITO_BUNDLE_ENABLED")? {
+        cfg.jito.bundle_enabled = enabled;
         cfg.origins.insert("jito.bundle_enabled", ConfigOrigin::Env);
     }
     if let Ok(v) = std::env::var("JITO_DBI_URL") {

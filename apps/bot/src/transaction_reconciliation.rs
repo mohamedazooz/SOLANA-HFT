@@ -108,10 +108,23 @@ pub fn reconcile_finalized_transaction(
         .get("accountKeys")
         .and_then(Value::as_array)
         .ok_or_else(|| err("message accountKeys missing"))?;
-    let key_strings: Vec<&str> = keys
+    let mut key_strings: Vec<&str> = keys
         .iter()
         .map(|v| account_key(v).ok_or_else(|| err("invalid account key")))
         .collect::<Result<_, _>>()?;
+    if let Some(loaded) = meta.get("loadedAddresses").and_then(Value::as_object) {
+        for bucket in ["writable", "readonly"] {
+            if let Some(arr) = loaded.get(bucket).and_then(Value::as_array) {
+                for entry in arr {
+                    key_strings.push(
+                        entry
+                            .as_str()
+                            .ok_or_else(|| err("invalid loadedAddresses entry"))?,
+                    );
+                }
+            }
+        }
+    }
     let wallet_index = key_strings
         .iter()
         .position(|k| *k == wallet)
@@ -127,7 +140,7 @@ pub fn reconcile_finalized_transaction(
         .get("postBalances")
         .and_then(Value::as_array)
         .ok_or_else(|| err("postBalances missing"))?;
-    if pre_balances.len() != keys.len() || post_balances.len() != keys.len() {
+    if pre_balances.len() != key_strings.len() || post_balances.len() != key_strings.len() {
         return Err(
             "pre/post lamport balance arrays do not match transaction account-key count".into(),
         );
@@ -482,5 +495,51 @@ mod tests {
     fn refuses_unexplained_wallet_movement() {
         let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":5,"preBalances":[100,0],"postBalances":[90,10],"preTokenBalances":[],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
         assert!(reconcile_finalized_transaction(&tx, "s", "w", "a", "m", (1, 1), &[]).is_err());
+    }
+
+    #[test]
+    fn reconciles_v0_transaction_with_loaded_addresses() {
+        let sig = "sig-v0";
+        let tx = json!({
+            "slot": 77,
+            "blockTime": 1_700_000_000u64,
+            "meta": {
+                "err": null,
+                "fee": 5_000,
+                "preBalances": [100_000, 2_000_000, 0],
+                "postBalances": [95_000, 2_000_000, 0],
+                "loadedAddresses": {
+                    "writable": ["loan-ata"],
+                    "readonly": ["pool-readonly"]
+                },
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "mint-a",
+                    "owner": "wallet",
+                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "uiTokenAmount": {"amount": "1000", "decimals": 6}
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "mint-a",
+                    "owner": "wallet",
+                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "uiTokenAmount": {"amount": "12000", "decimals": 6}
+                }],
+                "innerInstructions": []
+            },
+            "transaction": {
+                "signatures": [sig],
+                "message": {
+                    "accountKeys": ["wallet"],
+                    "instructions": []
+                }
+            }
+        });
+        let rec =
+            reconcile_finalized_transaction(&tx, sig, "wallet", "loan-ata", "mint-a", (1, 1), &[])
+                .expect("v0 loadedAddresses reconciliation");
+        assert_eq!(rec.loan_token_delta_raw, 11_000);
+        assert_eq!(rec.realized_pnl_lamports, 6_000);
     }
 }

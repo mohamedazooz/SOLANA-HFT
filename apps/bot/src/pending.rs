@@ -34,10 +34,26 @@ impl Bot {
         let signature = match &report.outcome {
             ExecutionOutcome::Submitted { signature, .. } => {
                 Metrics::inc(&self.metrics.submissions);
+                self.pending_exposures.insert(
+                    signature.clone(),
+                    (
+                        report.loop_def.pool_a,
+                        report.loop_def.pool_b,
+                        report.loan_amount,
+                    ),
+                );
                 signature.clone()
             }
             ExecutionOutcome::BundleSubmitted { signature, .. } => {
                 Metrics::inc(&self.metrics.bundles);
+                self.pending_exposures.insert(
+                    signature.clone(),
+                    (
+                        report.loop_def.pool_a,
+                        report.loop_def.pool_b,
+                        report.loan_amount,
+                    ),
+                );
                 signature.clone()
             }
             ExecutionOutcome::SimulatedOnly { .. } => return Ok(()),
@@ -256,31 +272,18 @@ impl Bot {
         let actual_tip = reconciled.tip_lamports as i64;
         let actual_rent = reconciled.ata_rent_delta_lamports as i64;
 
-        // Expected components (from pending submission)
-        let expected_priority_fee =
-            (pending.fee_lamports as i64).saturating_sub(pending.expected_tip_lamports as i64);
+        // Expected components (from pending submission: cost_lamports includes
+        // base signature fee + priority fee + tip, whereas meta.fee is base signature fee + priority fee).
+        let expected_meta_fee = pending
+            .cost_lamports
+            .saturating_sub(pending.expected_tip_lamports) as i64;
         let expected_tip = pending.expected_tip_lamports as i64;
-        let expected_rent = 0i64; // existing ATAs have no rent; new ATA rent is tracked via atata_rent delta
+        let expected_rent = 0i64; // existing ATAs have no rent; new ATA rent is tracked via ata_rent delta
 
         // Calculate deviations (i64)
-        let fee_deviation = actual_fee.saturating_sub(expected_priority_fee);
+        let fee_deviation = actual_fee.saturating_sub(expected_meta_fee);
         let tip_deviation = actual_tip.saturating_sub(expected_tip);
         let rent_deviation = actual_rent.saturating_sub(expected_rent);
-
-        // Update per-component deviation metrics
-        Metrics::set_i64(&self.metrics.deviation_fee_lamports, fee_deviation);
-        Metrics::set_i64(&self.metrics.deviation_tip_lamports, tip_deviation);
-        Metrics::set_i64(&self.metrics.deviation_rent_lamports, rent_deviation);
-
-        self.metrics
-            .deviation_fee_cumulative_lamports
-            .fetch_add(fee_deviation, Ordering::Relaxed);
-        self.metrics
-            .deviation_tip_cumulative_lamports
-            .fetch_add(tip_deviation, Ordering::Relaxed);
-        self.metrics
-            .deviation_rent_cumulative_lamports
-            .fetch_add(rent_deviation, Ordering::Relaxed);
 
         if reconciled.block_time_ms > now_ms().saturating_add(60_000) {
             return Err("finalized transaction blockTime is unexpectedly in the future".into());
@@ -351,11 +354,29 @@ impl Bot {
         if inserted {
             self.risk_ledger
                 .record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports);
+            Metrics::set_i64(&self.metrics.deviation_fee_lamports, fee_deviation);
+            Metrics::set_i64(&self.metrics.deviation_tip_lamports, tip_deviation);
+            Metrics::set_i64(&self.metrics.deviation_rent_lamports, rent_deviation);
+            self.metrics
+                .deviation_fee_cumulative_lamports
+                .fetch_add(fee_deviation, Ordering::Relaxed);
+            self.metrics
+                .deviation_tip_cumulative_lamports
+                .fetch_add(tip_deviation, Ordering::Relaxed);
+            self.metrics
+                .deviation_rent_cumulative_lamports
+                .fetch_add(rent_deviation, Ordering::Relaxed);
             Metrics::inc(&self.metrics.deviation_count);
             Metrics::set_i64(&self.metrics.deviation_last_lamports, deviation_lamports);
             self.metrics
                 .deviation_cumulative_lamports
                 .fetch_add(deviation_lamports, Ordering::Relaxed);
+        }
+        if let Some((pool_a, pool_b, loan_amount)) = self.pending_exposures.remove(signature) {
+            if let Some(exposure) = &self.engine.pool_exposure {
+                exposure.release(&pool_a, loan_amount);
+                exposure.release(&pool_b, loan_amount);
+            }
         }
         self.submission_journal
             .lock()

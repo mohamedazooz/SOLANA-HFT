@@ -81,6 +81,19 @@ pub trait SubmissionIntentSink: Send + Sync {
     fn after_bundle_dispatch(&self, signature: &str, bundle_id: &str) -> ArbResult<()>;
 }
 
+/// Maximum number of transactions Jito accepts atomically inside one bundle.
+pub const MAX_JITO_BUNDLE_TXS: usize = 5;
+
+/// Decoded bundle status entry from Jito `getBundleStatuses` / `getInflightBundleStatuses`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitoBundleStatus {
+    pub bundle_id: String,
+    pub confirmation_status: Option<String>,
+    pub slot: Option<u64>,
+    pub err: Option<serde_json::Value>,
+    pub transactions: Vec<String>,
+}
+
 /// Transport-level Jito bundle dispatch. Receives the already-signed base64
 /// v1 envelope and submits it as a single-transaction bundle; the returned
 /// string is the bundle id (`received` does not imply `landed`; status must
@@ -179,12 +192,17 @@ impl JitoBundleDispatcher {
         self
     }
 
-    fn send_bundle(&self, url: &str, tx_b64: &str, auth_uuid: Option<&str>) -> ArbResult<String> {
+    fn send_bundle(
+        &self,
+        url: &str,
+        txs_b64: &[&str],
+        auth_uuid: Option<&str>,
+    ) -> ArbResult<String> {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "sendBundle",
-            "params": [[tx_b64], {"encoding": "base64"}],
+            "params": [txs_b64, {"encoding": "base64"}],
         });
         let mut request = self
             .agent
@@ -221,22 +239,78 @@ impl JitoBundleDispatcher {
                 ArbError::Executor("Jito sendBundle response missing bundle ID".to_string())
             })
     }
-}
 
-impl BundleDispatcher for JitoBundleDispatcher {
-    fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
-        let wire = BASE64.decode(tx_b64).map_err(|e| {
-            ArbError::Executor(format!("signed transaction is not valid base64: {e}"))
+    fn post_jito_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        auth_uuid: Option<&str>,
+        method: &str,
+    ) -> ArbResult<serde_json::Value> {
+        let mut request = self
+            .agent
+            .post(url)
+            .header("content-type", "application/json");
+        if let Some(uuid) = auth_uuid {
+            request = request.header("x-jito-auth", uuid);
+        }
+        let response = request.send_json(body).map_err(|e| {
+            ArbError::Executor(format!(
+                "Jito {method} transport error: {}",
+                redacted_transport_error(url, e)
+            ))
         })?;
-        match classify_bundle_wire(&wire)? {
+        if !response.status().is_success() {
+            return Err(ArbError::Executor(format!(
+                "Jito {method} HTTP status {}",
+                response.status()
+            )));
+        }
+        let parsed: serde_json::Value = response
+            .into_body()
+            .read_json()
+            .map_err(|e| ArbError::Executor(format!("Jito {method} response decode error: {e}")))?;
+        if let Some(err) = parsed.get("error") {
+            return Err(ArbError::Executor(format!(
+                "Jito {method} RPC error: {err}"
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// Dispatch a multi-transaction bundle (`1..=5` transactions), enforcing
+    /// Jito's 5-tx atomicity limit and version/size packet caps before I/O.
+    pub fn dispatch_bundle(&self, txs_b64: &[&str]) -> ArbResult<String> {
+        if txs_b64.is_empty() {
+            return Err(ArbError::Executor(
+                "Jito bundle must contain at least 1 transaction".into(),
+            ));
+        }
+        if txs_b64.len() > MAX_JITO_BUNDLE_TXS {
+            return Err(ArbError::Executor(format!(
+                "Jito bundle has {} transactions exceeding max {MAX_JITO_BUNDLE_TXS}",
+                txs_b64.len()
+            )));
+        }
+        let mut route = JitoBundleRoute::BlockEngine;
+        let mut max_len = 0usize;
+        for tx_b64 in txs_b64 {
+            let wire = BASE64.decode(tx_b64).map_err(|e| {
+                ArbError::Executor(format!("signed transaction is not valid base64: {e}"))
+            })?;
+            max_len = max_len.max(wire.len());
+            if classify_bundle_wire(&wire)? == JitoBundleRoute::BamDbi {
+                route = JitoBundleRoute::BamDbi;
+            }
+        }
+        match route {
             JitoBundleRoute::BlockEngine => {
-                // Try primary Block Engine, then regional fallbacks on error.
-                let mut last_err = self.send_bundle(&self.block_engine_url, tx_b64, None);
+                let mut last_err = self.send_bundle(&self.block_engine_url, txs_b64, None);
                 if last_err.is_ok() {
                     return last_err;
                 }
                 for fallback in &self.fallback_block_engine_urls {
-                    match self.send_bundle(fallback, tx_b64, None) {
+                    match self.send_bundle(fallback, txs_b64, None) {
                         Ok(id) => return Ok(id),
                         Err(err) => last_err = Err(err),
                     }
@@ -245,12 +319,129 @@ impl BundleDispatcher for JitoBundleDispatcher {
             }
             JitoBundleRoute::BamDbi => {
                 let dbi = self.dbi.as_ref().ok_or_else(|| ArbError::Executor(format!(
-                    "{}-byte v1 transaction requires BAM DBI; configure JITO_DBI_URL and JITO_DBI_UUID. The Block Engine small-packet route remains limited to 1232 bytes",
-                    wire.len()
+                    "{max_len}-byte v1 transaction requires BAM DBI; configure JITO_DBI_URL and JITO_DBI_UUID. The Block Engine small-packet route remains limited to 1232 bytes"
                 )))?;
-                self.send_bundle(&dbi.url, tx_b64, Some(&dbi.auth_uuid))
+                self.send_bundle(&dbi.url, txs_b64, Some(&dbi.auth_uuid))
             }
         }
+    }
+
+    /// Query `getTipAccounts` from the configured Block Engine URL (with fallbacks).
+    pub fn get_tip_accounts(&self) -> ArbResult<Vec<solana_pubkey::Pubkey>> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTipAccounts",
+            "params": []
+        });
+        let mut urls = vec![self.block_engine_url.as_str()];
+        urls.extend(self.fallback_block_engine_urls.iter().map(String::as_str));
+        let mut last_err = None;
+        for url in urls {
+            match self.post_jito_json(url, &body, None, "getTipAccounts") {
+                Ok(val) => {
+                    let arr = val
+                        .get("result")
+                        .and_then(|r| r.as_array())
+                        .ok_or_else(|| {
+                            ArbError::Executor("Jito getTipAccounts missing result array".into())
+                        })?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            ArbError::Executor("Jito getTipAccounts non-string entry".into())
+                        })?;
+                        let pk: solana_pubkey::Pubkey = s.parse().map_err(|e| {
+                            ArbError::Executor(format!(
+                                "Jito getTipAccounts invalid pubkey {s}: {e}"
+                            ))
+                        })?;
+                        out.push(pk);
+                    }
+                    return Ok(out);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| ArbError::Executor("no Jito endpoints configured".into())))
+    }
+
+    /// Query `getBundleStatuses` for landed/finalized status tracking.
+    pub fn get_bundle_statuses(&self, bundle_ids: &[&str]) -> ArbResult<Vec<JitoBundleStatus>> {
+        self.query_bundle_statuses("getBundleStatuses", bundle_ids)
+    }
+
+    /// Query `getInflightBundleStatuses` for recent/in-flight bundle tracking.
+    pub fn get_inflight_bundle_statuses(
+        &self,
+        bundle_ids: &[&str],
+    ) -> ArbResult<Vec<JitoBundleStatus>> {
+        self.query_bundle_statuses("getInflightBundleStatuses", bundle_ids)
+    }
+
+    fn query_bundle_statuses(
+        &self,
+        method: &str,
+        bundle_ids: &[&str],
+    ) -> ArbResult<Vec<JitoBundleStatus>> {
+        if bundle_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": [bundle_ids]
+        });
+        let val = self.post_jito_json(&self.block_engine_url, &body, None, method)?;
+        let entries = val
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                ArbError::Executor(format!("Jito {method} missing result.value array"))
+            })?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let bundle_id = entry
+                .get("bundle_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let confirmation_status = entry
+                .get("confirmation_status")
+                .or_else(|| entry.get("status"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned);
+            let slot = entry
+                .get("slot")
+                .or_else(|| entry.get("landed_slot"))
+                .and_then(|v| v.as_u64());
+            let err = entry.get("err").filter(|v| !v.is_null()).cloned();
+            let transactions = entry
+                .get("transactions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(JitoBundleStatus {
+                bundle_id,
+                confirmation_status,
+                slot,
+                err,
+                transactions,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl BundleDispatcher for JitoBundleDispatcher {
+    fn dispatch(&self, tx_b64: &str) -> ArbResult<String> {
+        self.dispatch_bundle(&[tx_b64])
     }
 }
 
@@ -1238,5 +1429,80 @@ mod tests {
                 },
             )]),
         )
+    }
+
+    #[test]
+    fn jito_bundle_rejects_empty_and_over_five_txs_and_parses_tip_and_statuses() {
+        let dispatcher = JitoBundleDispatcher::new("http://127.0.0.1:9".into());
+        assert!(dispatcher.dispatch_bundle(&[]).is_err());
+        let tx_b64 = BASE64.encode(vec![0x81u8; 200]);
+        let six = vec![tx_b64.as_str(); 6];
+        let err = dispatcher.dispatch_bundle(&six).unwrap_err();
+        assert!(err.to_string().contains("exceeding max 5"), "{err}");
+
+        let tip_key = solana_pubkey::Pubkey::new_unique();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                while request.len() < body_start + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let body = match idx {
+                    0 => json!({"jsonrpc":"2.0","id":1,"result":[tip_key.to_string()]}).to_string(),
+                    1 => json!({"jsonrpc":"2.0","id":1,"result":"bundle-5-ok"}).to_string(),
+                    _ => json!({"jsonrpc":"2.0","id":1,"result":{"value":[{"bundle_id":"bundle-5-ok","confirmation_status":"finalized","slot":42,"err":null,"transactions":["sig1"]}]}}).to_string(),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let live = JitoBundleDispatcher::new(format!("http://{addr}"));
+        let tips = live.get_tip_accounts().expect("tip accounts");
+        assert_eq!(tips, vec![tip_key]);
+
+        let two = vec![tx_b64.as_str(); 2];
+        let id = live.dispatch_bundle(&two).expect("2-tx bundle");
+        assert_eq!(id, "bundle-5-ok");
+
+        let statuses = live
+            .get_bundle_statuses(&["bundle-5-ok"])
+            .expect("statuses");
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(
+            statuses[0].confirmation_status.as_deref(),
+            Some("finalized")
+        );
+        assert_eq!(statuses[0].slot, Some(42));
+        handle.join().unwrap();
     }
 }
