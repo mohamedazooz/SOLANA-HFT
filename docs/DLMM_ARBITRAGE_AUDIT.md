@@ -1,7 +1,7 @@
 # DLMM Arbitrage Pipeline Audit (`SOLANA-HFT`)
 
-**Audit Date:** 2026-12-06  
-**Branch Base:** `origin/main` (`c9853fd`)  
+**Audit Date:** 2026-12-06
+**Branch Base:** `origin/main` (`c9853fd`)
 **Scope:** End-to-end audit of `SOLANA-HFT` (16 workspace crates + `apps/bot` + `.github/workflows/`) prior to P0–P3 implementation on `feat/dlmm-multipool-flashloan-execution`.
 
 ---

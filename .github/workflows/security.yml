@@ -50,6 +50,9 @@ jobs:
   dependency-review:
     name: Dependency Review
     if: github.event_name == 'pull_request'
+    # Requires GitHub repository Dependency Graph to be enabled in repo settings;
+    # keep non-blocking while cargo-audit and cargo-deny remain mandatory gates.
+    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

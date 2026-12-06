@@ -22,7 +22,7 @@ jobs:
           fetch-depth: 0
       - name: Reject .env, keypairs, and untracked sensitive artifacts
         run: |
-          if git ls-files | grep -E '(^\.env($|\.)|secrets/|keypair\.json$|data/.*\.json$|logs/)'; then
+          if git ls-files | grep -Ev '^\.env\.example$' | grep -E '(^\.env($|\.)|secrets/|keypair\.json$|data/.*\.json$|logs/)'; then
             echo "ERROR: Sensitive or runtime artifact tracked in git!"
             exit 1
           fi
