@@ -58,7 +58,6 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "SIGNER_KEYPAIR_JSON",
     "SIGNER_ALLOWED_PROGRAMS",
     "SIGNER_MAX_TX_VALUE_LAMPORTS",
-    "ALLOW_FILE_KEYPAIR_MAINNET",
     "ENABLE_LIVE_SUBMIT",
     "KEYPAIR_PATH",
     "WALLET_PUBKEY",
@@ -505,11 +504,6 @@ fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
             cfg.signer_keypair_env = Some(v.trim().to_string());
             cfg.origins.insert("signer_keypair_env", ConfigOrigin::Env);
         }
-    }
-    if let Some(v) = env_bool("ALLOW_FILE_KEYPAIR_MAINNET", "ALLOW_FILE_KEYPAIR_MAINNET")? {
-        cfg.allow_file_keypair_mainnet = v;
-        cfg.origins
-            .insert("allow_file_keypair_mainnet", ConfigOrigin::Env);
     }
     if let Some(pks) = env_pubkeys_csv("SIGNER_ALLOWED_PROGRAMS", "SIGNER_ALLOWED_PROGRAMS")? {
         cfg.signer_allowed_programs = pks;

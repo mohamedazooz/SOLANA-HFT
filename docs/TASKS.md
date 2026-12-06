@@ -6,8 +6,9 @@
 
 ## Phase 0 — Security & Halt (gate: S1/S2/S4 closed)
 - [x] T0.1 (S1) Delete `.github/workflows/antigravity-agent.yml`; remove `curl|bash`, repo-write token, OAuth secret. → **verified** (staged deletion present).
-- [ ] T0.2 (S1b) Rotate any exposed secret; log rotation; confirm old secret invalid.
-- [ ] T0.3 (S2/S4/OD-5) Remove `load_keypair(path)` from prod path; add KMS/secret-manager signer fetch.
+- [ ] T0.2 (S1b) Rotate any exposed secret; log rotation; confirm old secret invalid. → **user action required** (rotation happens outside the repo; gitleaks CI is green).
+- [ ] T0.3 (S2/S4/OD-5) Remove `load_keypair(path)` from prod path; add KMS/secret-manager signer fetch. → **partially done**: disk-file keypair is now rejected outright in mainnet-beta production (the `ALLOW_FILE_KEYPAIR_MAINNET` escape hatch removed; `file` backend survives only for devnet/local). External KMS/HSM signer backend still open — provider choice is an OD decision (T6.1).
+- [ ] T0.10 (S2, depends on T6.1/OD) Add external signer backend (KMS/secret-manager or HSM) behind `SIGNER_BACKEND=kms` with provider selection documented in an ADR.
 - [x] T0.4 (S3/S6) Ensure CI runs `gitleaks` + `cargo audit` + `cargo deny` (already partly present — verify green). → **verified** (rust.yml has all three jobs).
 - [x] T0.5 (S5) Add test: live submit rejected unless mode∈{canary,production} ∧ ENABLE_LIVE_SUBMIT ∧ signer ∧ no kill switch. → **verified implemented** (`ExecutionPolicy::decide`, `validate.rs`, tests present).
 - [x] T0.6 (F1–F5) Make caps explicit (`UNLIMITED`|value); validation rejects ambiguous `0`; add per-cap meaning test. → **verified implemented** (`UNLIMITED_CAP`, validate reject).

@@ -63,11 +63,10 @@ pub(crate) fn validate_config(cfg: &Config) -> ArbResult<()> {
         if cfg.cluster == Cluster::MainnetBeta
             && cfg.app_mode == AppMode::Production
             && cfg.signer_backend == SignerBackend::FileKeypair
-            && !cfg.allow_file_keypair_mainnet
         {
             return Err(ConfigError::InvalidValue {
                 field: "signer_backend",
-                reason: "disk file keypair is forbidden in mainnet-beta production (use SIGNER_BACKEND=env or set ALLOW_FILE_KEYPAIR_MAINNET=true)".to_string(),
+                reason: "disk file keypair is forbidden in mainnet-beta production (use SIGNER_BACKEND=env)".to_string(),
             }
             .into());
         }

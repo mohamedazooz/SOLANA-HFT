@@ -583,7 +583,6 @@ pub struct Config {
     pub ws_fallback_urls: Vec<String>,
     pub signer_backend: SignerBackend,
     pub signer_keypair_env: Option<String>,
-    pub allow_file_keypair_mainnet: bool,
     #[serde(with = "pubkey_vec_serde")]
     pub signer_allowed_programs: Vec<Pubkey>,
     pub signer_max_tx_value_lamports: u64,
@@ -618,7 +617,6 @@ impl Default for Config {
             ws_fallback_urls: Vec::new(),
             signer_backend: SignerBackend::Disabled,
             signer_keypair_env: Some("SIGNER_KEYPAIR_JSON".to_string()),
-            allow_file_keypair_mainnet: false,
             signer_allowed_programs: Vec::new(),
             signer_max_tx_value_lamports: 1_000_000_000,
             enable_live_submit: false,
