@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-06 (CI supply-chain audit)
+- **CI**: Added `checks: write` permission to the `supply-chain-audit` job in `.github/workflows/rust.yml` — `rustsec/audit-check` was failing with `Resource not accessible by integration` when creating its check run.
+- **Supply-chain**: 12 `cargo-audit` vulnerabilities are all in transitive dependencies of `solana-sdk`/`solana-client` 2.3 (curve25519-dalek 3.2.0/4.1.3, ed25519-dalek 1.0.1, rustls 0.21.12, rustls-webpki 0.101.7, webpki-roots 0.24/0.25). `cargo update` to the latest 2.3.x confirmed no patched version exists within semver. Added documented, task-linked ignores in `.cargo/audit.toml` + `deny.toml` (rationale: AVX-512 backend not enabled, workspace's own clients already on patched versions) and tracked the real fix as **T0.9** — migration to the versioned solana split crates — in `docs/TASKS.md`.
+
 ### Added & Verified — 2026-12-06 (Institutional hardening + Devnet end-to-end proof)
 - **Security & CI**: Removed `.github/workflows/antigravity-agent.yml`; hardened `.github/workflows/rust.yml` and `devnet-smoke.yml` (`contents: read`, `gitleaks`, `cargo-audit`, `cargo-deny`); added `deny.toml`, `.gitleaks.toml`, `.pre-commit-config.yaml`, `/secrets/` + `*_keypair.json` in `.gitignore`, `SignerPolicy`, `EnvKeypair`, and `KILL_SWITCH_FILE` / CLI kill-switch commands.
 - **Config & Endpoint Isolation**: Completed strict env governance (`CONFIG_DUMP`, `CONFIG_STRICT`, `CONFIG_PROFILE`, `UNLIMITED_CAP`) in `crates/arb-config/src/{env.rs,validate.rs}`; isolated `Cluster::Devnet` endpoints (`DEVNET_RPC_HTTP_URL`, `DEVNET_WS_URL`, `SOLANA_DEVNET_RPC_URL`, `SHYFT_DEVNET_RPC_URL`) from mainnet env vars; updated `.env.example` completely.

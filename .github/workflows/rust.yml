@@ -51,6 +51,9 @@ jobs:
   supply-chain-audit:
     name: Dependency Audit & Policy (cargo-audit, cargo-deny)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -58,6 +61,7 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: ${{ github.workspace }}
       - name: Run cargo-deny
         uses: EmbarkStudios/cargo-deny-action@v2
         with:

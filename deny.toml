@@ -5,7 +5,22 @@ all-features = true
 version = 2
 db-path = "~/.cargo/advisory-db"
 yanked = "warn"
-ignore = []
+ignore = [
+    # All entries below are vulnerabilities in TRANSITIVE dependencies of
+    # `solana-sdk`/`solana-client` 2.3 (locked) with no patch reachable within
+    # the same semver range. They mirror `.cargo/audit.toml`; the fix is the
+    # solana 3.x/4.x split-crate migration tracked as T0.9 in `docs/TASKS.md`.
+    { id = "RUSTSEC-2022-0093", reason = "ed25519-dalek 1.0.1 transitive of solana-sdk 2.3; patched >=2; removed by T0.9" },
+    { id = "RUSTSEC-2024-0344", reason = "curve25519-dalek 3.2.0 transitive of solana-sdk 2.3; patched >=4.1.3; removed by T0.9" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 3.2.0/4.1.3 transitive of solana-sdk 2.3; AVX-512 backend not enabled; patched >=5.1.0; removed by T0.9" },
+    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21.12 transitive of solana-client 2.3; patched >=0.23.46; own client uses rustls 0.23.46; removed by T0.9" },
+    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21.12 transitive of solana-client 2.3; patched >=0.23.46; removed by T0.9" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101.7 transitive of solana-client 2.3; patched >=0.103.12; removed by T0.9" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101.7 transitive of solana-client 2.3; patched >=0.103.12; removed by T0.9" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101.7 transitive of solana-client 2.3; patched >=0.103.13; removed by T0.9" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101.7 transitive of solana-client 2.3; patched >=0.103.16; removed by T0.9" },
+    { id = "RUSTSEC-2026-0381", reason = "webpki-roots 0.24/0.25 transitive of solana-client 2.3; patched >=1.0.10 (workspace uses 1.0.12); removed by T0.9" },
+]
 
 [licenses]
 version = 2

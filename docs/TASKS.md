@@ -13,6 +13,7 @@
 - [x] T0.6 (F1–F5) Make caps explicit (`UNLIMITED`|value); validation rejects ambiguous `0`; add per-cap meaning test. → **verified implemented** (`UNLIMITED_CAP`, validate reject).
 - [x] T0.7 (D4/C4) Change `max_slot_skew` default from `0` to 2–4; update `.env.example`. → **verified** (defaults now 2 / staleness 4).
 - [ ] T0.8 Sync `.env.example`, `docs/security/`, `docs/runbooks/`, CHANGELOG.
+- [ ] T0.9 (Supply-chain) Migrate off legacy `solana-sdk`/`solana-client` 2.3 onto versioned split crates (`solana-keypair`/`solana-message`/`solana-transaction` 3.x/4.x) to close the 10 RUSTSEC ignores in `.cargo/audit.toml` + `deny.toml` (curve25519-dalek 3.x/4.1.3, ed25519-dalek 1.0.1, rustls 0.21.12, rustls-webpki 0.101.7, webpki-roots 0.24/0.25 — no patches within semver). `cargo update` to latest 2.3.x verified no fix exists. CI job also needs `checks: write` for `rustsec/audit-check`.
 
 ## Phase 1 — Accounting (gate: 100% zero-residual; history immutable)
 - [x] T1.1 (A1) Base fee = `num_signatures × 5000`; test 2-sig ⇒ 10000, +ed25519 precompile ⇒ 10000. → **verified** (`arb-tx::estimate_signature_fee` / `signature_fee` + precompile count).
