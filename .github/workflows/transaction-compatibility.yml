@@ -1,0 +1,31 @@
+name: Transaction Compatibility
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: transaction-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tx-compat:
+    name: Legacy, V0+ALT, V1 (4096B), CU Limit & Jito Bundles
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Run V1 4096B, V0+ALT, Legacy 1232B, and signature roundtrip tests
+        run: cargo test --locked -p arb-tx
+      - name: Run executor CU, priority fee, and Jito bundle tests
+        run: cargo test --locked -p arb-executor

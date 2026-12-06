@@ -1,0 +1,35 @@
+name: DLMM Quote Tests
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dlmm-quote-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dlmm-quotes:
+    name: DLMM Math, Bin Arrays, Bitmap, Dynamic Fees & Token-2022
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Run arb-math & fixed/U256 oracle tests
+        run: cargo test --locked -p arb-math
+      - name: Run arb-protocol-interface router & depth boundary tests
+        run: cargo test --locked -p arb-protocol-interface
+      - name: Run arb-meteora-dlmm quote, bin array, bitmap, dynamic fee & Token-2022 tests
+        run: cargo test --locked -p arb-meteora-dlmm
+      - name: Run Raydium CLMM & CPMM integer quote tests
+        run: cargo test --locked -p arb-raydium

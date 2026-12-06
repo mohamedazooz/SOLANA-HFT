@@ -1,0 +1,20 @@
+# GitHub Actions Workflows & CI/CD Security Controls
+
+All workflows live in `.github/workflows/` with `permissions: contents: read` (least privilege), explicit `concurrency` cancellation, and locked dependencies (`--locked`).
+
+## 1. Workflow Inventory
+| Workflow | File | Triggers | Purpose |
+|---|---|---|---|
+| **Rust CI (Full)** | `.github/workflows/rust-ci.yml` | Push (`main`, `feat/**`), PR (`main`), Manual | `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --all-features --locked`, `cargo build --workspace --all-features --locked`, and `cargo audit`. |
+| **Rust CI (Baseline)** | `.github/workflows/rust.yml` | Push (`main`, `feat/**`), PR (`main`) | Baseline workspace check/test/clippy, Gitleaks secret scan, `cargo-audit`, and `EmbarkStudios/cargo-deny-action@v2`. |
+| **DLMM Quote Tests** | `.github/workflows/dlmm-quote-tests.yml` | Push (`main`, `feat/**`), PR (`main`), Manual | Dedicated math, router/depth boundaries, DLMM bin array / bitmap extension / dynamic fee / Token-2022 fixtures, and Raydium integer quote suite (`arb-math`, `arb-protocol-interface`, `arb-meteora-dlmm`, `arb-raydium`). |
+| **Arbitrage Economics** | `.github/workflows/arbitrage-economics.yml` | Push (`main`, `feat/**`), PR (`main`), Manual | Kamino flash-loan math (`arb-kamino-klend`), multi-pool graph & sizer & risk gate (`arb-strategy`), double-entry realized PnL (`bot realized_pnl_ledger`), and fee reconciliation (`bot transaction_reconciliation`). |
+| **Transaction Compatibility** | `.github/workflows/transaction-compatibility.yml` | Push (`main`, `feat/**`), PR (`main`), Manual | V1 4096B wire roundtrip, V0+ALT >64 accounts, Legacy 1232B, CU limits (`arb-tx`), and executor CU / priority fee / Jito multi-tx bundle tests (`arb-executor`). |
+| **Security Audit** | `.github/workflows/security.yml` | Push (`main`, `feat/**`), PR (`main`), Weekly Cron (`0 6 * * 1`), Manual | Full-history Gitleaks scan, `cargo audit`, `cargo-deny` (`deny.toml`), and PR dependency severity review (`actions/dependency-review-action@v4`, fail on `high`). |
+| **PR Validation** | `.github/workflows/pr-validation.yml` | PR (`main`) | Rejects committed `.env*`, keypairs, `secrets/`, runtime `data/*.json`/`logs/`; runs `git diff --check`; validates all 12 required docs are non-empty; runs fmt, clippy (`--all-features`), tests, and workspace build. |
+| **Devnet Smoke** | `.github/workflows/devnet-smoke.yml` | PR (path-filtered), Manual dispatch | Compiles `scan_multi`, `devnet_ws_smoke`, `raydium_sdk_parity`; stress-tests WebSocket coalescing; validates Raydium SDK V2 vs Rust parity & Devnet WS clock notifications (no mainnet or live keys). |
+
+## 2. Supply-Chain & Secret Policy (`deny.toml`, `.cargo/audit.toml`)
+- `deny.toml` enforces crate license allowlists, `unknown-registry = "deny"`, `unknown-git = "warn"` with `allow-git` restricted strictly to `MeteoraAg/dlmm-sdk` and `Kamino-Finance/klend`.
+- Transitive `RUSTSEC` advisories pinned inside `solana-sdk` 2.1 (`curve25519-dalek`, `ed25519-dalek`, `rustls`, `rustls-webpki`, etc.) are explicitly documented with upstream rationale in `deny.toml` and `.cargo/audit.toml`.
+- No secrets, private RPC URLs, wallet keypairs, or Jito auth UUIDs are ever committed to repository or workflow files.
