@@ -12,7 +12,7 @@
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
-use anchor_lang::{InstructionData, ToAccountMetas};
+use anchor_lang::{Discriminator, InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
     DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
@@ -35,13 +35,44 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use solana_sdk::clock::Clock;
+use spl_token_2022::extension::default_account_state::DefaultAccountState;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
-use spl_token_2022::state::Mint;
+use spl_token_2022::state::{AccountState, Mint};
 use std::collections::HashMap;
+
+/// Anchor discriminator for Meteora DLMM `Oracle` account.
+const ORACLE_DISCRIMINATOR: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
 
 /// SPL Memo program (v2), required as a named account by `swap2`.
 const SPL_MEMO_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+fn check_discriminator(data: &[u8], expected: &[u8]) -> ArbResult<()> {
+    if data.len() < 8 {
+        return Err(DecodeError::TooShort {
+            need: 8,
+            got: data.len(),
+        }
+        .into());
+    }
+    if expected.len() != 8 {
+        return Err(DecodeError::Malformed {
+            field: "discriminator",
+            reason: format!("expected 8-byte discriminator, got {}", expected.len()),
+        }
+        .into());
+    }
+    if &data[..8] != expected {
+        let mut expected_arr = [0u8; 8];
+        expected_arr.copy_from_slice(expected);
+        return Err(DecodeError::Discriminator {
+            expected: expected_arr,
+            actual: data[..8].to_vec(),
+        }
+        .into());
+    }
+    Ok(())
+}
 
 fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
     ArbError::Protocol(format!("{context}: {e}"))
@@ -126,6 +157,7 @@ impl MeteoraDlmmAdapter {
             }
             .into());
         }
+        check_discriminator(&snap.data, LbPair::DISCRIMINATOR)?;
         pod_read_unaligned_skip_disc::<LbPair>(&snap.data)
             .map_err(|e| protocol_err("lb_pair decode", e))
     }
@@ -139,6 +171,7 @@ impl MeteoraDlmmAdapter {
             }
             .into());
         }
+        check_discriminator(&snap.data, BinArray::DISCRIMINATOR)?;
         pod_read_unaligned_skip_disc::<BinArray>(&snap.data)
             .map_err(|e| protocol_err("bin_array decode", e))
     }
@@ -155,8 +188,63 @@ impl MeteoraDlmmAdapter {
             }
             .into());
         }
+        check_discriminator(&snap.data, BinArrayBitmapExtension::DISCRIMINATOR)?;
         pod_read_unaligned_skip_disc::<BinArrayBitmapExtension>(&snap.data)
             .map_err(|e| protocol_err("bitmap extension decode", e))
+    }
+
+    fn validate_reserve_account(
+        &self,
+        snap: &AccountSnapshot,
+        expected_token_program: &Pubkey,
+        expected_mint: &Pubkey,
+        label: &'static str,
+    ) -> ArbResult<()> {
+        if snap.owner != *expected_token_program {
+            return Err(DecodeError::Owner {
+                expected: expected_token_program.to_string(),
+                actual: snap.owner.to_string(),
+            }
+            .into());
+        }
+        if snap.data.len() < 165 {
+            return Err(DecodeError::TooShort {
+                need: 165,
+                got: snap.data.len(),
+            }
+            .into());
+        }
+        let mint_bytes: [u8; 32] = snap.data[0..32].try_into().map_err(|_| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: label,
+                reason: "missing mint bytes".into(),
+            })
+        })?;
+        let mint = Pubkey::new_from_array(mint_bytes);
+        if mint != *expected_mint {
+            return Err(ArbError::Protocol(format!(
+                "{label} {} mint mismatch: expected {}, got {mint}",
+                snap.pubkey, expected_mint
+            )));
+        }
+        if snap.data[108] == AccountState::Frozen as u8 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "{label} {} token account is frozen",
+                snap.pubkey
+            ))));
+        }
+        Ok(())
+    }
+
+    fn validate_oracle_account(&self, snap: &AccountSnapshot) -> ArbResult<()> {
+        if snap.owner != self.program_id {
+            return Err(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: snap.owner.to_string(),
+            }
+            .into());
+        }
+        check_discriminator(&snap.data, &ORACLE_DISCRIMINATOR)
     }
 
     /// Every account that must be present in the view to quote and build a
@@ -176,21 +264,39 @@ impl MeteoraDlmmAdapter {
         ))
     }
 
-    fn required_bin_array_keys(
+    fn required_bin_array_keys_with_take(
         &self,
         pool: &Pubkey,
         lb_pair: &LbPair,
         bitmap_ext: Option<&BinArrayBitmapExtension>,
         swap_for_y: SwapForY,
+        take_count: u8,
     ) -> ArbResult<Vec<Pubkey>> {
-        let keys = get_bin_array_pubkeys_for_swap(
+        let active_array_idx = BinArray::bin_id_to_bin_array_index(lb_pair.active_id)
+            .map_err(|e| protocol_err("active bin array index", e))?;
+        let active_needs_ext = !(-512..=511).contains(&active_array_idx);
+
+        let keys = match get_bin_array_pubkeys_for_swap(
             *pool,
             lb_pair,
             bitmap_ext,
             swap_for_y.0,
-            self.bin_array_take_count,
-        )
-        .map_err(|e| protocol_err("bin array derivation", e))?;
+            take_count,
+        ) {
+            Ok(keys) => keys,
+            Err(e) => {
+                let msg = e.to_string();
+                if bitmap_ext.is_none()
+                    && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
+                {
+                    let (ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+                    return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                        ext_key.to_string(),
+                    )));
+                }
+                return Err(protocol_err("bin array derivation", e));
+            }
+        };
 
         if keys.len() > self.max_bin_arrays {
             return Err(ArbError::Risk(RiskRejection::BinArrayBound {
@@ -199,16 +305,38 @@ impl MeteoraDlmmAdapter {
             }));
         }
         if keys.is_empty() {
+            if bitmap_ext.is_none() && active_needs_ext {
+                let (ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+                return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                    ext_key.to_string(),
+                )));
+            }
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "pool {pool}: no bin array with liquidity within take range {}",
-                self.bin_array_take_count
+                "pool {pool}: no bin array with liquidity within take range {take_count}"
             ))));
         }
         Ok(keys)
     }
 
+    fn required_bin_array_keys(
+        &self,
+        pool: &Pubkey,
+        lb_pair: &LbPair,
+        bitmap_ext: Option<&BinArrayBitmapExtension>,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<Vec<Pubkey>> {
+        self.required_bin_array_keys_with_take(
+            pool,
+            lb_pair,
+            bitmap_ext,
+            swap_for_y,
+            self.bin_array_take_count,
+        )
+    }
+
     /// Convert a mint snapshot into the `solana_sdk::account::Account` shape
-    /// the official quote function consumes. Rejects transfer hooks.
+    /// the official quote function consumes. Rejects unsupported Token-2022
+    /// extensions and malformed TLV headers.
     fn mint_account_from_snapshot(
         &self,
         snap: &AccountSnapshot,
@@ -227,12 +355,47 @@ impl MeteoraDlmmAdapter {
                 reason: format!("{}: {e}", snap.pubkey),
             })
         })?;
-        let extension_types = unpacked.get_extension_types().unwrap_or_default();
-        if extension_types.contains(&ExtensionType::TransferHook) {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {} has a transfer-hook extension; hooks are not supported",
-                snap.pubkey
-            ))));
+        let extension_types = unpacked.get_extension_types().map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "mint_extensions",
+                reason: format!("{}: {e}", snap.pubkey),
+            })
+        })?;
+        for ext in extension_types {
+            match ext {
+                ExtensionType::Uninitialized
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::MintCloseAuthority
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+                | ExtensionType::GroupPointer
+                | ExtensionType::TokenGroup
+                | ExtensionType::GroupMemberPointer
+                | ExtensionType::TokenGroupMember
+                | ExtensionType::InterestBearingConfig => {}
+                ExtensionType::DefaultAccountState => {
+                    if let Ok(state) = unpacked.get_extension::<DefaultAccountState>() {
+                        if state.state == AccountState::Frozen as u8 {
+                            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                                "mint {} has frozen DefaultAccountState extension",
+                                snap.pubkey
+                            ))));
+                        }
+                    }
+                }
+                ExtensionType::TransferHook => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {} has a transfer-hook extension; hooks are not supported",
+                        snap.pubkey
+                    ))));
+                }
+                other => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {} has unsupported Token-2022 extension {other:?}",
+                        snap.pubkey
+                    ))));
+                }
+            }
         }
         Ok(Account {
             lamports: 0,
@@ -262,6 +425,16 @@ impl MeteoraDlmmAdapter {
         view: &SnapshotView,
         swap_for_y: SwapForY,
     ) -> ArbResult<QuoteState> {
+        self.load_quote_state_with_take(pool, view, swap_for_y, self.bin_array_take_count)
+    }
+
+    fn load_quote_state_with_take(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        take_count: u8,
+    ) -> ArbResult<QuoteState> {
         let lb_pair = self.decode_lb_pair(view.require(pool)?)?;
         let token_programs = lb_pair
             .get_token_programs()
@@ -288,8 +461,13 @@ impl MeteoraDlmmAdapter {
             None => None,
         };
 
-        let bin_array_keys =
-            self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y)?;
+        let bin_array_keys = self.required_bin_array_keys_with_take(
+            pool,
+            &lb_pair,
+            bitmap_ext.as_ref(),
+            swap_for_y,
+            take_count,
+        )?;
 
         let mut bin_arrays = HashMap::with_capacity(bin_array_keys.len());
         for key in &bin_array_keys {
@@ -330,6 +508,19 @@ impl MeteoraDlmmAdapter {
             .mint_account_from_snapshot(view.require(&lb_pair.token_x_mint)?, &token_programs[0])?;
         let mint_y = self
             .mint_account_from_snapshot(view.require(&lb_pair.token_y_mint)?, &token_programs[1])?;
+        self.validate_reserve_account(
+            view.require(&lb_pair.reserve_x)?,
+            &token_programs[0],
+            &lb_pair.token_x_mint,
+            "reserve_x",
+        )?;
+        self.validate_reserve_account(
+            view.require(&lb_pair.reserve_y)?,
+            &token_programs[1],
+            &lb_pair.token_y_mint,
+            "reserve_y",
+        )?;
+        self.validate_oracle_account(view.require(&lb_pair.oracle)?)?;
 
         Ok(QuoteState {
             lb_pair,
@@ -417,7 +608,8 @@ impl MeteoraDlmmAdapter {
     }
 
     /// Shared traversal for depth summaries and BAMOS boundary candidates.
-    /// It walks only the BinArrays already hydrated in this snapshot.
+    /// It walks only the BinArrays already hydrated in this snapshot, jumping
+    /// across uninitialized gaps to match `commons::quote_exact_in`.
     fn bin_ladder_boundaries_from_state(
         &self,
         state: &QuoteState,
@@ -425,55 +617,79 @@ impl MeteoraDlmmAdapter {
     ) -> Option<Vec<DepthBoundary>> {
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
-        let step: i32 = if swap_for_y.0 { -1 } else { 1 };
-        // Keep a cursor to the current array. At most one lookup per array
-        // boundary is needed; avoid rebuilding a second HashMap on every
-        // optimizer depth query. The official quote still receives its
-        // Pubkey-keyed HashMap unchanged.
+        let active_array_idx = i64::from(BinArray::bin_id_to_bin_array_index(active_id).ok()?);
         if state.bin_arrays.is_empty() {
             return None;
         }
 
+        let mut ordered: Vec<&BinArray> = state
+            .bin_arrays
+            .values()
+            .filter(|arr| {
+                if swap_for_y.0 {
+                    arr.index <= active_array_idx
+                } else {
+                    arr.index >= active_array_idx
+                }
+            })
+            .collect();
+        if swap_for_y.0 {
+            ordered.sort_unstable_by_key(|a| std::cmp::Reverse(a.index));
+        } else {
+            ordered.sort_unstable_by_key(|a| a.index);
+        }
+
+        let bins_per_array = i32::try_from(MAX_BIN_PER_ARRAY).ok()?;
         let mut cumulative_input = 0u128;
         let mut boundaries = Vec::new();
-        let mut bin_id = active_id;
-        let mut current_array_index: Option<i64> = None;
-        let mut current_bin_array: Option<&BinArray> = None;
-        for _ in 0..state.bin_arrays.len() * MAX_BIN_PER_ARRAY {
-            let array_index = i64::from(BinArray::bin_id_to_bin_array_index(bin_id).ok()?);
-            if current_array_index != Some(array_index) {
-                current_bin_array = state
-                    .bin_arrays
-                    .values()
-                    .find(|candidate| candidate.index == array_index);
-                current_array_index = Some(array_index);
-            }
-            let Some(bin_array) = current_bin_array else {
-                break;
-            };
-            let bin = bin_array.get_bin(bin_id).ok()?;
-            let price = if bin.price == 0 {
-                get_price_from_id(bin_id, bin_step).ok()?
+        for bin_array in ordered {
+            let arr_idx_i32 = i32::try_from(bin_array.index).ok()?;
+            let lower_bin = arr_idx_i32.checked_mul(bins_per_array)?;
+            let upper_bin = lower_bin.checked_add(bins_per_array - 1)?;
+            let (mut bin_id, end_bin, step) = if swap_for_y.0 {
+                let start = if bin_array.index == active_array_idx {
+                    active_id.min(upper_bin)
+                } else {
+                    upper_bin
+                };
+                (start, lower_bin, -1i32)
             } else {
-                bin.price
+                let start = if bin_array.index == active_array_idx {
+                    active_id.max(lower_bin)
+                } else {
+                    lower_bin
+                };
+                (start, upper_bin, 1i32)
             };
-            let out_amount = if swap_for_y.0 {
-                bin.amount_y
-            } else {
-                bin.amount_x
-            };
-            if out_amount > 0 && price > 0 {
-                let (marginal_rate, input_for_bin) =
-                    bin_rate_and_input(swap_for_y.0, out_amount, price)?;
-                cumulative_input = cumulative_input.checked_add(input_for_bin)?;
-                boundaries.push(DepthBoundary {
-                    cumulative_input,
-                    segment_input: input_for_bin,
-                    segment_output: u128::from(out_amount),
-                    marginal_rate,
-                });
+
+            loop {
+                let bin = bin_array.get_bin(bin_id).ok()?;
+                let price = if bin.price == 0 {
+                    get_price_from_id(bin_id, bin_step).ok()?
+                } else {
+                    bin.price
+                };
+                let out_amount = if swap_for_y.0 {
+                    bin.amount_y
+                } else {
+                    bin.amount_x
+                };
+                if out_amount > 0 && price > 0 {
+                    let (marginal_rate, input_for_bin) =
+                        bin_rate_and_input(swap_for_y.0, out_amount, price)?;
+                    cumulative_input = cumulative_input.checked_add(input_for_bin)?;
+                    boundaries.push(DepthBoundary {
+                        cumulative_input,
+                        segment_input: input_for_bin,
+                        segment_output: u128::from(out_amount),
+                        marginal_rate,
+                    });
+                }
+                if bin_id == end_bin {
+                    break;
+                }
+                bin_id = bin_id.checked_add(step)?;
             }
-            bin_id = bin_id.checked_add(step)?;
         }
         (!boundaries.is_empty()).then_some(boundaries)
     }
@@ -589,9 +805,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
             )));
         }
 
-        let bin_array_keys =
-            self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y)?;
-
         let mut required = vec![
             *pool,
             lb_pair.token_x_mint,
@@ -601,12 +814,22 @@ impl DexAdapter for MeteoraDlmmAdapter {
             lb_pair.oracle,
         ];
         let mut optional = Vec::new();
-        if bitmap_ext.is_some() {
-            required.push(bitmap_ext_key);
-        } else {
-            optional.push(bitmap_ext_key);
+        match self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y) {
+            Ok(bin_array_keys) => {
+                if bitmap_ext.is_some() {
+                    required.push(bitmap_ext_key);
+                } else {
+                    optional.push(bitmap_ext_key);
+                }
+                required.extend_from_slice(&bin_array_keys);
+            }
+            Err(ArbError::Risk(RiskRejection::MissingAccount(missing)))
+                if missing == bitmap_ext_key.to_string() =>
+            {
+                required.push(bitmap_ext_key);
+            }
+            Err(other) => return Err(other),
         }
-        required.extend_from_slice(&bin_array_keys);
 
         Ok(DiscoveredKeys { required, optional })
     }
@@ -623,22 +846,91 @@ impl DexAdapter for MeteoraDlmmAdapter {
         }
         view.coherent(self.max_slot_skew)?;
 
-        let state = self.load_quote_state(pool, view, swap_for_y)?;
-        let bitmap_ext = self.optional_bitmap_extension(&state, view)?;
-        let required_accounts = Self::required_account_list(pool, &state, &state.bin_array_keys);
+        let max_take = u8::try_from(self.max_bin_arrays).unwrap_or(u8::MAX);
+        let mut take_count = self.bin_array_take_count;
+        let (state, bitmap_ext, required_accounts, spot_price_x64, quote) = loop {
+            let state = self.load_quote_state_with_take(pool, view, swap_for_y, take_count)?;
+            let bitmap_ext = self.optional_bitmap_extension(&state, view)?;
+            let required_accounts =
+                Self::required_account_list(pool, &state, &state.bin_array_keys);
+            let clock = self.clock_from_view(view);
 
-        let quote = quote_exact_in(
-            *pool,
-            &state.lb_pair,
-            amount_in,
-            swap_for_y.0,
-            state.bin_arrays,
-            bitmap_ext.as_ref(),
-            &self.clock_from_view(view),
-            &state.mint_x,
-            &state.mint_y,
+            let spot_price_x64 = {
+                let active_id = state.lb_pair.active_id;
+                let bin_step = state.lb_pair.bin_step;
+                let raw_price = state
+                    .bin_arrays
+                    .values()
+                    .find_map(|arr| arr.get_bin(active_id).ok())
+                    .map(|b| b.price)
+                    .filter(|&p| p > 0)
+                    .or_else(|| get_price_from_id(active_id, bin_step).ok());
+                raw_price.and_then(|p| {
+                    if swap_for_y.0 {
+                        Some(p)
+                    } else {
+                        arb_math::mul_div_floor(1u128 << 64, 1u128 << 64, p).ok()
+                    }
+                })
+            };
+
+            let loaded_count = state.bin_array_keys.len();
+            let bin_arrays = state.bin_arrays.clone();
+            match quote_exact_in(
+                *pool,
+                &state.lb_pair,
+                amount_in,
+                swap_for_y.0,
+                bin_arrays,
+                bitmap_ext.as_ref(),
+                &clock,
+                &state.mint_x,
+                &state.mint_y,
+            ) {
+                Ok(q) => break (state, bitmap_ext, required_accounts, spot_price_x64, q),
+                Err(e) => {
+                    let msg = e.to_string();
+                    if bitmap_ext.is_none() && msg.contains("BitmapExtensionAccountIsNotProvided") {
+                        return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                            state.bitmap_ext_key.to_string(),
+                        )));
+                    }
+                    if take_count < max_take
+                        && loaded_count == usize::from(take_count)
+                        && (msg.contains("Active bin array not found")
+                            || msg.contains("not enough liquidity")
+                            || msg.contains("Pool out of liquidity"))
+                    {
+                        take_count = take_count.saturating_mul(2).min(max_take);
+                        continue;
+                    }
+                    return Err(protocol_err("dlmm quote_exact_in", e));
+                }
+            }
+        };
+        let _ = bitmap_ext;
+
+        let execution_price_x64 = arb_math::mul_div_floor(
+            u128::from(quote.amount_out),
+            1u128 << 64,
+            u128::from(amount_in),
         )
-        .map_err(|e| protocol_err("dlmm quote_exact_in", e))?;
+        .ok();
+        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
+            (Some(exec), Some(spot)) if spot > 0 => {
+                let diff = exec.abs_diff(spot);
+                let num = diff
+                    .checked_mul(10_000)
+                    .and_then(|v| v.checked_add(spot / 2));
+                match num {
+                    Some(n) => i32::try_from(n / spot).ok(),
+                    None => arb_math::mul_div_floor(diff, 10_000, spot)
+                        .ok()
+                        .and_then(|v| i32::try_from(v).ok()),
+                }
+            }
+            _ => None,
+        };
 
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
             (
@@ -692,8 +984,8 @@ impl DexAdapter for MeteoraDlmmAdapter {
             creator_fee_on_output: false,
             input_transfer_fee,
             output_transfer_fee,
-            execution_price_x64: None,
-            price_impact_bps: None,
+            execution_price_x64,
+            price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
@@ -737,7 +1029,14 @@ impl DexAdapter for MeteoraDlmmAdapter {
             ));
         }
 
-        let state = self.load_quote_state(pool, view, quote.swap_for_y)?;
+        let take_count = u8::try_from(
+            quote
+                .traversed_aux_accounts
+                .len()
+                .max(usize::from(self.bin_array_take_count)),
+        )
+        .unwrap_or(u8::MAX);
+        let state = self.load_quote_state_with_take(pool, view, quote.swap_for_y, take_count)?;
         let bin_arrays: Vec<Pubkey> = quote.traversed_aux_accounts.clone();
         if bin_arrays.len() > self.max_bin_arrays {
             return Err(ArbError::Risk(RiskRejection::BinArrayBound {
@@ -752,7 +1051,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
         let bitmap_extension_account = if state.bitmap_ext_present {
             state.bitmap_ext_key
         } else {
-            DLMM_PROGRAM_ID
+            self.program_id
         };
 
         let mut accounts = if uses_token_2022 {
@@ -766,13 +1065,13 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 token_x_mint: state.lb_pair.token_x_mint,
                 token_y_mint: state.lb_pair.token_y_mint,
                 oracle: state.lb_pair.oracle,
-                host_fee_in: Some(DLMM_PROGRAM_ID),
+                host_fee_in: Some(self.program_id),
                 user: *user,
                 token_x_program: state.token_programs[0],
                 token_y_program: state.token_programs[1],
                 memo_program: SPL_MEMO_PROGRAM_ID,
                 event_authority,
-                program: DLMM_PROGRAM_ID,
+                program: self.program_id,
             }
             .to_account_metas(None)
         } else {
@@ -786,12 +1085,12 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 token_x_mint: state.lb_pair.token_x_mint,
                 token_y_mint: state.lb_pair.token_y_mint,
                 oracle: state.lb_pair.oracle,
-                host_fee_in: Some(DLMM_PROGRAM_ID),
+                host_fee_in: Some(self.program_id),
                 user: *user,
                 token_x_program: state.token_programs[0],
                 token_y_program: state.token_programs[1],
                 event_authority,
-                program: DLMM_PROGRAM_ID,
+                program: self.program_id,
             }
             .to_account_metas(None)
         };
