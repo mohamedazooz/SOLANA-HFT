@@ -1,0 +1,164 @@
+# ARCHITECTURE — C4 Model (Mermaid)
+
+> **Status:** Phase 1 artifact — awaiting approval. Diagrams are Mermaid.js. "Current" = today's crates; "Target" = post-Phase-3 `hft-*` layout (ADR-0003). This file is auto-synced whenever services/modules/integrations change.
+
+---
+
+## Level 1 — System Context
+
+```mermaid
+C4Context
+  title System Context — SOLANA-HFT Arbitrage Engine
+
+  Person(finOfficer, "Financial Officer", "Approves capital, daily-loss, go/no-go")
+  Person(operator, "Operator / SRE", "Runs modes, kill switch, watches metrics")
+
+  System(hft, "SOLANA-HFT Engine", "Atomic 2-pool arbitrage, flash-loan funded, Transaction v1")
+
+  System_Ext(solanaRpc, "Solana JSON-RPC (HTTP)", "Primary + fallbacks (Alchemy/Helius/Shyft/OnFinality)")
+  System_Ext(solanaWs, "Solana WebSocket PubSub", "Account/slot/program-log streams")
+  System_Ext(yellowstone, "Yellowstone / Geyser gRPC", "Optional low-latency account stream + write-version")
+  System_Ext(jito, "Jito Block Engine + BAM DBI", "Bundle submission, tip accounts, MEV protection")
+  System_Ext(meteora, "Meteora (DLMM + DAMM v2)", "Pools, bin arrays, curves")
+  System_Ext(raydium, "Raydium (CPMM + CLMM)", "Pools, tick bitmaps")
+  System_Ext(kamino, "Kamino kLend", "Flash borrow / repay, origination fee")
+  System_Ext(prom, "Prometheus", "Metrics scrape")
+
+  Rel(finOfficer, hft, "Approves / reviews evidence")
+  Rel(operator, hft, "Operates, halts")
+  Rel(hft, solanaRpc, "RPC: blockhash, sim, send, getTransaction")
+  Rel(hft, solanaWs, "Subscribe account/slot/logs")
+  Rel(hft, yellowstone, "Geyser account stream (optional)")
+  Rel(hft, jito, "Send bundles, fetch tips/status")
+  Rel(hft, meteora, "Decode/quotes/instructions")
+  Rel(hft, raydium, "Decode/quotes/instructions")
+  Rel(hft, kamino, "Flash borrow/repay")
+  Rel(hft, prom, "Expose /metrics")
+```
+
+---
+
+## Level 2 — Containers (Target)
+
+```mermaid
+C4Container
+  title Containers — Target hft-* layout
+
+  Person(op, "Operator / SRE")
+
+  System_Boundary(engine, "SOLANA-HFT Engine") {
+    Container(hftd, "apps/hftd", "Single binary: run/shadow/replay/reconcile/scan", "Rust")
+    Container(market, "hft-market", "Ingest + normalize + account store + snapshot", "Rust")
+    Container(protocols, "hft-protocols", "DEX/flash-loan adapters (no I/O)", "Rust")
+    Container(costs, "hft-costs", "Single cost model, oracle, fees, rent", "Rust")
+    Container(strategy, "hft-strategy", "Candidate gen, sizing, EV", "Rust")
+    Container(risk, "hft-risk", "Limits, exposure, kill switch", "Rust")
+    Container(tx, "hft-tx", "Tx build, CU tuning, ALT, v1 seal", "Rust")
+    Container(submit, "hft-submit", "Jito/SWQoS/RPC, retry, idempotency", "Rust")
+    Container(settle, "hft-settle", "Finalized settlement, double-entry ledger", "Rust")
+    Container(rpc, "hft-rpc", "One RPC client: failover, metrics, rate limit", "Rust")
+    Container(obs, "hft-obs", "Metrics, tracing, alerts", "Rust")
+    Container(signer, "hft-signer", "Signing w/ allowlist; key in KMS/HSM", "Rust (separate process)")
+    ContainerDb(journal, "Submission Journal (WAL)", "Pre-send durable record", "JSON/append-log")
+    ContainerDb(ledger, "Double-Entry Ledger", "Chain-bound, immutable history", "JSON/append-log")
+  }
+
+  System_Ext(rpcExt, "Solana RPC/WS/Geyser")
+  System_Ext(jitoExt, "Jito")
+  System_Ext(dexExt, "Meteora / Raydium / Kamino")
+  System_Ext(kms, "KMS / Secret Manager")
+  System_Ext(promExt, "Prometheus")
+
+  Rel(op, hftd, "Runs / halts")
+  Rel(hftd, market, "Drive cycles")
+  Rel(market, rpcExt, "WS/Geyser ingest; HTTP recovery")
+  Rel(hftd, strategy, "Evaluate candidates")
+  Rel(strategy, protocols, "Quote pools")
+  Rel(strategy, costs, "Cost/valuation")
+  Rel(strategy, risk, "Admission check")
+  Rel(hftd, tx, "Compose/seal")
+  Rel(tx, submit, "Dispatch")
+  Rel(submit, jitoExt, "Bundles/tips")
+  Rel(submit, rpc, "Send via RPC")
+  Rel(rpc, rpcExt, "Unified RPC")
+  Rel(submit, journal, "Write pre-send")
+  Rel(hftd, settle, "Finalize")
+  Rel(settle, rpcExt, "getTransaction")
+  Rel(settle, ledger, "Append entries")
+  Rel(signer, kms, "Fetch key")
+  Rel(tx, signer, "Request signature")
+  Rel(obs, promExt, "Metrics")
+```
+
+---
+
+## Level 3 — Components (key containers)
+
+### 3.1 hft-market (ingest → snapshot)
+
+```mermaid
+C4Component
+  title Components — hft-market
+  Container_Boundary(m, "hft-market") {
+    Component(ws, "WebSocket Provider", "SolanaWebSocketProvider", "Rust")
+    Component(grpc, "Geyser Normalizer", "yellowstone.rs", "Rust")
+    Component(feed, "Feed Drainer", "Account/Slot/Connected events", "Rust")
+    Component(store, "Account Store", "ordered apply, head/fork/uncertainty", "Rust")
+    Component(snap, "Snapshot Builder", "coherent bundle, skew/staleness", "Rust")
+  }
+  Rel(ws, feed, "FeedEvent")
+  Rel(grpc, feed, "FeedEvent")
+  Rel(feed, store, "apply")
+  Rel(store, snap, "bundle()")
+```
+
+### 3.2 Decision path (strategy + costs + risk)
+
+```mermaid
+C4Component
+  title Components — decision path
+  Container_Boundary(d, "hft-strategy / hft-costs / hft-risk") {
+    Component(eval, "Loop Evaluator", "evaluate_loop", "Rust")
+    Component(router, "MultiDex Router", "owner-based dispatch", "Rust")
+    Component(opt, "Sizing Optimizer", "optimal q", "Rust")
+    Component(cost, "Cost Model", "fees+tip+oracle+rent", "Rust")
+    Component(gate, "Risk Gate", "limits, exposure, kill switch", "Rust")
+  }
+  Rel(eval, router, "quotes")
+  Rel(eval, opt, "size")
+  Rel(opt, cost, "C(q)")
+  Rel(eval, gate, "admit?")
+```
+
+### 3.3 Execution → settle
+
+```mermaid
+C4Component
+  title Components — execution & settlement
+  Container_Boundary(e, "hft-tx / hft-submit / hft-settle") {
+    Component(compose, "Tx Composer", "tip→borrow→A→B→repay", "Rust")
+    Component(seal, "V1 Sealer", "4096B / 64 addr / sign", "Rust")
+    Component(dispatch, "Submitter", "Jito Block Engine/BAM + RPC", "Rust")
+    Component(journal, "Journal (WAL)", "pre-send durable", "Rust")
+    Component(track, "Tracker", "bundle/signature status", "Rust")
+    Component(settle, "Settlement", "finalized reconcile", "Rust")
+    Component(ledger, "Double-Entry Ledger", "immutable", "Rust")
+  }
+  Rel(compose, seal, "tx")
+  Rel(seal, journal, "persist sig")
+  Rel(journal, dispatch, "dispatch")
+  Rel(dispatch, track, "status")
+  Rel(track, settle, "finalized")
+  Rel(settle, ledger, "entries")
+```
+
+---
+
+## Current → Target delta (what changes)
+
+- **New:** `hft-costs`, `hft-risk` (own crate), `hft-settle`, `hft-rpc`, `hft-signer` (process), `hft-obs`, `apps/hftd`.
+- **Consolidated:** 7 simulators → 1; 3 RPC layers → `hft-rpc`; `main.rs`/scanner/examples → `apps/hftd`.
+- **Preserved:** protocol math, integer-only decision math, zero-sum settlement identity, journal-before-send, kill switch, shadow/canary/live gating.
+
+## Data flow (one line)
+`Provider stream → normalize+dedupe(slot/write_version) → AccountStore → coherent Snapshot → adapters → quote → size → cost → risk → compose → seal → simulate → journal → submit → track → finalized settle → double-entry ledger → (residual≠0 ⇒ kill switch; estimate-vs-actual ⇒ cost feedback)`.

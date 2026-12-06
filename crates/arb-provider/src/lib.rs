@@ -7,6 +7,9 @@ use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs
 use solana_pubkey::Pubkey;
 use tracing::warn;
 
+pub mod rpc_transport;
+pub use rpc_transport::{PooledRpcTransport, RpcTransportPolicy};
+
 /// Fetches account snapshots and cluster clock context.
 pub trait AccountFetcher: Send + Sync {
     fn provider_id(&self) -> &ProviderId;
@@ -49,15 +52,30 @@ const COOLDOWN_MS: u64 = 1_000;
 pub struct ProviderRegistry {
     providers: Vec<Box<dyn AccountFetcher>>,
     health: Vec<HealthState>,
+    max_failures_before_cooldown: u32,
+    cooldown_ms: u64,
 }
 
 impl ProviderRegistry {
     pub fn new(providers: Vec<Box<dyn AccountFetcher>>) -> ArbResult<Self> {
+        Self::with_policy(providers, MAX_FAILURES_BEFORE_COOLDOWN, COOLDOWN_MS)
+    }
+
+    pub fn with_policy(
+        providers: Vec<Box<dyn AccountFetcher>>,
+        max_failures_before_cooldown: u32,
+        cooldown_ms: u64,
+    ) -> ArbResult<Self> {
         if providers.is_empty() {
             return Err(ArbError::Provider(ProviderError::NoProvider));
         }
         let health = providers.iter().map(|_| HealthState::new()).collect();
-        Ok(Self { providers, health })
+        Ok(Self {
+            providers,
+            health,
+            max_failures_before_cooldown: max_failures_before_cooldown.max(1),
+            cooldown_ms,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -82,8 +100,8 @@ impl ProviderRegistry {
     fn mark_failure(&mut self, idx: usize) {
         let state = &mut self.health[idx];
         state.consecutive_failures += 1;
-        if state.consecutive_failures >= MAX_FAILURES_BEFORE_COOLDOWN {
-            state.unavailable_until_ms = Self::now_ms() + COOLDOWN_MS;
+        if state.consecutive_failures >= self.max_failures_before_cooldown {
+            state.unavailable_until_ms = Self::now_ms() + self.cooldown_ms;
             warn!(
                 provider = %self.providers[idx].provider_id(),
                 failures = state.consecutive_failures,
@@ -295,18 +313,29 @@ pub mod probe {
     pub struct RpcProbe {
         url: String,
         timeout: Duration,
+        agent: ureq::Agent,
     }
 
     impl RpcProbe {
         pub fn new(url: impl Into<String>) -> Self {
+            let timeout = DEFAULT_PROBE_TIMEOUT;
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .build()
+                .into();
             Self {
                 url: url.into(),
-                timeout: DEFAULT_PROBE_TIMEOUT,
+                timeout,
+                agent,
             }
         }
 
         pub fn with_timeout(mut self, timeout: Duration) -> Self {
             self.timeout = timeout;
+            self.agent = ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .build()
+                .into();
             self
         }
 
@@ -334,10 +363,9 @@ pub mod probe {
                 "method": method,
                 "params": [],
             });
-            let response = ureq::post(&self.url)
-                .config()
-                .timeout_global(Some(self.timeout))
-                .build()
+            let response = self
+                .agent
+                .post(&self.url)
                 .header("content-type", "application/json")
                 .send_json(&body)
                 .map_err(|error| self.transport(method, error))?;

@@ -116,76 +116,36 @@ pub(super) fn simulate_flash_plan(
         &constraints,
     )?;
 
-    let mut failures = Vec::new();
-    for (provider_index, url) in rpc_urls.iter().enumerate() {
-        let request = serde_json::json!({
-            "jsonrpc":"2.0",
-            "id":1,
-            "method":"simulateTransaction",
-            "params":[
-                sealed.unsigned_wire_base64(),
-                {
-                    "encoding":"base64",
-                    "sigVerify":false,
-                    "replaceRecentBlockhash":true,
-                    "commitment":"confirmed",
-                    "innerInstructions":true
-                }
-            ]
-        });
-        let response = match ureq::post(url)
-            .header("content-type", "application/json")
-            .send_json(&request)
-        {
-            Ok(response) => match response.into_body().read_json::<Value>() {
-                Ok(value) => value,
-                Err(error) => {
-                    failures.push(format!(
-                        "provider #{} invalid JSON: {error}",
-                        provider_index + 1
-                    ));
-                    continue;
-                }
-            },
-            Err(error) => {
-                failures.push(format!(
-                    "provider #{} simulation RPC error: {}",
-                    provider_index + 1,
-                    error.to_string().replace(url, "<redacted-rpc-endpoint>")
-                ));
-                continue;
-            }
-        };
-        if let Some(error) = response.get("error") {
-            failures.push(format!("provider #{}: {error}", provider_index + 1));
-            continue;
-        }
-        let Some(value) = response.pointer("/result/value") else {
-            failures.push(format!(
-                "provider #{} omitted result.value",
-                provider_index + 1
-            ));
-            continue;
-        };
-        let error = value.get("err").cloned().unwrap_or(Value::Null);
-        let status = if error.is_null() { "passed" } else { "failed" };
-        let logs = value["logs"]
-            .as_array()
-            .map(|items| items.iter().take(80).cloned().collect::<Vec<_>>())
-            .unwrap_or_default();
-        return Ok(serde_json::json!({
-            "status": status,
-            "err": error,
-            "units_consumed": value.get("unitsConsumed").cloned().unwrap_or(Value::Null),
-            "logs": logs,
-            "transaction_submitted": false,
-            "message_version": 1,
-            "message_size_bytes": sealed.size_bytes
-        }));
-    }
-    Err(format!(
-        "simulateTransaction failed across providers: {}",
-        failures.join(" | ")
+    let timeout_ms = std::env::var("RPC_REQUEST_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(10_000);
+    let transport = arb_provider::PooledRpcTransport::new(
+        rpc_urls.to_vec(),
+        arb_provider::RpcTransportPolicy {
+            request_timeout: std::time::Duration::from_millis(timeout_ms),
+            max_failures_before_cooldown: 1,
+            cooldown: std::time::Duration::from_millis(500),
+        },
     )
-    .into())
+    .map_err(|e| format!("init pooled simulation transport: {e}"))?;
+
+    let value = transport
+        .simulate_v1_wire(&sealed.unsigned_wire_base64(), "confirmed", true)
+        .map_err(|e| format!("simulateTransaction failed across providers: {e}"))?;
+    let error = value.get("err").cloned().unwrap_or(Value::Null);
+    let status = if error.is_null() { "passed" } else { "failed" };
+    let logs = value["logs"]
+        .as_array()
+        .map(|items| items.iter().take(80).cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "status": status,
+        "err": error,
+        "units_consumed": value.get("unitsConsumed").cloned().unwrap_or(Value::Null),
+        "logs": logs,
+        "transaction_submitted": false,
+        "message_version": 1,
+        "message_size_bytes": sealed.size_bytes
+    }))
 }

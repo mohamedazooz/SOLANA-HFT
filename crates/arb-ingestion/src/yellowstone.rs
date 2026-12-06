@@ -1,0 +1,162 @@
+//! Yellowstone gRPC / multi-source feed normalization and relative latency
+//! tracking (Plan Phase 4 §9.1–§9.2).
+
+use crate::{AccountUpdate, DedupTracker};
+use arb_errors::{ArbError, ArbResult, ConfigError};
+use arb_types::{now_unix_ns, ProviderId};
+use solana_pubkey::Pubkey;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamSourceKind {
+    YellowstoneGrpc,
+    RpcWebSocket,
+    ShredStream,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YellowstoneGrpcConfig {
+    pub endpoint: String,
+    pub x_token: Option<String>,
+    pub commitment: String,
+}
+
+impl YellowstoneGrpcConfig {
+    pub fn validate(&self) -> ArbResult<()> {
+        if !(self.endpoint.starts_with("https://") || self.endpoint.starts_with("http://")) {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "GRPC_ENDPOINT",
+                reason: "Yellowstone endpoint must start with http:// or https://".into(),
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// Raw account payload emitted by a Yellowstone Geyser subscription.
+#[derive(Debug, Clone)]
+pub struct YellowstoneAccountNotice {
+    pub pubkey: Pubkey,
+    pub owner: Pubkey,
+    pub data: Arc<[u8]>,
+    pub slot: u64,
+    pub write_version: u64,
+    pub provider_name: String,
+}
+
+pub fn normalize_yellowstone_update(notice: YellowstoneAccountNotice) -> AccountUpdate {
+    AccountUpdate {
+        pubkey: notice.pubkey,
+        owner: notice.owner,
+        data: notice.data,
+        slot: notice.slot,
+        write_version: notice.write_version,
+        provider: ProviderId::new(&notice.provider_name),
+        received_at_ns: now_unix_ns(),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderArrivalStats {
+    pub first_arrivals: u64,
+    pub total_events: u64,
+    pub cumulative_lag_ns: u64,
+}
+
+/// Normalizes updates across concurrent streams (Yellowstone gRPC + WS fallback),
+/// deduplicating by `(pubkey, slot, write_version)` and measuring first-arrival lead.
+#[derive(Default)]
+pub struct MultiSourceNormalizer {
+    dedup: DedupTracker,
+    first_seen_ns: HashMap<(Pubkey, u64, u64), u64>,
+    stats: HashMap<String, ProviderArrivalStats>,
+}
+
+impl MultiSourceNormalizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Normalizes one incoming update. Returns `Some(update)` only if it is new
+    /// for `(pubkey, slot, write_version)` and came from a full-state source
+    /// (`YellowstoneGrpc` or `RpcWebSocket`). `ShredStream` is best-effort and
+    /// never admitted as authoritative account state on its own.
+    pub fn ingest(
+        &mut self,
+        source: StreamSourceKind,
+        update: AccountUpdate,
+    ) -> Option<AccountUpdate> {
+        let key = (update.pubkey, update.slot, update.write_version);
+        let provider_key = update.provider.0.to_string();
+        let entry = self.stats.entry(provider_key).or_default();
+        entry.total_events = entry.total_events.saturating_add(1);
+
+        if let Some(&first_ns) = self.first_seen_ns.get(&key) {
+            let lag = update.received_at_ns.0.saturating_sub(first_ns);
+            entry.cumulative_lag_ns = entry.cumulative_lag_ns.saturating_add(lag);
+        } else {
+            if self.first_seen_ns.len() >= 100_000 {
+                self.first_seen_ns.clear();
+            }
+            self.first_seen_ns.insert(key, update.received_at_ns.0);
+            entry.first_arrivals = entry.first_arrivals.saturating_add(1);
+        }
+
+        if source == StreamSourceKind::ShredStream {
+            return None;
+        }
+        if !self.dedup.accept(&update) {
+            return None;
+        }
+        Some(update)
+    }
+
+    pub fn stats(&self) -> &HashMap<String, ProviderArrivalStats> {
+        &self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arb_types::UnixTimestampNs;
+
+    #[test]
+    fn normalizer_dedupes_across_sources_and_tracks_first_arrival() {
+        let mut norm = MultiSourceNormalizer::new();
+        let key = Pubkey::new_unique();
+        let grpc = AccountUpdate {
+            pubkey: key,
+            owner: Pubkey::default(),
+            data: Arc::from(&[1u8; 4][..]),
+            slot: 100,
+            write_version: 5,
+            provider: ProviderId::new("yellowstone"),
+            received_at_ns: UnixTimestampNs(1_000_000),
+        };
+        let ws = AccountUpdate {
+            provider: ProviderId::new("ws"),
+            received_at_ns: UnixTimestampNs(2_500_000),
+            ..grpc.clone()
+        };
+
+        assert!(norm
+            .ingest(StreamSourceKind::YellowstoneGrpc, grpc.clone())
+            .is_some());
+        assert!(norm.ingest(StreamSourceKind::RpcWebSocket, ws).is_none());
+
+        let shred = AccountUpdate {
+            slot: 101,
+            write_version: 1,
+            provider: ProviderId::new("shred"),
+            received_at_ns: UnixTimestampNs(3_000_000),
+            ..grpc
+        };
+        assert!(norm.ingest(StreamSourceKind::ShredStream, shred).is_none());
+        let stats = norm.stats();
+        assert_eq!(stats["yellowstone"].first_arrivals, 1);
+        assert_eq!(stats["ws"].first_arrivals, 0);
+        assert_eq!(stats["ws"].cumulative_lag_ns, 1_500_000);
+    }
+}

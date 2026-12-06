@@ -1,18 +1,49 @@
-//! WebSocket feed fan-in: ordered account-batch application with snapshot
-//! recovery barriers, plus the shared fetch-round helpers and cycle-outcome
+//! WebSocket feed fan-in: explicit `FeedState` machine (`Live` / `Degraded` /
+//! `Rebuilding` / `Halted`), self-healing HTTP snapshot rebuild on backpressure
+//! or uncertainty (C1–C5), ordered account-batch application, and cycle outcome
 //! accounting.
 
 use arb_errors::ArbResult;
+use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
 use arb_ingestion::{AccountUpdate, FeedEvent};
 use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
 use arb_types::AccountSnapshot;
 use solana_pubkey::Pubkey;
-use tracing::{debug, error, warn};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
 
 use crate::bot::Bot;
-use crate::util::is_fatal_state_error;
+use crate::util::{is_fatal_state_error, now_ms};
+
+/// Explicit continuity state machine replacing the brittle `has_current_snapshot` boolean (C2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FeedState {
+    Live,
+    Degraded { since_ms: u64, reason: String },
+    Rebuilding,
+    Halted { reason: String },
+}
+
+impl FeedState {
+    pub(crate) fn is_live(&self) -> bool {
+        matches!(self, Self::Live)
+    }
+
+    pub(crate) fn degrade(&mut self, reason: impl Into<String>) {
+        if !matches!(self, Self::Halted { .. }) {
+            let since_ms = match self {
+                Self::Degraded { since_ms, .. } => *since_ms,
+                _ => now_ms(),
+            };
+            *self = Self::Degraded {
+                since_ms,
+                reason: reason.into(),
+            };
+        }
+    }
+}
 
 /// Returns whether a disconnect barrier appears later in this already-drained
 /// event sequence. Pre-barrier account data must be discarded because the
@@ -24,15 +55,73 @@ pub(crate) fn has_disconnect_after(events: &[FeedEvent], index: usize) -> bool {
         .any(|event| matches!(event, FeedEvent::Disconnected { .. }))
 }
 
+/// Attempts an internal HTTP snapshot rebuild when the feed is healthy and the
+/// local state is degraded/uncertain (C1/C2/C3/C5), clearing `is_uncertain()`
+/// atomically on success.
+pub(crate) fn try_recover_degraded(
+    bot: &mut Bot,
+    feed_state: &mut FeedState,
+    consecutive_failures: &mut u32,
+) -> bool {
+    if !bot.feed.is_healthy() {
+        return false;
+    }
+    if let FeedState::Degraded { since_ms, reason } = feed_state {
+        if bot.max_data_loss_secs > 0
+            && now_ms().saturating_sub(*since_ms) >= bot.max_data_loss_secs.saturating_mul(1_000)
+        {
+            let msg = format!(
+                "data loss exceeded {}s while degraded ({reason})",
+                bot.max_data_loss_secs
+            );
+            *feed_state = FeedState::Halted {
+                reason: msg.clone(),
+            };
+            bot.kill_switch.engage(&msg);
+            error!("{msg}");
+            return true;
+        }
+    }
+    *feed_state = FeedState::Rebuilding;
+    Metrics::inc(&bot.metrics.backpressure_rebuilds_total);
+    match bot.rebuild_snapshot() {
+        Ok(()) => {
+            bot.store.set_live_feed_active(true);
+            *feed_state = FeedState::Live;
+            *consecutive_failures = 0;
+            info!("internal HTTP snapshot rebuild succeeded; feed state restored to Live");
+            false
+        }
+        Err(err) => {
+            *consecutive_failures = (*consecutive_failures).saturating_add(1);
+            feed_state.degrade(format!("internal rebuild failed: {err}"));
+            warn!(
+                error = %err,
+                consecutive = *consecutive_failures,
+                "degraded snapshot rebuild failed"
+            );
+            if *consecutive_failures >= bot.max_consecutive_failures {
+                bot.kill_switch
+                    .engage("repeated degraded snapshot rebuild failures");
+                *feed_state = FeedState::Halted {
+                    reason: "repeated degraded snapshot rebuild failures".into(),
+                };
+                return true;
+            }
+            false
+        }
+    }
+}
+
 /// Apply every account update in an ordered feed batch, then execute at most
-/// one expensive engine cycle for the batch. Snapshot recovery remains a hard
-/// barrier: a failed rebuild leaves the state uncertain and prevents quoting.
+/// one expensive engine cycle for the batch. Self-heals from backpressure and
+/// uncertainty via internal HTTP rebuild rather than wedging until reconnect.
 pub(crate) fn process_account_updates(
     bot: &mut Bot,
     updates: Vec<AccountUpdate>,
     blockhash_source: &dyn BlockhashSource,
     wallet: &Pubkey,
-    has_current_snapshot: &mut bool,
+    feed_state: &mut FeedState,
     cycles: &mut u64,
     consecutive_failures: &mut u32,
 ) -> bool {
@@ -42,30 +131,42 @@ pub(crate) fn process_account_updates(
     if !bot.feed.is_healthy() {
         bot.store
             .mark_uncertain_external("WebSocket health flag is down during account batch");
-        *has_current_snapshot = false;
+        feed_state.degrade("WebSocket health flag down");
         return false;
     }
-    if !*has_current_snapshot || bot.store.is_uncertain() {
-        return false;
+    if !feed_state.is_live() || bot.store.is_uncertain() {
+        Metrics::inc(&bot.metrics.state_uncertain);
+        feed_state.degrade("store uncertain before batch");
+        if try_recover_degraded(bot, feed_state, consecutive_failures) {
+            return true;
+        }
+        if !feed_state.is_live() {
+            return false;
+        }
     }
 
+    let ingest_started = Instant::now();
     for update in updates {
         if !bot.feed.is_healthy() {
             bot.store
                 .mark_uncertain_external("WebSocket disconnected while applying account batch");
-            *has_current_snapshot = false;
+            feed_state.degrade("WebSocket disconnected mid-batch");
             return false;
         }
 
         if let Err(err) = bot.pipeline.publish(update) {
+            // C1: Drain backlog, mark uncertain, trigger immediate internal HTTP rebuild
+            // rather than leaving trading wedged until a WS reconnect!
+            let _ = bot.pipeline.drain();
             bot.store
                 .mark_uncertain_external(format!("ingestion pipeline backpressure: {err}"));
-            *has_current_snapshot = false;
+            Metrics::inc(&bot.metrics.state_uncertain);
+            feed_state.degrade(format!("pipeline backpressure: {err}"));
             error!(
                 error = %err,
-                "ingestion pipeline rejected an account update; state is uncertain"
+                "ingestion pipeline backpressure triggered; rebuilding snapshot internally"
             );
-            return false;
+            return try_recover_degraded(bot, feed_state, consecutive_failures);
         }
     }
 
@@ -74,7 +175,7 @@ pub(crate) fn process_account_updates(
         if !bot.feed.is_healthy() {
             bot.store
                 .mark_uncertain_external("WebSocket disconnected while applying account batch");
-            *has_current_snapshot = false;
+            feed_state.degrade("WebSocket disconnected during drain");
             return false;
         }
 
@@ -89,32 +190,17 @@ pub(crate) fn process_account_updates(
                     update.pubkey, existing.slot.0, update.slot
                 );
                 bot.store.mark_uncertain_external(reason.clone());
-                *has_current_snapshot = false;
+                feed_state.degrade(reason.clone());
                 warn!(reason = %reason, "account slot regression; rebuilding tracked state");
 
-                match bot.rebuild_snapshot() {
-                    Ok(()) => {
-                        bot.store.set_live_feed_active(true);
-                        *has_current_snapshot = true;
-                        changed = true;
-                        // The HTTP snapshot supersedes this regressed update.
-                        continue;
-                    }
-                    Err(err) => {
-                        *consecutive_failures = (*consecutive_failures).saturating_add(1);
-                        error!(
-                            error = %err,
-                            consecutive = *consecutive_failures,
-                            "account regression recovery failed; state remains uncertain"
-                        );
-                        if *consecutive_failures >= bot.max_consecutive_failures {
-                            bot.kill_switch
-                                .engage("repeated account regression recovery failures");
-                            return true;
-                        }
-                        return false;
-                    }
+                if try_recover_degraded(bot, feed_state, consecutive_failures) {
+                    return true;
                 }
+                if feed_state.is_live() {
+                    changed = true;
+                    continue;
+                }
+                return false;
             }
         }
 
@@ -122,6 +208,9 @@ pub(crate) fn process_account_updates(
             if is_fatal_state_error(&err) {
                 bot.kill_switch
                     .engage("account feed state integrity failure");
+                *feed_state = FeedState::Halted {
+                    reason: format!("account feed state integrity failure: {err}"),
+                };
                 error!(error = %err, "account feed state became unsafe");
                 return true;
             }
@@ -130,6 +219,10 @@ pub(crate) fn process_account_updates(
         }
         changed = true;
     }
+    Metrics::observe(
+        &bot.metrics.ingest_normalize_latency,
+        ingest_started.elapsed(),
+    );
 
     if !changed {
         return false;
@@ -148,6 +241,9 @@ pub(crate) fn process_account_updates(
         Err(err) => {
             bot.kill_switch
                 .engage("WebSocket-batch engine cycle failed");
+            *feed_state = FeedState::Halted {
+                reason: format!("cycle failed: {err}"),
+            };
             error!(cycle = *cycles, error = %err, "WebSocket-batch engine cycle failed");
             true
         }
@@ -228,17 +324,39 @@ mod feed_batch_barrier_tests {
             FeedEvent::AccountBatch(Vec::new()),
             FeedEvent::Disconnected {
                 provider: "ws".into(),
-                reason: "reconnect".into(),
+                reason: "drop".into(),
             },
             FeedEvent::Connected {
                 provider: "ws".into(),
             },
-            FeedEvent::AccountBatch(Vec::new()),
         ];
-
         assert!(has_disconnect_after(&events, 0));
         assert!(!has_disconnect_after(&events, 1));
         assert!(!has_disconnect_after(&events, 2));
-        assert!(!has_disconnect_after(&events, 3));
+    }
+
+    #[test]
+    fn feed_state_degrade_and_store_uncertain_recovery_transition() {
+        let mut state = FeedState::Live;
+        state.degrade("backpressure");
+        assert!(!state.is_live());
+        assert!(matches!(state, FeedState::Degraded { .. }));
+
+        let store = AccountStore::new();
+        store.mark_uncertain_external("backpressure");
+        assert!(store.is_uncertain());
+        store
+            .replace_all(vec![AccountUpdate {
+                pubkey: Pubkey::new_unique(),
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from([1u8; 4]),
+                slot: 1,
+                write_version: 1,
+                provider: arb_types::ProviderId::new("test-http"),
+                received_at_ns: arb_types::UnixTimestampNs(1),
+            }])
+            .unwrap();
+        store.set_live_feed_active(true);
+        assert!(!store.is_uncertain());
     }
 }

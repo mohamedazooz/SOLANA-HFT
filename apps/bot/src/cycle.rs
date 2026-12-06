@@ -81,6 +81,7 @@ impl Bot {
             Err(err) => return self.classify_cycle_error(err),
         };
         self.engine.observe_clock(clock);
+        Metrics::set(&self.metrics.slot_cadence_us, self.engine.cadence_us());
         Metrics::observe(&self.metrics.rpc_bootstrap_latency, clock_elapsed);
         let (blockhash, block_height, blockhash_elapsed) = match blockhash_result {
             Ok(result) => result,
@@ -89,6 +90,7 @@ impl Bot {
         Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
 
         if let Some(snapshots) = snapshots {
+            self.discovery_cache.clear();
             let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let missing = match apply_snapshots_round(
                 snapshots,
@@ -105,10 +107,8 @@ impl Bot {
         }
 
         let mut cycle_had_error = false;
-
-        // Clone the small loop list so the cycle can update pending/metrics
-        // state while iterating (no long-lived immutable borrow of `self`).
         let loops = self.loops.clone();
+        let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
         for loop_def in &loops {
             if self.kill_switch.is_engaged() {
                 break;
@@ -131,6 +131,7 @@ impl Bot {
                 self.risk.max_staleness_slots,
             ) {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
+                    Metrics::inc(&self.metrics.incoherent_refreshes_total);
                     if self.refresh_loop_keys(&bootstrap_keys).is_ok() {
                         self.store.bundle(
                             &bootstrap_keys,
@@ -158,26 +159,34 @@ impl Bot {
                 }
             };
 
-            let discovery_started = Instant::now();
-            let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
-            Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
-            let discovered = match discovery_result {
-                Ok(discovered) => discovered,
-                Err(err) => {
-                    if is_fatal_state_error(&err) {
-                        self.kill_switch
-                            .engage("state uncertainty or fork detected");
-                        return Err(err);
-                    }
-                    warn!(error = %err, "loop key discovery failed");
-                    cycle_had_error = true;
-                    continue;
-                }
-            };
-            let fresh: Vec<Pubkey> = discovered
-                .required
+            let cache_key = (loop_def.flash_reserve, loop_def.pool_a, loop_def.pool_b);
+            let discovered_keys_all: Vec<Pubkey> =
+                if let Some(cached) = self.discovery_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let discovery_started = Instant::now();
+                    let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
+                    Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
+                    let discovered = match discovery_result {
+                        Ok(discovered) => discovered,
+                        Err(err) => {
+                            if is_fatal_state_error(&err) {
+                                self.kill_switch
+                                    .engage("state uncertainty or fork detected");
+                                return Err(err);
+                            }
+                            warn!(error = %err, "loop key discovery failed");
+                            cycle_had_error = true;
+                            continue;
+                        }
+                    };
+                    let mut all_keys = discovered.required;
+                    all_keys.extend(discovered.optional);
+                    self.discovery_cache.insert(cache_key, all_keys.clone());
+                    all_keys
+                };
+            let fresh: Vec<Pubkey> = discovered_keys_all
                 .iter()
-                .chain(discovered.optional.iter())
                 .filter(|key| !self.tracked_keys.contains(key))
                 .copied()
                 .collect();
@@ -226,9 +235,9 @@ impl Bot {
             let accounts = match account_derivation_result {
                 Ok(accounts) => Ok(accounts),
                 Err(err) if is_incoherent_snapshot_error(&err) => {
+                    Metrics::inc(&self.metrics.incoherent_refreshes_total);
                     let mut refresh: Vec<Pubkey> = bootstrap_keys.to_vec();
-                    refresh.extend(discovered.required.iter().copied());
-                    refresh.extend(discovered.optional.iter().copied());
+                    refresh.extend(discovered_keys_all.iter().copied());
                     if self.refresh_loop_keys(&refresh).is_ok() {
                         self.build_loop_accounts(loop_def, clock, wallet)
                     } else {
@@ -237,8 +246,8 @@ impl Bot {
                 }
                 Err(err) => Err(err),
             };
-            let accounts = match accounts {
-                Ok(accounts) => accounts,
+            match accounts {
+                Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
                 Err(err) => {
                     if is_fatal_state_error(&err) {
                         self.kill_switch
@@ -247,24 +256,109 @@ impl Bot {
                     }
                     warn!(error = %err, "loop account derivation failed");
                     cycle_had_error = true;
-                    continue;
                 }
-            };
-
-            if !self.feed.is_healthy() {
-                self.store
-                    .mark_uncertain_external("WebSocket feed disconnected before evaluation");
-                return Ok(true);
             }
+        }
 
-            let evaluation_started = Instant::now();
-            let evaluation_result =
-                self.engine
-                    .run_once(loop_def, clock, &accounts, &blockhash, block_height);
-            Metrics::observe(
-                &self.metrics.evaluation_execution_latency,
-                evaluation_started.elapsed(),
-            );
+        if !self.feed.is_healthy() {
+            self.store
+                .mark_uncertain_external("WebSocket feed disconnected before evaluation");
+            return Ok(true);
+        }
+
+        let eval_results: Vec<(
+            ArbLoop,
+            ArbResult<Option<arb_executor::engine::CycleReport>>,
+            Duration,
+        )> = if self.eval_parallelism > 1 && ready_loops.len() > 1 {
+            let mut collected = Vec::with_capacity(ready_loops.len());
+            for chunk in ready_loops.chunks(self.eval_parallelism) {
+                let chunk_out = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|(loop_def, accounts)| {
+                            scope.spawn(|| {
+                                let started = Instant::now();
+                                let res = self.engine.run_once(
+                                    loop_def,
+                                    clock,
+                                    accounts,
+                                    &blockhash,
+                                    block_height,
+                                );
+                                (loop_def.clone(), res, started.elapsed())
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    chunk[0].0.clone(),
+                                    Err(ArbError::Executor("parallel eval worker panicked".into())),
+                                    Duration::ZERO,
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                collected.extend(chunk_out);
+            }
+            collected
+        } else {
+            ready_loops
+                .into_iter()
+                .map(|(loop_def, accounts)| {
+                    let started = Instant::now();
+                    let res =
+                        self.engine
+                            .run_once(&loop_def, clock, &accounts, &blockhash, block_height);
+                    (loop_def, res, started.elapsed())
+                })
+                .collect()
+        };
+
+        for (loop_def, evaluation_result, elapsed) in eval_results {
+            Metrics::observe(&self.metrics.evaluation_execution_latency, elapsed);
+            Metrics::observe(&self.metrics.quote_size_latency, elapsed);
+            let evaluation_result = match evaluation_result {
+                Err(err) if is_incoherent_snapshot_error(&err) => {
+                    Metrics::inc(&self.metrics.incoherent_refreshes_total);
+                    let mut refresh = vec![
+                        loop_def.flash_reserve,
+                        loop_def.loan_mint,
+                        loop_def.pool_a,
+                        loop_def.pool_b,
+                    ];
+                    let cache_key = (loop_def.flash_reserve, loop_def.pool_a, loop_def.pool_b);
+                    if let Some(cached) = self.discovery_cache.get(&cache_key) {
+                        refresh.extend(cached.iter().copied());
+                    }
+                    if self.refresh_loop_keys(&refresh).is_ok() {
+                        if let Ok(accounts) = self.build_loop_accounts(&loop_def, clock, wallet) {
+                            let retry_started = Instant::now();
+                            let retried = self.engine.run_once(
+                                &loop_def,
+                                clock,
+                                &accounts,
+                                &blockhash,
+                                block_height,
+                            );
+                            Metrics::observe(
+                                &self.metrics.evaluation_execution_latency,
+                                retry_started.elapsed(),
+                            );
+                            retried
+                        } else {
+                            Err(err)
+                        }
+                    } else {
+                        Err(err)
+                    }
+                }
+                other => other,
+            };
             match evaluation_result {
                 Ok(Some(report)) => {
                     log_cycle_report(&report, &self.audit);

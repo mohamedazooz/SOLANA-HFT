@@ -376,23 +376,12 @@ Kamino هنا مصدر القرض وليس DEX swap leg:
 الملف:
 `crates/arb-strategy/src/bamos.rs`
 
-الملف يحتوي تصميمًا مقترحًا باسم Boundary-Aware Multi-Objective Search، لكنه في النسخة التي راجعناها:
-- غير مُصدّر من `crates/arb-strategy/src/lib.rs` (لا يوجد `pub mod bamos`).
-- لا يستدعيه محرك التنفيذ.
-- `optimize_bamos()` ترجع `None` دائمًا.
-- `adaptive_interval_search()` ترجع `Vec::new()` دائمًا.
-- `dlmm_boundary_candidates` و`clmm_boundary_candidates` helpers تجريبية، ولا تمثل وحدها مسحًا دقيقًا لكل Bin/Tick.
+هذا الملف مُصدّر من `crates/arb-strategy/src/lib.rs` (`pub mod bamos;`) ويوفّر الدوال المساعدة المشتركة لتوليد حدود السيولة (`dlmm_boundary_candidates` و`clmm_boundary_candidates`) التي يستخدمها المُحسّن الإنتاجي في `optimizer.rs`. لا يوجد محرك منفصل باسم `optimize_bamos`؛ المحرك الإنتاجي الوحيد هو `optimize_loan_amount_scored` داخل `crates/arb-strategy/src/optimizer.rs`، وهو يجمع بين المرشحين المشتقين من الحدود والتقييم الدقيق (`evaluate_loop`).
 
-إذًا **لا نعتبر BAMOS محركًا فعالًا** ولا نستخدمه لاتخاذ قرارات تداول. الموجود الإنتاجي هو المنطق المطبق داخل `optimizer.rs`، الذي يحتوي بالفعل على توليد مرشحين Boundary-aware وتقييم Exact Quote.
-
-قبل توصيل BAMOS مستقبلًا يجب:
-1. تحديد واجهة evaluator حقيقية لكل من Approximate وExact.
-2. إثبات أن Approximate لا يرفض مرشحًا قد يكون مربحًا (لا False Negative غير مبرر).
-3. تنفيذ تقسيم قطاعات صحيح من حدود البروتوكول، وليس مضاعفات هندسية عامة فقط.
-4. تنفيذ Adaptive refinement بميزانية واضحة.
-5. إرجاع OptimalityClass صادق، وعدم استخدام ProvenGlobalOptimum بلا برهان.
-6. مقارنة النتائج مع Exhaustive Search على Domains صغيرة في الاختبارات.
-7. ربطه بالمحرك بعد إثبات parity، لا قبل ذلك.
+للتوسع المستقبلي فوق النموذج الحالي يجب:
+1. إثبات أن التقسيمات تغطي كل تغير سيولة ذي أثر في كل Bin/Tick.
+2. مقارنة النتائج مع Exhaustive Search على Domains صغيرة في الاختبارات.
+3. إرجاع OptimalityClass صادق، وعدم استخدام ProvenGlobalOptimum بلا برهان.
 
 ---
 

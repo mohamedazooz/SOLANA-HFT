@@ -3,10 +3,17 @@
 use arb_errors::{ArbResult, ConfigError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use solana_pubkey::Pubkey;
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
+
+mod env;
+mod validate;
+
+/// Sentinel representing an explicit `UNLIMITED` cap in non-mainnet modes.
+/// Never use `0` as an unlimited sentinel (Section 10 of BLOCKERS-AUDIT.md).
+pub const UNLIMITED_CAP: u64 = u64::MAX;
 
 /// Secret configuration value whose Debug representation is always redacted.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -54,6 +61,10 @@ pub mod pins {
     pub const KLEND_PROGRAM_ID: &str = "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD";
     /// Meteora DAMM v2 `cp-amm` (mainnet).
     pub const DAMM_PROGRAM_ID: &str = "cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG";
+    /// Raydium CPMM mainnet.
+    pub const RAYDIUM_CPMM_PROGRAM_ID: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+    /// Raydium CLMM mainnet.
+    pub const RAYDIUM_CLMM_PROGRAM_ID: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
     /// SPL Token program.
     pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
     /// SPL Token-2022 program.
@@ -71,6 +82,14 @@ pub mod pins {
 
     pub fn damm_program_id() -> Pubkey {
         Pubkey::from_str(DAMM_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn raydium_cpmm_program_id() -> Pubkey {
+        Pubkey::from_str(RAYDIUM_CPMM_PROGRAM_ID).expect("valid constant")
+    }
+
+    pub fn raydium_clmm_program_id() -> Pubkey {
+        Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid constant")
     }
 
     pub fn token_program_id() -> Pubkey {
@@ -114,6 +133,38 @@ impl AppMode {
 pub enum SignerBackend {
     Disabled,
     FileKeypair,
+    EnvKeypair,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ComputeUnitLimitMode {
+    Fixed,
+    #[default]
+    Measured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscoveryMode {
+    #[default]
+    Static,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigProfile {
+    Shadow,
+    Canary,
+    Live,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigOrigin {
+    Default,
+    File,
+    Profile,
+    Env,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,11 +181,8 @@ pub struct RiskConfig {
     /// mainnet-beta requires a positive explicit value.
     pub max_notional_raw: u64,
     /// Maximum compute-budget priority fee per transaction (lamports).
-    /// `0` (default) means no additional cap beyond
-    /// `max_compute_unit_price x compute_unit_limit`.
     pub max_priority_fee_lamports: u64,
-    /// Maximum validator tip per transaction (lamports). `0` (default) means
-    /// no cap; the Jito minimum bundle tip is still enforced when tips are on.
+    /// Maximum validator tip per transaction (lamports).
     pub max_tip_lamports: u64,
     /// Maximum snapshot age tolerated for any required account (slots).
     pub max_staleness_slots: u64,
@@ -144,8 +192,14 @@ pub struct RiskConfig {
     pub max_bin_arrays_per_swap: usize,
     /// Serialized-envelope size cap (v1 hard limit is 4096 bytes).
     pub max_message_size: usize,
-    /// Compute-unit cap submitted with the transaction.
+    /// Compute-unit ceiling submitted with the transaction (or initial measurement ceiling).
     pub compute_unit_limit: u32,
+    /// Whether `compute_unit_limit` is passed fixed or dynamically tuned from simulation.
+    pub compute_unit_limit_mode: ComputeUnitLimitMode,
+    /// Safety margin (bps) added on top of simulated `units_consumed` in measured mode.
+    pub cu_safety_margin_bps: u64,
+    /// Fixed CU overhead added on top of scaled simulated `units_consumed` in measured mode.
+    pub cu_fixed_overhead: u32,
     /// Compute-unit price cap (micro-lamports per CU).
     pub max_compute_unit_price: u64,
     /// If non-empty, only these pool pubkeys are traded.
@@ -156,16 +210,14 @@ pub struct RiskConfig {
     pub mint_allowlist: Vec<Pubkey>,
     /// Reject quotes whose required bin-array count exceeds the bound.
     pub reject_on_bin_array_bound: bool,
-    /// Maximum slippage tolerated per swap leg, in basis points. `0`
-    /// (default) is fail-closed: closing legs require the exact quoted
-    /// output. Set an operating tolerance via `MAX_SLIPPAGE_BPS`.
+    /// Maximum slippage tolerated per swap leg, in basis points.
     pub max_slippage_bps: u64,
     /// Maximum realized daily loss in lamports before new trades are blocked.
-    /// `0` disables the check; live mainnet-beta requires a positive value.
     pub max_daily_loss_lamports: u64,
-    /// Maximum submissions in any rolling 60-second window. `0` disables the
-    /// check; live mainnet-beta requires a positive value.
+    /// Maximum submissions in any rolling 60-second window.
     pub max_trades_per_minute: u32,
+    /// Per-pool notional exposure cap (raw units; `UNLIMITED_CAP` in non-mainnet defaults).
+    pub max_pool_exposure_raw: u64,
     /// Loaded-accounts-data cap submitted in the v1 message config. Unset
     /// budgets zero bytes on v1 and fails at account loading, so a positive
     /// value is mandatory.
@@ -176,21 +228,25 @@ impl Default for RiskConfig {
     fn default() -> Self {
         Self {
             min_net_profit_raw: 0,
-            max_notional_raw: 0,
-            max_priority_fee_lamports: 0,
-            max_tip_lamports: 0,
-            max_staleness_slots: 2,
-            max_slot_skew: 0,
-            max_bin_arrays_per_swap: 4,
+            max_notional_raw: UNLIMITED_CAP,
+            max_priority_fee_lamports: 100_000,
+            max_tip_lamports: 500_000,
+            max_staleness_slots: 4,
+            max_slot_skew: 2,
+            max_bin_arrays_per_swap: 8,
             max_message_size: 4_096,
             compute_unit_limit: 1_400_000,
-            max_compute_unit_price: 5_000_000,
+            compute_unit_limit_mode: ComputeUnitLimitMode::Measured,
+            cu_safety_margin_bps: 1_000,
+            cu_fixed_overhead: 10_000,
+            max_compute_unit_price: 500_000,
             pool_allowlist: Vec::new(),
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
-            max_slippage_bps: 0,
-            max_daily_loss_lamports: 0,
-            max_trades_per_minute: 0,
+            max_slippage_bps: 30,
+            max_daily_loss_lamports: 1_000_000_000,
+            max_trades_per_minute: 60,
+            max_pool_exposure_raw: UNLIMITED_CAP,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
         }
     }
@@ -209,7 +265,7 @@ impl Default for MeteoraConfig {
     fn default() -> Self {
         Self {
             program_id: pins::dlmm_program_id(),
-            quote_bin_arrays_take: 3,
+            quote_bin_arrays_take: 6,
         }
     }
 }
@@ -238,12 +294,42 @@ impl Default for KaminoConfig {
 pub struct DammConfig {
     #[serde(with = "pubkey_serde")]
     pub program_id: Pubkey,
+    /// Step size (bps) used when building DAMM v2 liquidity depth profiles.
+    pub depth_step_bps: u16,
 }
 
 impl Default for DammConfig {
     fn default() -> Self {
         Self {
             program_id: pins::damm_program_id(),
+            depth_step_bps: 25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RaydiumConfig {
+    #[serde(with = "pubkey_serde")]
+    pub cpmm_program_id: Pubkey,
+    #[serde(with = "pubkey_serde")]
+    pub clmm_program_id: Pubkey,
+    /// Maximum initialized tick arrays walked/prefetched per CLMM swap quote.
+    pub clmm_tick_arrays_per_quote: usize,
+    /// Maximum step iterations inside CLMM exact-input tick walk.
+    pub clmm_max_walk_steps: usize,
+    /// Maximum bitmap extension navigation steps in CLMM.
+    pub clmm_extension_nav_cap: usize,
+}
+
+impl Default for RaydiumConfig {
+    fn default() -> Self {
+        Self {
+            cpmm_program_id: pins::raydium_cpmm_program_id(),
+            clmm_program_id: pins::raydium_clmm_program_id(),
+            clmm_tick_arrays_per_quote: 8,
+            clmm_max_walk_steps: 4_096,
+            clmm_extension_nav_cap: 64,
         }
     }
 }
@@ -278,9 +364,18 @@ pub struct StrategyConfig {
     /// depth-derived candidate ceiling on top of the utilization fraction.
     pub borrow_depth_safety_bps: u64,
     /// Fixed valuation of one lamport in loan-mint raw units (num / den).
-    /// Required (non-null) whenever lamport costs are paid at all; the engine
-    /// rejects cycles with lamport costs and no valuation.
+    /// Used as static-oracle seed when no live pool-derived oracle is selected.
     pub loan_mint_raw_per_lamport: Option<(u64, u64)>,
+    /// Maximum tolerated age (ms) for an oracle quote before rejection (`0` = disabled).
+    pub max_price_age_ms: u64,
+    /// Maximum tolerated oracle confidence width (bps) (`0` = disabled).
+    pub max_price_confidence_bps: u64,
+    /// Minimum legal flash-loan principal (must be >= 2 for kLend min fee).
+    pub min_loan_amount: u64,
+    /// Maximum discovery->fetch fixpoint rounds per loop view build.
+    pub max_discovery_rounds: usize,
+    /// Parallel worker threads for loop evaluation (`1` = sequential).
+    pub eval_parallelism: usize,
     /// Dynamic Jito tip as a percentage (bps) of gross profit (docs/12
     /// stage 3). `None` disables the dynamic tip (a zero tip is paid) and the
     /// configured `risk.max_tip_lamports` still bounds the value.
@@ -305,6 +400,8 @@ pub struct StrategyConfig {
     /// Conservative cold-start landing prior (basis points) used until the
     /// fee-bucket/global EWMA has enough finalized observations.
     pub landing_prior_bps: u16,
+    /// Fee-bucket granularity (lamports) for landing EWMA tracking.
+    pub landing_fee_bucket_lamports: u64,
     /// Optional `host:port` Prometheus metrics endpoint. `None` disables it.
     pub metrics_bind: Option<String>,
     /// Candidate loops to evaluate each cycle.
@@ -319,6 +416,11 @@ impl Default for StrategyConfig {
             borrow_liquidity_utilization_bps: 5_000,
             borrow_depth_safety_bps: 10_000,
             loan_mint_raw_per_lamport: None,
+            max_price_age_ms: 5_000,
+            max_price_confidence_bps: 200,
+            min_loan_amount: 2,
+            max_discovery_rounds: 8,
+            eval_parallelism: 1,
             jito_tip_profit_bps: None,
             priority_fee_percentile_bps: 7_500,
             priority_fee_refresh_ms: 1_000,
@@ -328,6 +430,7 @@ impl Default for StrategyConfig {
             landing_ewma_alpha_bps: 2_000,
             landing_min_samples: 8,
             landing_prior_bps: 2_500,
+            landing_fee_bucket_lamports: 10_000,
             metrics_bind: None,
             loops: Vec::new(),
         }
@@ -341,6 +444,8 @@ impl Default for StrategyConfig {
 pub struct JitoConfig {
     /// Block-engine JSON-RPC endpoint used by the bundle dispatcher.
     pub block_engine_url: String,
+    /// Ordered fallback block-engine endpoints across regions.
+    pub block_engine_fallback_urls: Vec<String>,
     /// When false (the default) transactions are sent via the regular RPC
     /// submitter only; trailing tip transfers only help inside a bundle.
     pub bundle_enabled: bool,
@@ -353,16 +458,24 @@ pub struct JitoConfig {
     /// these addresses (chosen pseudorandomly per cycle by slot).
     #[serde(with = "pubkey_vec_serde")]
     pub tip_accounts: Vec<Pubkey>,
+    /// Interval (seconds) for validating `tip_accounts` against Jito `getTipAccounts` (`0` = disabled).
+    pub tip_accounts_refresh_secs: u64,
+    /// Optional `jitodontfront` marker account added read-only to protect against sandwiching.
+    #[serde(with = "pubkey_opt_serde")]
+    pub dont_front_account: Option<Pubkey>,
 }
 
 impl Default for JitoConfig {
     fn default() -> Self {
         Self {
             block_engine_url: "https://mainnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+            block_engine_fallback_urls: Vec::new(),
             bundle_enabled: false,
             dbi_url: None,
             dbi_auth_uuid: None,
             tip_accounts: JitoConfig::mainnet_tip_accounts(),
+            tip_accounts_refresh_secs: 300,
+            dont_front_account: None,
         }
     }
 }
@@ -388,6 +501,76 @@ impl JitoConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
+pub struct DiscoveryConfig {
+    pub mode: DiscoveryMode,
+    pub inventory_file: Option<String>,
+    pub max_pools_per_dex: usize,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            mode: DiscoveryMode::Static,
+            inventory_file: None,
+            max_pools_per_dex: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RuntimeConfig {
+    pub grpc_endpoint: Option<String>,
+    pub grpc_token: Option<SecretString>,
+    pub pipeline_capacity: usize,
+    pub poll_ms: u64,
+    pub max_feed_events_per_tick: usize,
+    pub landing_poll_interval_ms: u64,
+    pub max_landing_polls_per_tick: usize,
+    pub startup_probe_timeout_ms: u64,
+    pub rpc_request_timeout_ms: u64,
+    pub rpc_max_failures_before_cooldown: u32,
+    pub rpc_cooldown_ms: u64,
+    pub metrics_read_timeout_ms: u64,
+    pub metrics_write_timeout_ms: u64,
+    pub min_bundle_tip_lamports: u64,
+    pub min_blockhash_margin: u64,
+    pub lamports_per_signature: u64,
+    pub max_lamports_per_signature: u64,
+    pub kill_switch_file: Option<String>,
+    pub kill_switch_auto_reset_after_secs: u64,
+    pub max_data_loss_secs: u64,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            grpc_endpoint: None,
+            grpc_token: None,
+            pipeline_capacity: 16_384,
+            poll_ms: 1_000,
+            max_feed_events_per_tick: 256,
+            landing_poll_interval_ms: 1_000,
+            max_landing_polls_per_tick: 4,
+            startup_probe_timeout_ms: 5_000,
+            rpc_request_timeout_ms: 10_000,
+            rpc_max_failures_before_cooldown: 3,
+            rpc_cooldown_ms: 1_000,
+            metrics_read_timeout_ms: 500,
+            metrics_write_timeout_ms: 2_000,
+            min_bundle_tip_lamports: 1_000,
+            min_blockhash_margin: 2,
+            lamports_per_signature: 5_000,
+            max_lamports_per_signature: 10_000,
+            kill_switch_file: None,
+            kill_switch_auto_reset_after_secs: 0,
+            max_data_loss_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct Config {
     pub cluster: Cluster,
     pub app_mode: AppMode,
@@ -399,6 +582,11 @@ pub struct Config {
     /// Ordered backup WebSocket endpoints used after the primary disconnects.
     pub ws_fallback_urls: Vec<String>,
     pub signer_backend: SignerBackend,
+    pub signer_keypair_env: Option<String>,
+    pub allow_file_keypair_mainnet: bool,
+    #[serde(with = "pubkey_vec_serde")]
+    pub signer_allowed_programs: Vec<Pubkey>,
+    pub signer_max_tx_value_lamports: u64,
     pub enable_live_submit: bool,
     pub keypair_path: Option<String>,
     /// Wallet whose token accounts execute the arbitrage. Required for
@@ -411,7 +599,12 @@ pub struct Config {
     pub meteora: MeteoraConfig,
     pub kamino: KaminoConfig,
     pub damm: DammConfig,
+    pub raydium: RaydiumConfig,
     pub strategy: StrategyConfig,
+    pub discovery: DiscoveryConfig,
+    pub runtime: RuntimeConfig,
+    #[serde(skip)]
+    pub origins: BTreeMap<&'static str, ConfigOrigin>,
 }
 
 impl Default for Config {
@@ -424,6 +617,10 @@ impl Default for Config {
             ws_url: None,
             ws_fallback_urls: Vec::new(),
             signer_backend: SignerBackend::Disabled,
+            signer_keypair_env: Some("SIGNER_KEYPAIR_JSON".to_string()),
+            allow_file_keypair_mainnet: false,
+            signer_allowed_programs: Vec::new(),
+            signer_max_tx_value_lamports: 1_000_000_000,
             enable_live_submit: false,
             keypair_path: None,
             wallet_pubkey: None,
@@ -432,7 +629,11 @@ impl Default for Config {
             meteora: MeteoraConfig::default(),
             kamino: KaminoConfig::default(),
             damm: DammConfig::default(),
+            raydium: RaydiumConfig::default(),
             strategy: StrategyConfig::default(),
+            discovery: DiscoveryConfig::default(),
+            runtime: RuntimeConfig::default(),
+            origins: BTreeMap::new(),
         }
     }
 }
@@ -440,533 +641,108 @@ impl Default for Config {
 impl Config {
     pub fn load_file(path: &str) -> ArbResult<Self> {
         let raw = std::fs::read_to_string(path)?;
-        let cfg: Config = serde_json::from_str(&raw)?;
+        let mut cfg: Config = serde_json::from_str(&raw)?;
+        cfg.origins.insert("file", ConfigOrigin::File);
         Ok(cfg)
     }
 
     /// Applies `.env`-style overrides consistent with the repository's
     /// `.env.example` contract, then validates.
     pub fn with_env_overrides(mut self) -> ArbResult<Self> {
-        if let Ok(v) = std::env::var("APP_MODE") {
-            self.app_mode = match v.as_str() {
-                "read-only" => AppMode::ReadOnly,
-                "shadow" => AppMode::Shadow,
-                "canary" => AppMode::Canary,
-                "production" | "live" => AppMode::Production,
-                other => {
-                    return Err(ConfigError::InvalidValue {
-                        field: "APP_MODE",
-                        reason: format!("unknown mode {other}"),
-                    }
-                    .into())
-                }
-            };
-        }
-        if let Ok(v) = std::env::var("SOLANA_CLUSTER") {
-            self.cluster = match v.as_str() {
-                "mainnet-beta" => Cluster::MainnetBeta,
-                "devnet" => Cluster::Devnet,
-                "localnet" => Cluster::Localnet,
-                other => {
-                    return Err(ConfigError::InvalidValue {
-                        field: "SOLANA_CLUSTER",
-                        reason: format!("unknown cluster {other}"),
-                    }
-                    .into())
-                }
-            };
-        }
-        // Canonical names win; SOLANA_* aliases support the operator's shared .env.
-        for key in [
-            "RPC_HTTP_URL",
-            "SOLANA_RPC_PRIMARY",
-            "SOLANA_RPC_URL",
-            "ALCHEMY_RPC_URL",
-            "ALCHEMY_SOLANA_RPC_1",
-            "HELIUS_RPC_URL",
-            "HELIUS_RPC_URL_1",
-            "SOLAMI_RPC_2",
-            "SHYFT_RPC_URL",
-            "NODIT_SOLANA_RPC_URL",
-            "SOLANA_PUBLICNODE_RPC",
-            "ONFINALITY_RPC_URL",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    self.rpc_http_url = Some(value.trim().to_string());
-                    break;
-                }
-            }
-        }
-        let mut rpc_fallbacks = self.rpc_http_fallback_urls.clone();
-        for key in ["RPC_HTTP_FALLBACK_URLS", "SOLANA_RPC_FALLBACK_URLS"] {
-            if let Ok(value) = std::env::var(key) {
-                rpc_fallbacks.extend(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                        .map(str::to_string),
-                );
-            }
-        }
-        for index in 1..=8 {
-            if let Ok(value) = std::env::var(format!("SOLANA_RPC_FALLBACK_{index}")) {
-                if !value.trim().is_empty() {
-                    rpc_fallbacks.push(value.trim().to_string());
-                }
-            }
-        }
-        // Provider-specific keys from the local key-filter inventory. Only
-        // HTTP JSON-RPC endpoints belong here; non-RPC feeds are excluded.
-        for key in [
-            "SOLAMI_RPC_2",
-            "ALCHEMY_SOLANA_RPC_1",
-            "HELIUS_RPC_URL_1",
-            "HELIUS_RPC_URL_2",
-            "SHYFT_RPC_URL",
-            "NODIT_SOLANA_RPC_URL",
-            "SOLANA_PUBLICNODE_RPC",
-            "ONFINALITY_RPC_URL",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    rpc_fallbacks.push(value.trim().to_string());
-                }
-            }
-        }
-        let primary_rpc = self.rpc_http_url.clone();
-        let mut seen_rpc = HashSet::new();
-        self.rpc_http_fallback_urls = rpc_fallbacks
-            .into_iter()
-            .filter(|u| Some(u.as_str()) != primary_rpc.as_deref())
-            .filter(|u| seen_rpc.insert(u.clone()))
-            .collect();
-        for key in [
-            "WS_URL",
-            "SOLANA_WS_PRIMARY",
-            "HELIUS_WS_URL",
-            "HELIUS_WS_URL_1",
-            "SOLANA_MAINNET_PUBLIC_WS",
-            "SOLANA_PUBLICNODE_WS",
-            "ALCHEMY_WS_URL",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    self.ws_url = Some(value.trim().to_string());
-                    break;
-                }
-            }
-        }
-        let mut ws_fallbacks = self.ws_fallback_urls.clone();
-        for key in ["WS_FALLBACK_URLS", "SOLANA_WS_RPC_FALLBACK_URLS"] {
-            if let Ok(value) = std::env::var(key) {
-                ws_fallbacks.extend(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|u| !u.is_empty())
-                        .map(str::to_string),
-                );
-            }
-        }
-        // The supplied SOLANA_WS_FALLBACK_2 is a PumpPortal event socket, not JSON-RPC PubSub.
-        for key in ["SOLANA_WS_FALLBACK_1", "SOLANA_WS_RPC_FALLBACK_1"] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    ws_fallbacks.push(value.trim().to_string());
-                }
-            }
-        }
-        for index in 2..=8 {
-            if let Ok(value) = std::env::var(format!("SOLANA_WS_RPC_FALLBACK_{index}")) {
-                if !value.trim().is_empty() {
-                    ws_fallbacks.push(value.trim().to_string());
-                }
-            }
-        }
-        // Only known JSON-RPC PubSub endpoints are eligible WS failovers.
-        // Shyft/Alchemy custom sockets and PumpPortal event feeds are not
-        // interchangeable with Solana accountSubscribe/slotSubscribe.
-        for key in [
-            "HELIUS_WS_URL",
-            "HELIUS_WS_URL_1",
-            "HELIUS_WS_URL_2",
-            "SOLANA_MAINNET_PUBLIC_WS",
-            "SOLANA_PUBLICNODE_WS",
-            "ALCHEMY_WS_URL",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    ws_fallbacks.push(value.trim().to_string());
-                }
-            }
-        }
-        let primary_ws = self.ws_url.clone();
-        let mut seen_ws = HashSet::new();
-        self.ws_fallback_urls = ws_fallbacks
-            .into_iter()
-            .filter(|u| Some(u.as_str()) != primary_ws.as_deref())
-            .filter(|u| seen_ws.insert(u.clone()))
-            .collect();
-        if let Ok(v) = std::env::var("SIGNER_BACKEND") {
-            self.signer_backend = match v.as_str() {
-                "disabled" => SignerBackend::Disabled,
-                "file" => SignerBackend::FileKeypair,
-                other => {
-                    return Err(ConfigError::InvalidValue {
-                        field: "SIGNER_BACKEND",
-                        reason: format!("unknown backend {other}"),
-                    }
-                    .into())
-                }
-            };
-        }
-        if let Ok(v) = std::env::var("ENABLE_LIVE_SUBMIT") {
-            self.enable_live_submit = v == "true";
-        }
-        if let Ok(v) = std::env::var("KEYPAIR_PATH") {
-            if !v.trim().is_empty() {
-                self.keypair_path = Some(v.trim().to_string());
-            }
-        }
-        if let Ok(v) = std::env::var("WALLET_PUBKEY") {
-            if !v.trim().is_empty() {
-                self.wallet_pubkey =
-                    Some(
-                        Pubkey::from_str(v.trim()).map_err(|err| ConfigError::InvalidValue {
-                            field: "WALLET_PUBKEY",
-                            reason: format!("invalid public key: {err}"),
-                        })?,
-                    );
-            }
-        }
-        if let Ok(v) = std::env::var("JITO_BLOCK_ENGINE_URL") {
-            if !v.is_empty() {
-                self.jito.block_engine_url = v;
-            }
-        }
-        if let Ok(v) = std::env::var("JITO_BUNDLE_ENABLED") {
-            self.jito.bundle_enabled = v == "true";
-        }
-        if let Ok(v) = std::env::var("JITO_DBI_URL") {
-            if !v.is_empty() {
-                self.jito.dbi_url = Some(v);
-            }
-        }
-        if let Ok(v) = std::env::var("JITO_DBI_UUID") {
-            if !v.is_empty() {
-                self.jito.dbi_auth_uuid = Some(SecretString::new(v));
-            }
-        }
-        if let Some(v) = env_u64("MAX_DAILY_LOSS_LAMPORTS", "MAX_DAILY_LOSS_LAMPORTS")? {
-            self.risk.max_daily_loss_lamports = v;
-        }
-        if let Some(v) = env_u64("MAX_TRADES_PER_MINUTE", "MAX_TRADES_PER_MINUTE")? {
-            self.risk.max_trades_per_minute =
-                u32::try_from(v).map_err(|_| ConfigError::InvalidValue {
-                    field: "MAX_TRADES_PER_MINUTE",
-                    reason: "must fit u32".to_string(),
-                })?;
-        }
-        if let Some(v) = env_i128("MIN_NET_PROFIT_RAW", "MIN_NET_PROFIT_RAW")? {
-            self.risk.min_net_profit_raw = v;
-        }
-        if let Some(v) = env_u64("MAX_NOTIONAL_RAW", "MAX_NOTIONAL_RAW")? {
-            self.risk.max_notional_raw = v;
-        }
-        if let Some(v) = env_u64("MAX_SLIPPAGE_BPS", "MAX_SLIPPAGE_BPS")? {
-            self.risk.max_slippage_bps = v;
-        }
-        if let Some(v) = env_u64("MAX_STALENESS_SLOTS", "MAX_STALENESS_SLOTS")? {
-            self.risk.max_staleness_slots = v;
-        }
-        if let Some(v) = env_u64("MAX_SLOT_SKEW", "MAX_SLOT_SKEW")? {
-            self.risk.max_slot_skew = v;
-        }
-        if let Some(v) = env_u64("ACCOUNT_REFRESH_SECS", "ACCOUNT_REFRESH_SECS")? {
-            self.strategy.account_refresh_secs = v;
-        }
-        if let Some(v) = env_u64("MAX_PRIORITY_FEE_LAMPORTS", "MAX_PRIORITY_FEE_LAMPORTS")? {
-            self.risk.max_priority_fee_lamports = v;
-        }
-        if let Some(v) = env_u64("MAX_TIP_LAMPORTS", "MAX_TIP_LAMPORTS")? {
-            self.risk.max_tip_lamports = v;
-        }
-        if let Some(v) = env_u64(
-            "BORROW_OPTIMIZER_MAX_EVALUATIONS",
-            "BORROW_OPTIMIZER_MAX_EVALUATIONS",
-        )? {
-            self.strategy.optimizer_candidates =
-                usize::try_from(v).map_err(|_| ConfigError::InvalidValue {
-                    field: "BORROW_OPTIMIZER_MAX_EVALUATIONS",
-                    reason: "must fit usize".to_string(),
-                })?;
-        }
-        if let Some(v) = env_u64(
-            "BORROW_LIQUIDITY_UTILIZATION_BPS",
-            "BORROW_LIQUIDITY_UTILIZATION_BPS",
-        )? {
-            self.strategy.borrow_liquidity_utilization_bps = v;
-        }
-        if let Some(v) = env_u64("BORROW_DEPTH_SAFETY_BPS", "BORROW_DEPTH_SAFETY_BPS")? {
-            self.strategy.borrow_depth_safety_bps = v;
-        }
-        if let Some(v) = env_u64("PRIORITY_FEE_PERCENTILE_BPS", "PRIORITY_FEE_PERCENTILE_BPS")? {
-            self.strategy.priority_fee_percentile_bps =
-                u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
-                    field: "PRIORITY_FEE_PERCENTILE_BPS",
-                    reason: "must fit u16".to_string(),
-                })?;
-        }
-        if let Some(v) = env_u64("PRIORITY_FEE_REFRESH_MS", "PRIORITY_FEE_REFRESH_MS")? {
-            self.strategy.priority_fee_refresh_ms = v;
-        }
-        if let Some(v) = env_u64("RECONCILE_EVERY_N_CYCLES", "RECONCILE_EVERY_N_CYCLES")? {
-            self.strategy.reconcile_every_n_cycles = v;
-        }
-        if let Some(v) = env_u64("MAX_RECONCILE_SLOT_DELTA", "MAX_RECONCILE_SLOT_DELTA")? {
-            self.strategy.max_reconcile_slot_delta = v;
-        }
-        if let Ok(v) = std::env::var("METRICS_BIND") {
-            if !v.is_empty() {
-                self.strategy.metrics_bind = Some(v);
-            }
-        }
+        env::apply_env_overrides(&mut self)?;
         self.validate()
     }
 
     pub fn validate(&self) -> ArbResult<Self> {
-        for (field, url) in self
-            .rpc_http_url
-            .iter()
-            .map(|url| ("RPC_HTTP_URL", url))
-            .chain(
-                self.rpc_http_fallback_urls
-                    .iter()
-                    .map(|url| ("RPC_HTTP_FALLBACK_URLS", url)),
-            )
-        {
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err(ConfigError::InvalidValue {
-                    field,
-                    reason: "must use http:// or https://".to_string(),
-                }
-                .into());
-            }
-        }
-        for (field, url) in self.ws_url.iter().map(|url| ("WS_URL", url)).chain(
-            self.ws_fallback_urls
-                .iter()
-                .map(|url| ("WS_FALLBACK_URLS", url)),
-        ) {
-            if !(url.starts_with("wss://") || url.starts_with("ws://")) {
-                return Err(ConfigError::InvalidValue {
-                    field,
-                    reason: "must use ws:// or wss://".to_string(),
-                }
-                .into());
-            }
-        }
-        if self.enable_live_submit && !self.app_mode.allows_live_submission() {
-            return Err(ConfigError::LiveSubmitForbidden(mode_name(self.app_mode)).into());
-        }
-        if self.app_mode.allows_live_submission() {
-            if self.signer_backend == SignerBackend::Disabled || self.rpc_http_url.is_none() {
-                return Err(ConfigError::LiveModeIncomplete.into());
-            }
-            if self.cluster == Cluster::MainnetBeta {
-                if self.risk.max_notional_raw == 0 {
-                    return Err(ConfigError::MainnetSafetyViolated.into());
-                }
-                if self.risk.min_net_profit_raw <= 0 {
-                    return Err(ConfigError::MainnetSafetyViolated.into());
-                }
-                if self.risk.max_daily_loss_lamports == 0 || self.risk.max_trades_per_minute == 0 {
-                    return Err(ConfigError::MainnetSafetyViolated.into());
-                }
-            }
-        }
-        if self.risk.max_message_size == 0 || self.risk.max_message_size > 4_096 {
-            return Err(ConfigError::InvalidValue {
-                field: "risk.max_message_size",
-                reason: "v1 envelope limit is 4096 bytes".to_string(),
-            }
-            .into());
-        }
-        if self.risk.max_slippage_bps >= 10_000 {
-            return Err(ConfigError::InvalidValue {
-                field: "risk.max_slippage_bps",
-                reason: "must be in 0..10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if !(1..=10_000).contains(&self.strategy.borrow_liquidity_utilization_bps) {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.borrow_liquidity_utilization_bps",
-                reason: "must be in 1..=10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if !(1..=10_000).contains(&self.strategy.borrow_depth_safety_bps) {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.borrow_depth_safety_bps",
-                reason: "must be in 1..=10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if self.risk.loaded_accounts_data_size_limit == 0 {
-            return Err(ConfigError::InvalidValue {
-                field: "risk.loaded_accounts_data_size_limit",
-                reason: "must be > 0: v1 budgets zero when unset".to_string(),
-            }
-            .into());
-        }
-        if self.jito.bundle_enabled && self.jito.tip_accounts.is_empty() {
-            return Err(ConfigError::InvalidValue {
-                field: "jito.tip_accounts",
-                reason: "bundle dispatch requires at least one tip account".to_string(),
-            }
-            .into());
-        }
-        if !self.jito.block_engine_url.starts_with("https://") {
-            return Err(ConfigError::InvalidValue {
-                field: "jito.block_engine_url",
-                reason: "must be an https URL".to_string(),
-            }
-            .into());
-        }
-        match (&self.jito.dbi_url, &self.jito.dbi_auth_uuid) {
-            (None, None) => {}
-            (Some(url), Some(uuid))
-                if (url.starts_with("http://") || url.starts_with("https://"))
-                    && !uuid.expose_secret().trim().is_empty() => {}
-            (Some(_), Some(_)) => {
-                return Err(ConfigError::InvalidValue {
-                    field: "jito.dbi_url / jito.dbi_auth_uuid",
-                    reason: "DBI URL must be http(s) and DBI UUID must be non-empty".to_string(),
-                }
-                .into());
-            }
-            _ => {
-                return Err(ConfigError::InvalidValue {
-                    field: "jito.dbi_url / jito.dbi_auth_uuid",
-                    reason: "configure both JITO_DBI_URL and JITO_DBI_UUID, or neither".to_string(),
-                }
-                .into());
-            }
-        }
-        if self.risk.compute_unit_limit == 0 || self.risk.compute_unit_limit > 1_400_000 {
-            return Err(ConfigError::InvalidValue {
-                field: "risk.compute_unit_limit",
-                reason: "must be in 1..=1_400_000".to_string(),
-            }
-            .into());
-        }
-        if self.risk.max_bin_arrays_per_swap == 0 || self.risk.max_bin_arrays_per_swap > 32 {
-            return Err(ConfigError::InvalidValue {
-                field: "risk.max_bin_arrays_per_swap",
-                reason: "must be in 1..=32".to_string(),
-            }
-            .into());
-        }
-        if self.meteora.quote_bin_arrays_take == 0
-            || usize::from(self.meteora.quote_bin_arrays_take) > self.risk.max_bin_arrays_per_swap
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "meteora.quote_bin_arrays_take",
-                reason: "must be in 1..=risk.max_bin_arrays_per_swap".to_string(),
-            }
-            .into());
-        }
-        if let Some(bps) = self.strategy.jito_tip_profit_bps {
-            if bps > 10_000 {
-                return Err(ConfigError::InvalidValue {
-                    field: "strategy.jito_tip_profit_bps",
-                    reason: "must be in 0..=10_000 bps of gross profit".to_string(),
-                }
-                .into());
-            }
-        }
-        if self.strategy.priority_fee_percentile_bps > 10_000 {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.priority_fee_percentile_bps",
-                reason: "must be in 0..=10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if self.strategy.priority_fee_refresh_ms == 0 {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.priority_fee_refresh_ms",
-                reason: "must be > 0".to_string(),
-            }
-            .into());
-        }
-        if self.strategy.landing_ewma_alpha_bps > 10_000 {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.landing_ewma_alpha_bps",
-                reason: "must be in 0..=10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if self.strategy.landing_min_samples == 0 {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.landing_min_samples",
-                reason: "must be >= 1".to_string(),
-            }
-            .into());
-        }
-        if self.strategy.landing_prior_bps > 10_000 {
-            return Err(ConfigError::InvalidValue {
-                field: "strategy.landing_prior_bps",
-                reason: "must be in 0..=10_000 bps".to_string(),
-            }
-            .into());
-        }
-        if let Some(bind) = &self.strategy.metrics_bind {
-            if bind.is_empty() || !bind.contains(':') {
-                return Err(ConfigError::InvalidValue {
-                    field: "strategy.metrics_bind",
-                    reason: "must be host:port".to_string(),
-                }
-                .into());
-            }
-        }
-        if matches!(self.signer_backend, SignerBackend::FileKeypair) && self.keypair_path.is_none()
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "signer_backend",
-                reason: "file backend requires keypair_path".to_string(),
-            }
-            .into());
-        }
-        if self.kamino.reserve != Pubkey::default()
-            && !self.strategy.loops.is_empty()
-            && !self
-                .strategy
-                .loops
-                .iter()
-                .any(|l| l.flash_reserve == self.kamino.reserve)
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "kamino.reserve",
-                reason: "configured reserve is not used by any strategy.loops entry".to_string(),
-            }
-            .into());
-        }
+        validate::validate_config(self)?;
         Ok(self.clone())
     }
 
     pub fn load_or_default(path: Option<&str>) -> ArbResult<Self> {
-        let cfg = match path {
+        let env_path = std::env::var("CONFIG_PATH")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let resolved_path = path.or(env_path.as_deref());
+        let cfg = match resolved_path {
             Some(p) => Config::load_file(p)?,
             None => Config::default(),
         };
         cfg.with_env_overrides()
     }
+
+    pub fn should_dump_from_env() -> bool {
+        std::env::var("CONFIG_DUMP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    pub fn field_origin(&self, field: &str) -> ConfigOrigin {
+        self.origins
+            .get(field)
+            .copied()
+            .unwrap_or(if self.origins.contains_key("file") {
+                ConfigOrigin::File
+            } else {
+                ConfigOrigin::Default
+            })
+    }
+
+    /// Redacted human/JSON dump of effective configuration with field provenance.
+    pub fn dump_redacted_summary(&self) -> serde_json::Value {
+        let cap_label = |v: u64| -> serde_json::Value {
+            if v == UNLIMITED_CAP {
+                serde_json::json!("UNLIMITED")
+            } else {
+                serde_json::json!(v)
+            }
+        };
+        serde_json::json!({
+            "cluster": format!("{:?}", self.cluster),
+            "app_mode": format!("{:?}", self.app_mode),
+            "enable_live_submit": self.enable_live_submit,
+            "signer_backend": format!("{:?}", self.signer_backend),
+            "origins": self.origins.iter().map(|(k, v)| ((*k).to_string(), format!("{v:?}"))).collect::<BTreeMap<_, _>>(),
+            "risk": {
+                "min_net_profit_raw": self.risk.min_net_profit_raw,
+                "max_notional_raw": cap_label(self.risk.max_notional_raw),
+                "max_priority_fee_lamports": cap_label(self.risk.max_priority_fee_lamports),
+                "max_tip_lamports": cap_label(self.risk.max_tip_lamports),
+                "max_daily_loss_lamports": cap_label(self.risk.max_daily_loss_lamports),
+                "max_trades_per_minute": if self.risk.max_trades_per_minute == u32::MAX { serde_json::json!("UNLIMITED") } else { serde_json::json!(self.risk.max_trades_per_minute) },
+                "max_pool_exposure_raw": cap_label(self.risk.max_pool_exposure_raw),
+                "max_slippage_bps": self.risk.max_slippage_bps,
+                "max_staleness_slots": self.risk.max_staleness_slots,
+                "max_slot_skew": self.risk.max_slot_skew,
+                "max_bin_arrays_per_swap": self.risk.max_bin_arrays_per_swap,
+                "compute_unit_limit": self.risk.compute_unit_limit,
+                "compute_unit_limit_mode": format!("{:?}", self.risk.compute_unit_limit_mode),
+                "cu_safety_margin_bps": self.risk.cu_safety_margin_bps,
+                "max_compute_unit_price": self.risk.max_compute_unit_price,
+            },
+            "strategy": {
+                "loops_count": self.strategy.loops.len(),
+                "optimizer_candidates": self.strategy.optimizer_candidates,
+                "max_price_age_ms": self.strategy.max_price_age_ms,
+                "max_price_confidence_bps": self.strategy.max_price_confidence_bps,
+                "eval_parallelism": self.strategy.eval_parallelism,
+            },
+            "discovery": {
+                "mode": format!("{:?}", self.discovery.mode),
+                "inventory_file": self.discovery.inventory_file,
+                "max_pools_per_dex": self.discovery.max_pools_per_dex,
+            },
+            "runtime": {
+                "pipeline_capacity": self.runtime.pipeline_capacity,
+                "poll_ms": self.runtime.poll_ms,
+                "lamports_per_signature": self.runtime.lamports_per_signature,
+                "kill_switch_file": self.runtime.kill_switch_file,
+                "grpc_configured": self.runtime.grpc_endpoint.is_some(),
+            }
+        })
+    }
 }
 
-fn mode_name(mode: AppMode) -> &'static str {
+pub(crate) fn mode_name(mode: AppMode) -> &'static str {
     match mode {
         AppMode::ReadOnly => "read-only",
         AppMode::Shadow => "shadow",
@@ -975,8 +751,7 @@ fn mode_name(mode: AppMode) -> &'static str {
     }
 }
 
-/// Parses an optional non-empty environment variable as a `u64`.
-fn env_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
+pub(crate) fn env_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
     match std::env::var(name) {
         Ok(raw) if !raw.is_empty() => raw.parse::<u64>().map(Some).map_err(|_| {
             ConfigError::InvalidValue {
@@ -989,7 +764,77 @@ fn env_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
     }
 }
 
-fn env_i128(name: &str, field: &'static str) -> ArbResult<Option<i128>> {
+pub(crate) fn parse_cap_u64(name: &str, field: &'static str) -> ArbResult<Option<u64>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("unlimited") {
+                return Ok(Some(UNLIMITED_CAP));
+            }
+            let parsed = trimmed
+                .parse::<u64>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    field,
+                    reason: format!(
+                        "invalid cap u64 (expected positive integer or UNLIMITED): {raw}"
+                    ),
+                })?;
+            Ok(Some(parsed))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn parse_cap_u32(name: &str, field: &'static str) -> ArbResult<Option<u32>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("unlimited") {
+                return Ok(Some(u32::MAX));
+            }
+            let parsed = trimmed
+                .parse::<u32>()
+                .map_err(|_| ConfigError::InvalidValue {
+                    field,
+                    reason: format!(
+                        "invalid cap u32 (expected positive integer or UNLIMITED): {raw}"
+                    ),
+                })?;
+            Ok(Some(parsed))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn env_u32(name: &str, field: &'static str) -> ArbResult<Option<u32>> {
+    env_u64(name, field)?
+        .map(|v| {
+            u32::try_from(v).map_err(|_| {
+                ConfigError::InvalidValue {
+                    field,
+                    reason: "must fit u32".to_string(),
+                }
+                .into()
+            })
+        })
+        .transpose()
+}
+
+pub(crate) fn env_usize(name: &str, field: &'static str) -> ArbResult<Option<usize>> {
+    env_u64(name, field)?
+        .map(|v| {
+            usize::try_from(v).map_err(|_| {
+                ConfigError::InvalidValue {
+                    field,
+                    reason: "must fit usize".to_string(),
+                }
+                .into()
+            })
+        })
+        .transpose()
+}
+
+pub(crate) fn env_i128(name: &str, field: &'static str) -> ArbResult<Option<i128>> {
     match std::env::var(name) {
         Ok(raw) if !raw.is_empty() => raw.parse::<i128>().map(Some).map_err(|_| {
             ConfigError::InvalidValue {
@@ -1000,6 +845,80 @@ fn env_i128(name: &str, field: &'static str) -> ArbResult<Option<i128>> {
         }),
         _ => Ok(None),
     }
+}
+
+pub(crate) fn env_bool(name: &str, field: &'static str) -> ArbResult<Option<bool>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(Some(true)),
+            "false" | "0" => Ok(Some(false)),
+            _ => Err(ConfigError::InvalidValue {
+                field,
+                reason: format!("invalid bool: {raw}"),
+            }
+            .into()),
+        },
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn parse_ratio(raw: &str) -> ArbResult<(u64, u64)> {
+    let sep = if raw.contains('/') { '/' } else { ',' };
+    let (a, b) = raw
+        .split_once(sep)
+        .ok_or_else(|| ConfigError::InvalidValue {
+            field: "LOAN_MINT_RAW_PER_LAMPORT",
+            reason: "expected num/den or num,den".to_string(),
+        })?;
+    let num = a
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidValue {
+            field: "LOAN_MINT_RAW_PER_LAMPORT",
+            reason: format!("invalid numerator {a}"),
+        })?;
+    let den = b
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidValue {
+            field: "LOAN_MINT_RAW_PER_LAMPORT",
+            reason: format!("invalid denominator {b}"),
+        })?;
+    if num == 0 || den == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "LOAN_MINT_RAW_PER_LAMPORT",
+            reason: "numerator and denominator must be > 0".to_string(),
+        }
+        .into());
+    }
+    Ok((num, den))
+}
+
+pub(crate) fn env_pubkeys_csv(name: &str, field: &'static str) -> ArbResult<Option<Vec<Pubkey>>> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let mut out = Vec::new();
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let pk = Pubkey::from_str(item).map_err(|e| ConfigError::InvalidValue {
+                    field,
+                    reason: format!("invalid pubkey {item}: {e}"),
+                })?;
+                out.push(pk);
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn env_string_list_csv(name: &str) -> Option<Vec<String>> {
+    std::env::var(name).ok().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 pub mod pubkey_vec_serde {
@@ -1071,10 +990,14 @@ mod tests {
         assert_eq!(cfg.app_mode, AppMode::ReadOnly);
         assert!(!cfg.enable_live_submit);
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
-        assert_eq!(cfg.risk.max_notional_raw, 0);
-        assert_eq!(cfg.risk.max_slippage_bps, 0);
-        assert_eq!(cfg.risk.max_priority_fee_lamports, 0);
-        assert_eq!(cfg.risk.max_tip_lamports, 0);
+        assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_slippage_bps, 30);
+        assert_eq!(cfg.risk.max_priority_fee_lamports, 100_000);
+        assert_eq!(cfg.risk.max_tip_lamports, 500_000);
+        assert_eq!(cfg.risk.max_slot_skew, 2);
+        assert_eq!(cfg.risk.max_staleness_slots, 4);
+        assert_eq!(cfg.risk.max_bin_arrays_per_swap, 8);
+        assert_eq!(cfg.meteora.quote_bin_arrays_take, 6);
         assert_eq!(cfg.strategy.optimizer_candidates, 128);
         assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 5_000);
         assert_eq!(cfg.strategy.borrow_depth_safety_bps, 10_000);
@@ -1490,5 +1413,162 @@ mod tests {
         );
         let err = parse_json(&bad).unwrap_err();
         assert!(format!("{err}").contains("kamino.reserve"));
+    }
+
+    #[test]
+    fn zero_caps_are_rejected_and_unlimited_must_be_explicit() {
+        let zero_notional = Config {
+            risk: RiskConfig {
+                max_notional_raw: 0,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(zero_notional.validate().is_err());
+
+        // Devnet live rejects zero daily loss or zero priority fee cap.
+        let devnet_zero_fee = Config {
+            cluster: Cluster::Devnet,
+            app_mode: AppMode::Canary,
+            enable_live_submit: true,
+            rpc_http_url: Some("https://api.devnet.solana.com".into()),
+            signer_backend: SignerBackend::EnvKeypair,
+            risk: RiskConfig {
+                max_notional_raw: 1_000_000,
+                max_priority_fee_lamports: 0,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(devnet_zero_fee.validate().is_err());
+
+        // Mainnet live rejects UNLIMITED caps.
+        let mainnet_unlimited = Config {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::Production,
+            enable_live_submit: true,
+            rpc_http_url: Some("https://api.mainnet-beta.solana.com".into()),
+            signer_backend: SignerBackend::EnvKeypair,
+            risk: RiskConfig {
+                min_net_profit_raw: 1_000,
+                max_notional_raw: UNLIMITED_CAP,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(mainnet_unlimited.validate().is_err());
+    }
+
+    #[test]
+    fn mainnet_production_rejects_file_keypair_without_override() {
+        let cfg = Config {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::Production,
+            enable_live_submit: true,
+            rpc_http_url: Some("https://api.mainnet-beta.solana.com".into()),
+            signer_backend: SignerBackend::FileKeypair,
+            keypair_path: Some("/tmp/keypair.json".into()),
+            risk: RiskConfig {
+                min_net_profit_raw: 1_000,
+                max_notional_raw: 1_000_000,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+
+        let env_signer = Config {
+            signer_backend: SignerBackend::EnvKeypair,
+            keypair_path: None,
+            ..cfg
+        };
+        assert!(env_signer.validate().is_ok());
+    }
+
+    #[test]
+    fn strict_env_rejects_unknown_keys_and_dump_redacts_secrets() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "CONFIG_STRICT",
+            "HFT_BOGUS_UNKNOWN_KEY",
+            "JITO_DBI_URL",
+            "JITO_DBI_UUID",
+        ];
+        let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            std::env::set_var("CONFIG_STRICT", "1");
+            std::env::set_var("HFT_BOGUS_UNKNOWN_KEY", "1");
+        }
+        let err = Config::default().with_env_overrides().unwrap_err();
+        assert!(matches!(
+            err,
+            ArbError::Config(ConfigError::StrictUnknownEnv(_))
+        ));
+
+        unsafe {
+            std::env::remove_var("HFT_BOGUS_UNKNOWN_KEY");
+            std::env::set_var("JITO_DBI_URL", "https://dbi.example");
+            std::env::set_var("JITO_DBI_UUID", "secret-uuid-value");
+        }
+        let cfg = Config::default().with_env_overrides().unwrap();
+        let dump = cfg.dump_redacted_summary().to_string();
+        assert!(!dump.contains("secret-uuid-value"));
+        assert_eq!(cfg.field_origin("jito.dbi_url"), ConfigOrigin::Env);
+
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn devnet_cluster_isolates_devnet_endpoints_from_mainnet_env_vars() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "SOLANA_CLUSTER",
+            "DEVNET_RPC_HTTP_URL",
+            "DEVNET_WS_URL",
+            "SOLANA_RPC_PRIMARY",
+            "SOLANA_RPC_FALLBACK_1",
+            "SOLANA_WS_PRIMARY",
+            "RPC_HTTP_URL",
+            "WS_URL",
+        ];
+        let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            for k in &keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("SOLANA_CLUSTER", "devnet");
+            std::env::set_var("DEVNET_RPC_HTTP_URL", "https://api.devnet.solana.com");
+            std::env::set_var("DEVNET_WS_URL", "wss://api.devnet.solana.com");
+            std::env::set_var("SOLANA_RPC_PRIMARY", "https://mainnet.example.invalid");
+            std::env::set_var(
+                "SOLANA_RPC_FALLBACK_1",
+                "https://mainnet-fb.example.invalid",
+            );
+            std::env::set_var("SOLANA_WS_PRIMARY", "wss://mainnet.example.invalid");
+        }
+        let cfg = Config::default().with_env_overrides().unwrap();
+        assert_eq!(
+            cfg.rpc_http_url.as_deref(),
+            Some("https://api.devnet.solana.com")
+        );
+        assert!(cfg.rpc_http_fallback_urls.is_empty());
+        assert_eq!(cfg.ws_url.as_deref(), Some("wss://api.devnet.solana.com"));
+        assert!(cfg.ws_fallback_urls.is_empty());
+
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 }

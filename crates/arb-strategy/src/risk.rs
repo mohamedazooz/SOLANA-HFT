@@ -2,12 +2,13 @@
 //! The gate never mutates state and never estimates; it only validates.
 
 use crate::ArbPlan;
-use arb_config::RiskConfig;
+use arb_config::{RiskConfig, UNLIMITED_CAP};
 use arb_errors::{ArbError, ArbResult, RiskRejection};
 use arb_types::SnapshotView;
 use solana_pubkey::Pubkey;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One UTC day in milliseconds.
@@ -15,8 +16,9 @@ const DAY_MS: u64 = 86_400_000;
 /// Rolling trade-rate window.
 pub const TRADE_WINDOW_MS: u64 = 60_000;
 
-/// Runtime limits evaluated against mutable execution history. A zero value
-/// disables the corresponding check.
+/// Runtime limits evaluated against mutable execution history.
+/// Use `UNLIMITED_CAP` / `u32::MAX` for an explicit unbounded setting in
+/// non-mainnet tests; `0` is a literal cap of zero (never "disabled").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiskLimits {
     pub max_daily_loss_lamports: u64,
@@ -118,10 +120,10 @@ impl RiskLedger {
         u32::try_from(state.trades.len()).unwrap_or(u32::MAX)
     }
 
-    /// Rejects when either limit would be exceeded. A limit of zero disables
-    /// that check, so callers must enforce positive limits in live mode.
+    /// Rejects when either limit would be exceeded. Only `UNLIMITED_CAP` / `u32::MAX`
+    /// bypasses the limit; `0` is a strict zero limit.
     pub fn check(&self, now_ms: u64, limits: RiskLimits) -> ArbResult<()> {
-        if limits.max_daily_loss_lamports > 0 {
+        if limits.max_daily_loss_lamports != UNLIMITED_CAP {
             let loss = self.daily_loss_lamports(now_ms);
             if loss >= limits.max_daily_loss_lamports {
                 return Err(ArbError::Risk(RiskRejection::DailyLossLimit {
@@ -130,7 +132,7 @@ impl RiskLedger {
                 }));
             }
         }
-        if limits.max_trades_per_minute > 0 {
+        if limits.max_trades_per_minute != u32::MAX {
             let count = self.trades_in_window(now_ms, TRADE_WINDOW_MS);
             if count >= limits.max_trades_per_minute {
                 return Err(ArbError::Risk(RiskRejection::TradeRateLimit {
@@ -144,21 +146,143 @@ impl RiskLedger {
     }
 }
 
-/// Global kill switch, shared across the engine.
+/// Per-pool notional exposure tracker (Phase 6 §11.1).
 #[derive(Debug, Default)]
-pub struct KillSwitch(Arc<AtomicBool>);
+pub struct PoolExposureLedger {
+    exposure: Mutex<HashMap<Pubkey, u64>>,
+}
+
+impl PoolExposureLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn check(&self, pool: &Pubkey, amount: u64, cap: u64) -> ArbResult<()> {
+        if cap == UNLIMITED_CAP {
+            return Ok(());
+        }
+        let guard = self
+            .exposure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = guard.get(pool).copied().unwrap_or(0);
+        let projected = current.saturating_add(amount);
+        if projected > cap {
+            return Err(ArbError::Risk(RiskRejection::PoolExposureLimit {
+                pool: pool.to_string(),
+                exposure_raw: projected,
+                cap,
+            }));
+        }
+        Ok(())
+    }
+
+    pub fn record(&self, pool: Pubkey, amount: u64) {
+        let mut guard = self
+            .exposure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(pool).or_insert(0);
+        *entry = entry.saturating_add(amount);
+    }
+
+    pub fn release(&self, pool: &Pubkey, amount: u64) {
+        let mut guard = self
+            .exposure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = guard.get_mut(pool) {
+            *entry = entry.saturating_sub(amount);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct KillSwitchInner {
+    engaged: AtomicBool,
+    engaged_at_ms: AtomicU64,
+    reason: Mutex<Option<String>>,
+}
+
+/// Global kill switch, shared across the engine, with reason audit trail,
+/// external marker file support, and optional auto-reset.
+#[derive(Debug, Default)]
+pub struct KillSwitch(Arc<KillSwitchInner>);
 
 impl KillSwitch {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn engage(&self, _reason: &str) {
-        self.0.store(true, Ordering::SeqCst);
+    pub fn engage(&self, reason: &str) {
+        let mut guard = self
+            .0
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_none() {
+            *guard = Some(reason.to_string());
+            let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
+            self.0.engaged_at_ms.store(now_ms, Ordering::SeqCst);
+        }
+        self.0.engaged.store(true, Ordering::SeqCst);
     }
 
     pub fn is_engaged(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.engaged.load(Ordering::SeqCst)
+    }
+
+    pub fn reason(&self) -> Option<String> {
+        self.0
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn engaged_at_ms(&self) -> u64 {
+        self.0.engaged_at_ms.load(Ordering::SeqCst)
+    }
+
+    /// Explicitly resets the kill switch (e.g., after operator review).
+    pub fn reset(&self, _operator_reason: &str) {
+        let mut guard = self
+            .0
+            .reason
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+        self.0.engaged_at_ms.store(0, Ordering::SeqCst);
+        self.0.engaged.store(false, Ordering::SeqCst);
+    }
+
+    /// Checks an external marker file on disk; if present, engages the kill switch.
+    pub fn check_marker_file(&self, path: &Path) -> bool {
+        if path.exists() {
+            let content = std::fs::read_to_string(path).unwrap_or_default();
+            let reason = content.trim();
+            if reason.is_empty() {
+                self.engage("external kill switch marker file present");
+            } else {
+                self.engage(&format!("external kill switch marker: {reason}"));
+            }
+            return true;
+        }
+        false
+    }
+
+    /// If `auto_reset_after_secs > 0`, resets non-fatal kill switch engagements after elapsed time.
+    pub fn maybe_auto_reset(&self, now_ms: u64, auto_reset_after_secs: u64) -> bool {
+        if auto_reset_after_secs == 0 || !self.is_engaged() {
+            return false;
+        }
+        let engaged_at = self.engaged_at_ms();
+        let elapsed_ms = now_ms.saturating_sub(engaged_at);
+        if engaged_at > 0 && elapsed_ms >= auto_reset_after_secs.saturating_mul(1_000) {
+            self.reset("auto-reset elapsed");
+            return true;
+        }
+        false
     }
 
     pub fn clone_handle(&self) -> Self {
@@ -221,9 +345,8 @@ impl<'a> RiskGate<'a> {
         self.admit_pool(&plan.loop_def.pool_a)?;
         self.admit_pool(&plan.loop_def.pool_b)?;
 
-        // Notional cap (`0` = no additional application-level cap; depth
-        // still bounds sizing).
-        if cfg.max_notional_raw != 0 && plan.loan_amount > cfg.max_notional_raw {
+        // Notional cap (literal cap; use `UNLIMITED_CAP` for unbounded in non-mainnet).
+        if plan.loan_amount > cfg.max_notional_raw {
             return Err(ArbError::Risk(RiskRejection::NotionalCap {
                 input: plan.loan_amount,
                 cap: cfg.max_notional_raw,
@@ -243,7 +366,7 @@ impl<'a> RiskGate<'a> {
             }
         }
 
-        // Priority-fee / tip caps.
+        // Priority-fee / tip caps (literal caps; never treat 0 as unlimited).
         let priority_fee = plan
             .fee_ledger
             .entries()
@@ -258,15 +381,13 @@ impl<'a> RiskGate<'a> {
             .find(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
             .map(|e| e.raw)
             .unwrap_or(0);
-        if cfg.max_priority_fee_lamports != 0
-            && priority_fee > u128::from(cfg.max_priority_fee_lamports)
-        {
+        if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
                 cap: cfg.max_priority_fee_lamports,
             }));
         }
-        if cfg.max_tip_lamports != 0 && tip > u128::from(cfg.max_tip_lamports) {
+        if tip > u128::from(cfg.max_tip_lamports) {
             return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
                 "tip {tip} exceeds cap {}",
                 cfg.max_tip_lamports
@@ -376,12 +497,12 @@ mod tests {
     }
 
     #[test]
-    fn check_enforces_both_limits_and_zero_disables() {
+    fn check_enforces_both_limits_and_unlimited_disables() {
         let ledger = RiskLedger::new(T0);
         ledger.record_realized_pnl(T0, -10_000);
         let limits = RiskLimits {
             max_daily_loss_lamports: 10_000,
-            max_trades_per_minute: 0,
+            max_trades_per_minute: u32::MAX,
         };
         assert!(matches!(
             ledger.check(T0, limits),
@@ -392,7 +513,7 @@ mod tests {
         ledger.record_trade(T0);
         ledger.record_trade(T0 + 1);
         let limits = RiskLimits {
-            max_daily_loss_lamports: 0,
+            max_daily_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: 2,
         };
         assert!(matches!(
@@ -400,11 +521,37 @@ mod tests {
             Err(ArbError::Risk(RiskRejection::TradeRateLimit { .. }))
         ));
 
-        let disabled = RiskLimits {
+        let zero_cap = RiskLimits {
             max_daily_loss_lamports: 0,
             max_trades_per_minute: 0,
         };
-        assert!(ledger.check(T0 + 2, disabled).is_ok());
+        assert!(ledger.check(T0 + 2, zero_cap).is_err());
+
+        let unlimited = RiskLimits {
+            max_daily_loss_lamports: UNLIMITED_CAP,
+            max_trades_per_minute: u32::MAX,
+        };
+        assert!(ledger.check(T0 + 2, unlimited).is_ok());
+    }
+
+    #[test]
+    fn kill_switch_tracks_reason_marker_file_and_reset() {
+        let ks = KillSwitch::new();
+        assert!(!ks.is_engaged());
+        ks.engage("reconcile mismatch");
+        assert!(ks.is_engaged());
+        assert_eq!(ks.reason().as_deref(), Some("reconcile mismatch"));
+        ks.reset("operator reviewed");
+        assert!(!ks.is_engaged());
+        assert!(ks.reason().is_none());
+
+        let marker =
+            std::env::temp_dir().join(format!("hft-ks-marker-{}.flag", arb_types::now_unix_ns().0));
+        std::fs::write(&marker, "emergency stop").unwrap();
+        assert!(ks.check_marker_file(&marker));
+        assert!(ks.is_engaged());
+        assert!(ks.reason().unwrap().contains("emergency stop"));
+        let _ = std::fs::remove_file(marker);
     }
 
     #[test]

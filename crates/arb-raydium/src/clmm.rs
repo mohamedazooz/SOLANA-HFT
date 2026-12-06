@@ -25,11 +25,11 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
 use crate::clmm_math::{
-    clmm_swap_exact_base_input, derive_bitmap_extension_pda, derive_tick_array_pda,
+    clmm_swap_exact_base_input_with_limits, derive_bitmap_extension_pda, derive_tick_array_pda,
     first_initialized_tick_array_start_with_ext, get_delta_amounts_for_swap,
-    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext, ClmmAmmConfig,
-    ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState, MAX_SQRT_PRICE_X64,
-    MIN_SQRT_PRICE_X64, MIN_TICK,
+    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext_cap, ClmmAmmConfig,
+    ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState, EXTENSION_NAV_CAP,
+    MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
 };
 use crate::u256::{wide_div_rem, wide_mul, U256};
 use crate::{decode_mint, token_account_amount, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
@@ -45,6 +45,8 @@ pub struct RaydiumClmmAdapter {
     max_slot_skew: u64,
     /// Risk cap: never walk more tick arrays than this per swap.
     max_tick_arrays: usize,
+    max_walk_steps: usize,
+    extension_nav_cap: usize,
 }
 
 impl RaydiumClmmAdapter {
@@ -65,7 +67,25 @@ impl RaydiumClmmAdapter {
             program_id,
             max_slot_skew,
             max_tick_arrays,
+            max_walk_steps: MAX_WALK_STEPS,
+            extension_nav_cap: EXTENSION_NAV_CAP,
         })
+    }
+
+    pub fn with_walk_limits(
+        mut self,
+        max_walk_steps: usize,
+        extension_nav_cap: usize,
+    ) -> ArbResult<Self> {
+        if max_walk_steps == 0 || extension_nav_cap == 0 {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "raydium_clmm_walk_limits",
+                reason: "max_walk_steps and extension_nav_cap must be >= 1".into(),
+            }));
+        }
+        self.max_walk_steps = max_walk_steps;
+        self.extension_nav_cap = extension_nav_cap;
+        Ok(self)
     }
 
     /// Default mainnet adapter. Eight tick arrays cover 8 * 60 ticks of
@@ -253,12 +273,13 @@ impl RaydiumClmmAdapter {
         let first = if initialized {
             first
         } else {
-            match next_initialized_tick_array_start_with_ext(
+            match next_initialized_tick_array_start_with_ext_cap(
                 state.tick_array_bitmap,
                 spacing,
                 ext,
                 current_start,
                 zero_for_one,
+                self.extension_nav_cap,
             ) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
@@ -275,12 +296,13 @@ impl RaydiumClmmAdapter {
         let mut starts = vec![first];
         while starts.len() < max {
             let last = *starts.last().expect("starts is nonempty");
-            match next_initialized_tick_array_start_with_ext(
+            match next_initialized_tick_array_start_with_ext_cap(
                 state.tick_array_bitmap,
                 spacing,
                 ext,
                 last,
                 zero_for_one,
+                self.extension_nav_cap,
             ) {
                 Ok(Some(next)) => starts.push(next),
                 Ok(None) => break,
@@ -446,9 +468,15 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             MAX_SQRT_PRICE_X64 - 1
         };
-        let outcome =
-            clmm_swap_exact_base_input(&mut ctx, amount_pool, sqrt_price_limit, zero_for_one)
-                .map_err(ArbError::from)?;
+        let outcome = clmm_swap_exact_base_input_with_limits(
+            &mut ctx,
+            amount_pool,
+            sqrt_price_limit,
+            zero_for_one,
+            self.max_walk_steps,
+            self.extension_nav_cap,
+        )
+        .map_err(ArbError::from)?;
 
         let gross_out = if zero_for_one {
             outcome.amount_1
@@ -631,11 +659,13 @@ impl DexAdapter for RaydiumClmmAdapter {
             MAX_SQRT_PRICE_X64 - 1
         };
         let probe_amount = u64::MAX / 4;
-        let outcome = match clmm_swap_exact_base_input(
+        let outcome = match clmm_swap_exact_base_input_with_limits(
             &mut ctx,
             probe_amount,
             sqrt_price_limit,
             zero_for_one,
+            self.max_walk_steps,
+            self.extension_nav_cap,
         ) {
             Ok(outcome) => outcome,
             Err(_) => return None,

@@ -344,6 +344,48 @@ pub(super) fn monitored_pools_per_dex() -> usize {
         .clamp(1, 500)
 }
 
+/// Filters the raw inventory down to pools whose normalized mint pair appears in
+/// at least two pools and touches at least one active flash-loanable reserve,
+/// then keeps the top `per_dex_limit` pools per DEX sorted by liquidity rank.
+/// This prevents unroutable singletons from starving valid multi-pool token
+/// pairs before the per-DEX cap is applied.
+pub(super) fn select_monitored_pools(
+    pools: Vec<Pool>,
+    reserves: &HashMap<Pubkey, LoanReserve>,
+    per_dex_limit: usize,
+) -> (Vec<Pool>, usize) {
+    let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
+    for pool in &pools {
+        let pair = if pool.mint_x < pool.mint_y {
+            (pool.mint_x, pool.mint_y)
+        } else {
+            (pool.mint_y, pool.mint_x)
+        };
+        *pair_counts.entry(pair).or_default() += 1;
+    }
+
+    let mut routable = Vec::new();
+    let mut unroutable = 0usize;
+    for pool in &pools {
+        let pair = if pool.mint_x < pool.mint_y {
+            (pool.mint_x, pool.mint_y)
+        } else {
+            (pool.mint_y, pool.mint_x)
+        };
+        let has_reserve =
+            reserves.contains_key(&pool.mint_x) || reserves.contains_key(&pool.mint_y);
+        if pair_counts.get(&pair).copied().unwrap_or(0) > 1 && has_reserve {
+            routable.push(pool.clone());
+        } else {
+            unroutable += 1;
+        }
+    }
+
+    let candidate_pools = if routable.is_empty() { pools } else { routable };
+    let (kept, cap_dropped) = keep_most_liquid_per_dex(candidate_pools, per_dex_limit);
+    (kept, unroutable.saturating_add(cap_dropped))
+}
+
 pub(super) fn discovery_snapshot(
     pubkey: Pubkey,
     account: solana_sdk::account::Account,
@@ -398,6 +440,7 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
         if mint_x == mint_y {
             continue;
         }
+        let rank = row["rank"].as_u64().map(u128::from).unwrap_or(0);
         pools.push(Pool {
             key: Pubkey::from_str(key)?,
             mint_x,
@@ -405,7 +448,7 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
             dex,
             vault_x: Pubkey::default(),
             vault_y: Pubkey::default(),
-            rank: 0,
+            rank,
         });
     }
 

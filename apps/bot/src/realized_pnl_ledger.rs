@@ -1,12 +1,27 @@
-//! Durable idempotent ledger of transaction-reconciled realized PnL.
+//! Durable idempotent double-entry ledger of transaction-reconciled realized PnL.
+//! Uses an append-only WAL (`*.wal.jsonl`) on hot-path writes with periodic
+//! atomic snapshot compaction so per-trade persistence stays O(1) (B6 / R1 / R2).
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_RECORDS: usize = 100_000;
+const COMPACT_EVERY_WAL_OPS: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedDoubleEntryLine {
+    pub account: String,
+    pub unit: String,
+    pub signed_amount: i128,
+    pub oracle_id: String,
+    pub oracle_price_num: u64,
+    pub oracle_price_den: u64,
+    pub slot: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RealizedPnlRecord {
@@ -17,54 +32,166 @@ pub struct RealizedPnlRecord {
     pub loan_token_delta_raw: i128,
     pub fee_lamports: u64,
     pub tip_lamports: u64,
+    #[serde(default)]
+    pub oracle_id: String,
+    #[serde(default = "default_one")]
+    pub oracle_price_num: u64,
+    #[serde(default = "default_one")]
+    pub oracle_price_den: u64,
+    #[serde(default)]
+    pub expected_net_profit_lamports: i64,
+    #[serde(default)]
+    pub deviation_lamports: i64,
+    #[serde(default)]
+    pub double_entry_lines: Vec<PersistedDoubleEntryLine>,
 }
+
+fn default_one() -> u64 {
+    1
+}
+
+impl RealizedPnlRecord {
+    /// Deterministic replay of realized PnL from preserved raw delta + frozen oracle (A3 / R2).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn recompute_from_raw(&self) -> Result<i64, String> {
+        if self.oracle_price_num == 0 || self.oracle_price_den == 0 {
+            return Err("invalid frozen oracle ratio in record".into());
+        }
+        let numerator = self
+            .loan_token_delta_raw
+            .unsigned_abs()
+            .checked_mul(u128::from(self.oracle_price_den))
+            .ok_or("recomputation overflow")?;
+        let divisor = u128::from(self.oracle_price_num);
+        let mag = if self.loan_token_delta_raw < 0 {
+            numerator
+                .checked_add(divisor - 1)
+                .ok_or("negative recomputation overflow")?
+                / divisor
+        } else {
+            numerator / divisor
+        };
+        let mag = i64::try_from(mag).map_err(|_| "recomputed magnitude exceeds i64")?;
+        let token_pnl = if self.loan_token_delta_raw < 0 {
+            -mag
+        } else {
+            mag
+        };
+        let net =
+            i128::from(token_pnl) - i128::from(self.fee_lamports) - i128::from(self.tip_lamports);
+        i64::try_from(net).map_err(|_| "recomputed net exceeds i64".into())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct State {
     version: u32,
     records: BTreeMap<String, RealizedPnlRecord>,
 }
+
 pub struct RealizedPnlLedger {
     path: PathBuf,
+    wal_path: PathBuf,
     state: State,
+    wal_ops_since_compact: usize,
 }
+
+fn verify_lines_zero_sum(lines: &[PersistedDoubleEntryLine]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut sums: BTreeMap<&str, i128> = BTreeMap::new();
+    for line in lines {
+        let entry = sums.entry(line.unit.as_str()).or_insert(0);
+        *entry = entry
+            .checked_add(line.signed_amount)
+            .ok_or("double-entry sum overflow")?;
+    }
+    for (unit, sum) in sums {
+        if sum != 0 {
+            return Err(format!(
+                "double-entry ledger imbalance for unit {unit}: {sum}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl RealizedPnlLedger {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let state = if path.exists() {
+        let wal_path = PathBuf::from(format!("{}.wal.jsonl", path.display()));
+        let mut state = if path.exists() {
             let mut bytes = Vec::new();
             File::open(&path)
                 .and_then(|mut f| f.read_to_end(&mut bytes))
                 .map_err(|e| format!("read realized PnL ledger: {e}"))?;
-            let state: State = serde_json::from_slice(&bytes)
+            let mut parsed: State = serde_json::from_slice(&bytes)
                 .map_err(|e| format!("decode realized PnL ledger: {e}"))?;
-            if state.version != VERSION {
+            if parsed.version != 1 && parsed.version != VERSION {
                 return Err(format!(
                     "unsupported realized PnL ledger version {}",
-                    state.version
+                    parsed.version
                 ));
             }
-            if state.records.len() > MAX_RECORDS {
+            if parsed.records.len() > MAX_RECORDS {
                 return Err("realized PnL ledger exceeds safety bound".into());
             }
-            for (key, value) in &state.records {
+            for (key, value) in &parsed.records {
                 if key != &value.signature {
                     return Err("realized PnL ledger key/signature mismatch".into());
                 }
+                verify_lines_zero_sum(&value.double_entry_lines)?;
             }
-            state
+            parsed.version = VERSION;
+            parsed
         } else {
             State {
                 version: VERSION,
                 records: BTreeMap::new(),
             }
         };
-        Ok(Self { path, state })
+
+        let mut wal_ops = 0usize;
+        if wal_path.exists() {
+            let file = File::open(&wal_path).map_err(|e| format!("open PnL ledger WAL: {e}"))?;
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|e| format!("read PnL ledger WAL line: {e}"))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let record: RealizedPnlRecord = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("decode PnL ledger WAL record: {e}"))?;
+                verify_lines_zero_sum(&record.double_entry_lines)?;
+                if let Some(existing) = state.records.get(&record.signature) {
+                    if existing != &record {
+                        return Err(
+                            "conflicting realized PnL record in WAL for transaction signature"
+                                .into(),
+                        );
+                    }
+                } else {
+                    state.records.insert(record.signature.clone(), record);
+                }
+                wal_ops += 1;
+            }
+        }
+
+        Ok(Self {
+            path,
+            wal_path,
+            state,
+            wal_ops_since_compact: wal_ops,
+        })
     }
+
     /// Returns true only for a newly inserted signature. Conflicting duplicate data fails closed.
     pub fn insert(&mut self, record: RealizedPnlRecord) -> Result<bool, String> {
         if record.signature.trim().is_empty() {
             return Err("empty transaction signature in realized PnL record".into());
         }
+        verify_lines_zero_sum(&record.double_entry_lines)?;
         if let Some(existing) = self.state.records.get(&record.signature) {
             if existing != &record {
                 return Err("conflicting realized PnL record for transaction signature".into());
@@ -74,18 +201,47 @@ impl RealizedPnlLedger {
         if self.state.records.len() >= MAX_RECORDS {
             return Err("realized PnL ledger reached safety capacity".into());
         }
-        let mut staged = self.state.clone();
-        staged.records.insert(record.signature.clone(), record);
-        self.persist_state(&staged)?;
-        self.state = staged;
+        self.append_wal(&record)?;
+        self.state.records.insert(record.signature.clone(), record);
+        self.wal_ops_since_compact += 1;
+        if self.wal_ops_since_compact >= COMPACT_EVERY_WAL_OPS {
+            self.compact()?;
+        }
         Ok(true)
     }
+
     pub fn records(&self) -> Vec<RealizedPnlRecord> {
         self.state.records.values().cloned().collect()
     }
+
+    pub fn compact(&mut self) -> Result<(), String> {
+        self.persist_state(&self.state)?;
+        if self.wal_path.exists() {
+            fs::remove_file(&self.wal_path).map_err(|e| format!("clear compacted PnL WAL: {e}"))?;
+        }
+        self.wal_ops_since_compact = 0;
+        Ok(())
+    }
+
+    fn append_wal(&self, record: &RealizedPnlRecord) -> Result<(), String> {
+        if let Some(parent) = self.wal_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|e| format!("create PnL WAL directory: {e}"))?;
+        }
+        let mut line =
+            serde_json::to_vec(record).map_err(|e| format!("serialize PnL WAL record: {e}"))?;
+        line.push(b'\n');
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|e| format!("open PnL WAL {}: {e}", self.wal_path.display()))?;
+        file.write_all(&line)
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("write PnL WAL: {e}"))?;
+        Ok(())
+    }
+
     fn persist_state(&self, state: &State) -> Result<(), String> {
-        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
-        #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|e| format!("create PnL ledger directory: {e}"))?;
         }
@@ -102,7 +258,6 @@ impl RealizedPnlLedger {
             .and_then(|_| file.sync_all())
             .map_err(|e| format!("sync PnL ledger: {e}"))?;
         fs::rename(&temp, &self.path).map_err(|e| format!("replace PnL ledger: {e}"))?;
-        // Directory fsync is supported through std::fs on POSIX. Windows still flushes the temp file before rename.
         #[cfg(unix)]
         if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let dir = File::open(parent)
@@ -113,10 +268,12 @@ impl RealizedPnlLedger {
         Ok(())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
     fn path() -> PathBuf {
         std::env::temp_dir().join(format!(
             "realized-pnl-{}.json",
@@ -126,20 +283,48 @@ mod tests {
                 .as_nanos()
         ))
     }
+
     fn record() -> RealizedPnlRecord {
         RealizedPnlRecord {
             signature: "sig".into(),
             slot: 1,
             block_time_ms: 2,
             realized_pnl_lamports: -3,
-            loan_token_delta_raw: 4,
+            loan_token_delta_raw: 8,
             fee_lamports: 5,
             tip_lamports: 6,
+            oracle_id: "test:1/1".into(),
+            oracle_price_num: 1,
+            oracle_price_den: 1,
+            expected_net_profit_lamports: 10,
+            deviation_lamports: -13,
+            double_entry_lines: vec![
+                PersistedDoubleEntryLine {
+                    account: "asset:loan_token".into(),
+                    unit: "LoanTokenRaw".into(),
+                    signed_amount: 8,
+                    oracle_id: "test:1/1".into(),
+                    oracle_price_num: 1,
+                    oracle_price_den: 1,
+                    slot: 1,
+                },
+                PersistedDoubleEntryLine {
+                    account: "clearing:onchain_settlement".into(),
+                    unit: "LoanTokenRaw".into(),
+                    signed_amount: -8,
+                    oracle_id: "test:1/1".into(),
+                    oracle_price_num: 1,
+                    oracle_price_den: 1,
+                    slot: 1,
+                },
+            ],
         }
     }
+
     #[test]
     fn insert_is_idempotent_across_restart() {
         let p = path();
+        let wal = PathBuf::from(format!("{}.wal.jsonl", p.display()));
         {
             let mut l = RealizedPnlLedger::open(&p).unwrap();
             assert!(l.insert(record()).unwrap());
@@ -148,16 +333,27 @@ mod tests {
         let mut l = RealizedPnlLedger::open(&p).unwrap();
         assert!(!l.insert(record()).unwrap());
         assert_eq!(l.records(), vec![record()]);
+        assert_eq!(l.records()[0].recompute_from_raw().unwrap(), -3);
+        l.compact().unwrap();
         let _ = fs::remove_file(p);
+        let _ = fs::remove_file(wal);
     }
+
     #[test]
-    fn conflicting_duplicate_fails_closed() {
+    fn conflicting_duplicate_and_imbalanced_double_entry_fail_closed() {
         let p = path();
+        let wal = PathBuf::from(format!("{}.wal.jsonl", p.display()));
         let mut l = RealizedPnlLedger::open(&p).unwrap();
         l.insert(record()).unwrap();
         let mut bad = record();
         bad.realized_pnl_lamports = 9;
         assert!(l.insert(bad).is_err());
+
+        let mut imbalanced = record();
+        imbalanced.signature = "sig-bad".into();
+        imbalanced.double_entry_lines[1].signed_amount = -7;
+        assert!(l.insert(imbalanced).is_err());
         let _ = fs::remove_file(p);
+        let _ = fs::remove_file(wal);
     }
 }

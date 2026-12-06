@@ -106,10 +106,10 @@ Before enabling any live path, run:
 This change does not establish profitability or mainnet landing performance.
 
 
-## Implementation status clarification (2026-12-04)
+## Implementation status clarification (2026-12-06)
 
 The production sizing path is implemented in `crates/arb-strategy/src/optimizer.rs` and is called by `arb-executor/src/engine.rs` through `optimize_loan_amount_scored`. It performs bounded candidate generation, analytical/segment hints, protocol-provided boundary candidates, exact `evaluate_loop` evaluation, and scored selection.
 
-The separate source file `crates/arb-strategy/src/bamos.rs` is currently an unexported design scaffold: `optimize_bamos` returns `None` and `adaptive_interval_search` returns an empty vector. It is not part of the compiled production path and must not be described as a working optimizer. Future BAMOS integration requires an implemented evaluator, exhaustive-oracle tests on small domains, and explicit optimality classification.
+`crates/arb-strategy/src/bamos.rs` is exported as `pub mod bamos` in `crates/arb-strategy/src/lib.rs` and provides the shared boundary-candidate helpers (`dlmm_boundary_candidates` and `clmm_boundary_candidates`) consumed by `optimizer.rs`. There is no separate `optimize_bamos` entry point or competing search engine.
 
 The production optimizer reports the best candidate observed within its finite evaluation budget. It does not prove a global optimum for every discontinuous DLMM/CLMM profit surface.

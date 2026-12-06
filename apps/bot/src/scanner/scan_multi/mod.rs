@@ -99,8 +99,8 @@ pub use run::run;
 
 use candidates::{build_candidates, count_multi_pool_pairs};
 use discovery::{
-    discover_devnet_inventory, keep_most_liquid_per_dex, load_inventory, mark_routes_dirty,
-    monitored_pools_per_dex,
+    discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
+    select_monitored_pools,
 };
 use env::{env_urls, env_urls_or_default, latency_percentile_us, load_dotenv, websocket_to_http};
 use evaluation::{evaluate_candidate, log_route_event};

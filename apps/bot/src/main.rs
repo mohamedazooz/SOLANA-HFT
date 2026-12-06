@@ -42,8 +42,16 @@ struct Args {
     config: Option<String>,
 
     /// Maximum time to wait for the next WebSocket event, in milliseconds.
-    #[arg(long, default_value_t = 1_000)]
-    poll_ms: u64,
+    #[arg(long)]
+    poll_ms: Option<u64>,
+
+    /// Engage the external kill switch marker file with the supplied reason and exit.
+    #[arg(long, value_name = "REASON")]
+    kill_switch_engage: Option<String>,
+
+    /// Clear the external kill switch marker file after operator review and exit.
+    #[arg(long, value_name = "REASON")]
+    kill_switch_reset: Option<String>,
 
     /// Run exactly one engine cycle and exit.
     #[arg(long)]

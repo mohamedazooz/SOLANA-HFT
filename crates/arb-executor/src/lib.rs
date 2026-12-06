@@ -95,7 +95,9 @@ pub trait BundleDispatcher: Send + Sync {
 /// - legacy/v0 > 1,232 or any transaction > 4,096: reject before network I/O.
 pub struct JitoBundleDispatcher {
     block_engine_url: String,
+    fallback_block_engine_urls: Vec<String>,
     dbi: Option<JitoDbiEndpoint>,
+    agent: ureq::Agent,
 }
 
 struct JitoDbiEndpoint {
@@ -148,10 +150,26 @@ fn classify_bundle_wire(wire: &[u8]) -> ArbResult<JitoBundleRoute> {
 
 impl JitoBundleDispatcher {
     pub fn new(block_engine_url: String) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .build()
+            .into();
         Self {
             block_engine_url,
+            fallback_block_engine_urls: Vec::new(),
             dbi: None,
+            agent,
         }
+    }
+
+    /// Configures ordered regional fallback Jito Block Engine URLs (Phase 5 §10.1).
+    pub fn with_fallback_urls(mut self, urls: Vec<String>) -> Self {
+        self.fallback_block_engine_urls = urls
+            .into_iter()
+            .filter(|u| !u.trim().is_empty() && u != &self.block_engine_url)
+            .collect();
+        self
     }
 
     /// Enables the separate DBI credential/endpoint for large v1 bundles.
@@ -168,12 +186,10 @@ impl JitoBundleDispatcher {
             "method": "sendBundle",
             "params": [[tx_b64], {"encoding": "base64"}],
         });
-        // Never forward the DBI auth header across a redirect to another host.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .build()
-            .into();
-        let mut request = agent.post(url).header("content-type", "application/json");
+        let mut request = self
+            .agent
+            .post(url)
+            .header("content-type", "application/json");
         if let Some(uuid) = auth_uuid {
             request = request.header("x-jito-auth", uuid);
         }
@@ -214,8 +230,18 @@ impl BundleDispatcher for JitoBundleDispatcher {
         })?;
         match classify_bundle_wire(&wire)? {
             JitoBundleRoute::BlockEngine => {
-                // Keep the established Block Engine route for every small transaction.
-                self.send_bundle(&self.block_engine_url, tx_b64, None)
+                // Try primary Block Engine, then regional fallbacks on error.
+                let mut last_err = self.send_bundle(&self.block_engine_url, tx_b64, None);
+                if last_err.is_ok() {
+                    return last_err;
+                }
+                for fallback in &self.fallback_block_engine_urls {
+                    match self.send_bundle(fallback, tx_b64, None) {
+                        Ok(id) => return Ok(id),
+                        Err(err) => last_err = Err(err),
+                    }
+                }
+                last_err
             }
             JitoBundleRoute::BamDbi => {
                 let dbi = self.dbi.as_ref().ok_or_else(|| ArbError::Executor(format!(
@@ -304,6 +330,8 @@ pub struct Executor {
     pub submitter: Option<Box<dyn Submitter>>,
     pub bundle_dispatcher: Option<Box<dyn BundleDispatcher>>,
     pub submission_intent_sink: Option<std::sync::Arc<dyn SubmissionIntentSink>>,
+    pub signer_policy: Option<arb_tx::SignerPolicy>,
+    pub min_blockhash_margin: u64,
     pub kill_switch: KillSwitch,
 }
 
@@ -320,8 +348,22 @@ impl Executor {
             submitter,
             bundle_dispatcher: None,
             submission_intent_sink: None,
+            signer_policy: None,
+            min_blockhash_margin: MIN_BLOCKHASH_MARGIN,
             kill_switch,
         }
+    }
+
+    /// Configures the minimum blockhash validity margin (C10).
+    pub fn with_min_blockhash_margin(mut self, margin: u64) -> Self {
+        self.min_blockhash_margin = margin.max(1);
+        self
+    }
+
+    /// Installs the pre-signing allowlist policy enforced before any key touches the tx.
+    pub fn with_signer_policy(mut self, policy: arb_tx::SignerPolicy) -> Self {
+        self.signer_policy = Some(policy);
+        self
     }
 
     /// Attaches a Jito bundle dispatcher; when set, live submissions are
@@ -363,9 +405,12 @@ impl Executor {
         let margin = blockhash
             .last_valid_block_height
             .saturating_sub(block_height);
-        if margin < MIN_BLOCKHASH_MARGIN {
+        if margin < self.min_blockhash_margin {
             return Err(ArbError::Risk(arb_errors::RiskRejection::LandingWindow(
-                format!("blockhash expires in {margin} blocks (need >= {MIN_BLOCKHASH_MARGIN})"),
+                format!(
+                    "blockhash expires in {margin} blocks (need >= {})",
+                    self.min_blockhash_margin
+                ),
             )));
         }
 
@@ -384,6 +429,9 @@ impl Executor {
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
+                if let Some(policy) = &self.signer_policy {
+                    policy.validate(sealed, &_composed.instructions)?;
+                }
                 let submitter = self.submitter.as_ref().ok_or_else(|| {
                     ArbError::Executor(
                         "live submission enabled but no submitter is configured".into(),

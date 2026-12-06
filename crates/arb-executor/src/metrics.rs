@@ -101,8 +101,21 @@ pub struct Metrics {
     pub state_uncertain: AtomicU64,
     pub reconcile_mismatches: AtomicU64,
     pub program_log_events: AtomicU64,
+    pub incoherent_refreshes_total: AtomicU64,
+    pub backpressure_rebuilds_total: AtomicU64,
+    pub provider_failovers_total: AtomicU64,
+    pub deviation_count: AtomicU64,
     pub priority_fee_lamports: AtomicU64,
+    pub slot_cadence_us: AtomicU64,
     pub net_profit_raw: AtomicI64,
+    pub deviation_last_lamports: AtomicI64,
+    pub deviation_cumulative_lamports: AtomicI64,
+    pub deviation_fee_lamports: AtomicI64,
+    pub deviation_fee_cumulative_lamports: AtomicI64,
+    pub deviation_tip_lamports: AtomicI64,
+    pub deviation_tip_cumulative_lamports: AtomicI64,
+    pub deviation_rent_lamports: AtomicI64,
+    pub deviation_rent_cumulative_lamports: AtomicI64,
 
     pub rpc_bootstrap_latency: LatencyHistogram,
     pub blockhash_latency: LatencyHistogram,
@@ -111,6 +124,10 @@ pub struct Metrics {
     pub account_derivation_latency: LatencyHistogram,
     pub evaluation_execution_latency: LatencyHistogram,
     pub reconciliation_latency: LatencyHistogram,
+    pub ingest_normalize_latency: LatencyHistogram,
+    pub quote_size_latency: LatencyHistogram,
+    pub compose_simulate_latency: LatencyHistogram,
+    pub sign_send_latency: LatencyHistogram,
 }
 
 impl Metrics {
@@ -141,7 +158,7 @@ impl Metrics {
     /// Prometheus text exposition (version 0.0.4).
     pub fn render_prometheus(&self) -> String {
         let mut out = String::with_capacity(8192);
-        let counters: [(&str, &AtomicU64, &str); 13] = [
+        let counters: [(&str, &AtomicU64, &str); 17] = [
             ("hft_cycles_total", &self.cycles, "Engine cycles started"),
             (
                 "hft_opportunities_total",
@@ -195,6 +212,26 @@ impl Metrics {
                 &self.program_log_events,
                 "DEX program log notifications received",
             ),
+            (
+                "hft_incoherent_refreshes_total",
+                &self.incoherent_refreshes_total,
+                "Snapshot incoherent HTTP refreshes",
+            ),
+            (
+                "hft_backpressure_rebuilds_total",
+                &self.backpressure_rebuilds_total,
+                "Internal HTTP rebuilds triggered from backpressure or uncertainty",
+            ),
+            (
+                "hft_provider_failovers_total",
+                &self.provider_failovers_total,
+                "RPC or feed provider failover events",
+            ),
+            (
+                "hft_deviation_count_total",
+                &self.deviation_count,
+                "Reconciled expected-vs-actual deviation observations",
+            ),
         ];
         for (name, value, help) in counters {
             out.push_str(&format!(
@@ -210,11 +247,66 @@ impl Metrics {
             self.priority_fee_lamports.load(Ordering::Relaxed)
         ));
         out.push_str(&format!(
+            "# HELP hft_slot_cadence_us Observed slot cadence EWMA in microseconds\n\
+             # TYPE hft_slot_cadence_us gauge\n\
+             hft_slot_cadence_us {}\n",
+            self.slot_cadence_us.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
             "# HELP hft_net_profit_raw Last evaluated net profit in loan-mint raw units\n\
              # TYPE hft_net_profit_raw gauge\n\
              hft_net_profit_raw {}\n",
             self.net_profit_raw.load(Ordering::Relaxed)
         ));
+        out.push_str(&format!(
+            "# HELP hft_deviation_last_lamports Last reconciled actual_net - expected_net in lamports\n\
+             # TYPE hft_deviation_last_lamports gauge\n\
+             hft_deviation_last_lamports {}\n",
+            self.deviation_last_lamports.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "# HELP hft_deviation_cumulative_lamports Cumulative actual_net - expected_net in lamports\n\
+             # TYPE hft_deviation_cumulative_lamports gauge\n\
+             hft_deviation_cumulative_lamports {}\n",
+            self.deviation_cumulative_lamports.load(Ordering::Relaxed)
+        ));
+        for (name, value, help) in [
+            (
+                "hft_deviation_fee_lamports",
+                &self.deviation_fee_lamports,
+                "Last reconciled fee component actual - predicted in lamports",
+            ),
+            (
+                "hft_deviation_fee_cumulative_lamports",
+                &self.deviation_fee_cumulative_lamports,
+                "Cumulative fee component actual - predicted in lamports",
+            ),
+            (
+                "hft_deviation_tip_lamports",
+                &self.deviation_tip_lamports,
+                "Last reconciled tip component actual - predicted in lamports",
+            ),
+            (
+                "hft_deviation_tip_cumulative_lamports",
+                &self.deviation_tip_cumulative_lamports,
+                "Cumulative tip component actual - predicted in lamports",
+            ),
+            (
+                "hft_deviation_rent_lamports",
+                &self.deviation_rent_lamports,
+                "Last reconciled rent component actual - predicted in lamports",
+            ),
+            (
+                "hft_deviation_rent_cumulative_lamports",
+                &self.deviation_rent_cumulative_lamports,
+                "Cumulative rent component actual - predicted in lamports",
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}\n",
+                value.load(Ordering::Relaxed)
+            ));
+        }
 
         self.rpc_bootstrap_latency.render(
             &mut out,
@@ -250,6 +342,26 @@ impl Metrics {
             &mut out,
             "hft_reconciliation_duration_seconds",
             "Finalized reconciliation duration in seconds",
+        );
+        self.ingest_normalize_latency.render(
+            &mut out,
+            "hft_ingest_normalize_duration_seconds",
+            "Ingestion normalization and store application duration in seconds",
+        );
+        self.quote_size_latency.render(
+            &mut out,
+            "hft_quote_size_duration_seconds",
+            "Quote and sizing evaluation duration in seconds",
+        );
+        self.compose_simulate_latency.render(
+            &mut out,
+            "hft_compose_simulate_duration_seconds",
+            "Transaction composition and simulation duration in seconds",
+        );
+        self.sign_send_latency.render(
+            &mut out,
+            "hft_sign_send_duration_seconds",
+            "Signing and dispatch duration in seconds",
         );
         out
     }

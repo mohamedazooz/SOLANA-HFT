@@ -24,8 +24,10 @@ pub(super) fn external_costs(
     mid_mint: Pubkey,
 ) -> Result<(ExternalCosts, bool), Box<dyn Error>> {
     const WSOL: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
-    let (base_fee_lamports, base_configured) =
-        configured_lamports("SCAN_BASE_FEE_LAMPORTS", 5_000)?;
+    let (base_fee_lamports, base_configured) = configured_lamports(
+        "SCAN_BASE_FEE_LAMPORTS",
+        arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    )?;
     let (priority_fee_lamports, priority_configured) =
         configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     let (tip_lamports, tip_configured) = configured_lamports("SCAN_JITO_TIP_LAMPORTS", 0)?;

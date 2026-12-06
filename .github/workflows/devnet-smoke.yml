@@ -1,5 +1,8 @@
 name: Devnet Scanner Smoke
 
+permissions:
+  contents: read
+
 on:
   pull_request:
     paths:

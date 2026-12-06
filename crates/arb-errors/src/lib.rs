@@ -92,6 +92,8 @@ pub enum ConfigError {
     LiveModeIncomplete,
     #[error("mainnet-beta requires live-submit opt-in, signer isolation, and risk caps")]
     MainnetSafetyViolated,
+    #[error("strict config rejected unknown environment variable: {0}")]
+    StrictUnknownEnv(String),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -226,6 +228,21 @@ pub enum RiskRejection {
     ParityUnproven,
     #[error("pool inactive or incompatible: {0}")]
     PoolState(String),
+    #[error("oracle quote stale: age {age_ms} ms > {max_age_ms} ms")]
+    OracleStale { age_ms: u64, max_age_ms: u64 },
+    #[error("oracle confidence too wide: {confidence_bps} bps > {max_confidence_bps} bps")]
+    OracleConfidence {
+        confidence_bps: u64,
+        max_confidence_bps: u64,
+    },
+    #[error("pool {pool} exposure {exposure_raw} exceeds cap {cap}")]
+    PoolExposureLimit {
+        pool: String,
+        exposure_raw: u64,
+        cap: u64,
+    },
+    #[error("signer policy rejected transaction: {0}")]
+    SignerPolicyViolation(String),
 }
 
 #[cfg(test)]

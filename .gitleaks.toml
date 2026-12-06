@@ -1,0 +1,13 @@
+title = "SOLANA-HFT Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore lockfiles, compiled targets, and synthetic test fixture keys"
+paths = [
+  '''Cargo\.lock''',
+  '''^target/''',
+  '''\.env\.example$''',
+  '''^deploy/vps/.*\.example''',
+]

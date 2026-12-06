@@ -10,6 +10,7 @@ pub struct ReconciledTransaction {
     pub loan_token_delta_raw: i128,
     pub meta_fee_lamports: u64,
     pub tip_lamports: u64,
+    pub ata_rent_delta_lamports: i128,
     pub realized_pnl_lamports: i64,
     pub execution_succeeded: bool,
 }
@@ -180,6 +181,7 @@ pub fn reconcile_finalized_transaction(
             loan_token_delta_raw: 0,
             meta_fee_lamports: fee,
             tip_lamports: 0,
+            ata_rent_delta_lamports: 0,
             realized_pnl_lamports: -fee_i64,
             execution_succeeded: false,
         });
@@ -370,6 +372,7 @@ pub fn reconcile_finalized_transaction(
         loan_token_delta_raw: token_delta,
         meta_fee_lamports: fee,
         tip_lamports,
+        ata_rent_delta_lamports: token_account_lamport_delta,
         realized_pnl_lamports: realized,
         execution_succeeded,
     })
@@ -420,6 +423,60 @@ mod tests {
         assert_eq!(result.realized_pnl_lamports, -7000);
         assert!(!result.execution_succeeded);
         assert_eq!(result.tip_lamports, 0);
+    }
+
+    #[test]
+    fn reconciles_token2022_transfer_fee_zero_tip_multisig_and_priority_in_meta_fee() {
+        // Multi-signer (2 * 5000 = 10_000) + priority fee (2_000) = meta.fee 12_000, zero tip,
+        // and Token-2022 net balance delta after withheld transfer fee.
+        let sig = "sig-t22";
+        let tx = json!({
+            "slot": 42,
+            "blockTime": 200,
+            "meta": {
+                "err": null,
+                "fee": 12000,
+                "preBalances": [100000, 2039280],
+                "postBalances": [88000, 2039280],
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "mint-t22",
+                    "owner": "wallet",
+                    "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    "uiTokenAmount": {"amount": "10000", "decimals": 6}
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": "mint-t22",
+                    "owner": "wallet",
+                    "programId": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                    "uiTokenAmount": {"amount": "14950", "decimals": 6}
+                }],
+                "innerInstructions": []
+            },
+            "transaction": {
+                "signatures": [sig, "co-signer-sig"],
+                "message": {
+                    "accountKeys": ["wallet", "loan-ata"],
+                    "instructions": []
+                }
+            }
+        });
+        let result = reconcile_finalized_transaction(
+            &tx,
+            sig,
+            "wallet",
+            "loan-ata",
+            "mint-t22",
+            (1, 2),
+            &["tip".into()],
+        )
+        .unwrap();
+        // Net token delta is 4950 raw * (2 / 1) = 9900 lamports - 12000 meta.fee = -2100.
+        assert_eq!(result.loan_token_delta_raw, 4_950);
+        assert_eq!(result.meta_fee_lamports, 12_000);
+        assert_eq!(result.tip_lamports, 0);
+        assert_eq!(result.realized_pnl_lamports, 9_900 - 12_000);
     }
     #[test]
     fn refuses_unexplained_wallet_movement() {

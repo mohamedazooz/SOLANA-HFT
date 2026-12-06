@@ -1,8 +1,9 @@
-//! Process bootstrap: config resolution, transport wiring, engine and
-//! executor construction, durable-ledger recovery, and `Bot` assembly.
+//! Process bootstrap: config resolution, CONFIG_DUMP, auto-discovery,
+//! pooled RPC/transport wiring, EnvKeypair/FileKeypair loading, SignerPolicy,
+//! durable-ledger recovery, and `Bot` assembly.
 
 use crate::submission_journal::SubmissionJournal;
-use arb_config::{Config, SignerBackend};
+use arb_config::{Config, DiscoveryMode, SignerBackend};
 use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
@@ -16,11 +17,14 @@ use arb_ingestion::{DedupTracker, IngestionPipeline, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
-use arb_strategy::risk::{KillSwitch, RiskLedger, TRADE_WINDOW_MS};
+use arb_strategy::risk::{KillSwitch, PoolExposureLedger, RiskLedger, TRADE_WINDOW_MS};
 use arb_strategy::ArbLoop;
-use arb_tx::KeypairSignerTrait;
+use arb_tx::{KeypairSignerTrait, SignerPolicy};
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,13 +33,12 @@ use tracing::{info, warn};
 use crate::bot::Bot;
 use crate::metrics_server::spawn_metrics_server;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
-use crate::router::build_dex_router;
+use crate::router::build_dex_router_from_config;
 use crate::rpc::{
-    load_keypair, new_rpc, new_rpc_with_commitment, probe_rpc_endpoints, probe_timeout_from_env,
-    rpc_pool, rpc_provider_id, FailoverRpcFetcher, RpcFetcher, RpcLandingStatusSource,
-    RpcPriorityFeeSource,
+    build_pooled_transport, load_keypair, load_keypair_from_env, new_rpc, new_rpc_with_commitment,
+    probe_rpc_endpoints, probe_timeout_from_env, redacted_url, rpc_pool, rpc_provider_id,
+    FailoverRpcFetcher, RpcFetcher, RpcLandingStatusSource, RpcPriorityFeeSource,
 };
-use crate::rpc::{redacted_url, STARTUP_PROBE_TIMEOUT};
 use crate::transports::{
     DurableSubmissionObserver, KeypairSubmitter, RpcBlockhashSource, RpcSimulator,
 };
@@ -52,11 +55,136 @@ pub(crate) struct Runtime {
     pub(crate) cycle_limit: Option<u64>,
 }
 
+fn load_discovered_loops(path: &str, max_loops: usize) -> ArbResult<Vec<arb_config::ArbLoopSpec>> {
+    let raw = std::fs::read_to_string(path)?;
+    let val: serde_json::Value = serde_json::from_str(&raw)?;
+    if let Ok(loops) = serde_json::from_value::<Vec<arb_config::ArbLoopSpec>>(val.clone()) {
+        return Ok(if max_loops > 0 {
+            loops.into_iter().take(max_loops).collect()
+        } else {
+            loops
+        });
+    }
+    if let Some(arr) = val
+        .pointer("/strategy/loops")
+        .and_then(serde_json::Value::as_array)
+    {
+        let mut out = Vec::new();
+        for item in arr {
+            let spec: arb_config::ArbLoopSpec = serde_json::from_value(item.clone())?;
+            out.push(spec);
+            if max_loops > 0 && out.len() >= max_loops {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(arr) = val
+        .get("candidate_routes")
+        .and_then(serde_json::Value::as_array)
+    {
+        let parse_pk = |v: &serde_json::Value| -> ArbResult<Pubkey> {
+            if let Some(s) = v.as_str() {
+                Pubkey::from_str(s).map_err(|e| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: format!("invalid pubkey {s}: {e}"),
+                    })
+                })
+            } else if let Some(bytes) = v.as_array() {
+                let raw: Vec<u8> = bytes
+                    .iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u8::try_from(n).ok()))
+                    .collect();
+                Pubkey::try_from(raw.as_slice()).map_err(|_| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: "invalid pubkey byte array".into(),
+                    })
+                })
+            } else {
+                Err(ArbError::Config(ConfigError::InvalidValue {
+                    field: "DISCOVERY_INVENTORY_FILE",
+                    reason: "unsupported pubkey encoding".into(),
+                }))
+            }
+        };
+        let mut out = Vec::new();
+        for route in arr {
+            out.push(arb_config::ArbLoopSpec {
+                flash_reserve: parse_pk(&route["flash_reserve"])?,
+                loan_mint: parse_pk(&route["loan_mint"])?,
+                pool_a: parse_pk(&route["pool_a"])?,
+                pool_b: parse_pk(&route["pool_b"])?,
+            });
+            if max_loops > 0 && out.len() >= max_loops {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+    Err(ArbError::Config(ConfigError::InvalidValue {
+        field: "DISCOVERY_INVENTORY_FILE",
+        reason: "expected loop array, config.strategy.loops, or scan_multi candidate_routes".into(),
+    }))
+}
+
 pub(crate) fn bootstrap(
     args: &Args,
     audit: Arc<crate::audit::AuditLogger>,
 ) -> ArbResult<Option<Runtime>> {
-    let config = Config::load_or_default(args.config.as_deref())?;
+    if let Some(reason) = &args.kill_switch_engage {
+        let cfg = Config::load_or_default(args.config.as_deref())?;
+        let path = cfg
+            .runtime
+            .kill_switch_file
+            .as_deref()
+            .unwrap_or("data/kill-switch.flag");
+        if let Some(parent) = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, format!("{reason}\n"))?;
+        println!("kill switch marker written to {path}: {reason}");
+        return Ok(None);
+    }
+    if let Some(reason) = &args.kill_switch_reset {
+        let cfg = Config::load_or_default(args.config.as_deref())?;
+        let path = cfg
+            .runtime
+            .kill_switch_file
+            .as_deref()
+            .unwrap_or("data/kill-switch.flag");
+        if std::path::Path::new(path).exists() {
+            std::fs::remove_file(path)?;
+        }
+        println!("kill switch marker cleared at {path}: {reason}");
+        return Ok(None);
+    }
+
+    let mut config = Config::load_or_default(args.config.as_deref())?;
+    if Config::should_dump_from_env() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&config.dump_redacted_summary())?
+        );
+        return Ok(None);
+    }
+
+    if config.strategy.loops.is_empty() && config.discovery.mode == DiscoveryMode::Auto {
+        if let Some(inv_path) = config.discovery.inventory_file.clone() {
+            config.strategy.loops =
+                load_discovered_loops(&inv_path, config.discovery.max_pools_per_dex)?;
+            config = config.validate()?;
+            info!(
+                count = config.strategy.loops.len(),
+                source = %inv_path,
+                "auto-discovered arbitrage loops from inventory"
+            );
+        }
+    }
     let risk = config.risk.clone();
     let strategy = config.strategy.clone();
     let app_mode = config.app_mode;
@@ -73,7 +201,7 @@ pub(crate) fn bootstrap(
     if strategy.loops.is_empty() {
         return Err(ArbError::Config(ConfigError::InvalidValue {
             field: "strategy.loops",
-            reason: "no arbitrage loops configured".into(),
+            reason: "no arbitrage loops configured (set LOOPS_FILE, LOOPS_JSON, or DISCOVERY_MODE=auto with DISCOVERY_INVENTORY_FILE)".into(),
         }));
     }
 
@@ -81,17 +209,11 @@ pub(crate) fn bootstrap(
     let rpc_url = rpc_urls[0].clone();
     let landing = policy.decide();
     if landing == LandingDecision::LiveSubmit {
-        // Live submission is a fully environment-driven policy decision:
-        // APP_MODE=canary|production AND ENABLE_LIVE_SUBMIT=true AND a valid
-        // signer configuration, all validated by `Config::validate` and
-        // `ExecutionPolicy::decide`. No hidden hard block remains here.
-        // Every submission stays gated by the kill switch, risk admission,
-        // blockhash-margin checks, simulation, and the submission journal.
         warn!(
             cluster = ?config.cluster,
             app_mode = ?app_mode,
             signer = ?config.signer_backend,
-            "LIVE SUBMISSION ENABLED BY CONFIGURATION: real funds are at risk; every submission remains gated by the kill switch, risk admission, and the submission journal"
+            "LIVE SUBMISSION ENABLED BY CONFIGURATION: real funds are at risk; every submission remains gated by the kill switch, risk admission, signer policy, and the submission journal"
         );
     }
     info!(
@@ -109,30 +231,40 @@ pub(crate) fn bootstrap(
             rpc_urls.push(url.clone());
         }
     }
+    let transport = build_pooled_transport(rpc_urls.clone(), &config.runtime)?;
+    let rpc_timeout = Duration::from_millis(config.runtime.rpc_request_timeout_ms);
     let account_fetchers: Vec<Box<dyn AccountFetcher>> = rpc_urls
         .iter()
         .map(|url| {
             Box::new(RpcFetcher {
-                rpc: new_rpc(url),
+                rpc: new_rpc(url, rpc_timeout),
                 provider: rpc_provider_id(url),
                 commitment: CommitmentConfig::confirmed(),
             }) as Box<dyn AccountFetcher>
         })
         .collect();
-    let fetcher = FailoverRpcFetcher::new(account_fetchers)?;
+    let fetcher = FailoverRpcFetcher::new(
+        account_fetchers,
+        config.runtime.rpc_max_failures_before_cooldown,
+        config.runtime.rpc_cooldown_ms,
+    )?;
     info!(
         account_rpc_providers = rpc_urls.len(),
         execution_rpc = %redacted_url(&rpc_url),
-        "HTTP RPC provider pool configured (WebSocket capture remains independent)"
+        "pooled HTTP RPC transport configured (WebSocket capture remains independent)"
     );
-    probe_rpc_endpoints(&rpc_urls[..1], STARTUP_PROBE_TIMEOUT);
+    probe_rpc_endpoints(
+        &rpc_urls[..1],
+        Duration::from_millis(config.runtime.startup_probe_timeout_ms),
+    );
     let finalized_fetcher = RpcFetcher {
-        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized()),
+        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized(), rpc_timeout),
         provider: ProviderId::new("rpc-finalized"),
         commitment: CommitmentConfig::finalized(),
     };
     let metrics = Arc::new(Metrics::new());
     let risk_ledger = Arc::new(RiskLedger::new(now_ms()));
+    let pool_exposure = Arc::new(PoolExposureLedger::new());
 
     let mut ws_endpoints: Vec<String> = config.ws_url.clone().into_iter().collect();
     ws_endpoints.extend(config.ws_fallback_urls.iter().cloned());
@@ -142,15 +274,32 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     }
-    let feed = SolanaWebSocketProvider::connect(ws_endpoints)?;
+    let feed = SolanaWebSocketProvider::connect_with_capacity(
+        ws_endpoints,
+        config.runtime.pipeline_capacity,
+    )?;
 
     let keypair = if landing == LandingDecision::LiveSubmit {
-        let path = config
-            .keypair_path
-            .as_deref()
-            .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
-        let keypair = load_keypair(path)?;
-        let keypair_pubkey = Pubkey::new_from_array(keypair.pubkey().to_bytes());
+        let loaded = match config.signer_backend {
+            SignerBackend::FileKeypair => {
+                let path = config
+                    .keypair_path
+                    .as_deref()
+                    .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
+                load_keypair(path)?
+            }
+            SignerBackend::EnvKeypair => {
+                let var_name = config
+                    .signer_keypair_env
+                    .as_deref()
+                    .unwrap_or("SIGNER_KEYPAIR_JSON");
+                load_keypair_from_env(var_name)?
+            }
+            SignerBackend::Disabled => {
+                return Err(ArbError::Config(ConfigError::LiveModeIncomplete))
+            }
+        };
+        let keypair_pubkey = Pubkey::new_from_array(loaded.pubkey().to_bytes());
         if let Some(wallet) = config.wallet_pubkey {
             if wallet != keypair_pubkey {
                 return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -159,10 +308,10 @@ pub(crate) fn bootstrap(
                 }));
             }
         }
-        info!(wallet = %keypair_pubkey, "signing material loaded");
-        Some(keypair)
+        info!(wallet = %keypair_pubkey, backend = ?config.signer_backend, "signing material loaded");
+        Some(loaded)
     } else {
-        if matches!(config.signer_backend, SignerBackend::FileKeypair) {
+        if !matches!(config.signer_backend, SignerBackend::Disabled) {
             warn!("signer backend configured but policy is simulate-only; keys stay unloaded");
         }
         None
@@ -200,27 +349,50 @@ pub(crate) fn bootstrap(
 
     let submitter: Option<Box<dyn Submitter>> = keypair.map(|keypair| {
         Box::new(KeypairSubmitter {
+            transport: Arc::clone(&transport),
             rpc_url: rpc_url.clone(),
             keypair,
         }) as Box<dyn Submitter>
     });
     let simulator = Box::new(RpcSimulator {
-        rpc_url: rpc_url.clone(),
+        transport: Arc::clone(&transport),
     });
-    let blockhash_source = RpcBlockhashSource {
-        rpc: new_rpc(&rpc_url),
-    };
+    let blockhash_source = RpcBlockhashSource::new(new_rpc(&rpc_url, rpc_timeout));
 
     let kill_switch = KillSwitch::new();
     let mut executor = Executor::new(policy, simulator, submitter, kill_switch.clone_handle())
-        .with_submission_intent_sink(submission_intent_sink);
+        .with_submission_intent_sink(submission_intent_sink)
+        .with_min_blockhash_margin(config.runtime.min_blockhash_margin);
+
+    let mut allowed_programs = config.signer_allowed_programs.clone();
+    if allowed_programs.is_empty() && landing == LandingDecision::LiveSubmit {
+        allowed_programs = vec![
+            config.kamino.program_id,
+            config.meteora.program_id,
+            config.damm.program_id,
+            config.raydium.cpmm_program_id,
+            config.raydium.clmm_program_id,
+        ];
+    }
+    if !allowed_programs.is_empty() || landing == LandingDecision::LiveSubmit {
+        executor = executor.with_signer_policy(SignerPolicy {
+            allowed_programs,
+            allowed_tip_accounts: config.jito.tip_accounts.clone(),
+            max_tx_value_lamports: config.signer_max_tx_value_lamports,
+            max_priority_fee_lamports: risk.max_priority_fee_lamports,
+            max_tip_lamports: risk.max_tip_lamports,
+        });
+    }
+
     if config.jito.bundle_enabled {
         info!(
             block_engine = %config.jito.block_engine_url,
+            fallbacks = config.jito.block_engine_fallback_urls.len(),
             tip_accounts = config.jito.tip_accounts.len(),
             "jito bundle dispatch enabled"
         );
-        let mut dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone());
+        let mut dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone())
+            .with_fallback_urls(config.jito.block_engine_fallback_urls.clone());
         if let (Some(url), Some(uuid)) = (&config.jito.dbi_url, &config.jito.dbi_auth_uuid) {
             info!(dbi_endpoint = %redacted_url(url), "BAM DBI large-v1 bundle route configured");
             dispatcher = dispatcher.with_dbi(url.clone(), uuid.expose_secret().to_owned());
@@ -228,13 +400,7 @@ pub(crate) fn bootstrap(
         executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
-    let dex_router = build_dex_router(
-        risk.max_slot_skew,
-        config.meteora.quote_bin_arrays_take,
-        risk.max_bin_arrays_per_swap,
-        config.cluster,
-        config.damm.program_id,
-    )?;
+    let dex_router = build_dex_router_from_config(&config)?;
     let feed_programs: Vec<Pubkey> = dex_router
         .adapters()
         .iter()
@@ -249,14 +415,13 @@ pub(crate) fn bootstrap(
     let engine_tip_accounts = if config.jito.bundle_enabled {
         config.jito.tip_accounts.clone()
     } else {
-        // A Jito tip transfer without the bundle auction is an unnecessary SOL
-        // payment. Keep direct-RPC v1 submission free of Jito-only tip logic.
         engine_strategy.jito_tip_profit_bps = None;
         Vec::new()
     };
-    let landing_tracker = Arc::new(LandingTracker::new(
+    let landing_tracker = Arc::new(LandingTracker::with_fee_bucket_lamports(
         config.strategy.landing_ewma_alpha_bps,
         config.strategy.landing_min_samples,
+        config.strategy.landing_fee_bucket_lamports,
     ));
     let engine = Engine::new(
         Arc::clone(&dex),
@@ -268,15 +433,21 @@ pub(crate) fn bootstrap(
         engine_tip_accounts,
     )
     .with_priority_fee_source(Arc::new(RpcPriorityFeeSource {
-        rpc_url: rpc_url.clone(),
+        transport: Arc::clone(&transport),
         refresh_ms: config.strategy.priority_fee_refresh_ms,
         cache: std::sync::Mutex::new(None),
     }) as Arc<dyn PriorityFeeSource>)
     .with_risk_ledger(Arc::clone(&risk_ledger))
-    .with_landing_tracker(Arc::clone(&landing_tracker));
+    .with_pool_exposure(pool_exposure)
+    .with_landing_tracker(Arc::clone(&landing_tracker))
+    .with_signature_fee_policy(
+        config.runtime.lamports_per_signature,
+        config.runtime.max_lamports_per_signature,
+    )
+    .with_dont_front_account(config.jito.dont_front_account);
 
     let landing_source = RpcLandingStatusSource {
-        rpc_url: rpc_url.clone(),
+        transport: Arc::clone(&transport),
         bundle_engine_url: if config.jito.bundle_enabled {
             Some(config.jito.block_engine_url.clone())
         } else {
@@ -284,7 +455,12 @@ pub(crate) fn bootstrap(
         },
     };
     if let Some(bind) = &config.strategy.metrics_bind {
-        spawn_metrics_server(bind, Arc::clone(&metrics))?;
+        spawn_metrics_server(
+            bind,
+            Arc::clone(&metrics),
+            config.runtime.metrics_read_timeout_ms,
+            config.runtime.metrics_write_timeout_ms,
+        )?;
         info!(bind = %bind, "metrics endpoint enabled");
     }
 
@@ -316,7 +492,6 @@ pub(crate) fn bootstrap(
     let pnl_path = std::env::var("HFT_REALIZED_PNL_LEDGER")
         .unwrap_or_else(|_| "data/realized-pnl-ledger.json".to_string());
     let realized_pnl_ledger = RealizedPnlLedger::open(&pnl_path).map_err(ArbError::Executor)?;
-    // Rehydrate today's risk total from the durable, signature-keyed ledger.
     let today = now_ms() / 86_400_000;
     let mut realized_records = realized_pnl_ledger.records();
     realized_records.sort_by_key(|record| record.block_time_ms);
@@ -348,35 +523,52 @@ pub(crate) fn bootstrap(
     info!(journal = %journal_path, pnl_ledger = %pnl_path, recovered = recovered_pending.len(),
         "durable submission and realized-PnL ledgers loaded; unresolved records restored");
 
+    let jito_tip_accounts: Vec<String> = config
+        .jito
+        .tip_accounts
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let jito_tip_allowlist: HashSet<String> = jito_tip_accounts.iter().cloned().collect();
+
     let bot = Bot {
+        transport,
         fetcher,
         finalized_fetcher,
         feed,
         store,
         engine,
         dedup: DedupTracker::new(),
-        pipeline: IngestionPipeline::new(16_384),
+        pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
         loops,
         tracked_keys,
         write_version_counter: AtomicU64::new(0),
         kill_switch,
-        poll: Duration::from_millis(args.poll_ms),
+        kill_switch_file: config.runtime.kill_switch_file.map(PathBuf::from),
+        kill_switch_auto_reset_after_secs: config.runtime.kill_switch_auto_reset_after_secs,
+        max_data_loss_secs: config.runtime.max_data_loss_secs,
+        poll: Duration::from_millis(args.poll_ms.unwrap_or(config.runtime.poll_ms)),
+        max_feed_events_per_tick: config.runtime.max_feed_events_per_tick,
         max_consecutive_failures: args.max_consecutive_failures,
         landing_source,
         landing_tracker,
+        landing_poll_interval_ms: config.runtime.landing_poll_interval_ms,
+        max_landing_polls_per_tick: config.runtime.max_landing_polls_per_tick,
         metrics,
         pending: recovered_pending,
         submission_journal,
         realized_pnl_ledger,
         risk_ledger,
         wallet,
-        jito_tip_accounts: config
-            .jito
-            .tip_accounts
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        jito_bundle_enabled: config.jito.bundle_enabled,
+        jito_block_engine_url: config.jito.block_engine_url.clone(),
+        jito_tip_accounts,
+        jito_tip_allowlist,
+        jito_tip_refresh_secs: config.jito.tip_accounts_refresh_secs,
+        last_jito_tip_refresh: Instant::now()
+            .checked_sub(Duration::from_secs(config.jito.tip_accounts_refresh_secs))
+            .unwrap_or_else(Instant::now),
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
         account_refresh_period: match config.strategy.account_refresh_secs {
@@ -385,6 +577,8 @@ pub(crate) fn bootstrap(
         },
         last_account_refresh: Instant::now(),
         audit,
+        discovery_cache: std::collections::HashMap::new(),
+        eval_parallelism: config.strategy.eval_parallelism,
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };

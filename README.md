@@ -11,6 +11,18 @@ This repository is not certified production-ready trading software and makes
 no profitability guarantee. Mainnet live execution remains gated by the
 operational, security, and shadow-validation requirements below.
 
+## Documentation OS (canonical — start here)
+The canonical, auto-synced specification set lives in `docs/` and is the source of truth:
+1. `docs/PLAN.md` — master roadmap, phase ordering + gates, target crate layout
+2. `docs/REQUIREMENTS.md` — business analysis, roles, user stories, acceptance criteria (Given/When/Then), open decisions
+3. `docs/ARCHITECTURE.md` — C4 model (Context / Containers / Components) in Mermaid
+4. `docs/TASKS.md` — granular task tracker (mapped to audit IDs)
+5. `docs/DECISIONS.md` — ADRs with research justification
+6. `docs/API_DOCS.md` — interfaces, standardized result contract, config schema, error codes
+7. `CHANGELOG.md` — chronological change log
+
+Narrative inputs: `INSTITUTIONAL-TRANSFORMATION-PLAN.md`, `BLOCKERS-AUDIT.md`.
+
 ## Read in this order
 1. `AGENTS.md`
 2. `docs/00-project-overview-ar.md`
@@ -33,7 +45,7 @@ operational, security, and shadow-validation requirements below.
 
 ## Latest implementation work
 
-See `docs/reports/PHASE-ABC-IMPLEMENTATION-REPORT.md` for the Phase A/B/C changes, validation status, and known limits. See `docs/reports/PHASE-E-IMPLEMENTATION-REPORT.md` for the first hot-path optimization increment and its uncompleted benchmark/CI gates. See `docs/reports/PHASE-F-IMPLEMENTATION-REPORT.md` and `docs/21-meteora-bin-array-engineering.md` for BinArray hardening, and `docs/reports/HANDOFF.md` for the Ubuntu 24.04 VPS handoff.
+See [`docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`](docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md) for the institutional transformation summary, updated environment contract (`.env.example`), Devnet setup fixes, and verified Devnet flash-loan execution proof (`+2,958,935 lamports` net realized profit). See [`docs/runbooks/institutional-ops.md`](docs/runbooks/institutional-ops.md) and [`docs/adr/0003-institutional-architecture.md`](docs/adr/0003-institutional-architecture.md) for operational runbooks and architectural decisions. For earlier milestone history, see `docs/reports/PHASE-ABC-IMPLEMENTATION-REPORT.md`, `docs/reports/PHASE-E-IMPLEMENTATION-REPORT.md`, `docs/reports/PHASE-F-IMPLEMENTATION-REPORT.md`, and `docs/reports/HANDOFF.md`.
 
 ## Running the bot
 

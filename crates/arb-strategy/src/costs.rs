@@ -1,0 +1,424 @@
+//! Unified cost model, freshness-bounded PriceOracle, Token-2022 transfer fee
+//! accounting, and zero-sum double-entry ledger primitives.
+//!
+//! No floating-point math and no network I/O live here.
+
+use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
+use arb_math::{checked_add, mul_div_ceil};
+use solana_pubkey::Pubkey;
+
+/// Wrapped SOL mint address; conversion to lamports is the exact identity 1:1.
+pub const WSOL_MINT: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+
+/// Provenance-stamped exchange rate from 1 lamport to loan-mint raw units (`num / den`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OracleQuote {
+    pub price_num: u64,
+    pub price_den: u64,
+    pub confidence_bps: u64,
+    pub slot: u64,
+    pub timestamp_ms: u64,
+    pub source: String,
+    pub oracle_id: String,
+}
+
+impl OracleQuote {
+    /// Identity quote when the loan asset itself is WSOL.
+    pub fn wsol_identity(slot: u64, timestamp_ms: u64) -> Self {
+        Self {
+            price_num: 1,
+            price_den: 1,
+            confidence_bps: 0,
+            slot,
+            timestamp_ms,
+            source: "wsol-identity".to_string(),
+            oracle_id: "wsol:identity:1/1".to_string(),
+        }
+    }
+
+    pub fn ratio(&self) -> ArbResult<(u64, u64)> {
+        if self.price_num == 0 || self.price_den == 0 {
+            return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(
+                "oracle returned zero numerator or denominator".into(),
+            )));
+        }
+        Ok((self.price_num, self.price_den))
+    }
+}
+
+/// Validates oracle freshness and confidence width before any execution decision.
+pub fn validate_oracle_quote(
+    quote: &OracleQuote,
+    now_ms: u64,
+    max_age_ms: u64,
+    max_confidence_bps: u64,
+) -> ArbResult<()> {
+    let _ = quote.ratio()?;
+    if max_age_ms > 0 {
+        let age_ms = now_ms.saturating_sub(quote.timestamp_ms);
+        if age_ms > max_age_ms {
+            return Err(ArbError::Risk(RiskRejection::OracleStale {
+                age_ms,
+                max_age_ms,
+            }));
+        }
+    }
+    if max_confidence_bps > 0 && quote.confidence_bps > max_confidence_bps {
+        return Err(ArbError::Risk(RiskRejection::OracleConfidence {
+            confidence_bps: quote.confidence_bps,
+            max_confidence_bps,
+        }));
+    }
+    Ok(())
+}
+
+/// Abstract oracle for lamports -> loan-mint conversion.
+pub trait PriceOracle: Send + Sync {
+    fn quote_lamports_to_loan(
+        &self,
+        loan_mint: &Pubkey,
+        slot: u64,
+        now_ms: u64,
+    ) -> ArbResult<OracleQuote>;
+}
+
+/// Deterministic oracle backed by explicit operator configuration and WSOL identity.
+#[derive(Debug, Clone)]
+pub struct StaticConfigOracle {
+    pub configured_raw_per_lamport: Option<(u64, u64)>,
+    pub observed_at_ms: u64,
+    pub observed_slot: u64,
+    pub confidence_bps: u64,
+}
+
+impl StaticConfigOracle {
+    pub fn new(
+        configured_raw_per_lamport: Option<(u64, u64)>,
+        observed_slot: u64,
+        observed_at_ms: u64,
+    ) -> Self {
+        Self {
+            configured_raw_per_lamport,
+            observed_at_ms,
+            observed_slot,
+            confidence_bps: 0,
+        }
+    }
+}
+
+impl PriceOracle for StaticConfigOracle {
+    fn quote_lamports_to_loan(
+        &self,
+        loan_mint: &Pubkey,
+        slot: u64,
+        now_ms: u64,
+    ) -> ArbResult<OracleQuote> {
+        if *loan_mint == WSOL_MINT {
+            return Ok(OracleQuote::wsol_identity(slot, now_ms));
+        }
+        let (num, den) = self.configured_raw_per_lamport.ok_or_else(|| {
+            ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
+                "missing oracle valuation for non-WSOL loan mint {loan_mint}"
+            )))
+        })?;
+        if num == 0 || den == 0 {
+            return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(
+                "configured static oracle valuation has zero term".into(),
+            )));
+        }
+        Ok(OracleQuote {
+            price_num: num,
+            price_den: den,
+            confidence_bps: self.confidence_bps,
+            slot: if self.observed_slot > 0 {
+                self.observed_slot
+            } else {
+                slot
+            },
+            timestamp_ms: if self.observed_at_ms > 0 {
+                self.observed_at_ms
+            } else {
+                now_ms
+            },
+            source: "static-config".to_string(),
+            oracle_id: format!("static-config:{loan_mint}:{num}/{den}"),
+        })
+    }
+}
+
+/// Unified Token-2022 TransferFee exact ceiling computation (matches SPL Token-2022
+/// `calculate_epoch_fee` ceiling division and `maximum_fee` cap).
+pub fn token2022_transfer_fee_ceil(
+    amount: u64,
+    transfer_fee_basis_points: u16,
+    maximum_fee: u64,
+) -> ArbResult<u64> {
+    if amount == 0 || transfer_fee_basis_points == 0 {
+        return Ok(0);
+    }
+    let fee = mul_div_ceil(
+        u128::from(amount),
+        u128::from(transfer_fee_basis_points),
+        10_000,
+    )?;
+    let fee_u64 = u64::try_from(fee).map_err(|_| ArbError::Math(MathError::NotU64))?;
+    Ok(fee_u64.min(maximum_fee))
+}
+
+/// Accounts in the institutional double-entry ledger (Plan §6.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LedgerAccount {
+    AssetLoanToken,
+    ExpenseFlashFee,
+    ExpenseNetworkFee,
+    ExpensePriorityFee,
+    ExpenseJitoTip,
+    AssetAtaRent,
+    IncomeRealizedPnl,
+    ClearingCounterparty,
+}
+
+impl LedgerAccount {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AssetLoanToken => "asset:loan_token",
+            Self::ExpenseFlashFee => "expense:flash_fee",
+            Self::ExpenseNetworkFee => "expense:network_fee",
+            Self::ExpensePriorityFee => "expense:priority_fee",
+            Self::ExpenseJitoTip => "expense:jito_tip",
+            Self::AssetAtaRent => "asset:ata_rent",
+            Self::IncomeRealizedPnl => "income:realized_pnl",
+            Self::ClearingCounterparty => "clearing:onchain_settlement",
+        }
+    }
+}
+
+/// Currency unit for a double-entry posting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LedgerUnit {
+    Lamports,
+    LoanTokenRaw,
+}
+
+/// One signed posting line (`positive` = debit, `negative` = credit).
+/// All entries for a single transaction sum to zero within each `LedgerUnit`
+/// (and after conversion using the frozen `oracle_id`/`price_num`/`price_den`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoubleEntryLine {
+    pub signature: String,
+    pub account: LedgerAccount,
+    pub unit: LedgerUnit,
+    pub signed_amount: i128,
+    pub oracle_id: String,
+    pub oracle_price_num: u64,
+    pub oracle_price_den: u64,
+    pub slot: u64,
+}
+
+/// Builds a balanced zero-sum set of double-entry lines for a finalized transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn build_double_entry_journal(
+    signature: &str,
+    slot: u64,
+    oracle: &OracleQuote,
+    loan_token_delta_raw: i128,
+    flash_fee_raw: u64,
+    base_fee_lamports: u64,
+    priority_fee_lamports: u64,
+    tip_lamports: u64,
+    ata_rent_delta_lamports: i128,
+    realized_pnl_lamports: i64,
+) -> ArbResult<Vec<DoubleEntryLine>> {
+    let (price_num, price_den) = oracle.ratio()?;
+    let mut lines = Vec::new();
+    let push = |lines: &mut Vec<DoubleEntryLine>,
+                account: LedgerAccount,
+                unit: LedgerUnit,
+                signed_amount: i128| {
+        if signed_amount != 0 {
+            lines.push(DoubleEntryLine {
+                signature: signature.to_string(),
+                account,
+                unit,
+                signed_amount,
+                oracle_id: oracle.oracle_id.clone(),
+                oracle_price_num: price_num,
+                oracle_price_den: price_den,
+                slot,
+            });
+        }
+    };
+
+    // Loan-token postings balance to zero in LoanTokenRaw.
+    push(
+        &mut lines,
+        LedgerAccount::AssetLoanToken,
+        LedgerUnit::LoanTokenRaw,
+        loan_token_delta_raw,
+    );
+    push(
+        &mut lines,
+        LedgerAccount::ExpenseFlashFee,
+        LedgerUnit::LoanTokenRaw,
+        i128::from(flash_fee_raw),
+    );
+    let token_counterparty = -(loan_token_delta_raw + i128::from(flash_fee_raw));
+    push(
+        &mut lines,
+        LedgerAccount::ClearingCounterparty,
+        LedgerUnit::LoanTokenRaw,
+        token_counterparty,
+    );
+
+    // Lamport postings balance to zero in Lamports.
+    push(
+        &mut lines,
+        LedgerAccount::ExpenseNetworkFee,
+        LedgerUnit::Lamports,
+        i128::from(base_fee_lamports),
+    );
+    push(
+        &mut lines,
+        LedgerAccount::ExpensePriorityFee,
+        LedgerUnit::Lamports,
+        i128::from(priority_fee_lamports),
+    );
+    push(
+        &mut lines,
+        LedgerAccount::ExpenseJitoTip,
+        LedgerUnit::Lamports,
+        i128::from(tip_lamports),
+    );
+    push(
+        &mut lines,
+        LedgerAccount::AssetAtaRent,
+        LedgerUnit::Lamports,
+        ata_rent_delta_lamports,
+    );
+    // Income is a credit when positive (`-realized_pnl_lamports`).
+    push(
+        &mut lines,
+        LedgerAccount::IncomeRealizedPnl,
+        LedgerUnit::Lamports,
+        -i128::from(realized_pnl_lamports),
+    );
+    let lamport_sum = i128::from(base_fee_lamports)
+        + i128::from(priority_fee_lamports)
+        + i128::from(tip_lamports)
+        + ata_rent_delta_lamports
+        - i128::from(realized_pnl_lamports);
+    push(
+        &mut lines,
+        LedgerAccount::ClearingCounterparty,
+        LedgerUnit::Lamports,
+        -lamport_sum,
+    );
+
+    verify_double_entry_zero_sum(&lines)?;
+    Ok(lines)
+}
+
+/// Verifies that debits + credits == 0 in every unit across `lines`.
+pub fn verify_double_entry_zero_sum(lines: &[DoubleEntryLine]) -> ArbResult<()> {
+    let mut lamports_sum: i128 = 0;
+    let mut token_sum: i128 = 0;
+    for line in lines {
+        match line.unit {
+            LedgerUnit::Lamports => {
+                lamports_sum = lamports_sum
+                    .checked_add(line.signed_amount)
+                    .ok_or(ArbError::Math(MathError::AddOverflow))?;
+            }
+            LedgerUnit::LoanTokenRaw => {
+                token_sum = token_sum
+                    .checked_add(line.signed_amount)
+                    .ok_or(ArbError::Math(MathError::AddOverflow))?;
+            }
+        }
+    }
+    if lamports_sum != 0 || token_sum != 0 {
+        return Err(ArbError::Risk(RiskRejection::Reconciliation(format!(
+            "double-entry imbalance: lamports={lamports_sum}, loan_token_raw={token_sum}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Conservative cost conversion in raw units using `OracleQuote`.
+pub fn convert_lamports_with_oracle(
+    lamports: u64,
+    loan_mint: &Pubkey,
+    oracle: &OracleQuote,
+) -> ArbResult<u64> {
+    if lamports == 0 {
+        return Ok(0);
+    }
+    if *loan_mint == WSOL_MINT {
+        return Ok(lamports);
+    }
+    let (num, den) = oracle.ratio()?;
+    let raw = mul_div_ceil(u128::from(lamports), u128::from(num), u128::from(den))?;
+    u64::try_from(raw).map_err(|_| ArbError::Math(MathError::NotU64))
+}
+
+/// Helper to sum external lamport components checked.
+pub fn sum_external_lamports(network: u64, priority: u64, tip: u64) -> ArbResult<u64> {
+    checked_add(checked_add(network, priority)?, tip).map_err(ArbError::Math)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oracle_rejects_stale_and_wide_confidence() {
+        let q = OracleQuote {
+            price_num: 150,
+            price_den: 1_000_000,
+            confidence_bps: 250,
+            slot: 10,
+            timestamp_ms: 1_000,
+            source: "test".into(),
+            oracle_id: "test:1".into(),
+        };
+        assert!(matches!(
+            validate_oracle_quote(&q, 7_000, 5_000, 500),
+            Err(ArbError::Risk(RiskRejection::OracleStale { .. }))
+        ));
+        assert!(matches!(
+            validate_oracle_quote(&q, 2_000, 5_000, 200),
+            Err(ArbError::Risk(RiskRejection::OracleConfidence { .. }))
+        ));
+        assert!(validate_oracle_quote(&q, 2_000, 5_000, 300).is_ok());
+    }
+
+    #[test]
+    fn wsol_identity_oracle_does_not_require_static_config() {
+        let oracle = StaticConfigOracle::new(None, 42, 10_000);
+        let q = oracle
+            .quote_lamports_to_loan(&WSOL_MINT, 42, 10_000)
+            .unwrap();
+        assert_eq!(q.price_num, 1);
+        assert_eq!(q.price_den, 1);
+        assert_eq!(q.source, "wsol-identity");
+    }
+
+    #[test]
+    fn double_entry_journal_balances_to_zero_in_every_unit() {
+        let q = OracleQuote::wsol_identity(55, 1_000);
+        let lines = build_double_entry_journal(
+            "sig-1", 55, &q, 20_000, 50, 5_000, 1_000, 2_000, 2_039_280, 12_000,
+        )
+        .unwrap();
+        assert!(verify_double_entry_zero_sum(&lines).is_ok());
+    }
+
+    #[test]
+    fn token2022_transfer_fee_rounds_up_and_caps_at_maximum() {
+        assert_eq!(token2022_transfer_fee_ceil(101, 25, 1_000).unwrap(), 1);
+        assert_eq!(
+            token2022_transfer_fee_ceil(1_000_000, 500, 1_000).unwrap(),
+            1_000
+        );
+    }
+}

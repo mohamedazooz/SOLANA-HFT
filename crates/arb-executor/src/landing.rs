@@ -78,6 +78,7 @@ impl Bucket {
 struct TrackerState {
     alpha_bps: u16,
     min_samples: u32,
+    fee_bucket_lamports: u64,
     global: Bucket,
     by_fee: BTreeMap<u64, Bucket>,
 }
@@ -101,10 +102,19 @@ pub struct LandingTracker {
 
 impl LandingTracker {
     pub fn new(alpha_bps: u16, min_samples: u32) -> Self {
+        Self::with_fee_bucket_lamports(alpha_bps, min_samples, FEE_BUCKET_LAMPORTS)
+    }
+
+    pub fn with_fee_bucket_lamports(
+        alpha_bps: u16,
+        min_samples: u32,
+        fee_bucket_lamports: u64,
+    ) -> Self {
         Self {
             state: Mutex::new(TrackerState {
                 alpha_bps: alpha_bps.min(10_000),
                 min_samples: min_samples.max(1),
+                fee_bucket_lamports: fee_bucket_lamports.max(1),
                 global: Bucket::default(),
                 by_fee: BTreeMap::new(),
             }),
@@ -122,8 +132,9 @@ impl LandingTracker {
     pub fn record(&self, fee_lamports: u64, landed: bool) {
         let mut state = self.lock();
         let alpha_bps = state.alpha_bps;
+        let bucket_width = state.fee_bucket_lamports;
         state.global.record(landed, alpha_bps);
-        let key = fee_lamports / FEE_BUCKET_LAMPORTS;
+        let key = fee_lamports / bucket_width;
         let bucket = state.by_fee.entry(key).or_default();
         bucket.record(landed, alpha_bps);
         Self::prune_buckets(&mut state.by_fee);
@@ -148,7 +159,7 @@ impl LandingTracker {
     /// Falls back to the global bucket when the fee bucket is still cold.
     pub fn probability(&self, fee_lamports: u64) -> Option<(u128, u128)> {
         let state = self.lock();
-        let key = fee_lamports / FEE_BUCKET_LAMPORTS;
+        let key = fee_lamports / state.fee_bucket_lamports;
         let bucket = state
             .by_fee
             .get(&key)

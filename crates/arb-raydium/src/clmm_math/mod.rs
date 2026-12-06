@@ -33,13 +33,13 @@ mod traversal;
 pub(crate) use bitmap::ClmmBitmapExtension;
 pub(crate) use liquidity::get_delta_amounts_for_swap;
 pub(crate) use pool_state::{ClmmAmmConfig, ClmmPoolState};
-pub(crate) use swap::{clmm_swap_exact_base_input, ClmmSwapContext};
+pub(crate) use swap::{clmm_swap_exact_base_input_with_limits, ClmmSwapContext};
 pub(crate) use tick_array::{
     derive_bitmap_extension_pda, derive_tick_array_pda, ClmmTickArrayState,
 };
 pub(crate) use tick_math::get_sqrt_price_at_tick;
 pub(crate) use traversal::{
-    first_initialized_tick_array_start_with_ext, next_initialized_tick_array_start_with_ext,
+    first_initialized_tick_array_start_with_ext, next_initialized_tick_array_start_with_ext_cap,
 };
 
 const Q64: u128 = 1u128 << 64;
@@ -61,9 +61,9 @@ pub(crate) const FEE_DENOM: u32 = 1_000_000;
 /// Defensive cap on bitmap-navigation rounds per array search (the on-chain
 /// loop relies on extension geometry for termination; a corrupted bitmap
 /// must not spin here).
-pub(super) const EXTENSION_NAV_CAP: usize = 64;
+pub(crate) const EXTENSION_NAV_CAP: usize = 64;
 
-const MAX_WALK_STEPS: usize = 4096;
+pub(crate) const MAX_WALK_STEPS: usize = 4096;
 
 /// `PoolStatusBitIndex::Swap` (bit 4): `get_status_by_bit` requires the bit
 /// to be CLEAR for swaps (`status & bit == 0`).
