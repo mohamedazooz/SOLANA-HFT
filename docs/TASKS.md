@@ -6,13 +6,15 @@
 
 ## Phase 0 — Security & Halt (gate: S1/S2/S4 closed)
 - [x] T0.1 (S1) Delete `.github/workflows/antigravity-agent.yml`; remove `curl|bash`, repo-write token, OAuth secret. → **verified** (staged deletion present).
-- [ ] T0.2 (S1b) Rotate any exposed secret; log rotation; confirm old secret invalid.
-- [ ] T0.3 (S2/S4/OD-5) Remove `load_keypair(path)` from prod path; add KMS/secret-manager signer fetch.
+- [ ] T0.2 (S1b) Rotate any exposed secret; log rotation; confirm old secret invalid. → **user action required** (rotation happens outside the repo; gitleaks CI is green).
+- [ ] T0.3 (S2/S4/OD-5) Remove `load_keypair(path)` from prod path; add KMS/secret-manager signer fetch. → **partially done**: disk-file keypair is now rejected outright in mainnet-beta production (the `ALLOW_FILE_KEYPAIR_MAINNET` escape hatch removed; `file` backend survives only for devnet/local). External KMS/HSM signer backend still open — provider choice is an OD decision (T6.1).
+- [ ] T0.10 (S2, depends on T6.1/OD) Add external signer backend (KMS/secret-manager or HSM) behind `SIGNER_BACKEND=kms` with provider selection documented in an ADR.
 - [x] T0.4 (S3/S6) Ensure CI runs `gitleaks` + `cargo audit` + `cargo deny` (already partly present — verify green). → **verified** (rust.yml has all three jobs).
 - [x] T0.5 (S5) Add test: live submit rejected unless mode∈{canary,production} ∧ ENABLE_LIVE_SUBMIT ∧ signer ∧ no kill switch. → **verified implemented** (`ExecutionPolicy::decide`, `validate.rs`, tests present).
 - [x] T0.6 (F1–F5) Make caps explicit (`UNLIMITED`|value); validation rejects ambiguous `0`; add per-cap meaning test. → **verified implemented** (`UNLIMITED_CAP`, validate reject).
 - [x] T0.7 (D4/C4) Change `max_slot_skew` default from `0` to 2–4; update `.env.example`. → **verified** (defaults now 2 / staleness 4).
 - [ ] T0.8 Sync `.env.example`, `docs/security/`, `docs/runbooks/`, CHANGELOG.
+- [ ] T0.9 (Supply-chain) Migrate off legacy `solana-sdk`/`solana-client` 2.3 onto versioned split crates (`solana-keypair`/`solana-message`/`solana-transaction` 3.x/4.x) to close the 10 RUSTSEC ignores in `.cargo/audit.toml` + `deny.toml` (curve25519-dalek 3.x/4.1.3, ed25519-dalek 1.0.1, rustls 0.21.12, rustls-webpki 0.101.7, webpki-roots 0.24/0.25 — no patches within semver). `cargo update` to latest 2.3.x verified no fix exists. CI job also needs `checks: write` for `rustsec/audit-check`.
 
 ## Phase 1 — Accounting (gate: 100% zero-residual; history immutable)
 - [x] T1.1 (A1) Base fee = `num_signatures × 5000`; test 2-sig ⇒ 10000, +ed25519 precompile ⇒ 10000. → **verified** (`arb-tx::estimate_signature_fee` / `signature_fee` + precompile count).
@@ -20,8 +22,8 @@
 - [x] T1.3 Introduce double-entry ledger (`hft-settle`); zero-residual identity test (priority not double-counted). → **verified** (`arb-strategy::costs::build_double_entry_journal` + `verify_double_entry_zero_sum`; persisted in bot ledger + residual kill-switch wiring).
 - [x] T1.4 (A4) Measure/set `compute_unit_limit` from simulation. → **verified** (`ComputeUnitLimitMode::Measured`, `measured_cu_limit`, tuning/clamp paths).
 - [x] T1.5 (A5) Auto compare estimate vs actual; surface drift. → **verified** (`hft_deviation_last_lamports` / `hft_deviation_cumulative_lamports` metrics + reconciliation expected-vs-actual path).
-- [ ] T1.6 Edge tests: failed tx = fees only; zero tip; multi-sig; new ATA; Token-2022 fee (A6); loan-fee parity (A7).
-- [ ] T1.7 Sync API_DOCS (error codes), ARCHITECTURE (settle), CHANGELOG.
+- [x] T1.6 Edge tests: failed tx = fees only; zero tip; multi-sig; new ATA; Token-2022 fee (A6); loan-fee parity (A7). → **verified** (`arb-strategy::costs` tests: failed-tx fees-only, zero-tip omission, ATA rent open/refund, Token-2022 ceiling/cap sweep; `arb-tx` tests: 3 required signers + secp256k1 precompile; `arb-kamino-klend` tests: sizing estimate ≤ exact origination fee, gap ≤ 1 unit across sf/amount sweep).
+- [x] T1.7 Sync API_DOCS (error codes), ARCHITECTURE (settle), CHANGELOG. → **verified** (error-code catalog re-checked against `arb-errors` enums; ARCHITECTURE §3.3 gained implemented settlement semantics; CHANGELOG updated).
 
 ## Phase 2 — Fees & Valuation (gate: predicted≈actual; sourced valuation)
 - [ ] T2.1 Implement `EV(q)` formula in `hft-costs`.

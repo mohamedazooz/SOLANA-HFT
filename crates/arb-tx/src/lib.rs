@@ -1673,6 +1673,32 @@ mod tests {
     }
 
     #[test]
+    fn signature_fee_counts_three_required_signers_and_secp256k1_precompile() {
+        let payer = Pubkey::new_unique();
+        let co_signer_a = Pubkey::new_unique();
+        let co_signer_b = Pubkey::new_unique();
+        let ix_three_signers = Instruction::new_with_bytes(
+            CLOCK_ID,
+            &[1],
+            vec![
+                AccountMeta::new_readonly(co_signer_a, true),
+                AccountMeta::new_readonly(co_signer_b, true),
+            ],
+        );
+        assert_eq!(
+            estimate_signature_fee(&payer, &[ix_three_signers], 5_000, 10_000).unwrap(),
+            15_000
+        );
+
+        let secp256k1_ix = Instruction::new_with_bytes(SECP256K1_PROGRAM_ID, &[3, 0, 0], vec![]);
+        assert_eq!(
+            estimate_signature_fee(&payer, &[secp256k1_ix], 5_000, 10_000).unwrap(),
+            20_000,
+            "payer + 3 precompile signatures"
+        );
+    }
+
+    #[test]
     fn signer_policy_blocks_unallowlisted_program_and_rogue_system_transfer() {
         let payer = Pubkey::new_unique();
         let tip_account = Pubkey::new_unique();

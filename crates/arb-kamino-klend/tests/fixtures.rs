@@ -144,6 +144,39 @@ fn fee_math_is_exclusive_and_round_half_away() {
 }
 
 #[test]
+fn sizing_estimate_stays_within_one_unit_of_exact_origination_fee() {
+    for sf_bits in [SF_ONE / 2_000, SF_ONE / 200, SF_ONE / 20, SF_ONE / 2] {
+        let f = build_fixture(Some(Some(sf_bits)), u64::MAX / 2);
+        for amount in [
+            2u64,
+            10,
+            1_000,
+            65_535,
+            1_000_000,
+            1_000_001,
+            12_345_678,
+            999_999_999,
+        ] {
+            let terms = f
+                .adapter
+                .flash_loan_terms(&f.reserve_key, &f.view, amount)
+                .unwrap_or_else(|e| panic!("sf={sf_bits} amount={amount}: {e}"));
+            let estimate = u128::from(amount) * sf_bits / SF_ONE;
+            let exact = u128::from(terms.origination_fee);
+            assert!(
+                exact >= estimate,
+                "exact {exact} < estimate {estimate} (sf={sf_bits} amount={amount})"
+            );
+            assert!(
+                exact - estimate <= 1,
+                "exact {exact} - estimate {estimate} > 1 (sf={sf_bits} amount={amount})"
+            );
+            assert!(exact < u128::from(amount), "fee must stay below principal");
+        }
+    }
+}
+
+#[test]
 fn disabled_sentinel_rejects() {
     let f = build_fixture(None, 10_000_000);
     let err = f
