@@ -179,6 +179,35 @@ fn ignores_single_pool_pairs_and_same_pool_routes() {
 }
 
 #[test]
+fn routable_pool_selection_prioritizes_multi_pool_pairs_across_all_tokens() {
+    let sol = Pubkey::new_unique();
+    let token_a = Pubkey::new_unique();
+    let token_b = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: sol,
+    };
+    let reserves = HashMap::from([(sol, reserve)]);
+
+    let mut singleton = pool(Pubkey::new_unique(), token_a, token_b, "Meteora-DLMM");
+    singleton.rank = 9_999_999;
+    let mut pair_leg_1 = pool(Pubkey::new_unique(), sol, token_a, "Meteora-DLMM");
+    pair_leg_1.rank = 500;
+    let mut pair_leg_2 = pool(Pubkey::new_unique(), sol, token_a, "Raydium-CLMM");
+    pair_leg_2.rank = 500;
+
+    let (selected, dropped) = select_monitored_pools(
+        vec![singleton, pair_leg_1.clone(), pair_leg_2.clone()],
+        &reserves,
+        1,
+    );
+    assert_eq!(dropped, 1);
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().any(|p| p.key == pair_leg_1.key));
+    assert!(selected.iter().any(|p| p.key == pair_leg_2.key));
+}
+
+#[test]
 fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
     let now = Instant::now();
     let mut dirty_routes = HashSet::new();
@@ -211,4 +240,135 @@ fn reevaluation_latency_percentiles_are_reportable() {
     assert_eq!(latency_percentile_us(&samples, 95), Some(700));
     assert_eq!(latency_percentile_us(&samples, 100), Some(900));
     assert_eq!(latency_percentile_us(&[], 50), None);
+}
+
+#[test]
+fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
+    use arb_config::RiskConfig;
+    use arb_protocol_interface::{FlashLoanTerms, ProtocolQuote};
+    use arb_strategy::tx_limits::TxExecutionLimits;
+    use arb_strategy::{ArbLoop, ArbPlan, LegDirection};
+    use arb_types::{FeeLedger, ProviderId, QuoteProvenance, Slot, SwapForY, UnixTimestampNs};
+
+    let mut state: u64 = 0x5EED_CAFE_BABE_1234;
+    let mut next_u64 = || -> u64 {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+
+    let loan_mint = Pubkey::new_unique();
+    let mid_mint = Pubkey::new_unique();
+    let reserve = Pubkey::new_unique();
+    let pool_a = Pubkey::new_unique();
+    let pool_b = Pubkey::new_unique();
+    let prov = QuoteProvenance {
+        slot: Slot(100),
+        provider: ProviderId::new("parity"),
+        account_digests: Vec::new(),
+        computed_at_ns: UnixTimestampNs(1),
+    };
+
+    for _ in 0..100 {
+        let slippage = next_u64() % 500;
+        let min_profit = i128::from(next_u64() % 10_000);
+        let principal = 1_000 + (next_u64() % 1_000_000);
+        let fee = 1 + (principal / 1_000);
+        let total_repayment = principal + fee;
+        let external_cost = next_u64() % 50_000;
+        let gross_profit = i128::from(external_cost) + min_profit + i128::from(next_u64() % 50_000);
+        let net_profit = gross_profit - i128::from(external_cost);
+        let leg_a_out = 1_000 + (next_u64() % 1_000_000);
+        let leg_b_out = total_repayment + u64::try_from(gross_profit).unwrap();
+
+        let plan = ArbPlan {
+            loop_def: ArbLoop {
+                flash_reserve: reserve,
+                loan_mint,
+                pool_a,
+                pool_b,
+            },
+            loan_amount: principal,
+            flash_terms: FlashLoanTerms {
+                principal,
+                repay_amount: total_repayment,
+                origination_fee: fee,
+                mint: loan_mint,
+                required_accounts: Vec::new(),
+                provenance: prov.clone(),
+            },
+            leg_a: ProtocolQuote {
+                amount_out: leg_a_out,
+                consumed_input: principal,
+                fee: 0,
+                protocol_fee: 0,
+                creator_fee: 0,
+                fee_mint: loan_mint,
+                creator_fee_mint: loan_mint,
+                creator_fee_on_output: false,
+                input_transfer_fee: 0,
+                output_transfer_fee: 0,
+                execution_price_x64: None,
+                price_impact_bps: None,
+                next_initialized_tick: None,
+                swap_for_y: SwapForY::X_TO_Y,
+                end_bin: None,
+                traversed_aux_accounts: Vec::new(),
+                required_accounts: Vec::new(),
+                provenance: prov.clone(),
+            },
+            leg_b: ProtocolQuote {
+                amount_out: leg_b_out,
+                consumed_input: leg_a_out,
+                fee: 0,
+                protocol_fee: 0,
+                creator_fee: 0,
+                fee_mint: mid_mint,
+                creator_fee_mint: mid_mint,
+                creator_fee_on_output: false,
+                input_transfer_fee: 0,
+                output_transfer_fee: 0,
+                execution_price_x64: None,
+                price_impact_bps: None,
+                next_initialized_tick: None,
+                swap_for_y: SwapForY::Y_TO_X,
+                end_bin: None,
+                traversed_aux_accounts: Vec::new(),
+                required_accounts: Vec::new(),
+                provenance: prov.clone(),
+            },
+            leg_a_direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: loan_mint,
+                output_mint: mid_mint,
+            },
+            leg_b_direction: LegDirection {
+                swap_for_y: SwapForY::Y_TO_X,
+                input_mint: mid_mint,
+                output_mint: loan_mint,
+            },
+            total_repayment,
+            cost_lamports: external_cost,
+            gross_profit_raw: gross_profit,
+            net_profit_raw: net_profit,
+            fee_ledger: FeeLedger::new(),
+            provenance: prov.clone(),
+        };
+
+        let risk = RiskConfig {
+            max_slippage_bps: slippage,
+            min_net_profit_raw: min_profit,
+            ..RiskConfig::default()
+        };
+        let bot_limits = TxExecutionLimits::from(&risk);
+        let mut scanner_limits = TxExecutionLimits::scanner_defaults();
+        scanner_limits.max_slippage_bps = slippage;
+        scanner_limits.min_net_profit_raw = min_profit;
+        assert_eq!(bot_limits, scanner_limits);
+        assert_eq!(
+            bot_limits.closing_min_outputs(&plan).unwrap(),
+            scanner_limits.closing_min_outputs(&plan).unwrap()
+        );
+    }
 }

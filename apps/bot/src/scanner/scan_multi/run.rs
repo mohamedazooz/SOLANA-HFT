@@ -99,10 +99,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
-    let per_dex_limit = monitored_pools_per_dex();
-    let (pools, monitor_dropped) = keep_most_liquid_per_dex(pools, per_dex_limit);
+    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     eprintln!(
-        "monitoring the most liquid pools per DEX (limit {per_dex_limit}): kept {}, dropped {monitor_dropped}",
+        "{} flash-loanable Kamino reserve mints discovered",
+        best_reserve.len()
+    );
+    let per_dex_limit = monitored_pools_per_dex();
+    let (pools, monitor_dropped) = select_monitored_pools(pools, &best_reserve, per_dex_limit);
+    eprintln!(
+        "monitoring the most liquid routable pools per DEX (limit {per_dex_limit}): kept {}, dropped {monitor_dropped}",
         pools.len()
     );
 
@@ -112,12 +117,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let cpmm_count = pools.iter().filter(|p| p.dex == "Raydium-CPMM").count();
     eprintln!(
         "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
-    );
-
-    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
-    eprintln!(
-        "{} flash-loanable Kamino reserve mints discovered",
-        best_reserve.len()
     );
 
     let mut candidates = build_candidates(&pools, &best_reserve);
@@ -290,9 +289,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             };
             fresh_pools.sort_by_key(|pool| (pool.dex, pool.key));
             fresh_pools.dedup_by_key(|pool| pool.key);
-            let (fresh_pools, _) = keep_most_liquid_per_dex(fresh_pools, monitored_pools_per_dex());
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
+            let (fresh_pools, _) =
+                select_monitored_pools(fresh_pools, &fresh_best, monitored_pools_per_dex());
             let fresh_candidates = build_candidates(&fresh_pools, &fresh_best);
             let mut added = 0usize;
             for candidate in fresh_candidates {
@@ -663,6 +663,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "live_monitor_transport": "solana-websocket-accountSubscribe",
         "pool_counts": {
             "meteora_dlmm": dlmm_count,
+            "meteora_damm_v2": damm_count,
             "raydium_clmm": clmm_count,
             "raydium_cpmm": cpmm_count
         },

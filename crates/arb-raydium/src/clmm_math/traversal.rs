@@ -9,13 +9,34 @@ use super::bitmap::{
 };
 use super::pool_state::ClmmPoolState;
 use super::tick_array::ClmmTickArrayState;
-use super::{EXTENSION_NAV_CAP, MAX_TICK, MIN_TICK, TICK_ARRAY_BITMAP_SIZE, TICK_ARRAY_SIZE};
+#[cfg(test)]
+use super::EXTENSION_NAV_CAP;
+use super::{MAX_TICK, MIN_TICK, TICK_ARRAY_BITMAP_SIZE, TICK_ARRAY_SIZE};
+#[cfg(test)]
 pub(crate) fn next_initialized_tick_array_start_with_ext(
     bitmap: Bitmap1024,
     tick_spacing: u16,
     extension: Option<&ClmmBitmapExtension>,
     last_tick_array_start_index: i32,
     zero_for_one: bool,
+) -> ArbResult<Option<i32>> {
+    next_initialized_tick_array_start_with_ext_cap(
+        bitmap,
+        tick_spacing,
+        extension,
+        last_tick_array_start_index,
+        zero_for_one,
+        EXTENSION_NAV_CAP,
+    )
+}
+
+pub(crate) fn next_initialized_tick_array_start_with_ext_cap(
+    bitmap: Bitmap1024,
+    tick_spacing: u16,
+    extension: Option<&ClmmBitmapExtension>,
+    last_tick_array_start_index: i32,
+    zero_for_one: bool,
+    extension_nav_cap: usize,
 ) -> ArbResult<Option<i32>> {
     let tick_boundary = i32::from(tick_spacing) * TICK_ARRAY_SIZE * TICK_ARRAY_BITMAP_SIZE;
     let tick_count = ClmmTickArrayState::tick_count(tick_spacing);
@@ -31,7 +52,7 @@ pub(crate) fn next_initialized_tick_array_start_with_ext(
     };
     let mut last =
         ClmmTickArrayState::get_array_start_index(last_tick_array_start_index, tick_spacing);
-    for _ in 0..EXTENSION_NAV_CAP {
+    for _ in 0..extension_nav_cap.max(1) {
         let next = if zero_for_one {
             last - tick_count
         } else {

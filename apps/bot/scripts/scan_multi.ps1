@@ -1,14 +1,26 @@
 param(
-    [int]$MeteoraPageSize = 1000,
+    [int]$MeteoraPageSize = 500,
     [int]$RaydiumPageSize = 200,
-    [int]$MaxPages = 0,
-    [int]$WatchSeconds = 30,
+    [int]$MaxPages = 10,
+    [int]$WatchSeconds = 5,
     [int]$MaxExactRoutes = 0
 )
 
 $ErrorActionPreference = 'Stop'
 if ($MeteoraPageSize -lt 1 -or $RaydiumPageSize -lt 1 -or $MaxPages -lt 0 -or $WatchSeconds -lt 0 -or $MaxExactRoutes -lt 0) {
     throw 'Page sizes must be positive; MaxPages, WatchSeconds and MaxExactRoutes must be zero (unlimited) or positive.'
+}
+
+function To-Rank {
+    param($Value)
+    try {
+        if ($null -eq $Value) { return 0 }
+        $d = [decimal]$Value
+        if ($d -le 0) { return 0 }
+        return [int64][Math]::Round([Math]::Min($d, [decimal][int64]::MaxValue))
+    } catch {
+        return 0
+    }
 }
 
 function Invoke-JsonWithRetry {
@@ -56,34 +68,61 @@ for ($page = 1; $page -le $meteoraPages; $page++) {
             mint_x = [string]$pool.token_x.address
             mint_y = [string]$pool.token_y.address
             dex = 'Meteora-DLMM'
+            rank = (To-Rank $pool.tvl)
         })
     }
 }
 
-Write-Host 'Discovering Raydium CLMM/CPMM pools...'
-$raydiumHasNextPage = $false
-for ($page = 1; ; $page++) {
-    Write-Host "Raydium page $page"
-    $url = "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField=default&sortType=desc&pageSize=$RaydiumPageSize&page=$page"
-    $response = Invoke-JsonWithRetry -Uri $url -TimeoutSec 30
-    if (-not $response.data.data) { throw 'Raydium API response did not contain data.data' }
-    foreach ($pool in @($response.data.data)) {
-        if (-not $pool.id -or -not $pool.programId -or -not $pool.mintA.address -or -not $pool.mintB.address) { continue }
-        $pools.Add([pscustomobject]@{
-            key = [string]$pool.id
-            mint_x = [string]$pool.mintA.address
-            mint_y = [string]$pool.mintB.address
-            dex = 'Raydium'
-            program_id = [string]$pool.programId
-            has_dynamic_fee = [bool]$pool.hasDynamicFee
-        })
+Write-Host 'Discovering Meteora DAMM v2 pools...'
+$dammPageSize = [Math]::Min($MeteoraPageSize, 500)
+try {
+    $firstDamm = Invoke-JsonWithRetry -Uri "https://damm-v2.datapi.meteora.ag/pools?page=1&page_size=$dammPageSize" -TimeoutSec 30
+    $dammReportedPages = [Math]::Max(1, [int]$firstDamm.pages)
+    $dammPages = if ($MaxPages -gt 0) { [Math]::Min($dammReportedPages, [Math]::Max(1, [int][Math]::Ceiling($MaxPages / 2.0))) } else { $dammReportedPages }
+    for ($page = 1; $page -le $dammPages; $page++) {
+        Write-Host "Meteora DAMM v2 page $page/$dammPages"
+        $response = if ($page -eq 1) { $firstDamm } else { Invoke-JsonWithRetry -Uri "https://damm-v2.datapi.meteora.ag/pools?page=$page&page_size=$dammPageSize" -TimeoutSec 30 }
+        foreach ($pool in @($response.data)) {
+            if ($pool.is_blacklisted -eq $true) { continue }
+            if (-not $pool.address -or -not $pool.token_x.address -or -not $pool.token_y.address) { continue }
+            $pools.Add([pscustomobject]@{
+                key = [string]$pool.address
+                mint_x = [string]$pool.token_x.address
+                mint_y = [string]$pool.token_y.address
+                dex = 'DAMM-V2'
+                program_id = 'cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG'
+                rank = (To-Rank $pool.tvl)
+            })
+        }
     }
-    $raydiumHasNextPage = [bool]$response.data.hasNextPage
-    if (-not $raydiumHasNextPage) { break }
-    if ($MaxPages -gt 0 -and $page -ge $MaxPages) { break }
+} catch {
+    Write-Warning "DAMM v2 inventory unavailable: $_"
 }
-if ($raydiumHasNextPage -and $MaxPages -gt 0) {
-    Write-Warning "Raydium inventory truncated at MaxPages=$MaxPages; API reports more pages"
+
+Write-Host 'Discovering Raydium CLMM & CPMM pools (sorted by liquidity)...'
+foreach ($raydiumType in @('concentrated', 'standard')) {
+    $raydiumHasNextPage = $false
+    for ($page = 1; ; $page++) {
+        Write-Host "Raydium ($raydiumType) page $page"
+        $url = "https://api-v3.raydium.io/pools/info/list?poolType=$raydiumType&poolSortField=liquidity&sortType=desc&pageSize=$RaydiumPageSize&page=$page"
+        $response = Invoke-JsonWithRetry -Uri $url -TimeoutSec 30
+        if (-not $response.data.data) { break }
+        foreach ($pool in @($response.data.data)) {
+            if (-not $pool.id -or -not $pool.programId -or -not $pool.mintA.address -or -not $pool.mintB.address) { continue }
+            $pools.Add([pscustomobject]@{
+                key = [string]$pool.id
+                mint_x = [string]$pool.mintA.address
+                mint_y = [string]$pool.mintB.address
+                dex = 'Raydium'
+                program_id = [string]$pool.programId
+                has_dynamic_fee = [bool]$pool.hasDynamicFee
+                rank = (To-Rank $pool.tvl)
+            })
+        }
+        $raydiumHasNextPage = [bool]$response.data.hasNextPage
+        if (-not $raydiumHasNextPage) { break }
+        if ($MaxPages -gt 0 -and $page -ge $MaxPages) { break }
+    }
 }
 
 Write-Host 'Discovering Kamino reserves across mainnet markets...'

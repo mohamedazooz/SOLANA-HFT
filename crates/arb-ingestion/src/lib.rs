@@ -15,7 +15,12 @@ use solana_pubkey::Pubkey;
 use tracing::debug;
 
 pub mod data_feed;
+pub mod yellowstone;
 pub use data_feed::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
+pub use yellowstone::{
+    normalize_yellowstone_update, MultiSourceNormalizer, ProviderArrivalStats, StreamSourceKind,
+    YellowstoneAccountNotice, YellowstoneGrpcConfig,
+};
 
 /// Raw account update from WebSocket PubSub or deterministic replay.
 /// Standard PubSub has no write-version field; the feed assigns a local sequence.

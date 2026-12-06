@@ -3,9 +3,13 @@
 .env
 .env.*
 !.env.example
+/secrets/
 *.keypair.json
+*_keypair.json
 .agent/
 .antigravity/
+__pycache__/
+*.pyc
 
 # Durable runtime journals contain wallet/transaction accounting state.
 /data/

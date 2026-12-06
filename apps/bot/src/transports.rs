@@ -1,11 +1,14 @@
 //! Execution transports: simulation, blockhash, local signing and
 //! submission, and the durable pre-dispatch submission observer.
 
-use crate::submission_journal::{JournalOutcome, PendingRef, PendingSubmission, SubmissionJournal};
-use arb_errors::{ArbError, ArbResult, ProviderError};
+use crate::submission_journal::{
+    JournalOutcome, LifecycleStage, PendingRef, PendingSubmission, SubmissionJournal,
+};
+use arb_errors::{ArbError, ArbResult};
 use arb_executor::{
     BlockhashContext, BlockhashSource, SimulationReport, Simulator, SubmissionIntentSink, Submitter,
 };
+use arb_provider::PooledRpcTransport;
 use arb_strategy::risk::RiskLedger;
 use arb_tx::{KeypairV1, SealedV1};
 use serde_json::json;
@@ -14,8 +17,9 @@ use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
 use solana_sdk::signature::Signature;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use crate::rpc::{provider_transport_error, rpc_call};
+use crate::rpc::provider_transport_error;
 use crate::util::now_ms;
 
 /// Persists the transaction signature synchronously before the signed bytes
@@ -36,6 +40,8 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
             expected_net_profit_lamports: 0,
             submitted_at_ms: now_ms(),
             outcome: JournalOutcome::AwaitingFinality,
+            lifecycle_stage: LifecycleStage::Dispatched,
+            blockhash: None,
             transaction_signature: Some(signature.to_owned()),
             bundle_id: None,
             bundle_correlation_checked: false,
@@ -43,8 +49,15 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
             loan_ata: String::new(),
             loan_mint: String::new(),
             raw_per_lamport: self.raw_per_lamport,
+            oracle_id: None,
+            oracle_slot: None,
+            oracle_timestamp_ms: None,
+            oracle_source: None,
+            expected_gross_raw: 0,
+            expected_p_land_bps: 0,
             tip_accounts: self.tip_accounts.clone(),
             tip_accounts_captured: true,
+            expected_tip_lamports: 0,
             reconciled: false,
             realized_pnl_lamports: None,
         };
@@ -77,38 +90,34 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
     }
 }
 
-/// RPC `simulateTransaction` transport for the unsigned v1 wire envelope:
-/// stub signature slots, `sigVerify: false` and `replaceRecentBlockhash: true`,
-/// so the sealed message is never modified and no signing material is needed
-/// for simulation.
+/// Unified RPC `simulateTransaction` transport backed by `PooledRpcTransport` (P1/P2/B7).
 pub(crate) struct RpcSimulator {
-    pub(crate) rpc_url: String,
+    pub(crate) transport: Arc<PooledRpcTransport>,
 }
 
 impl Simulator for RpcSimulator {
     fn simulate(&self, sealed: &SealedV1) -> ArbResult<SimulationReport> {
-        let result = rpc_call(
-            &self.rpc_url,
-            "simulateTransaction",
-            json!([
-                sealed.unsigned_wire_base64(),
-                {
-                    "sigVerify": false,
-                    "replaceRecentBlockhash": true,
-                    "encoding": "base64",
-                    "commitment": "confirmed",
-                }
-            ]),
-        )?;
-        let value = result.get("value").ok_or_else(|| {
-            ArbError::Provider(ProviderError::Transport(
-                "simulateTransaction: response missing value".to_string(),
-            ))
-        })?;
+        let value =
+            self.transport
+                .simulate_v1_wire(&sealed.unsigned_wire_base64(), "confirmed", false)?;
         if let Some(err) = value.get("err") {
             if !err.is_null() {
+                let logs = value
+                    .get("logs")
+                    .and_then(|l| l.as_array())
+                    .map(|l| {
+                        l.iter()
+                            .filter_map(|entry| entry.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    })
+                    .unwrap_or_default();
                 return Err(ArbError::Simulation(arb_errors::SimulationError::Failed(
-                    format!("{err}"),
+                    if logs.is_empty() {
+                        format!("{err}")
+                    } else {
+                        format!("{err}; logs=[{logs}]")
+                    },
                 )));
             }
         }
@@ -131,34 +140,66 @@ impl Simulator for RpcSimulator {
     }
 }
 
-/// RPC blockhash transport.
+/// RPC blockhash transport with short TTL caching (B1) to avoid redundant
+/// blocking RPC calls across rapid WebSocket batches.
 pub(crate) struct RpcBlockhashSource {
     pub(crate) rpc: RpcClient,
+    pub(crate) cache: Mutex<Option<(Instant, BlockhashContext, u64)>>,
+    pub(crate) ttl: Duration,
+}
+
+impl RpcBlockhashSource {
+    pub(crate) fn new(rpc: RpcClient) -> Self {
+        Self {
+            rpc,
+            cache: Mutex::new(None),
+            ttl: Duration::from_millis(400),
+        }
+    }
 }
 
 impl BlockhashSource for RpcBlockhashSource {
     fn latest_blockhash(&self) -> ArbResult<BlockhashContext> {
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((fetched_at, ctx, _)) = guard.as_ref() {
+                if fetched_at.elapsed() < self.ttl {
+                    return Ok(*ctx);
+                }
+            }
+        }
         let (hash, last_valid_block_height) = self
             .rpc
             .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
             .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
-        Ok(BlockhashContext {
+        let ctx = BlockhashContext {
             hash,
             last_valid_block_height,
-        })
+        };
+        if let Ok(height) = self.rpc.get_block_height() {
+            if let Ok(mut guard) = self.cache.lock() {
+                *guard = Some((Instant::now(), ctx, height));
+            }
+        }
+        Ok(ctx)
     }
 
     fn block_height(&self) -> ArbResult<u64> {
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((fetched_at, _, height)) = guard.as_ref() {
+                if fetched_at.elapsed() < self.ttl {
+                    return Ok(*height);
+                }
+            }
+        }
         self.rpc
             .get_block_height()
             .map_err(|e| provider_transport_error(&self.rpc.url(), e))
     }
 }
 
-/// Signs the sealed v1 envelope locally and submits the base64 wire form with
-/// preflight skipped; the executor has already simulated and risk-gated the
-/// transaction.
+/// Signs the sealed v1 envelope locally and submits via pooled RPC transport.
 pub(crate) struct KeypairSubmitter {
+    pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) rpc_url: String,
     pub(crate) keypair: KeypairV1,
 }
@@ -174,7 +215,7 @@ impl Submitter for KeypairSubmitter {
     }
 
     fn submit_signed_wire(&self, _sealed: &SealedV1, wire_b64: &str) -> ArbResult<Signature> {
-        let result = rpc_call(
+        let result = self.transport.call_url(
             &self.rpc_url,
             "sendTransaction",
             json!([

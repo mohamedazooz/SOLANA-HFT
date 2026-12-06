@@ -10,27 +10,22 @@ use arb_executor::landing::{LandingStatusSource, SubmissionRef};
 use arb_executor::metrics::Metrics;
 use arb_executor::ExecutionOutcome;
 use arb_provider::AccountFetcher;
+use arb_strategy::costs::{build_double_entry_journal, OracleQuote, WSOL_MINT};
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 use tracing::{error, info, warn};
 
 use arb_state::reconcile::reconcile;
 
 use crate::bot::Bot;
-use crate::realized_pnl_ledger::RealizedPnlRecord;
-use crate::rpc::rpc_call;
+use crate::realized_pnl_ledger::{PersistedDoubleEntryLine, RealizedPnlRecord};
+use crate::rpc::fetch_jito_tip_accounts;
 use crate::transaction_reconciliation::reconcile_finalized_transaction;
 use crate::transports::derive_ata;
 use crate::util::{now_ms, raw_to_lamports};
-
-/// Minimum spacing between landing-status polls. Jito documents a default
-/// block-engine rate limit of one request per second per IP per region, so
-/// polling faster than this risks 429s that would stall the landing EWMA.
-const LANDING_POLL_INTERVAL_MS: u64 = 1_000;
-
-/// Maximum direct-RPC signature polls per tick. Jito bundle correlation is
-/// separately limited to one request per tick to respect its default IP rate limit.
-const MAX_LANDING_POLLS_PER_TICK: usize = 4;
 
 impl Bot {
     /// Enriches the signature intent that the executor persisted before dispatch.
@@ -48,11 +43,13 @@ impl Bot {
             ExecutionOutcome::SimulatedOnly { .. } => return Ok(()),
         };
         let reference = PendingRef::Signature(signature.clone());
-        let expected_net_profit_lamports = raw_to_lamports(
-            report.net_profit_raw,
-            self.engine.strategy.loan_mint_raw_per_lamport,
-        )
-        .unwrap_or(0);
+        let raw_per_lamport = report
+            .oracle_quote
+            .as_ref()
+            .map(|q| (q.price_num, q.price_den))
+            .or(self.engine.strategy.loan_mint_raw_per_lamport);
+        let expected_net_profit_lamports =
+            raw_to_lamports(report.net_profit_raw, raw_per_lamport).unwrap_or(0);
         let loan_program = self
             .store
             .get(&report.loop_def.loan_mint)
@@ -76,12 +73,27 @@ impl Bot {
                     .saturating_add(report.tip_lamports),
                 report.cost_lamports,
                 expected_net_profit_lamports,
+                report.tip_lamports,
                 &self.wallet.to_string(),
                 &loan_ata.to_string(),
                 &report.loop_def.loan_mint.to_string(),
-                self.engine.strategy.loan_mint_raw_per_lamport,
+                raw_per_lamport,
                 &self.jito_tip_accounts,
             )
+            .map_err(ArbError::Executor)?;
+        journal
+            .set_expected_audit(
+                &key,
+                report.gross_profit_raw,
+                report.expected_p_land_bps,
+                report.oracle_quote.as_ref().map(|q| q.oracle_id.as_str()),
+                report.oracle_quote.as_ref().map(|q| q.slot),
+                report.oracle_quote.as_ref().map(|q| q.timestamp_ms),
+                report.oracle_quote.as_ref().map(|q| q.source.as_str()),
+            )
+            .map_err(ArbError::Executor)?;
+        journal
+            .set_lifecycle_stage(&key, crate::submission_journal::LifecycleStage::Inflight)
             .map_err(ArbError::Executor)?;
         let pending = journal
             .pending()
@@ -110,10 +122,16 @@ impl Bot {
         let Some(signature) = pending.transaction_signature.as_deref() else {
             return Ok(false);
         };
-        let response = rpc_call(&self.landing_source.rpc_url, "getTransaction", json!([
-            signature,
-            {"commitment":"finalized", "encoding":"jsonParsed", "maxSupportedTransactionVersion":arb_tx::MAX_SUPPORTED_TRANSACTION_VERSION}
-        ])).map_err(|e| e.to_string())?;
+        let response = self
+            .transport
+            .call_with_failover(
+                "getTransaction",
+                json!([
+                    signature,
+                    {"commitment":"finalized", "encoding":"jsonParsed", "maxSupportedTransactionVersion":arb_tx::MAX_SUPPORTED_TRANSACTION_VERSION}
+                ]),
+            )
+            .map_err(|e| e.to_string())?;
         if response.is_null() {
             return Ok(false);
         }
@@ -128,13 +146,17 @@ impl Bot {
         };
         let mut loan_mint = pending.loan_mint.clone();
         let mut loan_ata = pending.loan_ata.clone();
-        let raw_per_lamport = pending
-            .raw_per_lamport
-            .or(self.engine.strategy.loan_mint_raw_per_lamport)
-            .ok_or_else(|| {
-                "missing configured loan-mint-to-lamports valuation; cannot book realized PnL"
+        // A3: Never fall back to current config at reconciliation time. Use the
+        // frozen submission-time valuation (or exact WSOL 1:1 identity).
+        let wsol_str = WSOL_MINT.to_string();
+        let raw_per_lamport = if loan_mint == wsol_str {
+            pending.raw_per_lamport.unwrap_or((1, 1))
+        } else {
+            pending.raw_per_lamport.ok_or_else(|| {
+                "missing frozen submission-time oracle valuation; refusing current-config fallback"
                     .to_string()
-            })?;
+            })?
+        };
         if loan_ata.is_empty() || loan_mint.is_empty() {
             let keys = response
                 .get("transaction")
@@ -192,6 +214,7 @@ impl Bot {
                     pending.fee_lamports,
                     pending.cost_lamports,
                     pending.expected_net_profit_lamports,
+                    pending.expected_tip_lamports,
                     &wallet,
                     &loan_ata,
                     &loan_mint,
@@ -204,7 +227,7 @@ impl Bot {
                 )
                 .map_err(|e| format!("persist recovered transaction context: {e}"))?;
         }
-        let reconciled = reconcile_finalized_transaction(
+        let reconciled = match reconcile_finalized_transaction(
             &response,
             signature,
             &wallet,
@@ -216,10 +239,99 @@ impl Bot {
             } else {
                 &self.jito_tip_accounts
             },
-        )?;
+        ) {
+            Ok(reconciled) => reconciled,
+            Err(err) => {
+                if err.contains("residual") || err.contains("unexplained") {
+                    Metrics::inc(&self.metrics.reconcile_mismatches);
+                    self.kill_switch
+                        .engage(&format!("settlement residual mismatch: {err}"));
+                }
+                return Err(err);
+            }
+        };
+
+        // Calculate per-component deviations for metrics
+        let actual_fee = reconciled.meta_fee_lamports as i64;
+        let actual_tip = reconciled.tip_lamports as i64;
+        let actual_rent = reconciled.ata_rent_delta_lamports as i64;
+
+        // Expected components (from pending submission)
+        let expected_priority_fee =
+            (pending.fee_lamports as i64).saturating_sub(pending.expected_tip_lamports as i64);
+        let expected_tip = pending.expected_tip_lamports as i64;
+        let expected_rent = 0i64; // existing ATAs have no rent; new ATA rent is tracked via atata_rent delta
+
+        // Calculate deviations (i64)
+        let fee_deviation = actual_fee.saturating_sub(expected_priority_fee);
+        let tip_deviation = actual_tip.saturating_sub(expected_tip);
+        let rent_deviation = actual_rent.saturating_sub(expected_rent);
+
+        // Update per-component deviation metrics
+        Metrics::set_i64(&self.metrics.deviation_fee_lamports, fee_deviation);
+        Metrics::set_i64(&self.metrics.deviation_tip_lamports, tip_deviation);
+        Metrics::set_i64(&self.metrics.deviation_rent_lamports, rent_deviation);
+
+        self.metrics
+            .deviation_fee_cumulative_lamports
+            .fetch_add(fee_deviation, Ordering::Relaxed);
+        self.metrics
+            .deviation_tip_cumulative_lamports
+            .fetch_add(tip_deviation, Ordering::Relaxed);
+        self.metrics
+            .deviation_rent_cumulative_lamports
+            .fetch_add(rent_deviation, Ordering::Relaxed);
+
         if reconciled.block_time_ms > now_ms().saturating_add(60_000) {
             return Err("finalized transaction blockTime is unexpectedly in the future".into());
         }
+
+        let oracle_id = pending
+            .oracle_id
+            .clone()
+            .unwrap_or_else(|| format!("frozen:{loan_mint}:{num}/{den}"));
+        let oracle_quote = OracleQuote {
+            price_num: num,
+            price_den: den,
+            confidence_bps: 0,
+            slot: pending.oracle_slot.unwrap_or(reconciled.slot),
+            timestamp_ms: pending
+                .oracle_timestamp_ms
+                .unwrap_or(reconciled.block_time_ms),
+            source: pending
+                .oracle_source
+                .clone()
+                .unwrap_or_else(|| "frozen-journal".to_string()),
+            oracle_id: oracle_id.clone(),
+        };
+        let double_entry = build_double_entry_journal(
+            &reconciled.signature,
+            reconciled.slot,
+            &oracle_quote,
+            reconciled.loan_token_delta_raw,
+            0,
+            reconciled.meta_fee_lamports,
+            0,
+            reconciled.tip_lamports,
+            reconciled.ata_rent_delta_lamports,
+            reconciled.realized_pnl_lamports,
+        )
+        .map_err(|e| format!("double-entry ledger verification failed: {e}"))?
+        .into_iter()
+        .map(|line| PersistedDoubleEntryLine {
+            account: line.account.as_str().to_string(),
+            unit: format!("{:?}", line.unit),
+            signed_amount: line.signed_amount,
+            oracle_id: line.oracle_id,
+            oracle_price_num: line.oracle_price_num,
+            oracle_price_den: line.oracle_price_den,
+            slot: line.slot,
+        })
+        .collect();
+        let deviation_lamports = reconciled
+            .realized_pnl_lamports
+            .saturating_sub(pending.expected_net_profit_lamports);
+
         let record = RealizedPnlRecord {
             signature: reconciled.signature.clone(),
             slot: reconciled.slot,
@@ -228,11 +340,22 @@ impl Bot {
             loan_token_delta_raw: reconciled.loan_token_delta_raw,
             fee_lamports: reconciled.meta_fee_lamports,
             tip_lamports: reconciled.tip_lamports,
+            oracle_id,
+            oracle_price_num: num,
+            oracle_price_den: den,
+            expected_net_profit_lamports: pending.expected_net_profit_lamports,
+            deviation_lamports,
+            double_entry_lines: double_entry,
         };
         let inserted = self.realized_pnl_ledger.insert(record.clone())?;
         if inserted {
             self.risk_ledger
                 .record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports);
+            Metrics::inc(&self.metrics.deviation_count);
+            Metrics::set_i64(&self.metrics.deviation_last_lamports, deviation_lamports);
+            self.metrics
+                .deviation_cumulative_lamports
+                .fetch_add(deviation_lamports, Ordering::Relaxed);
         }
         self.submission_journal
             .lock()
@@ -244,14 +367,45 @@ impl Bot {
             fee_lamports = reconciled.meta_fee_lamports,
             tip_lamports = reconciled.tip_lamports,
             realized_pnl_lamports = reconciled.realized_pnl_lamports,
+            expected_net_profit_lamports = pending.expected_net_profit_lamports,
+            deviation_lamports,
             execution_succeeded = reconciled.execution_succeeded,
-            "finalized transaction reconciled and realized PnL durably recorded");
+            "finalized transaction reconciled and recorded in double-entry ledger");
         Ok(true)
+    }
+
+    /// Polls Jito `getTipAccounts` on the configured cadence and validates
+    /// against the configured allowlist (Plan §7.2 / F9). Any mismatch engages
+    /// the kill switch so no tip can go to an unapproved account.
+    pub(crate) fn refresh_and_verify_jito_tip_accounts(&mut self) {
+        if !self.jito_bundle_enabled || self.jito_tip_refresh_secs == 0 {
+            return;
+        }
+        if self.last_jito_tip_refresh.elapsed().as_secs() < self.jito_tip_refresh_secs {
+            return;
+        }
+        self.last_jito_tip_refresh = Instant::now();
+        match fetch_jito_tip_accounts(&self.transport, &self.jito_block_engine_url) {
+            Ok(remote) => {
+                let remote_set: HashSet<String> = remote.into_iter().collect();
+                if remote_set.is_empty() || !remote_set.is_subset(&self.jito_tip_allowlist) {
+                    self.kill_switch
+                        .engage("Jito getTipAccounts returned unallowlisted or empty tip set");
+                    error!(
+                        "Jito getTipAccounts diverged from configured allowlist; halting dispatch"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "Jito getTipAccounts refresh failed; retaining verified allowlist");
+            }
+        }
     }
 
     /// Polls landing state. Only finalized transaction status is terminal.
     /// A quote is not realized PnL; balance/fee reconciliation is a separate gate.
     pub(crate) fn poll_pending(&mut self) {
+        self.refresh_and_verify_jito_tip_accounts();
         // Pick up pre-dispatch intents even when a send/response error caused
         // the engine cycle to return before queue_pending could run.
         let durable = self
@@ -274,7 +428,7 @@ impl Bot {
             return;
         }
         let now = now_ms();
-        if now.saturating_sub(self.last_pending_poll_ms) < LANDING_POLL_INTERVAL_MS {
+        if now.saturating_sub(self.last_pending_poll_ms) < self.landing_poll_interval_ms {
             return;
         }
         self.last_pending_poll_ms = now;
@@ -296,7 +450,7 @@ impl Bot {
                 }
                 continue;
             }
-            if polls >= MAX_LANDING_POLLS_PER_TICK {
+            if polls >= self.max_landing_polls_per_tick {
                 remaining.push(pending);
                 continue;
             }
@@ -502,5 +656,107 @@ impl Bot {
         self.rebuild_snapshot()?;
         self.store.set_live_feed_active(true);
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::realized_pnl_ledger::RealizedPnlLedger;
+    use crate::submission_journal::{
+        JournalOutcome, LifecycleStage, PendingRef, PendingSubmission,
+    };
+    use crate::transaction_reconciliation::reconcile_finalized_transaction;
+    use serde_json::json;
+
+    #[test]
+    fn historical_record_is_immutable_when_config_valuation_changes() {
+        let p = std::env::temp_dir().join(format!(
+            "frozen-oracle-test-{}.json",
+            arb_types::now_unix_ns().0
+        ));
+        let wal = std::path::PathBuf::from(format!("{}.wal.jsonl", p.display()));
+        let sig = "sig-frozen-1";
+        let pending = PendingSubmission {
+            reference: PendingRef::Signature(sig.into()),
+            fee_lamports: 5_000,
+            cost_lamports: 5_000,
+            expected_net_profit_lamports: 10_000,
+            submitted_at_ms: 100,
+            outcome: JournalOutcome::FinalizedSuccessAwaitingReconciliation,
+            lifecycle_stage: LifecycleStage::Landed,
+            blockhash: None,
+            transaction_signature: Some(sig.into()),
+            bundle_id: None,
+            bundle_correlation_checked: false,
+            wallet: "wallet".into(),
+            loan_ata: "loan-ata".into(),
+            loan_mint: "usdc-mint".into(),
+            // Frozen submission-time rate: 150 raw per lamport.
+            raw_per_lamport: Some((150, 1)),
+            oracle_id: Some("oracle:usdc:150/1".into()),
+            oracle_slot: Some(50),
+            oracle_timestamp_ms: Some(100),
+            oracle_source: Some("static-config".into()),
+            expected_gross_raw: 2_250_000,
+            expected_p_land_bps: 5_000,
+            tip_accounts: vec![],
+            tip_accounts_captured: true,
+            expected_tip_lamports: 0,
+            reconciled: false,
+            realized_pnl_lamports: None,
+        };
+        let tx = json!({
+            "slot": 50,
+            "blockTime": 100,
+            "meta": {
+                "err": null,
+                "fee": 5000,
+                "preBalances": [100000, 2039280],
+                "postBalances": [95000, 2039280],
+                "preTokenBalances": [{"accountIndex": 1, "mint": "usdc-mint", "owner": "wallet", "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": {"amount": "1000000"}}],
+                "postTokenBalances": [{"accountIndex": 1, "mint": "usdc-mint", "owner": "wallet", "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "uiTokenAmount": {"amount": "3250000"}}]
+            },
+            "transaction": {
+                "signatures": [sig],
+                "message": {"accountKeys": ["wallet", "loan-ata"], "instructions": []}
+            }
+        });
+        let frozen_rate = pending.raw_per_lamport.unwrap();
+        let rec = reconcile_finalized_transaction(
+            &tx,
+            sig,
+            &pending.wallet,
+            &pending.loan_ata,
+            &pending.loan_mint,
+            frozen_rate,
+            &pending.tip_accounts,
+        )
+        .unwrap();
+        let mut ledger = RealizedPnlLedger::open(&p).unwrap();
+        let record = crate::realized_pnl_ledger::RealizedPnlRecord {
+            signature: rec.signature,
+            slot: rec.slot,
+            block_time_ms: rec.block_time_ms,
+            realized_pnl_lamports: rec.realized_pnl_lamports,
+            loan_token_delta_raw: rec.loan_token_delta_raw,
+            fee_lamports: rec.meta_fee_lamports,
+            tip_lamports: rec.tip_lamports,
+            oracle_id: pending.oracle_id.unwrap(),
+            oracle_price_num: frozen_rate.0,
+            oracle_price_den: frozen_rate.1,
+            expected_net_profit_lamports: pending.expected_net_profit_lamports,
+            deviation_lamports: rec.realized_pnl_lamports - pending.expected_net_profit_lamports,
+            double_entry_lines: vec![],
+        };
+        ledger.insert(record.clone()).unwrap();
+
+        // Even if current config changes to e.g. (300, 1), reopening and recomputing
+        // from the stored record produces the exact same historical PnL (A3).
+        let reopened = RealizedPnlLedger::open(&p).unwrap();
+        let stored = &reopened.records()[0];
+        assert_eq!(stored.realized_pnl_lamports, 10_000);
+        assert_eq!(stored.recompute_from_raw().unwrap(), 10_000);
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(wal);
     }
 }

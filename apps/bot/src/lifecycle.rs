@@ -1,15 +1,16 @@
-//! Event-loop lifecycle: feed event draining, disconnect barriers, cycle
-//! accounting, and explicit shutdown behavior.
+//! Event-loop lifecycle: feed event draining, `FeedState` continuity recovery,
+//! external kill-switch marker polling, disconnect barriers, and shutdown.
 
 use arb_errors::ArbResult;
 use arb_executor::metrics::Metrics;
 use arb_ingestion::{DataFeedProvider, FeedEvent};
 use tracing::{debug, error, info, warn};
 
-use crate::feed::{has_disconnect_after, process_account_updates, record_cycle_outcome};
-
-/// Maximum number of WebSocket notifications processed before one engine cycle.
-const MAX_FEED_EVENTS_PER_TICK: usize = 256;
+use crate::feed::{
+    has_disconnect_after, process_account_updates, record_cycle_outcome, try_recover_degraded,
+    FeedState,
+};
+use crate::util::now_ms;
 
 pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let crate::bootstrap::Runtime {
@@ -24,8 +25,6 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         return Ok(0);
     }
 
-    // Subscribe before the initial snapshot. accountSubscribe emits an initial
-    // account value, while the HTTP snapshot closes the bootstrap race.
     bot.feed.subscribe(&bot.tracked_keys)?;
     info!(
         accounts = bot.tracked_keys.len(),
@@ -38,8 +37,6 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         "live program log telemetry subscriptions installed"
     );
 
-    // The feed is already connected and the base accounts are subscribed;
-    // unchanged accounts remain valid as long as this health flag stays up.
     bot.store.set_live_feed_active(true);
     let mut consecutive_failures: u32 = 0;
     let mut cycles: u64 = 1;
@@ -69,7 +66,8 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         return Ok(0);
     }
 
-    let mut has_current_snapshot = true;
+    let mut feed_state = FeedState::Live;
+    let max_events_per_tick = bot.max_feed_events_per_tick;
     loop {
         if let Some(limit) = cycle_limit {
             if cycles >= limit {
@@ -77,14 +75,33 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                 return Ok(0);
             }
         }
+        if let Some(marker_path) = &bot.kill_switch_file {
+            if bot.kill_switch.check_marker_file(marker_path) {
+                error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; exiting");
+                return Ok(1);
+            }
+        }
+        if bot
+            .kill_switch
+            .maybe_auto_reset(now_ms(), bot.kill_switch_auto_reset_after_secs)
+        {
+            warn!("kill switch auto-reset elapsed; resuming operations");
+        }
         if bot.kill_switch.is_engaged() {
-            error!("kill switch engaged; exiting");
+            error!(reason = ?bot.kill_switch.reason(), "kill switch engaged; exiting");
             return Ok(1);
         }
 
         bot.poll_pending();
 
-        let events = match bot.feed.next_events(bot.poll, MAX_FEED_EVENTS_PER_TICK) {
+        if !feed_state.is_live()
+            && bot.feed.is_healthy()
+            && try_recover_degraded(&mut bot, &mut feed_state, &mut consecutive_failures)
+        {
+            return Ok(1);
+        }
+
+        let events = match bot.feed.next_events(bot.poll, max_events_per_tick) {
             Ok(events) => events,
             Err(err) => {
                 bot.store
@@ -100,19 +117,15 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         };
 
         if events.is_empty() {
-            if !bot.feed.is_healthy() && has_current_snapshot {
+            if !bot.feed.is_healthy() && feed_state.is_live() {
                 bot.store.mark_uncertain_external(
                     "WebSocket disconnected without a queued notification",
                 );
-                has_current_snapshot = false;
+                feed_state.degrade("WebSocket unhealthy during idle tick");
             }
             continue;
         }
 
-        // A reconnect may already have happened by the time this queue is drained.
-        // Never evaluate a pre-disconnect account batch just because the feed's
-        // current health flag has returned to healthy; the following Connected
-        // event will rebuild a coherent snapshot before quoting resumes.
         let disconnect_after: Vec<bool> = (0..events.len())
             .map(|index| has_disconnect_after(&events, index))
             .collect();
@@ -123,7 +136,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                     bot.store.mark_uncertain_external(format!(
                         "WebSocket disconnected from {provider}: {reason}"
                     ));
-                    has_current_snapshot = false;
+                    feed_state.degrade(format!("WebSocket disconnected from {provider}: {reason}"));
                     warn!(
                         provider = %provider,
                         reason = %reason,
@@ -135,45 +148,27 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         bot.store.mark_uncertain_external(
                             "ignoring reconnect event superseded by a later disconnect",
                         );
-                        has_current_snapshot = false;
+                        feed_state.degrade("reconnect superseded by disconnect");
                         continue;
                     }
-                    if has_current_snapshot {
+                    if feed_state.is_live() {
                         debug!(provider = %provider, "WebSocket connection healthy");
                         continue;
                     }
 
                     info!(provider = %provider, "WebSocket reconnected; rebuilding tracked state");
-                    match bot.rebuild_snapshot() {
-                        Ok(()) => {
-                            bot.store.set_live_feed_active(true);
-                            has_current_snapshot = true;
-                        }
-                        Err(err) => {
-                            bot.store.mark_uncertain_external(format!(
-                                "HTTP state rebuild failed after WebSocket reconnect: {err}"
-                            ));
-                            consecutive_failures += 1;
-                            error!(
-                                provider = %provider,
-                                error = %err,
-                                consecutive = consecutive_failures,
-                                "state rebuild failed; no quotes will be evaluated"
-                            );
-                            if consecutive_failures >= bot.max_consecutive_failures {
-                                bot.kill_switch
-                                    .engage("repeated WebSocket recovery failures");
-                                return Ok(1);
-                            }
-                            continue;
-                        }
+                    if try_recover_degraded(&mut bot, &mut feed_state, &mut consecutive_failures) {
+                        return Ok(1);
+                    }
+                    if !feed_state.is_live() {
+                        continue;
                     }
 
                     if !bot.feed.is_healthy() {
                         bot.store.mark_uncertain_external(
                             "WebSocket disconnected during reconnect snapshot recovery",
                         );
-                        has_current_snapshot = false;
+                        feed_state.degrade("WebSocket dropped during rebuild");
                         continue;
                     }
 
@@ -206,7 +201,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         bot.store.mark_uncertain_external(
                             "discarding account update queued before WebSocket disconnect",
                         );
-                        has_current_snapshot = false;
+                        feed_state.degrade("pre-disconnect update discarded");
                         continue;
                     }
                     if process_account_updates(
@@ -214,7 +209,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         vec![update],
                         &blockhash_source,
                         &wallet,
-                        &mut has_current_snapshot,
+                        &mut feed_state,
                         &mut cycles,
                         &mut consecutive_failures,
                     ) {
@@ -226,7 +221,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         bot.store.mark_uncertain_external(
                             "discarding account batch queued before WebSocket disconnect",
                         );
-                        has_current_snapshot = false;
+                        feed_state.degrade("pre-disconnect batch discarded");
                         continue;
                     }
                     if process_account_updates(
@@ -234,7 +229,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         updates,
                         &blockhash_source,
                         &wallet,
-                        &mut has_current_snapshot,
+                        &mut feed_state,
                         &mut cycles,
                         &mut consecutive_failures,
                     ) {

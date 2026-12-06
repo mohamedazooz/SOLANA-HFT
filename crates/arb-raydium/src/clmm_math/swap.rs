@@ -11,11 +11,11 @@ use super::swap_step::compute_swap_step;
 use super::tick_array::ClmmTickArrayState;
 use super::tick_math::{get_sqrt_price_at_tick, get_tick_at_sqrt_price};
 use super::traversal::{
-    first_initialized_tick_array_start_with_ext, next_initialized_tick_array_start_with_ext,
+    first_initialized_tick_array_start_with_ext, next_initialized_tick_array_start_with_ext_cap,
 };
-use super::{
-    FEE_DENOM, MAX_SQRT_PRICE_X64, MAX_TICK, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
-};
+#[cfg(test)]
+use super::{EXTENSION_NAV_CAP, MAX_WALK_STEPS};
+use super::{FEE_DENOM, MAX_SQRT_PRICE_X64, MAX_TICK, MIN_SQRT_PRICE_X64, MIN_TICK};
 // ---------------------------------------------------------------------------
 // Swap walk (instructions/swap.rs `swap_internal`, base-input, no dynamic fee)
 // ---------------------------------------------------------------------------
@@ -176,13 +176,15 @@ fn next_tick_array_start(
     ctx: &ClmmSwapContext,
     last_tick_array_start_index: i32,
     zero_for_one: bool,
+    extension_nav_cap: usize,
 ) -> Result<Option<i32>, ClmmWalkError> {
-    next_initialized_tick_array_start_with_ext(
+    next_initialized_tick_array_start_with_ext_cap(
         ctx.pool.tick_array_bitmap,
         ctx.pool.tick_spacing,
         ctx.extension,
         last_tick_array_start_index,
         zero_for_one,
+        extension_nav_cap,
     )
     .map_err(|error| match error {
         ArbError::Protocol(message) if message.contains("bitmap extension") => {
@@ -195,6 +197,7 @@ fn next_tick_array_start(
 fn first_tick_array(
     ctx: &ClmmSwapContext,
     zero_for_one: bool,
+    extension_nav_cap: usize,
 ) -> Result<(bool, i32), ClmmWalkError> {
     let (initialized, start_index) =
         first_initialized_tick_array_start_with_ext(ctx.pool, ctx.extension)
@@ -206,23 +209,36 @@ fn first_tick_array(
         ctx,
         ClmmTickArrayState::get_array_start_index(ctx.pool.tick_current, ctx.pool.tick_spacing),
         zero_for_one,
+        extension_nav_cap,
     )?
     .ok_or(ClmmWalkError::Exhausted)?;
     Ok((false, next_start))
 }
 
-/// Full exact-input swap walk. Faithful port of the on-chain
-/// `swap_internal` for `is_base_input = true` and pools without dynamic
-/// fees (dynamic-fee pools are rejected by the adapter before quoting):
-/// with no dynamic fee the bounded price always equals the tick/limit
-/// target, so the on-chain inner loop collapses to a single step per tick
-/// crossing, and the direction invariants of
-/// `get_target_price_based_on_next_tick` are enforced inline.
+#[cfg(test)]
 pub fn clmm_swap_exact_base_input(
     ctx: &mut ClmmSwapContext,
     amount_specified: u64,
     sqrt_price_limit_x64: u128,
     zero_for_one: bool,
+) -> Result<ClmmSwapOutcome, ClmmWalkError> {
+    clmm_swap_exact_base_input_with_limits(
+        ctx,
+        amount_specified,
+        sqrt_price_limit_x64,
+        zero_for_one,
+        MAX_WALK_STEPS,
+        EXTENSION_NAV_CAP,
+    )
+}
+
+pub fn clmm_swap_exact_base_input_with_limits(
+    ctx: &mut ClmmSwapContext,
+    amount_specified: u64,
+    sqrt_price_limit_x64: u128,
+    zero_for_one: bool,
+    max_walk_steps: usize,
+    extension_nav_cap: usize,
 ) -> Result<ClmmSwapOutcome, ClmmWalkError> {
     let pool = ctx.pool;
     if amount_specified == 0 {
@@ -256,7 +272,8 @@ pub fn clmm_swap_exact_base_input(
     let protocol_rate = ctx.config.protocol_fee_rate;
     let fund_rate = ctx.config.fund_fee_rate;
 
-    let (mut first_contains_pool_tick, first_start) = first_tick_array(ctx, zero_for_one)?;
+    let (mut first_contains_pool_tick, first_start) =
+        first_tick_array(ctx, zero_for_one, extension_nav_cap)?;
     let mut current_start = first_start;
     let mut tick_array = load_tick_array_checked(ctx, first_start)?;
     let mut tick_array_starts = vec![first_start];
@@ -274,7 +291,7 @@ pub fn clmm_swap_exact_base_input(
 
     'walk: loop {
         steps += 1;
-        if steps > MAX_WALK_STEPS {
+        if steps > max_walk_steps {
             return Err(ClmmWalkError::Fatal(ArbError::Protocol(
                 "clmm: swap walk step bound exceeded".into(),
             )));
@@ -283,18 +300,20 @@ pub fn clmm_swap_exact_base_input(
             break 'walk;
         }
 
-        let next_initialized_tick =
-            if let Some(t) = tick_array.next_initialized_tick(tick, spacing, zero_for_one) {
-                t
-            } else if !first_contains_pool_tick {
-                first_contains_pool_tick = true;
-                tick_array
-                    .first_initialized_tick(zero_for_one)
-                    .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                        "clmm: first tick array has no initialized tick".into(),
-                    )))?
-            } else {
-                let next_start = match next_tick_array_start(ctx, current_start, zero_for_one) {
+        let next_initialized_tick = if let Some(t) =
+            tick_array.next_initialized_tick(tick, spacing, zero_for_one)
+        {
+            t
+        } else if !first_contains_pool_tick {
+            first_contains_pool_tick = true;
+            tick_array
+                .first_initialized_tick(zero_for_one)
+                .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
+                    "clmm: first tick array has no initialized tick".into(),
+                )))?
+        } else {
+            let next_start =
+                match next_tick_array_start(ctx, current_start, zero_for_one, extension_nav_cap) {
                     Ok(Some(start)) => start,
                     Ok(None) => {
                         if ctx.depth_mode {
@@ -310,27 +329,27 @@ pub fn clmm_swap_exact_base_input(
                     }
                     Err(e) => return Err(e),
                 };
-                if tick_array_starts.len() >= ctx.max_tick_arrays {
-                    if ctx.depth_mode {
-                        break 'walk;
-                    }
-                    return Err(ClmmWalkError::ArrayBudgetExceeded);
+            if tick_array_starts.len() >= ctx.max_tick_arrays {
+                if ctx.depth_mode {
+                    break 'walk;
                 }
-                tick_array = match load_tick_array_checked(ctx, next_start) {
-                    Ok(array) => array,
-                    Err(ClmmWalkError::Fatal(ArbError::Snapshot(
-                        arb_types::SnapshotRejection::Missing { .. },
-                    ))) if ctx.depth_mode => break 'walk,
-                    Err(error) => return Err(error),
-                };
-                tick_array_starts.push(next_start);
-                current_start = next_start;
-                tick_array
-                    .first_initialized_tick(zero_for_one)
-                    .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
-                        "clmm: advanced tick array has no initialized tick".into(),
-                    )))?
+                return Err(ClmmWalkError::ArrayBudgetExceeded);
+            }
+            tick_array = match load_tick_array_checked(ctx, next_start) {
+                Ok(array) => array,
+                Err(ClmmWalkError::Fatal(ArbError::Snapshot(
+                    arb_types::SnapshotRejection::Missing { .. },
+                ))) if ctx.depth_mode => break 'walk,
+                Err(error) => return Err(error),
             };
+            tick_array_starts.push(next_start);
+            current_start = next_start;
+            tick_array
+                .first_initialized_tick(zero_for_one)
+                .ok_or(ClmmWalkError::Fatal(ArbError::Protocol(
+                    "clmm: advanced tick array has no initialized tick".into(),
+                )))?
+        };
         if first_next_initialized_tick.is_none() {
             first_next_initialized_tick = Some(next_initialized_tick.tick);
         }
@@ -518,7 +537,7 @@ pub fn clmm_swap_exact_base_input(
                 )));
             }
             steps += 1;
-            if steps > MAX_WALK_STEPS {
+            if steps > max_walk_steps {
                 return Err(ClmmWalkError::Fatal(ArbError::Protocol(
                     "clmm: dynamic-fee inner walk step bound exceeded".into(),
                 )));

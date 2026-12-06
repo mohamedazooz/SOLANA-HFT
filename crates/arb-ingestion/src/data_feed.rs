@@ -80,6 +80,10 @@ impl SolanaWebSocketProvider {
     /// Connects to the first healthy endpoint. Later disconnects rotate through
     /// the remaining endpoints and re-subscribe the retained account set.
     pub fn connect(endpoints: Vec<String>) -> ArbResult<Self> {
+        Self::connect_with_capacity(endpoints, 16_384)
+    }
+
+    pub fn connect_with_capacity(endpoints: Vec<String>, capacity: usize) -> ArbResult<Self> {
         let endpoints: Vec<String> = endpoints
             .into_iter()
             .map(|url| url.trim().to_string())
@@ -99,7 +103,7 @@ impl SolanaWebSocketProvider {
         }
 
         let (command_tx, command_rx) = tokio_mpsc::channel(1_024);
-        let (event_tx, event_rx) = bounded(16_384);
+        let (event_tx, event_rx) = bounded(capacity.max(64));
         let (first_ready_tx, first_ready_rx) = mpsc::sync_channel(1);
         let active_endpoint = Arc::new(Mutex::new(String::new()));
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));

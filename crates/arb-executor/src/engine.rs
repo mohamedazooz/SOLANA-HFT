@@ -9,20 +9,24 @@
 use crate::landing::LandingTracker;
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
-use arb_config::{RiskConfig, StrategyConfig};
-use arb_errors::{ArbError, ArbResult};
+use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
+use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
+use arb_strategy::costs::{
+    validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
+};
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
 use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
-use arb_strategy::risk::{RiskGate, RiskLedger};
+use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger};
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
-    compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
-    BASE_FEE_LAMPORTS_PER_SIGNATURE, MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
+    compose_flash_arb_with_options, seal_message_v1, ComposeOptions, FlashArbAccounts, TipTransfer,
+    TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE, MAX_COMPUTE_UNIT_LIMIT,
+    MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
 use std::sync::Arc;
@@ -57,6 +61,15 @@ pub struct Engine {
     /// Observed slot cadence; widens the staleness floor dynamically on slow
     /// clusters while every other risk check stays at its configured value.
     pub slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator,
+    /// Optional freshness-bounded oracle for lamports -> loan_mint valuation.
+    pub price_oracle: Option<Arc<dyn PriceOracle>>,
+    /// Optional per-pool notional exposure ledger.
+    pub pool_exposure: Option<Arc<PoolExposureLedger>>,
+    /// Network base fee per signature and ceiling guard (A1 / F11).
+    pub lamports_per_signature: u64,
+    pub max_lamports_per_signature: u64,
+    /// Optional Jito `jitodontfront` sandwich-protection account.
+    pub dont_front_account: Option<solana_pubkey::Pubkey>,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -73,22 +86,14 @@ pub struct CycleReport {
     pub candidates_evaluated: usize,
     pub candidates_infeasible: usize,
     pub optimization_elapsed_ns: u64,
+    pub expected_p_land_bps: u16,
+    pub measured_cu_limit: u32,
+    pub oracle_quote: Option<OracleQuote>,
 }
 
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 const MIN_LOAN_AMOUNT: u64 = 2;
-
-/// `0` in a risk cap means "no additional application-level cap"; consumers
-/// that need a numeric ceiling translate it to the largest possible value so
-/// the measured protocol depth remains the only binding bound.
-fn effective_cap(cap: u64) -> u64 {
-    if cap == 0 {
-        u64::MAX
-    } else {
-        cap
-    }
-}
 
 /// SplitMix64 finalizer: a cheap, well-distributed integer mix used to pick a
 /// Jito tip account per cycle without an RNG dependency or any float math.
@@ -112,7 +117,7 @@ fn landing_ev_score(
     prior_landing_bps: u16,
     tracker: Option<&LandingTracker>,
 ) -> (i128, i128) {
-    let tip_cap = effective_cap(max_tip_lamports);
+    let tip_cap = max_tip_lamports;
     let mut tip_lamports = match dynamic_tip_lamports(
         plan.gross_profit_raw,
         tip_profit_bps,
@@ -172,7 +177,42 @@ impl Engine {
             risk_ledger: None,
             landing_tracker: None,
             slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator::default(),
+            price_oracle: None,
+            pool_exposure: None,
+            lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            max_lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE.saturating_mul(2),
+            dont_front_account: None,
         }
+    }
+
+    pub fn with_price_oracle(mut self, oracle: Arc<dyn PriceOracle>) -> Self {
+        self.price_oracle = Some(oracle);
+        self
+    }
+
+    pub fn with_pool_exposure(mut self, ledger: Arc<PoolExposureLedger>) -> Self {
+        self.pool_exposure = Some(ledger);
+        self
+    }
+
+    pub fn with_signature_fee_policy(
+        mut self,
+        lamports_per_signature: u64,
+        max_lamports_per_signature: u64,
+    ) -> Self {
+        self.lamports_per_signature = lamports_per_signature;
+        self.max_lamports_per_signature = max_lamports_per_signature;
+        self
+    }
+
+    pub fn with_dont_front_account(mut self, account: Option<solana_pubkey::Pubkey>) -> Self {
+        self.dont_front_account = account;
+        self
+    }
+
+    /// Current observed slot cadence EWMA in microseconds (M3 / Plan D2).
+    pub fn cadence_us(&self) -> u64 {
+        self.slot_cadence.cadence_us()
     }
 
     /// Enables dynamic priority-fee estimation from recent cluster fees.
@@ -229,7 +269,11 @@ impl Engine {
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
 
-        for _ in 0..MAX_DISCOVERY_ROUNDS {
+        let max_rounds = self
+            .strategy
+            .max_discovery_rounds
+            .max(MAX_DISCOVERY_ROUNDS.min(1));
+        for _ in 0..max_rounds {
             let next_keys = self.discover_keys(loop_def, &view)?;
             if next_keys == keys {
                 // Fixpoint: `view` was built from exactly this key set.
@@ -240,7 +284,7 @@ impl Engine {
         }
 
         Err(ArbError::Protocol(format!(
-            "account discovery did not converge within {MAX_DISCOVERY_ROUNDS} rounds for loop \
+            "account discovery did not converge within {max_rounds} rounds for loop \
              (pools {}, {}); refusing to build a view from partial pool state",
             loop_def.pool_a, loop_def.pool_b
         )))
@@ -341,7 +385,7 @@ impl Engine {
         )?;
         let configured_total = u64::try_from(configured_total)
             .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
-            .min(effective_cap(self.risk.max_priority_fee_lamports));
+            .min(self.risk.max_priority_fee_lamports);
 
         let Some(source) = &self.priority_fee_source else {
             return Ok(configured_total);
@@ -401,28 +445,69 @@ impl Engine {
         }
 
         let bounds = SizingBounds {
-            min_loan_amount: MIN_LOAN_AMOUNT,
-            max_loan_amount: effective_cap(self.risk.max_notional_raw),
+            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            max_loan_amount: self.risk.max_notional_raw,
         };
 
         let constraints = TxConstraints {
-            max_priority_fee_lamports: effective_cap(self.risk.max_priority_fee_lamports),
-            max_tip_lamports: effective_cap(self.risk.max_tip_lamports),
+            max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
+            max_tip_lamports: self.risk.max_tip_lamports,
             max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
-        // On Transaction v1 (SIMD-0385) the priority fee is a total in
-        // lamports carried in the message config. When a live fee source is
-        // configured, the estimate is a percentile of recent cluster fees
-        // converted from micro-lamports/CU; otherwise the configured per-CU
-        // cap is converted to its total. Both paths are bounded by the
-        // absolute lamport cap.
+        if self.lamports_per_signature == 0
+            || self.lamports_per_signature > self.max_lamports_per_signature
+        {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                format!(
+                    "lamports_per_signature {} outside 1..={}",
+                    self.lamports_per_signature, self.max_lamports_per_signature
+                ),
+            )));
+        }
+
+        // Resolve and validate freshness-bounded oracle quote (A2).
+        let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
+        let oracle_quote = if let Some(oracle) = &self.price_oracle {
+            let quote = oracle.quote_lamports_to_loan(&loop_def.loan_mint, clock.slot.0, now_ms)?;
+            validate_oracle_quote(
+                &quote,
+                now_ms,
+                self.strategy.max_price_age_ms,
+                self.strategy.max_price_confidence_bps,
+            )?;
+            Some(quote)
+        } else if loop_def.loan_mint == WSOL_MINT {
+            Some(OracleQuote::wsol_identity(clock.slot.0, now_ms))
+        } else if self.strategy.loan_mint_raw_per_lamport.is_some() {
+            let static_oracle = StaticConfigOracle::new(
+                self.strategy.loan_mint_raw_per_lamport,
+                clock.slot.0,
+                now_ms,
+            );
+            let quote =
+                static_oracle.quote_lamports_to_loan(&loop_def.loan_mint, clock.slot.0, now_ms)?;
+            validate_oracle_quote(
+                &quote,
+                now_ms,
+                self.strategy.max_price_age_ms,
+                self.strategy.max_price_confidence_bps,
+            )?;
+            Some(quote)
+        } else {
+            None
+        };
+        let raw_per_lamport = oracle_quote
+            .as_ref()
+            .map(|q| (q.price_num, q.price_den))
+            .or(self.strategy.loan_mint_raw_per_lamport);
+
         let priority_fee_lamports =
             self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
         let costs = ExternalCosts {
-            network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
             tip_lamports: 0,
-            raw_per_lamport: self.strategy.loan_mint_raw_per_lamport,
+            raw_per_lamport,
         };
 
         let landing_tracker = self.landing_tracker.as_deref();
@@ -443,8 +528,8 @@ impl Engine {
                         candidate,
                         priority_fee_lamports,
                         tip_profit_bps,
-                        self.strategy.loan_mint_raw_per_lamport,
-                        effective_cap(self.risk.max_tip_lamports),
+                        raw_per_lamport,
+                        self.risk.max_tip_lamports,
                         self.strategy.landing_prior_bps,
                         landing_tracker,
                     )
@@ -454,16 +539,11 @@ impl Engine {
 
         let mut plan = report.plan;
 
-        // Stage 3 (docs/12): dynamic Jito tip as a fraction of gross profit.
-        // Candidate ranking already priced this exact tip and the measured
-        // fee-bucket landing probability. Reprice the winning quote with the
-        // same tip before risk admission so the final ledger/min-out matches
-        // the transaction that would be dispatched.
-        let tip_cap = effective_cap(self.risk.max_tip_lamports);
+        let tip_cap = self.risk.max_tip_lamports;
         let mut tip_lamports = dynamic_tip_lamports(
             plan.gross_profit_raw,
             self.strategy.jito_tip_profit_bps.unwrap_or(0),
-            self.strategy.loan_mint_raw_per_lamport,
+            raw_per_lamport,
             tip_cap,
         )?;
         // Jito ignores bundle tips below its enforced minimum, so a sub-
@@ -502,8 +582,19 @@ impl Engine {
         let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
 
         let effective_staleness = self.effective_max_staleness_slots();
+        if let Some(exposure) = &self.pool_exposure {
+            exposure.check(
+                &loop_def.pool_a,
+                plan.loan_amount,
+                self.risk.max_pool_exposure_raw,
+            )?;
+            exposure.check(
+                &loop_def.pool_b,
+                plan.loan_amount,
+                self.risk.max_pool_exposure_raw,
+            )?;
+        }
         if let Some(ledger) = &self.risk_ledger {
-            let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
                 &plan,
                 &view,
@@ -530,10 +621,6 @@ impl Engine {
                     ),
                 ));
             }
-            // Spread across the tip-account set: Jito recommends picking a tip
-            // account at random so concurrent searchers do not all write-lock
-            // the same account. A slot-and-time mix keeps it random per cycle
-            // without pulling in an RNG dependency.
             let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
             let index =
                 usize::try_from(mix64(clock.slot.0 ^ arb_types::now_unix_ns().0) % len.max(1))
@@ -547,7 +634,7 @@ impl Engine {
             None
         };
 
-        let composed = compose_flash_arb(
+        let composed = compose_flash_arb_with_options(
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
@@ -558,15 +645,20 @@ impl Engine {
             tip,
             min_out_a,
             min_out_b,
+            ComposeOptions {
+                lamports_per_signature: self.lamports_per_signature,
+                max_lamports_per_signature: self.max_lamports_per_signature,
+                dont_front_account: self.dont_front_account,
+            },
         )?;
 
-        let budget = V1Budget {
+        let mut budget = V1Budget {
             compute_unit_limit: limits.compute_unit_limit,
             loaded_accounts_data_size_limit: limits.loaded_accounts_data_size_limit,
             priority_fee_lamports,
             heap_size: None,
         };
-        let sealed = seal_message_v1(
+        let mut sealed = seal_message_v1(
             &accounts.user,
             &composed.instructions,
             &budget,
@@ -574,8 +666,48 @@ impl Engine {
             &constraints,
         )?;
 
+        // A4: Measure compute units at the ceiling and re-seal + re-simulate at the tuned limit.
         let mut execution_risk = self.risk.clone();
         execution_risk.max_staleness_slots = effective_staleness;
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+            let probe_report = self
+                .executor
+                .simulator
+                .simulate(&sealed)
+                .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
+            if probe_report.units_consumed > u64::from(MAX_COMPUTE_UNIT_LIMIT) {
+                return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                    units: probe_report.units_consumed,
+                    max: u64::from(MAX_COMPUTE_UNIT_LIMIT),
+                }));
+            }
+            let scaled = arb_math::mul_div_ceil(
+                u128::from(probe_report.units_consumed),
+                u128::from(10_000u64.saturating_add(self.risk.cu_safety_margin_bps)),
+                10_000,
+            )?;
+            let tuned_u64 = scaled.saturating_add(u128::from(self.risk.cu_fixed_overhead));
+            let tuned_cu = u32::try_from(tuned_u64).unwrap_or(u32::MAX);
+            if tuned_cu > self.risk.compute_unit_limit {
+                return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                    units: u64::from(tuned_cu),
+                    max: u64::from(self.risk.compute_unit_limit),
+                }));
+            }
+            let clamped = tuned_cu.max(1);
+            if clamped < budget.compute_unit_limit {
+                budget.compute_unit_limit = clamped;
+                execution_risk.compute_unit_limit = clamped;
+                sealed = seal_message_v1(
+                    &accounts.user,
+                    &composed.instructions,
+                    &budget,
+                    blockhash.hash,
+                    &constraints,
+                )?;
+            }
+        }
+
         let outcome = self.executor.execute(
             &plan,
             &view,
@@ -590,12 +722,24 @@ impl Engine {
         if matches!(
             &outcome,
             ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
-        ) && self.executor.submission_intent_sink.is_none()
-        {
-            if let Some(ledger) = &self.risk_ledger {
-                ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+        ) {
+            if let Some(exposure) = &self.pool_exposure {
+                exposure.record(loop_def.pool_a, plan.loan_amount);
+                exposure.record(loop_def.pool_b, plan.loan_amount);
+            }
+            if self.executor.submission_intent_sink.is_none() {
+                if let Some(ledger) = &self.risk_ledger {
+                    ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+                }
             }
         }
+
+        let expected_p_land_bps = self
+            .landing_tracker
+            .as_deref()
+            .and_then(|t| t.probability(priority_fee_lamports.saturating_add(tip_lamports)))
+            .map(|(n, d)| u16::try_from((n * 10_000) / d.max(1)).unwrap_or(10_000))
+            .unwrap_or(self.strategy.landing_prior_bps);
 
         Ok(Some(CycleReport {
             loop_def: loop_def.clone(),
@@ -609,6 +753,9 @@ impl Engine {
             candidates_evaluated: report.evaluated,
             candidates_infeasible: report.infeasible,
             optimization_elapsed_ns: report.elapsed_ns,
+            expected_p_land_bps,
+            measured_cu_limit: budget.compute_unit_limit,
+            oracle_quote,
         }))
     }
 }
@@ -958,7 +1105,65 @@ mod tests {
             ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow must not bundle"),
         }
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
+        // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(report.measured_cu_limit, 395_000);
+    }
+
+    #[test]
+    fn fixed_cu_mode_simulates_once_and_stale_oracle_rejects() {
+        let mut h = build_engine(true);
+        h.engine.risk.compute_unit_limit_mode = ComputeUnitLimitMode::Fixed;
+        let bh = MockBlockhashSource;
+        let report = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.measured_cu_limit, h.engine.risk.compute_unit_limit);
+
+        struct StaleOracle;
+        impl PriceOracle for StaleOracle {
+            fn quote_lamports_to_loan(
+                &self,
+                _loan_mint: &solana_pubkey::Pubkey,
+                slot: u64,
+                _now_ms: u64,
+            ) -> ArbResult<OracleQuote> {
+                Ok(OracleQuote {
+                    price_num: 1,
+                    price_den: 1,
+                    confidence_bps: 0,
+                    slot,
+                    timestamp_ms: 1,
+                    source: "stale-test".into(),
+                    oracle_id: "stale:1".into(),
+                })
+            }
+        }
+        h.engine = h.engine.with_price_oracle(Arc::new(StaleOracle));
+        h.engine.strategy.max_price_age_ms = 1_000;
+        let err = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ArbError::Risk(arb_errors::RiskRejection::OracleStale { .. })
+        ));
     }
 
     #[test]

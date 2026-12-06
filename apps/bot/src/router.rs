@@ -1,53 +1,72 @@
 //! Production DEX registry construction shared by the bot and its
 //! owner-dispatch integration tests.
 
-use arb_config::Cluster;
+use arb_config::{Cluster, Config};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::ArbResult;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
-use solana_pubkey::Pubkey;
 use std::sync::Arc;
 
-/// Build the production DEX registry once, so route registration is shared
-/// by the bot and its owner-dispatch integration tests.
-pub(crate) fn build_dex_router(
-    max_slot_skew: u64,
-    quote_bin_arrays_take: u8,
-    max_bin_arrays_per_swap: usize,
-    cluster: Cluster,
-    damm_program_id: Pubkey,
-) -> ArbResult<MultiDexRouter> {
-    if cluster == Cluster::Devnet {
+/// Build the production DEX registry once from `Config`, wiring all configured
+/// program IDs and adapter bounds (D12–D16, M1).
+pub(crate) fn build_dex_router_from_config(config: &Config) -> ArbResult<MultiDexRouter> {
+    let max_slot_skew = config.risk.max_slot_skew;
+    let quote_bin_arrays_take = config.meteora.quote_bin_arrays_take;
+    let max_bin_arrays_per_swap = config.risk.max_bin_arrays_per_swap;
+    let dlmm_program_id = config.meteora.program_id;
+    let damm_program_id = config.damm.program_id;
+    let damm_depth_step_bps = config.damm.depth_step_bps;
+    let clmm_tick_arrays = config.raydium.clmm_tick_arrays_per_quote;
+
+    let dlmm = Arc::new(MeteoraDlmmAdapter::new(
+        dlmm_program_id,
+        quote_bin_arrays_take,
+        max_bin_arrays_per_swap,
+        max_slot_skew,
+    )?);
+
+    if config.cluster == Cluster::Devnet {
+        let clmm = RaydiumClmmAdapter::devnet(max_slot_skew)?.with_walk_limits(
+            config.raydium.clmm_max_walk_steps,
+            config.raydium.clmm_extension_nav_cap,
+        )?;
         return MultiDexRouter::new(vec![
-            Arc::new(MeteoraDlmmAdapter::new(
-                MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-                quote_bin_arrays_take,
-                max_bin_arrays_per_swap,
-                max_slot_skew,
-            )?),
-            Arc::new(RaydiumClmmAdapter::devnet(max_slot_skew)?),
+            dlmm,
+            Arc::new(clmm),
             Arc::new(RaydiumCpmmAdapter::devnet(max_slot_skew)?),
         ]);
     }
+    let clmm = RaydiumClmmAdapter::new(
+        config.raydium.clmm_program_id,
+        clmm_tick_arrays,
+        max_slot_skew,
+    )?
+    .with_walk_limits(
+        config.raydium.clmm_max_walk_steps,
+        config.raydium.clmm_extension_nav_cap,
+    )?;
     MultiDexRouter::new(vec![
-        Arc::new(MeteoraDlmmAdapter::new(
-            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-            quote_bin_arrays_take,
-            max_bin_arrays_per_swap,
+        dlmm,
+        Arc::new(DammV2Adapter::new(
+            damm_program_id,
+            max_slot_skew,
+            damm_depth_step_bps,
+        )?),
+        Arc::new(RaydiumCpmmAdapter::new(
+            config.raydium.cpmm_program_id,
             max_slot_skew,
         )?),
-        Arc::new(DammV2Adapter::new(damm_program_id, max_slot_skew, 25)?),
-        Arc::new(RaydiumCpmmAdapter::mainnet(max_slot_skew)?),
-        Arc::new(RaydiumClmmAdapter::mainnet(max_slot_skew)?),
+        Arc::new(clmm),
     ])
 }
 
 #[cfg(test)]
 mod dex_registry_tests {
     use super::{
-        build_dex_router, Cluster, MeteoraDlmmAdapter, RaydiumClmmAdapter, RaydiumCpmmAdapter,
+        build_dex_router_from_config, Cluster, Config, MeteoraDlmmAdapter, RaydiumClmmAdapter,
+        RaydiumCpmmAdapter,
     };
     use arb_protocol_interface::{DexAdapter, PoolMechanism};
     use arb_types::{
@@ -74,14 +93,14 @@ mod dex_registry_tests {
 
     #[test]
     fn production_registry_routes_dlmm_and_raydium_cpmm_by_pool_owner() {
-        let router = build_dex_router(
-            0,
-            3,
-            4,
-            Cluster::MainnetBeta,
-            arb_config::pins::damm_program_id(),
-        )
-        .expect("production DEX registry");
+        let mut cfg = Config {
+            cluster: Cluster::MainnetBeta,
+            ..Config::default()
+        };
+        cfg.risk.max_slot_skew = 0;
+        cfg.meteora.quote_bin_arrays_take = 3;
+        cfg.risk.max_bin_arrays_per_swap = 4;
+        let router = build_dex_router_from_config(&cfg).expect("production DEX registry");
         assert_eq!(router.adapters().len(), 4);
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
@@ -131,14 +150,14 @@ mod dex_registry_tests {
 
     #[test]
     fn devnet_registry_binds_devnet_raydium_programs_and_skips_damm() {
-        let router = build_dex_router(
-            0,
-            3,
-            4,
-            Cluster::Devnet,
-            arb_config::pins::damm_program_id(),
-        )
-        .expect("devnet DEX registry");
+        let mut cfg = Config {
+            cluster: Cluster::Devnet,
+            ..Config::default()
+        };
+        cfg.risk.max_slot_skew = 0;
+        cfg.meteora.quote_bin_arrays_take = 3;
+        cfg.risk.max_bin_arrays_per_swap = 4;
+        let router = build_dex_router_from_config(&cfg).expect("devnet DEX registry");
         assert_eq!(
             router.adapters().len(),
             3,

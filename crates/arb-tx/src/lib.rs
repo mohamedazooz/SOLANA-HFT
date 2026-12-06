@@ -65,6 +65,193 @@ pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 /// Ed25519 signature size; v1 signatures are appended un-prefixed at the tail.
 const SIGNATURE_SIZE: usize = 64;
 
+/// Solana precompile program IDs whose instruction data byte[0] carries the
+/// number of embedded signature verifications billed at `lamports_per_signature`.
+const ED25519_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
+const SECP256K1_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("KeccakSecp256k11111111111111111111111111111");
+const SECP256R1_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("Secp256r1SigVerify1111111111111111111111111");
+
+/// Counts the number of precompile signatures embedded in `instructions`.
+pub fn count_precompile_signatures(instructions: &[Instruction]) -> u64 {
+    let mut total = 0u64;
+    for ix in instructions {
+        if (ix.program_id == ED25519_PROGRAM_ID
+            || ix.program_id == SECP256K1_PROGRAM_ID
+            || ix.program_id == SECP256R1_PROGRAM_ID)
+            && !ix.data.is_empty()
+        {
+            total = total.saturating_add(u64::from(ix.data[0]));
+        }
+    }
+    total
+}
+
+/// Counts unique signer keys across `payer` and `instructions`.
+pub fn count_required_signers(payer: &Pubkey, instructions: &[Instruction]) -> u64 {
+    let mut signers = std::collections::HashSet::new();
+    signers.insert(*payer);
+    for ix in instructions {
+        for meta in &ix.accounts {
+            if meta.is_signer {
+                signers.insert(meta.pubkey);
+            }
+        }
+    }
+    u64::try_from(signers.len()).unwrap_or(u64::MAX)
+}
+
+/// Computes exact network base signature fee from required signers + precompile
+/// signatures (A1/F11), rejecting unexpected per-signature fee hikes above `max_lamports_per_signature`.
+pub fn estimate_signature_fee(
+    payer: &Pubkey,
+    instructions: &[Instruction],
+    lamports_per_signature: u64,
+    max_lamports_per_signature: u64,
+) -> ArbResult<u64> {
+    if lamports_per_signature == 0 || lamports_per_signature > max_lamports_per_signature {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::UnknownFeeInput(format!(
+                "lamports_per_signature {lamports_per_signature} outside 1..={max_lamports_per_signature}"
+            )),
+        ));
+    }
+    let sigs = count_required_signers(payer, instructions)
+        .saturating_add(count_precompile_signatures(instructions));
+    sigs.checked_mul(lamports_per_signature)
+        .ok_or_else(|| ArbError::from(arb_errors::MathError::MulOverflow))
+}
+
+/// Computes exact base fee from a compiled [`SealedV1`] message and its original instructions.
+pub fn signature_fee(
+    sealed: &SealedV1,
+    instructions: &[Instruction],
+    lamports_per_signature: u64,
+    max_lamports_per_signature: u64,
+) -> ArbResult<u64> {
+    if lamports_per_signature == 0 || lamports_per_signature > max_lamports_per_signature {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::UnknownFeeInput(format!(
+                "lamports_per_signature {lamports_per_signature} outside 1..={max_lamports_per_signature}"
+            )),
+        ));
+    }
+    let sigs =
+        u64::from(sealed.num_signatures).saturating_add(count_precompile_signatures(instructions));
+    sigs.checked_mul(lamports_per_signature)
+        .ok_or_else(|| ArbError::from(arb_errors::MathError::MulOverflow))
+}
+
+/// Signer allowlist policy enforced before any signing key touches a transaction (Phase 5 §10.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignerPolicy {
+    pub allowed_programs: Vec<Pubkey>,
+    pub allowed_tip_accounts: Vec<Pubkey>,
+    pub max_tx_value_lamports: u64,
+    pub max_priority_fee_lamports: u64,
+    pub max_tip_lamports: u64,
+}
+
+impl SignerPolicy {
+    /// Validates a sealed v1 message and its composed instructions before signing.
+    pub fn validate(&self, sealed: &SealedV1, instructions: &[Instruction]) -> ArbResult<()> {
+        let sys_program = solana_sdk::system_program::ID;
+        let mut total_system_transfer: u64 = 0;
+
+        for ix in instructions {
+            if ix.program_id == sys_program {
+                // SystemProgram instruction: only allow 4-byte transfer opcode (2u32 LE) + u64 lamports
+                // to an explicitly allowlisted tip account.
+                if ix.data.len() != 12 || u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) != 2
+                {
+                    return Err(ArbError::Risk(
+                        arb_errors::RiskRejection::SignerPolicyViolation(
+                            "non-transfer SystemProgram instruction rejected by signer policy"
+                                .into(),
+                        ),
+                    ));
+                }
+                let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
+                let dest = ix.accounts.get(1).map(|m| m.pubkey).ok_or_else(|| {
+                    ArbError::Risk(arb_errors::RiskRejection::SignerPolicyViolation(
+                        "system transfer missing destination account".into(),
+                    ))
+                })?;
+                if !self.allowed_tip_accounts.is_empty()
+                    && !self.allowed_tip_accounts.contains(&dest)
+                {
+                    return Err(ArbError::Risk(
+                        arb_errors::RiskRejection::SignerPolicyViolation(format!(
+                            "system transfer to unallowlisted destination {dest}"
+                        )),
+                    ));
+                }
+                if lamports > self.max_tip_lamports {
+                    return Err(ArbError::Risk(
+                        arb_errors::RiskRejection::SignerPolicyViolation(format!(
+                            "tip transfer {lamports} exceeds signer max_tip_lamports {}",
+                            self.max_tip_lamports
+                        )),
+                    ));
+                }
+                total_system_transfer = total_system_transfer.saturating_add(lamports);
+            } else if !self.allowed_programs.is_empty()
+                && !self.allowed_programs.contains(&ix.program_id)
+            {
+                return Err(ArbError::Risk(
+                    arb_errors::RiskRejection::SignerPolicyViolation(format!(
+                        "program {} is not in signer allowlist",
+                        ix.program_id
+                    )),
+                ));
+            }
+        }
+
+        if total_system_transfer > self.max_tx_value_lamports {
+            return Err(ArbError::Risk(
+                arb_errors::RiskRejection::SignerPolicyViolation(format!(
+                    "total lamport transfer {total_system_transfer} exceeds max_tx_value_lamports {}",
+                    self.max_tx_value_lamports
+                )),
+            ));
+        }
+
+        if let VersionedMessageV1::V1(msg) = &sealed.message {
+            if msg.config.priority_fee.unwrap_or(0) > self.max_priority_fee_lamports {
+                return Err(ArbError::Risk(
+                    arb_errors::RiskRejection::SignerPolicyViolation(format!(
+                        "priority fee {} exceeds signer max_priority_fee_lamports {}",
+                        msg.config.priority_fee.unwrap_or(0),
+                        self.max_priority_fee_lamports
+                    )),
+                ));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// Optional composition flags beyond the minimal flash-arb chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposeOptions {
+    pub lamports_per_signature: u64,
+    pub max_lamports_per_signature: u64,
+    pub dont_front_account: Option<Pubkey>,
+}
+
+impl Default for ComposeOptions {
+    fn default() -> Self {
+        Self {
+            lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            max_lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE.saturating_mul(2),
+            dont_front_account: None,
+        }
+    }
+}
+
 /// v1 message resource limits and fee. The priority fee is a total in
 /// lamports, unlike the v0 per-CU price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +448,37 @@ pub fn compose_flash_arb(
     min_amount_out_a: u64,
     min_amount_out_b: u64,
 ) -> ArbResult<ComposedFlashArb> {
+    compose_flash_arb_with_options(
+        flash,
+        dex,
+        view,
+        plan,
+        accounts,
+        constraints,
+        priority_fee_lamports,
+        tip,
+        min_amount_out_a,
+        min_amount_out_b,
+        ComposeOptions::default(),
+    )
+}
+
+/// Compose the full flash-loan arbitrage transaction with explicit signature fee
+/// configuration and optional Jito `jitodontfront` sandwich protection account.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_flash_arb_with_options(
+    flash: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    plan: &ArbPlan,
+    accounts: &FlashArbAccounts,
+    constraints: &TxConstraints,
+    priority_fee_lamports: u64,
+    tip: Option<TipTransfer>,
+    min_amount_out_a: u64,
+    min_amount_out_b: u64,
+    options: ComposeOptions,
+) -> ArbResult<ComposedFlashArb> {
     if priority_fee_lamports > constraints.max_priority_fee_lamports {
         return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
             requested: priority_fee_lamports,
@@ -294,8 +512,6 @@ pub fn compose_flash_arb(
         ));
     }
 
-    let network_fee_lamports = BASE_FEE_LAMPORTS_PER_SIGNATURE;
-
     let mut instructions = Vec::with_capacity(5);
     if let Some(t) = &tip {
         instructions.push(system_instruction::transfer(
@@ -327,7 +543,7 @@ pub fn compose_flash_arb(
         &accounts.user_loan_ata,
         &accounts.user_mid_ata,
     )?;
-    let swap_b = dex.build_swap_instruction(
+    let mut swap_b = dex.build_swap_instruction(
         &plan.loop_def.pool_b,
         view,
         &plan.leg_b,
@@ -336,11 +552,27 @@ pub fn compose_flash_arb(
         &accounts.user_mid_ata,
         &accounts.user_loan_ata,
     )?;
+    if let Some(dont_front) = options.dont_front_account {
+        if !swap_b.accounts.iter().any(|m| m.pubkey == dont_front) {
+            swap_b
+                .accounts
+                .push(solana_instruction::AccountMeta::new_readonly(
+                    dont_front, false,
+                ));
+        }
+    }
 
     instructions.push(borrow_ix);
     instructions.push(swap_a);
     instructions.push(swap_b);
     instructions.push(repay_ix);
+
+    let network_fee_lamports = estimate_signature_fee(
+        &accounts.user,
+        &instructions,
+        options.lamports_per_signature,
+        options.max_lamports_per_signature,
+    )?;
 
     let composed = ComposedFlashArb {
         instructions,
@@ -1137,5 +1369,77 @@ mod tests {
         let rebuilt = keypair_v1_from_bytes(&material).expect("rebuilt");
         assert_eq!(rebuilt.pubkey().as_ref(), keypair.pubkey().as_ref());
         assert!(keypair_v1_from_bytes(&material[..32]).is_err());
+    }
+
+    #[test]
+    fn signature_fee_counts_multi_signer_and_ed25519_precompile() {
+        let payer = Pubkey::new_unique();
+        let co_signer = Pubkey::new_unique();
+        let ix_two_signers = Instruction::new_with_bytes(
+            CLOCK_ID,
+            &[1],
+            vec![AccountMeta::new_readonly(co_signer, true)],
+        );
+        assert_eq!(
+            estimate_signature_fee(&payer, &[ix_two_signers], 5_000, 10_000).unwrap(),
+            10_000
+        );
+
+        let ed25519_ix = Instruction::new_with_bytes(ED25519_PROGRAM_ID, &[1, 0], vec![]);
+        assert_eq!(
+            estimate_signature_fee(&payer, &[ed25519_ix], 5_000, 10_000).unwrap(),
+            10_000
+        );
+
+        assert!(estimate_signature_fee(&payer, &[], 20_000, 10_000).is_err());
+    }
+
+    #[test]
+    fn signer_policy_blocks_unallowlisted_program_and_rogue_system_transfer() {
+        let payer = Pubkey::new_unique();
+        let tip_account = Pubkey::new_unique();
+        let rogue_dest = Pubkey::new_unique();
+        let allowed_prog = Pubkey::new_unique();
+        let policy = SignerPolicy {
+            allowed_programs: vec![allowed_prog],
+            allowed_tip_accounts: vec![tip_account],
+            max_tx_value_lamports: 50_000,
+            max_priority_fee_lamports: 10_000,
+            max_tip_lamports: 25_000,
+        };
+
+        let ok_ixs = vec![
+            system_instruction::transfer(&payer, &tip_account, 1_000),
+            Instruction::new_with_bytes(allowed_prog, &[1], vec![]),
+        ];
+        let sealed =
+            seal_message_v1(&payer, &ok_ixs, &budget(), blockhash(), &constraints()).unwrap();
+        assert!(policy.validate(&sealed, &ok_ixs).is_ok());
+
+        let rogue_transfer = vec![system_instruction::transfer(&payer, &rogue_dest, 1_000)];
+        let sealed_rogue = seal_message_v1(
+            &payer,
+            &rogue_transfer,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .unwrap();
+        assert!(policy.validate(&sealed_rogue, &rogue_transfer).is_err());
+
+        let unallowlisted_prog = vec![Instruction::new_with_bytes(
+            Pubkey::new_unique(),
+            &[1],
+            vec![],
+        )];
+        let sealed_prog = seal_message_v1(
+            &payer,
+            &unallowlisted_prog,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .unwrap();
+        assert!(policy.validate(&sealed_prog, &unallowlisted_prog).is_err());
     }
 }

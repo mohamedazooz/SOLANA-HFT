@@ -6,7 +6,7 @@ use arb_config::RiskConfig;
 use arb_errors::ArbError;
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, ProtocolQuote};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, ProtocolQuote};
 use arb_strategy::optimizer::{
     optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
 };
@@ -670,7 +670,7 @@ fn risk_gate_rejects_stale_head() {
     let cfg = gate_cfg();
     let ks = KillSwitch::new();
     let err = RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT + 3)
+        .admit(&plan, &f.view, SLOT + cfg.max_staleness_slots + 1)
         .unwrap_err();
     assert!(matches!(
         err,
@@ -1133,4 +1133,33 @@ fn adaptive_zero_budget_terminates_with_bounded_evaluations() {
     );
     assert!(report.plan.loan_amount >= bounds.min_loan_amount);
     assert!(report.plan.loan_amount <= bounds.max_loan_amount);
+}
+
+#[test]
+fn search_flash_fee_fraction_never_rejects_exact_profitable_loop() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let loop_def = loop_of(&f);
+    let plan = evaluate_loop(
+        &loop_def,
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("exact evaluation");
+    if plan.gross_profit_raw > 0 {
+        let verdict = arb_strategy::evaluation::marginal_spread_filter(
+            &loop_def,
+            &f.dex,
+            f.flash.flash_fee_fraction(&loop_def.flash_reserve, &f.view),
+            0,
+            &f.view,
+        );
+        assert_ne!(
+            verdict,
+            arb_strategy::evaluation::SpreadVerdict::Reject,
+            "approximate marginal spread filter must never reject a loop accepted by exact origination fee"
+        );
+    }
 }

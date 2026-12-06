@@ -28,7 +28,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-const BASE_FEE_LAMPORTS_PER_SIGNATURE: u64 = 5_000;
+use arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE;
+
 const MIN_LOAN_AMOUNT: u64 = 2;
 
 struct NoSimulator;
