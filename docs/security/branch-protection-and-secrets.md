@@ -39,7 +39,7 @@ Apply via GitHub UI (`Settings -> Branches -> Add rule` for `main`) or `gh api`:
 ## S4: Keypair & Signer Handling
 - `SIGNER_BACKEND=disabled` is the default.
 - `SIGNER_BACKEND=env` reads keypair material from `SIGNER_KEYPAIR_ENV` (JSON byte array or base58/hex, never written to disk by the app) so production hosts do not require plaintext `*.keypair.json` files on disk.
-- `SIGNER_BACKEND=file` is rejected on `mainnet-beta` live `production` mode unless `ALLOW_FILE_KEYPAIR_MAINNET=true` is explicitly set (legacy compatibility only; KMS/HSM external signer is the institutional target).
+- `SIGNER_BACKEND=file` is rejected outright on `mainnet-beta` live `production` mode — no override flag exists (the former `ALLOW_FILE_KEYPAIR_MAINNET` escape hatch was removed). `file` remains available for devnet/local runs only; KMS/HSM external signer is the institutional target (tracked as T0.3/T0.10 in `docs/TASKS.md`).
 
 ## S5: Live-Submission & Kill-Switch Controls
 - Live submission requires **all three**: `APP_MODE=canary|production`, `ENABLE_LIVE_SUBMIT=true`, and an explicit non-disabled `SIGNER_BACKEND`.
