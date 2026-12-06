@@ -88,28 +88,6 @@ jobs:
           SCAN_SIMULATE: "0"
         run: cargo run --locked -p bot --bin scan_multi
 
-  devnet-simulation-gate:
-    name: Devnet Read-Only Simulation Smoke (Protected Environment)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_simulation_smoke == true
-    environment: devnet
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build bot and run Devnet simulation smoke
-        env:
-          SOLANA_CLUSTER: devnet
-          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
-          DEVNET_WS_URL: wss://api.devnet.solana.com
-          APP_MODE: shadow
-          SIGNER_BACKEND: disabled
-          ENABLE_LIVE_SUBMIT: "false"
-        run: |
-          cargo build --locked -p bot --bin bot
-          cargo run --locked -p bot --bin bot -- --probe-rpc
-
       - name: Probe full Devnet inventory and live quote pipeline (diagnostic)
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -128,28 +106,6 @@ jobs:
           SCAN_PRIORITY_FEE_LAMPORTS: "0"
           SCAN_JITO_TIP_LAMPORTS: "0"
         run: cargo run --locked -p bot --bin scan_multi
-
-  devnet-simulation-gate:
-    name: Devnet Read-Only Simulation Smoke (Protected Environment)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_simulation_smoke == true
-    environment: devnet
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build bot and run Devnet simulation smoke
-        env:
-          SOLANA_CLUSTER: devnet
-          DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
-          DEVNET_WS_URL: wss://api.devnet.solana.com
-          APP_MODE: shadow
-          SIGNER_BACKEND: disabled
-          ENABLE_LIVE_SUBMIT: "false"
-        run: |
-          cargo build --locked -p bot --bin bot
-          cargo run --locked -p bot --bin bot -- --probe-rpc
 
       - name: Run full bounded Devnet inventory and route scanner
         if: github.event_name == 'workflow_dispatch' && inputs.full_scan == true
