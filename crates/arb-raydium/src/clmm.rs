@@ -528,27 +528,13 @@ impl DexAdapter for RaydiumClmmAdapter {
         };
         // Raydium SDK V2 defines CLMM price impact from the pool's terminal
         // sqrt price versus its initial spot price, not from average amountOut/amountIn.
-        // Keep both prices in raw pool units; decimal scaling cancels in the ratio.
-        let initial_sqrt_price =
-            loaded.pool.sqrt_price_x64 as f64 / 18_446_744_073_709_551_616.0_f64;
-        let terminal_sqrt_price =
-            outcome.sqrt_price_end_x64 as f64 / 18_446_744_073_709_551_616.0_f64;
-        let spot_price = if zero_for_one {
-            initial_sqrt_price * initial_sqrt_price
-        } else {
-            1.0 / (initial_sqrt_price * initial_sqrt_price)
-        };
-        let terminal_price = if zero_for_one {
-            terminal_sqrt_price * terminal_sqrt_price
-        } else {
-            1.0 / (terminal_sqrt_price * terminal_sqrt_price)
-        };
-        let price_impact_bps =
-            if spot_price.is_finite() && spot_price > 0.0 && terminal_price.is_finite() {
-                Some((((terminal_price - spot_price).abs() / spot_price) * 10_000.0).round() as i32)
-            } else {
-                None
-            };
+        // Compute |(terminal_sqrt^2 - init_sqrt^2) / init_sqrt^2| in exact U256 integer
+        // math (with 1/P inversion when !zero_for_one, so denominator is terminal_sqrt^2).
+        let price_impact_bps = clmm_price_impact_bps(
+            loaded.pool.sqrt_price_x64,
+            outcome.sqrt_price_end_x64,
+            zero_for_one,
+        );
 
         Ok(ProtocolQuote {
             amount_out,
@@ -815,6 +801,55 @@ fn gcd(a: u128, b: u128) -> u128 {
     } else {
         gcd(b, a % b)
     }
+}
+
+/// Exact integer price impact in basis points (`|(P_end - P_0) / P_0| * 10_000`,
+/// rounded half-up) from initial and terminal Q64.64 sqrt prices.
+fn clmm_price_impact_bps(
+    initial_sqrt_price_x64: u128,
+    terminal_sqrt_price_x64: u128,
+    zero_for_one: bool,
+) -> Option<i32> {
+    if initial_sqrt_price_x64 == 0 || terminal_sqrt_price_x64 == 0 {
+        return None;
+    }
+    let init_sq =
+        U256::from_u128(initial_sqrt_price_x64).checked_mul_u128(initial_sqrt_price_x64)?;
+    let term_sq =
+        U256::from_u128(terminal_sqrt_price_x64).checked_mul_u128(terminal_sqrt_price_x64)?;
+    let (mut diff, mut denom) = if zero_for_one {
+        let d = if term_sq >= init_sq {
+            term_sq.checked_sub(init_sq)?
+        } else {
+            init_sq.checked_sub(term_sq)?
+        };
+        (d, init_sq)
+    } else {
+        let d = if init_sq >= term_sq {
+            init_sq.checked_sub(term_sq)?
+        } else {
+            term_sq.checked_sub(init_sq)?
+        };
+        (d, term_sq)
+    };
+    if denom.is_zero() {
+        return None;
+    }
+    let scaled = match diff.checked_mul_u64(10_000) {
+        Some(v) => v,
+        None => {
+            diff = diff.checked_shr(16)?;
+            denom = denom.checked_shr(16)?;
+            if denom.is_zero() {
+                return None;
+            }
+            diff.checked_mul_u64(10_000)?
+        }
+    };
+    let half = denom.checked_shr(1)?;
+    let rounded_num = scaled.checked_add(half).unwrap_or(scaled);
+    let bps = rounded_num.checked_div(denom)?.to_u64_checked()?;
+    i32::try_from(bps).ok()
 }
 
 #[cfg(test)]
@@ -1730,5 +1765,17 @@ mod tests {
             keys.required.contains(&beyond),
             "extension must carry discovery across the default-bitmap boundary"
         );
+    }
+
+    #[test]
+    fn clmm_price_impact_bps_uses_exact_integer_math() {
+        let q64 = 1u128 << 64;
+        assert_eq!(clmm_price_impact_bps(q64, q64, true), Some(0));
+        // 1.1x sqrt price -> 1.21x price -> +2100 bps when zero_for_one
+        let sqrt_1_1 = (q64 * 11) / 10;
+        assert_eq!(clmm_price_impact_bps(q64, sqrt_1_1, true), Some(2_100));
+        // Inverse direction (!zero_for_one): |1/1.21 - 1| / 1 = 0.21 / 1.21 ≈ 1736 bps
+        assert_eq!(clmm_price_impact_bps(q64, sqrt_1_1, false), Some(1_736));
+        assert_eq!(clmm_price_impact_bps(0, q64, true), None);
     }
 }

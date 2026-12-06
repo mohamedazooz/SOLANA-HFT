@@ -28,7 +28,7 @@
 
 use arb_errors::{ArbError, ArbResult, TransactionError};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource};
-use arb_strategy::ArbPlan;
+use arb_strategy::{ArbPlan, MultiHopArbPlan};
 use arb_types::SnapshotView;
 use base64::Engine as _;
 use solana_instruction::Instruction;
@@ -36,7 +36,14 @@ pub use solana_keypair_4::{Keypair as KeypairV1, Signer as KeypairSignerTrait};
 use solana_message_4::{v1, VersionedMessage as VersionedMessageV1};
 use solana_pubkey::Pubkey;
 use solana_sdk::hash::Hash;
+use solana_sdk::signature::Signature;
 use solana_system_interface::instruction as system_instruction;
+
+pub mod v0;
+pub use v0::{
+    count_unique_accounts, seal_auto, seal_message_legacy, seal_message_v0, SealedTx, SealedV0,
+    TransactionFormat, V0Budget, TX_LEGACY_MAX_ACCOUNTS, TX_LEGACY_V0_MAX_SIZE,
+};
 
 /// Highest transaction version this workspace builds (SIMD-0385). Pass this
 /// value as `maxSupportedTransactionVersion` on every RPC method that parses
@@ -407,6 +414,115 @@ impl SealedV1 {
     pub fn signed_wire_base64(&self, keypair: &KeypairV1) -> ArbResult<String> {
         Ok(base64::engine::general_purpose::STANDARD.encode(self.sign(keypair)?))
     }
+
+    /// Deserialize a V1 wire envelope (`0x81 | message | signatures(tail)`),
+    /// validate its structure, message config, size cap (<= 4096), and
+    /// signature tail length.
+    pub fn from_wire(wire: &[u8]) -> ArbResult<DeserializedV1> {
+        if wire.is_empty() {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "empty v1 wire envelope".into(),
+            )));
+        }
+        if wire.len() > TX_V1_MAX_SIZE {
+            return Err(ArbError::Transaction(TransactionError::TooLarge {
+                size: wire.len(),
+                max: TX_V1_MAX_SIZE,
+            }));
+        }
+        if wire[0] != TX_V1_VERSION_BYTE {
+            return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                "invalid v1 version prefix 0x{:02x}, expected 0x{:02x}",
+                wire[0], TX_V1_VERSION_BYTE
+            ))));
+        }
+        if wire.len() < 2 {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "truncated v1 wire header".into(),
+            )));
+        }
+        let num_signatures = wire[1];
+        if num_signatures == 0 || num_signatures > v1::MAX_SIGNATURES {
+            return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                "invalid v1 num_required_signatures {num_signatures}"
+            ))));
+        }
+        let sig_bytes = usize::from(num_signatures) * SIGNATURE_SIZE;
+        if wire.len() <= 1 + sig_bytes {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "v1 wire envelope shorter than signature tail".into(),
+            )));
+        }
+        let msg_end = wire.len() - sig_bytes;
+        let msg = v1::deserialize(&wire[1..msg_end])
+            .map_err(|e| ArbError::Transaction(TransactionError::Compile(e.to_string())))?;
+        msg.validate()
+            .map_err(|e| ArbError::Transaction(TransactionError::Compile(e.to_string())))?;
+        if 1 + msg.size() != msg_end {
+            return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                "v1 wire message size mismatch: parsed {} bytes, expected {}",
+                msg.size(),
+                msg_end - 1
+            ))));
+        }
+        if msg.account_keys.len() > TX_V1_MAX_ADDRESSES {
+            return Err(ArbError::Transaction(TransactionError::TooManyAccounts {
+                max: TX_V1_MAX_ADDRESSES,
+            }));
+        }
+        let mut signatures = Vec::with_capacity(usize::from(num_signatures));
+        for chunk in wire[msg_end..].chunks_exact(SIGNATURE_SIZE) {
+            let arr: [u8; 64] = chunk.try_into().map_err(|_| {
+                ArbError::Transaction(TransactionError::Compile("invalid signature chunk".into()))
+            })?;
+            signatures.push(Signature::from(arr));
+        }
+        Ok(DeserializedV1 {
+            message: msg,
+            signatures,
+        })
+    }
+}
+
+/// Deserialized V1 wire transaction envelope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeserializedV1 {
+    pub message: v1::Message,
+    pub signatures: Vec<Signature>,
+}
+
+impl DeserializedV1 {
+    /// Re-serialize into canonical `0x81 | message | signatures` wire bytes.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let msg_bytes = VersionedMessageV1::V1(self.message.clone()).serialize();
+        let mut wire = Vec::with_capacity(msg_bytes.len() + self.signatures.len() * SIGNATURE_SIZE);
+        wire.extend_from_slice(&msg_bytes);
+        for sig in &self.signatures {
+            wire.extend_from_slice(sig.as_ref());
+        }
+        wire
+    }
+
+    /// Cryptographically verify every tail signature against its corresponding
+    /// static signer key and the serialized `0x81 | message` payload.
+    pub fn verify_signatures(&self) -> ArbResult<()> {
+        let num_req = usize::from(self.message.header.num_required_signatures);
+        if self.signatures.len() != num_req || self.message.account_keys.len() < num_req {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "v1 signature count mismatch with account keys".into(),
+            )));
+        }
+        let msg_bytes = VersionedMessageV1::V1(self.message.clone()).serialize();
+        for (idx, sig) in self.signatures.iter().enumerate() {
+            let key = &self.message.account_keys[idx];
+            if !sig.verify(key.as_ref(), &msg_bytes) {
+                return Err(ArbError::Executor(format!(
+                    "v1 Ed25519 signature verification failed for signer index {idx} ({key})"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Converts a 2.x-line instruction into the 3.x-line type the v1 compiler
@@ -588,6 +704,168 @@ pub fn compose_flash_arb_with_options(
         return Err(ArbError::Risk(
             arb_errors::RiskRejection::TransactionConstraints(format!(
                 "composed cost {composed_cost} lamports does not match plan cost {committed_cost}"
+            )),
+        ));
+    }
+
+    Ok(composed)
+}
+
+/// Token accounts required to compose a multi-hop flash-loan arbitrage
+/// transaction. `intermediate_atas[i]` holds the output mint of `hop[i]` for
+/// `0 <= i < hops.len() - 1`; the final hop writes directly into `user_loan_ata`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiHopFlashArbAccounts {
+    pub user: Pubkey,
+    pub user_loan_ata: Pubkey,
+    pub intermediate_atas: Vec<Pubkey>,
+}
+
+/// Compose an `N >= 2` hop flash-loan arbitrage transaction:
+/// `[tip transfer] -> borrow -> swap_0 -> ... -> swap_{n-1} -> repay`.
+#[allow(clippy::too_many_arguments)]
+pub fn compose_multi_hop_flash_arb(
+    flash: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    plan: &MultiHopArbPlan,
+    accounts: &MultiHopFlashArbAccounts,
+    constraints: &TxConstraints,
+    priority_fee_lamports: u64,
+    tip: Option<TipTransfer>,
+    min_amounts_out: &[u64],
+    options: ComposeOptions,
+) -> ArbResult<ComposedFlashArb> {
+    let hop_count = plan.route.hops.len();
+    if hop_count < 2 || plan.legs.len() != hop_count {
+        return Err(ArbError::Routing(format!(
+            "multi-hop plan length mismatch: {} hops vs {} legs",
+            hop_count,
+            plan.legs.len()
+        )));
+    }
+    if min_amounts_out.len() != hop_count {
+        return Err(ArbError::Routing(format!(
+            "min_amounts_out len {} != hop_count {hop_count}",
+            min_amounts_out.len()
+        )));
+    }
+    if accounts.intermediate_atas.len() != hop_count - 1 {
+        return Err(ArbError::Routing(format!(
+            "intermediate_atas len {} != expected {}",
+            accounts.intermediate_atas.len(),
+            hop_count - 1
+        )));
+    }
+    if priority_fee_lamports > constraints.max_priority_fee_lamports {
+        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
+            requested: priority_fee_lamports,
+            cap: constraints.max_priority_fee_lamports,
+        }));
+    }
+    if let Some(t) = &tip {
+        if t.lamports > constraints.max_tip_lamports {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                format!(
+                    "tip {} exceeds cap {}",
+                    t.lamports, constraints.max_tip_lamports
+                ),
+            )));
+        }
+        if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
+            return Err(ArbError::Protocol(format!(
+                "tip {} lamports is below the Jito-enforced minimum bundle tip {MIN_BUNDLE_TIP_LAMPORTS}",
+                t.lamports
+            )));
+        }
+    }
+    let closing_min_out = min_amounts_out[hop_count - 1];
+    if closing_min_out < plan.total_repayment {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(format!(
+                "closing-leg min out {closing_min_out} does not cover total repayment {}",
+                plan.total_repayment
+            )),
+        ));
+    }
+
+    let mut instructions = Vec::with_capacity(hop_count + 3);
+    if let Some(t) = &tip {
+        instructions.push(system_instruction::transfer(
+            &accounts.user,
+            &t.tip_account,
+            t.lamports,
+        ));
+    }
+    let borrow_index = u8::try_from(instructions.len())
+        .map_err(|_| ArbError::Transaction(TransactionError::TooManyAccounts { max: 256 }))?;
+    let (borrow_ix, repay_ix) = flash.build_flash_instructions(
+        &plan.route.flash_reserve,
+        view,
+        &plan.flash_terms,
+        &accounts.user,
+        &accounts.user_loan_ata,
+        &accounts.user_loan_ata,
+        borrow_index,
+    )?;
+    instructions.push(borrow_ix);
+
+    for idx in 0..hop_count {
+        let token_in = if idx == 0 {
+            accounts.user_loan_ata
+        } else {
+            accounts.intermediate_atas[idx - 1]
+        };
+        let token_out = if idx + 1 == hop_count {
+            accounts.user_loan_ata
+        } else {
+            accounts.intermediate_atas[idx]
+        };
+        let mut swap_ix = dex.build_swap_instruction(
+            &plan.route.hops[idx].pool,
+            view,
+            &plan.legs[idx],
+            min_amounts_out[idx],
+            &accounts.user,
+            &token_in,
+            &token_out,
+        )?;
+        if idx + 1 == hop_count {
+            if let Some(dont_front) = options.dont_front_account {
+                if !swap_ix.accounts.iter().any(|m| m.pubkey == dont_front) {
+                    swap_ix
+                        .accounts
+                        .push(solana_instruction::AccountMeta::new_readonly(
+                            dont_front, false,
+                        ));
+                }
+            }
+        }
+        instructions.push(swap_ix);
+    }
+    instructions.push(repay_ix);
+
+    let network_fee_lamports = estimate_signature_fee(
+        &accounts.user,
+        &instructions,
+        options.lamports_per_signature,
+        options.max_lamports_per_signature,
+    )?;
+
+    let composed = ComposedFlashArb {
+        instructions,
+        borrow_index,
+        priority_fee_lamports,
+        tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
+        network_fee_lamports,
+    };
+
+    if composed.total_cost_lamports()? != plan.cost_lamports {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(format!(
+                "composed cost {} lamports does not match plan cost {}",
+                composed.total_cost_lamports()?,
+                plan.cost_lamports
             )),
         ));
     }
@@ -1467,5 +1745,127 @@ mod tests {
         )
         .unwrap();
         assert!(policy.validate(&sealed_prog, &unallowlisted_prog).is_err());
+    }
+
+    #[test]
+    fn v1_wire_roundtrips_deserializes_and_verifies_ed25519_signatures() {
+        let keypair = KeypairV1::new_from_array([11u8; 32]);
+        let payer = Pubkey::new_from_array(keypair.pubkey().to_bytes());
+        let dest = Pubkey::new_unique();
+        let ixs = vec![system_instruction::transfer(&payer, &dest, 2_500)];
+        let sealed = seal_message_v1(&payer, &ixs, &budget(), blockhash(), &constraints()).unwrap();
+        let wire = sealed.sign(&keypair).unwrap();
+
+        let decoded = SealedV1::from_wire(&wire).expect("valid v1 wire");
+        decoded
+            .verify_signatures()
+            .expect("valid ed25519 signature");
+        assert_eq!(decoded.to_wire(), wire, "lossless v1 wire roundtrip");
+        assert_eq!(decoded.message.config.priority_fee, Some(10_000));
+
+        // Tampering with signature must fail verify_signatures.
+        let mut bad_sig_wire = wire.clone();
+        let last = bad_sig_wire.len() - 1;
+        bad_sig_wire[last] ^= 0xff;
+        let bad_sig = SealedV1::from_wire(&bad_sig_wire).expect("parses");
+        assert!(bad_sig.verify_signatures().is_err());
+
+        // Wrong version prefix must fail deserialization.
+        let mut bad_prefix = wire.clone();
+        bad_prefix[0] = 0x80;
+        assert!(SealedV1::from_wire(&bad_prefix).is_err());
+    }
+
+    #[test]
+    fn v0_with_alt_handles_over_64_accounts_and_seal_auto_selects_format() {
+        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
+        use solana_sdk::signature::{Keypair, Signer};
+
+        let keypair = Keypair::new();
+        let payer = keypair.pubkey();
+        let program = Pubkey::new_unique();
+        let extra_keys: Vec<Pubkey> = (0..70).map(|_| Pubkey::new_unique()).collect();
+        let metas: Vec<AccountMeta> = extra_keys
+            .iter()
+            .map(|k| AccountMeta::new_readonly(*k, false))
+            .collect();
+        let big_ix = Instruction::new_with_bytes(program, &[1, 2, 3], metas);
+
+        let v0_budget = V0Budget {
+            compute_unit_limit: 250_000,
+            compute_unit_price_micro_lamports: 4_000, // ceil(250k * 4000 / 1e6) = 1000 lamports
+        };
+        assert_eq!(v0_budget.priority_fee_lamports(), 1_000);
+
+        let alt = AddressLookupTableAccount {
+            key: Pubkey::new_unique(),
+            addresses: extra_keys.clone(),
+        };
+
+        // Without ALT, >64 accounts fails V1.
+        let err = seal_auto(
+            &payer,
+            std::slice::from_ref(&big_ix),
+            &[],
+            &budget(),
+            &v0_budget,
+            blockhash(),
+            &constraints(),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("64 accounts"), "{err}");
+
+        // With ALT, seal_auto falls back to V0 and compresses <= 1232 bytes.
+        let sealed_tx = seal_auto(
+            &payer,
+            std::slice::from_ref(&big_ix),
+            std::slice::from_ref(&alt),
+            &budget(),
+            &v0_budget,
+            blockhash(),
+            &constraints(),
+            true,
+        )
+        .expect("v0 fallback with ALT");
+        assert_eq!(sealed_tx.format(), TransactionFormat::V0);
+        assert!(sealed_tx.size_bytes() <= TX_LEGACY_V0_MAX_SIZE);
+        if let SealedTx::V0(s) = sealed_tx {
+            let wire = s.sign(&keypair).expect("sign v0");
+            assert!(wire.len() <= TX_LEGACY_V0_MAX_SIZE);
+            let deser = SealedV0::from_wire(&wire).expect("roundtrip v0");
+            assert_eq!(deser.message.address_table_lookups().unwrap().len(), 1);
+        } else {
+            panic!("expected V0");
+        }
+
+        // Small tx with V1 supported selects V1.
+        let small_ix = system_instruction::transfer(&payer, &extra_keys[0], 1_000);
+        let small_auto = seal_auto(
+            &payer,
+            &[small_ix],
+            &[alt],
+            &budget(),
+            &v0_budget,
+            blockhash(),
+            &constraints(),
+            true,
+        )
+        .expect("v1 preferred when <= 64 accounts");
+        assert_eq!(small_auto.format(), TransactionFormat::V1);
+    }
+
+    #[test]
+    fn legacy_enforces_1232_byte_cap() {
+        let payer = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let big_data = vec![9u8; 1_300];
+        let ix = Instruction::new_with_bytes(program, &big_data, vec![]);
+        let v0_budget = V0Budget {
+            compute_unit_limit: 200_000,
+            compute_unit_price_micro_lamports: 1_000,
+        };
+        let err = seal_message_legacy(&payer, &[ix], &v0_budget, blockhash(), 100_000).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
     }
 }

@@ -86,6 +86,8 @@ pub struct CycleReport {
     pub candidates_evaluated: usize,
     pub candidates_infeasible: usize,
     pub optimization_elapsed_ns: u64,
+    pub compose_simulate_elapsed_ns: u64,
+    pub sign_send_elapsed_ns: u64,
     pub expected_p_land_bps: u16,
     pub measured_cu_limit: u32,
     pub oracle_quote: Option<OracleQuote>,
@@ -634,6 +636,7 @@ impl Engine {
             None
         };
 
+        let compose_sim_started = std::time::Instant::now();
         let composed = compose_flash_arb_with_options(
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -708,6 +711,9 @@ impl Engine {
             }
         }
 
+        let compose_simulate_elapsed_ns =
+            u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let sign_send_started = std::time::Instant::now();
         let outcome = self.executor.execute(
             &plan,
             &view,
@@ -718,6 +724,8 @@ impl Engine {
             block_height,
             &execution_risk,
         )?;
+        let sign_send_elapsed_ns =
+            u64::try_from(sign_send_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         if matches!(
             &outcome,
@@ -753,6 +761,8 @@ impl Engine {
             candidates_evaluated: report.evaluated,
             candidates_infeasible: report.infeasible,
             optimization_elapsed_ns: report.elapsed_ns,
+            compose_simulate_elapsed_ns,
+            sign_send_elapsed_ns,
             expected_p_land_bps,
             measured_cu_limit: budget.compute_unit_limit,
             oracle_quote,

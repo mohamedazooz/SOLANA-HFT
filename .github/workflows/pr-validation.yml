@@ -1,0 +1,60 @@
+name: Pull Request Validation
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-build:
+    name: Hygiene, Secret-File Guard, Formatting, Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Reject .env, keypairs, and untracked sensitive artifacts
+        run: |
+          if git ls-files | grep -Ev '^\.env\.example$' | grep -E '(^\.env($|\.)|secrets/|keypair\.json$|data/.*\.json$|logs/)'; then
+            echo "ERROR: Sensitive or runtime artifact tracked in git!"
+            exit 1
+          fi
+          git diff --check origin/${{ github.base_ref }}...HEAD
+      - name: Check required documentation consistency
+        run: |
+          for doc in \
+            docs/DLMM_ARBITRAGE_AUDIT.md \
+            docs/DLMM_QUOTE_ENGINE.md \
+            docs/BIN_ARRAY_AND_BITMAP.md \
+            docs/DYNAMIC_FEES.md \
+            docs/FLASH_LOAN_EXECUTION.md \
+            docs/JITO_EXECUTION.md \
+            docs/SOLANA_TRANSACTION_V1.md \
+            docs/ARBITRAGE_ECONOMICS.md \
+            docs/WEBSOCKET_SNAPSHOT_ARCHITECTURE.md \
+            docs/TESTING_AND_VALIDATION.md \
+            docs/GITHUB_ACTIONS.md \
+            ROADMAP.md; do
+            test -s "$doc" || { echo "Missing or empty required doc: $doc"; exit 1; }
+          done
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Formatting Check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Workspace Tests
+        run: cargo test --workspace --all-features --locked
+      - name: Build Workspace
+        run: cargo build --workspace --all-features --locked

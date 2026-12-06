@@ -66,6 +66,14 @@ impl AccountStore {
         self.mark_uncertain(reason.into());
     }
 
+    /// Advance the observed head slot monotonically on WebSocket slot ticks.
+    pub fn observe_slot(&self, slot: u64) {
+        let mut head = self.head_slot.write().expect("head slot lock");
+        if slot > *head {
+            *head = slot;
+        }
+    }
+
     /// Atomically replaces the canonical state with a fresh HTTP recovery
     /// snapshot. Uncertainty is cleared only after the replacement is complete.
     pub fn replace_all(&self, updates: Vec<AccountUpdate>) -> ArbResult<()> {
@@ -98,8 +106,12 @@ impl AccountStore {
         if replacement.is_empty() {
             return Err(ArbError::State(StateError::Uncertain));
         }
-        *self.snapshots.write().expect("store lock") = replacement;
-        *self.head_slot.write().expect("head slot lock") = head;
+        let mut store_guard = self.snapshots.write().expect("store lock");
+        let mut head_guard = self.head_slot.write().expect("head slot lock");
+        *store_guard = replacement;
+        *head_guard = head;
+        drop(head_guard);
+        drop(store_guard);
         *self.uncertain_reason.lock().expect("uncertainty lock") = None;
         self.uncertain.store(false, Ordering::SeqCst);
         Ok(())
@@ -132,28 +144,31 @@ impl AccountStore {
         }
         let key = update.pubkey;
         let new_snapshot = update.clone().into_snapshot();
-        let fork_info: Option<(u64, u64)> = {
-            let mut store = self.snapshots.write().expect("store lock");
-            match store.get(&key) {
-                Some(existing) if update.slot < existing.slot.0 => {
-                    if update.received_at_ns <= existing.received_at_ns {
-                        return Ok(());
-                    }
-                    Some((existing.slot.0, update.slot))
-                }
-                Some(existing)
-                    if update.slot == existing.slot.0
-                        && (update.received_at_ns, update.write_version)
-                            <= (existing.received_at_ns, existing.write_version.0) =>
-                {
+        let mut store = self.snapshots.write().expect("store lock");
+        let fork_info: Option<(u64, u64)> = match store.get(&key) {
+            Some(existing) if update.slot < existing.slot.0 => {
+                if update.received_at_ns <= existing.received_at_ns {
                     return Ok(());
                 }
-                _ => {
-                    store.insert(key, new_snapshot);
-                    None
+                Some((existing.slot.0, update.slot))
+            }
+            Some(existing)
+                if update.slot == existing.slot.0
+                    && (update.received_at_ns, update.write_version)
+                        <= (existing.received_at_ns, existing.write_version.0) =>
+            {
+                return Ok(());
+            }
+            _ => {
+                store.insert(key, new_snapshot);
+                let mut head = self.head_slot.write().expect("head slot lock");
+                if update.slot > *head {
+                    *head = update.slot;
                 }
+                None
             }
         };
+        drop(store);
         if let Some((from, to)) = fork_info {
             self.mark_uncertain(format!("fork: {key} regressed from slot {from} to {to}"));
             return Err(ArbError::State(StateError::ForkDetected {
@@ -161,10 +176,6 @@ impl AccountStore {
                 from,
                 to,
             }));
-        }
-        let mut head = self.head_slot.write().expect("head slot lock");
-        if update.slot > *head {
-            *head = update.slot;
         }
         Ok(())
     }
@@ -419,5 +430,16 @@ mod tests {
         let snap = store.get(&a).unwrap();
         assert_eq!(snap.slot, Slot(20));
         assert_eq!(snap.write_version.0, 5);
+    }
+
+    #[test]
+    fn observe_slot_advances_head_slot_monotonically() {
+        let store = AccountStore::new();
+        store.observe_slot(100);
+        assert_eq!(store.head_slot(), 100);
+        store.observe_slot(95);
+        assert_eq!(store.head_slot(), 100);
+        store.observe_slot(105);
+        assert_eq!(store.head_slot(), 105);
     }
 }

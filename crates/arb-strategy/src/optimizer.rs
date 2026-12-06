@@ -77,6 +77,11 @@ pub struct SizingReport {
     /// Linearized price-equalization estimate probed as a warm-start
     /// candidate (exact-integer Q64.64 computation; advisory only).
     pub analytic_estimate: Option<u64>,
+    /// Smallest evaluated feasible loan amount with `net_profit_raw > 0`.
+    pub min_profitable_input: Option<u64>,
+    /// Largest safe evaluated loan amount (bounded by `max_loan_amount` and
+    /// depth cap when narrower).
+    pub max_safe_input: u64,
     /// End-to-end optimizer wall time, including depth hints and exact quotes.
     pub elapsed_ns: u64,
 }
@@ -228,10 +233,15 @@ where
     let mut evaluated = 0usize;
     let mut budget = max_candidates;
 
+    let mut min_profitable_input: Option<u64> = None;
+    let mut max_safe_input: u64 = 0;
+
     let probe = |amount: u64,
                  memo: &mut HashMap<u64, Option<ArbPlan>>,
                  best_amount: &mut Option<u64>,
                  best_score: &mut Option<(i128, i128)>,
+                 min_profitable_input: &mut Option<u64>,
+                 max_safe_input: &mut u64,
                  infeasible: &mut usize,
                  evaluated: &mut usize,
                  budget: &mut usize|
@@ -246,6 +256,11 @@ where
         match evaluate_loop(loop_def, flash_source, dex, view, amount, costs) {
             Ok(plan) => {
                 *evaluated += 1;
+                *max_safe_input = (*max_safe_input).max(amount);
+                if plan.net_profit_raw > 0 {
+                    *min_profitable_input =
+                        Some(min_profitable_input.map_or(amount, |m| m.min(amount)));
+                }
                 let candidate_score = score(&plan);
                 memo.insert(amount, Some(plan));
                 if is_better_score(candidate_score, *best_score) {
@@ -267,6 +282,8 @@ where
             &mut memo,
             &mut best_amount,
             &mut best_score,
+            &mut min_profitable_input,
+            &mut max_safe_input,
             &mut infeasible,
             &mut evaluated,
             &mut budget,
@@ -296,6 +313,8 @@ where
                     &mut memo,
                     &mut best_amount,
                     &mut best_score,
+                    &mut min_profitable_input,
+                    &mut max_safe_input,
                     &mut infeasible,
                     &mut evaluated,
                     &mut budget,
@@ -330,6 +349,8 @@ where
         total_candidates,
         depth_capped_max,
         analytic_estimate: hint.and_then(|h| h.analytic_estimate),
+        min_profitable_input,
+        max_safe_input: max_safe_input.min(head_hi),
         elapsed_ns: u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
     })
 }
@@ -471,10 +492,9 @@ fn build_segment_analytic_candidates(
     {
         return Vec::new();
     }
-    let Some((fee_num, fee_den)) = flash_source.flash_fee_fraction(&loop_def.flash_reserve, view)
-    else {
-        return Vec::new();
-    };
+    let (fee_num, fee_den) = flash_source
+        .flash_fee_fraction(&loop_def.flash_reserve, view)
+        .unwrap_or((0, 1));
     let Some(flash_fee) = Fraction::new(u128::from(fee_num), u128::from(fee_den)) else {
         return Vec::new();
     };
@@ -768,8 +788,9 @@ fn closed_form_single_bin_estimate(
     if bin_out == 0 {
         return None;
     }
-    let (flash_fee_num, flash_fee_den) =
-        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view)?;
+    let (flash_fee_num, flash_fee_den) = flash_source
+        .flash_fee_fraction(&loop_def.flash_reserve, view)
+        .unwrap_or((0, 1));
     let flash_fee = Fraction::new(u128::from(flash_fee_num), u128::from(flash_fee_den))?;
 
     let model = SingleBinModel {
@@ -839,7 +860,7 @@ fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64
 /// Global candidate set: endpoints, a geometric doubling ladder from `lo`,
 /// then a linear grid filling the remaining budget. Sorted, deduplicated,
 /// and never exceeding the evaluation budget (endpoints always kept).
-fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
+pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     if lo == hi {
         return vec![lo];
     }

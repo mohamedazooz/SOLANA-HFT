@@ -500,6 +500,7 @@ fn run_worker(
                                 }
                             }
                             Some(FeedCommand::SubscribeLogs(programs, ack)) => {
+                                let mut failed = Vec::new();
                                 for program in programs {
                                     if log_programs.contains(&program) {
                                         continue;
@@ -512,18 +513,27 @@ fn run_worker(
                                     )
                                     .await
                                     {
-                                        // Telemetry failures never tear down the feed.
+                                        // Telemetry failures never tear down the feed,
+                                        // but leave failed programs unsubscribed so retries work.
                                         tracing::warn!(
                                             provider = %provider_name,
                                             program = %program,
                                             error = %err,
                                             "logsSubscribe failed; continuing without program log telemetry"
                                         );
+                                        failed.push(program);
                                         continue;
                                     }
                                     log_programs.insert(program);
                                 }
-                                let _ = ack.send(Ok(()));
+                                if failed.is_empty() {
+                                    let _ = ack.send(Ok(()));
+                                } else {
+                                    let _ = ack.send(Err(format!(
+                                        "logsSubscribe failed for {} program(s)",
+                                        failed.len()
+                                    )));
+                                }
                             }
                         }
                     }

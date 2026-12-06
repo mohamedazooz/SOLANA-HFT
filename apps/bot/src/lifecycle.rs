@@ -237,6 +237,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                     }
                 }
                 FeedEvent::Slot { slot } => {
+                    bot.store.observe_slot(slot);
                     debug!(slot, "WebSocket slot heartbeat");
                 }
                 FeedEvent::ProgramLogs {

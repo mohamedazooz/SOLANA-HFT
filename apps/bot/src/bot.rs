@@ -67,6 +67,8 @@ pub(crate) struct Bot {
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
     pub(crate) discovery_cache: HashMap<(Pubkey, Pubkey, Pubkey), Vec<Pubkey>>,
     pub(crate) eval_parallelism: usize,
+    pub(crate) pending_exposures: HashMap<String, (Pubkey, Pubkey, u64)>,
+    pub(crate) consecutive_reconcile_divergences: u32,
 }
 
 impl Bot {

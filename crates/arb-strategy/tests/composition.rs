@@ -1163,3 +1163,44 @@ fn search_flash_fee_fraction_never_rejects_exact_profitable_loop() {
         );
     }
 }
+
+#[test]
+fn evaluate_loop_and_risk_gate_reject_identical_pools_and_sum_duplicate_ledger_fees() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let mut bad_loop = loop_of(&f);
+    bad_loop.pool_b = bad_loop.pool_a;
+    let err =
+        evaluate_loop(&bad_loop, &f.flash, &f.dex, &f.view, 1_000, &zero_costs()).unwrap_err();
+    assert!(err.to_string().contains("identical"), "{err}");
+
+    let mut plan = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        1_000_000,
+        &zero_costs(),
+    )
+    .expect("valid plan");
+    // Add two PriorityFeeLamports entries whose sum exceeds cap even though each is below cap.
+    plan.fee_ledger.add(
+        arb_types::FeeComponent::PriorityFeeLamports,
+        600_000,
+        Pubkey::default(),
+    );
+    plan.fee_ledger.add(
+        arb_types::FeeComponent::PriorityFeeLamports,
+        600_000,
+        Pubkey::default(),
+    );
+    let risk = RiskConfig {
+        max_priority_fee_lamports: 1_000_000,
+        min_net_profit_raw: 1,
+        ..Default::default()
+    };
+    let ks = KillSwitch::new();
+    let err = RiskGate::new(&risk, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .unwrap_err();
+    assert!(err.to_string().contains("priority fee"), "{err}");
+}

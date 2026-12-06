@@ -1,0 +1,35 @@
+name: Arbitrage Economics
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arbitrage-economics-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  economics:
+    name: Multi-Pool Graph, Sizing Optimizer, Flash Loan & Net Profit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+      - name: Run Kamino flash-loan fee & instruction tests
+        run: cargo test --locked -p arb-kamino-klend
+      - name: Run strategy graph, sizing, economics & risk gate tests
+        run: cargo test --locked -p arb-strategy
+      - name: Run realized PnL double-entry & reconciliation tests
+        run: cargo test --locked -p bot realized_pnl_ledger
+      - name: Run transaction fee & reconciliation tests
+        run: cargo test --locked -p bot transaction_reconciliation

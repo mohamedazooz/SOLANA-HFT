@@ -1393,3 +1393,317 @@ fn adapter_quote_matches_independent_sdk_math_with_fees_across_bins() {
     assert_eq!(quote.consumed_input, amount_in);
     assert!(rate0 > rate1, "variable rate rises with bin drift");
 }
+
+#[test]
+fn anchor_discriminators_are_enforced_on_lb_pair_bin_array_bitmap_and_oracle() {
+    let f = build_fixture(false);
+    // 1. Corrupt LbPair discriminator
+    let mut bad_pool = f.view.get(&f.pool).unwrap().data.to_vec();
+    bad_pool[0] ^= 0xff;
+    let err = f
+        .adapter
+        .decode_lb_pair(&snap(&f.pool, &f.adapter.program_id(), bad_pool))
+        .unwrap_err();
+    assert!(err.to_string().contains("discriminator"), "{err}");
+
+    // 2. Corrupt BinArray discriminator
+    let mut bad_ba = f.view.get(&f.bin_array_key).unwrap().data.to_vec();
+    bad_ba[0] ^= 0xff;
+    let err = f
+        .adapter
+        .decode_bin_array(&snap(&f.bin_array_key, &f.adapter.program_id(), bad_ba))
+        .unwrap_err();
+    assert!(err.to_string().contains("discriminator"), "{err}");
+
+    // 3. Corrupt BinArrayBitmapExtension discriminator
+    let ext_key = commons::derive_bin_array_bitmap_extension(f.pool).0;
+    let mut bad_ext = BIN_ARRAY_BITMAP_EXTENSION_DISC.to_vec();
+    bad_ext[0] ^= 0xff;
+    bad_ext.extend_from_slice(&vec![
+        0u8;
+        std::mem::size_of::<
+            commons::dlmm::accounts::BinArrayBitmapExtension,
+        >()
+    ]);
+    let err = f
+        .adapter
+        .decode_bitmap_extension(&snap(&ext_key, &f.adapter.program_id(), bad_ext))
+        .unwrap_err();
+    assert!(err.to_string().contains("discriminator"), "{err}");
+
+    // 4. Corrupt Oracle discriminator inside view
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+    let mut bad_oracle = ORACLE_DISC.to_vec();
+    bad_oracle[0] ^= 0xff;
+    bad_oracle.extend_from_slice(&[0u8; 128]);
+    let bad_view = view_with_replacement(
+        &f,
+        snap(&lb_pair.oracle, &f.adapter.program_id(), bad_oracle),
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &bad_view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("discriminator"), "{err}");
+}
+
+#[test]
+fn reserve_account_owner_and_mint_are_validated() {
+    let f = build_fixture(false);
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+    let wrong_mint = Pubkey::new_unique();
+    let bad_reserve = snap(
+        &lb_pair.reserve_x,
+        &SPL_TOKEN_ID,
+        classic_token_account_bytes(&lb_pair.reserve_x, &wrong_mint, 10_000_000_000),
+    );
+    let bad_view = view_with_replacement(&f, bad_reserve);
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &bad_view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("mint mismatch"), "{err}");
+}
+
+#[test]
+fn token_2022_unsupported_extensions_and_malformed_tlv_are_rejected() {
+    let f = build_fixture(false);
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+
+    // NonTransferable Token-2022 mint must be rejected.
+    let mut nt_mint = classic_mint_bytes(1_000_000_000, 6);
+    nt_mint.extend_from_slice(&[0u8; 83]);
+    nt_mint.push(spl_token_2022::extension::AccountType::Mint as u8);
+    let ext_type = spl_token_2022::extension::ExtensionType::NonTransferable as u16;
+    nt_mint.extend_from_slice(&ext_type.to_le_bytes());
+    nt_mint.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut lb_pair_mod = lb_pair;
+    lb_pair_mod.token_mint_x_program_flag = 1;
+    let mut lb_data = LB_PAIR_DISC.to_vec();
+    lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair_mod));
+    let mut snaps: Vec<AccountSnapshot> = f
+        .view
+        .keys()
+        .map(|k| f.view.get(k).unwrap().clone())
+        .collect();
+    for s in &mut snaps {
+        if s.pubkey == f.pool {
+            s.data = Arc::from(lb_data.clone());
+        } else if s.pubkey == lb_pair.token_x_mint {
+            s.owner = spl_token_2022::ID;
+            s.data = Arc::from(nt_mint.clone());
+        } else if s.pubkey == lb_pair.reserve_x {
+            s.owner = spl_token_2022::ID;
+        }
+    }
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &view_from(snaps), 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported Token-2022 extension"),
+        "{err}"
+    );
+}
+
+#[test]
+fn token_2022_swap2_instruction_builds_with_memo_program() {
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+    lb_pair.token_mint_x_program_flag = 1;
+
+    let mut lb_data = LB_PAIR_DISC.to_vec();
+    lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+    let bin_array_key = commons::derive_bin_array_pda(pool, 0).0;
+    let view = view_from(vec![
+        snap(&pool, &adapter.program_id(), lb_data),
+        snap(
+            &mint_x,
+            &spl_token_2022::ID,
+            token_2022_mint_bytes_with_transfer_fee(1_000_000_000, 9, 100, u64::MAX),
+        ),
+        snap(
+            &mint_y,
+            &spl_token::ID,
+            classic_mint_bytes(1_000_000_000, 9),
+        ),
+        snap(
+            &lb_pair.reserve_x,
+            &spl_token_2022::ID,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &spl_token::ID,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(
+            &bin_array_key,
+            &adapter.program_id(),
+            bin_array_bytes(&pool, 0, 0, 10_000_000, Q64_64_ONE),
+        ),
+    ]);
+
+    let quote = adapter
+        .quote_exact_in(&pool, &view, 1_000, SwapForY::X_TO_Y)
+        .expect("token-2022 quote");
+    let ix = adapter
+        .build_swap_instruction(
+            &pool,
+            &view,
+            &quote,
+            quote.amount_out,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+        )
+        .expect("swap2 instruction");
+    let memo = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+    assert!(
+        ix.accounts.iter().any(|m| m.pubkey == memo),
+        "Swap2 must include SPL Memo program"
+    );
+}
+
+#[test]
+fn discovery_requests_missing_bitmap_extension_when_active_id_overflows_base_bitmap() {
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.active_id = 70 * 512;
+    lb_pair.bin_step = 10;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    lb_pair.reserve_x = Pubkey::new_unique();
+    lb_pair.reserve_y = Pubkey::new_unique();
+    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.base_key = Pubkey::new_unique();
+
+    let mut lb_data = LB_PAIR_DISC.to_vec();
+    lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+    let bootstrap = view_from(vec![snap(&pool, &adapter.program_id(), lb_data)]);
+
+    let ext_key = commons::derive_bin_array_bitmap_extension(pool).0;
+    let keys = adapter
+        .discover_account_keys(&pool, &bootstrap, SwapForY::Y_TO_X)
+        .expect("discovery should request bitmap extension instead of failing");
+    assert!(keys.required.contains(&ext_key));
+
+    // Quoting without bitmap extension in view must fail with MissingAccount(ext_key).
+    let full_minus_ext = view_from(vec![
+        bootstrap.get(&pool).unwrap().clone(),
+        snap(&mint_x, &SPL_TOKEN_ID, classic_mint_bytes(1_000_000, 6)),
+        snap(&mint_y, &SPL_TOKEN_ID, classic_mint_bytes(1_000_000, 6)),
+        snap(
+            &lb_pair.reserve_x,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, 1_000_000),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, 1_000_000),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+    ]);
+    let err = adapter
+        .quote_exact_in(&pool, &full_minus_ext, 1_000, SwapForY::Y_TO_X)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&ext_key.to_string()),
+        "expected MissingAccount for {ext_key}, got: {err}"
+    );
+}
+
+#[test]
+fn dynamic_fees_cover_power_factor_decay_window_and_collect_only_y() {
+    use commons::LbPairExtension;
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 1_000_000, 1_000_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.parameters.base_factor = 100;
+            lb_pair.parameters.base_fee_power_factor = 1;
+            lb_pair.parameters.filter_period = 10;
+            lb_pair.parameters.decay_period = 100;
+            lb_pair.parameters.reduction_factor = 5_000;
+            lb_pair.parameters.variable_fee_control = 10_000;
+            lb_pair.parameters.max_volatility_accumulator = 100_000;
+            lb_pair.v_parameters.volatility_accumulator = 20_000;
+            lb_pair.v_parameters.volatility_reference = 20_000;
+            lb_pair.v_parameters.last_update_timestamp = 1_699_999_980; // 20s ago: between filter & decay
+            lb_pair.parameters.collect_fee_mode = 1; // OnlyY
+        },
+        None,
+        None,
+    );
+    let lb = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+    // Base fee = 100 * 10 * 10 * 10^1 = 100_000
+    assert_eq!(lb.get_base_fee().unwrap(), 100_000);
+
+    // X -> Y with OnlyY mode: fee_mint must be Y (output mint)
+    let q_x_to_y = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 10_000, SwapForY::X_TO_Y)
+        .expect("OnlyY X->Y");
+    assert_eq!(q_x_to_y.fee_mint, lb.token_y_mint);
+    assert!(q_x_to_y.fee > 0);
+    assert!(q_x_to_y.execution_price_x64.is_some());
+    assert!(q_x_to_y.price_impact_bps.is_some());
+
+    // Y -> X with OnlyY mode: fee_mint must still be Y (input mint)
+    let q_y_to_x = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 10_000, SwapForY::Y_TO_X)
+        .expect("OnlyY Y->X");
+    assert_eq!(q_y_to_x.fee_mint, lb.token_y_mint);
+    assert!(q_y_to_x.fee > 0);
+}
+
+#[test]
+fn empty_bin_array_gap_is_traversed_by_depth_boundaries() {
+    // Active id is 0 (array 0), while liquidity resides in array 2 (bin 140).
+    let f = custom_fixture(
+        0,
+        &[(0, vec![]), (2, vec![(140, 5_000, 0, Q64_64_ONE)])],
+        |_| {},
+        None,
+        None,
+    );
+    let boundaries = f
+        .adapter
+        .depth_boundaries(&f.pool, &f.view, SwapForY::Y_TO_X)
+        .expect("boundaries skip empty gap to array 2");
+    assert_eq!(boundaries.len(), 1);
+    assert_eq!(boundaries[0].segment_output, 5_000);
+}

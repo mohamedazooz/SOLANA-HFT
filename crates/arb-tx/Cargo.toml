@@ -27,6 +27,7 @@ solana-address = { version = "2" }
 # system libssl.
 solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 base64 = { workspace = true }
+bincode = "1.3"
 
 [dev-dependencies]
 arb-meteora-dlmm = { workspace = true }

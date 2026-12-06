@@ -662,3 +662,219 @@ fn sealed_v1_envelope_signs_and_serializes_base64() {
         .expect("valid base64");
     assert_eq!(decoded_unsigned.len(), sealed.size_bytes);
 }
+
+#[test]
+fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
+    use arb_strategy::{evaluate_multi_hop_route, LegDirection, MultiHopRoute, RouteHop};
+    use arb_tx::{compose_multi_hop_flash_arb, ComposeOptions, MultiHopFlashArbAccounts, SealedV1};
+    use arb_types::SwapForY;
+
+    let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
+    let flash = KaminoKlendAdapter::mainnet(0);
+    let mint_a = Pubkey::new_unique();
+    let mint_b = Pubkey::new_unique();
+    let mint_c = Pubkey::new_unique();
+    let reserve_key = Pubkey::new_unique();
+    let pool_ab = Pubkey::new_unique();
+    let pool_bc = Pubkey::new_unique();
+    let pool_ca = Pubkey::new_unique();
+
+    let fix_ab = build_pool_fixture(&pool_ab, &mint_a, &mint_b, Q64_64_ONE);
+    let fix_bc = build_pool_fixture(&pool_bc, &mint_b, &mint_c, Q64_64_ONE);
+    let fix_ca = build_pool_fixture(&pool_ca, &mint_c, &mint_a, 1u128 << 65); // 2.0 A per C!
+
+    let mut reserve: klend_interface::state::Reserve = zeroed();
+    reserve.version = 1;
+    reserve.lending_market = Pubkey::new_unique();
+    reserve.liquidity.mint_pubkey = mint_a;
+    reserve.liquidity.mint_decimals = 6;
+    reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
+    reserve.liquidity.token_program = spl_token::ID;
+    reserve.config.status = 0;
+    reserve.config.fees.flash_loan_fee_sf = 0;
+    let mut reserve_data = klend_interface::state::Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
+    reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
+
+    let mut entries = std::collections::HashMap::new();
+    for (p, fix) in [(pool_ab, &fix_ab), (pool_bc, &fix_bc), (pool_ca, &fix_ca)] {
+        entries.insert(p, snap(&p, &dex.program_id(), fix.lb_pair_data.clone()));
+        entries.insert(
+            fix.reserve_x,
+            snap(
+                &fix.reserve_x,
+                &spl_token::ID,
+                token_account_bytes(&fix.reserve_x, &mint_a, 10_000_000_000),
+            ),
+        );
+        entries.insert(
+            fix.reserve_y,
+            snap(
+                &fix.reserve_y,
+                &spl_token::ID,
+                token_account_bytes(&fix.reserve_y, &mint_b, 10_000_000_000),
+            ),
+        );
+        entries.insert(
+            fix.oracle,
+            snap(&fix.oracle, &dex.program_id(), oracle_bytes()),
+        );
+        entries.insert(
+            fix.bin_array,
+            snap(
+                &fix.bin_array,
+                &dex.program_id(),
+                fix.bin_array_data.clone(),
+            ),
+        );
+    }
+    // Fix exact mints inside reserve_x / reserve_y per pool so reserve validation matches.
+    entries.insert(
+        fix_ab.reserve_x,
+        snap(
+            &fix_ab.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(&fix_ab.reserve_x, &mint_a, 10_000_000_000),
+        ),
+    );
+    entries.insert(
+        fix_ab.reserve_y,
+        snap(
+            &fix_ab.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(&fix_ab.reserve_y, &mint_b, 10_000_000_000),
+        ),
+    );
+    entries.insert(
+        fix_bc.reserve_x,
+        snap(
+            &fix_bc.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(&fix_bc.reserve_x, &mint_b, 10_000_000_000),
+        ),
+    );
+    entries.insert(
+        fix_bc.reserve_y,
+        snap(
+            &fix_bc.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(&fix_bc.reserve_y, &mint_c, 10_000_000_000),
+        ),
+    );
+    entries.insert(
+        fix_ca.reserve_x,
+        snap(
+            &fix_ca.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(&fix_ca.reserve_x, &mint_c, 10_000_000_000),
+        ),
+    );
+    entries.insert(
+        fix_ca.reserve_y,
+        snap(
+            &fix_ca.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(&fix_ca.reserve_y, &mint_a, 10_000_000_000),
+        ),
+    );
+    for m in [mint_a, mint_b, mint_c] {
+        entries.insert(m, snap(&m, &spl_token::ID, classic_mint_bytes()));
+    }
+    entries.insert(
+        reserve_key,
+        snap(&reserve_key, &flash.program_id(), reserve_data),
+    );
+    entries.insert(
+        reserve.lending_market,
+        snap(&reserve.lending_market, &flash.program_id(), vec![0u8; 64]),
+    );
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(SLOT),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        },
+        entries,
+    );
+
+    let route = MultiHopRoute {
+        flash_reserve: reserve_key,
+        loan_mint: mint_a,
+        hops: vec![
+            RouteHop {
+                pool: pool_ab,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: mint_a,
+                    output_mint: mint_b,
+                },
+            },
+            RouteHop {
+                pool: pool_bc,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: mint_b,
+                    output_mint: mint_c,
+                },
+            },
+            RouteHop {
+                pool: pool_ca,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: mint_c,
+                    output_mint: mint_a,
+                },
+            },
+        ],
+    };
+    let costs = ExternalCosts {
+        network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        priority_fee_lamports: 0,
+        tip_lamports: 0,
+        raw_per_lamport: Some((1, 1)),
+    };
+    let plan = evaluate_multi_hop_route(&route, &flash, &dex, &view, 1_000_000, &costs)
+        .expect("3-hop eval");
+    assert_eq!(plan.legs[2].amount_out, 2_000_000);
+    assert_eq!(plan.gross_profit_raw, 1_000_000);
+
+    let keypair = KeypairV1::new_from_array([7u8; 32]);
+    let user: Pubkey = keypair.pubkey().to_bytes().into();
+    let accts = MultiHopFlashArbAccounts {
+        user,
+        user_loan_ata: Pubkey::new_unique(),
+        intermediate_atas: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+    };
+    let min_outs = [
+        plan.legs[0].amount_out,
+        plan.legs[1].amount_out,
+        plan.total_repayment,
+    ];
+    let composed = compose_multi_hop_flash_arb(
+        &flash,
+        &dex,
+        &view,
+        &plan,
+        &accts,
+        &constraints(),
+        0,
+        None,
+        &min_outs,
+        ComposeOptions::default(),
+    )
+    .expect("compose 3-hop");
+    assert_eq!(composed.instructions.len(), 5, "borrow + 3 swaps + repay");
+    assert_eq!(composed.borrow_index, 0);
+
+    let sealed = seal_message_v1(
+        &user,
+        &composed.instructions,
+        &budget(),
+        Hash::new_unique(),
+        &constraints(),
+    )
+    .expect("seal 3-hop v1");
+    let wire = sealed.sign(&keypair).expect("sign 3-hop v1");
+    let deser = SealedV1::from_wire(&wire).expect("deserialize 3-hop v1");
+    deser.verify_signatures().expect("verify 3-hop v1");
+    assert_eq!(deser.to_wire(), wire);
+}

@@ -98,6 +98,28 @@ impl IngestionPipeline {
         }
     }
 
+    /// Publish one update after checking `dedup`, incrementing
+    /// `duplicates_dropped` when suppressed.
+    pub fn publish_deduped(
+        &self,
+        update: AccountUpdate,
+        dedup: &mut DedupTracker,
+    ) -> ArbResult<bool> {
+        if !dedup.accept(&update) {
+            self.duplicates_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok(false);
+        }
+        self.publish(update)?;
+        Ok(true)
+    }
+
+    /// Record a duplicate dropped externally (e.g., byte-identical same-slot).
+    pub fn record_duplicate_dropped(&self) {
+        self.duplicates_dropped
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Drain all currently buffered updates into a vector (non-blocking).
     pub fn drain(&self) -> Vec<AccountUpdate> {
         let mut out = Vec::new();
@@ -283,5 +305,16 @@ mod tests {
         assert_eq!(snap.slot, Slot(9));
         assert_eq!(snap.write_version, WriteVersion(3));
         assert_eq!(snap.provider, ProviderId::new("replay"));
+    }
+
+    #[test]
+    fn publish_deduped_increments_duplicates_dropped_counter() {
+        let pipeline = IngestionPipeline::new(8);
+        let mut dedup = DedupTracker::new();
+        let u = update(Pubkey::new_unique(), 10, 1);
+        assert!(pipeline.publish_deduped(u.clone(), &mut dedup).unwrap());
+        assert!(!pipeline.publish_deduped(u, &mut dedup).unwrap());
+        assert_eq!(pipeline.duplicates_dropped(), 1);
+        assert_eq!(pipeline.drain().len(), 1);
     }
 }

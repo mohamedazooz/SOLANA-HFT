@@ -579,6 +579,8 @@ pub(crate) fn bootstrap(
         audit,
         discovery_cache: std::collections::HashMap::new(),
         eval_parallelism: config.strategy.eval_parallelism,
+        pending_exposures: std::collections::HashMap::new(),
+        consecutive_reconcile_divergences: 0,
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };

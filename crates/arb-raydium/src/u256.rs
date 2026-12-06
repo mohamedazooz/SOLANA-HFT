@@ -75,6 +75,17 @@ impl U256 {
         Some(U256 { lo, hi })
     }
 
+    pub fn checked_mul_u64(self, other: u64) -> Option<U256> {
+        let rhs = u128::from(other);
+        let (carry, lo) = umul_wide(self.lo, rhs);
+        let (overflow, hi_low) = umul_wide(self.hi, rhs);
+        if overflow != 0 {
+            return None;
+        }
+        let hi = hi_low.checked_add(carry)?;
+        Some(U256 { lo, hi })
+    }
+
     pub fn checked_shl(self, shift: u32) -> Option<U256> {
         if shift >= 256 {
             return None;

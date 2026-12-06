@@ -380,6 +380,20 @@ impl Bot {
                             },
                         ),
                     );
+                    Metrics::observe(
+                        &self.metrics.compose_simulate_latency,
+                        std::time::Duration::from_nanos(report.compose_simulate_elapsed_ns),
+                    );
+                    if matches!(
+                        &report.outcome,
+                        arb_executor::ExecutionOutcome::Submitted { .. }
+                            | arb_executor::ExecutionOutcome::BundleSubmitted { .. }
+                    ) {
+                        Metrics::observe(
+                            &self.metrics.sign_send_latency,
+                            std::time::Duration::from_nanos(report.sign_send_elapsed_ns),
+                        );
+                    }
                     self.queue_pending(&report)?;
                 }
                 Ok(None) => {
@@ -417,7 +431,23 @@ impl Bot {
                     reconciliation_started.elapsed(),
                 );
                 match reconciliation_result {
-                    Ok(_) => {}
+                    Ok(true) => {
+                        self.consecutive_reconcile_divergences = 0;
+                    }
+                    Ok(false) => {
+                        self.consecutive_reconcile_divergences =
+                            self.consecutive_reconcile_divergences.saturating_add(1);
+                        if self.consecutive_reconcile_divergences >= 3 {
+                            crate::util::engage_kill_switch(
+                                &self.kill_switch,
+                                &self.audit,
+                                "repeated finalized state reconciliation divergence",
+                            );
+                            return Err(ArbError::Risk(arb_errors::RiskRejection::Reconciliation(
+                                "3 consecutive finalized reconciliation divergences".into(),
+                            )));
+                        }
+                    }
                     Err(err) => {
                         if is_fatal_state_error(&err) {
                             crate::util::engage_kill_switch(
