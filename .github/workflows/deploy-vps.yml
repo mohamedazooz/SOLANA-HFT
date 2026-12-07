@@ -66,9 +66,18 @@ jobs:
             exit 0
           fi
           chmod +x dist/bot
+          umask 077
           mkdir -p ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
-          chmod 600 ~/.ssh/id_deploy
+          key_file=~/.ssh/id_deploy
+          printf '%s' "$VPS_SSH_KEY" | tr -d '\r' > "$key_file"
+          if ! grep -q '^-----BEGIN .* PRIVATE KEY-----' "$key_file"; then
+            printf '%s' "$VPS_SSH_KEY" | tr -d '\r' | sed 's/\\n/\n/g' > "$key_file"
+          fi
+          chmod 600 "$key_file"
+          ssh-keygen -y -f "$key_file" >/dev/null 2>&1 || {
+            echo "::error::VPS_SSH_KEY is not a valid OpenSSH private key (check repo Secrets: multiline PEM, no extra quotes)."
+            exit 1
+          }
           ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \
             "mkdir -p $VPS_APP_DIR/bin $VPS_APP_DIR/logs $VPS_APP_DIR/data && cd $VPS_APP_DIR && git pull --ff-only origin main"
           scp -i ~/.ssh/id_deploy -P "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new dist/bot "$VPS_USER@$VPS_HOST:$VPS_APP_DIR/bin/bot.new"
