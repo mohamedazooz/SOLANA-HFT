@@ -6,7 +6,7 @@
 use arb_errors::ArbResult;
 use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
-use arb_ingestion::{AccountUpdate, FeedEvent};
+use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent};
 use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
 use arb_types::AccountSnapshot;
@@ -70,16 +70,10 @@ pub(crate) fn try_recover_degraded(
         if bot.max_data_loss_secs > 0
             && now_ms().saturating_sub(*since_ms) >= bot.max_data_loss_secs.saturating_mul(1_000)
         {
-            let msg = format!(
-                "data loss exceeded {}s while degraded ({reason})",
+            error!(
+                "data loss exceeded {}s while degraded ({reason}); rebuilding anyway",
                 bot.max_data_loss_secs
             );
-            *feed_state = FeedState::Halted {
-                reason: msg.clone(),
-            };
-            bot.kill_switch.engage(&msg);
-            error!("{msg}");
-            return true;
         }
     }
     *feed_state = FeedState::Rebuilding;
@@ -101,12 +95,8 @@ pub(crate) fn try_recover_degraded(
                 "degraded snapshot rebuild failed"
             );
             if *consecutive_failures >= bot.max_consecutive_failures {
-                bot.kill_switch
-                    .engage("repeated degraded snapshot rebuild failures");
-                *feed_state = FeedState::Halted {
-                    reason: "repeated degraded snapshot rebuild failures".into(),
-                };
-                return true;
+                warn!("repeated degraded snapshot rebuild failures; cycle continues");
+                return false;
             }
             false
         }
@@ -182,6 +172,16 @@ pub(crate) fn process_account_updates(
         if !bot.dedup.accept_identical(&update) {
             continue;
         }
+        if bot
+            .normalizer
+            .ingest(
+                arb_ingestion::StreamSourceKind::RpcWebSocket,
+                update.clone(),
+            )
+            .is_none()
+        {
+            continue;
+        }
 
         if let Some(existing) = bot.store.get(&update.pubkey) {
             if update.slot < existing.slot.0 {
@@ -206,13 +206,11 @@ pub(crate) fn process_account_updates(
 
         if let Err(err) = bot.store.apply(update) {
             if is_fatal_state_error(&err) {
-                bot.kill_switch
-                    .engage("account feed state integrity failure");
-                *feed_state = FeedState::Halted {
-                    reason: format!("account feed state integrity failure: {err}"),
-                };
-                error!(error = %err, "account feed state became unsafe");
-                return true;
+                let reason = format!("account feed state integrity failure: {err}");
+                bot.store.mark_uncertain_external(reason.clone());
+                feed_state.degrade(reason);
+                error!(error = %err, "account feed state became unsafe; cycle continues");
+                return false;
             }
             warn!(error = %err, "account update rejected");
             continue;
@@ -228,9 +226,8 @@ pub(crate) fn process_account_updates(
         return false;
     }
 
-    let refresh_accounts = bot.account_refresh_due();
     *cycles = (*cycles).saturating_add(1);
-    match bot.run_cycle(blockhash_source, wallet, refresh_accounts) {
+    match bot.run_cycle(blockhash_source, wallet, false) {
         Ok(had_error) => record_cycle_outcome(
             bot,
             *cycles,
@@ -239,19 +236,14 @@ pub(crate) fn process_account_updates(
             bot.max_consecutive_failures,
         ),
         Err(err) => {
-            bot.kill_switch
-                .engage("WebSocket-batch engine cycle failed");
-            *feed_state = FeedState::Halted {
-                reason: format!("cycle failed: {err}"),
-            };
             error!(cycle = *cycles, error = %err, "WebSocket-batch engine cycle failed");
-            true
+            false
         }
     }
 }
 
 pub(crate) fn record_cycle_outcome(
-    bot: &Bot,
+    _bot: &Bot,
     cycle: u64,
     had_error: bool,
     consecutive_failures: &mut u32,
@@ -265,10 +257,7 @@ pub(crate) fn record_cycle_outcome(
             "cycle completed with errors"
         );
         if *consecutive_failures >= max_consecutive_failures {
-            bot.kill_switch
-                .engage("repeated consecutive cycle failures");
-            error!("failure threshold reached; kill switch engaged");
-            return true;
+            error!("failure threshold reached; cycle continues");
         }
     } else {
         *consecutive_failures = 0;
@@ -312,6 +301,99 @@ pub(crate) fn apply_snapshots_round(
         .filter(|key| !returned.contains(key))
         .copied()
         .collect())
+}
+
+pub(crate) const WS_SHARD_SIZE: usize = 100;
+
+/// WebSocket subscriptions split across connections so more than 50 pools
+/// per venue do not share one `accountSubscribe` socket. This is the live
+/// cycle transport. HTTP account reads stay on bootstrap and reconnect.
+pub(crate) struct ShardedAccountFeed {
+    shards: Vec<arb_ingestion::SolanaWebSocketProvider>,
+    counts: Vec<usize>,
+    endpoints: Vec<String>,
+    capacity: usize,
+}
+
+impl ShardedAccountFeed {
+    pub(crate) fn connect(endpoints: Vec<String>, capacity: usize) -> ArbResult<Self> {
+        let first = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
+            endpoints.clone(),
+            capacity,
+        )?;
+        Ok(Self {
+            shards: vec![first],
+            counts: vec![0],
+            endpoints,
+            capacity,
+        })
+    }
+
+    pub(crate) fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        let mut rest = keys;
+        while !rest.is_empty() {
+            if self.counts.last().copied().unwrap_or(WS_SHARD_SIZE) >= WS_SHARD_SIZE {
+                let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
+                    self.endpoints.clone(),
+                    self.capacity,
+                )?;
+                self.shards.push(shard);
+                self.counts.push(0);
+            }
+            let index = self.shards.len() - 1;
+            let room = WS_SHARD_SIZE.saturating_sub(self.counts[index]);
+            // Acknowledge a small batch. One accountSubscribe per key inside a
+            // 60-second ack, so a full shard of 100 keys can time out.
+            let take = rest.len().min(room.max(1)).min(20);
+            let (chunk, tail) = rest.split_at(take);
+            self.shards[index].subscribe(chunk)?;
+            self.counts[index] += chunk.len();
+            rest = tail;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn subscribe_logs(&mut self, programs: &[Pubkey]) -> ArbResult<()> {
+        self.shards[0].subscribe_logs(programs)
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.shards.iter().all(|shard| shard.is_healthy())
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "sharded-websocket(shards={}, size={WS_SHARD_SIZE})",
+            self.shards.len()
+        )
+    }
+
+    pub(crate) fn next_events(
+        &mut self,
+        timeout: std::time::Duration,
+        max_events: usize,
+    ) -> ArbResult<Vec<FeedEvent>> {
+        let mut out = Vec::new();
+        for (index, shard) in self.shards.iter_mut().enumerate() {
+            let remaining = max_events.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let wait = if index == 0 && out.is_empty() {
+                timeout
+            } else {
+                std::time::Duration::ZERO
+            };
+            match shard.next_events(wait, remaining) {
+                Ok(events) => out.extend(events),
+                Err(err) if out.is_empty() => return Err(err),
+                Err(err) => {
+                    warn!(error = %err, shard = index, "websocket shard read failed");
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

@@ -330,6 +330,35 @@ fn compounding_b_to_a_fee_on_input_matches_hand_computation() {
 }
 
 #[test]
+fn compounding_fee_bps_does_not_change_trader_amount_out() {
+    // Official DAMM v2: compounding_fee_bps splits the LP fee between reserves
+    // and claimable balance. It is not deducted from the swapper again.
+    let (adapter, f, view) = fixture(2);
+    let baseline = adapter
+        .quote_exact_in(&f.pool, &view, TRADE_AMOUNT, SwapForY(true))
+        .expect("baseline quote");
+
+    let mut bytes = f.bytes.clone();
+    // `off::COMPOUNDING_FEE_BPS` in the pool layout.
+    bytes[54..56].copy_from_slice(&5_000u16.to_le_bytes());
+    let pool = f.pool;
+    let view = view_from(vec![
+        snap(&pool, &DAMM_V2_PROGRAM_ID, bytes),
+        snap(&f.mint_a, &spl_token::ID, classic_mint_bytes()),
+        snap(&f.mint_b, &spl_token::ID, classic_mint_bytes()),
+        snap(&f.vault_a, &spl_token::ID, vec![0u8; 165]),
+        snap(&f.vault_b, &spl_token::ID, vec![0u8; 165]),
+    ]);
+    let quoted = adapter
+        .quote_exact_in(&pool, &view, TRADE_AMOUNT, SwapForY(true))
+        .expect("compounding share does not reject the quote");
+    assert_eq!(quoted.amount_out, baseline.amount_out);
+    assert_eq!(quoted.fee, baseline.fee);
+    assert_eq!(quoted.protocol_fee, baseline.protocol_fee);
+    assert_eq!(quoted.amount_out, 90_909 - 37);
+}
+
+#[test]
 fn only_b_fee_on_input_matches_hand_computation() {
     let (adapter, f, view) = fixture(1);
 

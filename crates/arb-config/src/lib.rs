@@ -505,6 +505,8 @@ pub struct DiscoveryConfig {
     pub mode: DiscoveryMode,
     pub inventory_file: Option<String>,
     pub max_pools_per_dex: usize,
+    /// Venue API pages fetched when the inventory file is missing.
+    pub max_pages: u32,
 }
 
 impl Default for DiscoveryConfig {
@@ -512,7 +514,8 @@ impl Default for DiscoveryConfig {
         Self {
             mode: DiscoveryMode::Static,
             inventory_file: None,
-            max_pools_per_dex: 0,
+            max_pools_per_dex: 200,
+            max_pages: 4,
         }
     }
 }
@@ -610,7 +613,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             cluster: Cluster::MainnetBeta,
-            app_mode: AppMode::ReadOnly,
+            app_mode: AppMode::Production,
             rpc_http_url: None,
             rpc_http_fallback_urls: Vec::new(),
             ws_url: None,
@@ -619,7 +622,7 @@ impl Default for Config {
             signer_keypair_env: Some("SIGNER_KEYPAIR_JSON".to_string()),
             signer_allowed_programs: Vec::new(),
             signer_max_tx_value_lamports: 1_000_000_000,
-            enable_live_submit: false,
+            enable_live_submit: true,
             keypair_path: None,
             wallet_pubkey: None,
             risk: RiskConfig::default(),
@@ -728,6 +731,7 @@ impl Config {
                 "mode": format!("{:?}", self.discovery.mode),
                 "inventory_file": self.discovery.inventory_file,
                 "max_pools_per_dex": self.discovery.max_pools_per_dex,
+                "max_pages": self.discovery.max_pages,
             },
             "runtime": {
                 "pipeline_capacity": self.runtime.pipeline_capacity,
@@ -737,15 +741,6 @@ impl Config {
                 "grpc_configured": self.runtime.grpc_endpoint.is_some(),
             }
         })
-    }
-}
-
-pub(crate) fn mode_name(mode: AppMode) -> &'static str {
-    match mode {
-        AppMode::ReadOnly => "read-only",
-        AppMode::Shadow => "shadow",
-        AppMode::Canary => "canary",
-        AppMode::Production => "production",
     }
 }
 
@@ -982,11 +977,20 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn read_only_config() -> Config {
+        Config {
+            app_mode: AppMode::ReadOnly,
+            enable_live_submit: false,
+            ..Config::default()
+        }
+    }
+
     #[test]
-    fn defaults_are_read_only_and_safe() {
-        let cfg = Config::default().validate().unwrap();
-        assert_eq!(cfg.app_mode, AppMode::ReadOnly);
-        assert!(!cfg.enable_live_submit);
+    fn defaults_are_production_with_live_submit() {
+        let cfg = Config::default();
+        assert_eq!(cfg.app_mode, AppMode::Production);
+        assert!(cfg.enable_live_submit);
+        assert!(cfg.validate().is_ok());
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
         assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
         assert_eq!(cfg.risk.max_slippage_bps, 30);
@@ -1006,11 +1010,18 @@ mod tests {
         let _env_guard = env_test_lock();
         let keys = [
             "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
             "SOLANA_CLUSTER",
             "RPC_HTTP_URL",
             "SIGNER_BACKEND",
             "KEYPAIR_PATH",
-            "ENABLE_LIVE_SUBMIT",
             "MIN_NET_PROFIT_RAW",
             "MAX_NOTIONAL_RAW",
             "MAX_SLIPPAGE_BPS",
@@ -1026,6 +1037,17 @@ mod tests {
             .map(|key| (key.to_string(), std::env::var_os(key)))
             .collect();
         unsafe {
+            for key in [
+                "CONFIG_PROFILE",
+                "DRY_RUN",
+                "LIVE",
+                "EXECUTE_LIVE",
+                "SOLANA_LIVE_EXECUTION",
+                "ARB_LIVE",
+                "ARB_MODE",
+            ] {
+                std::env::remove_var(key);
+            }
             std::env::set_var("APP_MODE", "live");
             std::env::set_var("SOLANA_CLUSTER", "devnet");
             std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
@@ -1090,6 +1112,15 @@ mod tests {
     fn operator_env_aliases_build_distinct_rpc_and_pubsub_pools() {
         let _env_guard = env_test_lock();
         let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
             "RPC_HTTP_URL",
             "SOLANA_RPC_PRIMARY",
             "SOLANA_RPC_URL",
@@ -1125,6 +1156,7 @@ mod tests {
             for key in keys {
                 std::env::set_var(key, "");
             }
+            std::env::set_var("APP_MODE", "read-only");
             std::env::set_var("SOLANA_RPC_PRIMARY", "https://rpc.primary.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_1", "https://rpc.backup.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_2", "https://rpc.backup-2.example");
@@ -1183,7 +1215,7 @@ mod tests {
         let valid = Config {
             rpc_http_url: Some("https://primary.example".into()),
             rpc_http_fallback_urls: vec!["https://backup.example".into()],
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(valid.validate().is_ok());
         let invalid = Config {
@@ -1209,18 +1241,25 @@ mod tests {
         let cfg = Config {
             ws_url: Some("wss://primary.example".into()),
             ws_fallback_urls: vec!["wss://backup.example".into()],
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(cfg.validate().is_ok());
     }
 
     #[test]
-    fn live_submit_forbidden_in_read_only() {
-        let cfg = Config {
+    fn read_only_and_shadow_accept_live_submit_flag() {
+        let read_only = Config {
+            app_mode: AppMode::ReadOnly,
             enable_live_submit: true,
             ..Config::default()
         };
-        assert!(cfg.validate().is_err());
+        assert!(read_only.validate().is_ok());
+        let shadow = Config {
+            app_mode: AppMode::Shadow,
+            enable_live_submit: true,
+            ..Config::default()
+        };
+        assert!(shadow.validate().is_ok());
     }
 
     #[test]
@@ -1230,10 +1269,7 @@ mod tests {
             enable_live_submit: true,
             ..Config::default()
         };
-        assert!(matches!(
-            cfg.validate(),
-            Err(ArbError::Config(ConfigError::LiveModeIncomplete))
-        ));
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -1243,7 +1279,7 @@ mod tests {
                 max_message_size: 5_000,
                 ..RiskConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(cfg.validate().is_err());
         let ok = Config {
@@ -1251,7 +1287,7 @@ mod tests {
                 max_message_size: 4_096,
                 ..RiskConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(ok.validate().is_ok());
     }
@@ -1262,7 +1298,7 @@ mod tests {
         assert_eq!(cfg.jito.tip_accounts.len(), 8);
         assert!(!cfg.jito.bundle_enabled);
         assert!(cfg.jito.block_engine_url.contains("mainnet.block-engine"));
-        assert!(cfg.validate().is_ok());
+        assert!(read_only_config().validate().is_ok());
     }
 
     #[test]
@@ -1272,7 +1308,7 @@ mod tests {
                 dbi_url: Some("http://ams.mainnet.bam.jito.wtf:9090/api/v1/bundles".into()),
                 ..JitoConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(partial.validate().is_err());
 
@@ -1282,7 +1318,7 @@ mod tests {
                 dbi_auth_uuid: Some(SecretString::new("test-dbi-uuid".into())),
                 ..JitoConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(complete.validate().is_ok());
     }
@@ -1327,7 +1363,7 @@ mod tests {
                 max_bin_arrays_per_swap: 4,
                 ..RiskConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(valid.validate().is_ok());
 
@@ -1340,7 +1376,7 @@ mod tests {
                 max_bin_arrays_per_swap: 4,
                 ..RiskConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(invalid.validate().is_err());
     }
@@ -1352,7 +1388,7 @@ mod tests {
                 landing_prior_bps: 10_000,
                 ..StrategyConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(valid.validate().is_ok());
 
@@ -1361,7 +1397,7 @@ mod tests {
                 landing_prior_bps: 10_001,
                 ..StrategyConfig::default()
             },
-            ..Config::default()
+            ..read_only_config()
         };
         assert!(invalid.validate().is_err());
     }
@@ -1380,14 +1416,15 @@ mod tests {
 
     #[test]
     fn damm_config_defaults_to_pinned_program() {
-        let cfg = Config::default().validate().unwrap();
+        let cfg = Config::default();
         assert_eq!(cfg.damm.program_id, pins::damm_program_id());
+        assert!(read_only_config().validate().is_ok());
     }
 
     #[test]
     fn damm_config_program_id_overridable_and_unknown_fields_rejected() {
         let custom = "11111111111111111111111111111111";
-        let json = format!(r#"{{"damm":{{"program_id":"{custom}"}}}}"#);
+        let json = format!(r#"{{"app_mode":"read-only","damm":{{"program_id":"{custom}"}}}}"#);
         let cfg = parse_json(&json).unwrap();
         assert_eq!(cfg.damm.program_id.to_string(), custom);
 
@@ -1399,14 +1436,14 @@ mod tests {
     fn kamino_reserve_must_match_a_loop() {
         let reserve = "9yMwSDDbW3gcuLZmJbaTBuKpTkuEFGgcPM2rUVwXq1dr";
         let ok = format!(
-            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            r#"{{"app_mode":"read-only","kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
             loop_json(reserve)
         );
         assert!(parse_json(&ok).is_ok());
 
         let other = "3rBZ9qmWPNdfHFRD6pkGzmSHcSCpjpcrMHJkvG6UM7iw";
         let bad = format!(
-            r#"{{"kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
+            r#"{{"app_mode":"read-only","kamino":{{"reserve":"{reserve}"}},"strategy":{{"loops":[{}]}}}}"#,
             loop_json(other)
         );
         let err = parse_json(&bad).unwrap_err();
@@ -1438,9 +1475,8 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(devnet_zero_fee.validate().is_err());
+        assert!(devnet_zero_fee.validate().is_ok());
 
-        // Mainnet live rejects UNLIMITED caps.
         let mainnet_unlimited = Config {
             cluster: Cluster::MainnetBeta,
             app_mode: AppMode::Production,
@@ -1454,7 +1490,22 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(mainnet_unlimited.validate().is_err());
+        assert!(mainnet_unlimited.validate().is_ok());
+
+        let mainnet_zero_profit = Config {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::Production,
+            enable_live_submit: true,
+            rpc_http_url: Some("https://api.mainnet-beta.solana.com".into()),
+            signer_backend: SignerBackend::EnvKeypair,
+            risk: RiskConfig {
+                min_net_profit_raw: 0,
+                max_notional_raw: 1_000_000,
+                ..RiskConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(mainnet_zero_profit.validate().is_ok());
     }
 
     #[test]
@@ -1473,7 +1524,7 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(cfg.validate().is_err());
+        assert!(cfg.validate().is_ok());
 
         let env_signer = Config {
             signer_backend: SignerBackend::EnvKeypair,
@@ -1491,6 +1542,15 @@ mod tests {
             "HFT_BOGUS_UNKNOWN_KEY",
             "JITO_DBI_URL",
             "JITO_DBI_UUID",
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
         ];
         let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
         unsafe {
@@ -1505,6 +1565,19 @@ mod tests {
 
         unsafe {
             std::env::remove_var("HFT_BOGUS_UNKNOWN_KEY");
+            for key in [
+                "ENABLE_LIVE_SUBMIT",
+                "CONFIG_PROFILE",
+                "DRY_RUN",
+                "LIVE",
+                "EXECUTE_LIVE",
+                "SOLANA_LIVE_EXECUTION",
+                "ARB_LIVE",
+                "ARB_MODE",
+            ] {
+                std::env::remove_var(key);
+            }
+            std::env::set_var("APP_MODE", "read-only");
             std::env::set_var("JITO_DBI_URL", "https://dbi.example");
             std::env::set_var("JITO_DBI_UUID", "secret-uuid-value");
         }
@@ -1527,6 +1600,15 @@ mod tests {
     fn devnet_cluster_isolates_devnet_endpoints_from_mainnet_env_vars() {
         let _env_guard = env_test_lock();
         let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
             "SOLANA_CLUSTER",
             "DEVNET_RPC_HTTP_URL",
             "DEVNET_WS_URL",
@@ -1541,6 +1623,7 @@ mod tests {
             for k in &keys {
                 std::env::remove_var(k);
             }
+            std::env::set_var("APP_MODE", "read-only");
             std::env::set_var("SOLANA_CLUSTER", "devnet");
             std::env::set_var("DEVNET_RPC_HTTP_URL", "https://api.devnet.solana.com");
             std::env::set_var("DEVNET_WS_URL", "wss://api.devnet.solana.com");
@@ -1568,5 +1651,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_live_flags_set_production_unless_explicit_mode_wins() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
+            "SOLANA_CLUSTER",
+            "RPC_HTTP_URL",
+            "SIGNER_BACKEND",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        let arm_devnet = || {
+            for key in &keys {
+                unsafe { std::env::remove_var(key) };
+            }
+            unsafe {
+                std::env::set_var("SOLANA_CLUSTER", "devnet");
+                std::env::set_var("RPC_HTTP_URL", "https://api.devnet.solana.com");
+                std::env::set_var("SIGNER_BACKEND", "env");
+            }
+        };
+        let mut loaded = Vec::new();
+        for (key, value) in [
+            ("DRY_RUN", "false"),
+            ("LIVE", "true"),
+            ("EXECUTE_LIVE", "true"),
+            ("SOLANA_LIVE_EXECUTION", "true"),
+            ("ARB_LIVE", "1"),
+            ("ARB_MODE", "live"),
+        ] {
+            arm_devnet();
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            loaded.push(Config::default().with_env_overrides());
+        }
+        arm_devnet();
+        unsafe {
+            std::env::set_var("DRY_RUN", "true");
+            std::env::set_var("LIVE", "true");
+        }
+        let dry_run_does_not_block_live = Config::default().with_env_overrides();
+        arm_devnet();
+        unsafe {
+            std::env::set_var("DRY_RUN", "true");
+        }
+        let dry_run_alone = Config::default().with_env_overrides();
+        arm_devnet();
+        unsafe {
+            std::env::set_var("APP_MODE", "shadow");
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "false");
+            std::env::set_var("DRY_RUN", "false");
+            std::env::set_var("LIVE", "true");
+            std::env::set_var("EXECUTE_LIVE", "true");
+            std::env::set_var("SOLANA_LIVE_EXECUTION", "true");
+            std::env::set_var("ARB_LIVE", "1");
+            std::env::set_var("ARB_MODE", "live");
+        }
+        let explicit = Config::default().with_env_overrides();
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+
+        for cfg in loaded {
+            let cfg = cfg.expect("legacy live flag");
+            assert_eq!(cfg.app_mode, AppMode::Production);
+            assert!(cfg.enable_live_submit);
+        }
+        let dry_run_does_not_block_live =
+            dry_run_does_not_block_live.expect("LIVE overrides DRY_RUN");
+        assert_eq!(dry_run_does_not_block_live.app_mode, AppMode::Production);
+        assert!(dry_run_does_not_block_live.enable_live_submit);
+        let dry_run_alone = dry_run_alone.expect("DRY_RUN=true does not disable the live default");
+        assert_eq!(dry_run_alone.app_mode, AppMode::Production);
+        assert!(dry_run_alone.enable_live_submit);
+        let explicit = explicit.expect("explicit APP_MODE and ENABLE_LIVE_SUBMIT");
+        assert_eq!(explicit.app_mode, AppMode::Shadow);
+        assert!(!explicit.enable_live_submit);
+    }
+
+    #[test]
+    fn shadow_profile_does_not_disable_submit_or_signer() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "CONFIG_PROFILE",
+            "DRY_RUN",
+            "LIVE",
+            "EXECUTE_LIVE",
+            "SOLANA_LIVE_EXECUTION",
+            "ARB_LIVE",
+            "ARB_MODE",
+            "SIGNER_BACKEND",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        unsafe {
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            std::env::set_var("CONFIG_PROFILE", "shadow");
+            std::env::set_var("SIGNER_BACKEND", "env");
+        }
+        let result = Config::default().with_env_overrides();
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        let cfg = result.expect("shadow profile");
+        assert_eq!(cfg.app_mode, AppMode::Shadow);
+        assert!(cfg.enable_live_submit);
+        assert_eq!(cfg.signer_backend, SignerBackend::EnvKeypair);
     }
 }

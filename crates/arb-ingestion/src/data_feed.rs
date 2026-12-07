@@ -219,14 +219,14 @@ impl DataFeedProvider for SolanaWebSocketProvider {
             .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
             .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
 
-        match ack_rx.recv_timeout(Duration::from_secs(60)) {
+        match ack_rx.recv_timeout(Duration::from_secs(180)) {
             Ok(Ok(())) => {
                 self.subscribed.extend(fresh);
                 Ok(())
             }
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
-                "timed out waiting for accountSubscribe acknowledgements (60 seconds)",
+                "timed out waiting for accountSubscribe acknowledgements (180 seconds)",
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(transport_error("WebSocket subscription worker stopped"))

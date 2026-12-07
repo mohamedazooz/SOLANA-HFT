@@ -304,6 +304,92 @@ impl FlashLoanSource for KaminoKlendAdapter {
     }
 }
 
+const WSOL_MINT: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+
+/// Loan-mint raw units per lamport from two Kamino reserve prices.
+///
+/// `market_price_sf` is a scaled fraction in one quote currency on both
+/// reserves, so the scale cancels. `10^loan_decimals / 10^9` converts SOL
+/// units into raw token units per lamport. WSOL is the identity `(1, 1)`.
+/// A zero price or a timestamp older than `max_age_secs` is rejected.
+pub fn raw_units_per_lamport(
+    wsol: &Reserve,
+    loan: &Reserve,
+    now_unix: i64,
+    max_age_secs: u64,
+) -> ArbResult<(u64, u64)> {
+    if loan.liquidity.mint_pubkey == WSOL_MINT {
+        return Ok((1, 1));
+    }
+    fresh_price(wsol, now_unix, max_age_secs)?;
+    fresh_price(loan, now_unix, max_age_secs)?;
+    let sol_px = wsol.market_price();
+    let token_px = loan.market_price();
+    if sol_px == 0 || token_px == 0 {
+        return Err(ArbError::Protocol(
+            "kamino reserve market price is zero".into(),
+        ));
+    }
+    let decimals = loan.mint_decimals();
+    if decimals > 18 {
+        return Err(ArbError::Protocol(format!(
+            "kamino mint decimals {decimals} exceed 18"
+        )));
+    }
+    let ten_decimals = 10u128.pow(u32::try_from(decimals).unwrap_or(18));
+    let num = sol_px
+        .checked_mul(ten_decimals)
+        .ok_or(MathError::MulOverflow)?;
+    let den = token_px
+        .checked_mul(1_000_000_000)
+        .ok_or(MathError::MulOverflow)?;
+    fit_ratio(num, den)
+}
+
+fn fresh_price(reserve: &Reserve, now_unix: i64, max_age_secs: u64) -> ArbResult<()> {
+    let updated = i64::try_from(reserve.liquidity.market_price_last_updated_ts).unwrap_or(0);
+    if updated <= 0 {
+        return Err(ArbError::Protocol(
+            "kamino reserve market price has no timestamp".into(),
+        ));
+    }
+    if max_age_secs > 0 {
+        let age = now_unix.saturating_sub(updated);
+        if age < 0 || u64::try_from(age).unwrap_or(u64::MAX) > max_age_secs {
+            return Err(ArbError::Protocol(format!(
+                "kamino reserve market price is {age}s old"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn fit_ratio(num: u128, den: u128) -> ArbResult<(u64, u64)> {
+    if den == 0 {
+        return Err(ArbError::Math(MathError::DivByZero));
+    }
+    let g = gcd_u128(num, den);
+    let num = num / g;
+    let den = den / g;
+    let num = u64::try_from(num).map_err(|_| MathError::NotU64)?;
+    let den = u64::try_from(den).map_err(|_| MathError::NotU64)?;
+    if num == 0 {
+        return Err(ArbError::Protocol(
+            "kamino price ratio rounded to zero raw units per lamport".into(),
+        ));
+    }
+    Ok((num, den))
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a.max(1)
+}
+
 /// The kLend adapter is not a DEX: swaps are not supported.
 impl DexAdapter for KaminoKlendAdapter {
     fn program_id(&self) -> Pubkey {

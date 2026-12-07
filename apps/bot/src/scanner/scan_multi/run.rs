@@ -27,6 +27,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "WS_URL",
                 &[
                     "WS_FALLBACK_URLS",
+                    "SOLANA_WS_PRIMARY",
+                    "SOLANA_WS_URL",
+                    "HELIUS_WS_URL",
                     "HELIUS_WS_URL_1",
                     "HELIUS_WS_URL_2",
                     "ALCHEMY_WS_URL",
@@ -36,6 +39,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "RPC_HTTP_URL",
                 &[
                     "RPC_HTTP_FALLBACK_URLS",
+                    "SOLANA_RPC_PRIMARY",
+                    "SOLANA_RPC_URL",
+                    "ALCHEMY_RPC_URL",
+                    "HELIUS_RPC_URL",
                     "SOLANA_RPC_FALLBACK_URLS",
                     "ONFINALITY_RPC_URL",
                 ],
@@ -65,18 +72,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let dlmm = MeteoraDlmmAdapter::new(MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID, 4, 16, 0)?;
+    let (bin_take, max_bins, slot_skew) = execution_quote_depth();
+    let dlmm = MeteoraDlmmAdapter::new(
+        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+        bin_take,
+        max_bins,
+        slot_skew,
+    )?;
     let (clmm, cpmm, flash_source) = if cluster == "devnet" {
         (
-            RaydiumClmmAdapter::devnet(0)?,
-            RaydiumCpmmAdapter::devnet(0)?,
-            KaminoKlendAdapter::devnet(0),
+            RaydiumClmmAdapter::devnet(slot_skew)?,
+            RaydiumCpmmAdapter::devnet(slot_skew)?,
+            KaminoKlendAdapter::devnet(slot_skew),
         )
     } else {
         (
-            RaydiumClmmAdapter::mainnet(0)?,
-            RaydiumCpmmAdapter::mainnet(0)?,
-            KaminoKlendAdapter::mainnet(0),
+            RaydiumClmmAdapter::mainnet(slot_skew)?,
+            RaydiumCpmmAdapter::mainnet(slot_skew)?,
+            KaminoKlendAdapter::mainnet(slot_skew),
         )
     };
 
@@ -87,7 +100,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     } else {
         Some(DammV2Adapter::new(
             arb_config::pins::damm_program_id(),
-            0,
+            slot_skew,
             25,
         )?)
     };

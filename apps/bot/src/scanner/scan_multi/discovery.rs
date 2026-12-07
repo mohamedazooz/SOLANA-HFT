@@ -336,12 +336,22 @@ pub(super) fn keep_most_liquid_per_dex(pools: Vec<Pool>, limit: usize) -> (Vec<P
     (kept, dropped)
 }
 
+/// Default pools retained per DEX. Shared with `DISCOVERY_MAX_POOLS_PER_DEX`.
+pub(super) const DEFAULT_POOLS_PER_DEX: usize = 200;
+/// Hard ceiling. Above this, account subscriptions stop being operable.
+pub(super) const MAX_POOLS_PER_DEX: usize = 500;
+
 pub(super) fn monitored_pools_per_dex() -> usize {
-    std::env::var("SCAN_MAX_POOLS_PER_DEX")
+    std::env::var("DISCOVERY_MAX_POOLS_PER_DEX")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(50)
-        .clamp(1, 500)
+        .or_else(|| {
+            std::env::var("SCAN_MAX_POOLS_PER_DEX")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+        })
+        .unwrap_or(DEFAULT_POOLS_PER_DEX)
+        .clamp(1, MAX_POOLS_PER_DEX)
 }
 
 /// Filters the raw inventory down to pools whose normalized mint pair appears in
@@ -404,83 +414,42 @@ pub(super) fn discovery_snapshot(
 
 pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
     let path = std::env::var("SCAN_INVENTORY_FILE")
-        .map_err(|_| "run apps/bot/scripts/scan_multi.ps1 to generate the inventory file")?;
+        .or_else(|_| std::env::var("DISCOVERY_INVENTORY_FILE"))
+        .map_err(|_| "set SCAN_INVENTORY_FILE or DISCOVERY_INVENTORY_FILE")?;
     let raw = std::fs::read_to_string(path)?;
-    let root: Value = serde_json::from_str(&raw)?;
-    let pool_rows = root["pools"]
-        .as_array()
-        .ok_or("inventory file has no pools array")?;
-    let mut pools = Vec::new();
-
-    for row in pool_rows {
-        let (Some(key), Some(mint_x), Some(mint_y)) = (
-            row["key"].as_str(),
-            row["mint_x"].as_str(),
-            row["mint_y"].as_str(),
-        ) else {
-            continue;
-        };
-        let dex_hint = row["dex"].as_str().unwrap_or_default();
-        let dex = if dex_hint == "Meteora-DLMM" {
-            "Meteora-DLMM"
-        } else {
-            let program_id = parse_pubkey(&row["program_id"])?;
-            if program_id == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
-                "Raydium-CLMM"
-            } else if program_id == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
-                "Raydium-CPMM"
-            } else if program_id == DammV2Adapter::DEFAULT_PROGRAM_ID {
-                "DAMM-V2"
-            } else {
-                continue;
-            }
-        };
-        let mint_x = Pubkey::from_str(mint_x)?;
-        let mint_y = Pubkey::from_str(mint_y)?;
-        if mint_x == mint_y {
-            continue;
-        }
-        let rank = row["rank"].as_u64().map(u128::from).unwrap_or(0);
-        pools.push(Pool {
-            key: Pubkey::from_str(key)?,
-            mint_x,
-            mint_y,
-            dex,
+    let (parsed_pools, parsed_reserves) = crate::universe::parse_inventory(&raw)?;
+    let pools = parsed_pools
+        .into_iter()
+        .map(|pool| Pool {
+            key: pool.key,
+            mint_x: pool.mint_x,
+            mint_y: pool.mint_y,
+            dex: intern_inventory_dex(&pool.dex),
             vault_x: Pubkey::default(),
             vault_y: Pubkey::default(),
-            rank,
-        });
-    }
-
-    let reserve_rows = root["reserves"]
-        .as_array()
-        .ok_or("inventory file has no reserves array")?;
-    let mut reserves = Vec::new();
-    for row in reserve_rows {
-        let (Some(key), Some(mint)) = (row["key"].as_str(), row["mint"].as_str()) else {
-            continue;
-        };
-        reserves.push(LoanReserve {
-            key: Pubkey::from_str(key)?,
-            mint: Pubkey::from_str(mint)?,
-        });
-    }
-
-    if pools.is_empty() {
-        return Err("inventory file contained no supported DLMM/DAMM/CLMM/CPMM pools".into());
-    }
-    if reserves.is_empty() {
-        return Err("inventory file contained no Kamino reserve entries".into());
-    }
+            rank: pool.rank,
+        })
+        .collect();
+    let reserves = parsed_reserves
+        .into_iter()
+        .map(|reserve| LoanReserve {
+            key: reserve.key,
+            mint: reserve.mint,
+        })
+        .collect();
     Ok((pools, reserves))
 }
 
-pub(super) fn parse_pubkey(value: &Value) -> Result<Pubkey, Box<dyn Error>> {
-    let raw = value
-        .as_str()
-        .ok_or("missing public key in inventory file")?;
-    Ok(Pubkey::from_str(raw)?)
+fn intern_inventory_dex(dex: &str) -> &'static str {
+    match dex {
+        "Meteora-DLMM" => "Meteora-DLMM",
+        "DAMM-V2" => "DAMM-V2",
+        "Raydium-CLMM" => "Raydium-CLMM",
+        "Raydium-CPMM" => "Raydium-CPMM",
+        _ => "Unknown",
+    }
 }
+
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
     dirty_routes: &mut HashSet<usize>,

@@ -1,6 +1,45 @@
 use super::snapshot::snapshot_batches;
 use super::*;
 
+#[test]
+fn keeps_more_than_fifty_pools_on_every_dex() {
+    let loan = Pubkey::new_from_array([9u8; 32]);
+    let mid = Pubkey::new_from_array([8u8; 32]);
+    let reserves = HashMap::from([(
+        loan,
+        LoanReserve {
+            key: Pubkey::new_from_array([7u8; 32]),
+            mint: loan,
+        },
+    )]);
+    let mut pools = Vec::new();
+    for i in 0..51u8 {
+        let mut key = [1u8; 32];
+        key[0] = i;
+        let mut built = pool(Pubkey::new_from_array(key), loan, mid, "Meteora-DLMM");
+        built.rank = u128::from(i);
+        pools.push(built);
+    }
+    for i in 0..3u8 {
+        let mut key = [2u8; 32];
+        key[0] = i;
+        let mut built = pool(Pubkey::new_from_array(key), loan, mid, "Raydium-CPMM");
+        built.rank = u128::from(100 + i);
+        pools.push(built);
+    }
+    let (kept, _dropped) = select_monitored_pools(pools, &reserves, 200);
+    let dlmm = kept
+        .iter()
+        .filter(|pool| pool.dex == "Meteora-DLMM")
+        .count();
+    let cpmm = kept
+        .iter()
+        .filter(|pool| pool.dex == "Raydium-CPMM")
+        .count();
+    assert_eq!(dlmm, 51);
+    assert_eq!(cpmm, 3);
+}
+
 fn pool(key: Pubkey, mint_x: Pubkey, mint_y: Pubkey, dex: &'static str) -> Pool {
     Pool {
         key,

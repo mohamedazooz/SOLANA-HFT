@@ -3,7 +3,7 @@
 //! durable-ledger recovery, and `Bot` assembly.
 
 use crate::submission_journal::SubmissionJournal;
-use arb_config::{Config, DiscoveryMode, SignerBackend};
+use arb_config::{Config, SignerBackend};
 use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
@@ -13,7 +13,7 @@ use arb_executor::LandingDecision;
 use arb_executor::{
     ExecutionPolicy, Executor, JitoBundleDispatcher, SubmissionIntentSink, Submitter,
 };
-use arb_ingestion::{DedupTracker, IngestionPipeline, SolanaWebSocketProvider};
+use arb_ingestion::{DedupTracker, IngestionPipeline};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
@@ -55,15 +55,35 @@ pub(crate) struct Runtime {
     pub(crate) cycle_limit: Option<u64>,
 }
 
-fn load_discovered_loops(path: &str, max_loops: usize) -> ArbResult<Vec<arb_config::ArbLoopSpec>> {
+fn inventory_has_pools(path: &str) -> ArbResult<bool> {
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("failed to read {path}: {err}"),
+        })
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("inventory is not JSON: {err}"),
+        })
+    })?;
+    Ok(val
+        .get("pools")
+        .and_then(serde_json::Value::as_array)
+        .is_some())
+}
+
+fn load_discovered_loops(
+    path: &str,
+    _max_pools_per_dex: usize,
+) -> ArbResult<Vec<arb_config::ArbLoopSpec>> {
     let raw = std::fs::read_to_string(path)?;
     let val: serde_json::Value = serde_json::from_str(&raw)?;
+    // The scanner already kept the top pools per DEX. A second prefix cut
+    // here would drop later venues, so every scanned route is loaded.
     if let Ok(loops) = serde_json::from_value::<Vec<arb_config::ArbLoopSpec>>(val.clone()) {
-        return Ok(if max_loops > 0 {
-            loops.into_iter().take(max_loops).collect()
-        } else {
-            loops
-        });
+        return Ok(loops);
     }
     if let Some(arr) = val
         .pointer("/strategy/loops")
@@ -73,9 +93,6 @@ fn load_discovered_loops(path: &str, max_loops: usize) -> ArbResult<Vec<arb_conf
         for item in arr {
             let spec: arb_config::ArbLoopSpec = serde_json::from_value(item.clone())?;
             out.push(spec);
-            if max_loops > 0 && out.len() >= max_loops {
-                break;
-            }
         }
         return Ok(out);
     }
@@ -117,9 +134,6 @@ fn load_discovered_loops(path: &str, max_loops: usize) -> ArbResult<Vec<arb_conf
                 pool_a: parse_pk(&route["pool_a"])?,
                 pool_b: parse_pk(&route["pool_b"])?,
             });
-            if max_loops > 0 && out.len() >= max_loops {
-                break;
-            }
         }
         return Ok(out);
     }
@@ -173,17 +187,32 @@ pub(crate) fn bootstrap(
         return Ok(None);
     }
 
-    if config.strategy.loops.is_empty() && config.discovery.mode == DiscoveryMode::Auto {
-        if let Some(inv_path) = config.discovery.inventory_file.clone() {
-            config.strategy.loops =
-                load_discovered_loops(&inv_path, config.discovery.max_pools_per_dex)?;
-            config = config.validate()?;
-            info!(
-                count = config.strategy.loops.len(),
-                source = %inv_path,
-                "auto-discovered arbitrage loops from inventory"
-            );
+    if config.strategy.loops.is_empty() {
+        let inv_path = config
+            .discovery
+            .inventory_file
+            .clone()
+            .or_else(|| std::env::var("SCAN_INVENTORY_FILE").ok())
+            .filter(|path| !path.trim().is_empty())
+            .unwrap_or_else(|| "data/discovery-inventory.json".to_string());
+        if !std::path::Path::new(&inv_path).exists() {
+            info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
+            crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages)?;
         }
+        config.strategy.loops = if inventory_has_pools(&inv_path)? {
+            crate::universe::loops_from_inventory_file(
+                &inv_path,
+                config.discovery.max_pools_per_dex,
+            )?
+        } else {
+            load_discovered_loops(&inv_path, config.discovery.max_pools_per_dex)?
+        };
+        config = config.validate()?;
+        info!(
+            count = config.strategy.loops.len(),
+            source = %inv_path,
+            "built two-leg loops from discovery inventory"
+        );
     }
     let risk = config.risk.clone();
     let strategy = config.strategy.clone();
@@ -274,31 +303,30 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     }
-    let feed = SolanaWebSocketProvider::connect_with_capacity(
-        ws_endpoints,
-        config.runtime.pipeline_capacity,
-    )?;
+    let feed =
+        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?;
 
-    let keypair = if landing == LandingDecision::LiveSubmit {
-        let loaded = match config.signer_backend {
-            SignerBackend::FileKeypair => {
-                let path = config
-                    .keypair_path
-                    .as_deref()
-                    .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
-                load_keypair(path)?
-            }
-            SignerBackend::EnvKeypair => {
-                let var_name = config
-                    .signer_keypair_env
-                    .as_deref()
-                    .unwrap_or("SIGNER_KEYPAIR_JSON");
-                load_keypair_from_env(var_name)?
-            }
-            SignerBackend::Disabled => {
-                return Err(ArbError::Config(ConfigError::LiveModeIncomplete))
-            }
-        };
+    let keypair = match config.signer_backend {
+        SignerBackend::FileKeypair => {
+            let path = config
+                .keypair_path
+                .as_deref()
+                .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
+            Some(load_keypair(path)?)
+        }
+        SignerBackend::EnvKeypair => {
+            let var_name = config
+                .signer_keypair_env
+                .as_deref()
+                .unwrap_or("SIGNER_KEYPAIR_JSON");
+            Some(load_keypair_from_env(var_name)?)
+        }
+        SignerBackend::Disabled => {
+            info!("signer backend disabled; quotes continue and submission waits for a configured signer");
+            None
+        }
+    };
+    if let Some(loaded) = &keypair {
         let keypair_pubkey = Pubkey::new_from_array(loaded.pubkey().to_bytes());
         if let Some(wallet) = config.wallet_pubkey {
             if wallet != keypair_pubkey {
@@ -309,13 +337,7 @@ pub(crate) fn bootstrap(
             }
         }
         info!(wallet = %keypair_pubkey, backend = ?config.signer_backend, "signing material loaded");
-        Some(loaded)
-    } else {
-        if !matches!(config.signer_backend, SignerBackend::Disabled) {
-            warn!("signer backend configured but policy is simulate-only; keys stay unloaded");
-        }
-        None
-    };
+    }
 
     let wallet = keypair
         .as_ref()
@@ -407,9 +429,8 @@ pub(crate) fn bootstrap(
         .map(|adapter| adapter.program_id())
         .collect();
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(dex_router);
-    let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(
-        KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew),
-    );
+    let kamino_adapter = KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew);
+    let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(kamino_adapter.clone());
     let store = Arc::new(AccountStore::new());
     let mut engine_strategy = strategy.clone();
     let engine_tip_accounts = if config.jito.bundle_enabled {
@@ -423,7 +444,7 @@ pub(crate) fn bootstrap(
         config.strategy.landing_min_samples,
         config.strategy.landing_fee_bucket_lamports,
     ));
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         Arc::clone(&dex),
         Arc::clone(&flash),
         Arc::clone(&store),
@@ -474,8 +495,14 @@ pub(crate) fn bootstrap(
             pool_b: spec.pool_b,
         })
         .collect();
+    engine = engine.with_price_oracle(Arc::new(crate::oracle::KaminoSnapshotOracle::new(
+        Arc::clone(&store),
+        kamino_adapter,
+        &loops,
+        strategy.max_price_age_ms,
+    )));
 
-    let mut tracked_keys: Vec<Pubkey> = Vec::new();
+    let mut tracked_keys: Vec<Pubkey> = vec![solana_sdk::sysvar::clock::ID];
     for loop_def in &loops {
         for key in [
             loop_def.flash_reserve,
@@ -539,6 +566,7 @@ pub(crate) fn bootstrap(
         store,
         engine,
         dedup: DedupTracker::new(),
+        normalizer: arb_ingestion::MultiSourceNormalizer::new(),
         pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
         loops,
@@ -572,11 +600,6 @@ pub(crate) fn bootstrap(
             .unwrap_or_else(Instant::now),
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
-        account_refresh_period: match config.strategy.account_refresh_secs {
-            0 => None,
-            secs => Some(Duration::from_secs(secs)),
-        },
-        last_account_refresh: Instant::now(),
         audit,
         discovery_cache: std::collections::HashMap::new(),
         eval_parallelism: config.strategy.eval_parallelism,

@@ -876,3 +876,137 @@ fn extension_walk_upward_resumes_at_upper_boundary() {
         Some(307_200)
     );
 }
+
+fn within_one(actual: u64, expected: u64) -> bool {
+    actual.abs_diff(expected) <= 1
+}
+
+/// One snapshot: the pool tick sits in the extension bitmap (`spacing 10`,
+/// start `-307_800`, the raydium-clmm overflow boundary). The quote is the
+/// same value on a second read of that snapshot, matches `compute_swap_step`
+/// within one raw unit, and is rejected when the extension account is absent.
+#[test]
+fn golden_extension_snapshot_quote_matches_swap_step() {
+    let pool_key = Pubkey::new_from_array([9u8; 32]);
+    let start = -307_800i32;
+    let tick_current = -307_790i32;
+    let mut pool = walk_pool(10);
+    pool.tick_current = tick_current;
+    pool.sqrt_price_x64 = get_sqrt_price_at_tick(tick_current).expect("sqrt");
+    pool.tick_array_bitmap = Bitmap1024::from_limbs([0; 16]);
+    let mut ext = empty_extension();
+    ext.pool_id = pool_key;
+    flip_ext_bit(&mut ext, start, 10);
+
+    let mut arrays = BTreeMap::new();
+    arrays.insert(
+        start,
+        array_with_ticks(start, &pool_key, vec![tick_in_array(start, 1, 1)]),
+    );
+    let limit = get_sqrt_price_at_tick(tick_current - 2).expect("limit");
+    let amount = 1_000_000u64;
+    let fee_rate = 3_000u32;
+
+    let quote = |extension: Option<&ClmmBitmapExtension>| {
+        let mut loader = |array_start: i32| -> ArbResult<ClmmTickArrayState> {
+            arrays
+                .get(&array_start)
+                .cloned()
+                .ok_or_else(|| ArbError::Protocol("missing tick array in fixture".into()))
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: &pool,
+            pool_key: &pool_key,
+            config: ClmmAmmConfig {
+                protocol_fee_rate: 0,
+                trade_fee_rate: fee_rate,
+                fund_fee_rate: 0,
+            },
+            extension,
+            load_tick_array: &mut loader,
+            max_tick_arrays: 4,
+            unix_timestamp: 1_700_000_000,
+            depth_mode: false,
+        };
+        clmm_swap_exact_base_input(&mut ctx, amount, limit, true)
+    };
+
+    let missing = quote(None).expect_err("extension is required");
+    let missing = match missing {
+        ClmmWalkError::Fatal(err) => err,
+        other => panic!("expected a fatal rejection, got {other:?}"),
+    };
+    assert!(
+        missing.to_string().contains("bitmap extension"),
+        "{missing}"
+    );
+
+    let first = quote(Some(&ext)).expect("extension snapshot quotes");
+    let second = quote(Some(&ext)).expect("same snapshot quotes again");
+    assert_eq!(first, second, "same accounts and slot must not drift");
+    assert_eq!(first.tick_array_starts, vec![start]);
+
+    let step = compute_swap_step(
+        pool.sqrt_price_x64,
+        limit,
+        pool.liquidity,
+        amount,
+        fee_rate,
+        true,
+        true,
+    )
+    .expect("official step");
+    assert!(
+        within_one(first.amount_1, step.amount_out),
+        "out {} vs step {}",
+        first.amount_1,
+        step.amount_out
+    );
+    assert!(
+        within_one(first.trade_fee, step.fee_amount),
+        "fee {} vs step {}",
+        first.trade_fee,
+        step.fee_amount
+    );
+}
+
+#[test]
+fn golden_limit_order_tick_is_rejected_on_the_same_snapshot() {
+    let pool = walk_pool(10);
+    let pool_key = Pubkey::new_from_array([9u8; 32]);
+    let mut crossed = tick_in_array(-600, 500_000_000_000_000, 500_000_000_000_000);
+    crossed.orders_amount = 1;
+    let mut arrays: BTreeMap<i32, ClmmTickArrayState> = BTreeMap::new();
+    arrays.insert(0, array_with_ticks(0, &pool_key, vec![]));
+    arrays.insert(-600, array_with_ticks(-600, &pool_key, vec![crossed]));
+    let mut pool = pool;
+    pool.tick_array_bitmap = bmp1024(&[511, 512]);
+    let limit = get_sqrt_price_at_tick(-600).unwrap();
+    let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+        arrays
+            .get(&start)
+            .cloned()
+            .ok_or_else(|| ArbError::Protocol("missing tick array in fixture".into()))
+    };
+    let mut ctx = ClmmSwapContext {
+        pool: &pool,
+        pool_key: &pool_key,
+        config: ClmmAmmConfig {
+            protocol_fee_rate: 0,
+            trade_fee_rate: 120_000,
+            fund_fee_rate: 0,
+        },
+        extension: None,
+        load_tick_array: &mut loader,
+        max_tick_arrays: 8,
+        unix_timestamp: 1_700_000_000,
+        depth_mode: false,
+    };
+    let err = clmm_swap_exact_base_input(&mut ctx, 2_000_000_000_000_000, limit, true)
+        .expect_err("limit orders are unsupported");
+    let err = match err {
+        ClmmWalkError::Fatal(err) => err,
+        other => panic!("expected a fatal rejection, got {other:?}"),
+    };
+    assert!(err.to_string().contains("limit orders"), "{err}");
+}

@@ -26,6 +26,27 @@ pub(super) fn env_urls_or_default(primary: &str, fallbacks: &[&str], default: &s
     urls
 }
 
+/// Quote-depth knobs shared with the bot. Defaults match `Config`: take 6,
+/// max bin arrays 8, slot skew 2. The max is raised to the take so the adapter
+/// constructor accepts the pair.
+pub(super) fn execution_quote_depth() -> (u8, usize, u64) {
+    let take = std::env::var("METEORA_QUOTE_BIN_ARRAYS_TAKE")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(6)
+        .clamp(1, 255) as u8;
+    let max_bins = std::env::var("MAX_BIN_ARRAYS_PER_SWAP")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(usize::from(take));
+    let slot_skew = std::env::var("MAX_SLOT_SKEW")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(2);
+    (take, max_bins, slot_skew)
+}
+
 pub(super) fn env_urls(primary: &str, fallbacks: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
     let mut urls = Vec::new();
     if let Ok(value) = std::env::var(primary) {

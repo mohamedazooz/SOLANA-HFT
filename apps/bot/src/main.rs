@@ -15,6 +15,7 @@ mod cycle;
 mod feed;
 mod lifecycle;
 mod metrics_server;
+mod oracle;
 mod pending;
 mod realized_pnl_ledger;
 mod router;
@@ -23,6 +24,7 @@ mod submission_journal;
 mod telegram;
 mod transaction_reconciliation;
 mod transports;
+mod universe;
 mod util;
 
 use clap::Parser;

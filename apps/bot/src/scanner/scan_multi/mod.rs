@@ -102,7 +102,10 @@ use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     select_monitored_pools,
 };
-use env::{env_urls, env_urls_or_default, latency_percentile_us, load_dotenv, websocket_to_http};
+use env::{
+    env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,
+    websocket_to_http,
+};
 use evaluation::{evaluate_candidate, log_route_event};
 use kamino::select_active_kamino_reserves;
 use pricing::{classify_profit, external_costs, swap_for_input};

@@ -607,6 +607,7 @@ dependencies = [
 name = "arb-tx"
 version = "0.1.0"
 dependencies = [
+ "arb-config",
  "arb-errors",
  "arb-kamino-klend",
  "arb-math",

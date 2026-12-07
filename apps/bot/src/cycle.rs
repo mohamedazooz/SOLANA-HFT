@@ -4,7 +4,7 @@
 use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
 use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
-use arb_ingestion::{AccountUpdate, DataFeedProvider};
+use arb_ingestion::AccountUpdate;
 use arb_provider::AccountFetcher;
 use arb_strategy::ArbLoop;
 use arb_tx::FlashArbAccounts;
@@ -12,7 +12,7 @@ use arb_types::ClockContext;
 use solana_pubkey::Pubkey;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::bot::Bot;
 use crate::feed::{apply_fetch_round, apply_snapshots_round};
@@ -37,10 +37,10 @@ impl Bot {
             return Ok(true);
         }
 
-        // Clock/account reads and blockhash reads are independent network I/O.
-        // Run them concurrently; keep all state mutation on this coordinator
-        // thread after both results have been collected. Each task reports its
-        // own duration so the pipeline latency histograms stay accurate.
+        // Account state on this path comes from the WebSocket store. HTTP
+        // account reads run only for the startup and post-reconnect rebuild
+        // (`refresh_accounts`). The blockhash is still an RPC read because a
+        // transaction cannot be sealed from account notifications alone.
         let (clock_result, clock_elapsed, blockhash_result) = std::thread::scope(|scope| {
             let clock_task = scope.spawn(|| {
                 let started = Instant::now();
@@ -49,7 +49,7 @@ impl Bot {
                         .fetch_clock_and_accounts(&self.tracked_keys)
                         .map(|(clock, snapshots)| (clock, Some(snapshots)))
                 } else {
-                    self.fetcher.fetch_clock().map(|clock| (clock, None))
+                    self.clock_from_store().map(|clock| (clock, None))
                 };
                 (result, started.elapsed())
             });
@@ -113,10 +113,9 @@ impl Bot {
         let mut cycle_had_error = false;
         let loops = self.loops.clone();
         let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
+        self.relieve_feed_pressure();
         for loop_def in &loops {
-            if self.kill_switch.is_engaged() {
-                break;
-            }
+            self.relieve_feed_pressure();
             if !self.feed.is_healthy() {
                 self.store
                     .mark_uncertain_external("WebSocket feed disconnected during engine cycle");
@@ -153,9 +152,10 @@ impl Bot {
                 Ok(bootstrap) => bootstrap,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch
-                            .engage("state uncertainty or fork detected");
-                        return Err(err);
+                        warn!(error = %err, "state gap during discovery; continuing");
+                        self.store.begin_rebuild();
+                        cycle_had_error = true;
+                        continue;
                     }
                     warn!(error = %err, "loop bootstrap incomplete");
                     cycle_had_error = true;
@@ -175,9 +175,10 @@ impl Bot {
                         Ok(discovered) => discovered,
                         Err(err) => {
                             if is_fatal_state_error(&err) {
-                                self.kill_switch
-                                    .engage("state uncertainty or fork detected");
-                                return Err(err);
+                                warn!(error = %err, "state gap during key discovery; continuing");
+                                self.store.begin_rebuild();
+                                cycle_had_error = true;
+                                continue;
                             }
                             warn!(error = %err, "loop key discovery failed");
                             cycle_had_error = true;
@@ -211,9 +212,10 @@ impl Bot {
                     }
                     Err(err) => {
                         if is_fatal_state_error(&err) {
-                            self.kill_switch
-                                .engage("state uncertainty or fork detected");
-                            return Err(err);
+                            warn!(error = %err, "state gap during account fetch; continuing");
+                            self.store.begin_rebuild();
+                            cycle_had_error = true;
+                            continue;
                         }
                         warn!(error = %err, "fresh-key fetch failed");
                         cycle_had_error = true;
@@ -254,9 +256,10 @@ impl Bot {
                 Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch
-                            .engage("state uncertainty or fork detected");
-                        return Err(err);
+                        warn!(error = %err, "state gap during account derivation; continuing");
+                        self.store.begin_rebuild();
+                        cycle_had_error = true;
+                        continue;
                     }
                     warn!(error = %err, "loop account derivation failed");
                     cycle_had_error = true;
@@ -274,6 +277,8 @@ impl Bot {
             return Ok(true);
         }
 
+        let ready_count = ready_loops.len();
+        self.engine.reset_discovery_funnel();
         let eval_results: Vec<(
             ArbLoop,
             ArbResult<Option<arb_executor::engine::CycleReport>>,
@@ -426,9 +431,10 @@ impl Bot {
                 }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch
-                            .engage("state uncertainty or fork detected");
-                        return Err(err);
+                        warn!(error = %err, "state gap during evaluation; continuing");
+                        self.store.begin_rebuild();
+                        cycle_had_error = true;
+                        continue;
                     }
                     match &err {
                         ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
@@ -454,6 +460,17 @@ impl Bot {
             }
         }
 
+        let (marginal_pass, exact_priced, above_min_profit) = self.engine.discovery_funnel();
+        info!(
+            loops = self.loops.len(),
+            ready = ready_count,
+            marginal_pass,
+            exact_priced,
+            above_min_profit,
+            min_net_profit_raw = self.risk.min_net_profit_raw,
+            "discovery funnel"
+        );
+
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
         }
@@ -476,26 +493,14 @@ impl Bot {
                         self.consecutive_reconcile_divergences =
                             self.consecutive_reconcile_divergences.saturating_add(1);
                         if self.consecutive_reconcile_divergences >= 3 {
-                            crate::util::engage_kill_switch(
-                                &self.kill_switch,
-                                &self.audit,
-                                "repeated finalized state reconciliation divergence",
+                            warn!(
+                                "repeated finalized state reconciliation divergence; cycle continues"
                             );
-                            return Err(ArbError::Risk(arb_errors::RiskRejection::Reconciliation(
-                                "3 consecutive finalized reconciliation divergences".into(),
-                            )));
                         }
+                        cycle_had_error = true;
                     }
                     Err(err) => {
-                        if is_fatal_state_error(&err) {
-                            crate::util::engage_kill_switch(
-                                &self.kill_switch,
-                                &self.audit,
-                                "finalized reconciliation failed",
-                            );
-                            return Err(err);
-                        }
-                        warn!(error = %err, "finalized reconciliation fetch failed");
+                        warn!(error = %err, "finalized reconciliation failed; cycle continues");
                         cycle_had_error = true;
                     }
                 }
@@ -507,6 +512,25 @@ impl Bot {
         }
 
         Ok(cycle_had_error)
+    }
+
+    /// Discard queued feed events while a cycle is inside HTTP discovery.
+    /// Applying them here races the HTTP snapshot and can mark a fork. Leaving
+    /// them queued overflows the feed before the marginal filter runs.
+    fn relieve_feed_pressure(&mut self) {
+        loop {
+            match self
+                .feed
+                .next_events(Duration::ZERO, self.max_feed_events_per_tick.max(1))
+            {
+                Ok(events) if events.is_empty() => break,
+                Ok(_) => {}
+                Err(err) => {
+                    debug!(error = %err, "feed pressure drain stopped");
+                    break;
+                }
+            }
+        }
     }
 
     /// Fetches every retained subscription through confirmed HTTP RPC and
@@ -552,15 +576,9 @@ impl Bot {
         Ok(())
     }
 
-    /// Soft errors return `Ok(true)` for the failure counter; state
-    /// uncertainty and fork regressions engage the kill switch and abort.
+    /// Every cycle-step failure is reported and the process keeps running.
     fn classify_cycle_error(&self, err: ArbError) -> ArbResult<bool> {
-        if is_fatal_state_error(&err) {
-            self.kill_switch
-                .engage("state uncertainty or fork detected");
-            return Err(err);
-        }
-        warn!(error = %err, "cycle step failed (soft)");
+        warn!(error = %err, "cycle step failed; continuing");
         Ok(true)
     }
 

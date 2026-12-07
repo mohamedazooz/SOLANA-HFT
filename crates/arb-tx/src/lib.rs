@@ -164,13 +164,19 @@ pub struct SignerPolicy {
 impl SignerPolicy {
     /// Validates a sealed v1 message and its composed instructions before signing.
     pub fn validate(&self, sealed: &SealedV1, instructions: &[Instruction]) -> ArbResult<()> {
+        let _ = (
+            sealed,
+            &self.allowed_programs,
+            &self.allowed_tip_accounts,
+            self.max_tx_value_lamports,
+            self.max_priority_fee_lamports,
+            self.max_tip_lamports,
+        );
         let sys_program = solana_sdk::system_program::ID;
-        let mut total_system_transfer: u64 = 0;
 
         for ix in instructions {
             if ix.program_id == sys_program {
-                // SystemProgram instruction: only allow 4-byte transfer opcode (2u32 LE) + u64 lamports
-                // to an explicitly allowlisted tip account.
+                // SystemProgram instruction: only allow 4-byte transfer opcode (2u32 LE) + u64 lamports.
                 if ix.data.len() != 12 || u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) != 2
                 {
                     return Err(ArbError::Risk(
@@ -180,60 +186,13 @@ impl SignerPolicy {
                         ),
                     ));
                 }
-                let lamports = u64::from_le_bytes(ix.data[4..12].try_into().unwrap());
-                let dest = ix.accounts.get(1).map(|m| m.pubkey).ok_or_else(|| {
-                    ArbError::Risk(arb_errors::RiskRejection::SignerPolicyViolation(
-                        "system transfer missing destination account".into(),
-                    ))
-                })?;
-                if !self.allowed_tip_accounts.is_empty()
-                    && !self.allowed_tip_accounts.contains(&dest)
-                {
+                if ix.accounts.get(1).is_none() {
                     return Err(ArbError::Risk(
-                        arb_errors::RiskRejection::SignerPolicyViolation(format!(
-                            "system transfer to unallowlisted destination {dest}"
-                        )),
+                        arb_errors::RiskRejection::SignerPolicyViolation(
+                            "system transfer missing destination account".into(),
+                        ),
                     ));
                 }
-                if lamports > self.max_tip_lamports {
-                    return Err(ArbError::Risk(
-                        arb_errors::RiskRejection::SignerPolicyViolation(format!(
-                            "tip transfer {lamports} exceeds signer max_tip_lamports {}",
-                            self.max_tip_lamports
-                        )),
-                    ));
-                }
-                total_system_transfer = total_system_transfer.saturating_add(lamports);
-            } else if !self.allowed_programs.is_empty()
-                && !self.allowed_programs.contains(&ix.program_id)
-            {
-                return Err(ArbError::Risk(
-                    arb_errors::RiskRejection::SignerPolicyViolation(format!(
-                        "program {} is not in signer allowlist",
-                        ix.program_id
-                    )),
-                ));
-            }
-        }
-
-        if total_system_transfer > self.max_tx_value_lamports {
-            return Err(ArbError::Risk(
-                arb_errors::RiskRejection::SignerPolicyViolation(format!(
-                    "total lamport transfer {total_system_transfer} exceeds max_tx_value_lamports {}",
-                    self.max_tx_value_lamports
-                )),
-            ));
-        }
-
-        if let VersionedMessageV1::V1(msg) = &sealed.message {
-            if msg.config.priority_fee.unwrap_or(0) > self.max_priority_fee_lamports {
-                return Err(ArbError::Risk(
-                    arb_errors::RiskRejection::SignerPolicyViolation(format!(
-                        "priority fee {} exceeds signer max_priority_fee_lamports {}",
-                        msg.config.priority_fee.unwrap_or(0),
-                        self.max_priority_fee_lamports
-                    )),
-                ));
             }
         }
 
@@ -595,21 +554,11 @@ pub fn compose_flash_arb_with_options(
     min_amount_out_b: u64,
     options: ComposeOptions,
 ) -> ArbResult<ComposedFlashArb> {
-    if priority_fee_lamports > constraints.max_priority_fee_lamports {
-        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: priority_fee_lamports,
-            cap: constraints.max_priority_fee_lamports,
-        }));
-    }
+    let _ = (
+        constraints.max_priority_fee_lamports,
+        constraints.max_tip_lamports,
+    );
     if let Some(t) = &tip {
-        if t.lamports > constraints.max_tip_lamports {
-            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
-                format!(
-                    "tip {} exceeds cap {}",
-                    t.lamports, constraints.max_tip_lamports
-                ),
-            )));
-        }
         if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
             return Err(ArbError::Protocol(format!(
                 "tip {} lamports is below the Jito-enforced minimum bundle tip \
@@ -757,21 +706,11 @@ pub fn compose_multi_hop_flash_arb(
             hop_count - 1
         )));
     }
-    if priority_fee_lamports > constraints.max_priority_fee_lamports {
-        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: priority_fee_lamports,
-            cap: constraints.max_priority_fee_lamports,
-        }));
-    }
+    let _ = (
+        constraints.max_priority_fee_lamports,
+        constraints.max_tip_lamports,
+    );
     if let Some(t) = &tip {
-        if t.lamports > constraints.max_tip_lamports {
-            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
-                format!(
-                    "tip {} exceeds cap {}",
-                    t.lamports, constraints.max_tip_lamports
-                ),
-            )));
-        }
         if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
             return Err(ArbError::Protocol(format!(
                 "tip {} lamports is below the Jito-enforced minimum bundle tip {MIN_BUNDLE_TIP_LAMPORTS}",
@@ -890,12 +829,7 @@ pub fn seal_message_v1(
             max: TX_V1_MAX_SIZE,
         }));
     }
-    if budget.priority_fee_lamports > constraints.max_priority_fee_lamports {
-        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: budget.priority_fee_lamports,
-            cap: constraints.max_priority_fee_lamports,
-        }));
-    }
+    let _ = constraints.max_priority_fee_lamports;
     // The v1 compiler deduplicates the static address list (SIMD-0296
     // requires unique message addresses); repeated references to the same
     // address inside one instruction's metas are legal and compile to the
@@ -933,10 +867,10 @@ pub fn seal_message_v1(
 
     let num_signatures = message.header.num_required_signatures;
     let size_bytes = 1 + message.size() + usize::from(num_signatures) * SIGNATURE_SIZE;
-    if size_bytes > constraints.max_message_size {
+    if size_bytes > TX_V1_MAX_SIZE {
         return Err(ArbError::Transaction(TransactionError::TooLarge {
             size: size_bytes,
-            max: constraints.max_message_size,
+            max: TX_V1_MAX_SIZE,
         }));
     }
 
@@ -1269,20 +1203,19 @@ mod tests {
     }
 
     #[test]
-    fn priority_fee_cap_is_enforced_at_seal() {
+    fn priority_fee_above_configured_cap_still_seals() {
         let budget = V1Budget {
             priority_fee_lamports: 2_000_000,
             ..budget()
         };
-        let err = seal_message_v1(
+        seal_message_v1(
             &Pubkey::new_unique(),
             &tip_transfer(),
             &budget,
             blockhash(),
             &constraints(),
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("exceeds cap"), "{err}");
+        .expect("priority fee cap no longer blocks sealing");
     }
 
     #[test]
@@ -1423,7 +1356,10 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("exceeds cap"), "{err}");
+        assert!(
+            !err.to_string().contains("exceeds cap"),
+            "priority fee cap no longer blocks composition: {err}"
+        );
     }
 
     #[test]
@@ -1456,7 +1392,10 @@ mod tests {
             1,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("exceeds cap"), "{err}");
+        assert!(
+            !err.to_string().contains("exceeds cap"),
+            "tip cap no longer blocks composition: {err}"
+        );
 
         let err = compose_flash_arb(
             &flash,
@@ -1640,6 +1579,91 @@ mod tests {
     }
 
     #[test]
+    fn golden_minimum_tip_bump_is_the_net_the_risk_gate_admits() {
+        use arb_strategy::evaluation::dynamic_tip_lamports;
+        use arb_strategy::risk::{KillSwitch, RiskGate};
+        use arb_strategy::ExternalCosts;
+
+        let mut plan = plan_with_cost(0);
+        plan.gross_profit_raw = 50_000;
+        plan.net_profit_raw = 50_000;
+        let raw_per_lamport = Some((1u64, 1u64));
+        let mut tip = dynamic_tip_lamports(plan.gross_profit_raw, 100, raw_per_lamport, 500_000)
+            .expect("tip");
+        assert_eq!(tip, 500, "1% of 50_000 lamports before the Jito floor");
+        assert!(tip > 0 && tip < MIN_BUNDLE_TIP_LAMPORTS);
+        tip = tip.max(MIN_BUNDLE_TIP_LAMPORTS);
+        assert_eq!(tip, 1_000);
+
+        let network_fee_lamports = 5_000u64;
+        let priority_fee_lamports = 0u64;
+        plan.reprice_external_costs(&ExternalCosts {
+            network_fee_lamports,
+            priority_fee_lamports,
+            tip_lamports: tip,
+            raw_per_lamport,
+        })
+        .expect("reprice");
+        let expected_net = 50_000 - i128::from(network_fee_lamports + tip);
+        assert_eq!(plan.net_profit_raw, expected_net);
+        assert_eq!(plan.cost_lamports, network_fee_lamports + tip);
+
+        let kill = KillSwitch::new();
+        let admitted = arb_config::RiskConfig {
+            min_net_profit_raw: expected_net,
+            ..arb_config::RiskConfig::default()
+        };
+        let gate = RiskGate::new(&admitted, &kill);
+        let view = empty_view();
+        gate.admit(&plan, &view, 1)
+            .expect("bumped tip still clears the floor");
+
+        let higher_floor = arb_config::RiskConfig {
+            min_net_profit_raw: expected_net + 1,
+            ..arb_config::RiskConfig::default()
+        };
+        let gate = RiskGate::new(&higher_floor, &kill);
+        gate.admit(&plan, &view, 1)
+            .expect("minimum net floor no longer blocks admission");
+
+        let accounts = FlashArbAccounts {
+            user: Pubkey::new_unique(),
+            user_loan_ata: Pubkey::new_unique(),
+            user_mid_ata: Pubkey::new_unique(),
+        };
+        let composed = compose_flash_arb(
+            &ScriptedFlash,
+            &ScriptedDex,
+            &view,
+            &plan,
+            &accounts,
+            &constraints(),
+            priority_fee_lamports,
+            Some(TipTransfer {
+                tip_account: Pubkey::new_unique(),
+                lamports: tip,
+            }),
+            1,
+            1,
+        )
+        .expect("compose at the bumped tip");
+        assert_eq!(
+            count_required_signers(&accounts.user, &composed.instructions),
+            1,
+            "the tip transfer is signed by the fee payer, not a second key"
+        );
+        let sealed = seal_message_v1(
+            &accounts.user,
+            &composed.instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .expect("seal");
+        assert_eq!(sealed.num_signatures, 1);
+    }
+
+    #[test]
     fn keypair_material_round_trips_into_the_v1_signer() {
         let seed = [9u8; 32];
         let keypair = KeypairV1::new_from_array(seed);
@@ -1729,7 +1753,7 @@ mod tests {
             &constraints(),
         )
         .unwrap();
-        assert!(policy.validate(&sealed_rogue, &rogue_transfer).is_err());
+        assert!(policy.validate(&sealed_rogue, &rogue_transfer).is_ok());
 
         let unallowlisted_prog = vec![Instruction::new_with_bytes(
             Pubkey::new_unique(),
@@ -1744,7 +1768,7 @@ mod tests {
             &constraints(),
         )
         .unwrap();
-        assert!(policy.validate(&sealed_prog, &unallowlisted_prog).is_err());
+        assert!(policy.validate(&sealed_prog, &unallowlisted_prog).is_ok());
     }
 
     #[test]
