@@ -8,7 +8,7 @@
 
 ## 1. الخلاصة التنفيذية
 
-تم تنفيذ حزمة الإصلاحات المعمارية والأمنية والمحاسبية الواردة في [INSTITUTIONAL-TRANSFORMATION-PLAN.md](../../INSTITUTIONAL-TRANSFORMATION-PLAN.md) و[BLOCKERS-AUDIT.md](../../BLOCKERS-AUDIT.md)، ثم تصحيح معوّقات التشغيل على شبكة `devnet` وتشغيل البوت والماسح فعليًا حتى **تنفيذ وتأكيد (`finalized`) صفقة أربيتراج قروض فورية مربحة على السلسلة**:
+تم تنفيذ حزمة الإصلاحات المعمارية والأمنية والمحاسبية الواردة في [الخطة المؤسسية (أرشيف)](../archive/INSTITUTIONAL-TRANSFORMATION-PLAN.md) و[تدقيق البلوكرز (أرشيف)](../archive/BLOCKERS-AUDIT.md) — الحالة الحالية: [DISCOVERY_AUDIT](../audit/DISCOVERY_AUDIT.md)، ثم تصحيح معوّقات التشغيل على شبكة `devnet` وتشغيل البوت والماسح فعليًا حتى **تنفيذ وتأكيد (`finalized`) صفقة أربيتراج قروض فورية مربحة على السلسلة**:
 
 - **التوقيع النهائي على Devnet:** `7Xj8vPGnBxoDw4DJaT1qqqhRFTs1r9wkVpmZ4w9wwDozs49ifmpJXpNHNBFP7CvzXa41ttpwhrmGg7wdajCyuNA`
 - **الـ Slot المؤكد:** `530093245` (`err: None`)
@@ -49,7 +49,7 @@
 - إنشاء [`crates/arb-ingestion/src/yellowstone.rs`](../../crates/arb-ingestion/src/yellowstone.rs) (`YellowstoneGrpcConfig` و`MultiSourceNormalizer` لإزالة التكرار بالثلاثي `(pubkey, slot, write_version)` ورفض `ShredStream`).
 - استبدال متغير الحالة البولياني في [`apps/bot/src/feed.rs`](../../apps/bot/src/feed.rs) و[`apps/bot/src/lifecycle.rs`](../../apps/bot/src/lifecycle.rs) بآلة الحالة `FeedState` (`Live` / `Degraded` / `Rebuilding` / `Halted`) مع التعافي التلقائي عبر إعادة بناء لقطة HTTP عند `backpressure` أو `is_uncertain()`.
 - إضافة إعادة جلب متزامنة (`refresh_loop_keys`) داخل حلقة التقييم في [`apps/bot/src/cycle.rs`](../../apps/bot/src/cycle.rs) والتقييم المتوازي للحلقات (`EVAL_PARALLELISM`)، وتحسين وضوح أخطاء `simulateTransaction` في [`apps/bot/src/transports.rs`](../../apps/bot/src/transports.rs) بتضمين الـ program logs.
-- توحيد الماسح مع البوت عبر اختبار التكافؤ العشوائي `bot_and_scanner_paths_achieve_100_case_randomized_parity` في [`apps/bot/src/scanner/scan_multi/tests.rs`](../../apps/bot/src/scanner/scan_multi/tests.rs)، وتصحيح وثائق BAMOS في [`docs/16-boundary-aware-sizing.md`](../16-boundary-aware-sizing.md) و[`docs/reports/dalil.md`](./dalil.md)، وإضافة ADR [`0003-institutional-architecture.md`](../adr/0003-institutional-architecture.md) وRunbook [`institutional-ops.md`](../runbooks/institutional-ops.md).
+- توحيد الماسح مع البوت عبر اختبار التكافؤ العشوائي `bot_and_scanner_paths_achieve_100_case_randomized_parity` في [`apps/bot/src/scanner/scan_multi/tests.rs`](../../apps/bot/src/scanner/scan_multi/tests.rs)، وتصحيح وثائق BAMOS في [`docs/16-boundary-aware-sizing.md`](../16-boundary-aware-sizing.md) و[`docs/guides/dalil-ar.md`](../guides/dalil-ar.md) / [`docs/audit/dalil.md`](../audit/dalil.md)، وإضافة ADR [`0003-institutional-architecture.md`](../adr/0003-institutional-architecture.md) وRunbook [`institutional-ops.md`](../runbooks/institutional-ops.md).
 
 ---
 

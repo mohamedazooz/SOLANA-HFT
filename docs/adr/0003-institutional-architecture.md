@@ -4,7 +4,7 @@
 **Date:** 2026-12-06  
 
 ## Context
-The pre-institutional workspace had several operational and accounting gaps documented in `INSTITUTIONAL-TRANSFORMATION-PLAN.md` and `BLOCKERS-AUDIT.md`:
+The pre-institutional workspace had several operational and accounting gaps documented in `docs/archive/INSTITUTIONAL-TRANSFORMATION-PLAN.md` and `docs/archive/BLOCKERS-AUDIT.md` (see `docs/audit/DISCOVERY_AUDIT.md` for current status):
 1. Unmanaged `.github/workflows/antigravity-agent.yml` with `contents: write` and `curl | bash`.
 2. Ambiguous `0 = unlimited/disabled` risk caps (`max_notional_raw`, `max_priority_fee_lamports`, `max_tip_lamports`, `max_daily_loss_lamports`, `max_trades_per_minute`) and permissive defaults (`max_slot_skew = 0`, `max_slippage_bps = 0`, `compute_unit_limit = 1_400_000`).
 3. Fixed single-signature base fee (`5_000`), unvalidated static valuation fallback during reconciliation, and single-entry realized PnL records with O(n) file rewrites.

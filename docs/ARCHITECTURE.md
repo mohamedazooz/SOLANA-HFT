@@ -1,6 +1,8 @@
 # ARCHITECTURE — C4 Model (Mermaid)
 
-> **Status:** Phase 1 artifact — awaiting approval. Diagrams are Mermaid.js. "Current" = today's crates; "Target" = post-Phase-3 `hft-*` layout (ADR-0003). This file is auto-synced whenever services/modules/integrations change.
+> **Status:** System/context specification (C4). For **code-mapped** on-chain / off-chain / hot-path modules, see [`audit/RUNTIME_ARCHITECTURE.md`](audit/RUNTIME_ARCHITECTURE.md). Doc index: [`DOCUMENTATION.md`](DOCUMENTATION.md).
+>
+> Diagrams are Mermaid.js. "Current" = today's crates; "Target" = post-Phase-3 `hft-*` layout (ADR-0003).
 
 ---
 

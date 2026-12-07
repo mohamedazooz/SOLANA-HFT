@@ -11,8 +11,11 @@ This repository is not certified production-ready trading software and makes
 no profitability guarantee. Mainnet live execution remains gated by the
 operational, security, and shadow-validation requirements below.
 
-## Documentation OS (canonical — start here)
-The canonical, auto-synced specification set lives in `docs/` and is the source of truth:
+## Documentation (start here)
+
+**Index:** [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) — single map for specs, audit (2026-12), protocols, and ops.
+
+The canonical specification set lives in `docs/`:
 1. `docs/PLAN.md` — master roadmap, phase ordering + gates, target crate layout
 2. `docs/REQUIREMENTS.md` — business analysis, roles, user stories, acceptance criteria (Given/When/Then), open decisions
 3. `docs/ARCHITECTURE.md` — C4 model (Context / Containers / Components) in Mermaid
@@ -21,7 +24,7 @@ The canonical, auto-synced specification set lives in `docs/` and is the source 
 6. `docs/API_DOCS.md` — interfaces, standardized result contract, config schema, error codes
 7. `CHANGELOG.md` — chronological change log
 
-Narrative inputs: `INSTITUTIONAL-TRANSFORMATION-PLAN.md`, `BLOCKERS-AUDIT.md`.
+Current code audit (discovery / hot path / profit): [`docs/audit/`](docs/audit/README.md). Historical plans: [`docs/archive/`](docs/archive/README.md).
 
 ## Read in this order
 1. `AGENTS.md`
@@ -116,4 +119,4 @@ The bot now persists signed Transaction V1 signatures before network dispatch, c
 
 ## Discovery and Flash Sizing guide
 
-See [`dalil.md`](docs/reports/dalil.md) for the end-to-end explanation of Multi-DEX pool/route discovery, protocol account discovery, WebSocket-triggered refresh, coherent snapshots, the production Flash Sizing optimizer, BAMOS implementation status, SDK/Open Source references, and the test/release gates.
+See [`docs/audit/dalil.md`](docs/audit/dalil.md) (English) and [`docs/guides/dalil-ar.md`](docs/guides/dalil-ar.md) (Arabic) for discovery, snapshots, flash sizing, and funnel stages.

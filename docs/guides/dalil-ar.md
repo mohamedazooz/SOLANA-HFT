@@ -1,9 +1,9 @@
 # دليل Discovery و Flash Sizing في SOLANA-HFT
-> **تاريخ المراجعة:** 2026-12-04
-> **المستودع:** `mohamedazooz/SOLANA-HFT`
-> **الفرع المقترح للعمل:** `feat/discovery-flash-sizing-guide`
-> **نقطة الأساس:** `origin/main` عند `6179fc5` (بعد دمج PR #19)
-> **الغرض:** مرجع معماري وتعليمي وتنفيذي يشرح اكتشاف الـPools والمسارات والحسابات، ثم اختيار حجم قرض Flash Loan، وكيف نختبر أن النتيجة صحيحة.
+
+> **تاريخ المراجعة:** 2026-12-07  
+> **المستودع:** `mohamedazooz/SOLANA-HFT`  
+> **مرجع إنجليزي متزامن مع الكود:** [`../audit/dalil.md`](../audit/dalil.md) — فهرس التوثيق: [`../DOCUMENTATION.md`](../DOCUMENTATION.md)  
+> **الغرض:** مرجع معماري وتعليمي يشرح اكتشاف الـ Pools والمسارات، الـ Snapshot، حجم قرض Flash Loan، وبوابات المخاطر.
 
 ---
 

@@ -41,40 +41,8 @@ pub struct ProfitBreakdown {
     pub rejection_reason: Option<String>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use solana_pubkey::Pubkey;
-
-    #[test]
-    fn breakdown_preserves_integer_net_profit() {
-        let mint = Pubkey::new_unique();
-        let row = ProfitBreakdown::from_plan_parts(
-            mint,
-            1_000_000,
-            900_000,
-            1_000,
-            950_000,
-            500,
-            1_000_000,
-            2,
-            5_000,
-            10_000,
-            1_000,
-            40_000,
-            15_000,
-            25_000,
-            1_000,
-            42,
-            "profitable",
-            None,
-        );
-        assert_eq!(row.net_profit_raw, 25_000);
-        assert_eq!(row.gross_profit_raw, 40_000);
-    }
-}
-
 impl ProfitBreakdown {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_plan_parts(
         loan_mint: Pubkey,
         loan_amount: u64,
@@ -116,5 +84,38 @@ impl ProfitBreakdown {
             decision: decision.into(),
             rejection_reason,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn breakdown_preserves_integer_net_profit() {
+        let mint = Pubkey::new_unique();
+        let row = ProfitBreakdown::from_plan_parts(
+            mint,
+            1_000_000,
+            900_000,
+            1_000,
+            950_000,
+            500,
+            1_000_000,
+            2,
+            5_000,
+            10_000,
+            1_000,
+            40_000,
+            15_000,
+            25_000,
+            1_000,
+            42,
+            "profitable",
+            None,
+        );
+        assert_eq!(row.net_profit_raw, 25_000);
+        assert_eq!(row.gross_profit_raw, 40_000);
     }
 }

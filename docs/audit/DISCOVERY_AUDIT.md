@@ -1,6 +1,6 @@
 # Discovery Audit — Hardcoded Conditions and Hidden Blockers
 
-Audit branch: `feat/deep-audit-discovery-hardening`. Method: source trace + `BLOCKERS-AUDIT.md` cross-check.
+Audit branch: `feat/deep-audit-discovery-hardening` (PR #50). Method: source trace + archived [`../archive/BLOCKERS-AUDIT.md`](../archive/BLOCKERS-AUDIT.md) cross-check.
 
 ## Summary
 

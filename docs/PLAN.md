@@ -2,7 +2,7 @@
 
 > **Status:** Phase 1 (Research & Plan) artifact — awaiting user approval.
 > **Scope of this plan:** "do all of it" = (A) institutional transformation, (B) critical-blocker remediation, (C) bootstrap the canonical documentation OS. No application code is written until this plan is approved (Plan-First Gate).
-> **Source of truth:** this file is the master roadmap. Detailed requirements live in `docs/REQUIREMENTS.md`, structure in `docs/ARCHITECTURE.md`, work items in `docs/TASKS.md`, rationale in `docs/DECISIONS.md`. The narrative inputs are `INSTITUTIONAL-TRANSFORMATION-PLAN.md` and `BLOCKERS-AUDIT.md`.
+> **Source of truth:** this file is the master roadmap. See `docs/DOCUMENTATION.md` for the full map. Requirements: `docs/REQUIREMENTS.md`; C4: `docs/ARCHITECTURE.md`; code runtime map: `docs/audit/RUNTIME_ARCHITECTURE.md`; blockers audit: `docs/audit/DISCOVERY_AUDIT.md`. Historical narratives: `docs/archive/`.
 
 ---
 
@@ -33,7 +33,7 @@ Ordering is fixed. **No real capital is opened before every phase gate passes.**
 | **7–8** | Observability & security (continuous) | Dashboards + alerts live; `cargo audit`/`cargo deny`/`gitleaks` green in CI | starts at P0 |
 | **—** | Canary → Full | Drift within limit, zero residual for the canary window; written approval | P6 |
 
-**Critical-blocker remediation is folded into phases** (not a separate track) per `BLOCKERS-AUDIT.md` §12:
+**Critical-blocker remediation is folded into phases** (not a separate track) per archived `docs/archive/BLOCKERS-AUDIT.md` §12 and current `docs/audit/DISCOVERY_AUDIT.md`:
 - **Immediate (before any run):** F1–F5 (financial caps), D4 (`max_slot_skew`), C1–C2 (continuity) → Phase 0/5.
 - **Before shadow:** D1–D3 (discovery works), D6–D8, env-constant externalization → Phase 0/4.
 - **Before canary:** A1–A4, B5–B7, B1–B4 → Phase 1/2/4.

@@ -88,6 +88,6 @@
 - OWASP Secrets Management Cheat Sheet: `cheatsheetseries.owasp.org/.../Secrets_Management_Cheat_Sheet.html`
 - OWASP Logging Cheat Sheet (sanitization).
 - Solana docs — fees (`solana.com/docs/core/fees`), runtime/CU (`solana.com/docs/core/runtime`), Jito low-latency send.
-- Repo audits: `INSTITUTIONAL-TRANSFORMATION-PLAN.md` (Appendix ج), `BLOCKERS-AUDIT.md`.
+- Repo audits (current): `docs/audit/DISCOVERY_AUDIT.md`; historical: `docs/archive/`.
 
 > Note: `websearch` was unavailable (HTTP 402) during Phase 1; sources above were fetched directly. Re-verify any volatile numeric (tip accounts, CU limits) against official docs at implementation time.
