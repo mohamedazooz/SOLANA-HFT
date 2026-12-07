@@ -282,6 +282,10 @@ impl Bot {
 
         let ready_count = ready_loops.len();
         self.engine.reset_discovery_funnel();
+        self.engine.funnel.loops_ready.store(
+            u64::try_from(ready_count).unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let eval_results: Vec<(
             ArbLoop,
             ArbResult<Option<arb_executor::engine::CycleReport>>,
@@ -463,13 +467,22 @@ impl Bot {
             }
         }
 
+        let funnel = self.engine.funnel_snapshot();
         let (marginal_pass, exact_priced, above_min_profit) = self.engine.discovery_funnel();
         info!(
             loops = self.loops.len(),
-            ready = ready_count,
+            ready = funnel.loops_ready,
+            state_valid = funnel.state_valid,
             marginal_pass,
+            marginal_reject = funnel.marginal_reject,
             exact_priced,
+            quote_failed = funnel.quote_failed,
+            profit_calculated = funnel.profit_calculated,
             above_min_profit,
+            risk_pass = funnel.risk_pass,
+            risk_reject = funnel.risk_reject,
+            execution_eligible = funnel.execution_eligible,
+            execution_unavailable = funnel.execution_unavailable,
             min_net_profit_raw = self.risk.min_net_profit_raw,
             "discovery funnel"
         );

@@ -1623,8 +1623,19 @@ mod tests {
             ..arb_config::RiskConfig::default()
         };
         let gate = RiskGate::new(&higher_floor, &kill);
-        gate.admit(&plan, &view, 1)
-            .expect("minimum net floor no longer blocks admission");
+        let err = gate
+            .admit(&plan, &view, 1)
+            .expect_err("higher min-net floor rejects admission");
+        match err {
+            arb_errors::ArbError::Risk(arb_errors::RiskRejection::NetProfitBelowThreshold {
+                net,
+                threshold,
+            }) => {
+                assert_eq!(net, expected_net);
+                assert_eq!(threshold, expected_net + 1);
+            }
+            other => panic!("unexpected risk error: {other:?}"),
+        }
 
         let accounts = FlashArbAccounts {
             user: Pubkey::new_unique(),

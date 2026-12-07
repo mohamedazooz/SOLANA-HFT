@@ -12,7 +12,7 @@ mod env;
 mod validate;
 
 /// Sentinel representing an explicit `UNLIMITED` cap in non-mainnet modes.
-/// Never use `0` as an unlimited sentinel (Section 10 of BLOCKERS-AUDIT.md).
+/// Never use `0` as an unlimited sentinel for risk caps (see `docs/audit/DISCOVERY_AUDIT.md`).
 pub const UNLIMITED_CAP: u64 = u64::MAX;
 
 /// Secret configuration value whose Debug representation is always redacted.

@@ -43,6 +43,12 @@ impl FeedState {
             };
         }
     }
+
+    pub(crate) fn halt(&mut self, reason: impl Into<String>) {
+        *self = Self::Halted {
+            reason: reason.into(),
+        };
+    }
 }
 
 /// Returns whether a disconnect barrier appears later in this already-drained
@@ -136,7 +142,13 @@ pub(crate) fn process_account_updates(
     }
 
     let ingest_started = Instant::now();
+    let now_ns = arb_types::now_unix_ns().0;
     for update in updates {
+        let ws_lag = now_ns.saturating_sub(update.received_at_ns.0);
+        Metrics::observe(
+            &bot.metrics.ws_receive_latency,
+            std::time::Duration::from_nanos(ws_lag),
+        );
         if !bot.feed.is_healthy() {
             bot.store
                 .mark_uncertain_external("WebSocket disconnected while applying account batch");
@@ -204,17 +216,19 @@ pub(crate) fn process_account_updates(
             }
         }
 
+        let state_started = Instant::now();
         if let Err(err) = bot.store.apply(update) {
             if is_fatal_state_error(&err) {
                 let reason = format!("account feed state integrity failure: {err}");
                 bot.store.mark_uncertain_external(reason.clone());
-                feed_state.degrade(reason);
+                feed_state.halt(reason);
                 error!(error = %err, "account feed state became unsafe; cycle continues");
                 return false;
             }
             warn!(error = %err, "account update rejected");
             continue;
         }
+        Metrics::observe(&bot.metrics.state_update_latency, state_started.elapsed());
         changed = true;
     }
     Metrics::observe(

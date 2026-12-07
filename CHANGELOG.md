@@ -4,6 +4,8 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Changed — 2026-12-07 (Documentation consolidation)
+- **Docs:** Single entry point [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md). December audit bundle moved to [`docs/audit/`](docs/audit/README.md). Arabic guide: [`docs/guides/dalil-ar.md`](docs/guides/dalil-ar.md). Superseded root audits and old reports archived under [`docs/archive/`](docs/archive/README.md). Root [`dalil.md`](dalil.md) is a redirect only.
 
 ### Added
 - Workflow demonstration: git push triggers VPS deployment pipeline

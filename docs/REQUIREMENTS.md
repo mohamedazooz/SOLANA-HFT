@@ -1,6 +1,6 @@
 # REQUIREMENTS — Business Analysis & Acceptance Criteria
 
-> **Status:** Phase 1 artifact — awaiting approval. Source: `INSTITUTIONAL-TRANSFORMATION-PLAN.md`, `BLOCKERS-AUDIT.md`, repo survey. IDs in **bold** (S/A/P/R/D/F/C/M) trace to those audits.
+> **Status:** Phase 1 artifact — requirements baseline. Source: repo survey + `docs/archive/` audits + `docs/audit/DISCOVERY_AUDIT.md`. IDs in **bold** (S/A/P/R/D/F/C/M) trace to audit tables where applicable.
 
 ---
 

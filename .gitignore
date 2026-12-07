@@ -17,3 +17,6 @@ __pycache__/
 
 # Rotating process log and decision audit trail.
 /logs/
+
+# Local test run captures (not documentation)
+TEST_REPORT_RUN.txt

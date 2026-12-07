@@ -3,7 +3,7 @@
 //! verify composition, profit math, risk gating, and bounded sizing.
 
 use arb_config::RiskConfig;
-use arb_errors::ArbError;
+use arb_errors::{ArbError, RiskRejection};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, ProtocolQuote};
@@ -645,9 +645,12 @@ fn risk_gate_rejects_below_threshold() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("profit floor no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(
+            RiskRejection::NetProfitBelowThreshold { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -665,9 +668,10 @@ fn risk_gate_rejects_stale_head() {
 
     let cfg = gate_cfg();
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT + cfg.max_staleness_slots + 1)
-        .expect("staleness no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT + cfg.max_staleness_slots + 1),
+        Err(ArbError::Risk(RiskRejection::StaleState { .. }))
+    ));
 }
 
 #[test]
@@ -686,9 +690,10 @@ fn risk_gate_kill_switch_blocks_everything() {
     let cfg = gate_cfg();
     let ks = KillSwitch::new();
     ks.engage("test");
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("kill switch no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::KillSwitch(_)))
+    ));
 }
 
 #[test]
@@ -709,9 +714,10 @@ fn risk_gate_enforces_pool_allowlist() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("pool allowlist no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::PoolNotAllowed { .. }))
+    ));
 }
 
 #[test]
@@ -732,9 +738,10 @@ fn risk_gate_enforces_mint_allowlist_including_mid() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("mint allowlist no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::MintNotAllowed { .. }))
+    ));
 
     let cfg_full = RiskConfig {
         mint_allowlist: vec![f.loan_mint, f.mid_mint],
@@ -763,9 +770,10 @@ fn risk_gate_enforces_notional_cap() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("notional cap no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::NotionalCap { .. }))
+    ));
 }
 
 #[test]
@@ -785,9 +793,10 @@ fn risk_gate_enforces_priority_fee_cap() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&cfg, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("priority fee cap no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::PriorityFeeCap { .. }))
+    ));
 }
 
 #[test]
@@ -1171,7 +1180,8 @@ fn evaluate_loop_and_risk_gate_reject_identical_pools_and_sum_duplicate_ledger_f
         ..Default::default()
     };
     let ks = KillSwitch::new();
-    RiskGate::new(&risk, &ks)
-        .admit(&plan, &f.view, SLOT)
-        .expect("priority fee ledger no longer blocks admission");
+    assert!(matches!(
+        RiskGate::new(&risk, &ks).admit(&plan, &f.view, SLOT),
+        Err(ArbError::Risk(RiskRejection::PriorityFeeCap { .. }))
+    ));
 }

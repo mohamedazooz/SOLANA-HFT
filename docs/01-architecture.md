@@ -1,5 +1,7 @@
 # System Architecture
 
+> **Newer specs:** C4 Mermaid model → [`ARCHITECTURE.md`](ARCHITECTURE.md). Code-mapped runtime/hot path → [`audit/RUNTIME_ARCHITECTURE.md`](audit/RUNTIME_ARCHITECTURE.md). Full index → [`DOCUMENTATION.md`](DOCUMENTATION.md).
+
 Pipeline:
 Provider streams → normalized account updates → state store → coherent snapshot → protocol adapters → quote engine → route builder → amount optimizer → flash-loan composer → transaction compiler → simulation → risk gate → executor → reconciliation.
 

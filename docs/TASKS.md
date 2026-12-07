@@ -2,7 +2,7 @@
 
 > **Status:** Phase 1 **complete & user-approved to proceed** (`"اكمل في تنفيذ كل المهام"`); build execution has started.
 > **Latest verified state (2026-12-06):** branch `main` synced to `origin/main` `@ f63c012`; merge conflicts in `apps/bot/src/bootstrap.rs` + `apps/bot/src/bot.rs` resolved by combining both sides; `cargo check -p bot` ✅; `cargo check --workspace --locked` ✅; `cargo test --workspace` ✅ **0 failures**; `cargo fmt --all -- --check` ✅; `cargo clippy --workspace --all-targets -- -D warnings` ✅.
-> Rule (DoD): a task is `[x]` only when tests pass 100%, logs are sanitized, and relevant `.md` files are synced. IDs map to `BLOCKERS-AUDIT.md` / `INSTITUTIONAL-TRANSFORMATION-PLAN.md`.
+> Rule (DoD): a task is `[x]` only when tests pass 100%, logs are sanitized, and relevant `.md` files are synced. IDs map to `docs/audit/DISCOVERY_AUDIT.md` and `docs/archive/` historical audits.
 
 ## Phase 0 — Security & Halt (gate: S1/S2/S4 closed)
 - [x] T0.1 (S1) Delete `.github/workflows/antigravity-agent.yml`; remove `curl|bash`, repo-write token, OAuth secret. → **verified** (staged deletion present).

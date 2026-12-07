@@ -6,7 +6,9 @@
 //! the risk gate and executor. Each cycle is driven by injected transports, so
 //! the whole pipeline is testable offline against fixtures.
 
+use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
+use crate::loop_eval::PreparedLoop;
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
@@ -16,16 +18,14 @@ use arb_state::AccountStore;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
-use arb_strategy::evaluation::{
-    dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
-};
+use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
     evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
+use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
 use arb_strategy::tx_limits::TxExecutionLimits;
-use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
+use arb_strategy::{ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb_with_options, compose_multi_hop_flash_arb, seal_message_v1, ComposeOptions,
     ComposedFlashArb, FlashArbAccounts, MultiHopFlashArbAccounts, SealedV1, TipTransfer,
@@ -33,7 +33,6 @@ use arb_tx::{
     MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -75,9 +74,8 @@ pub struct Engine {
     pub max_lamports_per_signature: u64,
     /// Optional Jito `jitodontfront` sandwich-protection account.
     pub dont_front_account: Option<solana_pubkey::Pubkey>,
-    marginal_passes: AtomicU64,
-    exact_quotes: AtomicU64,
-    above_min_profit: AtomicU64,
+    /// Per-cycle discovery funnel counters (reset at cycle start).
+    pub funnel: DiscoveryFunnel,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -104,7 +102,7 @@ pub struct CycleReport {
 
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
-const MIN_LOAN_AMOUNT: u64 = 2;
+pub(crate) const MIN_LOAN_AMOUNT: u64 = 2;
 
 /// Live multi-hop execution is capped well below the graph discovery ceiling:
 /// every extra hop grows the account set toward the V1 64-address cap and the
@@ -112,9 +110,9 @@ const MIN_LOAN_AMOUNT: u64 = 2;
 const MAX_LIVE_ROUTE_HOPS: usize = 3;
 
 /// Oracle quote plus its derived lamport conversion price.
-struct ResolvedOracleQuote {
-    quote: Option<OracleQuote>,
-    raw_per_lamport: Option<(u64, u64)>,
+pub(crate) struct ResolvedOracleQuote {
+    pub(crate) quote: Option<OracleQuote>,
+    pub(crate) raw_per_lamport: Option<(u64, u64)>,
 }
 
 /// SplitMix64 finalizer: a cheap, well-distributed integer mix used to pick a
@@ -124,57 +122,6 @@ fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Rank one candidate by expected value after its candidate-specific Jito tip.
-/// The first tuple member is EV; net profit is the deterministic tie-breaker.
-/// If any cost cannot be valued, the candidate receives the lowest score and
-/// the normal exact execution path will independently reject the cost input.
-fn landing_ev_score(
-    plan: &ArbPlan,
-    priority_fee_lamports: u64,
-    tip_profit_bps: u16,
-    raw_per_lamport: Option<(u64, u64)>,
-    max_tip_lamports: u64,
-    prior_landing_bps: u16,
-    tracker: Option<&LandingTracker>,
-) -> (i128, i128) {
-    let tip_cap = max_tip_lamports;
-    let mut tip_lamports = match dynamic_tip_lamports(
-        plan.gross_profit_raw,
-        tip_profit_bps,
-        raw_per_lamport,
-        tip_cap,
-    ) {
-        Ok(tip) => tip,
-        Err(_) => return (i128::MIN, i128::MIN),
-    };
-    if tip_lamports > 0 {
-        if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-            tip_lamports = 0;
-        } else {
-            tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-        }
-    }
-
-    let tip_cost_raw =
-        match convert_costs_conservative(tip_lamports, &plan.loop_def.loan_mint, raw_per_lamport) {
-            Ok(value) => match i128::try_from(value) {
-                Ok(value) => value,
-                Err(_) => return (i128::MIN, i128::MIN),
-            },
-            Err(_) => return (i128::MIN, i128::MIN),
-        };
-    let Some(net_profit_raw) = plan.net_profit_raw.checked_sub(tip_cost_raw) else {
-        return (i128::MIN, i128::MIN);
-    };
-
-    let bid_lamports = priority_fee_lamports.saturating_add(tip_lamports);
-    let probability = tracker
-        .and_then(|source| source.probability(bid_lamports))
-        .unwrap_or((u128::from(prior_landing_bps), 10_000));
-    let ev = expected_value(net_profit_raw, probability).unwrap_or(i128::MIN);
-    (ev, net_profit_raw)
 }
 
 impl Engine {
@@ -204,26 +151,22 @@ impl Engine {
             lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE,
             max_lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE.saturating_mul(2),
             dont_front_account: None,
-            marginal_passes: AtomicU64::new(0),
-            exact_quotes: AtomicU64::new(0),
-            above_min_profit: AtomicU64::new(0),
+            funnel: DiscoveryFunnel::default(),
         }
     }
 
     /// Counts for the latest cycle: marginal-filter passes, exact sizes, and
     /// plans whose net profit clears `min_net_profit_raw`.
     pub fn discovery_funnel(&self) -> (u64, u64, u64) {
-        (
-            self.marginal_passes.load(Ordering::Relaxed),
-            self.exact_quotes.load(Ordering::Relaxed),
-            self.above_min_profit.load(Ordering::Relaxed),
-        )
+        self.funnel.legacy_triple()
+    }
+
+    pub fn funnel_snapshot(&self) -> crate::funnel::DiscoveryFunnelSnapshot {
+        self.funnel.snapshot()
     }
 
     pub fn reset_discovery_funnel(&self) {
-        self.marginal_passes.store(0, Ordering::Relaxed);
-        self.exact_quotes.store(0, Ordering::Relaxed);
-        self.above_min_profit.store(0, Ordering::Relaxed);
+        self.funnel.reset();
     }
 
     pub fn with_price_oracle(mut self, oracle: Arc<dyn PriceOracle>) -> Self {
@@ -418,7 +361,10 @@ impl Engine {
     /// it returns samples; an RPC failure propagates (an unknown fee is a
     /// rejection, docs/07). The configured price remains the fallback and the
     /// hard cap.
-    fn resolve_priority_fee_lamports(&self, writable: &[solana_pubkey::Pubkey]) -> ArbResult<u64> {
+    pub(crate) fn resolve_priority_fee_lamports(
+        &self,
+        writable: &[solana_pubkey::Pubkey],
+    ) -> ArbResult<u64> {
         let configured_total = arb_math::mul_div_ceil(
             u128::from(self.risk.max_compute_unit_price),
             u128::from(self.risk.compute_unit_limit),
@@ -456,190 +402,33 @@ impl Engine {
         blockhash: &BlockhashContext,
         block_height: u64,
     ) -> ArbResult<Option<CycleReport>> {
-        // The caller fetches the canonical Clock sysvar once per engine cycle.
-        // Preserve its real slot, epoch and timestamp: DLMM volatility decay,
-        // activation checks, Raydium open_time and Token-2022 epoch fees all
-        // depend on these values. Never synthesize epoch/time as zero here.
-        let view = self.build_view(loop_def, clock)?;
-
-        // Stage 1 (docs/12): fee-adjusted marginal price filter, before any
-        // sizing. Depth-profile marginal rates are fee-free upper bounds of
-        // the realized rates, so a `Reject` verdict is definitive: no loan
-        // size can beat `1 + f_fl`. `Unknown` proceeds to exact evaluation.
-        if SpreadVerdict::Reject
-            == marginal_spread_filter(
-                loop_def,
-                self.dex.as_ref(),
-                self.flash
-                    .flash_fee_fraction(&loop_def.flash_reserve, &view),
-                0,
-                &view,
-            )
-        {
+        let evaluation = self.evaluate_loop_opportunity(loop_def, clock)?;
+        let Some(prepared) = evaluation.prepared else {
+            let _ = &evaluation;
             return Ok(None);
-        }
-        self.marginal_passes.fetch_add(1, Ordering::Relaxed);
-
-        let bounds = SizingBounds {
-            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
-            max_loan_amount: self.risk.max_notional_raw,
         };
+
+        let PreparedLoop {
+            view,
+            plan,
+            priority_fee_lamports,
+            tip_lamports,
+            oracle_quote,
+            sizing: report,
+            min_out_a,
+            min_out_b,
+            ..
+        } = prepared;
 
         let constraints = TxConstraints {
             max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
             max_tip_lamports: self.risk.max_tip_lamports,
             max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
-        if self.lamports_per_signature == 0
-            || self.lamports_per_signature > self.max_lamports_per_signature
-        {
-            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
-                format!(
-                    "lamports_per_signature {} outside 1..={}",
-                    self.lamports_per_signature, self.max_lamports_per_signature
-                ),
-            )));
-        }
-
-        let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-        let resolved = self.resolve_oracle_quote(&loop_def.loan_mint, clock.slot.0, now_ms)?;
-        let oracle_quote = resolved.quote;
-        let raw_per_lamport = resolved.raw_per_lamport;
-
-        let priority_fee_lamports =
-            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
-        let costs = ExternalCosts {
-            network_fee_lamports: self.lamports_per_signature,
-            priority_fee_lamports,
-            tip_lamports: 0,
-            raw_per_lamport,
-        };
-
-        let landing_tracker = self.landing_tracker.as_deref();
-        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let optimized = optimize_loan_amount_scored(
-            loop_def,
-            self.flash.as_ref(),
-            self.dex.as_ref(),
-            &view,
-            ScoredSizingOptions {
-                bounds,
-                max_candidates: self.strategy.optimizer_candidates,
-                depth_utilization_bps: self.strategy.borrow_liquidity_utilization_bps,
-                depth_safety_bps: self.strategy.borrow_depth_safety_bps,
-                costs: &costs,
-                score: |candidate: &ArbPlan| {
-                    landing_ev_score(
-                        candidate,
-                        priority_fee_lamports,
-                        tip_profit_bps,
-                        raw_per_lamport,
-                        self.risk.max_tip_lamports,
-                        self.strategy.landing_prior_bps,
-                        landing_tracker,
-                    )
-                },
-            },
-        );
-        let report = match optimized {
-            Ok(report) => {
-                self.exact_quotes.fetch_add(1, Ordering::Relaxed);
-                report
-            }
-            Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
-                self.exact_quotes.fetch_add(1, Ordering::Relaxed);
-                return Ok(None);
-            }
-            Err(err) => return Err(err),
-        };
-
-        let mut plan = report.plan;
-
-        let tip_cap = self.risk.max_tip_lamports;
-        let mut tip_lamports = dynamic_tip_lamports(
-            plan.gross_profit_raw,
-            self.strategy.jito_tip_profit_bps.unwrap_or(0),
-            raw_per_lamport,
-            tip_cap,
-        )?;
-        // Jito ignores bundle tips below its enforced minimum, so a sub-
-        // minimum tip is pure fee loss. Round a positive dynamic tip up to
-        // the minimum (the re-evaluation below prices the bumped tip
-        // exactly, so the profit gate stays honest). If the configured cap
-        // cannot even fund the minimum, no auction-eligible tip exists and
-        // the tip is dropped entirely.
-        if tip_lamports > 0 {
-            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-                tip_lamports = 0;
-            } else {
-                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-            }
-        }
-        if tip_lamports > 0 {
-            let costs = ExternalCosts {
-                tip_lamports,
-                ..costs
-            };
-            // A Jito bid changes transaction-level cost only. Preserve the
-            // exact quote/provenance and reprice instead of decoding and
-            // quoting both pools a second time.
-            plan.reprice_external_costs(&costs)?;
-        }
-        if plan.net_profit_raw >= self.risk.min_net_profit_raw {
-            self.above_min_profit.fetch_add(1, Ordering::Relaxed);
-        }
-
-        // Enforce the configured *net* profit floor on-chain through the
-        // closing swap's min_amount_out. The required output includes the
-        // flash-loan repayment, the already-priced external costs converted
-        // into loan-mint raw units, and the operator's minimum net-profit
-        // threshold. A stale quote or adverse execution therefore reverts
-        // atomically instead of merely repaying the loan at zero/low profit.
-        // Limits come from the shared tx_limits module so the scanner
-        // simulates under the exact same constraints.
         let limits = TxExecutionLimits::from(&self.risk);
-        let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
-
         let effective_staleness = self.effective_max_staleness_slots();
-        if let Some(exposure) = &self.pool_exposure {
-            exposure.check(
-                &loop_def.pool_a,
-                plan.loan_amount,
-                self.risk.max_pool_exposure_raw,
-            )?;
-            exposure.check(
-                &loop_def.pool_b,
-                plan.loan_amount,
-                self.risk.max_pool_exposure_raw,
-            )?;
-        }
-        if let Some(ledger) = &self.risk_ledger {
-            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
-                &plan,
-                &view,
-                clock.slot.0,
-                now_ms,
-                ledger,
-                effective_staleness,
-            )?;
-        } else {
-            self.executor.admit_only(
-                &plan,
-                &view,
-                clock.slot.0,
-                &self.risk,
-                effective_staleness,
-            )?;
-        }
 
         let tip = if tip_lamports > 0 {
-            if self.tip_accounts.is_empty() {
-                return Err(ArbError::Risk(
-                    arb_errors::RiskRejection::TransactionConstraints(
-                        "dynamic tip configured but no jito tip accounts are set".into(),
-                    ),
-                ));
-            }
             let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
             let index =
                 usize::try_from(mix64(clock.slot.0 ^ arb_types::now_unix_ns().0) % len.max(1))
@@ -749,7 +538,7 @@ impl Engine {
     /// Resolve and validate the freshness-bounded oracle quote (A2) for one
     /// loan mint: a live oracle is authoritative, WSOL falls back to identity,
     /// and a configured static price is the last resort.
-    fn resolve_oracle_quote(
+    pub(crate) fn resolve_oracle_quote(
         &self,
         loan_mint: &solana_pubkey::Pubkey,
         slot: u64,

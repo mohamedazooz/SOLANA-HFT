@@ -426,7 +426,7 @@ mod tests {
         assert!(!store.is_uncertain());
         assert_eq!(store.get(&a).unwrap().slot, Slot(20));
 
-        let mut regression = update(a, 10, 101);
+        let mut regression = update(a, 3, 101);
         regression.received_at_ns = UnixTimestampNs(22);
         assert!(matches!(
             store.apply(regression),

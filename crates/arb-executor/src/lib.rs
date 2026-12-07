@@ -481,9 +481,14 @@ impl ExecutionPolicy {
 }
 
 pub mod engine;
+pub mod funnel;
 pub mod landing;
+pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
+
+pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
+pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 
 /// Terminal result of one execution attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -832,9 +837,12 @@ mod tests {
             1,
             &risk(),
         );
-        if let Err(err) = result {
-            assert!(!err.to_string().contains("kill switch"), "{err}");
-        }
+        let err = result.expect_err("kill switch must block before simulator/submitter");
+        assert!(
+            err.to_string().contains("kill switch"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
