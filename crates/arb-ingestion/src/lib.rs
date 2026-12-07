@@ -100,17 +100,27 @@ impl IngestionPipeline {
 
     /// Publish one update after checking `dedup`, incrementing
     /// `duplicates_dropped` when suppressed.
+    ///
+    /// Commit/rollback protocol: the dedup state is only committed once the
+    /// update is durably in the bounded channel. On backpressure or a closed
+    /// channel the prior dedup entry is restored so a retry of the same
+    /// update is not silently suppressed forever.
     pub fn publish_deduped(
         &self,
         update: AccountUpdate,
         dedup: &mut DedupTracker,
     ) -> ArbResult<bool> {
+        let previous = dedup.observed(&update);
         if !dedup.accept(&update) {
             self.duplicates_dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(false);
         }
-        self.publish(update)?;
+        let pubkey = update.pubkey;
+        if let Err(err) = self.publish(update) {
+            dedup.restore(&pubkey, previous);
+            return Err(err);
+        }
         Ok(true)
     }
 
@@ -202,6 +212,26 @@ impl DedupTracker {
             std::collections::hash_map::Entry::Vacant(vac) => {
                 vac.insert(entry);
                 true
+            }
+        }
+    }
+
+    /// The `(slot, write_version)` entry currently stored for `update`'s
+    /// pubkey, captured before `accept` so a failed publish can be undone.
+    fn observed(&self, update: &AccountUpdate) -> Option<(u64, u64)> {
+        self.seen.get(&update.pubkey).copied()
+    }
+
+    /// Rolls back an `accept` that was not committed by a successful
+    /// publish: restores the previous entry, or drops the key entirely when
+    /// the update was the first observation for that pubkey.
+    fn restore(&mut self, pubkey: &Pubkey, previous: Option<(u64, u64)>) {
+        match previous {
+            Some(entry) => {
+                self.seen.insert(*pubkey, entry);
+            }
+            None => {
+                self.seen.remove(pubkey);
             }
         }
     }
@@ -316,5 +346,56 @@ mod tests {
         assert!(!pipeline.publish_deduped(u, &mut dedup).unwrap());
         assert_eq!(pipeline.duplicates_dropped(), 1);
         assert_eq!(pipeline.drain().len(), 1);
+    }
+
+    #[test]
+    fn publish_deduped_backpressure_rolls_back_dedup_state() {
+        let pipeline = IngestionPipeline::new(1);
+        let mut dedup = DedupTracker::new();
+        let key = Pubkey::new_unique();
+        pipeline
+            .publish_deduped(update(key, 10, 1), &mut dedup)
+            .unwrap();
+
+        // Channel is full: the next update hits backpressure.
+        let next = update(key, 11, 1);
+        assert!(matches!(
+            pipeline.publish_deduped(next.clone(), &mut dedup),
+            Err(ArbError::Ingestion(IngestionError::Backpressure))
+        ));
+
+        // After draining, a retry of the exact same update must publish:
+        // the failed attempt must not have permanently suppressed it.
+        assert_eq!(pipeline.drain().len(), 1);
+        assert!(pipeline.publish_deduped(next, &mut dedup).unwrap());
+        assert_eq!(pipeline.duplicates_dropped(), 0);
+        assert_eq!(pipeline.drain().len(), 1);
+    }
+
+    #[test]
+    fn publish_deduped_backpressure_restores_previous_entry() {
+        let pipeline = IngestionPipeline::new(1);
+        let mut dedup = DedupTracker::new();
+        let key = Pubkey::new_unique();
+        pipeline
+            .publish_deduped(update(key, 5, 2), &mut dedup)
+            .unwrap();
+
+        let newer = update(key, 6, 1);
+        assert!(matches!(
+            pipeline.publish_deduped(newer, &mut dedup),
+            Err(ArbError::Ingestion(IngestionError::Backpressure))
+        ));
+
+        // Rollback restores the previous (5, 2) entry: the stale slot is
+        // still a duplicate, and the newer slot can be republished.
+        assert!(!pipeline
+            .publish_deduped(update(key, 5, 2), &mut dedup)
+            .unwrap());
+        assert_eq!(pipeline.duplicates_dropped(), 1);
+        pipeline.drain();
+        assert!(pipeline
+            .publish_deduped(update(key, 6, 1), &mut dedup)
+            .unwrap());
     }
 }

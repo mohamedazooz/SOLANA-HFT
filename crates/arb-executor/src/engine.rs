@@ -1303,6 +1303,17 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let executor = if shadow {
+            executor
+        } else {
+            executor.with_signer_policy(arb_tx::SignerPolicy {
+                allowed_programs: vec![dex.program_id(), flash.program_id()],
+                allowed_tip_accounts: vec![],
+                max_tx_value_lamports: 1_000_000_000,
+                max_priority_fee_lamports: 1_000_000,
+                max_tip_lamports: 1_000_000,
+            })
+        };
 
         let engine = Engine::new(dex, flash, store, risk, strategy, executor, Vec::new());
 
@@ -1328,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_cycle_submits_after_simulation() {
+    fn shadow_cycle_stays_simulation_only() {
         let h = build_engine(true);
         let bh = MockBlockhashSource;
         let report = h
@@ -1346,13 +1357,13 @@ mod tests {
         assert!(report.net_profit_raw > 0, "net {}", report.net_profit_raw);
         assert!(report.loan_amount >= 2);
         match report.outcome {
-            ExecutionOutcome::Submitted { signature, .. } => {
-                assert_eq!(signature, Signature::from([9u8; 64]).to_string());
+            ExecutionOutcome::SimulatedOnly { reason, .. } => {
+                assert_eq!(reason, "app mode does not allow live submission");
             }
-            ExecutionOutcome::SimulatedOnly { .. } => panic!("shadow no longer blocks submit"),
-            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow fixture submits via RPC"),
+            ExecutionOutcome::Submitted { .. } => panic!("shadow mode must never submit"),
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow mode must never dispatch"),
         }
-        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
         // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(report.measured_cu_limit, 395_000);
