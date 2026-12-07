@@ -89,6 +89,7 @@ mod env;
 mod evaluation;
 mod kamino;
 mod pricing;
+mod providers;
 mod run;
 mod simulation;
 mod smoke;
@@ -97,7 +98,7 @@ mod snapshot;
 pub use cu_probe::run_cu_probe;
 pub use run::run;
 
-use candidates::{build_candidates, count_multi_pool_pairs};
+use candidates::{build_candidates, count_multi_pool_pairs, route_kind};
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     route_monitor_keys, select_monitored_pools, take_dirty_budget,

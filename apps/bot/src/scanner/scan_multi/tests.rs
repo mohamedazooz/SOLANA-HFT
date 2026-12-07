@@ -318,6 +318,71 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
 }
 
 #[test]
+fn route_kind_separates_same_dex_from_cross_dex_two_pool_routes() {
+    assert_eq!(
+        route_kind("Meteora-DLMM", "Meteora-DLMM"),
+        "same-dex-two-pool"
+    );
+    assert_eq!(
+        route_kind("Meteora-DLMM", "Raydium-CLMM"),
+        "cross-dex-two-pool"
+    );
+}
+
+#[test]
+fn documented_quotas_match_official_free_tier_limits() {
+    let helius = providers::documented_quota("https://mainnet.helius-rpc.com/?api-key=x")
+        .expect("helius quota");
+    assert_eq!(helius.req_per_sec, 10);
+    assert_eq!(helius.ws_connections, Some(5));
+
+    let alchemy = providers::documented_quota("https://solana-mainnet.g.alchemy.com/v2/key")
+        .expect("alchemy quota");
+    assert_eq!(alchemy.req_per_sec, 15);
+
+    let public =
+        providers::documented_quota("https://api.mainnet-beta.solana.com").expect("public quota");
+    assert_eq!(public.req_per_sec, 10);
+
+    assert!(providers::documented_quota("https://rpc.example-node.io").is_none());
+}
+
+#[test]
+fn endpoint_weights_honor_overrides_and_default_unknowns() {
+    std::env::set_var(
+        "PROVIDER_WEIGHT_OVERRIDES",
+        "example-node=7,unknown-provider=0",
+    );
+    let weights = providers::endpoint_weights(&[
+        "https://rpc.example-node.io".to_string(),
+        "https://mainnet.helius-rpc.com".to_string(),
+        "https://api.mainnet-beta.solana.com".to_string(),
+        "https://unknown-provider.io".to_string(),
+    ]);
+    std::env::remove_var("PROVIDER_WEIGHT_OVERRIDES");
+    assert_eq!(weights, vec![7, 10, 10, 0]);
+}
+
+#[test]
+fn weighted_rotation_visits_endpoints_proportionally_with_integer_math() {
+    let mut rotation = providers::WeightedRotation::new(vec![10, 15]);
+    let mut counts = [0usize; 2];
+    for _ in 0..50 {
+        counts[rotation.next()] += 1;
+    }
+    assert_eq!(counts, [20, 30]);
+
+    let mut rotation = providers::WeightedRotation::new(vec![0, 10]);
+    assert_eq!(rotation.next(), 1);
+    assert_eq!(rotation.next(), 1);
+
+    let mut rotation = providers::WeightedRotation::new(vec![0, 0]);
+    assert_eq!(rotation.next(), 0);
+    assert_eq!(rotation.next(), 1);
+    assert_eq!(rotation.next(), 0);
+}
+
+#[test]
 fn reevaluation_latency_percentiles_are_reportable() {
     let samples = [900, 100, 500, 300, 700];
     assert_eq!(latency_percentile_us(&samples, 0), Some(100));

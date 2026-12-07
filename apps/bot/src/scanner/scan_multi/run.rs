@@ -1,4 +1,32 @@
 use super::*;
+use arb_errors::ArbResult;
+use providers::{documented_quota, endpoint_weights, WeightedRotation};
+
+/// One WebSocket shard connects to its quota-assigned primary endpoint and
+/// keeps the remaining configured endpoints as failovers. Without weights,
+/// every shard connects to the first URL and one provider absorbs the whole
+/// subscription set (breaking concurrent-connection caps, e.g. Helius free
+/// tier = 5 connections).
+fn connect_ws_shard(
+    ws_urls: &[String],
+    weighted: bool,
+    rotation: &mut WeightedRotation,
+) -> ArbResult<SolanaWebSocketProvider> {
+    let endpoints = if !weighted || ws_urls.len() <= 1 {
+        ws_urls.to_vec()
+    } else {
+        let primary = rotation.next();
+        let mut endpoints = Vec::with_capacity(ws_urls.len());
+        endpoints.push(ws_urls[primary].clone());
+        for (index, url) in ws_urls.iter().enumerate() {
+            if index != primary {
+                endpoints.push(url.clone());
+            }
+        }
+        endpoints
+    };
+    SolanaWebSocketProvider::connect(endpoints)
+}
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
@@ -217,12 +245,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ws_account_keys.push(CLOCK_SYSVAR_ID);
     }
 
+    let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
+    let mut ws_rotation = WeightedRotation::new(endpoint_weights(&ws_urls));
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     for chunk in ws_account_keys.chunks(ws_shard_size) {
-        let mut feed = SolanaWebSocketProvider::connect(ws_urls.clone()).map_err(|_| {
-            std::io::Error::other("could not connect to configured WebSocket endpoints")
-        })?;
+        let mut feed =
+            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|_| {
+                std::io::Error::other("could not connect to configured WebSocket endpoints")
+            })?;
         feed.subscribe(chunk)?;
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
@@ -264,6 +295,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
         log_route_event("initial_route_evaluated", route_index, 0, evaluation);
     }
+    let provider_quotas: Vec<Value> = ws_urls
+        .iter()
+        .map(|url| match documented_quota(url) {
+            Some(quota) => serde_json::json!({
+                "endpoint": url,
+                "documented_req_per_sec": quota.req_per_sec,
+                "monthly_units": quota.monthly_units,
+                "documented_ws_connections": quota.ws_connections,
+                "source": quota.source,
+            }),
+            None => serde_json::json!({
+                "endpoint": url,
+                "documented_req_per_sec": Value::Null,
+                "monthly_units": "unverified",
+                "documented_ws_connections": Value::Null,
+                "source": Value::Null,
+            }),
+        })
+        .collect();
     println!(
         "{}",
         serde_json::json!({
@@ -275,6 +325,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "ws_accounts": ws_account_keys.len(),
             "ws_shards": feeds.len(),
             "ws_shard_size": ws_shard_size,
+            "weighted_ws_sharding": weighted_sharding,
+            "provider_quotas": provider_quotas,
             "inventory_rescan_seconds": rescan_seconds
         })
     );
@@ -332,12 +384,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size)
                             >= ws_shard_size
                         {
-                            let mut feed = SolanaWebSocketProvider::connect(ws_urls.clone())
-                                .map_err(|_| {
-                                    std::io::Error::other(
-                                        "could not connect an inventory-rescan WebSocket shard",
-                                    )
-                                })?;
+                            let mut feed =
+                                connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
+                                    .map_err(|_| {
+                                        std::io::Error::other(
+                                            "could not connect an inventory-rescan WebSocket shard",
+                                        )
+                                    })?;
                             feed.subscribe(&[*key])?;
                             feeds.push(feed);
                             feed_shard_sizes.push(1);
@@ -560,8 +613,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             for key in newly_discovered {
                 if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
-                    let mut feed =
-                        SolanaWebSocketProvider::connect(ws_urls.clone()).map_err(|_| {
+                    let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
+                        .map_err(|_| {
                             std::io::Error::other("could not connect an additional WebSocket shard")
                         })?;
                     feed.subscribe(&[key])?;
@@ -633,6 +686,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_a_dex": candidate.pool_a_dex,
                 "pool_b": candidate.pool_b,
                 "pool_b_dex": candidate.pool_b_dex,
+                "route_kind": route_kind(candidate.pool_a_dex, candidate.pool_b_dex),
                 "pool_a_ws_slot": slot_a,
                 "pool_b_ws_slot": slot_b,
                 "pool_accounts_same_slot": pool_accounts_same_slot,

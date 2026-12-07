@@ -143,6 +143,7 @@ pub(super) fn evaluate_candidate(
         "pool_a_dex": candidate.pool_a_dex,
         "pool_b": candidate.pool_b,
         "pool_b_dex": candidate.pool_b_dex,
+        "route_kind": route_kind(candidate.pool_a_dex, candidate.pool_b_dex),
         "quote_slot": view.clock.slot.0,
         "all_quote_accounts_same_slot": true,
         "snapshot_account_count": view.len(),

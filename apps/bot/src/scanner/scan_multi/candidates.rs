@@ -35,6 +35,18 @@ pub(super) fn build_candidates(
         .collect()
 }
 
+/// Route taxonomy: two pools on one DEX share one program, one fee model,
+/// and one adapter (and one swap can dirty both pools), while a cross-DEX
+/// route prices two independent programs through two adapters. The kind is
+/// reported with every evaluation so accounting is never ambiguous.
+pub(super) fn route_kind(pool_a_dex: &str, pool_b_dex: &str) -> &'static str {
+    if pool_a_dex == pool_b_dex {
+        "same-dex-two-pool"
+    } else {
+        "cross-dex-two-pool"
+    }
+}
+
 fn intern_dex(dex: &str) -> &'static str {
     match dex {
         "Meteora-DLMM" => "Meteora-DLMM",
