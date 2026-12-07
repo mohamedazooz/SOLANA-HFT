@@ -5,6 +5,9 @@
 //! - Every quote carries slot/provenance.
 //! - No protocol math in this crate.
 
+pub mod opportunity;
+pub use opportunity::{OpportunityStage, ProfitBreakdown};
+
 use serde::{Deserialize, Serialize};
 use solana_pubkey::Pubkey;
 use std::collections::HashMap;

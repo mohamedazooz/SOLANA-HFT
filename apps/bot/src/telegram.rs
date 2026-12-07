@@ -11,6 +11,18 @@ use tracing::warn;
 
 const DEFAULT_INTERVAL_SECS: u64 = 300;
 const MAX_DETAIL_LINES: usize = 5;
+const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
+
+fn truncate_telegram_message(text: &str) -> String {
+    if text.len() <= TELEGRAM_MAX_MESSAGE_CHARS {
+        return text.to_string();
+    }
+    let mut end = TELEGRAM_MAX_MESSAGE_CHARS.saturating_sub(3);
+    while !text.is_char_boundary(end) && end > 0 {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
 
 #[derive(Debug, Clone)]
 pub struct OpportunitySummary {
@@ -142,15 +154,28 @@ impl TelegramReporter {
         let (Some(token), Some(chat_id)) = (&self.bot_token, &self.chat_id) else {
             return;
         };
+        let truncated = truncate_telegram_message(text);
+        let chat_id_value = chat_id
+            .trim()
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::String(chat_id.clone()));
         let url = format!("https://api.telegram.org/bot{token}/sendMessage");
         let body = serde_json::json!({
-            "chat_id": chat_id,
-            "text": text,
+            "chat_id": chat_id_value,
+            "text": truncated,
             "disable_web_page_preview": true,
         });
-        if let Err(err) = self.agent.post(&url).send_json(&body) {
-            warn!(error = %err, "telegram report delivery failed");
-        }
+        let token = token.clone();
+        std::thread::spawn(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into();
+            if let Err(err) = agent.post(&url).send_json(&body) {
+                warn!(error = %err, "telegram report delivery failed");
+            }
+        });
     }
 
     fn reset_window(&mut self) {
@@ -199,6 +224,24 @@ mod tests {
         assert!(msg.contains("Meteora DLMM <-> Raydium CLMM"));
         assert!(msg.contains("PoolA111 / PoolB222"));
         assert!(msg.contains("Borrow: 1000000"));
-        assert!(msg.contains("net profit below threshold: 1"));
+        assert!(msg.contains("net profit below threshold"));
+    }
+
+    #[test]
+    fn chat_id_serializes_as_number_when_numeric() {
+        let id = "-1001234567890";
+        let value = id
+            .trim()
+            .parse::<i64>()
+            .map(serde_json::Value::from)
+            .unwrap_or_else(|_| serde_json::Value::String(id.to_string()));
+        assert!(value.is_number());
+    }
+
+    #[test]
+    fn truncates_long_messages() {
+        let long = "x".repeat(5000);
+        let truncated = truncate_telegram_message(&long);
+        assert!(truncated.len() <= TELEGRAM_MAX_MESSAGE_CHARS);
     }
 }

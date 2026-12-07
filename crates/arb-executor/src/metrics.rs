@@ -125,6 +125,13 @@ pub struct Metrics {
     pub evaluation_execution_latency: LatencyHistogram,
     pub reconciliation_latency: LatencyHistogram,
     pub ingest_normalize_latency: LatencyHistogram,
+    pub ws_receive_latency: LatencyHistogram,
+    pub account_decode_latency: LatencyHistogram,
+    pub state_update_latency: LatencyHistogram,
+    pub snapshot_publish_latency: LatencyHistogram,
+    pub quote_latency: LatencyHistogram,
+    pub profit_calculation_latency: LatencyHistogram,
+    pub risk_check_latency: LatencyHistogram,
     pub quote_size_latency: LatencyHistogram,
     pub compose_simulate_latency: LatencyHistogram,
     pub sign_send_latency: LatencyHistogram,
@@ -347,6 +354,41 @@ impl Metrics {
             &mut out,
             "hft_ingest_normalize_duration_seconds",
             "Ingestion normalization and store application duration in seconds",
+        );
+        self.ws_receive_latency.render(
+            &mut out,
+            "hft_ws_receive_duration_seconds",
+            "WebSocket batch receive-to-process latency in seconds",
+        );
+        self.account_decode_latency.render(
+            &mut out,
+            "hft_account_decode_duration_seconds",
+            "Account update normalization duration in seconds",
+        );
+        self.state_update_latency.render(
+            &mut out,
+            "hft_state_update_duration_seconds",
+            "Account store apply duration in seconds",
+        );
+        self.snapshot_publish_latency.render(
+            &mut out,
+            "hft_snapshot_publish_duration_seconds",
+            "Snapshot bundle publish duration in seconds",
+        );
+        self.quote_latency.render(
+            &mut out,
+            "hft_quote_duration_seconds",
+            "Exact quote evaluation duration in seconds",
+        );
+        self.profit_calculation_latency.render(
+            &mut out,
+            "hft_profit_calculation_duration_seconds",
+            "Net profit calculation duration in seconds",
+        );
+        self.risk_check_latency.render(
+            &mut out,
+            "hft_risk_check_duration_seconds",
+            "Risk gate admission duration in seconds",
         );
         self.quote_size_latency.render(
             &mut out,

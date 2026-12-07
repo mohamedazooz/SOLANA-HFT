@@ -1,0 +1,509 @@
+//! Discovery-only loop evaluation (quote + profit + risk), separate from execution.
+
+use crate::engine::{Engine, MIN_LOAN_AMOUNT};
+use crate::landing::LandingTracker;
+use arb_errors::{ArbError, ArbResult};
+use arb_strategy::costs::OracleQuote;
+use arb_strategy::evaluation::{
+    dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
+};
+use arb_strategy::optimizer::{
+    optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds, SizingReport,
+};
+use arb_strategy::risk::RiskGate;
+use arb_strategy::tx_limits::TxExecutionLimits;
+use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
+use arb_tx::MIN_BUNDLE_TIP_LAMPORTS;
+use arb_types::{ClockContext, OpportunityStage, ProfitBreakdown, SnapshotView};
+
+/// Material needed to compose/simulate/submit after discovery stages pass.
+#[derive(Debug)]
+pub struct PreparedLoop {
+    pub view: SnapshotView,
+    pub plan: ArbPlan,
+    pub priority_fee_lamports: u64,
+    pub tip_lamports: u64,
+    pub oracle_quote: Option<OracleQuote>,
+    pub sizing: SizingReport,
+    pub min_out_a: u64,
+    pub min_out_b: u64,
+    pub breakdown: ProfitBreakdown,
+}
+
+/// Result of evaluating one loop without touching signers or submission transports.
+#[derive(Debug)]
+pub struct LoopEvaluationOutcome {
+    pub stage: OpportunityStage,
+    pub breakdown: ProfitBreakdown,
+    pub prepared: Option<PreparedLoop>,
+}
+
+fn mix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn landing_ev_score(
+    plan: &ArbPlan,
+    priority_fee_lamports: u64,
+    tip_profit_bps: u16,
+    raw_per_lamport: Option<(u64, u64)>,
+    max_tip_lamports: u64,
+    prior_landing_bps: u16,
+    tracker: Option<&LandingTracker>,
+) -> (i128, i128) {
+    let tip_cap = max_tip_lamports;
+    let mut tip_lamports = match dynamic_tip_lamports(
+        plan.gross_profit_raw,
+        tip_profit_bps,
+        raw_per_lamport,
+        tip_cap,
+    ) {
+        Ok(tip) => tip,
+        Err(_) => return (i128::MIN, i128::MIN),
+    };
+    if tip_lamports > 0 {
+        if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+            tip_lamports = 0;
+        } else {
+            tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+        }
+    }
+    let tip_cost_raw =
+        match convert_costs_conservative(tip_lamports, &plan.loop_def.loan_mint, raw_per_lamport) {
+            Ok(value) => match i128::try_from(value) {
+                Ok(value) => value,
+                Err(_) => return (i128::MIN, i128::MIN),
+            },
+            Err(_) => return (i128::MIN, i128::MIN),
+        };
+    let Some(net_profit_raw) = plan.net_profit_raw.checked_sub(tip_cost_raw) else {
+        return (i128::MIN, i128::MIN);
+    };
+    let bid_lamports = priority_fee_lamports.saturating_add(tip_lamports);
+    let probability = tracker
+        .and_then(|source| source.probability(bid_lamports))
+        .unwrap_or((u128::from(prior_landing_bps), 10_000));
+    let ev = expected_value(net_profit_raw, probability).unwrap_or(i128::MIN);
+    (ev, net_profit_raw)
+}
+
+fn breakdown_from_plan(
+    plan: &ArbPlan,
+    network_fee_lamports: u64,
+    priority_fee_lamports: u64,
+    tip_lamports: u64,
+    min_required: i128,
+    quote_slot: u64,
+    decision: &str,
+    rejection_reason: Option<String>,
+) -> ProfitBreakdown {
+    ProfitBreakdown::from_plan_parts(
+        plan.loop_def.loan_mint,
+        plan.loan_amount,
+        plan.leg_a.amount_out,
+        plan.leg_a.fee,
+        plan.leg_b.amount_out,
+        plan.leg_b.fee,
+        plan.loan_amount,
+        plan.flash_terms.origination_fee,
+        network_fee_lamports,
+        priority_fee_lamports,
+        tip_lamports,
+        plan.gross_profit_raw,
+        plan.cost_lamports,
+        plan.net_profit_raw,
+        min_required,
+        quote_slot,
+        decision,
+        rejection_reason,
+    )
+}
+
+impl Engine {
+    /// Quote and profit evaluation only; does not compose, simulate, or submit.
+    pub fn evaluate_loop_opportunity(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+    ) -> ArbResult<LoopEvaluationOutcome> {
+        self.funnel
+            .state_valid
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let view = match self.build_view(loop_def, clock) {
+            Ok(v) => v,
+            Err(err) => {
+                self.funnel
+                    .quote_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        if SpreadVerdict::Reject
+            == marginal_spread_filter(
+                loop_def,
+                self.dex.as_ref(),
+                self.flash
+                    .flash_fee_fraction(&loop_def.flash_reserve, &view),
+                0,
+                &view,
+            )
+        {
+            self.funnel
+                .marginal_reject
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let breakdown = ProfitBreakdown::from_plan_parts(
+                loop_def.loan_mint,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                self.risk.min_net_profit_raw,
+                clock.slot.0,
+                "marginal_reject",
+                Some("marginal spread filter rejected".into()),
+            );
+            return Ok(LoopEvaluationOutcome {
+                stage: OpportunityStage::MarginalRejected,
+                breakdown,
+                prepared: None,
+            });
+        }
+        self.funnel
+            .marginal_pass
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if self.lamports_per_signature == 0
+            || self.lamports_per_signature > self.max_lamports_per_signature
+        {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                format!(
+                    "lamports_per_signature {} outside 1..={}",
+                    self.lamports_per_signature, self.max_lamports_per_signature
+                ),
+            )));
+        }
+
+        let bounds = SizingBounds {
+            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            max_loan_amount: self.risk.max_notional_raw,
+        };
+
+        let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
+        let resolved = self.resolve_oracle_quote(&loop_def.loan_mint, clock.slot.0, now_ms)?;
+        let oracle_quote = resolved.quote;
+        let raw_per_lamport = resolved.raw_per_lamport;
+
+        let priority_fee_lamports =
+            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
+        let costs = ExternalCosts {
+            network_fee_lamports: self.lamports_per_signature,
+            priority_fee_lamports,
+            tip_lamports: 0,
+            raw_per_lamport,
+        };
+
+        let landing_tracker = self.landing_tracker.as_deref();
+        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let optimized = optimize_loan_amount_scored(
+            loop_def,
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            ScoredSizingOptions {
+                bounds,
+                max_candidates: self.strategy.optimizer_candidates,
+                depth_utilization_bps: self.strategy.borrow_liquidity_utilization_bps,
+                depth_safety_bps: self.strategy.borrow_depth_safety_bps,
+                costs: &costs,
+                score: |candidate: &ArbPlan| {
+                    landing_ev_score(
+                        candidate,
+                        priority_fee_lamports,
+                        tip_profit_bps,
+                        raw_per_lamport,
+                        self.risk.max_tip_lamports,
+                        self.strategy.landing_prior_bps,
+                        landing_tracker,
+                    )
+                },
+            },
+        );
+        let report = match optimized {
+            Ok(report) => {
+                self.funnel
+                    .exact_priced
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                report
+            }
+            Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
+                self.funnel
+                    .exact_priced
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let breakdown = ProfitBreakdown::from_plan_parts(
+                    loop_def.loan_mint,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    priority_fee_lamports,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.risk.min_net_profit_raw,
+                    clock.slot.0,
+                    "no_feasible_size",
+                    Some(message),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::QuoteValid,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+            Err(err) => {
+                self.funnel
+                    .quote_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        let mut plan = report.plan.clone();
+        self.funnel
+            .profit_calculated
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let tip_cap = self.risk.max_tip_lamports;
+        let mut tip_lamports = dynamic_tip_lamports(
+            plan.gross_profit_raw,
+            self.strategy.jito_tip_profit_bps.unwrap_or(0),
+            raw_per_lamport,
+            tip_cap,
+        )?;
+        if tip_lamports > 0 {
+            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+                tip_lamports = 0;
+            } else {
+                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+            }
+        }
+        if tip_lamports > 0 {
+            let costs = ExternalCosts {
+                tip_lamports,
+                ..costs
+            };
+            plan.reprice_external_costs(&costs)?;
+        }
+
+        let profitable = plan.net_profit_raw >= self.risk.min_net_profit_raw;
+        if profitable {
+            self.funnel
+                .above_min_profit
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        let mut stage = if profitable {
+            OpportunityStage::Profitable
+        } else {
+            OpportunityStage::ProfitCalculated
+        };
+
+        let mut rejection = if profitable {
+            None
+        } else {
+            Some(format!(
+                "net profit {} below threshold {}",
+                plan.net_profit_raw, self.risk.min_net_profit_raw
+            ))
+        };
+
+        if !profitable {
+            let breakdown = breakdown_from_plan(
+                &plan,
+                self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                self.risk.min_net_profit_raw,
+                plan.provenance.slot.0,
+                "below_min_profit",
+                rejection.clone(),
+            );
+            return Ok(LoopEvaluationOutcome {
+                stage,
+                breakdown,
+                prepared: None,
+            });
+        }
+
+        let limits = TxExecutionLimits::from(&self.risk);
+        let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
+
+        let effective_staleness = self.effective_max_staleness_slots();
+        if let Some(exposure) = &self.pool_exposure {
+            if let Err(err) = exposure.check(
+                &loop_def.pool_a,
+                plan.loan_amount,
+                self.risk.max_pool_exposure_raw,
+            ) {
+                self.funnel
+                    .risk_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "risk_reject",
+                    Some(err.to_string()),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::Profitable,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+            if let Err(err) = exposure.check(
+                &loop_def.pool_b,
+                plan.loan_amount,
+                self.risk.max_pool_exposure_raw,
+            ) {
+                self.funnel
+                    .risk_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "risk_reject",
+                    Some(err.to_string()),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::Profitable,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+        }
+
+        let risk_result = if let Some(ledger) = &self.risk_ledger {
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
+                &plan,
+                &view,
+                clock.slot.0,
+                now_ms,
+                ledger,
+                effective_staleness,
+            )
+        } else {
+            self.executor
+                .admit_only(&plan, &view, clock.slot.0, &self.risk, effective_staleness)
+        };
+
+        match risk_result {
+            Ok(()) => {
+                self.funnel
+                    .risk_pass
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                stage = OpportunityStage::RiskApproved;
+            }
+            Err(err) => {
+                self.funnel
+                    .risk_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "risk_reject",
+                    Some(err.to_string()),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::Profitable,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+        }
+
+        stage = OpportunityStage::ExecutionEligible;
+        self.funnel
+            .execution_eligible
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        if tip_lamports > 0 && self.tip_accounts.is_empty() {
+            self.funnel
+                .execution_unavailable
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            rejection = Some("dynamic tip configured but no jito tip accounts are set".into());
+            let breakdown = breakdown_from_plan(
+                &plan,
+                self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                self.risk.min_net_profit_raw,
+                plan.provenance.slot.0,
+                "execution_unavailable",
+                rejection.clone(),
+            );
+            return Ok(LoopEvaluationOutcome {
+                stage: OpportunityStage::ExecutionEligible,
+                breakdown,
+                prepared: None,
+            });
+        }
+
+        let breakdown = breakdown_from_plan(
+            &plan,
+            self.lamports_per_signature,
+            priority_fee_lamports,
+            tip_lamports,
+            self.risk.min_net_profit_raw,
+            plan.provenance.slot.0,
+            "execution_ready",
+            None,
+        );
+
+        Ok(LoopEvaluationOutcome {
+            stage,
+            breakdown: breakdown.clone(),
+            prepared: Some(PreparedLoop {
+                view,
+                plan,
+                priority_fee_lamports,
+                tip_lamports,
+                oracle_quote,
+                sizing: report,
+                min_out_a,
+                min_out_b,
+                breakdown,
+            }),
+        })
+    }
+}
