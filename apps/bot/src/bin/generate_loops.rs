@@ -231,10 +231,8 @@ mod tests {
         assert_eq!(cfg.strategy.loops.len(), 1);
         assert_eq!(cfg.app_mode, arb_config::AppMode::Production);
         assert!(cfg.enable_live_submit);
-        assert!(
-            cfg.validate().is_err(),
-            "production default still requires a signer and an rpc url"
-        );
+        cfg.validate()
+            .expect("production default no longer requires a signer or an rpc url");
         let offline = arb_config::Config {
             app_mode: arb_config::AppMode::ReadOnly,
             enable_live_submit: false,
