@@ -613,7 +613,12 @@ impl Executor {
             .simulator
             .simulate(sealed)
             .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
-        let _ = (report.units_consumed, risk.compute_unit_limit);
+        if report.units_consumed > u64::from(risk.compute_unit_limit) {
+            return Err(ArbError::Simulation(SimulationError::Failed(format!(
+                "measured compute units {} exceed the execution compute-unit limit {}",
+                report.units_consumed, risk.compute_unit_limit
+            ))));
+        }
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
@@ -1010,7 +1015,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_unit_overrun_still_submits() {
+    fn compute_unit_overrun_is_rejected_fail_closed() {
         let calls = Arc::new(AtomicUsize::new(0));
         let (composed, sealed_tx, signer_policy) = live_fixture();
         let exec = Executor::new(
@@ -1026,7 +1031,7 @@ mod tests {
             KillSwitch::new(),
         )
         .with_signer_policy(signer_policy);
-        let outcome = exec
+        let error = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
@@ -1037,16 +1042,15 @@ mod tests {
                 1,
                 &risk(),
             )
-            .expect("configured compute-unit cap no longer blocks submission");
-        match outcome {
-            ExecutionOutcome::Submitted { units_consumed, .. } => {
-                assert_eq!(units_consumed, 2_000_000);
-            }
-            ExecutionOutcome::SimulatedOnly { .. } | ExecutionOutcome::BundleSubmitted { .. } => {
-                panic!("fixture submits via RPC");
-            }
-        }
-        assert!(calls.load(Ordering::SeqCst) >= 1);
+            .expect_err(
+                "measured compute units above the execution limit must reject before submission",
+            );
+        assert!(matches!(error, ArbError::Simulation(_)), "got {error:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "simulation ran exactly once and no submission followed"
+        );
     }
 
     #[test]

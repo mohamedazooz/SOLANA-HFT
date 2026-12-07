@@ -688,4 +688,152 @@ mod tests {
         ledger.record_realized_pnl(T0, -50);
         assert_eq!(ledger.daily_loss_lamports(T0), 50);
     }
+
+    fn multi_hop_gate_view() -> arb_types::SnapshotView {
+        let key = solana_pubkey::Pubkey::new_unique();
+        arb_types::SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            std::collections::HashMap::from([(
+                key,
+                arb_types::AccountSnapshot {
+                    pubkey: key,
+                    owner: solana_pubkey::Pubkey::new_unique(),
+                    data: std::sync::Arc::from(&[0u8; 8][..]),
+                    slot: arb_types::Slot(1),
+                    write_version: arb_types::WriteVersion(1),
+                    provider: arb_types::ProviderId::new("test"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                },
+            )]),
+        )
+    }
+
+    fn multi_hop_gate_plan(
+        net: i128,
+        gross: i128,
+        priority_fee: u64,
+        tip: u64,
+    ) -> crate::graph::MultiHopArbPlan {
+        let mint = solana_pubkey::Pubkey::new_unique();
+        let mut fee_ledger = arb_types::FeeLedger::default();
+        fee_ledger.add(
+            arb_types::FeeComponent::PriorityFeeLamports,
+            priority_fee,
+            mint,
+        );
+        fee_ledger.add(arb_types::FeeComponent::JitoTipLamports, tip, mint);
+        let provenance = arb_types::QuoteProvenance {
+            slot: arb_types::Slot(1),
+            provider: arb_types::ProviderId::new("test"),
+            account_digests: Vec::new(),
+            computed_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let direction = crate::LegDirection {
+            swap_for_y: arb_types::SwapForY(true),
+            input_mint: mint,
+            output_mint: solana_pubkey::Pubkey::new_unique(),
+        };
+        crate::graph::MultiHopArbPlan {
+            route: crate::graph::MultiHopRoute {
+                flash_reserve: solana_pubkey::Pubkey::new_unique(),
+                loan_mint: mint,
+                hops: vec![
+                    crate::graph::RouteHop {
+                        pool: solana_pubkey::Pubkey::new_unique(),
+                        direction,
+                    },
+                    crate::graph::RouteHop {
+                        pool: solana_pubkey::Pubkey::new_unique(),
+                        direction,
+                    },
+                ],
+            },
+            loan_amount: 1_000,
+            flash_terms: arb_protocol_interface::FlashLoanTerms {
+                principal: 1_000,
+                repay_amount: 1_000,
+                origination_fee: 0,
+                mint,
+                required_accounts: Vec::new(),
+                provenance: provenance.clone(),
+            },
+            legs: Vec::new(),
+            total_repayment: 1_000,
+            cost_lamports: u64::try_from(gross.saturating_sub(net)).unwrap_or(0),
+            gross_profit_raw: gross,
+            net_profit_raw: net,
+            max_price_impact_bps: None,
+            total_required_accounts: 8,
+            fee_ledger,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn multi_hop_gate_admits_positive_plan_with_full_dynamic_costs() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        gate.admit_multi_hop(
+            &multi_hop_gate_plan(2_000, 10_000, 10_000, 100_000),
+            &multi_hop_gate_view(),
+            1,
+        )
+        .expect("positive full-cost plan clears the multi-hop gate");
+    }
+
+    #[test]
+    fn multi_hop_gate_rejects_net_below_threshold_before_composition() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(-1, 10_000, 10_000, 100_000),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("negative net must reject");
+        assert!(
+            matches!(
+                error,
+                ArbError::Risk(RiskRejection::NetProfitBelowThreshold { .. })
+            ),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn multi_hop_gate_rejects_priority_fee_and_tip_over_caps() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(2_000, 10_000, 100_001, 0),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("priority fee over cap must reject");
+        assert!(
+            matches!(error, ArbError::Risk(RiskRejection::PriorityFeeCap { .. })),
+            "got {error:?}"
+        );
+
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(2_000, 10_000, 10_000, 500_001),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("tip over cap must reject");
+        assert!(
+            matches!(error, ArbError::Risk(RiskRejection::UnknownFeeInput(_))),
+            "got {error:?}"
+        );
+    }
 }
