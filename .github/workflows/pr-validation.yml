@@ -30,7 +30,7 @@ jobs:
       - name: Check required documentation consistency
         run: |
           for doc in \
-            docs/DLMM_ARBITRAGE_AUDIT.md \
+            docs/DOCUMENTATION.md \
             docs/DLMM_QUOTE_ENGINE.md \
             docs/BIN_ARRAY_AND_BITMAP.md \
             docs/DYNAMIC_FEES.md \
@@ -41,7 +41,8 @@ jobs:
             docs/WEBSOCKET_SNAPSHOT_ARCHITECTURE.md \
             docs/TESTING_AND_VALIDATION.md \
             docs/GITHUB_ACTIONS.md \
-            ROADMAP.md; do
+            docs/audit/README.md \
+            docs/archive/ROADMAP.md; do
             test -s "$doc" || { echo "Missing or empty required doc: $doc"; exit 1; }
           done
       - name: Setup Rust Toolchain

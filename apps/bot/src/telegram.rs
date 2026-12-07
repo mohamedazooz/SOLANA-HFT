@@ -42,7 +42,6 @@ pub struct TelegramReporter {
     chat_id: Option<String>,
     interval: Duration,
     last_sent: Instant,
-    agent: ureq::Agent,
     evaluated_count: u64,
     submitted_count: u64,
     failed_count: u64,
@@ -66,16 +65,11 @@ impl TelegramReporter {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_INTERVAL_SECS);
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
         Self {
             bot_token,
             chat_id,
             interval: Duration::from_secs(interval_secs),
             last_sent: Instant::now(),
-            agent,
             evaluated_count: 0,
             submitted_count: 0,
             failed_count: 0,
@@ -166,7 +160,6 @@ impl TelegramReporter {
             "text": truncated,
             "disable_web_page_preview": true,
         });
-        let token = token.clone();
         std::thread::spawn(move || {
             let agent: ureq::Agent = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(5)))
@@ -200,7 +193,6 @@ mod tests {
             chat_id: None,
             interval: Duration::from_secs(300),
             last_sent: Instant::now(),
-            agent: ureq::Agent::new_with_defaults(),
             evaluated_count: 0,
             submitted_count: 0,
             failed_count: 0,

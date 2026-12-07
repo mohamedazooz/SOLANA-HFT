@@ -1,6 +1,7 @@
 # SOLANA-HFT — Documentation Index
 
-**Last updated:** 2026-12-07  
+**Last updated:** 2026-12-07
+
 Use this file as the single entry point. Older scattered audits at the repo root were removed to avoid confusion.
 
 ## 1. Start here (operators & agents)

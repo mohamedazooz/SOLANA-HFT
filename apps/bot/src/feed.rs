@@ -43,6 +43,12 @@ impl FeedState {
             };
         }
     }
+
+    pub(crate) fn halt(&mut self, reason: impl Into<String>) {
+        *self = Self::Halted {
+            reason: reason.into(),
+        };
+    }
 }
 
 /// Returns whether a disconnect barrier appears later in this already-drained
@@ -215,7 +221,7 @@ pub(crate) fn process_account_updates(
             if is_fatal_state_error(&err) {
                 let reason = format!("account feed state integrity failure: {err}");
                 bot.store.mark_uncertain_external(reason.clone());
-                feed_state.degrade(reason);
+                feed_state.halt(reason);
                 error!(error = %err, "account feed state became unsafe; cycle continues");
                 return false;
             }

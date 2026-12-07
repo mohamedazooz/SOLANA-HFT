@@ -1,8 +1,8 @@
 # دليل Discovery و Flash Sizing في SOLANA-HFT
 
-> **تاريخ المراجعة:** 2026-12-07  
-> **المستودع:** `mohamedazooz/SOLANA-HFT`  
-> **مرجع إنجليزي متزامن مع الكود:** [`../audit/dalil.md`](../audit/dalil.md) — فهرس التوثيق: [`../DOCUMENTATION.md`](../DOCUMENTATION.md)  
+> **تاريخ المراجعة:** 2026-12-07
+> **المستودع:** `mohamedazooz/SOLANA-HFT`
+> **مرجع إنجليزي متزامن مع الكود:** [`../audit/dalil.md`](../audit/dalil.md) — فهرس التوثيق: [`../DOCUMENTATION.md`](../DOCUMENTATION.md)
 > **الغرض:** مرجع معماري وتعليمي يشرح اكتشاف الـ Pools والمسارات، الـ Snapshot، حجم قرض Flash Loan، وبوابات المخاطر.
 
 ---
