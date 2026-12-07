@@ -3,16 +3,19 @@
 
 use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
 use arb_executor::metrics::Metrics;
-use arb_executor::BlockhashSource;
+use arb_executor::{BlockhashContext, BlockhashSource};
 use arb_ingestion::AccountUpdate;
 use arb_provider::AccountFetcher;
+use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
 use arb_strategy::ArbLoop;
-use arb_tx::FlashArbAccounts;
+use arb_tx::{FlashArbAccounts, MultiHopFlashArbAccounts};
 use arb_types::ClockContext;
 use solana_pubkey::Pubkey;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
 
 use crate::bot::Bot;
 use crate::feed::{apply_fetch_round, apply_snapshots_round};
@@ -475,6 +478,31 @@ impl Bot {
             tg.maybe_flush();
         }
 
+        if !self.feed.is_healthy() {
+            self.store
+                .mark_uncertain_external("WebSocket feed disconnected before multi-hop evaluation");
+            return Ok(true);
+        }
+
+        match self.run_multi_hop_stage(&loops, clock, wallet, &blockhash, block_height) {
+            Ok(false) => {}
+            Ok(true) => cycle_had_error = true,
+            Err(err) => {
+                if is_fatal_state_error(&err) {
+                    self.kill_switch
+                        .engage("state uncertainty or fork detected");
+                    return Err(err);
+                }
+                match &err {
+                    ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
+                    ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
+                    _ => Metrics::inc(&self.metrics.plans_rejected),
+                }
+                warn!(error = %err, "multi-hop cycle rejected");
+                cycle_had_error = true;
+            }
+        }
+
         if self.engine.strategy.reconcile_every_n_cycles > 0 {
             self.cycles_since_reconcile = self.cycles_since_reconcile.saturating_add(1);
             if self.cycles_since_reconcile >= self.engine.strategy.reconcile_every_n_cycles {
@@ -580,6 +608,218 @@ impl Bot {
     fn classify_cycle_error(&self, err: ArbError) -> ArbResult<bool> {
         warn!(error = %err, "cycle step failed; continuing");
         Ok(true)
+    }
+
+    /// Builds the directed pool graph over every configured loop pool. Pools
+    /// whose state cannot be decoded are excluded from multi-hop discovery.
+    fn build_route_graph(&self, loops: &[ArbLoop], clock: ClockContext) -> ArbResult<RouteGraph> {
+        let mut pools: Vec<Pubkey> = Vec::new();
+        for loop_def in loops {
+            pools.push(loop_def.pool_a);
+            pools.push(loop_def.pool_b);
+        }
+        pools.sort_unstable();
+        pools.dedup();
+        let mut graph = RouteGraph::new();
+        for pool in pools {
+            let view = self.engine.store.bundle(
+                &[pool],
+                clock,
+                self.engine.risk.max_slot_skew,
+                self.engine.effective_max_staleness_slots(),
+            )?;
+            if let Err(err) = graph.add_pool_from_view(pool, self.engine.dex.as_ref(), &view) {
+                warn!(error = %err, pool = %pool, "pool excluded from multi-hop graph");
+            }
+        }
+        Ok(graph)
+    }
+
+    /// Derives the wallet ATAs for one multi-hop route: the loan ATA plus one
+    /// intermediate ATA per non-closing hop output mint, each under the
+    /// mint's owning token program.
+    fn build_multi_hop_accounts(
+        &self,
+        route: &MultiHopRoute,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> ArbResult<MultiHopFlashArbAccounts> {
+        let view = self.engine.build_route_view(route, clock)?;
+        let owner_of = |mint: &Pubkey| -> ArbResult<Pubkey> {
+            view.get(mint)
+                .map(|snapshot| snapshot.owner)
+                .ok_or_else(|| ArbError::State(StateError::MissingSnapshot(mint.to_string())))
+        };
+        let loan_program = owner_of(&route.loan_mint)?;
+        let mut intermediate_atas = Vec::with_capacity(route.hops.len().saturating_sub(1));
+        for hop in &route.hops[..route.hops.len().saturating_sub(1)] {
+            let program = owner_of(&hop.direction.output_mint)?;
+            intermediate_atas.push(derive_ata(wallet, &hop.direction.output_mint, &program));
+        }
+        Ok(MultiHopFlashArbAccounts {
+            user: *wallet,
+            user_loan_ata: derive_ata(wallet, &route.loan_mint, &loan_program),
+            intermediate_atas,
+        })
+    }
+
+    /// Discovers and evaluates live multi-hop routes across all configured
+    /// loop pools. Returns whether the stage produced a soft error. Routes of
+    /// 2 hops are skipped: they duplicate the configured 2-pool loops.
+    fn run_multi_hop_stage(
+        &mut self,
+        loops: &[ArbLoop],
+        clock: ClockContext,
+        wallet: &Pubkey,
+        blockhash: &BlockhashContext,
+        block_height: u64,
+    ) -> ArbResult<bool> {
+        let graph = match self.build_route_graph(loops, clock) {
+            Ok(graph) => graph,
+            Err(err) => {
+                warn!(error = %err, "multi-hop graph build failed");
+                return Ok(true);
+            }
+        };
+        if graph.pool_count() < 3 {
+            return Ok(false);
+        }
+        let mut routes: Vec<MultiHopRoute> = Vec::new();
+        let mut seen_routes: std::collections::HashSet<(Pubkey, Vec<Pubkey>)> =
+            std::collections::HashSet::new();
+        for loop_def in loops {
+            for route in graph.discover_cycles(
+                loop_def.flash_reserve,
+                loop_def.loan_mint,
+                MAX_ROUTE_HOPS,
+                MAX_MULTI_HOP_ROUTES_PER_LOOP,
+            ) {
+                if route.hops.len() < 3 {
+                    continue;
+                }
+                let mut pools: Vec<Pubkey> = route.hops.iter().map(|h| h.pool).collect();
+                pools.sort_unstable();
+                if seen_routes.insert((route.loan_mint, pools)) {
+                    routes.push(route);
+                }
+            }
+        }
+        if routes.is_empty() {
+            return Ok(false);
+        }
+
+        let selected = match self.engine.select_best_multi_hop_route(&routes, clock) {
+            Ok(Some(route)) => route,
+            Ok(None) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+
+        let mut route_keys: Vec<Pubkey> = vec![selected.flash_reserve, selected.loan_mint];
+        for hop in &selected.hops {
+            route_keys.push(hop.pool);
+            route_keys.push(hop.direction.input_mint);
+            route_keys.push(hop.direction.output_mint);
+        }
+        route_keys.sort_unstable();
+        route_keys.dedup();
+        let fresh: Vec<Pubkey> = route_keys
+            .iter()
+            .filter(|key| !self.tracked_keys.contains(key))
+            .copied()
+            .collect();
+        if !fresh.is_empty() {
+            let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Err(err) = apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version) {
+                if is_fatal_state_error(&err) {
+                    self.kill_switch
+                        .engage("state uncertainty or fork detected");
+                    return Err(err);
+                }
+                warn!(error = %err, "multi-hop fresh-key fetch failed");
+                return Ok(true);
+            }
+            if let Err(err) = self.feed.subscribe(&fresh) {
+                warn!(error = %err, "failed to subscribe to multi-hop accounts");
+                return Ok(true);
+            }
+            self.tracked_keys.extend(fresh);
+        }
+
+        let accounts = match self.build_multi_hop_accounts(&selected, clock, wallet) {
+            Ok(accounts) => accounts,
+            Err(err) => {
+                if is_fatal_state_error(&err) {
+                    self.kill_switch
+                        .engage("state uncertainty or fork detected");
+                    return Err(err);
+                }
+                warn!(error = %err, "multi-hop account derivation failed");
+                return Ok(true);
+            }
+        };
+
+        let started = Instant::now();
+        let result =
+            self.engine
+                .run_once_multi_hop(&selected, clock, &accounts, blockhash, block_height);
+        Metrics::observe(
+            &self.metrics.evaluation_execution_latency,
+            started.elapsed(),
+        );
+        match result {
+            Ok(Some(report)) => {
+                if let Ok(mut tg) = self.telegram.lock() {
+                    tg.record(crate::telegram::OpportunitySummary {
+                        dex_a: "MULTI-HOP".to_string(),
+                        dex_b: format!("{} hops", report.hop_count),
+                        pool_a: report.loop_def.pool_a.to_string(),
+                        pool_b: report.loop_def.pool_b.to_string(),
+                        loan_mint: report.loop_def.loan_mint.to_string(),
+                        borrow_amount: report.loan_amount,
+                        net_profit_raw: report.net_profit_raw,
+                        outcome: format!("{:?}", report.outcome),
+                        failure_reason: None,
+                    });
+                }
+                log_cycle_report(&report, &self.audit);
+                Metrics::inc(&self.metrics.opportunities);
+                Metrics::inc(&self.metrics.simulations_ok);
+                Metrics::set(
+                    &self.metrics.priority_fee_lamports,
+                    report
+                        .priority_fee_lamports
+                        .saturating_add(report.tip_lamports),
+                );
+                Metrics::set_i64(
+                    &self.metrics.net_profit_raw,
+                    i64::try_from(report.net_profit_raw).unwrap_or(if report.net_profit_raw < 0 {
+                        i64::MIN
+                    } else {
+                        i64::MAX
+                    }),
+                );
+                Metrics::observe(
+                    &self.metrics.compose_simulate_latency,
+                    std::time::Duration::from_nanos(report.compose_simulate_elapsed_ns),
+                );
+                if matches!(
+                    &report.outcome,
+                    arb_executor::ExecutionOutcome::Submitted { .. }
+                        | arb_executor::ExecutionOutcome::BundleSubmitted { .. }
+                ) {
+                    Metrics::observe(
+                        &self.metrics.sign_send_latency,
+                        std::time::Duration::from_nanos(report.sign_send_elapsed_ns),
+                    );
+                }
+                self.queue_pending(&report)?;
+            }
+            Ok(None) => {
+                debug!("no profitable multi-hop route this cycle");
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(false)
     }
 
     /// Builds the transaction-level account set for one loop from the stored

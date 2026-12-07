@@ -19,14 +19,18 @@ use arb_strategy::costs::{
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
+use arb_strategy::graph::{
+    evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute,
+};
 use arb_strategy::optimizer::{optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds};
-use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger};
+use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
 use arb_tx::{
-    compose_flash_arb_with_options, seal_message_v1, ComposeOptions, FlashArbAccounts, TipTransfer,
+    compose_flash_arb_with_options, compose_multi_hop_flash_arb, seal_message_v1, ComposeOptions,
+    ComposedFlashArb, FlashArbAccounts, MultiHopFlashArbAccounts, SealedV1, TipTransfer,
     TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE, MAX_COMPUTE_UNIT_LIMIT,
-    MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_SIZE,
+    MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,11 +99,23 @@ pub struct CycleReport {
     pub expected_p_land_bps: u16,
     pub measured_cu_limit: u32,
     pub oracle_quote: Option<OracleQuote>,
+    pub hop_count: usize,
 }
 
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 const MIN_LOAN_AMOUNT: u64 = 2;
+
+/// Live multi-hop execution is capped well below the graph discovery ceiling:
+/// every extra hop grows the account set toward the V1 64-address cap and the
+/// transaction size limit, so only 2..=3-hop routes are sealable today.
+const MAX_LIVE_ROUTE_HOPS: usize = 3;
+
+/// Oracle quote plus its derived lamport conversion price.
+struct ResolvedOracleQuote {
+    quote: Option<OracleQuote>,
+    raw_per_lamport: Option<(u64, u64)>,
+}
 
 /// SplitMix64 finalizer: a cheap, well-distributed integer mix used to pick a
 /// Jito tip account per cycle without an RNG dependency or any float math.
@@ -485,41 +501,10 @@ impl Engine {
             )));
         }
 
-        // Resolve and validate freshness-bounded oracle quote (A2).
         let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-        let oracle_quote = if let Some(oracle) = &self.price_oracle {
-            let quote = oracle.quote_lamports_to_loan(&loop_def.loan_mint, clock.slot.0, now_ms)?;
-            validate_oracle_quote(
-                &quote,
-                now_ms,
-                self.strategy.max_price_age_ms,
-                self.strategy.max_price_confidence_bps,
-            )?;
-            Some(quote)
-        } else if loop_def.loan_mint == WSOL_MINT {
-            Some(OracleQuote::wsol_identity(clock.slot.0, now_ms))
-        } else if self.strategy.loan_mint_raw_per_lamport.is_some() {
-            let static_oracle = StaticConfigOracle::new(
-                self.strategy.loan_mint_raw_per_lamport,
-                clock.slot.0,
-                now_ms,
-            );
-            let quote =
-                static_oracle.quote_lamports_to_loan(&loop_def.loan_mint, clock.slot.0, now_ms)?;
-            validate_oracle_quote(
-                &quote,
-                now_ms,
-                self.strategy.max_price_age_ms,
-                self.strategy.max_price_confidence_bps,
-            )?;
-            Some(quote)
-        } else {
-            None
-        };
-        let raw_per_lamport = oracle_quote
-            .as_ref()
-            .map(|q| (q.price_num, q.price_den))
-            .or(self.strategy.loan_mint_raw_per_lamport);
+        let resolved = self.resolve_oracle_quote(&loop_def.loan_mint, clock.slot.0, now_ms)?;
+        let oracle_quote = resolved.quote;
+        let raw_per_lamport = resolved.raw_per_lamport;
 
         let priority_fee_lamports =
             self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
@@ -693,49 +678,14 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let mut sealed = seal_message_v1(
+        let (sealed, execution_risk) = self.seal_for_execution(
             &accounts.user,
-            &composed.instructions,
-            &budget,
+            &composed,
+            &mut budget,
             blockhash.hash,
             &constraints,
+            effective_staleness,
         )?;
-
-        // A4: Measure compute units at the ceiling and re-seal + re-simulate at the tuned limit.
-        let mut execution_risk = self.risk.clone();
-        execution_risk.max_staleness_slots = effective_staleness;
-        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-            let probe_report = self
-                .executor
-                .simulator
-                .simulate(&sealed)
-                .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
-            if probe_report.units_consumed > u64::from(MAX_COMPUTE_UNIT_LIMIT) {
-                return Err(ArbError::Simulation(SimulationError::ComputeUnits {
-                    units: probe_report.units_consumed,
-                    max: u64::from(MAX_COMPUTE_UNIT_LIMIT),
-                }));
-            }
-            let scaled = arb_math::mul_div_ceil(
-                u128::from(probe_report.units_consumed),
-                u128::from(10_000u64.saturating_add(self.risk.cu_safety_margin_bps)),
-                10_000,
-            )?;
-            let tuned_u64 = scaled.saturating_add(u128::from(self.risk.cu_fixed_overhead));
-            let tuned_cu = u32::try_from(tuned_u64).unwrap_or(MAX_COMPUTE_UNIT_LIMIT);
-            let clamped = tuned_cu.clamp(1, MAX_COMPUTE_UNIT_LIMIT);
-            if clamped != budget.compute_unit_limit {
-                budget.compute_unit_limit = clamped;
-                execution_risk.compute_unit_limit = clamped;
-                sealed = seal_message_v1(
-                    &accounts.user,
-                    &composed.instructions,
-                    &budget,
-                    blockhash.hash,
-                    &constraints,
-                )?;
-            }
-        }
 
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -792,6 +742,477 @@ impl Engine {
             expected_p_land_bps,
             measured_cu_limit: budget.compute_unit_limit,
             oracle_quote,
+            hop_count: 2,
+        }))
+    }
+
+    /// Resolve and validate the freshness-bounded oracle quote (A2) for one
+    /// loan mint: a live oracle is authoritative, WSOL falls back to identity,
+    /// and a configured static price is the last resort.
+    fn resolve_oracle_quote(
+        &self,
+        loan_mint: &solana_pubkey::Pubkey,
+        slot: u64,
+        now_ms: u64,
+    ) -> ArbResult<ResolvedOracleQuote> {
+        let oracle_quote = if let Some(oracle) = &self.price_oracle {
+            let quote = oracle.quote_lamports_to_loan(loan_mint, slot, now_ms)?;
+            validate_oracle_quote(
+                &quote,
+                now_ms,
+                self.strategy.max_price_age_ms,
+                self.strategy.max_price_confidence_bps,
+            )?;
+            Some(quote)
+        } else if *loan_mint == WSOL_MINT {
+            Some(OracleQuote::wsol_identity(slot, now_ms))
+        } else if self.strategy.loan_mint_raw_per_lamport.is_some() {
+            let static_oracle =
+                StaticConfigOracle::new(self.strategy.loan_mint_raw_per_lamport, slot, now_ms);
+            let quote = static_oracle.quote_lamports_to_loan(loan_mint, slot, now_ms)?;
+            validate_oracle_quote(
+                &quote,
+                now_ms,
+                self.strategy.max_price_age_ms,
+                self.strategy.max_price_confidence_bps,
+            )?;
+            Some(quote)
+        } else {
+            None
+        };
+        let raw_per_lamport = oracle_quote
+            .as_ref()
+            .map(|q| (q.price_num, q.price_den))
+            .or(self.strategy.loan_mint_raw_per_lamport);
+        Ok(ResolvedOracleQuote {
+            quote: oracle_quote,
+            raw_per_lamport,
+        })
+    }
+
+    /// Seal the composed transaction and, in `Measured` CU mode, probe the
+    /// simulator at the ceiling and re-seal at the tuned limit (A4).
+    fn seal_for_execution(
+        &self,
+        user: &solana_pubkey::Pubkey,
+        composed: &ComposedFlashArb,
+        budget: &mut V1Budget,
+        blockhash_hash: solana_sdk::hash::Hash,
+        constraints: &TxConstraints,
+        effective_staleness: u64,
+    ) -> ArbResult<(SealedV1, RiskConfig)> {
+        let mut execution_risk = self.risk.clone();
+        execution_risk.max_staleness_slots = effective_staleness;
+        let mut sealed = seal_message_v1(
+            user,
+            &composed.instructions,
+            budget,
+            blockhash_hash,
+            constraints,
+        )?;
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+            let probe_report = self
+                .executor
+                .simulator
+                .simulate(&sealed)
+                .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
+            if probe_report.units_consumed > u64::from(MAX_COMPUTE_UNIT_LIMIT) {
+                return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                    units: probe_report.units_consumed,
+                    max: u64::from(MAX_COMPUTE_UNIT_LIMIT),
+                }));
+            }
+            let scaled = arb_math::mul_div_ceil(
+                u128::from(probe_report.units_consumed),
+                u128::from(10_000u64.saturating_add(self.risk.cu_safety_margin_bps)),
+                10_000,
+            )?;
+            let tuned_u64 = scaled.saturating_add(u128::from(self.risk.cu_fixed_overhead));
+            let tuned_cu = u32::try_from(tuned_u64).unwrap_or(MAX_COMPUTE_UNIT_LIMIT);
+            let clamped = tuned_cu.clamp(1, MAX_COMPUTE_UNIT_LIMIT);
+            if clamped != budget.compute_unit_limit {
+                budget.compute_unit_limit = clamped;
+                execution_risk.compute_unit_limit = clamped;
+                sealed = seal_message_v1(
+                    user,
+                    &composed.instructions,
+                    budget,
+                    blockhash_hash,
+                    constraints,
+                )?;
+            }
+        }
+        Ok((sealed, execution_risk))
+    }
+
+    /// Discover the full working set (required + optional accounts) for one
+    /// multi-hop route from a bootstrapped view.
+    pub fn discover_route_keys(
+        &self,
+        route: &MultiHopRoute,
+        bootstrap: &SnapshotView,
+    ) -> ArbResult<DiscoveredKeys> {
+        let mut merged = DiscoveredKeys {
+            required: self
+                .flash
+                .required_accounts(&route.flash_reserve, bootstrap)?,
+            optional: Vec::new(),
+        };
+        for hop in &route.hops {
+            let discovered =
+                self.dex
+                    .discover_account_keys(&hop.pool, bootstrap, hop.direction.swap_for_y)?;
+            merged.required.extend(discovered.required);
+            merged.optional.extend(discovered.optional);
+        }
+        merged.required.sort_unstable();
+        merged.required.dedup();
+        merged.optional.sort_unstable();
+        merged.optional.dedup();
+        Ok(merged)
+    }
+
+    /// Build a coherent view covering every account of one multi-hop route,
+    /// converging discovery to a fixpoint exactly like [`Engine::build_view`].
+    pub fn build_route_view(
+        &self,
+        route: &MultiHopRoute,
+        clock: ClockContext,
+    ) -> ArbResult<SnapshotView> {
+        let mut bootstrap_keys = vec![route.flash_reserve, route.loan_mint];
+        for hop in &route.hops {
+            bootstrap_keys.push(hop.pool);
+            bootstrap_keys.push(hop.direction.input_mint);
+            bootstrap_keys.push(hop.direction.output_mint);
+        }
+        bootstrap_keys.sort_unstable();
+        bootstrap_keys.dedup();
+        let bootstrap = self.store.bundle(
+            &bootstrap_keys,
+            clock,
+            self.risk.max_slot_skew,
+            self.effective_max_staleness_slots(),
+        )?;
+
+        let mut keys = self.discover_route_keys(route, &bootstrap)?;
+        let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
+
+        let max_rounds = self
+            .strategy
+            .max_discovery_rounds
+            .max(MAX_DISCOVERY_ROUNDS.min(1));
+        for _ in 0..max_rounds {
+            let next_keys = self.discover_route_keys(route, &view)?;
+            if next_keys == keys {
+                return Ok(view);
+            }
+            keys = next_keys;
+            view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
+        }
+
+        Err(ArbError::Protocol(format!(
+            "account discovery did not converge within {max_rounds} rounds for a multi-hop \
+             route of {} hops; refusing to build a view from partial pool state",
+            route.hops.len()
+        )))
+    }
+
+    /// Pick the most profitable candidate route by evaluating each one at the
+    /// configured minimum loan size with zero-tip costs. Routes whose state is
+    /// not decodable or whose costs cannot be priced in the loan mint are
+    /// skipped; `Ok(None)` means no candidate is profitable at the probe size.
+    pub fn select_best_multi_hop_route(
+        &self,
+        routes: &[MultiHopRoute],
+        clock: ClockContext,
+    ) -> ArbResult<Option<MultiHopRoute>> {
+        let mut best: Option<(i128, &MultiHopRoute)> = None;
+        for route in routes {
+            if route.hops.len() < 2 || route.hops.len() > MAX_LIVE_ROUTE_HOPS {
+                continue;
+            }
+            let view = match self.build_route_view(route, clock) {
+                Ok(view) => view,
+                Err(_) => continue,
+            };
+            let raw_per_lamport = self
+                .strategy
+                .loan_mint_raw_per_lamport
+                .or_else(|| (route.loan_mint == WSOL_MINT).then_some((1, 1)));
+            let Some(raw_per_lamport) = raw_per_lamport else {
+                continue;
+            };
+            let costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports: 0,
+                tip_lamports: 0,
+                raw_per_lamport: Some(raw_per_lamport),
+            };
+            let probe_amount = self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT);
+            let plan = match evaluate_multi_hop_route(
+                route,
+                self.flash.as_ref(),
+                self.dex.as_ref(),
+                &view,
+                probe_amount,
+                &costs,
+            ) {
+                Ok(plan) => plan,
+                Err(_) => continue,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(net, _)| plan.net_profit_raw > *net)
+            {
+                best = Some((plan.net_profit_raw, route));
+            }
+        }
+        Ok(best
+            .filter(|(net, _)| *net > 0)
+            .map(|(_, route)| route.clone()))
+    }
+
+    /// Run one full cycle for a multi-hop route: coherent route view ->
+    /// bounded sizing -> dynamic tip repricing -> per-hop min-out floors ->
+    /// exposure and multi-hop risk admission -> composition -> V1 sealing ->
+    /// execution through the 2-pool shim. Returns `Ok(None)` when no
+    /// profitable size exists.
+    pub fn run_once_multi_hop(
+        &self,
+        route: &MultiHopRoute,
+        clock: ClockContext,
+        accounts: &MultiHopFlashArbAccounts,
+        blockhash: &BlockhashContext,
+        block_height: u64,
+    ) -> ArbResult<Option<CycleReport>> {
+        if self.executor.kill_switch.is_engaged() {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
+                "kill switch engaged before cycle".into(),
+            )));
+        }
+        if route.hops.len() < 2 || route.hops.len() > MAX_LIVE_ROUTE_HOPS {
+            return Err(ArbError::Routing(format!(
+                "live multi-hop route requires 2..={MAX_LIVE_ROUTE_HOPS} hops, got {}",
+                route.hops.len()
+            )));
+        }
+
+        let view = self.build_route_view(route, clock)?;
+        let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
+        let resolved = self.resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)?;
+        let oracle_quote = resolved.quote;
+        let raw_per_lamport = resolved.raw_per_lamport;
+
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
+            max_tip_lamports: self.risk.max_tip_lamports,
+            max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
+        };
+        if self.lamports_per_signature == 0
+            || self.lamports_per_signature > self.max_lamports_per_signature
+        {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                format!(
+                    "lamports_per_signature {} outside 1..={}",
+                    self.lamports_per_signature, self.max_lamports_per_signature
+                ),
+            )));
+        }
+
+        let mut unique_pools = Vec::with_capacity(route.hops.len());
+        for hop in &route.hops {
+            if !unique_pools.contains(&hop.pool) {
+                unique_pools.push(hop.pool);
+            }
+        }
+        let priority_fee_lamports = self.resolve_priority_fee_lamports(&unique_pools)?;
+        let mut costs = ExternalCosts {
+            network_fee_lamports: self.lamports_per_signature,
+            priority_fee_lamports,
+            tip_lamports: 0,
+            raw_per_lamport,
+        };
+
+        let sizing_started = std::time::Instant::now();
+        let bounds = SizingBounds {
+            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            max_loan_amount: self.risk.max_notional_raw,
+        };
+        let sizing_report = optimize_multi_hop_loan_amount(
+            route,
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            bounds,
+            self.strategy.optimizer_candidates,
+            &costs,
+        )?;
+        let optimization_elapsed_ns =
+            u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let mut plan = sizing_report.plan;
+
+        let tip_cap = self.risk.max_tip_lamports;
+        let mut tip_lamports = dynamic_tip_lamports(
+            plan.gross_profit_raw,
+            self.strategy.jito_tip_profit_bps.unwrap_or(0),
+            raw_per_lamport,
+            tip_cap,
+        )?;
+        if tip_lamports > 0 {
+            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+                tip_lamports = 0;
+            } else {
+                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+            }
+        }
+        if tip_lamports > 0 {
+            costs.tip_lamports = tip_lamports;
+            plan = evaluate_multi_hop_route(
+                route,
+                self.flash.as_ref(),
+                self.dex.as_ref(),
+                &view,
+                plan.loan_amount,
+                &costs,
+            )?;
+        }
+
+        let limits = TxExecutionLimits::from(&self.risk);
+        let min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+
+        for pool in &unique_pools {
+            if let Some(exposure) = &self.pool_exposure {
+                exposure.check(pool, plan.loan_amount, self.risk.max_pool_exposure_raw)?;
+            }
+        }
+        RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+            &plan,
+            &view,
+            clock.slot.0,
+        )?;
+        if let Some(ledger) = &self.risk_ledger {
+            ledger.check(now_ms, RiskLimits::from(&self.risk))?;
+        }
+
+        let tip = if tip_lamports > 0 {
+            if self.tip_accounts.is_empty() {
+                return Err(ArbError::Risk(
+                    arb_errors::RiskRejection::TransactionConstraints(
+                        "dynamic tip configured but no jito tip accounts are set".into(),
+                    ),
+                ));
+            }
+            let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
+            let index =
+                usize::try_from(mix64(clock.slot.0 ^ arb_types::now_unix_ns().0) % len.max(1))
+                    .unwrap_or(0);
+            let tip_account = self.tip_accounts[index];
+            Some(TipTransfer {
+                tip_account,
+                lamports: tip_lamports,
+            })
+        } else {
+            None
+        };
+
+        let compose_sim_started = std::time::Instant::now();
+        let composed = compose_multi_hop_flash_arb(
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            &plan,
+            accounts,
+            &constraints,
+            priority_fee_lamports,
+            tip,
+            &min_amounts_out,
+            ComposeOptions {
+                lamports_per_signature: self.lamports_per_signature,
+                max_lamports_per_signature: self.max_lamports_per_signature,
+                dont_front_account: self.dont_front_account,
+            },
+        )?;
+        if plan.total_required_accounts > TX_V1_MAX_ADDRESSES {
+            return Err(ArbError::Transaction(
+                arb_errors::TransactionError::TooManyAccounts {
+                    max: TX_V1_MAX_ADDRESSES,
+                },
+            ));
+        }
+
+        let mut budget = V1Budget {
+            compute_unit_limit: limits.compute_unit_limit,
+            loaded_accounts_data_size_limit: limits.loaded_accounts_data_size_limit,
+            priority_fee_lamports,
+            heap_size: None,
+        };
+        let (sealed, execution_risk) = self.seal_for_execution(
+            &accounts.user,
+            &composed,
+            &mut budget,
+            blockhash.hash,
+            &constraints,
+            self.effective_max_staleness_slots(),
+        )?;
+
+        let compose_simulate_elapsed_ns =
+            u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let sign_send_started = std::time::Instant::now();
+        let shim = plan.execution_shim();
+        let outcome = self.executor.execute(
+            &shim,
+            &view,
+            clock.slot.0,
+            &composed,
+            &sealed,
+            blockhash,
+            block_height,
+            &execution_risk,
+        )?;
+        let sign_send_elapsed_ns =
+            u64::try_from(sign_send_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        if matches!(
+            &outcome,
+            ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. }
+        ) {
+            if let Some(exposure) = &self.pool_exposure {
+                for pool in &unique_pools {
+                    exposure.record(*pool, plan.loan_amount);
+                }
+            }
+            if self.executor.submission_intent_sink.is_none() {
+                if let Some(ledger) = &self.risk_ledger {
+                    ledger.record_trade(arb_types::now_unix_ns().0 / 1_000_000);
+                }
+            }
+        }
+
+        let expected_p_land_bps = self
+            .landing_tracker
+            .as_deref()
+            .and_then(|t| t.probability(priority_fee_lamports.saturating_add(tip_lamports)))
+            .map(|(n, d)| u16::try_from((n * 10_000) / d.max(1)).unwrap_or(10_000))
+            .unwrap_or(self.strategy.landing_prior_bps);
+
+        Ok(Some(CycleReport {
+            loop_def: shim.loop_def,
+            outcome,
+            loan_amount: plan.loan_amount,
+            net_profit_raw: plan.net_profit_raw,
+            gross_profit_raw: plan.gross_profit_raw,
+            cost_lamports: plan.cost_lamports,
+            priority_fee_lamports,
+            tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
+            candidates_evaluated: sizing_report.evaluated,
+            candidates_infeasible: sizing_report.infeasible,
+            optimization_elapsed_ns,
+            compose_simulate_elapsed_ns,
+            sign_send_elapsed_ns,
+            expected_p_land_bps,
+            measured_cu_limit: budget.compute_unit_limit,
+            oracle_quote,
+            hop_count: plan.route.hops.len(),
         }))
     }
 }
