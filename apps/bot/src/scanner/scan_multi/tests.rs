@@ -272,6 +272,52 @@ fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
 }
 
 #[test]
+fn route_monitor_keys_exclude_the_clock_sysvar() {
+    let candidate = Candidate {
+        flash_reserve: Pubkey::new_unique(),
+        loan_mint: Pubkey::new_unique(),
+        mid_mint: Pubkey::new_unique(),
+        pool_a: Pubkey::new_unique(),
+        pool_a_dex: "Meteora-DLMM",
+        pool_b: Pubkey::new_unique(),
+        pool_b_dex: "Raydium-CLMM",
+    };
+    let evaluation = serde_json::json!({
+        "monitored_account_keys": [
+            Pubkey::new_unique().to_string(),
+            CLOCK_SYSVAR_ID.to_string(),
+            "not-a-pubkey"
+        ]
+    });
+    let monitored = route_monitor_keys(&candidate, &evaluation);
+    assert!(!monitored.contains(&CLOCK_SYSVAR_ID));
+    assert!(monitored.contains(&candidate.pool_a));
+    assert!(monitored.contains(&candidate.pool_b));
+    assert!(monitored.contains(&candidate.flash_reserve));
+    assert!(monitored.contains(&candidate.loan_mint));
+    assert!(monitored.contains(&candidate.mid_mint));
+    assert_eq!(monitored.len(), 6);
+}
+
+#[test]
+fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
+    let mut dirty_routes: HashSet<usize> = (0..10).collect();
+    let batch = take_dirty_budget(&mut dirty_routes, 3);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(dirty_routes.len(), 7);
+    let mut evaluated = batch.clone();
+    evaluated.extend(dirty_routes.iter().copied());
+    evaluated.sort_unstable();
+    assert_eq!(evaluated, (0..10).collect::<Vec<usize>>());
+
+    let mut small: HashSet<usize> = [1usize, 2].into_iter().collect();
+    let mut batch = take_dirty_budget(&mut small, 8);
+    batch.sort_unstable();
+    assert_eq!(batch, vec![1, 2]);
+    assert!(small.is_empty());
+}
+
+#[test]
 fn reevaluation_latency_percentiles_are_reportable() {
     let samples = [900, 100, 500, 300, 700];
     assert_eq!(latency_percentile_us(&samples, 0), Some(100));

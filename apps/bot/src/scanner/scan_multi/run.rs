@@ -166,6 +166,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(30, 3_600);
+    let max_reevals_per_tick = std::env::var("SCAN_MAX_REEVALS_PER_TICK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(32);
 
     // Quote each selected route once to discover its complete account closure.
     // The same closure is subscribed below; WebSocket events are triggers only.
@@ -185,24 +190,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reason": err.to_string()
                 })
             });
-        let mut monitored = HashSet::from([
-            candidate.pool_a,
-            candidate.pool_b,
-            candidate.flash_reserve,
-            candidate.loan_mint,
-            candidate.mid_mint,
-            CLOCK_SYSVAR_ID,
-        ]);
-        if let Some(keys) = evaluation
-            .get("monitored_account_keys")
-            .and_then(Value::as_array)
-        {
-            for raw in keys.iter().filter_map(Value::as_str) {
-                if let Ok(key) = Pubkey::from_str(raw) {
-                    monitored.insert(key);
-                }
-            }
-        }
+        let monitored = route_monitor_keys(candidate, &evaluation);
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
@@ -261,6 +249,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
     let mut ws_coalesced_dirty_marks = 0usize;
+    let mut ws_reevals_deferred = 0usize;
     let mut ws_max_event_batch = 0usize;
     let mut ws_loop_iterations = 0usize;
     let mut reevaluation_latency_samples_us = Vec::new();
@@ -332,24 +321,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             })
                         });
                 let route_index = candidates.len();
-                let mut monitored = HashSet::from([
-                    candidate.pool_a,
-                    candidate.pool_b,
-                    candidate.flash_reserve,
-                    candidate.loan_mint,
-                    candidate.mid_mint,
-                    CLOCK_SYSVAR_ID,
-                ]);
-                if let Some(keys) = evaluation
-                    .get("monitored_account_keys")
-                    .and_then(Value::as_array)
-                {
-                    for raw in keys.iter().filter_map(Value::as_str) {
-                        if let Ok(key) = Pubkey::from_str(raw) {
-                            monitored.insert(key);
-                        }
-                    }
-                }
+                let monitored = route_monitor_keys(&candidate, &evaluation);
                 for key in &monitored {
                     let routes = account_routes.entry(*key).or_default();
                     if !routes.contains(&route_index) {
@@ -523,6 +495,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
                     "dirty_routes": dirty_routes.len(),
+                    "reevals_deferred": ws_reevals_deferred,
                     "route_reevaluations": ws_route_reevaluations,
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
@@ -540,7 +513,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        let dirty: Vec<usize> = dirty_routes.drain().collect();
+        let dirty = take_dirty_budget(&mut dirty_routes, max_reevals_per_tick);
+        ws_reevals_deferred += dirty_routes.len();
         for route_index in dirty {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
