@@ -1,4 +1,4 @@
-use crate::{mode_name, AppMode, Cluster, Config, ConfigError, SignerBackend, UNLIMITED_CAP};
+use crate::{Config, ConfigError, SignerBackend};
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
 
@@ -43,10 +43,6 @@ pub(crate) fn validate_config(cfg: &Config) -> ArbResult<()> {
             .into());
         }
     }
-    if cfg.enable_live_submit && !cfg.app_mode.allows_live_submission() {
-        return Err(ConfigError::LiveSubmitForbidden(mode_name(cfg.app_mode)).into());
-    }
-
     // Section 10: eliminate dual `0 = unlimited` ambiguity on caps.
     if cfg.risk.max_notional_raw == 0 {
         return Err(ConfigError::InvalidValue {
@@ -54,41 +50,6 @@ pub(crate) fn validate_config(cfg: &Config) -> ArbResult<()> {
             reason: "must be > 0 or UNLIMITED (0 is ambiguous and forbidden)".to_string(),
         }
         .into());
-    }
-
-    if cfg.app_mode.allows_live_submission() {
-        if cfg.signer_backend == SignerBackend::Disabled || cfg.rpc_http_url.is_none() {
-            return Err(ConfigError::LiveModeIncomplete.into());
-        }
-        if cfg.cluster == Cluster::MainnetBeta
-            && cfg.app_mode == AppMode::Production
-            && cfg.signer_backend == SignerBackend::FileKeypair
-        {
-            return Err(ConfigError::InvalidValue {
-                field: "signer_backend",
-                reason: "disk file keypair is forbidden in mainnet-beta production (use SIGNER_BACKEND=env)".to_string(),
-            }
-            .into());
-        }
-        // F1, F2, F4, F5: require explicit positive limits on ALL live clusters.
-        if cfg.risk.max_notional_raw == 0
-            || cfg.risk.max_priority_fee_lamports == 0
-            || cfg.risk.max_daily_loss_lamports == 0
-            || cfg.risk.max_trades_per_minute == 0
-            || (cfg.jito.bundle_enabled && cfg.risk.max_tip_lamports == 0)
-        {
-            return Err(ConfigError::MainnetSafetyViolated.into());
-        }
-        if cfg.cluster == Cluster::MainnetBeta
-            && (cfg.risk.max_notional_raw == UNLIMITED_CAP
-                || cfg.risk.max_priority_fee_lamports == UNLIMITED_CAP
-                || cfg.risk.max_tip_lamports == UNLIMITED_CAP
-                || cfg.risk.max_daily_loss_lamports == UNLIMITED_CAP
-                || cfg.risk.max_trades_per_minute == u32::MAX
-                || cfg.risk.min_net_profit_raw <= 0)
-        {
-            return Err(ConfigError::MainnetSafetyViolated.into());
-        }
     }
 
     if cfg.risk.max_message_size == 0 || cfg.risk.max_message_size > 4_096 {

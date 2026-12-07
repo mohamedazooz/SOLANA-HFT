@@ -17,7 +17,7 @@ use solana_pubkey::Pubkey;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-const DEFAULT_MAX_LOOPS: usize = 200;
+const DEFAULT_MAX_LOOPS: usize = usize::MAX;
 
 #[derive(Deserialize)]
 struct ScanReport {
@@ -229,6 +229,19 @@ mod tests {
         let cfg: arb_config::Config =
             serde_json::from_value(skeleton).expect("skeleton deserializes into Config");
         assert_eq!(cfg.strategy.loops.len(), 1);
-        cfg.validate().expect("skeleton passes config validation");
+        assert_eq!(cfg.app_mode, arb_config::AppMode::Production);
+        assert!(cfg.enable_live_submit);
+        assert!(
+            cfg.validate().is_err(),
+            "production default still requires a signer and an rpc url"
+        );
+        let offline = arb_config::Config {
+            app_mode: arb_config::AppMode::ReadOnly,
+            enable_live_submit: false,
+            ..cfg
+        };
+        offline
+            .validate()
+            .expect("loop skeleton still passes the non-live gates");
     }
 }

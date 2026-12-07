@@ -852,6 +852,26 @@ mod tests {
     }
 
     #[test]
+    fn golden_cp_swap_vectors_match_within_one_raw_unit() {
+        // raydium-io/raydium-cp-swap `constant_product.rs` `constant_product_swap_rounding`,
+        // evaluated on one in-memory reserve snapshot per row.
+        let cases: &[(u128, u128, u128, u128)] = &[
+            (10, 4_000_000, 70_000_000_000, 174_999),
+            (10, 20_000, 30_000, 14),
+            (10, 20_000 - 10, 30_000, 15),
+            (100, 60_000, 30_000, 49),
+            (98, 60_000, 30_000, 48),
+        ];
+        for (source, in_vault, out_vault, expected) in cases {
+            let out = swap_base_input_without_fees(*source, *in_vault, *out_vault).expect("ok");
+            assert!(
+                out.abs_diff(*expected) <= 1,
+                "case {source}/{in_vault}/{out_vault}: {out} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn curve_matches_official_test_vectors() {
         // From cp-swap constant_product.rs `constant_product_swap_rounding`:
         // (source, in_vault, out_vault) -> out

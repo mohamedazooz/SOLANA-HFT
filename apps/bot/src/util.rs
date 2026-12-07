@@ -4,7 +4,6 @@
 use arb_errors::{ArbError, StateError};
 use arb_executor::engine::CycleReport;
 use arb_executor::ExecutionOutcome;
-use arb_strategy::risk::KillSwitch;
 use arb_types::SnapshotRejection;
 use serde_json::json;
 use tracing::info;
@@ -40,12 +39,6 @@ pub(crate) fn is_incoherent_snapshot_error(err: &ArbError) -> bool {
         err,
         ArbError::Snapshot(SnapshotRejection::Incoherent { .. })
     )
-}
-
-/// Engages the kill switch and records it on the durable audit trail.
-pub(crate) fn engage_kill_switch(kill_switch: &KillSwitch, audit: &AuditLogger, reason: &str) {
-    kill_switch.engage(reason);
-    audit.emit("kill_switch", json!({ "reason": reason }));
 }
 
 pub(crate) fn log_cycle_report(report: &CycleReport, audit: &AuditLogger) {

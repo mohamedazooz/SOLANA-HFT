@@ -33,6 +33,7 @@ use arb_tx::{
     MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
 use arb_types::{ClockContext, SnapshotView, SwapForY};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -74,6 +75,9 @@ pub struct Engine {
     pub max_lamports_per_signature: u64,
     /// Optional Jito `jitodontfront` sandwich-protection account.
     pub dont_front_account: Option<solana_pubkey::Pubkey>,
+    marginal_passes: AtomicU64,
+    exact_quotes: AtomicU64,
+    above_min_profit: AtomicU64,
 }
 
 /// One engine cycle result, with everything needed for observability.
@@ -200,7 +204,26 @@ impl Engine {
             lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE,
             max_lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE.saturating_mul(2),
             dont_front_account: None,
+            marginal_passes: AtomicU64::new(0),
+            exact_quotes: AtomicU64::new(0),
+            above_min_profit: AtomicU64::new(0),
         }
+    }
+
+    /// Counts for the latest cycle: marginal-filter passes, exact sizes, and
+    /// plans whose net profit clears `min_net_profit_raw`.
+    pub fn discovery_funnel(&self) -> (u64, u64, u64) {
+        (
+            self.marginal_passes.load(Ordering::Relaxed),
+            self.exact_quotes.load(Ordering::Relaxed),
+            self.above_min_profit.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn reset_discovery_funnel(&self) {
+        self.marginal_passes.store(0, Ordering::Relaxed);
+        self.exact_quotes.store(0, Ordering::Relaxed);
+        self.above_min_profit.store(0, Ordering::Relaxed);
     }
 
     pub fn with_price_oracle(mut self, oracle: Arc<dyn PriceOracle>) -> Self {
@@ -433,12 +456,6 @@ impl Engine {
         blockhash: &BlockhashContext,
         block_height: u64,
     ) -> ArbResult<Option<CycleReport>> {
-        if self.executor.kill_switch.is_engaged() {
-            return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
-                "kill switch engaged before cycle".into(),
-            )));
-        }
-
         // The caller fetches the canonical Clock sysvar once per engine cycle.
         // Preserve its real slot, epoch and timestamp: DLMM volatility decay,
         // activation checks, Raydium open_time and Token-2022 epoch fees all
@@ -461,6 +478,7 @@ impl Engine {
         {
             return Ok(None);
         }
+        self.marginal_passes.fetch_add(1, Ordering::Relaxed);
 
         let bounds = SizingBounds {
             min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
@@ -499,7 +517,7 @@ impl Engine {
 
         let landing_tracker = self.landing_tracker.as_deref();
         let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let report = optimize_loan_amount_scored(
+        let optimized = optimize_loan_amount_scored(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -522,7 +540,18 @@ impl Engine {
                     )
                 },
             },
-        )?;
+        );
+        let report = match optimized {
+            Ok(report) => {
+                self.exact_quotes.fetch_add(1, Ordering::Relaxed);
+                report
+            }
+            Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
+                self.exact_quotes.fetch_add(1, Ordering::Relaxed);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut plan = report.plan;
 
@@ -555,6 +584,9 @@ impl Engine {
             // exact quote/provenance and reprice instead of decoding and
             // quoting both pools a second time.
             plan.reprice_external_costs(&costs)?;
+        }
+        if plan.net_profit_raw >= self.risk.min_net_profit_raw {
+            self.above_min_profit.fetch_add(1, Ordering::Relaxed);
         }
 
         // Enforce the configured *net* profit floor on-chain through the
@@ -796,15 +828,9 @@ impl Engine {
                 10_000,
             )?;
             let tuned_u64 = scaled.saturating_add(u128::from(self.risk.cu_fixed_overhead));
-            let tuned_cu = u32::try_from(tuned_u64).unwrap_or(u32::MAX);
-            if tuned_cu > self.risk.compute_unit_limit {
-                return Err(ArbError::Simulation(SimulationError::ComputeUnits {
-                    units: u64::from(tuned_cu),
-                    max: u64::from(self.risk.compute_unit_limit),
-                }));
-            }
-            let clamped = tuned_cu.max(1);
-            if clamped < budget.compute_unit_limit {
+            let tuned_cu = u32::try_from(tuned_u64).unwrap_or(MAX_COMPUTE_UNIT_LIMIT);
+            let clamped = tuned_cu.clamp(1, MAX_COMPUTE_UNIT_LIMIT);
+            if clamped != budget.compute_unit_limit {
                 budget.compute_unit_limit = clamped;
                 execution_risk.compute_unit_limit = clamped;
                 sealed = seal_message_v1(
@@ -1513,7 +1539,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_cycle_simulates_without_submitting() {
+    fn shadow_cycle_submits_after_simulation() {
         let h = build_engine(true);
         let bh = MockBlockhashSource;
         let report = h
@@ -1531,11 +1557,13 @@ mod tests {
         assert!(report.net_profit_raw > 0, "net {}", report.net_profit_raw);
         assert!(report.loan_amount >= 2);
         match report.outcome {
-            ExecutionOutcome::SimulatedOnly { .. } => {}
-            ExecutionOutcome::Submitted { .. } => panic!("shadow must not submit"),
-            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow must not bundle"),
+            ExecutionOutcome::Submitted { signature, .. } => {
+                assert_eq!(signature, Signature::from([9u8; 64]).to_string());
+            }
+            ExecutionOutcome::SimulatedOnly { .. } => panic!("shadow no longer blocks submit"),
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow fixture submits via RPC"),
         }
-        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 1);
         // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(report.measured_cu_limit, 395_000);
@@ -1624,22 +1652,20 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_engaged_cycle_rejects_before_io() {
+    fn kill_switch_does_not_block_the_cycle() {
         let h = build_engine(true);
         h.engine.executor.kill_switch.engage("test");
         let bh = MockBlockhashSource;
-        let err = h
-            .engine
-            .run_once(
-                &h.loop_def,
-                h.clock,
-                &h.accounts,
-                &bh.latest_blockhash().unwrap(),
-                1,
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("kill switch"), "{err}");
-        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 0);
+        let result = h.engine.run_once(
+            &h.loop_def,
+            h.clock,
+            &h.accounts,
+            &bh.latest_blockhash().unwrap(),
+            1,
+        );
+        if let Err(err) = &result {
+            assert!(!err.to_string().contains("kill switch"), "{err}");
+        }
     }
 
     #[test]

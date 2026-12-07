@@ -461,7 +461,15 @@ pub fn fee_on_amount(amount: u64, trading_fee_numerator: u64) -> ArbResult<(u64,
 }
 
 /// `split_fees` without a referral: protocol share rounds **down**, the LP
-/// share is the remainder (claiming + compounding combined).
+/// share is the remainder.
+///
+/// `compounding_fee_bps` is not a second charge on the swapper. Meteora's
+/// DAMM v2 fee model takes the trading fee first, then splits it into
+/// protocol and LP. In compounding collect-fee mode only, `compounding_fee_bps`
+/// (0..=10_000) is the share of that LP fee added back to reserves; the rest
+/// stays claimable. `0` leaves the whole LP fee claimable. Either way the
+/// trader's `amount_out` is already net of the full trading fee, so this
+/// split is not applied here and must not be subtracted again.
 pub fn split_lp_and_protocol(fee: u64, protocol_fee_percent: u8) -> ArbResult<(u64, u64)> {
     let protocol = arb_math::mul_div_floor(u128::from(fee), u128::from(protocol_fee_percent), 100)?;
     let protocol =

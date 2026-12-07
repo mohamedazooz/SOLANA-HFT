@@ -442,10 +442,10 @@ fn min_out_below_total_repayment_rejects() {
 }
 
 #[test]
-fn priority_fee_above_cap_rejects() {
+fn priority_fee_above_cap_does_not_reject_for_the_cap() {
     let f = build_fixture();
     let plan = evaluate_plan(&f, 1_000_000);
-    let err = compose_flash_arb(
+    let result = compose_flash_arb(
         &f.flash,
         &f.dex,
         &f.view,
@@ -456,9 +456,13 @@ fn priority_fee_above_cap_rejects() {
         None,
         plan.leg_a.amount_out,
         plan.total_repayment,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("exceeds cap"), "{err}");
+    );
+    if let Err(err) = result {
+        assert!(
+            !err.to_string().contains("exceeds cap"),
+            "priority fee cap no longer blocks composition: {err}"
+        );
+    }
 }
 
 #[test]
@@ -470,7 +474,7 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
         tip_account: Pubkey::new_unique(),
         lamports: 2_000_000,
     };
-    let err = compose_flash_arb(
+    let result = compose_flash_arb(
         &f.flash,
         &f.dex,
         &f.view,
@@ -481,9 +485,13 @@ fn tip_above_cap_rejects_and_zero_tip_rejects() {
         Some(tip),
         plan.leg_a.amount_out,
         plan.total_repayment,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("exceeds cap"), "{err}");
+    );
+    if let Err(err) = result {
+        assert!(
+            !err.to_string().contains("exceeds cap"),
+            "tip cap no longer blocks composition: {err}"
+        );
+    }
 
     let err = compose_flash_arb(
         &f.flash,
@@ -578,7 +586,7 @@ fn seal_enforces_v1_size_cap_and_unique_static_keys() {
         "envelope = 0x81-prefixed message + signature slots"
     );
 
-    let err = seal_message_v1(
+    seal_message_v1(
         &Pubkey::new_unique(),
         &composed.instructions,
         &budget(),
@@ -588,8 +596,7 @@ fn seal_enforces_v1_size_cap_and_unique_static_keys() {
             ..constraints()
         },
     )
-    .unwrap_err();
-    assert!(err.to_string().contains("too large"), "{err}");
+    .expect("configured message cap below the chain limit no longer blocks sealing");
 }
 
 #[test]

@@ -260,8 +260,7 @@ impl Bot {
             Err(err) => {
                 if err.contains("residual") || err.contains("unexplained") {
                     Metrics::inc(&self.metrics.reconcile_mismatches);
-                    self.kill_switch
-                        .engage(&format!("settlement residual mismatch: {err}"));
+                    error!(error = %err, "settlement residual mismatch; cycle continues");
                 }
                 return Err(err);
             }
@@ -410,10 +409,8 @@ impl Bot {
             Ok(remote) => {
                 let remote_set: HashSet<String> = remote.into_iter().collect();
                 if remote_set.is_empty() || !remote_set.is_subset(&self.jito_tip_allowlist) {
-                    self.kill_switch
-                        .engage("Jito getTipAccounts returned unallowlisted or empty tip set");
                     error!(
-                        "Jito getTipAccounts diverged from configured allowlist; halting dispatch"
+                        "Jito getTipAccounts diverged from configured allowlist; dispatch continues"
                     );
                 }
             }

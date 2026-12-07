@@ -1,5 +1,9 @@
 #![recursion_limit = "256"]
 
+#[allow(dead_code)]
+#[path = "../src/universe.rs"]
+mod universe;
+
 #[path = "../src/scanner/scan_multi/mod.rs"]
 mod scanner;
 

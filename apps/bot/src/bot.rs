@@ -2,11 +2,11 @@
 //! methods shared by the cycle, feed, and pending-submission modules.
 
 use crate::submission_journal::{PendingSubmission, SubmissionJournal};
-use arb_errors::ArbResult;
+use arb_errors::{ArbError, ArbResult, StateError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
 use arb_executor::metrics::Metrics;
-use arb_ingestion::{DedupTracker, IngestionPipeline, SolanaWebSocketProvider};
+use arb_ingestion::{DedupTracker, IngestionPipeline, MultiSourceNormalizer};
 use arb_provider::PooledRpcTransport;
 use arb_state::AccountStore;
 use arb_strategy::risk::{KillSwitch, RiskLedger};
@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::clock::parse_clock_payload;
 use crate::feed::apply_fetch_round;
+use crate::feed::ShardedAccountFeed;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
 use crate::rpc::RpcLandingStatusSource;
 use crate::rpc::{FailoverRpcFetcher, RpcFetcher};
@@ -28,7 +30,8 @@ pub(crate) struct Bot {
     pub(crate) fetcher: FailoverRpcFetcher,
     pub(crate) finalized_fetcher: RpcFetcher,
 
-    pub(crate) feed: SolanaWebSocketProvider,
+    pub(crate) feed: ShardedAccountFeed,
+    pub(crate) normalizer: MultiSourceNormalizer,
     pub(crate) store: Arc<AccountStore>,
     pub(crate) engine: Engine,
     pub(crate) dedup: DedupTracker,
@@ -63,8 +66,6 @@ pub(crate) struct Bot {
     pub(crate) last_jito_tip_refresh: Instant,
     pub(crate) last_pending_poll_ms: u64,
     pub(crate) cycles_since_reconcile: u64,
-    pub(crate) account_refresh_period: Option<Duration>,
-    pub(crate) last_account_refresh: Instant,
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
     pub(crate) discovery_cache: HashMap<(Pubkey, Pubkey, Pubkey), Vec<Pubkey>>,
     pub(crate) eval_parallelism: usize,
@@ -73,17 +74,16 @@ pub(crate) struct Bot {
 }
 
 impl Bot {
-    /// Whether this WebSocket-driven cycle should also refetch every tracked
-    /// account over HTTP. Keeps idle accounts from drifting behind
-    /// WebSocket-updated ones when a period is configured.
-    pub(crate) fn account_refresh_due(&mut self) -> bool {
-        match self.account_refresh_period {
-            Some(period) if self.last_account_refresh.elapsed() >= period => {
-                self.last_account_refresh = Instant::now();
-                true
-            }
-            _ => false,
-        }
+    /// Clock for a WebSocket cycle. The slot is the notification slot stored
+    /// with the clock sysvar account, not a fresh HTTP read.
+    pub(crate) fn clock_from_store(&self) -> ArbResult<arb_types::ClockContext> {
+        let key = solana_sdk::sysvar::clock::ID;
+        let snap = self.store.get(&key).ok_or_else(|| {
+            ArbError::State(StateError::MissingSnapshot(
+                "clock sysvar is not in the WebSocket store".into(),
+            ))
+        })?;
+        parse_clock_payload(&snap.data, snap.slot)
     }
 
     /// Refetch accounts in one same-context HTTP round so their slots

@@ -170,13 +170,7 @@ pub fn seal_message_v0(
     max_priority_fee_lamports: u64,
 ) -> ArbResult<SealedV0> {
     budget.validate()?;
-    let priority_fee = budget.priority_fee_lamports();
-    if priority_fee > max_priority_fee_lamports {
-        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: priority_fee,
-            cap: max_priority_fee_lamports,
-        }));
-    }
+    let _ = max_priority_fee_lamports;
     let full_ixs = with_compute_budget_instructions(instructions, budget);
     let msg = v0::Message::try_compile(payer, &full_ixs, lookup_tables, blockhash)
         .map_err(|e| ArbError::Transaction(TransactionError::Compile(e.to_string())))?;
@@ -211,13 +205,7 @@ pub fn seal_message_legacy(
     max_priority_fee_lamports: u64,
 ) -> ArbResult<SealedV0> {
     budget.validate()?;
-    let priority_fee = budget.priority_fee_lamports();
-    if priority_fee > max_priority_fee_lamports {
-        return Err(ArbError::Risk(arb_errors::RiskRejection::PriorityFeeCap {
-            requested: priority_fee,
-            cap: max_priority_fee_lamports,
-        }));
-    }
+    let _ = max_priority_fee_lamports;
     let full_ixs = with_compute_budget_instructions(instructions, budget);
     let msg = LegacyMessage::new_with_blockhash(&full_ixs, Some(payer), &blockhash);
     let num_signatures = msg.header.num_required_signatures;

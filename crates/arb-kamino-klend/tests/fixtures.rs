@@ -385,3 +385,92 @@ fn dex_trait_rejects_for_klend() {
     assert!(quote_err.to_string().contains("not a swap venue"));
     assert!(f.adapter.pool_mints(&f.reserve_key, &f.view).is_err());
 }
+
+#[test]
+fn golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale() {
+    use arb_kamino_klend::raw_units_per_lamport;
+    use klend_interface::state::PodU128;
+
+    let mut wsol = zeroed_reserve();
+    let mut usdc = zeroed_reserve();
+    wsol.liquidity.market_price_sf = PodU128::from_primitive(2_000);
+    wsol.liquidity.market_price_last_updated_ts = 1_700_000_000;
+    wsol.liquidity.mint_decimals = 9;
+    usdc.liquidity.mint_pubkey = Pubkey::new_unique();
+    usdc.liquidity.market_price_sf = PodU128::from_primitive(1_000);
+    usdc.liquidity.market_price_last_updated_ts = 1_700_000_000;
+    usdc.liquidity.mint_decimals = 9;
+
+    let (num, den) = raw_units_per_lamport(&wsol, &usdc, 1_700_000_010, 30).expect("ratio");
+    assert_eq!((num, den), (2, 1));
+
+    let stale = raw_units_per_lamport(&wsol, &usdc, 1_700_000_100, 30);
+    assert!(stale.is_err(), "price older than 30s must be rejected");
+}
+
+/// Independent transcription of klend `ReserveFees::calculate_flash_loan_fees`
+/// at rev `686913ee`: exclusive `amount * flash_loan_fee_sf`, minimum 1,
+/// `to_round` (half away from zero), referral fee 0 when `has_referrer` is false.
+fn official_exclusive_flash_fee(sf: u64, amount: u64) -> Option<u64> {
+    use klend_interface::Fraction;
+    if sf == 0 || amount == 0 {
+        return Some(0);
+    }
+    let amount_f = Fraction::from_num(amount);
+    let rate = Fraction::from_bits(u128::from(sf));
+    let fee_f = amount_f.checked_mul(rate)?.max(Fraction::ONE);
+    if fee_f >= amount_f {
+        return None;
+    }
+    Some(fee_f.round().to_num::<u64>())
+}
+
+#[test]
+fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
+    let cases = [
+        (1u64 << 59, 1_000_001u64, 500_001u64),
+        ((SF_ONE / 1_000) as u64, 1_000_000, 1_000),
+        (1, 2, 1),
+    ];
+    for (sf, amount, expected) in cases {
+        let independent = official_exclusive_flash_fee(sf, amount).expect("legal fee");
+        assert_eq!(independent, expected, "sf={sf} amount={amount}");
+        let f = build_fixture(Some(Some(u128::from(sf))), u64::MAX / 2);
+        let terms = f
+            .adapter
+            .flash_loan_terms(&f.reserve_key, &f.view, amount)
+            .unwrap_or_else(|err| panic!("sf={sf} amount={amount}: {err}"));
+        assert_eq!(terms.origination_fee, independent);
+        assert_eq!(terms.repay_amount, amount, "principal is repaid separately");
+        assert_eq!(
+            terms.total_repayment().unwrap(),
+            amount + independent,
+            "no referrer fee is added on top"
+        );
+        let delta = u128::from(terms.origination_fee)
+            .abs_diff(u128::from(amount) * u128::from(sf) / SF_ONE);
+        assert!(delta <= 1, "sizing hint stays within one raw unit");
+
+        let user = Pubkey::new_unique();
+        let (borrow_ix, repay_ix) = f
+            .adapter
+            .build_flash_instructions(
+                &f.reserve_key,
+                &f.view,
+                &terms,
+                &user,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                0,
+            )
+            .expect("instructions");
+        let program = f.adapter.program_id();
+        assert_eq!(
+            borrow_ix.accounts[8].pubkey, program,
+            "no referrer token state"
+        );
+        assert_eq!(borrow_ix.accounts[9].pubkey, program, "no referrer account");
+        assert_eq!(repay_ix.accounts[8].pubkey, program);
+        assert_eq!(repay_ix.accounts[9].pubkey, program);
+    }
+}

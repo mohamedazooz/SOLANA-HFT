@@ -30,6 +30,7 @@ base64 = { workspace = true }
 bincode = "1.3"
 
 [dev-dependencies]
+arb-config = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }

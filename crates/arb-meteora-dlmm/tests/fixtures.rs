@@ -1707,3 +1707,96 @@ fn empty_bin_array_gap_is_traversed_by_depth_boundaries() {
     assert_eq!(boundaries.len(), 1);
     assert_eq!(boundaries[0].segment_output, 5_000);
 }
+
+#[test]
+fn golden_quote_matches_pinned_commons_without_host_or_composition_deduction() {
+    // commons rev 1532e540. SwapExactInQuote carries amount_out, the gross
+    // trading fee, and the protocol subset. Host fee is a split of the
+    // protocol fee inside Bin::swap and is not applied by quote_exact_in.
+    // Composition fee is a liquidity-add charge and is not a quote field.
+    // Neither may reduce the trader's amount_out below the pinned SDK quote.
+    let bin_step = 10u16;
+    let price = commons::get_price_from_id(0, bin_step).expect("active bin price");
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 1_000_000_000, 1_000_000_000, price)])],
+        |lb_pair| {
+            lb_pair.parameters.base_factor = 10_000;
+            lb_pair.parameters.protocol_share = 2_000;
+        },
+        None,
+        None,
+    );
+    let amount_in = 50_000u64;
+    let adapter_quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, amount_in, SwapForY::X_TO_Y)
+        .expect("adapter quote");
+
+    let pool_snapshot = f.view.get(&f.pool).expect("pool");
+    let lb_pair: LbPair = bytemuck::pod_read_unaligned(&pool_snapshot.data[8..]);
+    let bin_key = commons::derive_bin_array_pda(f.pool, 0).0;
+    let bin_snapshot = f.view.get(&bin_key).expect("bin array");
+    let bin_array: BinArray = bytemuck::pod_read_unaligned(&bin_snapshot.data[8..]);
+    let mint_x = f.view.get(&lb_pair.token_x_mint).expect("mint x");
+    let mint_y = f.view.get(&lb_pair.token_y_mint).expect("mint y");
+    let as_account = |snapshot: &AccountSnapshot| solana_sdk::account::Account {
+        lamports: 1,
+        data: snapshot.data.to_vec(),
+        owner: snapshot.owner,
+        executable: false,
+        rent_epoch: 0,
+    };
+    let clock = solana_sdk::clock::Clock {
+        slot: 100,
+        epoch: 0,
+        unix_timestamp: 1_700_000_000,
+        leader_schedule_epoch: 0,
+        epoch_start_timestamp: 0,
+    };
+    let sdk = commons::quote_exact_in(
+        f.pool,
+        &lb_pair,
+        amount_in,
+        true,
+        HashMap::from([(bin_key, bin_array)]),
+        None,
+        &clock,
+        &as_account(mint_x),
+        &as_account(mint_y),
+    )
+    .expect("pinned commons quote");
+
+    assert_eq!(adapter_quote.amount_out, sdk.amount_out);
+    assert_eq!(adapter_quote.protocol_fee, sdk.protocol_fee);
+    assert_eq!(
+        adapter_quote
+            .fee
+            .checked_add(adapter_quote.protocol_fee)
+            .expect("fee split"),
+        sdk.fee,
+        "host and composition fees are not a second deduction"
+    );
+    assert!(sdk.fee > 0, "base fee must be visible");
+    assert!(sdk.protocol_fee > 0, "protocol share must be visible");
+    assert!(sdk.protocol_fee <= sdk.fee);
+
+    let user = Pubkey::new_unique();
+    let ix = f
+        .adapter
+        .build_swap_instruction(
+            &f.pool,
+            &f.view,
+            &adapter_quote,
+            adapter_quote.amount_out,
+            &user,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+        )
+        .expect("instruction");
+    assert_eq!(
+        ix.accounts[9].pubkey,
+        f.adapter.program_id(),
+        "host_fee_in is the official no-host sentinel, not a token skim"
+    );
+}

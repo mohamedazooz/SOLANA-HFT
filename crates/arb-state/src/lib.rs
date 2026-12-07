@@ -137,7 +137,8 @@ impl AccountStore {
         *self.uncertain_reason.lock().expect("uncertainty lock") = None;
     }
 
-    /// Apply one update with fork-guard and monotonicity semantics.
+    /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
+    const RPC_SLOT_LAG_TOLERANCE: u64 = 16;
     pub fn apply(&self, update: AccountUpdate) -> ArbResult<()> {
         if self.is_uncertain() {
             return Err(ArbError::State(StateError::Uncertain));
@@ -147,7 +148,13 @@ impl AccountStore {
         let mut store = self.snapshots.write().expect("store lock");
         let fork_info: Option<(u64, u64)> = match store.get(&key) {
             Some(existing) if update.slot < existing.slot.0 => {
-                if update.received_at_ns <= existing.received_at_ns {
+                let gap = existing.slot.0.saturating_sub(update.slot);
+                // A packet a few slots behind, even if it arrives later, is a
+                // lagging RPC response. Keep the higher slot. A deep rewind is
+                // still a fork.
+                if update.received_at_ns <= existing.received_at_ns
+                    || gap <= Self::RPC_SLOT_LAG_TOLERANCE
+                {
                     return Ok(());
                 }
                 Some((existing.slot.0, update.slot))
@@ -329,8 +336,8 @@ mod tests {
     fn fork_guard_marks_uncertain() {
         let store = AccountStore::new();
         let a = Pubkey::new_unique();
-        store.apply(update(a, 20, 1)).unwrap();
-        let mut regression = update(a, 15, 9);
+        store.apply(update(a, 40, 1)).unwrap();
+        let mut regression = update(a, 10, 9);
         // A lower-slot notification received after the current snapshot is a
         // fork signal; one received earlier is a delayed PubSub delivery and
         // is intentionally ignored (covered by the test below).
@@ -413,8 +420,14 @@ mod tests {
         assert!(store.apply(delayed).is_ok());
         assert_eq!(store.get(&a).unwrap().slot, Slot(20));
 
-        let mut regression = update(a, 18, 100);
-        regression.received_at_ns = UnixTimestampNs(21);
+        let mut lag = update(a, 19, 100);
+        lag.received_at_ns = UnixTimestampNs(21);
+        assert!(store.apply(lag).is_ok());
+        assert!(!store.is_uncertain());
+        assert_eq!(store.get(&a).unwrap().slot, Slot(20));
+
+        let mut regression = update(a, 10, 101);
+        regression.received_at_ns = UnixTimestampNs(22);
         assert!(matches!(
             store.apply(regression),
             Err(ArbError::State(StateError::ForkDetected { .. }))

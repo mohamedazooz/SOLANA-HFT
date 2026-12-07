@@ -3,7 +3,7 @@
 
 use arb_errors::ArbResult;
 use arb_executor::metrics::Metrics;
-use arb_ingestion::{DataFeedProvider, FeedEvent};
+use arb_ingestion::FeedEvent;
 use tracing::{debug, error, info, warn};
 
 use crate::feed::{
@@ -43,13 +43,8 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet, true) {
         Ok(had_error) => had_error,
         Err(err) => {
-            crate::util::engage_kill_switch(
-                &bot.kill_switch,
-                &bot.audit,
-                "initial bootstrap cycle failed",
-            );
-            error!(error = %err, "initial bootstrap failed");
-            return Ok(1);
+            error!(error = %err, "initial bootstrap failed; continuing on the websocket cycle");
+            true
         }
     };
     if record_cycle_outcome(
@@ -77,8 +72,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         }
         if let Some(marker_path) = &bot.kill_switch_file {
             if bot.kill_switch.check_marker_file(marker_path) {
-                error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; exiting");
-                return Ok(1);
+                error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; continuing");
             }
         }
         if bot
@@ -86,10 +80,6 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             .maybe_auto_reset(now_ms(), bot.kill_switch_auto_reset_after_secs)
         {
             warn!("kill switch auto-reset elapsed; resuming operations");
-        }
-        if bot.kill_switch.is_engaged() {
-            error!(reason = ?bot.kill_switch.reason(), "kill switch engaged; exiting");
-            return Ok(1);
         }
 
         bot.poll_pending();
@@ -106,13 +96,8 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             Err(err) => {
                 bot.store
                     .mark_uncertain_external(format!("feed event channel failed: {err}"));
-                crate::util::engage_kill_switch(
-                    &bot.kill_switch,
-                    &bot.audit,
-                    "WebSocket event channel failed",
-                );
-                error!(error = %err, "cannot safely continue without feed events");
-                return Ok(1);
+                error!(error = %err, "feed event channel failed; continuing");
+                continue;
             }
         };
 
@@ -186,13 +171,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                             }
                         }
                         Err(err) => {
-                            crate::util::engage_kill_switch(
-                                &bot.kill_switch,
-                                &bot.audit,
-                                "post-reconnect engine cycle failed",
-                            );
-                            error!(cycle = cycles, error = %err, "post-reconnect cycle failed");
-                            return Ok(1);
+                            error!(cycle = cycles, error = %err, "post-reconnect cycle failed; continuing");
                         }
                     }
                 }

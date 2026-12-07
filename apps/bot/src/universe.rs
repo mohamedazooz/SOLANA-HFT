@@ -1,0 +1,674 @@
+//! Two-pool flash-loan universe shared by the bot and `scan_multi`.
+//!
+//! Inventory ranking uses venue-reported liquidity only to choose which pools
+//! are worth subscribing to. Profit, size, and admission stay in the engine.
+
+use arb_config::ArbLoopSpec;
+use arb_damm_v2::DammV2Adapter;
+use arb_errors::{ArbError, ArbResult, ConfigError};
+use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
+use serde_json::{json, Value};
+use solana_pubkey::Pubkey;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+pub const DEFAULT_POOLS_PER_DEX: usize = 200;
+pub const MAX_POOLS_PER_DEX: usize = 500;
+pub const DEFAULT_MAX_PAGES: u32 = 4;
+pub const MAX_PAGES: u32 = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryPool {
+    pub key: Pubkey,
+    pub mint_x: Pubkey,
+    pub mint_y: Pubkey,
+    pub dex: String,
+    pub rank: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InventoryReserve {
+    pub key: Pubkey,
+    pub mint: Pubkey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TwoLegLoop {
+    pub flash_reserve: Pubkey,
+    pub loan_mint: Pubkey,
+    pub mid_mint: Pubkey,
+    pub pool_a: Pubkey,
+    pub pool_a_dex: String,
+    pub pool_b: Pubkey,
+    pub pool_b_dex: String,
+}
+
+pub fn clamp_pools_per_dex(limit: usize) -> usize {
+    if limit == 0 {
+        DEFAULT_POOLS_PER_DEX
+    } else {
+        limit.clamp(1, MAX_POOLS_PER_DEX)
+    }
+}
+
+pub fn clamp_pages(pages: u32) -> u32 {
+    if pages == 0 {
+        DEFAULT_MAX_PAGES
+    } else {
+        pages.clamp(1, MAX_PAGES)
+    }
+}
+
+/// Every directed two-pool loop for a mint pair that has a flash reserve.
+/// Cross-venue directions are emitted before same-venue ones. Nothing after
+/// this list is dropped for report size or an exact-quote cap.
+pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> Vec<TwoLegLoop> {
+    let reserve_by_mint = first_reserve_by_mint(reserves);
+    let mut groups: HashMap<(Pubkey, Pubkey), Vec<&InventoryPool>> = HashMap::new();
+    let mut seen_pool_keys = HashSet::new();
+    for pool in pools {
+        if !seen_pool_keys.insert(pool.key) || pool.mint_x == pool.mint_y {
+            continue;
+        }
+        let pair = ordered_pair(pool.mint_x, pool.mint_y);
+        groups.entry(pair).or_default().push(pool);
+    }
+
+    let mut ordered_groups: Vec<_> = groups.into_iter().collect();
+    ordered_groups.sort_by_key(|(pair, _)| *pair);
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ((mint_x, mint_y), mut group) in ordered_groups {
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_by(|a, b| a.dex.cmp(&b.dex).then(a.key.cmp(&b.key)));
+        for cross_dex_only in [true, false] {
+            for i in 0..group.len() {
+                for j in (i + 1)..group.len() {
+                    let a = group[i];
+                    let b = group[j];
+                    if (a.dex != b.dex) != cross_dex_only {
+                        continue;
+                    }
+                    if let Some(reserve) = reserve_by_mint.get(&mint_x) {
+                        push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, a, b);
+                        push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, b, a);
+                    }
+                    if let Some(reserve) = reserve_by_mint.get(&mint_y) {
+                        push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, a, b);
+                        push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, b, a);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Keep routable pools (a pair with two or more pools and a flash mint), then
+/// the most liquid `limit` pools of each DEX. Liquidity rank is the only cut.
+pub fn select_routable(
+    pools: Vec<InventoryPool>,
+    reserves: &[InventoryReserve],
+    per_dex_limit: usize,
+) -> Vec<InventoryPool> {
+    let limit = clamp_pools_per_dex(per_dex_limit);
+    let reserve_mints: HashSet<Pubkey> = reserves.iter().map(|reserve| reserve.mint).collect();
+    let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
+    for pool in &pools {
+        *pair_counts
+            .entry(ordered_pair(pool.mint_x, pool.mint_y))
+            .or_default() += 1;
+    }
+    let mut routable = Vec::new();
+    for pool in &pools {
+        let pair = ordered_pair(pool.mint_x, pool.mint_y);
+        let has_reserve =
+            reserve_mints.contains(&pool.mint_x) || reserve_mints.contains(&pool.mint_y);
+        if pair_counts.get(&pair).copied().unwrap_or(0) > 1 && has_reserve {
+            routable.push(pool.clone());
+        }
+    }
+    let candidate_pools = if routable.is_empty() { pools } else { routable };
+    keep_most_liquid(candidate_pools, limit)
+}
+
+pub fn loops_from_inventory_file(path: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("failed to read {path}: {err}"),
+        })
+    })?;
+    loops_from_inventory_json(&raw, per_dex_limit)
+}
+
+pub fn loops_from_inventory_json(raw: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
+    let (pools, reserves) = parse_inventory(raw)?;
+    let selected = select_routable(pools, &reserves, per_dex_limit);
+    Ok(two_leg_loops(&selected, &reserves)
+        .into_iter()
+        .map(|loop_def| ArbLoopSpec {
+            flash_reserve: loop_def.flash_reserve,
+            loan_mint: loop_def.loan_mint,
+            pool_a: loop_def.pool_a,
+            pool_b: loop_def.pool_b,
+        })
+        .collect())
+}
+
+pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<InventoryReserve>)> {
+    let root: Value = serde_json::from_str(raw).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("inventory is not JSON: {err}"),
+        })
+    })?;
+    let pool_rows = root["pools"].as_array().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "inventory file has no pools array".into(),
+        })
+    })?;
+    let mut pools = Vec::new();
+    for row in pool_rows {
+        let (Some(key), Some(mint_x), Some(mint_y)) = (
+            row["key"].as_str(),
+            row["mint_x"].as_str(),
+            row["mint_y"].as_str(),
+        ) else {
+            continue;
+        };
+        let Ok(key) = Pubkey::from_str(key) else {
+            continue;
+        };
+        let Ok(mint_x) = Pubkey::from_str(mint_x) else {
+            continue;
+        };
+        let Ok(mint_y) = Pubkey::from_str(mint_y) else {
+            continue;
+        };
+        if mint_x == mint_y {
+            continue;
+        }
+        let Some(dex) = classify_dex(row) else {
+            continue;
+        };
+        pools.push(InventoryPool {
+            key,
+            mint_x,
+            mint_y,
+            dex,
+            rank: json_u128(&row["rank"]),
+        });
+    }
+    let reserve_rows = root["reserves"].as_array().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "inventory file has no reserves array".into(),
+        })
+    })?;
+    let mut reserves = Vec::new();
+    for row in reserve_rows {
+        let (Some(key), Some(mint)) = (row["key"].as_str(), row["mint"].as_str()) else {
+            continue;
+        };
+        let (Ok(key), Ok(mint)) = (Pubkey::from_str(key), Pubkey::from_str(mint)) else {
+            continue;
+        };
+        reserves.push(InventoryReserve { key, mint });
+    }
+    if pools.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "inventory file contained no supported DLMM/DAMM/CLMM/CPMM pools".into(),
+        }));
+    }
+    if reserves.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "inventory file contained no Kamino reserve entries".into(),
+        }));
+    }
+    Ok((pools, reserves))
+}
+
+/// Download the top liquidity pages and write the inventory the bot and the
+/// scanner both read. Page count is the only fetch bound.
+pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
+    let pages = clamp_pages(max_pages);
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut pools = Vec::new();
+    fetch_meteora_pages(
+        &agent,
+        "https://dlmm.datapi.meteora.ag/pools",
+        "Meteora-DLMM",
+        pages,
+        100,
+        &mut pools,
+    )?;
+    fetch_meteora_pages(
+        &agent,
+        "https://damm-v2.datapi.meteora.ag/pools",
+        "DAMM-V2",
+        pages,
+        100,
+        &mut pools,
+    )?;
+    fetch_raydium_pages(&agent, "concentrated", pages, &mut pools)?;
+    fetch_raydium_pages(&agent, "standard", pages, &mut pools)?;
+    let reserves = fetch_kamino_reserves(&agent)?;
+    if pools.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "venue APIs returned no pools".into(),
+        }));
+    }
+    if reserves.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: "Kamino API returned no reserves".into(),
+        }));
+    }
+    let body = json!({
+        "pools": pools.iter().map(|pool| json!({
+            "key": pool.key.to_string(),
+            "mint_x": pool.mint_x.to_string(),
+            "mint_y": pool.mint_y.to_string(),
+            "dex": pool.dex,
+            "rank": pool.rank,
+        })).collect::<Vec<_>>(),
+        "reserves": reserves.iter().map(|reserve| json!({
+            "key": reserve.key.to_string(),
+            "mint": reserve.mint.to_string(),
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(parent) = Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("failed to create inventory directory: {err}"),
+            })
+        })?;
+    }
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(&body).map_err(|err| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("failed to encode inventory: {err}"),
+            })
+        })?,
+    )
+    .map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("failed to write {path}: {err}"),
+        })
+    })?;
+    tracing::info!(
+        path,
+        pools = pools.len(),
+        reserves = reserves.len(),
+        pages,
+        "wrote discovery inventory"
+    );
+    Ok(())
+}
+
+fn ordered_pair(left: Pubkey, right: Pubkey) -> (Pubkey, Pubkey) {
+    if left < right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+fn first_reserve_by_mint(reserves: &[InventoryReserve]) -> HashMap<Pubkey, InventoryReserve> {
+    let mut ordered = reserves.to_vec();
+    ordered.sort_by_key(|reserve| (reserve.mint, reserve.key));
+    let mut out = HashMap::new();
+    for reserve in ordered {
+        out.entry(reserve.mint).or_insert(reserve);
+    }
+    out
+}
+
+fn push_loop(
+    out: &mut Vec<TwoLegLoop>,
+    seen: &mut HashSet<(Pubkey, Pubkey, Pubkey)>,
+    reserve: &InventoryReserve,
+    loan_mint: Pubkey,
+    mid_mint: Pubkey,
+    pool_a: &InventoryPool,
+    pool_b: &InventoryPool,
+) {
+    if !seen.insert((loan_mint, pool_a.key, pool_b.key)) {
+        return;
+    }
+    out.push(TwoLegLoop {
+        flash_reserve: reserve.key,
+        loan_mint,
+        mid_mint,
+        pool_a: pool_a.key,
+        pool_a_dex: pool_a.dex.clone(),
+        pool_b: pool_b.key,
+        pool_b_dex: pool_b.dex.clone(),
+    });
+}
+
+fn keep_most_liquid(mut pools: Vec<InventoryPool>, limit: usize) -> Vec<InventoryPool> {
+    pools.sort_by(|a, b| {
+        a.dex
+            .cmp(&b.dex)
+            .then(b.rank.cmp(&a.rank))
+            .then(a.key.cmp(&b.key))
+    });
+    let mut kept = Vec::new();
+    let mut per_dex: HashMap<String, usize> = HashMap::new();
+    for pool in pools {
+        let count = per_dex.entry(pool.dex.clone()).or_default();
+        if *count < limit {
+            *count += 1;
+            kept.push(pool);
+        }
+    }
+    kept.sort_by(|a, b| a.dex.cmp(&b.dex).then(a.key.cmp(&b.key)));
+    kept
+}
+
+fn classify_dex(row: &Value) -> Option<String> {
+    let hint = row["dex"].as_str().unwrap_or_default();
+    if hint == "Meteora-DLMM"
+        || hint == "DAMM-V2"
+        || hint == "Raydium-CLMM"
+        || hint == "Raydium-CPMM"
+    {
+        return Some(hint.to_string());
+    }
+    let program = row["program_id"]
+        .as_str()
+        .and_then(|raw| Pubkey::from_str(raw).ok())?;
+    if program == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
+        Some("Raydium-CLMM".to_string())
+    } else if program == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
+        Some("Raydium-CPMM".to_string())
+    } else if program == DammV2Adapter::DEFAULT_PROGRAM_ID {
+        Some("DAMM-V2".to_string())
+    } else if hint == "Meteora-DLMM" {
+        Some(hint.to_string())
+    } else {
+        None
+    }
+}
+
+fn json_u128(value: &Value) -> u128 {
+    if let Some(number) = value.as_u64() {
+        return u128::from(number);
+    }
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        _ => return 0,
+    };
+    let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().unwrap_or(0)
+}
+
+fn get_json(agent: &ureq::Agent, url: &str) -> ArbResult<Value> {
+    let response = agent.get(url).call().map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("inventory request failed: {err}"),
+        })
+    })?;
+    if !response.status().is_success() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("inventory request status {}", response.status()),
+        }));
+    }
+    response.into_body().read_json().map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("inventory response was not JSON: {err}"),
+        })
+    })
+}
+
+fn fetch_meteora_pages(
+    agent: &ureq::Agent,
+    base: &str,
+    dex: &str,
+    pages: u32,
+    page_size: u32,
+    out: &mut Vec<InventoryPool>,
+) -> ArbResult<()> {
+    for page in 1..=pages {
+        let url = format!("{base}?page={page}&page_size={page_size}");
+        let body = match get_json(agent, &url) {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(dex, page, error = %err, "inventory page skipped");
+                break;
+            }
+        };
+        let Some(rows) = body["data"].as_array() else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            if row["is_blacklisted"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(pool) = pool_from_meteora(row, dex) else {
+                continue;
+            };
+            out.push(pool);
+        }
+    }
+    Ok(())
+}
+
+fn pool_from_meteora(row: &Value, dex: &str) -> Option<InventoryPool> {
+    let key = Pubkey::from_str(row["address"].as_str()?).ok()?;
+    let mint_x = Pubkey::from_str(row["token_x"]["address"].as_str()?).ok()?;
+    let mint_y = Pubkey::from_str(row["token_y"]["address"].as_str()?).ok()?;
+    if mint_x == mint_y {
+        return None;
+    }
+    Some(InventoryPool {
+        key,
+        mint_x,
+        mint_y,
+        dex: dex.to_string(),
+        rank: json_u128(&row["tvl"]),
+    })
+}
+
+fn fetch_raydium_pages(
+    agent: &ureq::Agent,
+    pool_type: &str,
+    pages: u32,
+    out: &mut Vec<InventoryPool>,
+) -> ArbResult<()> {
+    for page in 1..=pages {
+        let url = format!(
+            "https://api-v3.raydium.io/pools/info/list?poolType={pool_type}&poolSortField=liquidity&sortType=desc&pageSize=100&page={page}"
+        );
+        let body = match get_json(agent, &url) {
+            Ok(body) => body,
+            Err(err) => {
+                tracing::warn!(pool_type, page, error = %err, "raydium inventory page skipped");
+                break;
+            }
+        };
+        let Some(rows) = body["data"]["data"].as_array() else {
+            break;
+        };
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            if let Some(pool) = pool_from_raydium(row) {
+                out.push(pool);
+            }
+        }
+        if body["data"]["hasNextPage"].as_bool() == Some(false) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn pool_from_raydium(row: &Value) -> Option<InventoryPool> {
+    let key = Pubkey::from_str(row["id"].as_str()?).ok()?;
+    let program = Pubkey::from_str(row["programId"].as_str()?).ok()?;
+    let mint_x = Pubkey::from_str(row["mintA"]["address"].as_str()?).ok()?;
+    let mint_y = Pubkey::from_str(row["mintB"]["address"].as_str()?).ok()?;
+    if mint_x == mint_y {
+        return None;
+    }
+    let dex = if program == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
+        "Raydium-CLMM"
+    } else if program == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
+        "Raydium-CPMM"
+    } else {
+        return None;
+    };
+    Some(InventoryPool {
+        key,
+        mint_x,
+        mint_y,
+        dex: dex.to_string(),
+        rank: json_u128(&row["tvl"]),
+    })
+}
+
+fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>> {
+    let markets = get_json(
+        agent,
+        "https://api.kamino.finance/v2/kamino-market?env=mainnet-beta",
+    )?;
+    let rows = markets
+        .as_array()
+        .or_else(|| markets["data"].as_array())
+        .ok_or_else(|| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: "Kamino market list was not an array".into(),
+            })
+        })?;
+    let mut reserves = Vec::new();
+    let mut seen = HashSet::new();
+    for market in rows {
+        let Some(market_id) = market["lendingMarket"].as_str() else {
+            continue;
+        };
+        let url = format!(
+            "https://api.kamino.finance/kamino-market/{market_id}/reserves/metrics?env=mainnet-beta"
+        );
+        let Ok(body) = get_json(agent, &url) else {
+            continue;
+        };
+        let Some(reserve_rows) = body.as_array().or_else(|| body["data"].as_array()) else {
+            continue;
+        };
+        for row in reserve_rows {
+            let (Some(key), Some(mint)) =
+                (row["reserve"].as_str(), row["liquidityTokenMint"].as_str())
+            else {
+                continue;
+            };
+            let (Ok(key), Ok(mint)) = (Pubkey::from_str(key), Pubkey::from_str(mint)) else {
+                continue;
+            };
+            if seen.insert(key) {
+                reserves.push(InventoryReserve { key, mint });
+            }
+        }
+    }
+    Ok(reserves)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(key: Pubkey, mint_x: Pubkey, mint_y: Pubkey, dex: &str) -> InventoryPool {
+        InventoryPool {
+            key,
+            mint_x,
+            mint_y,
+            dex: dex.to_string(),
+            rank: 1,
+        }
+    }
+
+    #[test]
+    fn one_pair_and_one_reserve_keeps_both_directions() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pool_a = pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM");
+        let pool_b = pool(Pubkey::new_unique(), mint_y, mint_x, "Raydium-CLMM");
+        let reserve = InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: mint_x,
+        };
+        let pools = [pool_a.clone(), pool_b.clone()];
+        let reserves = [reserve];
+        let loops = two_leg_loops(&pools, &reserves);
+        assert_eq!(loops.len(), 2);
+        assert!(loops.iter().any(|loop_def| {
+            loop_def.loan_mint == mint_x
+                && loop_def.pool_a == pool_a.key
+                && loop_def.pool_b == pool_b.key
+        }));
+        assert!(loops.iter().any(|loop_def| {
+            loop_def.loan_mint == mint_x
+                && loop_def.pool_a == pool_b.key
+                && loop_def.pool_b == pool_a.key
+        }));
+    }
+
+    #[test]
+    fn inventory_json_is_not_prefix_cut() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pools = (0..3)
+            .map(|index| {
+                json!({
+                    "key": Pubkey::new_unique().to_string(),
+                    "mint_x": mint_x.to_string(),
+                    "mint_y": mint_y.to_string(),
+                    "dex": if index == 0 { "Meteora-DLMM" } else { "Raydium-CLMM" },
+                    "rank": index,
+                })
+            })
+            .collect::<Vec<_>>();
+        let reserve = json!({
+            "key": Pubkey::new_unique().to_string(),
+            "mint": mint_x.to_string(),
+        });
+        let raw = json!({ "pools": pools, "reserves": [reserve] }).to_string();
+        let loops = loops_from_inventory_json(&raw, 200).expect("loops");
+        assert!(
+            loops.len() > 2,
+            "both directions of every pool pair stay, got {}",
+            loops.len()
+        );
+    }
+}

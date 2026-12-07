@@ -195,6 +195,26 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
         .into());
     }
 
+    // Official cp-amm: compounding_fee_bps is 0..=10_000 and is only meaningful
+    // on a compounding pool, where it splits the LP fee between reserves and
+    // claimable balance. It is not an extra trader fee. A value outside that
+    // range, or a non-zero value on another collect-fee mode, is rejected.
+    let compounding_fee_bps = read_u16(data, off::COMPOUNDING_FEE_BPS);
+    if compounding_fee_bps > 10_000 {
+        return Err(DecodeError::Malformed {
+            field: "compounding_fee_bps",
+            reason: format!("{compounding_fee_bps} exceeds 10_000"),
+        }
+        .into());
+    }
+    if collect_fee_mode != COLLECT_FEE_MODE_COMPOUNDING && compounding_fee_bps != 0 {
+        return Err(DecodeError::Malformed {
+            field: "compounding_fee_bps",
+            reason: "non-zero compounding fee is only valid in compounding collect-fee mode".into(),
+        }
+        .into());
+    }
+
     let fees = FeeParams {
         base_fee_mode,
         cliff_fee_numerator: read_u64(data, off::BASE_FEE_CLIFF_NUMERATOR),
@@ -204,7 +224,7 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
         scheduler_expiration_duration: read_u32(data, off::BASE_FEE_SCHEDULER_EXPIRATION_DURATION),
         reduction_factor: read_u64(data, off::BASE_FEE_REDUCTION_FACTOR),
         protocol_fee_percent: data[off::PROTOCOL_FEE_PERCENT],
-        compounding_fee_bps: read_u16(data, off::COMPOUNDING_FEE_BPS),
+        compounding_fee_bps,
         dynamic: crate::fees::DynamicFeeParams {
             initialized: data[off::DYNAMIC_FEE_INITIALIZED] != 0,
             max_volatility_accumulator: read_u32(data, off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR),
@@ -288,10 +308,32 @@ mod tests {
         let state = decode_pool(&pool_bytes()).expect("decodes");
         assert_eq!(state.fees.cliff_fee_numerator, 400_000);
         assert_eq!(state.fees.protocol_fee_percent, 20);
+        assert_eq!(state.fees.compounding_fee_bps, 0);
         assert_eq!(state.collect_fee_mode, COLLECT_FEE_MODE_BOTH_TOKEN);
         assert_eq!(state.activation_type, ACTIVATION_TYPE_TIMESTAMP);
         assert_eq!(state.layout_version, LAYOUT_VERSION_TRACKED_AMOUNTS);
         assert!(state.liquidity > 0);
+    }
+
+    #[test]
+    fn rejects_compounding_fee_outside_the_official_range() {
+        let mut data = pool_bytes();
+        data[off::COMPOUNDING_FEE_BPS..off::COMPOUNDING_FEE_BPS + 2]
+            .copy_from_slice(&10_001u16.to_le_bytes());
+        let err = decode_pool(&data).unwrap_err();
+        assert!(err.to_string().contains("compounding_fee_bps"), "{err}");
+    }
+
+    #[test]
+    fn rejects_nonzero_compounding_fee_outside_compounding_mode() {
+        let mut data = pool_bytes();
+        data[off::COMPOUNDING_FEE_BPS..off::COMPOUNDING_FEE_BPS + 2]
+            .copy_from_slice(&1u16.to_le_bytes());
+        let err = decode_pool(&data).unwrap_err();
+        assert!(
+            err.to_string().contains("compounding collect-fee mode"),
+            "{err}"
+        );
     }
 
     #[test]
