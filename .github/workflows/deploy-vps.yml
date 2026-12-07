@@ -59,19 +59,28 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_PORT: ${{ secrets.VPS_PORT }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KEY_B64: ${{ secrets.VPS_SSH_KEY_B64 }}
           VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/solana-hft' }}
         run: |
-          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
-            echo "VPS_HOST, VPS_USER, or VPS_SSH_KEY secret is not configured; skipping SSH deploy."
+          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ]; then
+            echo "VPS_HOST or VPS_USER secret is not configured; skipping SSH deploy."
+            exit 0
+          fi
+          if [ -z "$VPS_SSH_KEY" ] && [ -z "$VPS_SSH_KEY_B64" ]; then
+            echo "VPS_SSH_KEY or VPS_SSH_KEY_B64 must be set; skipping SSH deploy."
             exit 0
           fi
           chmod +x dist/bot
           umask 077
           mkdir -p ~/.ssh
           key_file=~/.ssh/id_deploy
-          printf '%s' "$VPS_SSH_KEY" | tr -d '\r' > "$key_file"
-          if ! grep -q '^-----BEGIN .* PRIVATE KEY-----' "$key_file"; then
-            printf '%s' "$VPS_SSH_KEY" | tr -d '\r' | sed 's/\\n/\n/g' > "$key_file"
+          if [ -n "$VPS_SSH_KEY_B64" ]; then
+            printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 -d > "$key_file"
+          else
+            printf '%s' "$VPS_SSH_KEY" | tr -d '\r' > "$key_file"
+            if ! grep -q '^-----BEGIN .* PRIVATE KEY-----' "$key_file"; then
+              printf '%s' "$VPS_SSH_KEY" | tr -d '\r' | sed 's/\\n/\n/g' > "$key_file"
+            fi
           fi
           chmod 600 "$key_file"
           ssh-keygen -y -f "$key_file" >/dev/null 2>&1 || {
