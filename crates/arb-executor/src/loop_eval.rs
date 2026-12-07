@@ -38,13 +38,6 @@ pub struct LoopEvaluationOutcome {
     pub prepared: Option<PreparedLoop>,
 }
 
-fn mix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 fn landing_ev_score(
     plan: &ArbPlan,
     priority_fee_lamports: u64,
@@ -90,6 +83,7 @@ fn landing_ev_score(
     (ev, net_profit_raw)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn breakdown_from_plan(
     plan: &ArbPlan,
     network_fee_lamports: u64,
@@ -428,7 +422,6 @@ impl Engine {
                 self.funnel
                     .risk_pass
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                stage = OpportunityStage::RiskApproved;
             }
             Err(err) => {
                 self.funnel

@@ -18,14 +18,14 @@ use arb_state::AccountStore;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
-use arb_strategy::evaluation::{dynamic_tip_lamports, expected_value};
+use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
     evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
 use arb_strategy::tx_limits::TxExecutionLimits;
-use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
+use arb_strategy::{ArbLoop, ExternalCosts};
 use arb_tx::{
     compose_flash_arb_with_options, compose_multi_hop_flash_arb, seal_message_v1, ComposeOptions,
     ComposedFlashArb, FlashArbAccounts, MultiHopFlashArbAccounts, SealedV1, TipTransfer,
@@ -122,57 +122,6 @@ fn mix64(x: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
-}
-
-/// Rank one candidate by expected value after its candidate-specific Jito tip.
-/// The first tuple member is EV; net profit is the deterministic tie-breaker.
-/// If any cost cannot be valued, the candidate receives the lowest score and
-/// the normal exact execution path will independently reject the cost input.
-fn landing_ev_score(
-    plan: &ArbPlan,
-    priority_fee_lamports: u64,
-    tip_profit_bps: u16,
-    raw_per_lamport: Option<(u64, u64)>,
-    max_tip_lamports: u64,
-    prior_landing_bps: u16,
-    tracker: Option<&LandingTracker>,
-) -> (i128, i128) {
-    let tip_cap = max_tip_lamports;
-    let mut tip_lamports = match dynamic_tip_lamports(
-        plan.gross_profit_raw,
-        tip_profit_bps,
-        raw_per_lamport,
-        tip_cap,
-    ) {
-        Ok(tip) => tip,
-        Err(_) => return (i128::MIN, i128::MIN),
-    };
-    if tip_lamports > 0 {
-        if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-            tip_lamports = 0;
-        } else {
-            tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-        }
-    }
-
-    let tip_cost_raw =
-        match convert_costs_conservative(tip_lamports, &plan.loop_def.loan_mint, raw_per_lamport) {
-            Ok(value) => match i128::try_from(value) {
-                Ok(value) => value,
-                Err(_) => return (i128::MIN, i128::MIN),
-            },
-            Err(_) => return (i128::MIN, i128::MIN),
-        };
-    let Some(net_profit_raw) = plan.net_profit_raw.checked_sub(tip_cost_raw) else {
-        return (i128::MIN, i128::MIN);
-    };
-
-    let bid_lamports = priority_fee_lamports.saturating_add(tip_lamports);
-    let probability = tracker
-        .and_then(|source| source.probability(bid_lamports))
-        .unwrap_or((u128::from(prior_landing_bps), 10_000));
-    let ev = expected_value(net_profit_raw, probability).unwrap_or(i128::MIN);
-    (ev, net_profit_raw)
 }
 
 impl Engine {
