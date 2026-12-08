@@ -450,6 +450,46 @@ fn intern_inventory_dex(dex: &str) -> &'static str {
     }
 }
 
+/// Quote-dependency accounts for one route. The clock sysvar is deliberately
+/// excluded: it changes every slot (~400ms) and would re-dirty every route
+/// each slot, so it is subscribed once for head-slot freshness instead.
+pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> HashSet<Pubkey> {
+    let mut monitored = HashSet::from([
+        candidate.pool_a,
+        candidate.pool_b,
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.mid_mint,
+    ]);
+    if let Some(keys) = evaluation
+        .get("monitored_account_keys")
+        .and_then(Value::as_array)
+    {
+        for raw in keys.iter().filter_map(Value::as_str) {
+            if let Ok(key) = Pubkey::from_str(raw) {
+                if key != CLOCK_SYSVAR_ID {
+                    monitored.insert(key);
+                }
+            }
+        }
+    }
+    monitored
+}
+
+/// Drain the dirty set for one loop iteration, capped at `budget` routes.
+/// Routes beyond the budget are returned to the set so they are re-evaluated
+/// in a later iteration instead of starving the WebSocket event drain.
+pub(super) fn take_dirty_budget(dirty_routes: &mut HashSet<usize>, budget: usize) -> Vec<usize> {
+    let drained: Vec<usize> = dirty_routes.drain().collect();
+    if drained.len() <= budget {
+        return drained;
+    }
+    for route in &drained[budget..] {
+        dirty_routes.insert(*route);
+    }
+    drained[..budget].to_vec()
+}
+
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
     dirty_routes: &mut HashSet<usize>,

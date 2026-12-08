@@ -8,6 +8,7 @@
 
 use arb_config::AppMode;
 use arb_errors::{ArbError, ArbResult, SimulationError};
+pub use arb_strategy::risk::AdmittedExecution;
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
 use arb_tx::{ComposedFlashArb, SealedV1};
@@ -34,14 +35,22 @@ pub trait Simulator: Send + Sync {
 /// signature of the submitted transaction.
 pub trait Submitter: Send + Sync {
     /// Serializes and signs the sealed v1 envelope, returning the base64
-    /// wire form used by both RPC submission and bundle dispatch.
-    fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String>;
+    /// wire form used by both RPC submission and bundle dispatch. The
+    /// required `AdmittedExecution` proves the risk gate admitted this exact
+    /// message; only [`RiskGate`] can construct one.
+    fn signed_wire(&self, _admitted: &AdmittedExecution, sealed: &SealedV1) -> ArbResult<String>;
     /// Submits the sealed v1 transaction and returns its signature.
-    fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature>;
+    fn submit(&self, admitted: &AdmittedExecution, sealed: &SealedV1) -> ArbResult<Signature>;
     /// Sends the exact already-signed wire bytes that were journaled. The
     /// default preserves compatibility for deterministic test submitters.
-    fn submit_signed_wire(&self, sealed: &SealedV1, _wire_b64: &str) -> ArbResult<Signature> {
-        self.submit(sealed)
+    fn submit_signed_wire(
+        &self,
+        admitted: &AdmittedExecution,
+        sealed: &SealedV1,
+        wire_b64: &str,
+    ) -> ArbResult<Signature> {
+        let _ = (admitted, sealed, wire_b64);
+        self.submit(admitted, sealed)
     }
     /// Extracts the first transaction signature from the exact signed V1 wire
     /// bytes. This allows durable bundle correlation before dispatch returns.
@@ -597,7 +606,27 @@ impl Executor {
         block_height: u64,
         risk: &arb_config::RiskConfig,
     ) -> ArbResult<ExecutionOutcome> {
-        RiskGate::new(risk, &self.kill_switch).admit(plan, view, head_slot)?;
+        let message_hash = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+        let admitted = RiskGate::new(risk, &self.kill_switch).admit_for_execution(
+            plan,
+            view,
+            head_slot,
+            message_hash,
+        )?;
+        let verify_intact = |admitted: &AdmittedExecution| -> ArbResult<()> {
+            let current = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+            admitted.verify_message_hash(&current)
+        };
+
+        let remaining_valid_height = blockhash
+            .last_valid_block_height
+            .saturating_sub(block_height);
+        if remaining_valid_height < self.min_blockhash_margin {
+            return Err(ArbError::Executor(format!(
+                "blockhash margin unsafe: {} valid heights remaining below required margin {}",
+                remaining_valid_height, self.min_blockhash_margin
+            )));
+        }
 
         let remaining_valid_height = blockhash
             .last_valid_block_height
@@ -613,7 +642,12 @@ impl Executor {
             .simulator
             .simulate(sealed)
             .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
-        let _ = (report.units_consumed, risk.compute_unit_limit);
+        if report.units_consumed > u64::from(risk.compute_unit_limit) {
+            return Err(ArbError::Simulation(SimulationError::Failed(format!(
+                "measured compute units {} exceed the execution compute-unit limit {}",
+                report.units_consumed, risk.compute_unit_limit
+            ))));
+        }
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
@@ -629,7 +663,8 @@ impl Executor {
                 })?;
                 policy.validate(sealed, &_composed.instructions)?;
                 if let Some(dispatcher) = &self.bundle_dispatcher {
-                    let tx_b64 = submitter.signed_wire(sealed)?;
+                    verify_intact(&admitted)?;
+                    let tx_b64 = submitter.signed_wire(&admitted, sealed)?;
                     let signature = submitter.signature_from_wire(sealed, &tx_b64)?.to_string();
                     if let Some(sink) = &self.submission_intent_sink {
                         sink.before_dispatch(&signature)?;
@@ -644,12 +679,13 @@ impl Executor {
                         units_consumed: report.units_consumed,
                     });
                 }
-                let wire = submitter.signed_wire(sealed)?;
+                verify_intact(&admitted)?;
+                let wire = submitter.signed_wire(&admitted, sealed)?;
                 let expected_signature = submitter.signature_from_wire(sealed, &wire)?;
                 if let Some(sink) = &self.submission_intent_sink {
                     sink.before_dispatch(&expected_signature.to_string())?;
                 }
-                let signature = submitter.submit_signed_wire(sealed, &wire)?;
+                let signature = submitter.submit_signed_wire(&admitted, sealed, &wire)?;
                 if signature != expected_signature {
                     return Err(ArbError::Executor("submitted transaction signature differs from the durably journaled signed V1 payload".into()));
                 }
@@ -722,7 +758,11 @@ mod tests {
     }
 
     impl Submitter for MockSubmitter {
-        fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String> {
+        fn signed_wire(
+            &self,
+            _admitted: &AdmittedExecution,
+            sealed: &SealedV1,
+        ) -> ArbResult<String> {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
@@ -731,7 +771,11 @@ mod tests {
             }
             Ok(BASE64.encode(wire))
         }
-        fn submit(&self, _sealed: &SealedV1) -> ArbResult<Signature> {
+        fn submit(
+            &self,
+            _admitted: &AdmittedExecution,
+            _sealed: &SealedV1,
+        ) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([7u8; 64]))
         }
@@ -1010,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_unit_overrun_still_submits() {
+    fn compute_unit_overrun_is_rejected_fail_closed() {
         let calls = Arc::new(AtomicUsize::new(0));
         let (composed, sealed_tx, signer_policy) = live_fixture();
         let exec = Executor::new(
@@ -1026,7 +1070,7 @@ mod tests {
             KillSwitch::new(),
         )
         .with_signer_policy(signer_policy);
-        let outcome = exec
+        let error = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
@@ -1037,16 +1081,15 @@ mod tests {
                 1,
                 &risk(),
             )
-            .expect("configured compute-unit cap no longer blocks submission");
-        match outcome {
-            ExecutionOutcome::Submitted { units_consumed, .. } => {
-                assert_eq!(units_consumed, 2_000_000);
-            }
-            ExecutionOutcome::SimulatedOnly { .. } | ExecutionOutcome::BundleSubmitted { .. } => {
-                panic!("fixture submits via RPC");
-            }
-        }
-        assert!(calls.load(Ordering::SeqCst) >= 1);
+            .expect_err(
+                "measured compute units above the execution limit must reject before submission",
+            );
+        assert!(matches!(error, ArbError::Simulation(_)), "got {error:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "simulation ran exactly once and no submission followed"
+        );
     }
 
     #[test]
