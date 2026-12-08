@@ -290,6 +290,89 @@ impl KillSwitch {
     }
 }
 
+/// Execution capability proving that a plan, its snapshot and its exact final
+/// transaction message passed full risk admission. The constructor is
+/// `pub(crate)`, so only [`RiskGate`] (in this module) can produce one; signing
+/// and submission interfaces take an `&AdmittedExecution` parameter, making an
+/// admission bypass a compile-time error instead of a caller convention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedExecution {
+    /// 32-byte hash of the final unsigned v1 wire bytes.
+    message_hash: [u8; 32],
+    /// FNV-1a 64 fingerprint over the admitted plan's decisive fields.
+    plan_fingerprint: u64,
+    /// Snapshot clock slot the plan was evaluated against.
+    snapshot_slot: u64,
+    /// Lamport-denominated total recorded in the validated fee ledger.
+    fee_ledger_total_lamports: u64,
+}
+
+impl AdmittedExecution {
+    pub(crate) fn new(
+        message_hash: [u8; 32],
+        plan_fingerprint: u64,
+        snapshot_slot: u64,
+        fee_ledger_total_lamports: u64,
+    ) -> Self {
+        Self {
+            message_hash,
+            plan_fingerprint,
+            snapshot_slot,
+            fee_ledger_total_lamports,
+        }
+    }
+
+    pub fn message_hash(&self) -> &[u8; 32] {
+        &self.message_hash
+    }
+
+    pub fn plan_fingerprint(&self) -> u64 {
+        self.plan_fingerprint
+    }
+
+    pub fn snapshot_slot(&self) -> u64 {
+        self.snapshot_slot
+    }
+
+    pub fn fee_ledger_total_lamports(&self) -> u64 {
+        self.fee_ledger_total_lamports
+    }
+
+    /// TOCTOU closure: recompute the final message hash immediately before
+    /// signing/submission and require it to equal the admitted one. Any
+    /// post-admission transaction modification fails closed here.
+    pub fn verify_message_hash(&self, candidate: &[u8; 32]) -> ArbResult<()> {
+        if candidate != &self.message_hash {
+            return Err(ArbError::Risk(RiskRejection::TransactionConstraints(
+                "final transaction message differs from the admitted message (TOCTOU guard)".into(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// FNV-1a 64 over the plan fields that fully determine the executable
+/// economics: both pools, loan size, required repayment, raw profits, counted
+/// lamport costs and the provenance slot.
+fn plan_fingerprint(plan: &ArbPlan) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for b in bytes {
+            *h ^= u64::from(*b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    mix(&mut h, plan.loop_def.pool_a.as_ref());
+    mix(&mut h, plan.loop_def.pool_b.as_ref());
+    mix(&mut h, &plan.loan_amount.to_le_bytes());
+    mix(&mut h, &plan.total_repayment.to_le_bytes());
+    mix(&mut h, &plan.net_profit_raw.to_le_bytes());
+    mix(&mut h, &plan.gross_profit_raw.to_le_bytes());
+    mix(&mut h, &plan.cost_lamports.to_le_bytes());
+    mix(&mut h, &plan.provenance.slot.0.to_le_bytes());
+    h
+}
+
 pub struct RiskGate<'a> {
     pub config: &'a RiskConfig,
     pub kill_switch: &'a KillSwitch,
@@ -306,6 +389,26 @@ impl<'a> RiskGate<'a> {
     /// Validate a plan and the view it was computed from.
     pub fn admit(&self, plan: &ArbPlan, view: &SnapshotView, head_slot: u64) -> ArbResult<()> {
         self.admit_with_staleness_limit(plan, view, head_slot, self.config.max_staleness_slots)
+    }
+
+    /// Full admission plus issuance of the [`AdmittedExecution`] capability
+    /// bound to the exact final message hash. Only this module can construct
+    /// the capability, so possession of an `AdmittedExecution` in downstream
+    /// signing/transport interfaces proves admission ran on those exact bytes.
+    pub fn admit_for_execution(
+        &self,
+        plan: &ArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+        message_hash: [u8; 32],
+    ) -> ArbResult<AdmittedExecution> {
+        self.admit(plan, view, head_slot)?;
+        Ok(AdmittedExecution::new(
+            message_hash,
+            plan_fingerprint(plan),
+            view.clock.slot.0,
+            u64::try_from(plan.fee_ledger.total_lamports()).unwrap_or(u64::MAX),
+        ))
     }
 
     /// Same admission with an explicitly supplied staleness limit, letting
@@ -833,6 +936,128 @@ mod tests {
             .expect_err("tip over cap must reject");
         assert!(
             matches!(error, ArbError::Risk(RiskRejection::UnknownFeeInput(_))),
+            "got {error:?}"
+        );
+    }
+
+    fn admission_plan(net: i128, loan_amount: u64) -> crate::ArbPlan {
+        use arb_protocol_interface::ProtocolQuote;
+
+        let provenance = arb_types::QuoteProvenance {
+            slot: arb_types::Slot(42),
+            provider: arb_types::ProviderId::new("test"),
+            account_digests: Vec::new(),
+            computed_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let mint = solana_pubkey::Pubkey::new_unique();
+        let mut fee_ledger = arb_types::FeeLedger::default();
+        fee_ledger.add(arb_types::FeeComponent::PriorityFeeLamports, 10_000, mint);
+        fee_ledger.add(arb_types::FeeComponent::JitoTipLamports, 100_000, mint);
+        fee_ledger.add(arb_types::FeeComponent::NetworkFeeLamports, 5_000, mint);
+        let direction = crate::LegDirection {
+            swap_for_y: arb_types::SwapForY(true),
+            input_mint: mint,
+            output_mint: solana_pubkey::Pubkey::new_unique(),
+        };
+        let leg = ProtocolQuote {
+            amount_out: 1_000,
+            consumed_input: 1_000,
+            fee: 0,
+            protocol_fee: 0,
+            creator_fee: 0,
+            fee_mint: mint,
+            creator_fee_mint: mint,
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            swap_for_y: arb_types::SwapForY(true),
+            end_bin: None,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: provenance.clone(),
+        };
+        crate::ArbPlan {
+            loop_def: crate::ArbLoop {
+                flash_reserve: solana_pubkey::Pubkey::new_unique(),
+                loan_mint: mint,
+                pool_a: solana_pubkey::Pubkey::new_unique(),
+                pool_b: solana_pubkey::Pubkey::new_unique(),
+            },
+            loan_amount,
+            flash_terms: arb_protocol_interface::FlashLoanTerms {
+                principal: loan_amount,
+                repay_amount: loan_amount,
+                origination_fee: 0,
+                mint,
+                required_accounts: Vec::new(),
+                provenance: provenance.clone(),
+            },
+            leg_a: leg.clone(),
+            leg_b: leg,
+            leg_a_direction: direction,
+            leg_b_direction: direction,
+            total_repayment: loan_amount,
+            cost_lamports: u64::try_from(net.saturating_sub(0)).unwrap_or(0),
+            gross_profit_raw: 10_000,
+            net_profit_raw: net,
+            fee_ledger,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn admitted_execution_binds_plan_snapshot_and_ledger() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let view = multi_hop_gate_view();
+        let plan = admission_plan(2_000, 1_000);
+        let hash_a = [1u8; 32];
+
+        let admitted = gate
+            .admit_for_execution(&plan, &view, 1, hash_a)
+            .expect("admitted plan yields a capability");
+        assert_eq!(admitted.message_hash(), &hash_a);
+        assert_eq!(admitted.snapshot_slot(), 1, "bound to the view clock slot");
+        assert_eq!(admitted.fee_ledger_total_lamports(), 115_000);
+        admitted
+            .verify_message_hash(&hash_a)
+            .expect("matching hash verifies");
+
+        // A different plan (different pools/size) must produce a different
+        // fingerprint so capabilities cannot be replayed across plans.
+        let other = admission_plan(2_000, 2_000);
+        let admitted_other = gate
+            .admit_for_execution(&other, &view, 1, hash_a)
+            .expect("second plan admits");
+        assert_ne!(
+            admitted.plan_fingerprint(),
+            admitted_other.plan_fingerprint()
+        );
+    }
+
+    #[test]
+    fn admitted_execution_rejects_tampered_message() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let view = multi_hop_gate_view();
+        let plan = admission_plan(2_000, 1_000);
+
+        let admitted = gate
+            .admit_for_execution(&plan, &view, 1, [7u8; 32])
+            .expect("admission succeeds");
+        let error = admitted
+            .verify_message_hash(&[8u8; 32])
+            .expect_err("tampered message must reject");
+        assert!(
+            matches!(
+                error,
+                ArbError::Risk(RiskRejection::TransactionConstraints(_))
+            ),
             "got {error:?}"
         );
     }

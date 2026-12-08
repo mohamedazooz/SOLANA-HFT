@@ -1,0 +1,84 @@
+# Dynamic Engine Audit
+
+Status of the dynamic quantitative engine (sizing, quotes, borrowing,
+multi-hop, dynamic fees). Evidence = source + test names; unverifiable items
+are marked NOT VERIFIED.
+
+## 1. Dynamic trade sizing — VERIFIED (fixture-level)
+
+`Engine::run_once` performs a bounded sizing search over executable
+liquidity per opportunity (`evaluate_loop_opportunity` → `PreparedLoop`
+sizing report, crates/arb-executor/src/engine.rs:397). The optimizer does not
+assume monotonicity in borrow size; `shadow_cycle_stays_simulation_only`
+asserts `report.loan_amount >= 2` from the sizing search, and the sizing
+report carries per-size net profit.
+
+- Selection maximizes expected net after all costs; sizes outside risk limits
+  are rejected by the gate (notional cap, bin-array bound).
+- **NOT VERIFIED against live DLMM bin data**: sizing behavior on real
+  multi-bin liquidity distributions requires live mainnet snapshots; the
+  fixture exercises the search, not real bin distributions.
+
+## 2. DEX quote mechanics — PARTIAL
+
+- Protocol crates (arb-meteora-dlmm, arb-raydium, arb-damm-v2,
+  arb-kamino-klend) own no HTTP/WS clients (AGENTS.md rule) and compute
+  checked-integer quotes from decoded account state; bin/tick traversal is
+  data-driven (traversed_aux_accounts grow with bins actually crossed).
+- Reject-on-incomplete-data: quotes require all traversed bin arrays / tick
+  arrays present in the snapshot; missing accounts reject with
+  `RiskRejection::MissingAccount` (tested via `build_view` missing-account
+  test, engine.rs).
+- **NOT VERIFIED**: numeric parity against official SDKs on live mainnet
+  state (no funded RPC budget); parity is fixture + simulation-based only.
+- **NOT VERIFIED**: Token-2022 transfer-fee corner cases beyond the
+  input/output transfer-fee fields exercised by protocol-crate fixtures.
+
+## 3. Multi-hop composition — VERIFIED (fixture-level)
+
+- Sequential per-hop composition with per-hop fees applied exactly once
+  (`compose_multi_hop_flash_arb`; hop outputs feed next hop inputs).
+- Route taxonomy distinguishes `same-dex-two-pool` vs `cross-dex-two-pool`
+  (apps/bot/src/scanner/scan_multi/candidates.rs) and is reported in
+  evaluation JSON.
+- Live hop count is bounded by `MAX_LIVE_ROUTE_HOPS` derived from transaction
+  constraints (engine.rs:782 rejects outside 2..=MAX).
+- Pre-composition profitability gate: `admit_multi_hop` runs on the full-cost
+  (dynamic priority + dynamic tip repriced) plan before composition
+  (engine.rs:877 → 895); see MATHEMATICAL_VALIDATION.md for the ordering.
+
+## 4. Kamino borrowing/repayment — VERIFIED (fixture-level)
+
+- `total_repayment = principal + origination fee` is the field the gate and
+  `required_final_leg_output` enforce; repayment instruction covers the full
+  required amount (composed from `flash_terms.repay_amount`).
+- Test: `final_swap_floor_covers_repayment_costs_and_minimum_net_profit`
+  proves the final leg must output repayment + external costs + min net.
+- **NOT VERIFIED**: live Kamino reserve state (accrued interest beyond
+  origination fee) — the adapter models origination fee; variable borrow
+  interest accrual on Solana Kamino flash loans is not applicable (flash
+  loans charge origination fee, no interest), but this was not re-verified
+  against the current Kamino program this session.
+
+## 5. Dynamic priority fee / tip / CU — VERIFIED (fixture-level)
+
+- `resolve_priority_fee_lamports` (engine.rs:364) and `dynamic_tip_lamports`
+  (crates/arb-strategy/src/evaluation.rs:124) price per cycle; tip is floored
+  at `MIN_BUNDLE_TIP_LAMPORTS` and the plan is re-evaluated with the tip
+  before the gate (`dynamic_tip_repricing…` test, arb-executor).
+- CU budget: `seal_for_execution` (engine.rs:584) implements
+  Fixed/Measured modes with `cu_safety_margin_bps` + `cu_fixed_overhead`;
+  measured CU over the limit is rejected fail-closed
+  (`compute_unit_overrun_is_rejected_fail_closed`).
+- v1 sealed design note: the priority fee is a fixed lamports total embedded
+  in the message (not price×CU), so the measured-CU check is an invariant,
+  not a repricing; true repricing happens before the gate.
+
+## 6. Economic profit single authority — VERIFIED
+
+One profit calculator (`ArbPlan` construction + `reprice_external_costs`);
+the fee ledger is informational for swap-side fees (already in `amount_out`)
+and authoritative for lamport costs; the gate recomputes lamport totals from
+the ledger itself. Duplicate accounting is prevented by ledger rebuild on
+repricing (lib.rs:112 comment in arb-strategy/src/lib.rs) — covered by the
+repricing tests in arb-executor.

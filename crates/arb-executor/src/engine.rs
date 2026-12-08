@@ -1087,7 +1087,11 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl Submitter for CountingSubmitter {
-        fn signed_wire(&self, sealed: &arb_tx::SealedV1) -> ArbResult<String> {
+        fn signed_wire(
+            &self,
+            _admitted: &arb_strategy::risk::AdmittedExecution,
+            sealed: &arb_tx::SealedV1,
+        ) -> ArbResult<String> {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
@@ -1096,7 +1100,11 @@ mod tests {
             }
             Ok(base64::engine::general_purpose::STANDARD.encode(wire))
         }
-        fn submit(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<Signature> {
+        fn submit(
+            &self,
+            _admitted: &arb_strategy::risk::AdmittedExecution,
+            _sealed: &arb_tx::SealedV1,
+        ) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([9u8; 64]))
         }
@@ -1489,6 +1497,65 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
+    }
+    /// Hot-path latency benchmark (run explicitly):
+    /// `cargo test -p arb-executor bench_shadow_run_once --release -- --ignored --nocapture`
+    /// Measures the full opportunity-to-simulation pipeline (view build,
+    /// sizing, pricing, admission, seal, simulation) on the deterministic
+    /// shadow fixture. Safety checks are never skipped, so this is the true
+    /// per-cycle lower bound for the executor hot path.
+    #[test]
+    #[ignore = "benchmark: run with --ignored; measures hot-path latency percentiles"]
+    fn bench_shadow_run_once() {
+        let h = build_engine(true);
+        let bh = MockBlockhashSource;
+        // Warm-up (caches, allocator, branch predictors).
+        for _ in 0..50 {
+            let _ = h
+                .engine
+                .run_once(
+                    &h.loop_def,
+                    h.clock,
+                    &h.accounts,
+                    &bh.latest_blockhash().unwrap(),
+                    1,
+                )
+                .expect("cycle")
+                .expect("profitable fixture");
+        }
+        let iterations = 2_000usize;
+        let mut samples: Vec<u128> = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let start = std::time::Instant::now();
+            let _ = h
+                .engine
+                .run_once(
+                    &h.loop_def,
+                    h.clock,
+                    &h.accounts,
+                    &bh.latest_blockhash().unwrap(),
+                    1,
+                )
+                .expect("cycle")
+                .expect("profitable fixture");
+            samples.push(start.elapsed().as_micros());
+        }
+        samples.sort_unstable();
+        let pct = |p: f64| -> u128 {
+            let idx = ((p / 100.0) * (samples.len() as f64 - 1.0)).round() as usize;
+            samples[idx.min(samples.len() - 1)]
+        };
+        let total_us: u128 = samples.iter().sum();
+        println!(
+            "shadow run_once hot path over {} iterations: p50={}us p95={}us p99={}us max={}us mean={}us throughput={:.0}/s",
+            iterations,
+            pct(50.0),
+            pct(95.0),
+            pct(99.0),
+            samples[samples.len() - 1],
+            total_us / iterations as u128,
+            1_000_000.0 / (total_us as f64 / iterations as f64),
+        );
     }
 }
 

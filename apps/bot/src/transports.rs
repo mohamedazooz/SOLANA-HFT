@@ -205,16 +205,29 @@ pub(crate) struct KeypairSubmitter {
 }
 
 impl Submitter for KeypairSubmitter {
-    fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String> {
+    fn signed_wire(
+        &self,
+        _admitted: &arb_executor::AdmittedExecution,
+        sealed: &SealedV1,
+    ) -> ArbResult<String> {
         sealed.signed_wire_base64(&self.keypair)
     }
 
-    fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature> {
-        let wire = self.signed_wire(sealed)?;
-        self.submit_signed_wire(sealed, &wire)
+    fn submit(
+        &self,
+        admitted: &arb_executor::AdmittedExecution,
+        sealed: &SealedV1,
+    ) -> ArbResult<Signature> {
+        let wire = self.signed_wire(admitted, sealed)?;
+        self.submit_signed_wire(admitted, sealed, &wire)
     }
 
-    fn submit_signed_wire(&self, _sealed: &SealedV1, wire_b64: &str) -> ArbResult<Signature> {
+    fn submit_signed_wire(
+        &self,
+        _admitted: &arb_executor::AdmittedExecution,
+        _sealed: &SealedV1,
+        wire_b64: &str,
+    ) -> ArbResult<Signature> {
         let result = self.transport.call_url(
             &self.rpc_url,
             "sendTransaction",
