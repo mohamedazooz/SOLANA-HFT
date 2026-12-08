@@ -628,6 +628,16 @@ impl Executor {
             )));
         }
 
+        let remaining_valid_height = blockhash
+            .last_valid_block_height
+            .saturating_sub(block_height);
+        if remaining_valid_height < self.min_blockhash_margin {
+            return Err(ArbError::Executor(format!(
+                "blockhash margin unsafe: {} valid heights remaining below required margin {}",
+                remaining_valid_height, self.min_blockhash_margin
+            )));
+        }
+
         let report = self
             .simulator
             .simulate(sealed)
