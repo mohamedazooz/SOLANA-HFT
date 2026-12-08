@@ -373,6 +373,21 @@ fn plan_fingerprint(plan: &ArbPlan) -> u64 {
     h
 }
 
+/// Single-authority ledger sum for one lamport-denominated component. Both
+/// admission paths (2-hop and multi-hop) must read caps from this helper so
+/// the cap arithmetic can never diverge between them.
+fn ledger_component_total(
+    fee_ledger: &arb_types::FeeLedger,
+    component: arb_types::FeeComponent,
+) -> u128 {
+    fee_ledger
+        .entries()
+        .iter()
+        .filter(|e| e.component == component)
+        .map(|e| e.raw)
+        .sum()
+}
+
 pub struct RiskGate<'a> {
     pub config: &'a RiskConfig,
     pub kill_switch: &'a KillSwitch,
@@ -476,20 +491,12 @@ impl<'a> RiskGate<'a> {
         }
 
         // Priority-fee / tip caps (literal caps; never treat 0 as unlimited).
-        let priority_fee: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
-            .map(|e| e.raw)
-            .sum();
-        let tip: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
-            .map(|e| e.raw)
-            .sum();
+        let priority_fee = ledger_component_total(
+            &plan.fee_ledger,
+            arb_types::FeeComponent::PriorityFeeLamports,
+        );
+        let tip =
+            ledger_component_total(&plan.fee_ledger, arb_types::FeeComponent::JitoTipLamports);
         if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
@@ -625,20 +632,12 @@ impl<'a> RiskGate<'a> {
             }
         }
 
-        let priority_fee: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
-            .map(|e| e.raw)
-            .sum();
-        let tip: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
-            .map(|e| e.raw)
-            .sum();
+        let priority_fee = ledger_component_total(
+            &plan.fee_ledger,
+            arb_types::FeeComponent::PriorityFeeLamports,
+        );
+        let tip =
+            ledger_component_total(&plan.fee_ledger, arb_types::FeeComponent::JitoTipLamports);
         if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
@@ -1037,6 +1036,41 @@ mod tests {
             admitted.plan_fingerprint(),
             admitted_other.plan_fingerprint()
         );
+    }
+
+    #[test]
+    fn plan_fingerprint_changes_with_every_bound_field() {
+        let base = admission_plan(2_000, 1_000);
+        let base_fp = plan_fingerprint(&base);
+
+        let mutate = |f: &dyn Fn(&mut crate::ArbPlan)| -> u64 {
+            let mut p = admission_plan(2_000, 1_000);
+            f(&mut p);
+            plan_fingerprint(&p)
+        };
+
+        assert_ne!(
+            mutate(&|p| p.loop_def.pool_a = solana_pubkey::Pubkey::new_unique()),
+            base_fp
+        );
+        assert_ne!(
+            mutate(&|p| p.loop_def.pool_b = solana_pubkey::Pubkey::new_unique()),
+            base_fp
+        );
+        assert_ne!(mutate(&|p| p.loan_amount = 1_001), base_fp);
+        assert_ne!(mutate(&|p| p.total_repayment = 1_001), base_fp);
+        assert_ne!(mutate(&|p| p.net_profit_raw = 2_001), base_fp);
+        assert_ne!(mutate(&|p| p.gross_profit_raw = 10_001), base_fp);
+        assert_ne!(mutate(&|p| p.cost_lamports = 9_999), base_fp);
+        assert_ne!(
+            mutate(&|p| p.provenance.slot = arb_types::Slot(43)),
+            base_fp
+        );
+
+        // The fingerprint is a pure function of the plan contents: an
+        // unchanged clone reproduces it exactly (fixture plans use random
+        // keys, so they cannot be re-created byte-identically).
+        assert_eq!(plan_fingerprint(&base.clone()), base_fp);
     }
 
     #[test]
