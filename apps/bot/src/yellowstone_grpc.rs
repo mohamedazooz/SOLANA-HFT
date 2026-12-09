@@ -36,7 +36,7 @@ pub(crate) fn spawn_grpc_worker(
     info!(
         endpoint = %grpc_cfg.endpoint,
         geyser_feature = cfg!(feature = "geyser"),
-        "Yellowstone gRPC worker starting (WebSocket remains fallback)"
+        "optional Yellowstone worker configured; confirmed WebSocket remains the production account source"
     );
     Some(
         std::thread::Builder::new()

@@ -98,6 +98,15 @@ impl DexAdapter for MultiDexRouter {
         self.select(pool, view)?.pool_mints(pool, view)
     }
 
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<crate::MintIdentity> {
+        self.select(pool, view)?.mint_identity(pool, view, mint)
+    }
+
     fn discover_account_keys(
         &self,
         pool: &Pubkey,

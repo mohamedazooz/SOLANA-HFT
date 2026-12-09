@@ -16,7 +16,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    AdapterRejection, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
+    ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -526,6 +527,29 @@ impl DexAdapter for RaydiumCpmmAdapter {
         Ok(TokenPair {
             x: state.token_0_mint,
             y: state.token_1_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let state = self.pool(pool, view)?;
+        let program = if state.token_0_mint == *mint {
+            state.token_0_program
+        } else if state.token_1_mint == *mint {
+            state.token_1_program
+        } else {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_0 or token_1"
+            )));
+        };
+        let (_bytes, base) = self.mint_bytes(mint, &program, view)?;
+        Ok(MintIdentity {
+            token_program: program,
+            decimals: base.decimals,
         })
     }
 

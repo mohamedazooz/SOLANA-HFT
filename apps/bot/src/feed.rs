@@ -280,9 +280,12 @@ pub(crate) fn record_cycle_outcome(
 
 pub(crate) const WS_SHARD_SIZE: usize = 100;
 
-/// Minimum gRPC account events reserved before WebSocket drain (ADR 0004 §3).
-pub(crate) fn grpc_reserve_min(max_events: usize) -> usize {
-    (max_events / 4).max(1)
+/// gRPC account-event budget before WebSocket drain (ADR 0004 §3).
+pub(crate) fn grpc_event_cap(max_events: usize, reserve_min: usize, reserve_bps: u32) -> usize {
+    let from_bps = max_events
+        .saturating_mul(reserve_bps as usize)
+        .saturating_div(10_000);
+    reserve_min.max(from_bps).min(max_events).max(1)
 }
 
 fn drain_grpc_nonblocking(
@@ -336,6 +339,8 @@ pub(crate) struct ShardedAccountFeed {
     endpoints: Vec<String>,
     capacity: usize,
     grpc_updates: Option<crossbeam_channel::Receiver<AccountUpdate>>,
+    grpc_event_reserve_min: usize,
+    grpc_event_reserve_bps: u32,
 }
 
 #[allow(dead_code)]
@@ -359,7 +364,15 @@ impl ShardedAccountFeed {
             endpoints,
             capacity,
             grpc_updates: None,
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
         })
+    }
+
+    pub(crate) fn with_grpc_feed_budget(mut self, reserve_min: usize, reserve_bps: u32) -> Self {
+        self.grpc_event_reserve_min = reserve_min;
+        self.grpc_event_reserve_bps = reserve_bps;
+        self
     }
 
     pub(crate) fn with_grpc_updates(
@@ -416,7 +429,11 @@ impl ShardedAccountFeed {
     ) -> ArbResult<Vec<FeedEvent>> {
         let mut out = Vec::new();
         if let Some(grpc_rx) = &self.grpc_updates {
-            let reserved = grpc_reserve_min(max_events);
+            let reserved = grpc_event_cap(
+                max_events,
+                self.grpc_event_reserve_min,
+                self.grpc_event_reserve_bps,
+            );
             drain_grpc_nonblocking(grpc_rx, &mut out, max_events, reserved);
         }
         drain_websocket_shards(&mut self.shards, timeout, &mut out, max_events)?;
@@ -444,6 +461,8 @@ impl ShardedAccountFeed {
             endpoints: Vec::new(),
             capacity: 0,
             grpc_updates: Some(receiver),
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
         }
     }
 }
@@ -471,10 +490,11 @@ mod feed_batch_barrier_tests {
     }
 
     #[test]
-    fn grpc_reserve_min_matches_adr_quarter_budget() {
-        assert_eq!(super::grpc_reserve_min(8), 2);
-        assert_eq!(super::grpc_reserve_min(1), 1);
-        assert_eq!(super::grpc_reserve_min(16), 4);
+    fn grpc_event_cap_matches_adr_defaults() {
+        assert_eq!(super::grpc_event_cap(8, 4, 3_000), 4);
+        assert_eq!(super::grpc_event_cap(1, 4, 3_000), 1);
+        assert_eq!(super::grpc_event_cap(100, 4, 3_000), 30);
+        assert_eq!(super::grpc_event_cap(16, 4, 3_000), 4);
     }
 
     #[test]

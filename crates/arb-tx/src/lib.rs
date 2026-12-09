@@ -163,35 +163,177 @@ pub struct SignerPolicy {
 
 impl SignerPolicy {
     /// Validates a sealed v1 message and its composed instructions before signing.
+    ///
+    /// Enforced, in order:
+    /// - sealed-envelope integrity (v1 shape, signature count, address and
+    ///   instruction counts consistent with the composed list);
+    /// - fail-closed v1 resource limits (compute-unit and loaded-accounts
+    ///   budgets must be explicitly set);
+    /// - every instruction program is on `allowed_programs`, except
+    ///   SystemProgram transfers, which are additionally constrained below;
+    /// - every SystemProgram transfer is a Jito tip: destination on
+    ///   `allowed_tip_accounts`, source is the fee payer, amount within
+    ///   `max_tip_lamports`;
+    /// - priority fee within `max_priority_fee_lamports`;
+    /// - total committed value (base fee + priority fee + tips) within
+    ///   `max_tx_value_lamports`;
+    /// - no account other than the fee payer is marked as a signer.
     pub fn validate(&self, sealed: &SealedV1, instructions: &[Instruction]) -> ArbResult<()> {
-        let _ = (
-            sealed,
-            &self.allowed_programs,
-            &self.allowed_tip_accounts,
-            self.max_tx_value_lamports,
-            self.max_priority_fee_lamports,
-            self.max_tip_lamports,
-        );
-        let sys_program = solana_sdk::system_program::ID;
+        let violation = |reason: &str| {
+            ArbError::Risk(arb_errors::RiskRejection::SignerPolicyViolation(
+                reason.to_string(),
+            ))
+        };
 
-        for ix in instructions {
-            if ix.program_id == sys_program {
-                // SystemProgram instruction: only allow 4-byte transfer opcode (2u32 LE) + u64 lamports.
-                if ix.data.len() != 12 || u32::from_le_bytes(ix.data[0..4].try_into().unwrap()) != 2
+        // Sealed-envelope integrity.
+        if sealed.num_signatures == 0 {
+            return Err(violation("sealed v1 message declares zero signatures"));
+        }
+        if sealed.size_bytes > TX_V1_MAX_SIZE {
+            return Err(ArbError::Transaction(TransactionError::TooLarge {
+                size: sealed.size_bytes,
+                max: TX_V1_MAX_SIZE,
+            }));
+        }
+        let msg = match &sealed.message {
+            VersionedMessageV1::V1(msg) => msg,
+            _ => return Err(violation("signer policy only validates sealed v1 messages")),
+        };
+        if usize::from(msg.header.num_required_signatures) != usize::from(sealed.num_signatures) {
+            return Err(violation(
+                "sealed signature count does not match message header",
+            ));
+        }
+        if msg.account_keys.is_empty() {
+            return Err(violation("sealed message has no account keys"));
+        }
+        if msg.account_keys.len() > TX_V1_MAX_ADDRESSES {
+            return Err(ArbError::Transaction(TransactionError::TooManyAccounts {
+                max: TX_V1_MAX_ADDRESSES,
+            }));
+        }
+        if msg.instructions.len() != instructions.len() {
+            return Err(violation(
+                "sealed instruction count differs from composed instruction list",
+            ));
+        }
+
+        // Fail-closed resource limits: v1 budgets zero when unset.
+        let cu = msg.config.compute_unit_limit.unwrap_or(0);
+        if cu == 0 || cu > MAX_COMPUTE_UNIT_LIMIT {
+            return Err(ArbError::Transaction(TransactionError::ComputeBudget {
+                cu,
+                max: MAX_COMPUTE_UNIT_LIMIT,
+            }));
+        }
+        if msg.config.loaded_accounts_data_size_limit.unwrap_or(0) == 0 {
+            return Err(violation(
+                "sealed v1 message has no loaded-accounts data size limit",
+            ));
+        }
+
+        let to_pubkey =
+            |address: &solana_address::Address| Pubkey::new_from_array(address.to_bytes());
+        let payer = to_pubkey(&msg.account_keys[0]);
+        let sys_program = solana_sdk::system_program::ID;
+        let priority_fee = msg.config.priority_fee.unwrap_or(0);
+        if priority_fee > self.max_priority_fee_lamports {
+            return Err(violation(&format!(
+                "priority fee {priority_fee} exceeds max {}",
+                self.max_priority_fee_lamports
+            )));
+        }
+
+        let mut tx_value = priority_fee;
+        for (idx, ix) in instructions.iter().enumerate() {
+            let compiled = msg
+                .instructions
+                .get(idx)
+                .ok_or_else(|| violation("sealed message is missing a composed instruction"))?;
+            let program = msg
+                .account_keys
+                .get(usize::from(compiled.program_id_index))
+                .map(to_pubkey)
+                .ok_or_else(|| violation("instruction references an unknown program index"))?;
+            if compiled.data != ix.data {
+                return Err(violation(
+                    "sealed instruction data differs from composed data",
+                ));
+            }
+            if compiled.accounts.len() != ix.accounts.len() {
+                return Err(violation(
+                    "sealed instruction account count differs from composed accounts",
+                ));
+            }
+
+            if program == sys_program {
+                // Only SystemProgram transfers are acceptable, and only as
+                // allowlisted Jito tips funded by the fee payer.
+                if ix.data.len() != 12
+                    || u32::from_le_bytes(ix.data[0..4].try_into().expect("4-byte slice")) != 2
                 {
-                    return Err(ArbError::Risk(
-                        arb_errors::RiskRejection::SignerPolicyViolation(
-                            "non-transfer SystemProgram instruction rejected by signer policy"
-                                .into(),
-                        ),
+                    return Err(violation(
+                        "non-transfer SystemProgram instruction rejected by signer policy",
                     ));
                 }
-                if ix.accounts.get(1).is_none() {
-                    return Err(ArbError::Risk(
-                        arb_errors::RiskRejection::SignerPolicyViolation(
-                            "system transfer missing destination account".into(),
-                        ),
+                let lamports = u64::from_le_bytes(ix.data[4..12].try_into().expect("8-byte slice"));
+                let source = ix.accounts.first().map(|m| m.pubkey);
+                if source != Some(payer) {
+                    return Err(violation(
+                        "SystemProgram transfer does not originate from the fee payer",
                     ));
+                }
+                let dest_idx = compiled
+                    .accounts
+                    .get(1)
+                    .copied()
+                    .ok_or_else(|| violation("system transfer missing destination account"))?;
+                let dest = msg
+                    .account_keys
+                    .get(usize::from(dest_idx))
+                    .map(to_pubkey)
+                    .ok_or_else(|| violation("system transfer destination index out of range"))?;
+                if !self.allowed_tip_accounts.contains(&dest) {
+                    return Err(violation(&format!(
+                        "SystemProgram transfer destination {dest} is not an allowed tip account"
+                    )));
+                }
+                if lamports > self.max_tip_lamports {
+                    return Err(violation(&format!(
+                        "tip {lamports} exceeds max tip {}",
+                        self.max_tip_lamports
+                    )));
+                }
+                tx_value = arb_math::checked_add(tx_value, lamports).map_err(ArbError::from)?;
+            } else if !self.allowed_programs.contains(&program) {
+                return Err(violation(&format!(
+                    "instruction program {program} is not on the signer allowlist"
+                )));
+            }
+        }
+
+        // Total committed lamports leaving the payer: base signature fee plus
+        // priority fee plus tips. Base fee is pinned to the composition-time
+        // constant; the risk layer caps it via max_tx_value_lamports.
+        let base_fee = u64::from(sealed.num_signatures)
+            .checked_mul(BASE_FEE_LAMPORTS_PER_SIGNATURE)
+            .ok_or_else(|| ArbError::from(arb_errors::MathError::MulOverflow))?;
+        tx_value = arb_math::checked_add(tx_value, base_fee).map_err(ArbError::from)?;
+        if tx_value > self.max_tx_value_lamports {
+            return Err(violation(&format!(
+                "total transaction value {tx_value} exceeds max {}",
+                self.max_tx_value_lamports
+            )));
+        }
+
+        // Unexpected signer privileges: only the fee payer may sign.
+        for ix in instructions {
+            for meta in &ix.accounts {
+                if meta.is_signer && meta.pubkey != payer {
+                    return Err(violation(&format!(
+                        "unexpected signer {} on instruction; only the fee payer {payer} may sign",
+                        meta.pubkey
+                    )));
                 }
             }
         }
@@ -1734,10 +1876,9 @@ mod tests {
     }
 
     #[test]
-    fn signer_policy_blocks_unallowlisted_program_and_rogue_system_transfer() {
+    fn signer_policy_accepts_allowlisted_tip_and_program() {
         let payer = Pubkey::new_unique();
         let tip_account = Pubkey::new_unique();
-        let rogue_dest = Pubkey::new_unique();
         let allowed_prog = Pubkey::new_unique();
         let policy = SignerPolicy {
             allowed_programs: vec![allowed_prog],
@@ -1754,32 +1895,140 @@ mod tests {
         let sealed =
             seal_message_v1(&payer, &ok_ixs, &budget(), blockhash(), &constraints()).unwrap();
         assert!(policy.validate(&sealed, &ok_ixs).is_ok());
+    }
 
-        let rogue_transfer = vec![system_instruction::transfer(&payer, &rogue_dest, 1_000)];
-        let sealed_rogue = seal_message_v1(
-            &payer,
-            &rogue_transfer,
-            &budget(),
-            blockhash(),
-            &constraints(),
-        )
-        .unwrap();
-        assert!(policy.validate(&sealed_rogue, &rogue_transfer).is_ok());
-
-        let unallowlisted_prog = vec![Instruction::new_with_bytes(
+    #[test]
+    fn signer_policy_rejects_unallowlisted_program() {
+        let payer = Pubkey::new_unique();
+        let tip_account = Pubkey::new_unique();
+        let policy = SignerPolicy {
+            allowed_programs: vec![Pubkey::new_unique()],
+            allowed_tip_accounts: vec![tip_account],
+            max_tx_value_lamports: 50_000,
+            max_priority_fee_lamports: 10_000,
+            max_tip_lamports: 25_000,
+        };
+        let ixs = vec![Instruction::new_with_bytes(
             Pubkey::new_unique(),
             &[1],
             vec![],
         )];
-        let sealed_prog = seal_message_v1(
+        let sealed = seal_message_v1(&payer, &ixs, &budget(), blockhash(), &constraints()).unwrap();
+        let err = policy.validate(&sealed, &ixs).unwrap_err();
+        assert!(
+            err.to_string().contains("not on the signer allowlist"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn signer_policy_rejects_unallowlisted_tip_destination() {
+        let payer = Pubkey::new_unique();
+        let tip_account = Pubkey::new_unique();
+        let rogue_dest = Pubkey::new_unique();
+        let policy = SignerPolicy {
+            allowed_programs: vec![],
+            allowed_tip_accounts: vec![tip_account],
+            max_tx_value_lamports: 50_000,
+            max_priority_fee_lamports: 10_000,
+            max_tip_lamports: 25_000,
+        };
+        let ixs = vec![system_instruction::transfer(&payer, &rogue_dest, 1_000)];
+        let sealed = seal_message_v1(&payer, &ixs, &budget(), blockhash(), &constraints()).unwrap();
+        let err = policy.validate(&sealed, &ixs).unwrap_err();
+        assert!(
+            err.to_string().contains("not an allowed tip account"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn signer_policy_rejects_oversized_tip_priority_fee_and_tx_value() {
+        let payer = Pubkey::new_unique();
+        let tip_account = Pubkey::new_unique();
+        let base = SignerPolicy {
+            allowed_programs: vec![],
+            allowed_tip_accounts: vec![tip_account],
+            max_tx_value_lamports: 50_000,
+            max_priority_fee_lamports: 10_000,
+            max_tip_lamports: 25_000,
+        };
+
+        // Tip above max_tip_lamports.
+        let big_tip = vec![system_instruction::transfer(&payer, &tip_account, 26_000)];
+        let sealed =
+            seal_message_v1(&payer, &big_tip, &budget(), blockhash(), &constraints()).unwrap();
+        let err = base.validate(&sealed, &big_tip).unwrap_err();
+        assert!(err.to_string().contains("exceeds max tip"), "{err}");
+
+        // Priority fee above cap.
+        let mut over_priority = budget();
+        over_priority.priority_fee_lamports = 10_001;
+        let tip_ix = vec![system_instruction::transfer(&payer, &tip_account, 1_000)];
+        let sealed =
+            seal_message_v1(&payer, &tip_ix, &over_priority, blockhash(), &constraints()).unwrap();
+        let err = base.validate(&sealed, &tip_ix).unwrap_err();
+        assert!(err.to_string().contains("priority fee"), "{err}");
+
+        // Total committed value above cap (5_000 base + 10_000 priority + 10_000 tip = 25_000).
+        let tight = SignerPolicy {
+            max_tx_value_lamports: 24_999,
+            ..base.clone()
+        };
+        let ok_tip = vec![system_instruction::transfer(&payer, &tip_account, 10_000)];
+        let sealed =
+            seal_message_v1(&payer, &ok_tip, &budget(), blockhash(), &constraints()).unwrap();
+        let err = tight.validate(&sealed, &ok_tip).unwrap_err();
+        assert!(err.to_string().contains("exceeds max"), "{err}");
+    }
+
+    #[test]
+    fn signer_policy_rejects_non_transfer_system_instruction_and_rogue_signer() {
+        let payer = Pubkey::new_unique();
+        let tip_account = Pubkey::new_unique();
+        let policy = SignerPolicy {
+            allowed_programs: vec![],
+            allowed_tip_accounts: vec![tip_account],
+            max_tx_value_lamports: 50_000,
+            max_priority_fee_lamports: 10_000,
+            max_tip_lamports: 25_000,
+        };
+
+        // SystemProgram advance-nonce (opcode 6) is not a transfer.
+        let nonce_ix = vec![Instruction::new_with_bytes(
+            solana_sdk::system_program::ID,
+            &[6u8, 0, 0, 0],
+            vec![AccountMeta::new(payer, true)],
+        )];
+        let sealed =
+            seal_message_v1(&payer, &nonce_ix, &budget(), blockhash(), &constraints()).unwrap();
+        let err = policy.validate(&sealed, &nonce_ix).unwrap_err();
+        assert!(
+            err.to_string().contains("non-transfer SystemProgram"),
+            "{err}"
+        );
+
+        // A second co-signer that is not the fee payer.
+        let rogue_signer = Pubkey::new_unique();
+        let co_signer_ixs = vec![Instruction::new_with_bytes(
+            solana_sdk::sysvar::clock::ID,
+            &[1],
+            vec![AccountMeta::new_readonly(rogue_signer, true)],
+        )];
+        let permissive = SignerPolicy {
+            allowed_programs: vec![solana_sdk::sysvar::clock::ID],
+            ..policy.clone()
+        };
+        let sealed = seal_message_v1(
             &payer,
-            &unallowlisted_prog,
+            &co_signer_ixs,
             &budget(),
             blockhash(),
             &constraints(),
         )
         .unwrap();
-        assert!(policy.validate(&sealed_prog, &unallowlisted_prog).is_ok());
+        let err = permissive.validate(&sealed, &co_signer_ixs).unwrap_err();
+        assert!(err.to_string().contains("unexpected signer"), "{err}");
     }
 
     #[test]

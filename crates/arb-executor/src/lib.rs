@@ -7,7 +7,8 @@
 //! re-sent.
 
 use arb_config::AppMode;
-use arb_errors::{ArbError, ArbResult, SimulationError, TransactionError};
+use arb_errors::{ArbError, ArbResult, SimulationError};
+pub use arb_strategy::risk::AdmittedExecution;
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
 use arb_tx::{ComposedFlashArb, SealedV1};
@@ -34,14 +35,22 @@ pub trait Simulator: Send + Sync {
 /// signature of the submitted transaction.
 pub trait Submitter: Send + Sync {
     /// Serializes and signs the sealed v1 envelope, returning the base64
-    /// wire form used by both RPC submission and bundle dispatch.
-    fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String>;
+    /// wire form used by both RPC submission and bundle dispatch. The
+    /// required `AdmittedExecution` proves the risk gate admitted this exact
+    /// message; only [`RiskGate`] can construct one.
+    fn signed_wire(&self, _admitted: &AdmittedExecution, sealed: &SealedV1) -> ArbResult<String>;
     /// Submits the sealed v1 transaction and returns its signature.
-    fn submit(&self, sealed: &SealedV1) -> ArbResult<Signature>;
+    fn submit(&self, admitted: &AdmittedExecution, sealed: &SealedV1) -> ArbResult<Signature>;
     /// Sends the exact already-signed wire bytes that were journaled. The
     /// default preserves compatibility for deterministic test submitters.
-    fn submit_signed_wire(&self, sealed: &SealedV1, _wire_b64: &str) -> ArbResult<Signature> {
-        self.submit(sealed)
+    fn submit_signed_wire(
+        &self,
+        admitted: &AdmittedExecution,
+        sealed: &SealedV1,
+        wire_b64: &str,
+    ) -> ArbResult<Signature> {
+        let _ = (admitted, sealed, wire_b64);
+        self.submit(admitted, sealed)
     }
     /// Extracts the first transaction signature from the exact signed V1 wire
     /// bytes. This allows durable bundle correlation before dispatch returns.
@@ -473,20 +482,22 @@ pub struct ExecutionPolicy {
 
 impl ExecutionPolicy {
     pub fn decide(&self) -> LandingDecision {
-        if self.app_mode.allows_live_submission() && self.enable_live_submit {
-            LandingDecision::LiveSubmit
-        } else {
-            let reason = if !self.enable_live_submit {
-                "enable_live_submit is false"
-            } else {
-                match self.app_mode {
-                    AppMode::ReadOnly => "read-only mode",
-                    AppMode::Shadow => "shadow mode",
-                    AppMode::Canary | AppMode::Production => "app mode blocks live submission",
-                }
+        // Fail closed: live submission requires BOTH an app mode on the live
+        // rung of the ladder AND an explicit configuration opt-in. ReadOnly,
+        // Shadow, and any disabled config stay simulation-only. The kill
+        // switch, risk admission, signer policy, and blockhash margin still
+        // reject a live attempt downstream.
+        if !self.enable_live_submit {
+            return LandingDecision::SimulateOnly {
+                reason: "live submission disabled by configuration",
             };
-            LandingDecision::SimulateOnly { reason }
         }
+        if !self.app_mode.allows_live_submission() {
+            return LandingDecision::SimulateOnly {
+                reason: "app mode does not allow live submission",
+            };
+        }
+        LandingDecision::LiveSubmit
     }
 }
 
@@ -497,7 +508,6 @@ pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
 
-pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
 pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 
@@ -597,12 +607,27 @@ impl Executor {
         risk: &arb_config::RiskConfig,
         pre_simulation: Option<SimulationReport>,
     ) -> ArbResult<ExecutionOutcome> {
-        if block_height.saturating_add(self.min_blockhash_margin)
-            > blockhash.last_valid_block_height
-        {
-            return Err(ArbError::Transaction(TransactionError::Blockhash));
+        let message_hash = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+        let admitted = RiskGate::new(risk, &self.kill_switch).admit_for_execution(
+            plan,
+            view,
+            head_slot,
+            message_hash,
+        )?;
+        let verify_intact = |admitted: &AdmittedExecution| -> ArbResult<()> {
+            let current = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+            admitted.verify_message_hash(&current)
+        };
+
+        let remaining_valid_height = blockhash
+            .last_valid_block_height
+            .saturating_sub(block_height);
+        if remaining_valid_height < self.min_blockhash_margin {
+            return Err(ArbError::Executor(format!(
+                "blockhash margin unsafe: {} valid heights remaining below required margin {}",
+                remaining_valid_height, self.min_blockhash_margin
+            )));
         }
-        RiskGate::new(risk, &self.kill_switch).admit(plan, view, head_slot)?;
 
         let report = match pre_simulation {
             Some(report) => report,
@@ -612,24 +637,28 @@ impl Executor {
                 .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?,
         };
         if report.units_consumed > u64::from(risk.compute_unit_limit) {
-            return Err(ArbError::Simulation(SimulationError::ComputeUnits {
-                units: report.units_consumed,
-                max: u64::from(risk.compute_unit_limit),
-            }));
+            return Err(ArbError::Simulation(SimulationError::Failed(format!(
+                "measured compute units {} exceed the execution compute-unit limit {}",
+                report.units_consumed, risk.compute_unit_limit
+            ))));
         }
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
-                if let Some(policy) = &self.signer_policy {
-                    policy.validate(sealed, &_composed.instructions)?;
-                }
                 let submitter = self.submitter.as_ref().ok_or_else(|| {
                     ArbError::Executor(
                         "live submission enabled but no submitter is configured".into(),
                     )
                 })?;
+                let policy = self.signer_policy.as_ref().ok_or_else(|| {
+                    ArbError::Risk(arb_errors::RiskRejection::SignerPolicyViolation(
+                        "live submission attempted with no signer policy installed".into(),
+                    ))
+                })?;
+                policy.validate(sealed, &_composed.instructions)?;
                 if let Some(dispatcher) = &self.bundle_dispatcher {
-                    let tx_b64 = submitter.signed_wire(sealed)?;
+                    verify_intact(&admitted)?;
+                    let tx_b64 = submitter.signed_wire(&admitted, sealed)?;
                     let signature = submitter.signature_from_wire(sealed, &tx_b64)?.to_string();
                     if let Some(sink) = &self.submission_intent_sink {
                         sink.before_dispatch(&signature)?;
@@ -644,12 +673,13 @@ impl Executor {
                         units_consumed: report.units_consumed,
                     });
                 }
-                let wire = submitter.signed_wire(sealed)?;
+                verify_intact(&admitted)?;
+                let wire = submitter.signed_wire(&admitted, sealed)?;
                 let expected_signature = submitter.signature_from_wire(sealed, &wire)?;
                 if let Some(sink) = &self.submission_intent_sink {
                     sink.before_dispatch(&expected_signature.to_string())?;
                 }
-                let signature = submitter.submit_signed_wire(sealed, &wire)?;
+                let signature = submitter.submit_signed_wire(&admitted, sealed, &wire)?;
                 if signature != expected_signature {
                     return Err(ArbError::Executor("submitted transaction signature differs from the durably journaled signed V1 payload".into()));
                 }
@@ -722,7 +752,11 @@ mod tests {
     }
 
     impl Submitter for MockSubmitter {
-        fn signed_wire(&self, sealed: &SealedV1) -> ArbResult<String> {
+        fn signed_wire(
+            &self,
+            _admitted: &AdmittedExecution,
+            sealed: &SealedV1,
+        ) -> ArbResult<String> {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
@@ -731,7 +765,11 @@ mod tests {
             }
             Ok(BASE64.encode(wire))
         }
-        fn submit(&self, _sealed: &SealedV1) -> ArbResult<Signature> {
+        fn submit(
+            &self,
+            _admitted: &AdmittedExecution,
+            _sealed: &SealedV1,
+        ) -> ArbResult<Signature> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Ok(Signature::from([7u8; 64]))
         }
@@ -779,6 +817,103 @@ mod tests {
         .expect("sealed v1 fixture")
     }
 
+    /// A coherent live fixture: one SystemProgram tip transfer, a matching
+    /// composed instruction list, and a signer policy that accepts exactly
+    /// this tip. Used by every test that exercises the live-submit path.
+    fn live_fixture() -> (ComposedFlashArb, SealedV1, arb_tx::SignerPolicy) {
+        use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
+
+        let payer = solana_pubkey::Pubkey::new_unique();
+        let tip = solana_pubkey::Pubkey::new_unique();
+        let instructions = vec![solana_sdk::system_instruction::transfer(
+            &payer, &tip, 1_000,
+        )];
+        let budget = V1Budget {
+            compute_unit_limit: 100_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+            priority_fee_lamports: 10_000,
+            heap_size: None,
+        };
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_message_size: TX_V1_MAX_SIZE,
+        };
+        let sealed_tx = seal_message_v1(
+            &payer,
+            &instructions,
+            &budget,
+            solana_sdk::hash::Hash::new_unique(),
+            &constraints,
+        )
+        .expect("live fixture seals");
+        let composed = ComposedFlashArb {
+            instructions: instructions.clone(),
+            borrow_index: 1,
+            priority_fee_lamports: 10_000,
+            tip_lamports: 1_000,
+            network_fee_lamports: 5_000,
+        };
+        let signer_policy = arb_tx::SignerPolicy {
+            allowed_programs: vec![],
+            allowed_tip_accounts: vec![tip],
+            max_tx_value_lamports: 1_000_000,
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+        };
+        (composed, sealed_tx, signer_policy)
+    }
+
+    /// Large-v1 variant of [`live_fixture`]: the tip transfer plus one large
+    /// padded instruction from a single allowlisted program, so the sealed
+    /// envelope crosses the 1232-byte DBI threshold.
+    fn live_fixture_large() -> (ComposedFlashArb, SealedV1, arb_tx::SignerPolicy) {
+        use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
+        use solana_instruction::Instruction;
+
+        let payer = solana_pubkey::Pubkey::new_unique();
+        let tip = solana_pubkey::Pubkey::new_unique();
+        let large_prog = solana_pubkey::Pubkey::new_unique();
+        let instructions = vec![
+            solana_sdk::system_instruction::transfer(&payer, &tip, 1_000),
+            Instruction::new_with_bytes(large_prog, &vec![7u8; 1_360], vec![]),
+        ];
+        let budget = V1Budget {
+            compute_unit_limit: 100_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+            priority_fee_lamports: 10_000,
+            heap_size: None,
+        };
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_message_size: TX_V1_MAX_SIZE,
+        };
+        let sealed_tx = seal_message_v1(
+            &payer,
+            &instructions,
+            &budget,
+            solana_sdk::hash::Hash::new_unique(),
+            &constraints,
+        )
+        .expect("large live fixture seals");
+        let composed = ComposedFlashArb {
+            instructions: instructions.clone(),
+            borrow_index: 1,
+            priority_fee_lamports: 10_000,
+            tip_lamports: 1_000,
+            network_fee_lamports: 10_000,
+        };
+        let signer_policy = arb_tx::SignerPolicy {
+            allowed_programs: vec![large_prog],
+            allowed_tip_accounts: vec![tip],
+            max_tx_value_lamports: 1_000_000,
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+        };
+        (composed, sealed_tx, signer_policy)
+    }
+
     fn blockhash_ctx() -> BlockhashContext {
         BlockhashContext {
             hash: solana_sdk::hash::Hash::new_unique(),
@@ -791,33 +926,25 @@ mod tests {
     }
 
     #[test]
-    fn policy_respects_mode_ladder() {
-        assert_eq!(
-            policy(AppMode::ReadOnly, true).decide(),
-            LandingDecision::SimulateOnly {
-                reason: "read-only mode"
+    fn mode_ladder_gates_live_submission() {
+        for mode in [AppMode::ReadOnly, AppMode::Shadow] {
+            for live in [false, true] {
+                assert!(
+                    matches!(
+                        policy(mode, live).decide(),
+                        LandingDecision::SimulateOnly { .. }
+                    ),
+                    "{mode:?} with live={live} must never decide live submit"
+                );
             }
-        );
-        assert_eq!(
-            policy(AppMode::Shadow, true).decide(),
-            LandingDecision::SimulateOnly {
-                reason: "shadow mode"
-            }
-        );
-        assert_eq!(
-            policy(AppMode::Canary, false).decide(),
-            LandingDecision::SimulateOnly {
-                reason: "enable_live_submit is false"
-            }
-        );
-        assert_eq!(
-            policy(AppMode::Canary, true).decide(),
-            LandingDecision::LiveSubmit
-        );
-        assert_eq!(
-            policy(AppMode::Production, true).decide(),
-            LandingDecision::LiveSubmit
-        );
+        }
+        for mode in [AppMode::Canary, AppMode::Production] {
+            assert!(matches!(
+                policy(mode, false).decide(),
+                LandingDecision::SimulateOnly { .. }
+            ));
+            assert_eq!(policy(mode, true).decide(), LandingDecision::LiveSubmit);
+        }
     }
 
     #[test]
@@ -835,24 +962,24 @@ mod tests {
             })),
             KillSwitch::new(),
         );
-        let err = exec
-            .execute(
-                &test_plan(),
-                &empty_view(),
-                1,
-                &test_composed(),
-                &sealed(),
-                &blockhash_ctx(),
-                999,
-                &risk(),
-                None,
-            )
-            .expect_err("blockhash margin must reject before simulation");
+        let result = exec.execute(
+            &test_plan(),
+            &empty_view(),
+            1,
+            &test_composed(),
+            &sealed(),
+            &blockhash_ctx(),
+            999,
+            &risk(),
+            None,
+        );
+        let err =
+            result.expect_err("blockhash within the safety margin must block before simulation");
         assert!(
-            err.to_string().contains("blockhash"),
+            err.to_string().contains("blockhash margin unsafe"),
             "unexpected error: {err}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no simulator call");
     }
 
     #[test]
@@ -924,8 +1051,9 @@ mod tests {
     }
 
     #[test]
-    fn compute_unit_overrun_blocks_submission() {
+    fn compute_unit_overrun_is_rejected_fail_closed() {
         let calls = Arc::new(AtomicUsize::new(0));
+        let (composed, sealed_tx, signer_policy) = live_fixture();
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
@@ -937,33 +1065,37 @@ mod tests {
                 calls: Arc::clone(&calls),
             })),
             KillSwitch::new(),
-        );
-        let err = exec
+        )
+        .with_signer_policy(signer_policy);
+        let error = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
                 1,
-                &test_composed(),
-                &sealed(),
+                &composed,
+                &sealed_tx,
                 &blockhash_ctx(),
                 1,
                 &risk(),
                 None,
             )
-            .expect_err("compute-unit overrun must block submission");
-        assert!(
-            err.to_string().contains("compute units"),
-            "unexpected error: {err}"
+            .expect_err(
+                "measured compute units above the execution limit must reject before submission",
+            );
+        assert!(matches!(error, ArbError::Simulation(_)), "got {error:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "simulation ran exactly once and no submission followed"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "simulated once");
     }
 
     #[test]
-    fn shadow_mode_simulates_without_submit() {
+    fn shadow_mode_stays_simulation_only() {
         let submit_calls = Arc::new(AtomicUsize::new(0));
         let sim_calls = Arc::new(AtomicUsize::new(0));
         let exec = Executor::new(
-            policy(AppMode::Shadow, false),
+            policy(AppMode::Shadow, true),
             Box::new(MockSimulator {
                 units: 100,
                 fail: false,
@@ -986,22 +1118,30 @@ mod tests {
                 &risk(),
                 None,
             )
-            .expect("simulated");
+            .expect("simulation completes");
         match outcome {
-            ExecutionOutcome::SimulatedOnly { units_consumed, .. } => {
+            ExecutionOutcome::SimulatedOnly {
+                units_consumed,
+                reason,
+            } => {
                 assert_eq!(units_consumed, 100);
+                assert_eq!(reason, "app mode does not allow live submission");
             }
-            ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. } => {
-                panic!("shadow must not submit");
-            }
+            ExecutionOutcome::Submitted { .. } => panic!("shadow mode must never submit"),
+            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow mode must never dispatch"),
         }
-        assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "no submit in shadow"
+        );
         assert_eq!(sim_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn canary_mode_submits_after_simulation() {
+    fn live_submit_without_signer_policy_fails_closed() {
         let submit_calls = Arc::new(AtomicUsize::new(0));
+        let (composed, sealed_tx, _policy) = live_fixture();
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
@@ -1014,13 +1154,50 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let err = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &composed,
+                &sealed_tx,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no signer policy"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn canary_mode_submits_after_simulation() {
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let (composed, sealed_tx, signer_policy) = live_fixture();
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy);
         let outcome = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
                 1,
-                &test_composed(),
-                &sealed(),
+                &composed,
+                &sealed_tx,
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1245,6 +1422,7 @@ mod tests {
         let dispatch_calls = Arc::new(AtomicUsize::new(0));
         let submit_calls = Arc::new(AtomicUsize::new(0));
         let simulation_calls = Arc::new(AtomicUsize::new(0));
+        let (composed, sealed_tx, signer_policy) = live_fixture();
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
@@ -1257,19 +1435,19 @@ mod tests {
             })),
             KillSwitch::new(),
         )
+        .with_signer_policy(signer_policy)
         .with_bundle_dispatcher(Box::new(MockDispatcher {
             calls: Arc::clone(&dispatch_calls),
         }));
 
-        let transaction = sealed();
-        assert!(transaction.size_bytes <= 1_232);
+        assert!(sealed_tx.size_bytes <= 1_232);
         let outcome = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
                 1,
-                &test_composed(),
-                &transaction,
+                &composed,
+                &sealed_tx,
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1302,6 +1480,7 @@ mod tests {
         let dispatch_calls = Arc::new(AtomicUsize::new(0));
         let submit_calls = Arc::new(AtomicUsize::new(0));
         let simulation_calls = Arc::new(AtomicUsize::new(0));
+        let (composed, large_v1, signer_policy) = live_fixture_large();
         let exec = Executor::new(
             policy(AppMode::Canary, true),
             Box::new(MockSimulator {
@@ -1314,11 +1493,11 @@ mod tests {
             })),
             KillSwitch::new(),
         )
+        .with_signer_policy(signer_policy)
         .with_bundle_dispatcher(Box::new(MockDispatcher {
             calls: Arc::clone(&dispatch_calls),
         }));
 
-        let large_v1 = sealed_with_instruction_data(1_400);
         assert!(large_v1.size_bytes > 1_232);
         assert!(large_v1.size_bytes <= arb_tx::TX_V1_MAX_SIZE);
         let outcome = exec
@@ -1326,7 +1505,7 @@ mod tests {
                 &test_plan(),
                 &empty_view(),
                 1,
-                &test_composed(),
+                &composed,
                 &large_v1,
                 &blockhash_ctx(),
                 1,

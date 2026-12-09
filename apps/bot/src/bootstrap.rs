@@ -311,7 +311,11 @@ pub(crate) fn bootstrap(
         "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
     );
     let mut feed =
-        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?;
+        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?
+            .with_grpc_feed_budget(
+                config.runtime.grpc_event_reserve_min,
+                config.runtime.grpc_event_reserve_bps,
+            );
     let mut grpc_worker = None;
     let mut grpc_tx = None;
     let mut grpc_tracked_keys = None;

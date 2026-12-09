@@ -15,7 +15,8 @@
 use anchor_lang::{Discriminator, InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
+    PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
@@ -1032,6 +1033,33 @@ impl DexAdapter for MeteoraDlmmAdapter {
         Ok(TokenPair {
             x: lb_pair.token_x_mint,
             y: lb_pair.token_y_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let lb_pair = self.decode_lb_pair(view.require(pool)?)?;
+        let programs = lb_pair
+            .get_token_programs()
+            .map_err(|err| protocol_err("token program flags", err))?;
+        let program = if lb_pair.token_x_mint == *mint {
+            programs[0]
+        } else if lb_pair.token_y_mint == *mint {
+            programs[1]
+        } else {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_x or token_y"
+            )));
+        };
+        let snap = view.require(mint)?;
+        let _validated = self.mint_account_from_snapshot(snap, &program)?;
+        Ok(MintIdentity {
+            token_program: program,
+            decimals: spl_mint_decimals(&snap.data)?,
         })
     }
 

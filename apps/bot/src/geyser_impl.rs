@@ -63,10 +63,17 @@ async fn connect_and_stream(
     let mut client = build_client(config).await?;
     info!("geyser client connected");
 
+    // Quotes stay on confirmed (or stricter finalized) bytes. `processed` can
+    // reorg, so a multi-account route must not be priced from it.
     let commitment = match config.commitment.as_str() {
-        "processed" => CommitmentLevel::Processed,
+        "confirmed" => CommitmentLevel::Confirmed,
         "finalized" => CommitmentLevel::Finalized,
-        _ => CommitmentLevel::Confirmed,
+        other => {
+            return Err(format!(
+                "geyser commitment {other:?} is not a quote source; use confirmed"
+            )
+            .into());
+        }
     };
 
     let initial_keys = read_tracked(tracked_keys);

@@ -57,8 +57,8 @@ Meteora-specific decode, PDAs, bin traversal, quote, and swap instructions stay 
 | --- | --- |
 | Repo now | `arb-strategy`: one atomic cycle. Borrow token A, swap A→B, swap B→A, repay A. Two pools |
 | Vendor pages | S7: two-leg arb on the deepest SOL pairs is saturated; thinner pools are less crowded and smaller. S18 sketches 2-hop and 3-hop search. Both are strategy opinion |
-| Open gap | No long-tail or launchpad scanner exists, and these notes do not authorize one. Three-hop search would change the strategy crate and the transaction shape |
-| Status | Two-pool cycle stays. Extra hops are rejected for the current engine. Long-tail coverage is future product scope |
+| Open gap | No long-tail or launchpad scanner exists, and these notes do not authorize one |
+| Status | Two-pool cycles stay. Routes of 3 to 6 hops are evaluated (`MAX_ROUTE_HOPS`) because the operator enabled them on 2026-12-09. A route that does not fit the v1 size limit fails closed. `processed` quotes stay rejected. Long-tail coverage is future product scope |
 
 ## 5. Flash loan
 
@@ -127,7 +127,7 @@ These are holes in the **notes**, not permission to close them by changing Rust:
 
 1. Working set stays bounded. A gap invalidates the whole local view.
 2. Quote only from confirmed, coherent snapshots. One HTTP provider per snapshot.
-3. Adapters quote. Strategy searches the two-pool cycle. Nothing in this folder recalculates a bin.
+3. Adapters quote. Strategy searches the two-pool cycle and routes of 3 to 6 hops. Nothing in this folder recalculates a bin.
 4. Simulate the sealed v1 transaction. Reject on mismatch, missing state, or risk-gate failure.
 5. Tip floor is 1,000 lamports when the tip is non-zero. Tip accounts come from `getTipAccounts`.
 6. A bundle id is a receipt. Profit is finalized deltas.

@@ -162,6 +162,18 @@ impl DexAdapter for FeeBearingDex {
         })
     }
 
+    fn mint_identity(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _mint: &Pubkey,
+    ) -> arb_errors::ArbResult<arb_protocol_interface::MintIdentity> {
+        Ok(arb_protocol_interface::MintIdentity {
+            token_program: Pubkey::default(),
+            decimals: 9,
+        })
+    }
+
     fn discover_account_keys(
         &self,
         _pool: &Pubkey,

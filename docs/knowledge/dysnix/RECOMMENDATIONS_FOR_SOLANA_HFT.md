@@ -4,7 +4,7 @@
 
 Status key: **approved** means “already matches this repo, keep it.” **future-only** means “do not add it to the production path.” **rejected** means “conflicts with a correctness decision.”
 
-No paid RPC, Yellowstone, ShredStream, TxStream, or Beam client is approved. Production account ingestion stays WebSocket. `apps/bot/src/yellowstone_grpc.rs` does not subscribe even if `GRPC_ENDPOINT` is set.
+No paid RPC, Yellowstone, ShredStream, TxStream, or Beam client is approved. Production account ingestion stays WebSocket. The default bot build does not subscribe when `GRPC_ENDPOINT` is set. `cargo build -p bot --features geyser` can connect, and that path refuses `processed`.
 
 ## Documented experience
 
@@ -79,7 +79,7 @@ The retrieval’s engineering conclusions, including which vendor sentences conf
 | Current | Two-pool atomic cycle, flash-loan funded |
 | Dysnix | 2- and 3-hop, long-tail pools, `processed` commitment |
 | Verification | `processed` can be reorged. This strategy quotes several accounts together |
-| Status | Extra hops and `processed` are **rejected** for the current engine. Long-tail venue expansion is **future-only** product scope, not an RPC task |
+| Status | `processed` quotes stay **rejected**. Routes of 3 to 6 hops are evaluated because the operator enabled them on 2026-12-09; two-pool loops stay. Long-tail venue expansion is **future-only** |
 
 ## Flash loans
 

@@ -131,6 +131,8 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "PIPELINE_CAPACITY",
     "POLL_MS",
     "MAX_FEED_EVENTS_PER_TICK",
+    "FEED_GRPC_EVENT_RESERVE_MIN",
+    "FEED_GRPC_EVENT_RESERVE_BPS",
     "LANDING_POLL_INTERVAL_MS",
     "MAX_LANDING_POLLS_PER_TICK",
     "STARTUP_PROBE_TIMEOUT_MS",
@@ -1055,6 +1057,16 @@ fn apply_runtime_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.runtime.max_feed_events_per_tick = v;
         cfg.origins
             .insert("runtime.max_feed_events_per_tick", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_usize("FEED_GRPC_EVENT_RESERVE_MIN", "FEED_GRPC_EVENT_RESERVE_MIN")? {
+        cfg.runtime.grpc_event_reserve_min = v;
+        cfg.origins
+            .insert("runtime.grpc_event_reserve_min", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u32("FEED_GRPC_EVENT_RESERVE_BPS", "FEED_GRPC_EVENT_RESERVE_BPS")? {
+        cfg.runtime.grpc_event_reserve_bps = v;
+        cfg.origins
+            .insert("runtime.grpc_event_reserve_bps", ConfigOrigin::Env);
     }
     if let Some(v) = env_u64("LANDING_POLL_INTERVAL_MS", "LANDING_POLL_INTERVAL_MS")? {
         cfg.runtime.landing_poll_interval_ms = v;

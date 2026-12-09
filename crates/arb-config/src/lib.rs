@@ -560,6 +560,10 @@ pub struct RuntimeConfig {
     pub pipeline_capacity: usize,
     pub poll_ms: u64,
     pub max_feed_events_per_tick: usize,
+    /// Minimum gRPC account events attempted each tick before WS drain (ADR 0004 §3).
+    pub grpc_event_reserve_min: usize,
+    /// Basis points of `max_feed_events_per_tick` reserved for gRPC (e.g. 3_000 = 30%).
+    pub grpc_event_reserve_bps: u32,
     pub landing_poll_interval_ms: u64,
     pub max_landing_polls_per_tick: usize,
     pub startup_probe_timeout_ms: u64,
@@ -587,6 +591,8 @@ impl Default for RuntimeConfig {
             pipeline_capacity: 16_384,
             poll_ms: 1_000,
             max_feed_events_per_tick: 256,
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
             landing_poll_interval_ms: 1_000,
             max_landing_polls_per_tick: 4,
             startup_probe_timeout_ms: 5_000,

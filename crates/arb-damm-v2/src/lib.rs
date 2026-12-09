@@ -25,7 +25,10 @@ pub use state::{decode_pool, PoolState, POOL_ACCOUNT_LEN, POOL_DISCRIMINATOR};
 pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput};
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
+use arb_protocol_interface::{
+    spl_mint_decimals, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
+    ProtocolQuote,
+};
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -459,6 +462,26 @@ impl DexAdapter for DammV2Adapter {
         Ok(TokenPair {
             x: state.token_a_mint,
             y: state.token_b_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let state = self.decode_pool_snapshot(view.require(pool)?)?;
+        if state.token_a_mint != *mint && state.token_b_mint != *mint {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_a or token_b"
+            )));
+        }
+        let _checked = self.load_mint(*mint, view)?;
+        let snap = view.require(mint)?;
+        Ok(MintIdentity {
+            token_program: snap.owner,
+            decimals: spl_mint_decimals(&snap.data)?,
         })
     }
 

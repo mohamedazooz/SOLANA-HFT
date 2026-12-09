@@ -197,12 +197,11 @@ impl PoolExposureLedger {
     }
 
     pub fn exposure_raw(&self, pool: &Pubkey) -> u64 {
-        self.exposure
+        let guard = self
+            .exposure
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(pool)
-            .copied()
-            .unwrap_or(0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(pool).copied().unwrap_or(0)
     }
 }
 
@@ -299,6 +298,104 @@ impl KillSwitch {
     }
 }
 
+/// Execution capability proving that a plan, its snapshot and its exact final
+/// transaction message passed full risk admission. The constructor is
+/// `pub(crate)`, so only [`RiskGate`] (in this module) can produce one; signing
+/// and submission interfaces take an `&AdmittedExecution` parameter, making an
+/// admission bypass a compile-time error instead of a caller convention.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedExecution {
+    /// 32-byte hash of the final unsigned v1 wire bytes.
+    message_hash: [u8; 32],
+    /// FNV-1a 64 fingerprint over the admitted plan's decisive fields.
+    plan_fingerprint: u64,
+    /// Snapshot clock slot the plan was evaluated against.
+    snapshot_slot: u64,
+    /// Lamport-denominated total recorded in the validated fee ledger.
+    fee_ledger_total_lamports: u64,
+}
+
+impl AdmittedExecution {
+    pub(crate) fn new(
+        message_hash: [u8; 32],
+        plan_fingerprint: u64,
+        snapshot_slot: u64,
+        fee_ledger_total_lamports: u64,
+    ) -> Self {
+        Self {
+            message_hash,
+            plan_fingerprint,
+            snapshot_slot,
+            fee_ledger_total_lamports,
+        }
+    }
+
+    pub fn message_hash(&self) -> &[u8; 32] {
+        &self.message_hash
+    }
+
+    pub fn plan_fingerprint(&self) -> u64 {
+        self.plan_fingerprint
+    }
+
+    pub fn snapshot_slot(&self) -> u64 {
+        self.snapshot_slot
+    }
+
+    pub fn fee_ledger_total_lamports(&self) -> u64 {
+        self.fee_ledger_total_lamports
+    }
+
+    /// TOCTOU closure: recompute the final message hash immediately before
+    /// signing/submission and require it to equal the admitted one. Any
+    /// post-admission transaction modification fails closed here.
+    pub fn verify_message_hash(&self, candidate: &[u8; 32]) -> ArbResult<()> {
+        if candidate != &self.message_hash {
+            return Err(ArbError::Risk(RiskRejection::TransactionConstraints(
+                "final transaction message differs from the admitted message (TOCTOU guard)".into(),
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// FNV-1a 64 over the plan fields that fully determine the executable
+/// economics: both pools, loan size, required repayment, raw profits, counted
+/// lamport costs and the provenance slot.
+fn plan_fingerprint(plan: &ArbPlan) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for b in bytes {
+            *h ^= u64::from(*b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    mix(&mut h, plan.loop_def.pool_a.as_ref());
+    mix(&mut h, plan.loop_def.pool_b.as_ref());
+    mix(&mut h, &plan.loan_amount.to_le_bytes());
+    mix(&mut h, &plan.total_repayment.to_le_bytes());
+    mix(&mut h, &plan.net_profit_raw.to_le_bytes());
+    mix(&mut h, &plan.gross_profit_raw.to_le_bytes());
+    mix(&mut h, &plan.cost_lamports.to_le_bytes());
+    mix(&mut h, &plan.provenance.slot.0.to_le_bytes());
+    h
+}
+
+/// Single-authority ledger sum for one lamport-denominated component. Both
+/// admission paths (2-hop and multi-hop) must read caps from this helper so
+/// the cap arithmetic can never diverge between them.
+fn ledger_component_total(
+    fee_ledger: &arb_types::FeeLedger,
+    component: arb_types::FeeComponent,
+) -> u128 {
+    fee_ledger
+        .entries()
+        .iter()
+        .filter(|e| e.component == component)
+        .map(|e| e.raw)
+        .sum()
+}
+
 pub struct RiskGate<'a> {
     pub config: &'a RiskConfig,
     pub kill_switch: &'a KillSwitch,
@@ -315,6 +412,26 @@ impl<'a> RiskGate<'a> {
     /// Validate a plan and the view it was computed from.
     pub fn admit(&self, plan: &ArbPlan, view: &SnapshotView, head_slot: u64) -> ArbResult<()> {
         self.admit_with_staleness_limit(plan, view, head_slot, self.config.max_staleness_slots)
+    }
+
+    /// Full admission plus issuance of the [`AdmittedExecution`] capability
+    /// bound to the exact final message hash. Only this module can construct
+    /// the capability, so possession of an `AdmittedExecution` in downstream
+    /// signing/transport interfaces proves admission ran on those exact bytes.
+    pub fn admit_for_execution(
+        &self,
+        plan: &ArbPlan,
+        view: &SnapshotView,
+        head_slot: u64,
+        message_hash: [u8; 32],
+    ) -> ArbResult<AdmittedExecution> {
+        self.admit(plan, view, head_slot)?;
+        Ok(AdmittedExecution::new(
+            message_hash,
+            plan_fingerprint(plan),
+            view.clock.slot.0,
+            u64::try_from(plan.fee_ledger.total_lamports()).unwrap_or(u64::MAX),
+        ))
     }
 
     /// Same admission with an explicitly supplied staleness limit, letting
@@ -382,20 +499,12 @@ impl<'a> RiskGate<'a> {
         }
 
         // Priority-fee / tip caps (literal caps; never treat 0 as unlimited).
-        let priority_fee: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
-            .map(|e| e.raw)
-            .sum();
-        let tip: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
-            .map(|e| e.raw)
-            .sum();
+        let priority_fee = ledger_component_total(
+            &plan.fee_ledger,
+            arb_types::FeeComponent::PriorityFeeLamports,
+        );
+        let tip =
+            ledger_component_total(&plan.fee_ledger, arb_types::FeeComponent::JitoTipLamports);
         if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
@@ -531,20 +640,12 @@ impl<'a> RiskGate<'a> {
             }
         }
 
-        let priority_fee: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::PriorityFeeLamports)
-            .map(|e| e.raw)
-            .sum();
-        let tip: u128 = plan
-            .fee_ledger
-            .entries()
-            .iter()
-            .filter(|e| e.component == arb_types::FeeComponent::JitoTipLamports)
-            .map(|e| e.raw)
-            .sum();
+        let priority_fee = ledger_component_total(
+            &plan.fee_ledger,
+            arb_types::FeeComponent::PriorityFeeLamports,
+        );
+        let tip =
+            ledger_component_total(&plan.fee_ledger, arb_types::FeeComponent::JitoTipLamports);
         if priority_fee > u128::from(cfg.max_priority_fee_lamports) {
             return Err(ArbError::Risk(RiskRejection::PriorityFeeCap {
                 requested: u64::try_from(priority_fee).unwrap_or(u64::MAX),
@@ -696,6 +797,311 @@ mod tests {
 
         ledger.record_realized_pnl(T0, -50);
         assert_eq!(ledger.daily_loss_lamports(T0), 50);
+    }
+
+    fn multi_hop_gate_view() -> arb_types::SnapshotView {
+        let key = solana_pubkey::Pubkey::new_unique();
+        arb_types::SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            std::collections::HashMap::from([(
+                key,
+                arb_types::AccountSnapshot {
+                    pubkey: key,
+                    owner: solana_pubkey::Pubkey::new_unique(),
+                    data: std::sync::Arc::from(&[0u8; 8][..]),
+                    slot: arb_types::Slot(1),
+                    write_version: arb_types::WriteVersion(1),
+                    provider: arb_types::ProviderId::new("test"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                },
+            )]),
+        )
+    }
+
+    fn multi_hop_gate_plan(
+        net: i128,
+        gross: i128,
+        priority_fee: u64,
+        tip: u64,
+    ) -> crate::graph::MultiHopArbPlan {
+        let mint = solana_pubkey::Pubkey::new_unique();
+        let mut fee_ledger = arb_types::FeeLedger::default();
+        fee_ledger.add(
+            arb_types::FeeComponent::PriorityFeeLamports,
+            priority_fee,
+            mint,
+        );
+        fee_ledger.add(arb_types::FeeComponent::JitoTipLamports, tip, mint);
+        let provenance = arb_types::QuoteProvenance {
+            slot: arb_types::Slot(1),
+            provider: arb_types::ProviderId::new("test"),
+            account_digests: Vec::new(),
+            computed_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let direction = crate::LegDirection {
+            swap_for_y: arb_types::SwapForY(true),
+            input_mint: mint,
+            output_mint: solana_pubkey::Pubkey::new_unique(),
+        };
+        crate::graph::MultiHopArbPlan {
+            route: crate::graph::MultiHopRoute {
+                flash_reserve: solana_pubkey::Pubkey::new_unique(),
+                loan_mint: mint,
+                hops: vec![
+                    crate::graph::RouteHop {
+                        pool: solana_pubkey::Pubkey::new_unique(),
+                        direction,
+                    },
+                    crate::graph::RouteHop {
+                        pool: solana_pubkey::Pubkey::new_unique(),
+                        direction,
+                    },
+                ],
+            },
+            loan_amount: 1_000,
+            flash_terms: arb_protocol_interface::FlashLoanTerms {
+                principal: 1_000,
+                repay_amount: 1_000,
+                origination_fee: 0,
+                mint,
+                required_accounts: Vec::new(),
+                provenance: provenance.clone(),
+            },
+            legs: Vec::new(),
+            total_repayment: 1_000,
+            cost_lamports: u64::try_from(gross.saturating_sub(net)).unwrap_or(0),
+            gross_profit_raw: gross,
+            net_profit_raw: net,
+            max_price_impact_bps: None,
+            total_required_accounts: 8,
+            fee_ledger,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn multi_hop_gate_admits_positive_plan_with_full_dynamic_costs() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        gate.admit_multi_hop(
+            &multi_hop_gate_plan(2_000, 10_000, 10_000, 100_000),
+            &multi_hop_gate_view(),
+            1,
+        )
+        .expect("positive full-cost plan clears the multi-hop gate");
+    }
+
+    #[test]
+    fn multi_hop_gate_rejects_net_below_threshold_before_composition() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(-1, 10_000, 10_000, 100_000),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("negative net must reject");
+        assert!(
+            matches!(
+                error,
+                ArbError::Risk(RiskRejection::NetProfitBelowThreshold { .. })
+            ),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn multi_hop_gate_rejects_priority_fee_and_tip_over_caps() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(2_000, 10_000, 100_001, 0),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("priority fee over cap must reject");
+        assert!(
+            matches!(error, ArbError::Risk(RiskRejection::PriorityFeeCap { .. })),
+            "got {error:?}"
+        );
+
+        let error = gate
+            .admit_multi_hop(
+                &multi_hop_gate_plan(2_000, 10_000, 10_000, 500_001),
+                &multi_hop_gate_view(),
+                1,
+            )
+            .expect_err("tip over cap must reject");
+        assert!(
+            matches!(error, ArbError::Risk(RiskRejection::UnknownFeeInput(_))),
+            "got {error:?}"
+        );
+    }
+
+    fn admission_plan(net: i128, loan_amount: u64) -> crate::ArbPlan {
+        use arb_protocol_interface::ProtocolQuote;
+
+        let provenance = arb_types::QuoteProvenance {
+            slot: arb_types::Slot(42),
+            provider: arb_types::ProviderId::new("test"),
+            account_digests: Vec::new(),
+            computed_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let mint = solana_pubkey::Pubkey::new_unique();
+        let mut fee_ledger = arb_types::FeeLedger::default();
+        fee_ledger.add(arb_types::FeeComponent::PriorityFeeLamports, 10_000, mint);
+        fee_ledger.add(arb_types::FeeComponent::JitoTipLamports, 100_000, mint);
+        fee_ledger.add(arb_types::FeeComponent::NetworkFeeLamports, 5_000, mint);
+        let direction = crate::LegDirection {
+            swap_for_y: arb_types::SwapForY(true),
+            input_mint: mint,
+            output_mint: solana_pubkey::Pubkey::new_unique(),
+        };
+        let leg = ProtocolQuote {
+            amount_out: 1_000,
+            consumed_input: 1_000,
+            fee: 0,
+            protocol_fee: 0,
+            creator_fee: 0,
+            fee_mint: mint,
+            creator_fee_mint: mint,
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            swap_for_y: arb_types::SwapForY(true),
+            end_bin: None,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: provenance.clone(),
+        };
+        crate::ArbPlan {
+            loop_def: crate::ArbLoop {
+                flash_reserve: solana_pubkey::Pubkey::new_unique(),
+                loan_mint: mint,
+                pool_a: solana_pubkey::Pubkey::new_unique(),
+                pool_b: solana_pubkey::Pubkey::new_unique(),
+            },
+            loan_amount,
+            flash_terms: arb_protocol_interface::FlashLoanTerms {
+                principal: loan_amount,
+                repay_amount: loan_amount,
+                origination_fee: 0,
+                mint,
+                required_accounts: Vec::new(),
+                provenance: provenance.clone(),
+            },
+            leg_a: leg.clone(),
+            leg_b: leg,
+            leg_a_direction: direction,
+            leg_b_direction: direction,
+            total_repayment: loan_amount,
+            cost_lamports: u64::try_from(net.saturating_sub(0)).unwrap_or(0),
+            gross_profit_raw: 10_000,
+            net_profit_raw: net,
+            fee_ledger,
+            provenance,
+        }
+    }
+
+    #[test]
+    fn admitted_execution_binds_plan_snapshot_and_ledger() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let view = multi_hop_gate_view();
+        let plan = admission_plan(2_000, 1_000);
+        let hash_a = [1u8; 32];
+
+        let admitted = gate
+            .admit_for_execution(&plan, &view, 1, hash_a)
+            .expect("admitted plan yields a capability");
+        assert_eq!(admitted.message_hash(), &hash_a);
+        assert_eq!(admitted.snapshot_slot(), 1, "bound to the view clock slot");
+        assert_eq!(admitted.fee_ledger_total_lamports(), 115_000);
+        admitted
+            .verify_message_hash(&hash_a)
+            .expect("matching hash verifies");
+
+        // A different plan (different pools/size) must produce a different
+        // fingerprint so capabilities cannot be replayed across plans.
+        let other = admission_plan(2_000, 2_000);
+        let admitted_other = gate
+            .admit_for_execution(&other, &view, 1, hash_a)
+            .expect("second plan admits");
+        assert_ne!(
+            admitted.plan_fingerprint(),
+            admitted_other.plan_fingerprint()
+        );
+    }
+
+    #[test]
+    fn plan_fingerprint_changes_with_every_bound_field() {
+        let base = admission_plan(2_000, 1_000);
+        let base_fp = plan_fingerprint(&base);
+
+        let mutate = |f: &dyn Fn(&mut crate::ArbPlan)| -> u64 {
+            let mut p = admission_plan(2_000, 1_000);
+            f(&mut p);
+            plan_fingerprint(&p)
+        };
+
+        assert_ne!(
+            mutate(&|p| p.loop_def.pool_a = solana_pubkey::Pubkey::new_unique()),
+            base_fp
+        );
+        assert_ne!(
+            mutate(&|p| p.loop_def.pool_b = solana_pubkey::Pubkey::new_unique()),
+            base_fp
+        );
+        assert_ne!(mutate(&|p| p.loan_amount = 1_001), base_fp);
+        assert_ne!(mutate(&|p| p.total_repayment = 1_001), base_fp);
+        assert_ne!(mutate(&|p| p.net_profit_raw = 2_001), base_fp);
+        assert_ne!(mutate(&|p| p.gross_profit_raw = 10_001), base_fp);
+        assert_ne!(mutate(&|p| p.cost_lamports = 9_999), base_fp);
+        assert_ne!(
+            mutate(&|p| p.provenance.slot = arb_types::Slot(43)),
+            base_fp
+        );
+
+        // The fingerprint is a pure function of the plan contents: an
+        // unchanged clone reproduces it exactly (fixture plans use random
+        // keys, so they cannot be re-created byte-identically).
+        assert_eq!(plan_fingerprint(&base.clone()), base_fp);
+    }
+
+    #[test]
+    fn admitted_execution_rejects_tampered_message() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let view = multi_hop_gate_view();
+        let plan = admission_plan(2_000, 1_000);
+
+        let admitted = gate
+            .admit_for_execution(&plan, &view, 1, [7u8; 32])
+            .expect("admission succeeds");
+        let error = admitted
+            .verify_message_hash(&[8u8; 32])
+            .expect_err("tampered message must reject");
+        assert!(
+            matches!(
+                error,
+                ArbError::Risk(RiskRejection::TransactionConstraints(_))
+            ),
+            "got {error:?}"
+        );
     }
 
     #[test]

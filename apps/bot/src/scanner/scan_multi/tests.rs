@@ -272,6 +272,117 @@ fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
 }
 
 #[test]
+fn route_monitor_keys_exclude_the_clock_sysvar() {
+    let candidate = Candidate {
+        flash_reserve: Pubkey::new_unique(),
+        loan_mint: Pubkey::new_unique(),
+        mid_mint: Pubkey::new_unique(),
+        pool_a: Pubkey::new_unique(),
+        pool_a_dex: "Meteora-DLMM",
+        pool_b: Pubkey::new_unique(),
+        pool_b_dex: "Raydium-CLMM",
+    };
+    let evaluation = serde_json::json!({
+        "monitored_account_keys": [
+            Pubkey::new_unique().to_string(),
+            CLOCK_SYSVAR_ID.to_string(),
+            "not-a-pubkey"
+        ]
+    });
+    let monitored = route_monitor_keys(&candidate, &evaluation);
+    assert!(!monitored.contains(&CLOCK_SYSVAR_ID));
+    assert!(monitored.contains(&candidate.pool_a));
+    assert!(monitored.contains(&candidate.pool_b));
+    assert!(monitored.contains(&candidate.flash_reserve));
+    assert!(monitored.contains(&candidate.loan_mint));
+    assert!(monitored.contains(&candidate.mid_mint));
+    assert_eq!(monitored.len(), 6);
+}
+
+#[test]
+fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
+    let mut dirty_routes: HashSet<usize> = (0..10).collect();
+    let batch = take_dirty_budget(&mut dirty_routes, 3);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(dirty_routes.len(), 7);
+    let mut evaluated = batch.clone();
+    evaluated.extend(dirty_routes.iter().copied());
+    evaluated.sort_unstable();
+    assert_eq!(evaluated, (0..10).collect::<Vec<usize>>());
+
+    let mut small: HashSet<usize> = [1usize, 2].into_iter().collect();
+    let mut batch = take_dirty_budget(&mut small, 8);
+    batch.sort_unstable();
+    assert_eq!(batch, vec![1, 2]);
+    assert!(small.is_empty());
+}
+
+#[test]
+fn route_kind_separates_same_dex_from_cross_dex_two_pool_routes() {
+    assert_eq!(
+        route_kind("Meteora-DLMM", "Meteora-DLMM"),
+        "same-dex-two-pool"
+    );
+    assert_eq!(
+        route_kind("Meteora-DLMM", "Raydium-CLMM"),
+        "cross-dex-two-pool"
+    );
+}
+
+#[test]
+fn documented_quotas_match_official_free_tier_limits() {
+    let helius = providers::documented_quota("https://mainnet.helius-rpc.com/?api-key=x")
+        .expect("helius quota");
+    assert_eq!(helius.req_per_sec, 10);
+    assert_eq!(helius.ws_connections, Some(5));
+
+    let alchemy = providers::documented_quota("https://solana-mainnet.g.alchemy.com/v2/key")
+        .expect("alchemy quota");
+    assert_eq!(alchemy.req_per_sec, 15);
+
+    let public =
+        providers::documented_quota("https://api.mainnet-beta.solana.com").expect("public quota");
+    assert_eq!(public.req_per_sec, 10);
+
+    assert!(providers::documented_quota("https://rpc.example-node.io").is_none());
+}
+
+#[test]
+fn endpoint_weights_honor_overrides_and_default_unknowns() {
+    std::env::set_var(
+        "PROVIDER_WEIGHT_OVERRIDES",
+        "example-node=7,unknown-provider=0",
+    );
+    let weights = providers::endpoint_weights(&[
+        "https://rpc.example-node.io".to_string(),
+        "https://mainnet.helius-rpc.com".to_string(),
+        "https://api.mainnet-beta.solana.com".to_string(),
+        "https://unknown-provider.io".to_string(),
+    ]);
+    std::env::remove_var("PROVIDER_WEIGHT_OVERRIDES");
+    assert_eq!(weights, vec![7, 10, 10, 0]);
+}
+
+#[test]
+fn weighted_rotation_visits_endpoints_proportionally_with_integer_math() {
+    let mut rotation = providers::WeightedRotation::new(vec![10, 15]);
+    let mut counts = [0usize; 2];
+    for _ in 0..50 {
+        counts[rotation.next()] += 1;
+    }
+    assert_eq!(counts, [20, 30]);
+
+    let mut rotation = providers::WeightedRotation::new(vec![0, 10]);
+    assert_eq!(rotation.next(), 1);
+    assert_eq!(rotation.next(), 1);
+
+    let mut rotation = providers::WeightedRotation::new(vec![0, 0]);
+    assert_eq!(rotation.next(), 0);
+    assert_eq!(rotation.next(), 1);
+    assert_eq!(rotation.next(), 0);
+}
+
+#[test]
 fn reevaluation_latency_percentiles_are_reportable() {
     let samples = [900, 100, 500, 300, 700];
     assert_eq!(latency_percentile_us(&samples, 0), Some(100));
