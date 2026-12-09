@@ -73,12 +73,15 @@ impl RealizedPnlRecord {
         };
         let mag = i64::try_from(mag).map_err(|_| "recomputed magnitude exceeds i64")?;
         let token_pnl = if self.loan_token_delta_raw < 0 {
-            -mag
+            mag.checked_neg()
+                .ok_or("recomputed magnitude neg overflow")?
         } else {
             mag
         };
-        let net =
-            i128::from(token_pnl) - i128::from(self.fee_lamports) - i128::from(self.tip_lamports);
+        let net = i128::from(token_pnl)
+            .checked_sub(i128::from(self.fee_lamports))
+            .and_then(|v| v.checked_sub(i128::from(self.tip_lamports)))
+            .ok_or("recomputed net overflows i128")?;
         i64::try_from(net).map_err(|_| "recomputed net exceeds i64".into())
     }
 }

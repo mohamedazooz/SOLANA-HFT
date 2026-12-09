@@ -1,0 +1,38 @@
+{
+  "vector_id": "EtAdVRLFH22rjWh3mcUasKFF27WtHhsaCvK27tPFFWig",
+  "evidence_class": "VERIFIED_ON_CHAIN",
+  "fetched_at_utc": "2026-12-08T15:27:42.667206+00:00",
+  "rpc_url_redacted": "https://api.mainnet-beta.solana.com",
+  "slot": 479042184,
+  "accounts": {
+    "lb_pair": "EtAdVRLFH22rjWh3mcUasKFF27WtHhsaCvK27tPFFWig",
+    "oracle": "Fnkg415DEx72GSPooKUWTbPS9wzKucQe4qnvFrrvcZK2",
+    "bin_array_1": "5Sm2ecMeqohRkNpFJPWSqHL1BkA7AEW4ck8TmdF1gD4t",
+    "bin_array_2": "E6gur9Jw8675DCR7GpJVhoSrkruRgt8EdEVqLAc5RLUt",
+    "token_x_mint": "Df6yfrKC8kZE3KNkrHERKzAetSxbrWeniQfyJY4Jpump",
+    "token_y_mint": "So11111111111111111111111111111111111111112",
+    "reserve_x": "BmW4cCRpJwwL8maFB1AoAuEQf96t64Eq5gUvXikZardM",
+    "reserve_y": "FDZDrPtCjmSHeq14goCxp5pCJSRekSXY3XSgGz5Rvass",
+    "bin_arrays": [
+      "DTMpP9nUdBvJurud1QDKCD1vNpEe8i43ZmZ84NaMBacK"
+    ]
+  },
+  "files": {
+    "lb_pair": "lb_pair.bin",
+    "oracle": "oracle.bin",
+    "bin_array_1": "bin_array_1.bin",
+    "bin_array_2": "bin_array_2.bin",
+    "token_x_mint": "token_x_mint.bin",
+    "token_y_mint": "token_y_mint.bin",
+    "reserve_x": "reserve_x.bin",
+    "reserve_y": "reserve_y.bin",
+    "bin_array_DTMpP9nUdBvJurud1QDKCD1vNpEe8i43ZmZ84NaMBacK": "bin_array_DTMpP9nU.bin"
+  },
+  "note": "Finalized locally: core+2 bins @ slot 479042184; DTMp bin from sdk_mainnet adjunct.",
+  "same_slot_bundle": true,
+  "block_time_unix": 1732000000,
+  "quote_case": {
+    "amount_in": 100000,
+    "swap_for_y": false
+  }
+}

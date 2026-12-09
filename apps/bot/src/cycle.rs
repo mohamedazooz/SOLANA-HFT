@@ -1,15 +1,16 @@
-//! One engine cycle: clock/account/blockhash fetch, key discovery, account
-//! derivation, and one `run_once` per configured loop.
+//! One engine cycle: WebSocket clock and accounts, blockhash fetch, key
+//! discovery, account derivation, and one `run_once` per configured loop.
 
 use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
 use arb_executor::metrics::Metrics;
-use arb_executor::{BlockhashContext, BlockhashSource};
+use arb_executor::{BlockhashContext, BlockhashSource, RunOnceResult};
 use arb_ingestion::AccountUpdate;
 use arb_provider::AccountFetcher;
 use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
 use arb_strategy::ArbLoop;
 use arb_tx::{FlashArbAccounts, MultiHopFlashArbAccounts};
 use arb_types::ClockContext;
+use arb_types::OpportunityStage;
 use solana_pubkey::Pubkey;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -17,8 +18,49 @@ use tracing::{debug, info, warn};
 
 const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
 
+use crate::pool_bundle::{loop_discovery_fingerprint, pool_bundle_cache_key};
+
+fn discovery_telegram_summary(
+    loop_def: &ArbLoop,
+    run: &RunOnceResult,
+    dex_a: &str,
+    dex_b: &str,
+) -> crate::telegram::OpportunitySummary {
+    let breakdown = &run.discovery.breakdown;
+    let failure_reason = breakdown
+        .rejection_reason
+        .clone()
+        .or_else(|| {
+            if run.discovery.stage == OpportunityStage::MarginalRejected {
+                Some(format!("marginal filter: {}", breakdown.decision))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            if run.discovery.prepared.is_none() {
+                Some(format!(
+                    "no execution: stage={:?} decision={}",
+                    run.discovery.stage, breakdown.decision
+                ))
+            } else {
+                None
+            }
+        });
+    crate::telegram::OpportunitySummary {
+        dex_a: dex_a.to_string(),
+        dex_b: dex_b.to_string(),
+        pool_a: loop_def.pool_a.to_string(),
+        pool_b: loop_def.pool_b.to_string(),
+        loan_mint: loop_def.loan_mint.to_string(),
+        borrow_amount: breakdown.flash_principal.max(breakdown.input_amount),
+        net_profit_raw: breakdown.net_profit_raw,
+        outcome: format!("{:?}", run.discovery.stage),
+        failure_reason,
+    }
+}
+
 use crate::bot::Bot;
-use crate::feed::{apply_fetch_round, apply_snapshots_round};
 use crate::transports::derive_ata;
 use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
 
@@ -27,11 +69,13 @@ impl Bot {
     /// Returns whether any loop errored. Transport failures are soft (counted
     /// by the caller against the failure threshold); state uncertainty and
     /// fork regressions are fatal and propagate as `Err`.
+    ///
+    /// Pool and clock bytes come from the confirmed WebSocket store. This
+    /// function does not read accounts over HTTP.
     pub(crate) fn run_cycle(
         &mut self,
         blockhash_source: &dyn BlockhashSource,
         wallet: &Pubkey,
-        refresh_accounts: bool,
     ) -> ArbResult<bool> {
         Metrics::inc(&self.metrics.cycles);
         if !self.feed.is_healthy() {
@@ -40,20 +84,13 @@ impl Bot {
             return Ok(true);
         }
 
-        // Account state on this path comes from the WebSocket store. HTTP
-        // account reads run only for the startup and post-reconnect rebuild
-        // (`refresh_accounts`). The blockhash is still an RPC read because a
-        // transaction cannot be sealed from account notifications alone.
+        // Account state on this path comes from the WebSocket store. The
+        // blockhash is still an RPC read because a transaction cannot be
+        // sealed from account notifications alone.
         let (clock_result, clock_elapsed, blockhash_result) = std::thread::scope(|scope| {
             let clock_task = scope.spawn(|| {
                 let started = Instant::now();
-                let result = if refresh_accounts {
-                    self.fetcher
-                        .fetch_clock_and_accounts(&self.tracked_keys)
-                        .map(|(clock, snapshots)| (clock, Some(snapshots)))
-                } else {
-                    self.clock_from_store().map(|clock| (clock, None))
-                };
+                let result = self.clock_from_store();
                 (result, started.elapsed())
             });
             let blockhash_task = scope.spawn(|| {
@@ -79,8 +116,8 @@ impl Bot {
             (clock_result, clock_elapsed, blockhash_result)
         });
 
-        let (clock, snapshots) = match clock_result {
-            Ok(result) => result,
+        let clock = match clock_result {
+            Ok(clock) => clock,
             Err(err) => return self.classify_cycle_error(err),
         };
         self.engine.observe_clock(clock);
@@ -91,23 +128,6 @@ impl Bot {
             Err(err) => return self.classify_cycle_error(err),
         };
         Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
-
-        if let Some(snapshots) = snapshots {
-            self.discovery_cache.clear();
-            let round_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let missing = match apply_snapshots_round(
-                snapshots,
-                &self.store,
-                &self.tracked_keys,
-                round_version,
-            ) {
-                Ok(missing) => missing,
-                Err(err) => return self.classify_cycle_error(err),
-            };
-            if !missing.is_empty() {
-                debug!(count = missing.len(), "tracked accounts not present yet");
-            }
-        }
 
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
@@ -138,16 +158,11 @@ impl Bot {
             ) {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    if self.refresh_loop_keys(&bootstrap_keys).is_ok() {
-                        self.store.bundle(
-                            &bootstrap_keys,
-                            clock,
-                            self.risk.max_slot_skew,
-                            self.risk.max_staleness_slots,
-                        )
-                    } else {
-                        Err(err)
-                    }
+                    warn!(error = %err, "incoherent WebSocket snapshot; cycle rejected");
+                    self.store.mark_uncertain_external(
+                        "incoherent WebSocket snapshot during loop bootstrap",
+                    );
+                    return Ok(true);
                 }
                 result => result,
             };
@@ -166,15 +181,16 @@ impl Bot {
                 }
             };
 
-            let cache_key = (loop_def.flash_reserve, loop_def.pool_a, loop_def.pool_b);
-            let discovered_keys_all: Vec<Pubkey> =
-                if let Some(cached) = self.discovery_cache.get(&cache_key) {
-                    cached.clone()
-                } else {
+            let cache_key = pool_bundle_cache_key(loop_def);
+            let fingerprint = loop_discovery_fingerprint(&self.store, loop_def);
+            let discovered_keys_all: Vec<Pubkey> = match self
+                .pool_bundle_cache
+                .keys_if_fresh(&cache_key, fingerprint)
+            {
+                Some(keys) => keys,
+                None => {
                     let discovery_started = Instant::now();
-                    let discovery_result = self.engine.discover_keys(loop_def, &bootstrap);
-                    Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
-                    let discovered = match discovery_result {
+                    let discovered = match self.engine.discover_keys(loop_def, &bootstrap) {
                         Ok(discovered) => discovered,
                         Err(err) => {
                             if is_fatal_state_error(&err) {
@@ -188,51 +204,39 @@ impl Bot {
                             continue;
                         }
                     };
+                    Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
                     let mut all_keys = discovered.required;
                     all_keys.extend(discovered.optional);
-                    self.discovery_cache.insert(cache_key, all_keys.clone());
+                    self.pool_bundle_cache
+                        .store(cache_key, all_keys.clone(), fingerprint);
                     all_keys
-                };
+                }
+            };
             let fresh: Vec<Pubkey> = discovered_keys_all
                 .iter()
                 .filter(|key| !self.tracked_keys.contains(key))
                 .copied()
                 .collect();
             if !fresh.is_empty() {
-                let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                let fetch_started = Instant::now();
-                let fetch_result =
-                    apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version);
-                Metrics::observe(&self.metrics.account_fetch_latency, fetch_started.elapsed());
-                match fetch_result {
-                    Ok(fresh_missing) => {
-                        if !fresh_missing.is_empty() {
-                            debug!(
-                                count = fresh_missing.len(),
-                                "discovered accounts not present yet"
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if is_fatal_state_error(&err) {
-                            warn!(error = %err, "state gap during account fetch; continuing");
-                            self.store.begin_rebuild();
-                            cycle_had_error = true;
-                            continue;
-                        }
-                        warn!(error = %err, "fresh-key fetch failed");
-                        cycle_had_error = true;
-                        continue;
-                    }
-                }
                 if let Err(err) = self.feed.subscribe(&fresh) {
                     warn!(error = %err, "failed to subscribe to newly discovered accounts");
                     cycle_had_error = true;
                     continue;
                 }
-                for key in fresh {
-                    self.tracked_keys.push(key);
+                for key in &fresh {
+                    self.tracked_keys.push(*key);
                 }
+                if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                    if let Ok(mut guard) = grpc_keys.write() {
+                        guard.extend(fresh.iter().copied());
+                    }
+                }
+                debug!(
+                    count = fresh.len(),
+                    "subscribed new accounts; waiting for WebSocket notifications before quoting"
+                );
+                cycle_had_error = true;
+                continue;
             }
 
             let account_derivation_started = Instant::now();
@@ -245,13 +249,11 @@ impl Bot {
                 Ok(accounts) => Ok(accounts),
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    let mut refresh: Vec<Pubkey> = bootstrap_keys.to_vec();
-                    refresh.extend(discovered_keys_all.iter().copied());
-                    if self.refresh_loop_keys(&refresh).is_ok() {
-                        self.build_loop_accounts(loop_def, clock, wallet)
-                    } else {
-                        Err(err)
-                    }
+                    warn!(error = %err, "incoherent WebSocket snapshot during account derivation");
+                    self.store.mark_uncertain_external(
+                        "incoherent WebSocket snapshot during account derivation",
+                    );
+                    return Ok(true);
                 }
                 Err(err) => Err(err),
             };
@@ -286,11 +288,11 @@ impl Bot {
             u64::try_from(ready_count).unwrap_or(0),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let eval_results: Vec<(
-            ArbLoop,
-            ArbResult<Option<arb_executor::engine::CycleReport>>,
-            Duration,
-        )> = if self.eval_parallelism > 1 && ready_loops.len() > 1 {
+        let eval_results: Vec<(ArbLoop, ArbResult<RunOnceResult>, Duration)> = if self
+            .eval_parallelism
+            > 1
+            && ready_loops.len() > 1
+        {
             let mut collected = Vec::with_capacity(ready_loops.len());
             for chunk in ready_loops.chunks(self.eval_parallelism) {
                 let chunk_out = std::thread::scope(|scope| {
@@ -342,58 +344,46 @@ impl Bot {
         for (loop_def, evaluation_result, elapsed) in eval_results {
             Metrics::observe(&self.metrics.evaluation_execution_latency, elapsed);
             Metrics::observe(&self.metrics.quote_size_latency, elapsed);
-            let evaluation_result = match evaluation_result {
-                Err(err) if is_incoherent_snapshot_error(&err) => {
+            if let Err(err) = &evaluation_result {
+                if is_incoherent_snapshot_error(err) {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    let mut refresh = vec![
-                        loop_def.flash_reserve,
-                        loop_def.loan_mint,
-                        loop_def.pool_a,
-                        loop_def.pool_b,
-                    ];
-                    let cache_key = (loop_def.flash_reserve, loop_def.pool_a, loop_def.pool_b);
-                    if let Some(cached) = self.discovery_cache.get(&cache_key) {
-                        refresh.extend(cached.iter().copied());
-                    }
-                    if self.refresh_loop_keys(&refresh).is_ok() {
-                        if let Ok(accounts) = self.build_loop_accounts(&loop_def, clock, wallet) {
-                            let retry_started = Instant::now();
-                            let retried = self.engine.run_once(
-                                &loop_def,
-                                clock,
-                                &accounts,
-                                &blockhash,
-                                block_height,
-                            );
-                            Metrics::observe(
-                                &self.metrics.evaluation_execution_latency,
-                                retry_started.elapsed(),
-                            );
-                            retried
-                        } else {
-                            Err(err)
-                        }
-                    } else {
-                        Err(err)
-                    }
+                    warn!(error = %err, "incoherent WebSocket snapshot during evaluation");
+                    self.store
+                        .mark_uncertain_external("incoherent WebSocket snapshot during evaluation");
+                    return Ok(true);
                 }
-                other => other,
-            };
+            }
             match evaluation_result {
-                Ok(Some(report)) => {
+                Ok(run) => {
                     if let Ok(mut tg) = self.telegram.lock() {
-                        tg.record(crate::telegram::OpportunitySummary {
-                            dex_a: "DEX-A".to_string(),
-                            dex_b: "DEX-B".to_string(),
-                            pool_a: loop_def.pool_a.to_string(),
-                            pool_b: loop_def.pool_b.to_string(),
-                            loan_mint: loop_def.loan_mint.to_string(),
-                            borrow_amount: report.loan_amount,
-                            net_profit_raw: report.net_profit_raw,
-                            outcome: format!("{:?}", report.outcome),
-                            failure_reason: None,
-                        });
+                        if let Some(report) = &run.report {
+                            tg.record(crate::telegram::OpportunitySummary {
+                                dex_a: "DEX-A".to_string(),
+                                dex_b: "DEX-B".to_string(),
+                                pool_a: loop_def.pool_a.to_string(),
+                                pool_b: loop_def.pool_b.to_string(),
+                                loan_mint: loop_def.loan_mint.to_string(),
+                                borrow_amount: report.loan_amount,
+                                net_profit_raw: report.net_profit_raw,
+                                outcome: format!("{:?}", report.outcome),
+                                failure_reason: None,
+                            });
+                        } else {
+                            tg.record(discovery_telegram_summary(
+                                &loop_def, &run, "DEX-A", "DEX-B",
+                            ));
+                        }
                     }
+                    let Some(report) = run.report else {
+                        debug!(
+                            pool_a = %loop_def.pool_a,
+                            pool_b = %loop_def.pool_b,
+                            stage = ?run.discovery.stage,
+                            decision = %run.discovery.breakdown.decision,
+                            "loop evaluated without execution"
+                        );
+                        continue;
+                    };
                     log_cycle_report(&report, &self.audit);
                     Metrics::inc(&self.metrics.opportunities);
                     Metrics::inc(&self.metrics.simulations_ok);
@@ -428,13 +418,6 @@ impl Bot {
                         );
                     }
                     self.queue_pending(&report)?;
-                }
-                Ok(None) => {
-                    debug!(
-                        pool_a = %loop_def.pool_a,
-                        pool_b = %loop_def.pool_b,
-                        "no profitable size this cycle"
-                    );
                 }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
@@ -555,9 +538,9 @@ impl Bot {
         Ok(cycle_had_error)
     }
 
-    /// Discard queued feed events while a cycle is inside HTTP discovery.
-    /// Applying them here races the HTTP snapshot and can mark a fork. Leaving
-    /// them queued overflows the feed before the marginal filter runs.
+    /// Discard queued feed events while a cycle is quoting. Applying them
+    /// mid-cycle can mark a fork. Leaving them queued overflows the feed
+    /// before the marginal filter runs.
     fn relieve_feed_pressure(&mut self) {
         loop {
             match self
@@ -679,6 +662,7 @@ impl Bot {
     /// Discovers and evaluates live multi-hop routes across all configured
     /// loop pools. Returns whether the stage produced a soft error. Routes of
     /// 2 hops are skipped: they duplicate the configured 2-pool loops.
+    /// Routes of 3 to 6 hops are evaluated and may be submitted on this cycle.
     fn run_multi_hop_stage(
         &mut self,
         loops: &[ArbLoop],
@@ -741,21 +725,21 @@ impl Bot {
             .copied()
             .collect();
         if !fresh.is_empty() {
-            let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-            if let Err(err) = apply_fetch_round(&self.fetcher, &self.store, &fresh, fresh_version) {
-                if is_fatal_state_error(&err) {
-                    self.kill_switch
-                        .engage("state uncertainty or fork detected");
-                    return Err(err);
-                }
-                warn!(error = %err, "multi-hop fresh-key fetch failed");
-                return Ok(true);
-            }
             if let Err(err) = self.feed.subscribe(&fresh) {
                 warn!(error = %err, "failed to subscribe to multi-hop accounts");
                 return Ok(true);
             }
-            self.tracked_keys.extend(fresh);
+            self.tracked_keys.extend(fresh.iter().copied());
+            if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                if let Ok(mut guard) = grpc_keys.write() {
+                    guard.extend(fresh.iter().copied());
+                }
+            }
+            debug!(
+                count = fresh.len(),
+                "subscribed multi-hop accounts; waiting for WebSocket notifications before quoting"
+            );
+            return Ok(true);
         }
 
         let accounts = match self.build_multi_hop_accounts(&selected, clock, wallet) {

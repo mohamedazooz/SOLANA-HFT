@@ -53,7 +53,6 @@ pub mod pubkey_serde {
 /// Pinned on-chain program IDs (verified against official sources).
 pub mod pins {
     use solana_pubkey::Pubkey;
-    use std::str::FromStr;
 
     /// Meteora DLMM `lb_clmm` (mainnet + devnet, same address).
     pub const DLMM_PROGRAM_ID: &str = "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo";
@@ -72,36 +71,72 @@ pub mod pins {
     /// SPL Memo program (required by swap2).
     pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
 
+    // Byte forms of the pinned program IDs (source of truth: the base58
+    // strings above). Constructing from these constants avoids a
+    // parse-time panic.
+    pub const DLMM_PROGRAM_ID_BYTES: [u8; 32] = [
+        4, 233, 225, 47, 188, 132, 232, 38, 201, 50, 204, 233, 226, 100, 12, 206, 21, 89, 12, 28,
+        98, 115, 176, 146, 87, 8, 186, 59, 133, 32, 176, 188,
+    ];
+    pub const KLEND_PROGRAM_ID_BYTES: [u8; 32] = [
+        4, 178, 172, 177, 18, 88, 204, 227, 104, 44, 65, 139, 168, 114, 255, 61, 249, 17, 2, 113,
+        47, 21, 175, 18, 182, 190, 105, 179, 67, 91, 0, 8,
+    ];
+    pub const DAMM_PROGRAM_ID_BYTES: [u8; 32] = [
+        9, 45, 33, 53, 101, 122, 21, 156, 43, 135, 212, 182, 106, 112, 219, 142, 151, 82, 56, 159,
+        247, 106, 175, 32, 108, 237, 6, 58, 56, 249, 90, 237,
+    ];
+    pub const RAYDIUM_CPMM_PROGRAM_ID_BYTES: [u8; 32] = [
+        169, 42, 90, 139, 79, 41, 89, 82, 132, 37, 80, 170, 147, 253, 91, 149, 181, 172, 230, 168,
+        235, 146, 12, 147, 148, 46, 67, 105, 12, 32, 236, 115,
+    ];
+    pub const RAYDIUM_CLMM_PROGRAM_ID_BYTES: [u8; 32] = [
+        165, 213, 202, 158, 4, 207, 93, 181, 144, 183, 20, 186, 47, 227, 44, 177, 89, 19, 63, 193,
+        193, 146, 183, 34, 87, 253, 7, 211, 156, 176, 64, 30,
+    ];
+    pub const TOKEN_PROGRAM_ID_BYTES: [u8; 32] = [
+        6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133,
+        237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
+    ];
+    pub const TOKEN_2022_PROGRAM_ID_BYTES: [u8; 32] = [
+        6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252,
+        77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
+    ];
+    pub const MEMO_PROGRAM_ID_BYTES: [u8; 32] = [
+        5, 74, 83, 90, 153, 41, 33, 6, 77, 36, 232, 113, 96, 218, 56, 124, 124, 53, 181, 221, 188,
+        146, 187, 129, 228, 31, 168, 64, 65, 5, 68, 141,
+    ];
+
     pub fn dlmm_program_id() -> Pubkey {
-        Pubkey::from_str(DLMM_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(DLMM_PROGRAM_ID_BYTES)
     }
 
     pub fn klend_program_id() -> Pubkey {
-        Pubkey::from_str(KLEND_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(KLEND_PROGRAM_ID_BYTES)
     }
 
     pub fn damm_program_id() -> Pubkey {
-        Pubkey::from_str(DAMM_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(DAMM_PROGRAM_ID_BYTES)
     }
 
     pub fn raydium_cpmm_program_id() -> Pubkey {
-        Pubkey::from_str(RAYDIUM_CPMM_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(RAYDIUM_CPMM_PROGRAM_ID_BYTES)
     }
 
     pub fn raydium_clmm_program_id() -> Pubkey {
-        Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(RAYDIUM_CLMM_PROGRAM_ID_BYTES)
     }
 
     pub fn token_program_id() -> Pubkey {
-        Pubkey::from_str(TOKEN_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(TOKEN_PROGRAM_ID_BYTES)
     }
 
     pub fn token_2022_program_id() -> Pubkey {
-        Pubkey::from_str(TOKEN_2022_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID_BYTES)
     }
 
     pub fn memo_program_id() -> Pubkey {
-        Pubkey::from_str(MEMO_PROGRAM_ID).expect("valid constant")
+        Pubkey::new_from_array(MEMO_PROGRAM_ID_BYTES)
     }
 }
 
@@ -483,19 +518,16 @@ impl Default for JitoConfig {
 impl JitoConfig {
     /// Canonical mainnet Jito tip accounts.
     pub fn mainnet_tip_accounts() -> Vec<Pubkey> {
-        [
-            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
-            "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
-            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
-            "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
-            "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
-            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
-            "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
-            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+        vec![
+            Pubkey::from_str_const("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"),
+            Pubkey::from_str_const("ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt"),
+            Pubkey::from_str_const("DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL"),
+            Pubkey::from_str_const("3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT"),
+            Pubkey::from_str_const("HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe"),
+            Pubkey::from_str_const("DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh"),
+            Pubkey::from_str_const("ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49"),
+            Pubkey::from_str_const("Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY"),
         ]
-        .iter()
-        .map(|s| Pubkey::from_str(s).expect("valid tip account"))
-        .collect()
     }
 }
 
@@ -528,6 +560,10 @@ pub struct RuntimeConfig {
     pub pipeline_capacity: usize,
     pub poll_ms: u64,
     pub max_feed_events_per_tick: usize,
+    /// Minimum gRPC account events attempted each tick before WS drain (ADR 0004 §3).
+    pub grpc_event_reserve_min: usize,
+    /// Basis points of `max_feed_events_per_tick` reserved for gRPC (e.g. 3_000 = 30%).
+    pub grpc_event_reserve_bps: u32,
     pub landing_poll_interval_ms: u64,
     pub max_landing_polls_per_tick: usize,
     pub startup_probe_timeout_ms: u64,
@@ -538,6 +574,8 @@ pub struct RuntimeConfig {
     pub metrics_write_timeout_ms: u64,
     pub min_bundle_tip_lamports: u64,
     pub min_blockhash_margin: u64,
+    /// When false, `sendTransaction` runs node preflight after local simulation.
+    pub skip_preflight_on_send: bool,
     pub lamports_per_signature: u64,
     pub max_lamports_per_signature: u64,
     pub kill_switch_file: Option<String>,
@@ -553,6 +591,8 @@ impl Default for RuntimeConfig {
             pipeline_capacity: 16_384,
             poll_ms: 1_000,
             max_feed_events_per_tick: 256,
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
             landing_poll_interval_ms: 1_000,
             max_landing_polls_per_tick: 4,
             startup_probe_timeout_ms: 5_000,
@@ -563,6 +603,7 @@ impl Default for RuntimeConfig {
             metrics_write_timeout_ms: 2_000,
             min_bundle_tip_lamports: 1_000,
             min_blockhash_margin: 2,
+            skip_preflight_on_send: false,
             lamports_per_signature: 5_000,
             max_lamports_per_signature: 10_000,
             kill_switch_file: None,
@@ -990,6 +1031,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.app_mode, AppMode::Production);
         assert!(cfg.enable_live_submit);
+        assert_eq!(cfg.signer_backend, SignerBackend::Disabled);
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
         assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
@@ -1740,7 +1782,8 @@ mod tests {
             dry_run_does_not_block_live.expect("LIVE overrides DRY_RUN");
         assert_eq!(dry_run_does_not_block_live.app_mode, AppMode::Production);
         assert!(dry_run_does_not_block_live.enable_live_submit);
-        let dry_run_alone = dry_run_alone.expect("DRY_RUN=true does not disable the live default");
+        let dry_run_alone =
+            dry_run_alone.expect("DRY_RUN=true does not downgrade the production default");
         assert_eq!(dry_run_alone.app_mode, AppMode::Production);
         assert!(dry_run_alone.enable_live_submit);
         let explicit = explicit.expect("explicit APP_MODE and ENABLE_LIVE_SUBMIT");
@@ -1749,7 +1792,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_profile_does_not_disable_submit_or_signer() {
+    fn shadow_profile_keeps_signer_without_live_submit() {
         let _env_guard = env_test_lock();
         let keys = [
             "APP_MODE",
@@ -1785,7 +1828,7 @@ mod tests {
         }
         let cfg = result.expect("shadow profile");
         assert_eq!(cfg.app_mode, AppMode::Shadow);
-        assert!(cfg.enable_live_submit);
+        assert!(!cfg.enable_live_submit);
         assert_eq!(cfg.signer_backend, SignerBackend::EnvKeypair);
     }
 }

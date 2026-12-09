@@ -77,6 +77,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "JITO_DONT_FRONT_ACCOUNT",
     "MIN_BUNDLE_TIP_LAMPORTS",
     "MIN_BLOCKHASH_MARGIN",
+    "SKIP_PREFLIGHT_ON_SEND",
     "LAMPORTS_PER_SIGNATURE",
     "MAX_LAMPORTS_PER_SIGNATURE",
     "MAX_DAILY_LOSS_LAMPORTS",
@@ -130,6 +131,8 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "PIPELINE_CAPACITY",
     "POLL_MS",
     "MAX_FEED_EVENTS_PER_TICK",
+    "FEED_GRPC_EVENT_RESERVE_MIN",
+    "FEED_GRPC_EVENT_RESERVE_BPS",
     "LANDING_POLL_INTERVAL_MS",
     "MAX_LANDING_POLLS_PER_TICK",
     "STARTUP_PROBE_TIMEOUT_MS",
@@ -204,7 +207,10 @@ pub(crate) fn apply_profile(cfg: &mut Config, profile: ConfigProfile) {
     match profile {
         ConfigProfile::Shadow => {
             cfg.app_mode = AppMode::Shadow;
+            cfg.enable_live_submit = false;
             cfg.origins.insert("app_mode", ConfigOrigin::Profile);
+            cfg.origins
+                .insert("enable_live_submit", ConfigOrigin::Profile);
         }
         ConfigProfile::Canary => {
             cfg.app_mode = AppMode::Canary;
@@ -381,6 +387,7 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
             "ALCHEMY_SOLANA_RPC_1",
             "HELIUS_RPC_URL",
             "HELIUS_RPC_URL_1",
+            "SOLAMI_RPC_URL",
             "SOLAMI_RPC_2",
             "SHYFT_RPC_URL",
             "NODIT_SOLANA_RPC_URL",
@@ -414,6 +421,7 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
             }
         }
         for key in [
+            "SOLAMI_RPC_URL",
             "SOLAMI_RPC_2",
             "ALCHEMY_SOLANA_RPC_1",
             "HELIUS_RPC_URL_1",
@@ -434,7 +442,10 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
             "WS_URL",
             "SOLANA_WS_PRIMARY",
             "HELIUS_WS_URL",
+            "HELIUS_WSS_URL",
             "HELIUS_WS_URL_1",
+            "SOLAMI_WS_URL",
+            "SOLANA_WS_1_URL",
             "SOLANA_MAINNET_PUBLIC_WS",
             "SOLANA_PUBLICNODE_WS",
             "ALCHEMY_WS_URL",
@@ -474,8 +485,13 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
         }
         for key in [
             "HELIUS_WS_URL",
+            "HELIUS_WSS_URL",
             "HELIUS_WS_URL_1",
             "HELIUS_WS_URL_2",
+            "SOLAMI_WS_URL",
+            "SOLANA_WS_1_URL",
+            "SOLANA_WS_2_URL",
+            "SOLANA_WS_3_URL",
             "SOLANA_MAINNET_PUBLIC_WS",
             "SOLANA_PUBLICNODE_WS",
             "ALCHEMY_WS_URL",
@@ -1042,6 +1058,16 @@ fn apply_runtime_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.origins
             .insert("runtime.max_feed_events_per_tick", ConfigOrigin::Env);
     }
+    if let Some(v) = env_usize("FEED_GRPC_EVENT_RESERVE_MIN", "FEED_GRPC_EVENT_RESERVE_MIN")? {
+        cfg.runtime.grpc_event_reserve_min = v;
+        cfg.origins
+            .insert("runtime.grpc_event_reserve_min", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u32("FEED_GRPC_EVENT_RESERVE_BPS", "FEED_GRPC_EVENT_RESERVE_BPS")? {
+        cfg.runtime.grpc_event_reserve_bps = v;
+        cfg.origins
+            .insert("runtime.grpc_event_reserve_bps", ConfigOrigin::Env);
+    }
     if let Some(v) = env_u64("LANDING_POLL_INTERVAL_MS", "LANDING_POLL_INTERVAL_MS")? {
         cfg.runtime.landing_poll_interval_ms = v;
         cfg.origins
@@ -1096,6 +1122,11 @@ fn apply_runtime_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.runtime.min_blockhash_margin = v;
         cfg.origins
             .insert("runtime.min_blockhash_margin", ConfigOrigin::Env);
+    }
+    if let Some(enabled) = env_bool("SKIP_PREFLIGHT_ON_SEND", "SKIP_PREFLIGHT_ON_SEND")? {
+        cfg.runtime.skip_preflight_on_send = enabled;
+        cfg.origins
+            .insert("runtime.skip_preflight_on_send", ConfigOrigin::Env);
     }
     if let Some(v) = env_u64("LAMPORTS_PER_SIGNATURE", "LAMPORTS_PER_SIGNATURE")? {
         cfg.runtime.lamports_per_signature = v;

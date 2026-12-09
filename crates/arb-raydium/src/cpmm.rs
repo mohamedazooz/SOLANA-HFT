@@ -16,7 +16,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    AdapterRejection, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
+    ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -462,7 +463,15 @@ impl RaydiumCpmmAdapter {
             ))
             .into());
         }
-        view.require(&state.observation_key)?;
+        // The observation account must be owned by this program; existence
+        // alone would accept an unrelated account at the declared key.
+        let observation = view.require(&state.observation_key)?;
+        if observation.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: observation.owner.to_string(),
+            }));
+        }
 
         let (net_0, net_1) = self.net_vault_amounts(&state, (vault_0_amount, vault_1_amount))?;
         let (in_net, out_net) = if swap_for_y.0 {
@@ -518,6 +527,29 @@ impl DexAdapter for RaydiumCpmmAdapter {
         Ok(TokenPair {
             x: state.token_0_mint,
             y: state.token_1_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let state = self.pool(pool, view)?;
+        let program = if state.token_0_mint == *mint {
+            state.token_0_program
+        } else if state.token_1_mint == *mint {
+            state.token_1_program
+        } else {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_0 or token_1"
+            )));
+        };
+        let (_bytes, base) = self.mint_bytes(mint, &program, view)?;
+        Ok(MintIdentity {
+            token_program: program,
+            decimals: base.decimals,
         })
     }
 

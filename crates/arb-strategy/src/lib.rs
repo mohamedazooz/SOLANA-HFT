@@ -218,6 +218,26 @@ pub fn convert_costs_conservative(
     }
 }
 
+/// Two pools that trade the same mint must record the same token program and
+/// the same decimals. A missing identity is a rejection, not a skip.
+pub(crate) fn require_same_mint_identity(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    mint: &Pubkey,
+    left_pool: &Pubkey,
+    right_pool: &Pubkey,
+) -> ArbResult<()> {
+    let left = dex.mint_identity(left_pool, view, mint)?;
+    let right = dex.mint_identity(right_pool, view, mint)?;
+    if left != right {
+        return Err(ArbError::Routing(format!(
+            "mint {mint} identity mismatch: pool {left_pool} program {} decimals {} vs pool {right_pool} program {} decimals {}",
+            left.token_program, left.decimals, right.token_program, right.decimals
+        )));
+    }
+    Ok(())
+}
+
 /// Evaluate the full loop at `loan_amount` on a coherent view.
 /// `costs` are the external per-transaction costs (network + priority + tip)
 /// the executor intends to pay; each component is recorded in the plan's fee
@@ -258,6 +278,20 @@ pub fn evaluate_loop(
             "leg A output equals the loan mint; loop is degenerate".into(),
         ));
     }
+    require_same_mint_identity(
+        dex,
+        view,
+        &loop_def.loan_mint,
+        &loop_def.pool_a,
+        &loop_def.pool_b,
+    )?;
+    require_same_mint_identity(
+        dex,
+        view,
+        &dir_a.output_mint,
+        &loop_def.pool_a,
+        &loop_def.pool_b,
+    )?;
 
     let leg_a = dex.quote_exact_in(&loop_def.pool_a, view, loan_amount, dir_a.swap_for_y)?;
     if leg_a.amount_out == 0 {
@@ -515,5 +549,135 @@ mod external_cost_repricing_tests {
         assert!(result.is_err());
         assert_eq!(plan.cost_lamports, original_cost);
         assert_eq!(plan.net_profit_raw, original_net);
+    }
+}
+
+#[cfg(test)]
+mod mint_identity_tests {
+    use super::require_same_mint_identity;
+    use arb_errors::ArbResult;
+    use arb_protocol_interface::{DexAdapter, DiscoveredKeys, MintIdentity, ProtocolQuote};
+    use arb_types::{ClockContext, Slot, SnapshotView};
+    use solana_instruction::Instruction;
+    use solana_pubkey::Pubkey;
+    use std::collections::HashMap;
+
+    struct IdentityDex {
+        left: MintIdentity,
+        right: MintIdentity,
+        left_pool: Pubkey,
+    }
+
+    impl DexAdapter for IdentityDex {
+        fn program_id(&self) -> Pubkey {
+            Pubkey::default()
+        }
+        fn pool_mints(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<arb_types::TokenPair> {
+            Err(arb_errors::ArbError::Protocol("unused".into()))
+        }
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            _bootstrap: &SnapshotView,
+            _swap_for_y: arb_types::SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            Err(arb_errors::ArbError::Protocol("unused".into()))
+        }
+        fn quote_exact_in(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _amount_in: u64,
+            _swap_for_y: arb_types::SwapForY,
+        ) -> ArbResult<ProtocolQuote> {
+            Err(arb_errors::ArbError::Protocol("unused".into()))
+        }
+        fn build_swap_instruction(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _user_token_in: &Pubkey,
+            _user_token_out: &Pubkey,
+        ) -> ArbResult<Instruction> {
+            Err(arb_errors::ArbError::Protocol("unused".into()))
+        }
+        fn mint_identity(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            _mint: &Pubkey,
+        ) -> ArbResult<MintIdentity> {
+            Ok(if *pool == self.left_pool {
+                self.left
+            } else {
+                self.right
+            })
+        }
+    }
+
+    fn view() -> SnapshotView {
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn matching_mint_program_and_decimals_pass() {
+        let left_pool = Pubkey::new_unique();
+        let identity = MintIdentity {
+            token_program: Pubkey::new_unique(),
+            decimals: 6,
+        };
+        let dex = IdentityDex {
+            left: identity,
+            right: identity,
+            left_pool,
+        };
+        require_same_mint_identity(
+            &dex,
+            &view(),
+            &Pubkey::new_unique(),
+            &left_pool,
+            &Pubkey::new_unique(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn different_decimals_or_token_program_reject_the_route() {
+        let left_pool = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let dex = IdentityDex {
+            left: MintIdentity {
+                token_program: program,
+                decimals: 9,
+            },
+            right: MintIdentity {
+                token_program: program,
+                decimals: 6,
+            },
+            left_pool,
+        };
+        let err = require_same_mint_identity(
+            &dex,
+            &view(),
+            &Pubkey::new_unique(),
+            &left_pool,
+            &Pubkey::new_unique(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("identity mismatch"), "{err}");
     }
 }

@@ -108,12 +108,20 @@ fn oracle_bytes() -> Vec<u8> {
     data
 }
 
-fn classic_token_account_bytes(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
+fn classic_token_account_bytes(authority: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
     let mut data = vec![0u8; 165];
     data[0..32].copy_from_slice(&mint.to_bytes());
-    data[32..64].copy_from_slice(&owner.to_bytes());
+    data[32..64].copy_from_slice(&authority.to_bytes());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
     data
+}
+
+/// Give a synthetic pair the canonical oracle/reserve PDAs the adapter now
+/// validates (`commons/src/pda.rs` seeds). The mints must already be set.
+fn set_canonical_pair_pdas(lb_pair: &mut LbPair, pool: &Pubkey) {
+    lb_pair.reserve_x = commons::derive_reserve_pda(lb_pair.token_x_mint, *pool).0;
+    lb_pair.reserve_y = commons::derive_reserve_pda(lb_pair.token_y_mint, *pool).0;
+    lb_pair.oracle = commons::derive_oracle_pda(*pool).0;
 }
 
 struct Fixture {
@@ -142,9 +150,7 @@ fn build_fixture_with_bin_price(with_transfer_hook: bool, bin_price: u128) -> Fi
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
 
@@ -173,12 +179,12 @@ fn build_fixture_with_bin_price(with_transfer_hook: bool, bin_price: u128) -> Fi
         snap(
             &lb_pair.reserve_x,
             &SPL_TOKEN_ID,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, 10_000_000_000),
+            classic_token_account_bytes(&pool, &mint_x, 10_000_000_000),
         ),
         snap(
             &lb_pair.reserve_y,
             &SPL_TOKEN_ID,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, 10_000_000_000),
+            classic_token_account_bytes(&pool, &mint_y, 10_000_000_000),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
         snap(
@@ -656,9 +662,7 @@ fn custom_fixture(
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
     for (index, bins) in arrays {
         let array_index = *index;
@@ -692,12 +696,12 @@ fn custom_fixture(
         snap(
             &lb_pair.reserve_x,
             &spl_token::ID,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_x, u64::MAX / 4),
         ),
         snap(
             &lb_pair.reserve_y,
             &spl_token::ID,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_y, u64::MAX / 4),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
     ];
@@ -1042,9 +1046,7 @@ fn token_2022_transfer_fees_on_the_y_side_apply_to_input_and_output() {
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
     // Y side is Token-2022.
@@ -1067,12 +1069,12 @@ fn token_2022_transfer_fees_on_the_y_side_apply_to_input_and_output() {
         snap(
             &lb_pair.reserve_x,
             &spl_token::ID,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_x, u64::MAX / 4),
         ),
         snap(
             &lb_pair.reserve_y,
             &token_2022_id,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_y, u64::MAX / 4),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
         snap(
@@ -1127,9 +1129,7 @@ fn token_2022_transfer_fees_are_applied_on_both_legs() {
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
     // X side is Token-2022.
@@ -1152,12 +1152,12 @@ fn token_2022_transfer_fees_are_applied_on_both_legs() {
         snap(
             &lb_pair.reserve_x,
             &token_2022_id,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_x, u64::MAX / 4),
         ),
         snap(
             &lb_pair.reserve_y,
             &spl_token::ID,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_y, u64::MAX / 4),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
         snap(
@@ -1451,6 +1451,57 @@ fn anchor_discriminators_are_enforced_on_lb_pair_bin_array_bitmap_and_oracle() {
 }
 
 #[test]
+fn unknown_collect_fee_mode_is_rejected_instead_of_priced_as_input_fee() {
+    let f = build_fixture(false);
+    let mut lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+
+    // `commons` at the pinned rev treats an unconvertible mode byte as
+    // "fee on input" (`extensions/lb_pair.rs::fee_on_input`), so the adapter
+    // must refuse to quote before that fallback is reached.
+    lb_pair.parameters.collect_fee_mode = 2;
+    let mut data = LB_PAIR_DISC.to_vec();
+    data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let err = f
+        .adapter
+        .decode_lb_pair(&snap(&f.pool, &f.adapter.program_id(), data))
+        .unwrap_err();
+    assert!(err.to_string().contains("collect_fee_mode"), "{err}");
+}
+
+#[test]
+fn pair_oracle_and_reserve_pdas_are_validated_at_decode() {
+    let f = build_fixture(false);
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .expect("canonical fixture pair decodes");
+
+    let mut bad_oracle = lb_pair;
+    bad_oracle.oracle = Pubkey::new_unique();
+    let mut data = LB_PAIR_DISC.to_vec();
+    data.extend_from_slice(bytemuck::bytes_of(&bad_oracle));
+    let err = f
+        .adapter
+        .decode_lb_pair(&snap(&f.pool, &f.adapter.program_id(), data))
+        .unwrap_err();
+    assert!(err.to_string().contains("oracle"), "{err}");
+
+    let mut bad_reserve = lb_pair;
+    bad_reserve.reserve_x = Pubkey::new_unique();
+    let mut data = LB_PAIR_DISC.to_vec();
+    data.extend_from_slice(bytemuck::bytes_of(&bad_reserve));
+    let err = f
+        .adapter
+        .decode_lb_pair(&snap(&f.pool, &f.adapter.program_id(), data))
+        .unwrap_err();
+    assert!(err.to_string().contains("reserve_x"), "{err}");
+}
+
+#[test]
 fn reserve_account_owner_and_mint_are_validated() {
     let f = build_fixture(false);
     let lb_pair = f
@@ -1461,7 +1512,7 @@ fn reserve_account_owner_and_mint_are_validated() {
     let bad_reserve = snap(
         &lb_pair.reserve_x,
         &SPL_TOKEN_ID,
-        classic_token_account_bytes(&lb_pair.reserve_x, &wrong_mint, 10_000_000_000),
+        classic_token_account_bytes(&f.pool, &wrong_mint, 10_000_000_000),
     );
     let bad_view = view_with_replacement(&f, bad_reserve);
     let err = f
@@ -1469,6 +1520,27 @@ fn reserve_account_owner_and_mint_are_validated() {
         .quote_exact_in(&f.pool, &bad_view, 1_000, SwapForY::X_TO_Y)
         .unwrap_err();
     assert!(err.to_string().contains("mint mismatch"), "{err}");
+}
+
+#[test]
+fn reserve_account_authority_must_be_the_pool() {
+    let f = build_fixture(false);
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+    let wrong_authority = Pubkey::new_unique();
+    let bad_reserve = snap(
+        &lb_pair.reserve_x,
+        &SPL_TOKEN_ID,
+        classic_token_account_bytes(&wrong_authority, &lb_pair.token_x_mint, 10_000_000_000),
+    );
+    let bad_view = view_with_replacement(&f, bad_reserve);
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &bad_view, 1_000, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("authority mismatch"), "{err}");
 }
 
 #[test]
@@ -1528,9 +1600,7 @@ fn token_2022_swap2_instruction_builds_with_memo_program() {
     lb_pair.bin_step = 10;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
     lb_pair.token_mint_x_program_flag = 1;
@@ -1553,12 +1623,12 @@ fn token_2022_swap2_instruction_builds_with_memo_program() {
         snap(
             &lb_pair.reserve_x,
             &spl_token_2022::ID,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_x, u64::MAX / 4),
         ),
         snap(
             &lb_pair.reserve_y,
             &spl_token::ID,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, u64::MAX / 4),
+            classic_token_account_bytes(&pool, &mint_y, u64::MAX / 4),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
         snap(
@@ -1601,9 +1671,7 @@ fn discovery_requests_missing_bitmap_extension_when_active_id_overflows_base_bit
     lb_pair.bin_step = 10;
     lb_pair.token_x_mint = mint_x;
     lb_pair.token_y_mint = mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
     lb_pair.base_key = Pubkey::new_unique();
 
     let mut lb_data = LB_PAIR_DISC.to_vec();
@@ -1624,12 +1692,12 @@ fn discovery_requests_missing_bitmap_extension_when_active_id_overflows_base_bit
         snap(
             &lb_pair.reserve_x,
             &SPL_TOKEN_ID,
-            classic_token_account_bytes(&lb_pair.reserve_x, &mint_x, 1_000_000),
+            classic_token_account_bytes(&pool, &mint_x, 1_000_000),
         ),
         snap(
             &lb_pair.reserve_y,
             &SPL_TOKEN_ID,
-            classic_token_account_bytes(&lb_pair.reserve_y, &mint_y, 1_000_000),
+            classic_token_account_bytes(&pool, &mint_y, 1_000_000),
         ),
         snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
     ]);
@@ -1799,4 +1867,81 @@ fn golden_quote_matches_pinned_commons_without_host_or_composition_deduction() {
         f.adapter.program_id(),
         "host_fee_in is the official no-host sentinel, not a token skim"
     );
+}
+
+#[test]
+fn disabled_pair_is_rejected_before_the_bin_walk() {
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 1_000, 1_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.status = 1;
+        },
+        None,
+        None,
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 100, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+}
+
+#[test]
+fn permission_pair_before_activation_is_rejected() {
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 1_000, 1_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.pair_type = 1;
+            lb_pair.activation_type = 0;
+            lb_pair.activation_point = 1_000;
+        },
+        None,
+        None,
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 100, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("activation point"), "{err}");
+}
+
+#[test]
+fn clock_behind_last_update_timestamp_is_rejected() {
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 1_000, 1_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.v_parameters.last_update_timestamp = 1_700_000_001;
+        },
+        None,
+        None,
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 100, SwapForY::X_TO_Y)
+        .unwrap_err();
+    assert!(err.to_string().contains("last_update_timestamp"), "{err}");
+}
+
+#[test]
+fn depth_hint_shrinks_absorbable_input_by_the_current_total_fee() {
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 0, 1_000_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.parameters.base_factor = 1_000;
+            lb_pair.parameters.base_fee_power_factor = 0;
+        },
+        None,
+        None,
+    );
+    let depth = f
+        .adapter
+        .depth_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("fee-aware depth");
+    // base fee = 1_000 * bin_step 10 * 10 = 100_000 / 1e9.
+    // fee-free ceiling is the 1_000_000 Y inventory at price 1.
+    assert_eq!(depth.absorbable_input, 999_900);
 }

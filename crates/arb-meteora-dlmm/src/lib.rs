@@ -15,7 +15,8 @@
 use anchor_lang::{Discriminator, InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
+    PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
@@ -23,7 +24,7 @@ use arb_types::{
 use commons::dlmm::accounts::{BinArray, BinArrayBitmapExtension, LbPair};
 use commons::dlmm::client::accounts::{Swap as SwapAccounts, Swap2 as Swap2Accounts};
 use commons::dlmm::client::args::{Swap, Swap2};
-use commons::dlmm::types::RemainingAccountsInfo;
+use commons::dlmm::types::{ActivationType, PairStatus, PairType, RemainingAccountsInfo};
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
     calculate_transfer_fee_excluded_amount, calculate_transfer_fee_included_amount,
@@ -46,6 +47,104 @@ const ORACLE_DISCRIMINATOR: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
 /// SPL Memo program (v2), required as a named account by `swap2`.
 const SPL_MEMO_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+
+/// Reject a pair the pinned `commons` quote would refuse: disabled status,
+/// a permission pool that has not reached `activation_point`, or a clock
+/// behind `last_update_timestamp`. The bin walk stays in `quote_exact_in`.
+fn validate_quote_preconditions(
+    pool: &Pubkey,
+    lb_pair: &LbPair,
+    clock: &ClockContext,
+) -> ArbResult<()> {
+    let status = lb_pair
+        .status()
+        .map_err(|err| protocol_err("dlmm pair status", err))?;
+    if status != PairStatus::Enabled {
+        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+            "pool {pool}: pair is disabled"
+        ))));
+    }
+    let pair_type = lb_pair
+        .pair_type()
+        .map_err(|err| protocol_err("dlmm pair type", err))?;
+    if pair_type == PairType::Permission || pair_type == PairType::CustomizablePermissionless {
+        let activation_type = lb_pair
+            .activation_type()
+            .map_err(|err| protocol_err("dlmm activation type", err))?;
+        let current_point = match activation_type {
+            ActivationType::Slot => clock.slot.0,
+            ActivationType::Timestamp => clock.unix_timestamp as u64,
+        };
+        if current_point < lb_pair.activation_point {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool}: activation point {} not reached (current {current_point})",
+                lb_pair.activation_point
+            ))));
+        }
+    }
+    let last_update = lb_pair.v_parameters.last_update_timestamp;
+    // `i64::checked_sub` returns `Some(negative)` when the clock is merely
+    // behind; it is `None` only on overflow. A negative elapsed is the
+    // condition `update_references` must not price.
+    if clock.unix_timestamp < last_update {
+        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+            "pool {pool}: clock unix_timestamp {} is behind last_update_timestamp {}",
+            clock.unix_timestamp, lb_pair.v_parameters.last_update_timestamp
+        ))));
+    }
+    Ok(())
+}
+
+/// Reject pools whose `collect_fee_mode` byte is not a known `commons` value.
+///
+/// The pinned `commons` `fee_on_input` falls back to charging the input token
+/// when the mode byte does not convert, so an unsupported mode would be priced
+/// with assumed fee semantics instead of failing. AGENTS rule 10 requires a
+/// reject here (`docs/knowledge/protocols/meteora-dlmm/03-swap-algorithm.md`).
+fn validate_collect_fee_mode(pool: &Pubkey, raw: u8) -> ArbResult<()> {
+    commons::CollectFeeMode::try_from(raw).map_err(|_| {
+        ArbError::Risk(RiskRejection::PoolState(format!(
+            "pool {pool}: unsupported collect_fee_mode {raw}; refusing to assume fee semantics"
+        )))
+    })?;
+    Ok(())
+}
+
+/// Reject a decoded pair whose oracle/reserve fields are not the PDAs the DLMM
+/// program derives for its mints (`commons/src/pda.rs` seeds, see
+/// `docs/knowledge/protocols/meteora-dlmm/01-accounts-and-pdas.md`).
+///
+/// Derivation uses `program_id` instead of the hard-coded mainnet constant so
+/// devnet/localhost adapter ids validate the same relationship. A mismatch
+/// means the decoded account does not belong to the claimed pool and is never
+/// quoted.
+fn validate_pair_pdas(program_id: &Pubkey, pool: &Pubkey, lb_pair: &LbPair) -> ArbResult<()> {
+    let (expected_oracle, _) =
+        Pubkey::find_program_address(&[commons::ORACLE, pool.as_ref()], program_id);
+    if lb_pair.oracle != expected_oracle {
+        return Err(ArbError::Protocol(format!(
+            "pool {pool}: oracle {} is not the derived oracle PDA {expected_oracle}",
+            lb_pair.oracle
+        )));
+    }
+    let (expected_reserve_x, _) =
+        Pubkey::find_program_address(&[pool.as_ref(), lb_pair.token_x_mint.as_ref()], program_id);
+    if lb_pair.reserve_x != expected_reserve_x {
+        return Err(ArbError::Protocol(format!(
+            "pool {pool}: reserve_x {} is not the derived reserve PDA {expected_reserve_x}",
+            lb_pair.reserve_x
+        )));
+    }
+    let (expected_reserve_y, _) =
+        Pubkey::find_program_address(&[pool.as_ref(), lb_pair.token_y_mint.as_ref()], program_id);
+    if lb_pair.reserve_y != expected_reserve_y {
+        return Err(ArbError::Protocol(format!(
+            "pool {pool}: reserve_y {} is not the derived reserve PDA {expected_reserve_y}",
+            lb_pair.reserve_y
+        )));
+    }
+    Ok(())
+}
 
 fn check_discriminator(data: &[u8], expected: &[u8]) -> ArbResult<()> {
     if data.len() < 8 {
@@ -158,8 +257,11 @@ impl MeteoraDlmmAdapter {
             .into());
         }
         check_discriminator(&snap.data, LbPair::DISCRIMINATOR)?;
-        pod_read_unaligned_skip_disc::<LbPair>(&snap.data)
-            .map_err(|e| protocol_err("lb_pair decode", e))
+        let lb_pair = pod_read_unaligned_skip_disc::<LbPair>(&snap.data)
+            .map_err(|e| protocol_err("lb_pair decode", e))?;
+        validate_collect_fee_mode(&snap.pubkey, lb_pair.parameters.collect_fee_mode)?;
+        validate_pair_pdas(&self.program_id, &snap.pubkey, &lb_pair)?;
+        Ok(lb_pair)
     }
 
     /// Decode and validate a raw `BinArray` account snapshot.
@@ -197,6 +299,7 @@ impl MeteoraDlmmAdapter {
         &self,
         snap: &AccountSnapshot,
         expected_token_program: &Pubkey,
+        expected_authority: &Pubkey,
         expected_mint: &Pubkey,
         label: &'static str,
     ) -> ArbResult<()> {
@@ -227,6 +330,19 @@ impl MeteoraDlmmAdapter {
                 snap.pubkey, expected_mint
             )));
         }
+        let authority_bytes: [u8; 32] = snap.data[32..64].try_into().map_err(|_| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: label,
+                reason: "missing authority bytes".into(),
+            })
+        })?;
+        let authority = Pubkey::new_from_array(authority_bytes);
+        if authority != *expected_authority {
+            return Err(ArbError::Protocol(format!(
+                "{label} {} authority mismatch: expected pool {expected_authority}, got {authority}",
+                snap.pubkey
+            )));
+        }
         if snap.data[108] == AccountState::Frozen as u8 {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "{label} {} token account is frozen",
@@ -236,7 +352,13 @@ impl MeteoraDlmmAdapter {
         Ok(())
     }
 
-    fn validate_oracle_account(&self, snap: &AccountSnapshot) -> ArbResult<()> {
+    fn validate_oracle_account(&self, snap: &AccountSnapshot, expected: &Pubkey) -> ArbResult<()> {
+        if snap.pubkey != *expected {
+            return Err(ArbError::Protocol(format!(
+                "oracle pubkey {} does not match lb_pair.oracle {expected}",
+                snap.pubkey
+            )));
+        }
         if snap.owner != self.program_id {
             return Err(DecodeError::Owner {
                 expected: self.program_id.to_string(),
@@ -511,16 +633,18 @@ impl MeteoraDlmmAdapter {
         self.validate_reserve_account(
             view.require(&lb_pair.reserve_x)?,
             &token_programs[0],
+            pool,
             &lb_pair.token_x_mint,
             "reserve_x",
         )?;
         self.validate_reserve_account(
             view.require(&lb_pair.reserve_y)?,
             &token_programs[1],
+            pool,
             &lb_pair.token_y_mint,
             "reserve_y",
         )?;
-        self.validate_oracle_account(view.require(&lb_pair.oracle)?)?;
+        self.validate_oracle_account(view.require(&lb_pair.oracle)?, &lb_pair.oracle)?;
 
         Ok(QuoteState {
             lb_pair,
@@ -573,9 +697,10 @@ impl MeteoraDlmmAdapter {
     /// quote's `Bin::get_amount_in` consumes it, so the sum has quote
     /// parity up to per-bin ceiling rounding).
     ///
-    /// The marginal rate is the exact output-per-input rate of the first
-    /// non-empty bin; it ignores swap and transfer fees, so it upper-bounds
-    /// the realized rate and is only used as a sizing hint, never a quote.
+    /// The marginal rate is the first non-empty bin's output-per-input rate
+    /// after the current total fee. It is a sizing hint, never a quote.
+    /// `quote_exact_in` remains the admission number. Token-2022 transfer
+    /// fees stay outside this hint.
     fn bin_ladder_depth(
         &self,
         pool: &Pubkey,
@@ -583,7 +708,8 @@ impl MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<PoolDepth> {
         let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
-        let boundaries = self.bin_ladder_boundaries_from_state(&state, swap_for_y)?;
+        let boundaries =
+            self.bin_ladder_boundaries_from_state(&state, swap_for_y, view.clock.unix_timestamp)?;
         let first = boundaries.first()?;
         let last = boundaries.last()?;
         Some(PoolDepth {
@@ -604,7 +730,132 @@ impl MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<Vec<DepthBoundary>> {
         let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
-        self.bin_ladder_boundaries_from_state(&state, swap_for_y)
+        self.bin_ladder_boundaries_from_state(&state, swap_for_y, view.clock.unix_timestamp)
+    }
+
+    /// Bin-array pubkeys the swap walk would touch for `amount_in`, derived from
+    /// the same ladder traversal used for sizing hints (subset of prefetch).
+    fn traversed_bin_array_keys_for_input(
+        state: &QuoteState,
+        swap_for_y: SwapForY,
+        amount_in: u64,
+        unix_timestamp: i64,
+    ) -> Vec<Pubkey> {
+        let target = u128::from(amount_in);
+        if target == 0 {
+            return Vec::new();
+        }
+        let Some(total_fee_rate) = current_total_fee_rate(&state.lb_pair, unix_timestamp) else {
+            return state.bin_array_keys.clone();
+        };
+        let active_id = state.lb_pair.active_id;
+        let bin_step = state.lb_pair.bin_step;
+        let active_array_idx = match BinArray::bin_id_to_bin_array_index(active_id) {
+            Ok(v) => i64::from(v),
+            Err(_) => return state.bin_array_keys.clone(),
+        };
+        let mut ordered: Vec<&BinArray> = state
+            .bin_arrays
+            .values()
+            .filter(|arr| {
+                if swap_for_y.0 {
+                    arr.index <= active_array_idx
+                } else {
+                    arr.index >= active_array_idx
+                }
+            })
+            .collect();
+        if swap_for_y.0 {
+            ordered.sort_unstable_by_key(|a| std::cmp::Reverse(a.index));
+        } else {
+            ordered.sort_unstable_by_key(|a| a.index);
+        }
+        let bins_per_array = match i32::try_from(MAX_BIN_PER_ARRAY) {
+            Ok(v) => v,
+            Err(_) => return state.bin_array_keys.clone(),
+        };
+        let mut cumulative = 0u128;
+        let mut traversed = Vec::new();
+        for bin_array in ordered {
+            let key = match state
+                .bin_array_keys
+                .iter()
+                .find(|key| state.bin_arrays.get(key).map(|a| a.index) == Some(bin_array.index))
+            {
+                Some(key) => *key,
+                None => continue,
+            };
+            if !traversed.contains(&key) {
+                traversed.push(key);
+            }
+            let arr_idx_i32 = match i32::try_from(bin_array.index) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let lower_bin = match arr_idx_i32.checked_mul(bins_per_array) {
+                Some(v) => v,
+                None => break,
+            };
+            let upper_bin = match lower_bin.checked_add(bins_per_array - 1) {
+                Some(v) => v,
+                None => break,
+            };
+            let (mut bin_id, end_bin, step) = if swap_for_y.0 {
+                let start = if bin_array.index == active_array_idx {
+                    active_id.min(upper_bin)
+                } else {
+                    upper_bin
+                };
+                (start, lower_bin, -1i32)
+            } else {
+                let start = if bin_array.index == active_array_idx {
+                    active_id.max(lower_bin)
+                } else {
+                    lower_bin
+                };
+                (start, upper_bin, 1i32)
+            };
+            loop {
+                let Ok(bin) = bin_array.get_bin(bin_id) else {
+                    break;
+                };
+                let price = if bin.price == 0 {
+                    match get_price_from_id(bin_id, bin_step) {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                } else {
+                    bin.price
+                };
+                let out_amount = if swap_for_y.0 {
+                    bin.amount_y
+                } else {
+                    bin.amount_x
+                };
+                if out_amount > 0 && price > 0 {
+                    if let Some((_, input_for_bin)) =
+                        bin_rate_and_input(swap_for_y.0, out_amount, price, total_fee_rate)
+                    {
+                        cumulative = cumulative.saturating_add(input_for_bin);
+                    }
+                }
+                if cumulative >= target {
+                    return traversed;
+                }
+                if bin_id == end_bin {
+                    break;
+                }
+                bin_id = match bin_id.checked_add(step) {
+                    Some(v) => v,
+                    None => break,
+                };
+            }
+        }
+        if traversed.is_empty() {
+            state.bin_array_keys.clone()
+        } else {
+            traversed
+        }
     }
 
     /// Shared traversal for depth summaries and BAMOS boundary candidates.
@@ -614,7 +865,9 @@ impl MeteoraDlmmAdapter {
         &self,
         state: &QuoteState,
         swap_for_y: SwapForY,
+        unix_timestamp: i64,
     ) -> Option<Vec<DepthBoundary>> {
+        let total_fee_rate = current_total_fee_rate(&state.lb_pair, unix_timestamp)?;
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let active_array_idx = i64::from(BinArray::bin_id_to_bin_array_index(active_id).ok()?);
@@ -676,7 +929,7 @@ impl MeteoraDlmmAdapter {
                 };
                 if out_amount > 0 && price > 0 {
                     let (marginal_rate, input_for_bin) =
-                        bin_rate_and_input(swap_for_y.0, out_amount, price)?;
+                        bin_rate_and_input(swap_for_y.0, out_amount, price, total_fee_rate)?;
                     cumulative_input = cumulative_input.checked_add(input_for_bin)?;
                     boundaries.push(DepthBoundary {
                         cumulative_input,
@@ -716,29 +969,54 @@ fn non_protocol_fee(total_fee: u64, protocol_fee: u64) -> ArbResult<u64> {
     })
 }
 
+/// Current total fee after the same reference update `quote_exact_in` applies
+/// once, then the volatility update for the active bin. `None` when that
+/// update overflows or the rate is not a fraction of `FEE_PRECISION`.
+/// A clock behind `last_update_timestamp` is rejected by the quote
+/// precondition; this helper does not invent a fee for that case.
+fn current_total_fee_rate(lb_pair: &LbPair, unix_timestamp: i64) -> Option<u128> {
+    let mut pair = *lb_pair;
+    pair.update_references(unix_timestamp).ok()?;
+    pair.update_volatility_accumulator().ok()?;
+    let rate = pair.get_total_fee().ok()?;
+    let precision = u128::from(commons::FEE_PRECISION);
+    if rate >= precision {
+        None
+    } else {
+        Some(rate)
+    }
+}
+
 /// Marginal rate (raw output per raw input, exact `num / den`) and the raw
 /// input that fully consumes `out_amount` at one bin priced `price`
-/// (Q64.64 Y-raw per X-raw, matching `Bin::get_amount_in/out` semantics,
-/// with ceiling rounding so the sum is an upper bound of absorbable input).
-/// Swap and transfer fees are excluded (upper bound of the realized rate).
+/// (Q64.64 Y-raw per X-raw). The input ceiling is then shrunk by
+/// `total_fee_rate` so the hint does not treat the pre-fee amount as
+/// executable. A zero rate leaves the price ratio unchanged. Transfer fees
+/// stay outside this hint. Admission is still `quote_exact_in`.
 fn bin_rate_and_input(
     swap_for_y: bool,
     out_amount: u64,
     price: u128,
+    total_fee_rate: u128,
 ) -> Option<((u128, u128), u128)> {
     let q64_one: u128 = 1u128 << 64;
     let out = u128::from(out_amount);
-    if swap_for_y {
-        // X in -> Y out: out_y = in_x * price / 2^64, so the rate is
-        // price / 2^64 Y-raw per X-raw and in_x = out_y * 2^64 / price.
+    let (rate_num, rate_den, in_consumed) = if swap_for_y {
         let in_consumed = arb_math::mul_div_ceil(out, q64_one, price).ok()?;
-        Some(((price, q64_one), in_consumed))
+        (price, q64_one, in_consumed)
     } else {
-        // Y in -> X out: out_x = in_y * 2^64 / price, so the rate is
-        // 2^64 / price X-raw per Y-raw and in_y = out_x * price / 2^64.
         let in_consumed = arb_math::mul_div_ceil(out, price, q64_one).ok()?;
-        Some(((q64_one, price), in_consumed))
+        (q64_one, price, in_consumed)
+    };
+    if total_fee_rate == 0 {
+        return Some(((rate_num, rate_den), in_consumed));
     }
+    let precision = u128::from(commons::FEE_PRECISION);
+    let kept = precision.checked_sub(total_fee_rate)?;
+    let input = arb_math::mul_div_floor(in_consumed, kept, precision).ok()?;
+    let num = rate_num.checked_mul(kept)?;
+    let den = rate_den.checked_mul(precision)?;
+    Some(((num, den), input))
 }
 
 impl DexAdapter for MeteoraDlmmAdapter {
@@ -755,6 +1033,33 @@ impl DexAdapter for MeteoraDlmmAdapter {
         Ok(TokenPair {
             x: lb_pair.token_x_mint,
             y: lb_pair.token_y_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let lb_pair = self.decode_lb_pair(view.require(pool)?)?;
+        let programs = lb_pair
+            .get_token_programs()
+            .map_err(|err| protocol_err("token program flags", err))?;
+        let program = if lb_pair.token_x_mint == *mint {
+            programs[0]
+        } else if lb_pair.token_y_mint == *mint {
+            programs[1]
+        } else {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_x or token_y"
+            )));
+        };
+        let snap = view.require(mint)?;
+        let _validated = self.mint_account_from_snapshot(snap, &program)?;
+        Ok(MintIdentity {
+            token_program: program,
+            decimals: spl_mint_decimals(&snap.data)?,
         })
     }
 
@@ -821,7 +1126,15 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 } else {
                     optional.push(bitmap_ext_key);
                 }
-                required.extend_from_slice(&bin_array_keys);
+                // Cross-check each derived bin-array key against the
+                // bootstrap view: required iff present, else optional.
+                for key in &bin_array_keys {
+                    if bootstrap.get(key).is_some() {
+                        required.push(*key);
+                    } else {
+                        optional.push(*key);
+                    }
+                }
             }
             Err(ArbError::Risk(RiskRejection::MissingAccount(missing)))
                 if missing == bitmap_ext_key.to_string() =>
@@ -850,6 +1163,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
         let mut take_count = self.bin_array_take_count;
         let (state, bitmap_ext, required_accounts, spot_price_x64, quote) = loop {
             let state = self.load_quote_state_with_take(pool, view, swap_for_y, take_count)?;
+            validate_quote_preconditions(pool, &state.lb_pair, &view.clock)?;
             let bitmap_ext = self.optional_bitmap_extension(&state, view)?;
             let required_accounts =
                 Self::required_account_list(pool, &state, &state.bin_array_keys);
@@ -988,8 +1302,16 @@ impl DexAdapter for MeteoraDlmmAdapter {
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
+            // `commons::SwapExactInQuote` exposes amount_out, fee, and
+            // protocol_fee only. There is no ending bin on that struct, and
+            // the fee-aware depth walk is not a quote, so this stays unset.
             end_bin: None,
-            traversed_aux_accounts: state.bin_array_keys.clone(),
+            traversed_aux_accounts: Self::traversed_bin_array_keys_for_input(
+                &state,
+                swap_for_y,
+                amount_in,
+                view.clock.unix_timestamp,
+            ),
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })

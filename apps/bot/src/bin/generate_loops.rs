@@ -231,8 +231,13 @@ mod tests {
         assert_eq!(cfg.strategy.loops.len(), 1);
         assert_eq!(cfg.app_mode, arb_config::AppMode::Production);
         assert!(cfg.enable_live_submit);
+        assert_eq!(
+            cfg.signer_backend,
+            arb_config::SignerBackend::Disabled,
+            "a skeleton still has no signing material"
+        );
         cfg.validate()
-            .expect("production default no longer requires a signer or an rpc url");
+            .expect("production default with a disabled signer does not require an rpc url");
         let offline = arb_config::Config {
             app_mode: arb_config::AppMode::ReadOnly,
             enable_live_submit: false,
