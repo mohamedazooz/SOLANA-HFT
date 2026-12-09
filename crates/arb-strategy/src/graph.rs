@@ -10,7 +10,7 @@
 use crate::{
     combined_provenance, convert_costs_conservative, derive_leg_direction,
     optimizer::{generate_candidates, SizingBounds},
-    ArbLoop, ArbPlan, ExternalCosts, LegDirection,
+    require_same_mint_identity, ArbLoop, ArbPlan, ExternalCosts, LegDirection,
 };
 use arb_errors::{ArbError, ArbResult, MathError};
 use arb_protocol_interface::{
@@ -294,6 +294,13 @@ pub fn evaluate_multi_hop_route(
             route.hops.len()
         )));
     }
+    require_same_mint_identity(
+        dex,
+        view,
+        &route.loan_mint,
+        &route.hops[0].pool,
+        &route.hops[route.hops.len() - 1].pool,
+    )?;
 
     let mut seen_pools = HashSet::with_capacity(route.hops.len());
     for (idx, hop) in route.hops.iter().enumerate() {
@@ -329,6 +336,15 @@ pub fn evaluate_multi_hop_route(
         } else {
             None
         };
+        if idx > 0 {
+            require_same_mint_identity(
+                dex,
+                view,
+                &current_mint,
+                &route.hops[idx - 1].pool,
+                &hop.pool,
+            )?;
+        }
         let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
         if verified_dir != hop.direction {
             return Err(ArbError::Routing(format!(
@@ -654,6 +670,17 @@ mod tests {
         fn pool_mints(&self, pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
             let (x, y, _, _) = self.pools[pool];
             Ok(TokenPair { x, y })
+        }
+        fn mint_identity(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _mint: &Pubkey,
+        ) -> ArbResult<arb_protocol_interface::MintIdentity> {
+            Ok(arb_protocol_interface::MintIdentity {
+                token_program: Pubkey::default(),
+                decimals: 9,
+            })
         }
         fn depth_profile(
             &self,

@@ -12,15 +12,15 @@ use arb_state::AccountStore;
 use arb_strategy::risk::{KillSwitch, RiskLedger};
 use arb_strategy::ArbLoop;
 use solana_pubkey::Pubkey;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::clock::parse_clock_payload;
-use crate::feed::apply_fetch_round;
 use crate::feed::ShardedAccountFeed;
+use crate::pool_bundle::PoolBundleCache;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
 use crate::rpc::RpcLandingStatusSource;
 use crate::rpc::{FailoverRpcFetcher, RpcFetcher};
@@ -39,6 +39,8 @@ pub(crate) struct Bot {
     pub(crate) risk: arb_config::RiskConfig,
     pub(crate) loops: Vec<ArbLoop>,
     pub(crate) tracked_keys: Vec<Pubkey>,
+    /// Shared with the optional Yellowstone worker; refreshed on a 5s poll in `yellowstone_grpc`.
+    pub(crate) grpc_tracked_keys: Option<Arc<std::sync::RwLock<BTreeSet<Pubkey>>>>,
     pub(crate) write_version_counter: AtomicU64,
     pub(crate) kill_switch: KillSwitch,
     pub(crate) kill_switch_file: Option<PathBuf>,
@@ -67,7 +69,7 @@ pub(crate) struct Bot {
     pub(crate) last_pending_poll_ms: u64,
     pub(crate) cycles_since_reconcile: u64,
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
-    pub(crate) discovery_cache: HashMap<(Pubkey, Pubkey, Pubkey), Vec<Pubkey>>,
+    pub(crate) pool_bundle_cache: PoolBundleCache,
     pub(crate) eval_parallelism: usize,
     pub(crate) pending_exposures: HashMap<String, (Pubkey, Pubkey, u64)>,
     pub(crate) consecutive_reconcile_divergences: u32,
@@ -84,16 +86,5 @@ impl Bot {
             ))
         })?;
         parse_clock_payload(&snap.data, snap.slot)
-    }
-
-    /// Refetch accounts in one same-context HTTP round so their slots
-    /// realign, then the caller can retry a bundle that failed only because
-    /// WebSocket-updated accounts ran ahead of HTTP-fetched ones.
-    pub(crate) fn refresh_loop_keys(&self, keys: &[Pubkey]) -> ArbResult<()> {
-        let fresh_version = self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let started = Instant::now();
-        let result = apply_fetch_round(&self.fetcher, &self.store, keys, fresh_version);
-        Metrics::observe(&self.metrics.account_fetch_latency, started.elapsed());
-        result.map(|_| ())
     }
 }

@@ -1,7 +1,7 @@
 //! State: canonical account store, freshness, fork guard, coherent snapshots.
 
 use arb_errors::{ArbError, ArbResult, StateError};
-use arb_ingestion::AccountUpdate;
+use arb_ingestion::{is_chain_provider, AccountUpdate};
 use arb_types::{AccountSnapshot, ClockContext, SnapshotRejection, SnapshotView};
 use solana_pubkey::Pubkey;
 use std::collections::HashMap;
@@ -139,6 +139,47 @@ impl AccountStore {
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
     const RPC_SLOT_LAG_TOLERANCE: u64 = 16;
+    fn snapshots_content_equal(a: &AccountSnapshot, b: &AccountSnapshot) -> bool {
+        a.owner == b.owner && a.data.as_ref() == b.data.as_ref()
+    }
+
+    fn same_provider_tie_break(existing: &AccountSnapshot, update: &AccountUpdate) -> bool {
+        (update.received_at_ns, update.write_version)
+            > (existing.received_at_ns, existing.write_version.0)
+    }
+
+    /// Cross-provider same-slot merge (`docs/adr/0004` §2).
+    ///
+    /// Returns `Ok(false)` to keep the stored snapshot, `Ok(true)` to apply the
+    /// update, or `Err` when the store must become uncertain.
+    fn merge_same_slot_cross_provider(
+        existing: &AccountSnapshot,
+        update: &AccountUpdate,
+    ) -> ArbResult<bool> {
+        let new_snapshot = update.clone().into_snapshot();
+        if Self::snapshots_content_equal(existing, &new_snapshot) {
+            return Ok(false);
+        }
+
+        let existing_chain = is_chain_provider(&existing.provider);
+        let update_chain = is_chain_provider(&update.provider);
+
+        match (existing_chain, update_chain) {
+            (true, false) => Ok(false),
+            (false, true) => Ok(true),
+            (true, true) => Err(ArbError::State(StateError::Uncertain)),
+            (false, false) => {
+                let existing_key = (existing.received_at_ns, existing.write_version.0);
+                let update_key = (update.received_at_ns, update.write_version);
+                match update_key.cmp(&existing_key) {
+                    std::cmp::Ordering::Greater => Ok(true),
+                    std::cmp::Ordering::Less => Ok(false),
+                    std::cmp::Ordering::Equal => Err(ArbError::State(StateError::Uncertain)),
+                }
+            }
+        }
+    }
+
     pub fn apply(&self, update: AccountUpdate) -> ArbResult<()> {
         if self.is_uncertain() {
             return Err(ArbError::State(StateError::Uncertain));
@@ -159,12 +200,34 @@ impl AccountStore {
                 }
                 Some((existing.slot.0, update.slot))
             }
-            Some(existing)
-                if update.slot == existing.slot.0
-                    && (update.received_at_ns, update.write_version)
-                        <= (existing.received_at_ns, existing.write_version.0) =>
-            {
-                return Ok(());
+            Some(existing) if update.slot == existing.slot.0 => {
+                let same_provider = update.provider == existing.provider;
+                if same_provider {
+                    if !Self::same_provider_tie_break(existing, &update) {
+                        return Ok(());
+                    }
+                } else {
+                    match Self::merge_same_slot_cross_provider(existing, &update) {
+                        Ok(false) => return Ok(()),
+                        Ok(true) => {}
+                        Err(err) => {
+                            drop(store);
+                            if matches!(err, ArbError::State(StateError::Uncertain)) {
+                                self.mark_uncertain(format!(
+                                    "same-slot multi-provider conflict for {key} at slot {}",
+                                    update.slot
+                                ));
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                store.insert(key, new_snapshot);
+                let mut head = self.head_slot.write().expect("head slot lock");
+                if update.slot > *head {
+                    *head = update.slot;
+                }
+                None
             }
             _ => {
                 store.insert(key, new_snapshot);
@@ -268,18 +331,29 @@ impl AccountStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arb_types::{ProviderId, Slot, UnixTimestampNs};
+    use arb_types::{ProviderId, Slot, UnixTimestampNs, WriteVersion};
 
-    fn update(pubkey: Pubkey, slot: u64, wv: u64) -> AccountUpdate {
+    fn update_with_provider(
+        pubkey: Pubkey,
+        slot: u64,
+        wv: u64,
+        provider: &str,
+        data_byte: u8,
+        received_at_ns: u64,
+    ) -> AccountUpdate {
         AccountUpdate {
             pubkey,
             owner: Pubkey::default(),
-            data: std::sync::Arc::from(vec![7u8; 8].into_boxed_slice()),
+            data: std::sync::Arc::from(vec![data_byte; 8].into_boxed_slice()),
             slot,
             write_version: wv,
-            provider: ProviderId::new("test"),
-            received_at_ns: UnixTimestampNs(0),
+            provider: ProviderId::new(provider),
+            received_at_ns: UnixTimestampNs(received_at_ns),
         }
+    }
+
+    fn update(pubkey: Pubkey, slot: u64, wv: u64) -> AccountUpdate {
+        update_with_provider(pubkey, slot, wv, "test", 7, 0)
     }
 
     fn clock(slot: u64) -> ClockContext {
@@ -443,6 +517,68 @@ mod tests {
         let snap = store.get(&a).unwrap();
         assert_eq!(snap.slot, Slot(20));
         assert_eq!(snap.write_version.0, 5);
+    }
+
+    #[test]
+    fn chain_provider_wins_over_local_at_same_slot_despite_higher_local_seq() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(
+                key,
+                100,
+                1_000,
+                "yellowstone-grpc",
+                1,
+                10,
+            ))
+            .unwrap();
+        let ws_newer_bytes = update_with_provider(key, 100, 2, "ws-shard-0", 9, 20);
+        assert!(store.apply(ws_newer_bytes).is_ok());
+        let snap = store.get(&key).unwrap();
+        assert_eq!(snap.write_version.0, 1_000);
+        assert_eq!(snap.provider.0.as_ref(), "yellowstone-grpc");
+        assert_eq!(
+            snap.data_digest(),
+            AccountSnapshot {
+                pubkey: key,
+                owner: Pubkey::default(),
+                data: std::sync::Arc::from(vec![1u8; 8].into_boxed_slice()),
+                slot: Slot(100),
+                write_version: WriteVersion(1_000),
+                provider: ProviderId::new("yellowstone-grpc"),
+                received_at_ns: UnixTimestampNs(10),
+            }
+            .data_digest()
+        );
+    }
+
+    #[test]
+    fn identical_cross_provider_same_slot_is_duplicate() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(key, 50, 7, "yellowstone-grpc", 3, 1))
+            .unwrap();
+        assert!(store
+            .apply(update_with_provider(key, 50, 99, "ws-shard-1", 3, 2))
+            .is_ok());
+        assert_eq!(store.get(&key).unwrap().write_version.0, 7);
+    }
+
+    #[test]
+    fn dual_chain_same_slot_conflict_marks_uncertain() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(key, 12, 1, "yellowstone-grpc", 1, 1))
+            .unwrap();
+        let geyser = update_with_provider(key, 12, 2, "geyser", 2, 2);
+        assert!(matches!(
+            store.apply(geyser),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        assert!(store.is_uncertain());
     }
 
     #[test]

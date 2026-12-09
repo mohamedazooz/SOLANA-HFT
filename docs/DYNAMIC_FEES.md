@@ -24,7 +24,7 @@ Meteora DLMM dynamically prices swap fees per traversed bin step rather than cha
   Any arithmetic where `protocol_fee > total_fee` is rejected via `ArbError::Protocol`.
 - **Supported Modes & Verification (`crates/arb-meteora-dlmm/tests/fixtures.rs`):**
   Fixture and differential tests cover:
-  - `CollectFeeMode::InputOnly` / `BothToken` (`X -> Y` and `Y -> X`)
+  - `CollectFeeMode::InputOnly` (fee on the input token for both directions). The pinned `commons` rev `1532e54` has no `BothToken` variant.
   - `CollectFeeMode::OnlyY`
   - Non-zero `base_fee_power_factor` scaling
   - Dynamic volatility accumulator transitions across `filter_period` / `decay_period` windows

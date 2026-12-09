@@ -56,8 +56,11 @@ fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixtur
     reserve.last_update.stale = 0;
     reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = mint;
-    reserve.liquidity.supply_vault = Pubkey::new_unique();
-    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    let pdas = klend_interface::pda::ReservePdas::derive(&adapter.program_id(), &reserve_key);
+    reserve.liquidity.supply_vault = pdas.liquidity_supply_vault;
+    reserve.liquidity.fee_vault = pdas.fee_vault;
+    reserve.collateral.mint_pubkey = pdas.collateral_mint;
+    reserve.collateral.supply_vault = pdas.collateral_supply_vault;
     reserve.liquidity.total_available_amount = available;
     reserve.liquidity.token_program = spl_token::ID;
     reserve.config.status = 0;

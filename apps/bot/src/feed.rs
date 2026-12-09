@@ -3,13 +3,13 @@
 //! or uncertainty (C1–C5), ordered account-batch application, and cycle outcome
 //! accounting.
 
-use arb_errors::ArbResult;
+use arb_errors::{ArbError, ArbResult};
 use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
-use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent};
-use arb_provider::AccountFetcher;
-use arb_state::AccountStore;
-use arb_types::AccountSnapshot;
+use arb_ingestion::{
+    normalize_yellowstone_update, AccountUpdate, DataFeedProvider, FeedEvent, StreamSourceKind,
+    YellowstoneAccountNotice,
+};
 use solana_pubkey::Pubkey;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
@@ -184,14 +184,12 @@ pub(crate) fn process_account_updates(
         if !bot.dedup.accept_identical(&update) {
             continue;
         }
-        if bot
-            .normalizer
-            .ingest(
-                arb_ingestion::StreamSourceKind::RpcWebSocket,
-                update.clone(),
-            )
-            .is_none()
-        {
+        let source = if update.provider.0.as_ref() == "yellowstone-grpc" {
+            StreamSourceKind::YellowstoneGrpc
+        } else {
+            StreamSourceKind::RpcWebSocket
+        };
+        if bot.normalizer.ingest(source, update.clone()).is_none() {
             continue;
         }
 
@@ -241,7 +239,7 @@ pub(crate) fn process_account_updates(
     }
 
     *cycles = (*cycles).saturating_add(1);
-    match bot.run_cycle(blockhash_source, wallet, false) {
+    match bot.run_cycle(blockhash_source, wallet) {
         Ok(had_error) => record_cycle_outcome(
             bot,
             *cycles,
@@ -280,44 +278,57 @@ pub(crate) fn record_cycle_outcome(
     false
 }
 
-/// Applies one fetch round into the store with a monotonic write version.
-/// Returns the set of requested keys the provider did not return.
-pub(crate) fn apply_fetch_round(
-    fetcher: &dyn AccountFetcher,
-    store: &AccountStore,
-    keys: &[Pubkey],
-    write_version: u64,
-) -> ArbResult<Vec<Pubkey>> {
-    let snapshots = fetcher.fetch_accounts(keys)?;
-    apply_snapshots_round(snapshots, store, keys, write_version)
-}
-
-pub(crate) fn apply_snapshots_round(
-    snapshots: Vec<AccountSnapshot>,
-    store: &AccountStore,
-    keys: &[Pubkey],
-    write_version: u64,
-) -> ArbResult<Vec<Pubkey>> {
-    let returned: Vec<Pubkey> = snapshots.iter().map(|s| s.pubkey).collect();
-    for snapshot in snapshots {
-        store.apply(AccountUpdate {
-            pubkey: snapshot.pubkey,
-            owner: snapshot.owner,
-            data: snapshot.data,
-            slot: snapshot.slot.0,
-            write_version,
-            provider: snapshot.provider,
-            received_at_ns: snapshot.received_at_ns,
-        })?;
-    }
-    Ok(keys
-        .iter()
-        .filter(|key| !returned.contains(key))
-        .copied()
-        .collect())
-}
-
 pub(crate) const WS_SHARD_SIZE: usize = 100;
+
+/// gRPC account-event budget before WebSocket drain (ADR 0004 §3).
+pub(crate) fn grpc_event_cap(max_events: usize, reserve_min: usize, reserve_bps: u32) -> usize {
+    let from_bps = max_events
+        .saturating_mul(reserve_bps as usize)
+        .saturating_div(10_000);
+    reserve_min.max(from_bps).min(max_events).max(1)
+}
+
+fn drain_grpc_nonblocking(
+    grpc_rx: &crossbeam_channel::Receiver<AccountUpdate>,
+    out: &mut Vec<FeedEvent>,
+    max_events: usize,
+    cap: usize,
+) {
+    while out.len() < max_events && out.len() < cap {
+        match grpc_rx.try_recv() {
+            Ok(update) => out.push(FeedEvent::Account(update)),
+            Err(crossbeam_channel::TryRecvError::Empty) => break,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+fn drain_websocket_shards(
+    shards: &mut [arb_ingestion::SolanaWebSocketProvider],
+    timeout: std::time::Duration,
+    out: &mut Vec<FeedEvent>,
+    max_events: usize,
+) -> ArbResult<()> {
+    for (index, shard) in shards.iter_mut().enumerate() {
+        let remaining = max_events.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let wait = if index == 0 && out.is_empty() {
+            timeout
+        } else {
+            std::time::Duration::ZERO
+        };
+        match shard.next_events(wait, remaining) {
+            Ok(events) => out.extend(events),
+            Err(err) if out.is_empty() => return Err(err),
+            Err(err) => {
+                warn!(error = %err, shard = index, "websocket shard read failed");
+            }
+        }
+    }
+    Ok(())
+}
 
 /// WebSocket subscriptions split across connections so more than 50 pools
 /// per venue do not share one `accountSubscribe` socket. This is the live
@@ -327,6 +338,18 @@ pub(crate) struct ShardedAccountFeed {
     counts: Vec<usize>,
     endpoints: Vec<String>,
     capacity: usize,
+    grpc_updates: Option<crossbeam_channel::Receiver<AccountUpdate>>,
+    grpc_event_reserve_min: usize,
+    grpc_event_reserve_bps: u32,
+}
+
+#[allow(dead_code)]
+pub(crate) fn ingest_grpc_notice(
+    tx: &crossbeam_channel::Sender<AccountUpdate>,
+    notice: YellowstoneAccountNotice,
+) -> ArbResult<()> {
+    tx.try_send(normalize_yellowstone_update(notice))
+        .map_err(|_| ArbError::Ingestion(arb_errors::IngestionError::Backpressure))
 }
 
 impl ShardedAccountFeed {
@@ -340,7 +363,24 @@ impl ShardedAccountFeed {
             counts: vec![0],
             endpoints,
             capacity,
+            grpc_updates: None,
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
         })
+    }
+
+    pub(crate) fn with_grpc_feed_budget(mut self, reserve_min: usize, reserve_bps: u32) -> Self {
+        self.grpc_event_reserve_min = reserve_min;
+        self.grpc_event_reserve_bps = reserve_bps;
+        self
+    }
+
+    pub(crate) fn with_grpc_updates(
+        mut self,
+        receiver: crossbeam_channel::Receiver<AccountUpdate>,
+    ) -> Self {
+        self.grpc_updates = Some(receiver);
+        self
     }
 
     pub(crate) fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
@@ -388,31 +428,49 @@ impl ShardedAccountFeed {
         max_events: usize,
     ) -> ArbResult<Vec<FeedEvent>> {
         let mut out = Vec::new();
-        for (index, shard) in self.shards.iter_mut().enumerate() {
-            let remaining = max_events.saturating_sub(out.len());
-            if remaining == 0 {
-                break;
-            }
-            let wait = if index == 0 && out.is_empty() {
-                timeout
-            } else {
-                std::time::Duration::ZERO
-            };
-            match shard.next_events(wait, remaining) {
-                Ok(events) => out.extend(events),
-                Err(err) if out.is_empty() => return Err(err),
-                Err(err) => {
-                    warn!(error = %err, shard = index, "websocket shard read failed");
-                }
-            }
+        if let Some(grpc_rx) = &self.grpc_updates {
+            let reserved = grpc_event_cap(
+                max_events,
+                self.grpc_event_reserve_min,
+                self.grpc_event_reserve_bps,
+            );
+            drain_grpc_nonblocking(grpc_rx, &mut out, max_events, reserved);
+        }
+        drain_websocket_shards(&mut self.shards, timeout, &mut out, max_events)?;
+        if let Some(grpc_rx) = &self.grpc_updates {
+            drain_grpc_nonblocking(grpc_rx, &mut out, max_events, max_events);
+        }
+        if out.len() < max_events {
+            drain_websocket_shards(
+                &mut self.shards,
+                std::time::Duration::ZERO,
+                &mut out,
+                max_events,
+            )?;
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_grpc_only(
+        receiver: crossbeam_channel::Receiver<AccountUpdate>,
+    ) -> Self {
+        Self {
+            shards: Vec::new(),
+            counts: Vec::new(),
+            endpoints: Vec::new(),
+            capacity: 0,
+            grpc_updates: Some(receiver),
+            grpc_event_reserve_min: 4,
+            grpc_event_reserve_bps: 3_000,
+        }
     }
 }
 
 #[cfg(test)]
 mod feed_batch_barrier_tests {
     use super::*;
+    use arb_state::AccountStore;
 
     #[test]
     fn queued_disconnect_invalidates_earlier_account_batches_only() {
@@ -429,6 +487,43 @@ mod feed_batch_barrier_tests {
         assert!(has_disconnect_after(&events, 0));
         assert!(!has_disconnect_after(&events, 1));
         assert!(!has_disconnect_after(&events, 2));
+    }
+
+    #[test]
+    fn grpc_event_cap_matches_adr_defaults() {
+        assert_eq!(super::grpc_event_cap(8, 4, 3_000), 4);
+        assert_eq!(super::grpc_event_cap(1, 4, 3_000), 1);
+        assert_eq!(super::grpc_event_cap(100, 4, 3_000), 30);
+        assert_eq!(super::grpc_event_cap(16, 4, 3_000), 4);
+    }
+
+    #[test]
+    fn next_events_drains_grpc_before_starving_reserved_budget() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut feed = ShardedAccountFeed::test_with_grpc_only(rx);
+        let key = Pubkey::new_unique();
+        for wv in 0..6u64 {
+            tx.send(AccountUpdate {
+                pubkey: key,
+                owner: Pubkey::default(),
+                data: std::sync::Arc::from([wv as u8; 4]),
+                slot: 10,
+                write_version: wv,
+                provider: arb_types::ProviderId::new("yellowstone-grpc"),
+                received_at_ns: arb_types::UnixTimestampNs(wv),
+            })
+            .unwrap();
+        }
+        let events = feed
+            .next_events(std::time::Duration::ZERO, 4)
+            .expect("grpc drain");
+        assert_eq!(events.len(), 4);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, FeedEvent::Account(_))),
+            "reserved slice must come from gRPC channel"
+        );
     }
 
     #[test]

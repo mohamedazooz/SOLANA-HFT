@@ -12,10 +12,31 @@ mod router;
 
 pub use router::MultiDexRouter;
 
-use arb_errors::{ArbError, ArbResult};
+use arb_errors::{ArbError, ArbResult, DecodeError};
 use arb_types::{QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
+
+/// SPL Token and Token-2022 store mint decimals at this offset of the base mint.
+pub const SPL_MINT_DECIMALS_OFFSET: usize = 44;
+
+/// Token program and decimals of one mint, as one pool records them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MintIdentity {
+    pub token_program: Pubkey,
+    pub decimals: u8,
+}
+
+/// Read mint decimals from the base mint layout. Token-2022 keeps the same
+/// prefix and appends TLV extensions after it.
+pub fn spl_mint_decimals(data: &[u8]) -> ArbResult<u8> {
+    data.get(SPL_MINT_DECIMALS_OFFSET).copied().ok_or_else(|| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: SPL_MINT_DECIMALS_OFFSET + 1,
+            got: data.len(),
+        })
+    })
+}
 
 /// A protocol-native exact-in quote with complete accounting of what it consumed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +292,22 @@ pub trait DexAdapter: Send + Sync {
     /// Canonical (x, y) mints of `pool`, decoded from the snapshot view.
     fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair>;
 
+    /// Token program and decimals of `mint` on `pool`.
+    ///
+    /// A route that uses the same mint on two pools must see the same program
+    /// and the same decimals. The default rejects: a venue that quotes must
+    /// override this from the mint account it already validated.
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        _view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        Err(ArbError::Protocol(format!(
+            "pool {pool}: mint {mint} token program and decimals were not provided"
+        )))
+    }
+
     /// Every account that must (and, optionally, may) be in the view before a
     /// quote on `pool` can be attempted. `bootstrap` must contain at least the
     /// pool account itself; `swap_for_y` is the intended trade direction and
@@ -481,5 +518,13 @@ mod tests {
         };
         assert_eq!(q.effective_input(), 100);
         assert_eq!(q.end_bin, Some(42));
+    }
+
+    #[test]
+    fn spl_mint_decimals_reads_the_base_mint_offset() {
+        let mut data = vec![0u8; SPL_MINT_DECIMALS_OFFSET + 1];
+        data[SPL_MINT_DECIMALS_OFFSET] = 6;
+        assert_eq!(spl_mint_decimals(&data).unwrap(), 6);
+        assert!(spl_mint_decimals(&[0u8; 10]).is_err());
     }
 }

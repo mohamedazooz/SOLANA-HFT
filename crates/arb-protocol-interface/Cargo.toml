@@ -14,7 +14,3 @@ solana-instruction = { workspace = true }
 
 [dev-dependencies]
 solana-sdk = { workspace = true }
-# Enables the additive `openssl-vendored` feature so the unconditional openssl
-# dependency of solana-secp256r1-program (via solana-sdk) builds without a
-# system libssl when this crate is built/tested standalone.
-solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }

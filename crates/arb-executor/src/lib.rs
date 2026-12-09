@@ -508,6 +508,7 @@ pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
 
+pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
 pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 
@@ -605,6 +606,7 @@ impl Executor {
         blockhash: &BlockhashContext,
         block_height: u64,
         risk: &arb_config::RiskConfig,
+        pre_simulation: Option<SimulationReport>,
     ) -> ArbResult<ExecutionOutcome> {
         let message_hash = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
         let admitted = RiskGate::new(risk, &self.kill_switch).admit_for_execution(
@@ -628,20 +630,13 @@ impl Executor {
             )));
         }
 
-        let remaining_valid_height = blockhash
-            .last_valid_block_height
-            .saturating_sub(block_height);
-        if remaining_valid_height < self.min_blockhash_margin {
-            return Err(ArbError::Executor(format!(
-                "blockhash margin unsafe: {} valid heights remaining below required margin {}",
-                remaining_valid_height, self.min_blockhash_margin
-            )));
-        }
-
-        let report = self
-            .simulator
-            .simulate(sealed)
-            .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
+        let report = match pre_simulation {
+            Some(report) => report,
+            None => self
+                .simulator
+                .simulate(sealed)
+                .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?,
+        };
         if report.units_consumed > u64::from(risk.compute_unit_limit) {
             return Err(ArbError::Simulation(SimulationError::Failed(format!(
                 "measured compute units {} exceed the execution compute-unit limit {}",
@@ -977,6 +972,7 @@ mod tests {
             &blockhash_ctx(),
             999,
             &risk(),
+            None,
         );
         let err =
             result.expect_err("blockhash within the safety margin must block before simulation");
@@ -1013,6 +1009,7 @@ mod tests {
             &blockhash_ctx(),
             1,
             &risk(),
+            None,
         );
         let err = result.expect_err("kill switch must block before simulator/submitter");
         assert!(
@@ -1047,6 +1044,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .unwrap_err();
         assert!(err.to_string().contains("simulation failed"), "{err}");
@@ -1080,6 +1078,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect_err(
                 "measured compute units above the execution limit must reject before submission",
@@ -1118,6 +1117,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("simulation completes");
         match outcome {
@@ -1165,6 +1165,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .unwrap_err();
         assert!(
@@ -1201,6 +1202,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("submitted");
         match outcome {
@@ -1235,6 +1237,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .unwrap_err();
         assert!(err.to_string().contains("no submitter"), "{err}");
@@ -1449,6 +1452,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("supported bundle");
         match outcome {
@@ -1507,6 +1511,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("transport dispatcher decides whether DBI supports the full v1 wire");
         assert!(matches!(outcome, ExecutionOutcome::BundleSubmitted { .. }));

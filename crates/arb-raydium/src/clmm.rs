@@ -17,8 +17,8 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    spl_mint_decimals, AdapterRejection, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity,
+    PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -129,7 +129,21 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        ClmmTickArrayState::decode(&snap.data)
+        let ta = ClmmTickArrayState::decode(&snap.data)?;
+        // PDA relationship: the account key must be the tick-array PDA
+        // derived from the decoded pool/start, on every load path (quote
+        // and depth walks alike).
+        let expected = derive_tick_array_pda(&ta.pool_id, ta.start_tick_index, &self.program_id);
+        if snap.pubkey != expected {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "tick_array",
+                reason: format!(
+                    "tick array {} is not the derived PDA {expected} for pool {} start {}",
+                    snap.pubkey, ta.pool_id, ta.start_tick_index
+                ),
+            }));
+        }
+        Ok(ta)
     }
 
     /// Decode and validate a raw `TickArrayBitmapExtension` snapshot.
@@ -149,6 +163,18 @@ impl RaydiumClmmAdapter {
             return Err(ArbError::Decode(DecodeError::Malformed {
                 field: "bitmap_extension",
                 reason: format!("extension {} belongs to another pool", snap.pubkey),
+            }));
+        }
+        // PDA relationship: the account key must be this pool's bitmap
+        // extension PDA.
+        let (expected, _) = derive_bitmap_extension_pda(pool, &self.program_id);
+        if snap.pubkey != expected {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "bitmap_extension",
+                reason: format!(
+                    "extension {} is not the derived PDA {expected} for pool {pool}",
+                    snap.pubkey
+                ),
             }));
         }
         Ok(ext)
@@ -232,7 +258,15 @@ impl RaydiumClmmAdapter {
             ))
             .into());
         }
-        view.require(&state.observation_key)?;
+        // The observation account must be owned by this program; existence
+        // alone would accept an unrelated account at the declared key.
+        let observation = view.require(&state.observation_key)?;
+        if observation.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: observation.owner.to_string(),
+            }));
+        }
 
         Ok(QuoteState {
             pool: state,
@@ -358,6 +392,25 @@ impl DexAdapter for RaydiumClmmAdapter {
         })
     }
 
+    fn mint_identity(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
+    ) -> ArbResult<MintIdentity> {
+        let state = self.pool(pool, view)?;
+        if state.token_mint_0 != *mint && state.token_mint_1 != *mint {
+            return Err(ArbError::Routing(format!(
+                "pool {pool}: mint {mint} is not token_mint_0 or token_mint_1"
+            )));
+        }
+        let (bytes, program) = self.mint_bytes(mint, view)?;
+        Ok(MintIdentity {
+            token_program: program,
+            decimals: spl_mint_decimals(&bytes)?,
+        })
+    }
+
     fn discover_account_keys(
         &self,
         pool: &Pubkey,
@@ -396,24 +449,23 @@ impl DexAdapter for RaydiumClmmAdapter {
             Err(error) => return Err(error),
         };
         let array_keys = self.tick_array_pdas(pool, &starts);
-
+        // Cross-check each derived tick-array key against the bootstrap
+        // view: a key is required iff its account is already fetched,
+        // otherwise it is optional (the caller fetches and repeats).
+        let mut optional = Vec::new();
+        for key in &array_keys {
+            if bootstrap.get(key).is_some() {
+                required.push(*key);
+            } else {
+                optional.push(*key);
+            }
+        }
         if ext.is_some() {
             required.push(ext_key);
         } else {
-            return Ok(DiscoveredKeys {
-                required,
-                optional: {
-                    let mut optional = vec![ext_key];
-                    optional.extend_from_slice(&array_keys);
-                    optional
-                },
-            });
+            optional.push(ext_key);
         }
-        required.extend_from_slice(&array_keys);
-        Ok(DiscoveredKeys {
-            required,
-            optional: vec![],
-        })
+        Ok(DiscoveredKeys { required, optional })
     }
 
     fn quote_exact_in(
@@ -451,7 +503,26 @@ impl DexAdapter for RaydiumClmmAdapter {
         let ext = self.bitmap_extension(pool, view)?;
         let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
             let key = derive_tick_array_pda(pool, start, &self.program_id);
-            self.decode_tick_array(view.require(&key)?)
+            let ta = self.decode_tick_array(view.require(&key)?)?;
+            if ta.pool_id != *pool {
+                return Err(ArbError::Decode(DecodeError::Malformed {
+                    field: "tick_array",
+                    reason: format!(
+                        "tick array {} belongs to pool {}, expected {}",
+                        key, ta.pool_id, pool
+                    ),
+                }));
+            }
+            if ta.start_tick_index != start {
+                return Err(ArbError::Decode(DecodeError::Malformed {
+                    field: "tick_array",
+                    reason: format!(
+                        "tick array {} start_tick_index {} does not match derived PDA start {}",
+                        key, ta.start_tick_index, start
+                    ),
+                }));
+            }
+            Ok(ta)
         };
         let mut ctx = ClmmSwapContext {
             pool: &loaded.pool,
@@ -847,7 +918,7 @@ fn clmm_price_impact_bps(
         }
     };
     let half = denom.checked_shr(1)?;
-    let rounded_num = scaled.checked_add(half).unwrap_or(scaled);
+    let rounded_num = scaled.checked_add(half)?;
     let bps = rounded_num.checked_div(denom)?.to_u64_checked()?;
     i32::try_from(bps).ok()
 }
@@ -1568,10 +1639,13 @@ mod tests {
                 .map(|&s| derive_tick_array_pda(&fx.pool_key, s, &crate::CLMM_PROGRAM_ID))
                 .collect();
             for key in &expected_arrays {
-                assert!(keys.required.contains(key), "missing {key}");
+                if view.get(key).is_some() {
+                    assert!(keys.required.contains(key), "missing {key}");
+                } else {
+                    assert!(keys.optional.contains(key), "missing {key}");
+                }
             }
             assert!(keys.required.contains(&fx.ext_key));
-            assert!(keys.optional.is_empty());
         }
 
         // Without the extension in the bootstrap view, it is classified
@@ -1759,11 +1833,12 @@ mod tests {
             .discover_account_keys(&pool_key, &view, SwapForY(false))
             .expect("discover up with extension");
         assert!(keys.required.contains(&ext_key));
-        assert!(keys.optional.is_empty());
+        // The beyond-boundary array key is not in the bootstrap view, so
+        // per-key classification keeps it optional.
         let beyond = derive_tick_array_pda(&pool_key, 307_200, &crate::CLMM_PROGRAM_ID);
         assert!(
-            keys.required.contains(&beyond),
-            "extension must carry discovery across the default-bitmap boundary"
+            keys.optional.contains(&beyond),
+            "beyond-boundary array key must be optional when absent from the view"
         );
     }
 

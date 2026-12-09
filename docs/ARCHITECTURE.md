@@ -1,8 +1,8 @@
 # ARCHITECTURE — C4 Model (Mermaid)
 
-> **Status:** System/context specification (C4). For **code-mapped** on-chain / off-chain / hot-path modules, see [`audit/RUNTIME_ARCHITECTURE.md`](audit/RUNTIME_ARCHITECTURE.md). Doc index: [`DOCUMENTATION.md`](DOCUMENTATION.md).
+> **Status:** System/context specification (C4). The `hft-*` containers are a **proposal**, not workspace members. Implemented boundaries: [`architecture/SYSTEM_OVERVIEW.md`](architecture/SYSTEM_OVERVIEW.md) and [`architecture/CRATE_AND_MODULE_LAYOUT.md`](architecture/CRATE_AND_MODULE_LAYOUT.md). Code-mapped hot path: [`audit/RUNTIME_ARCHITECTURE.md`](audit/RUNTIME_ARCHITECTURE.md). Doc index: [`DOCUMENTATION.md`](DOCUMENTATION.md).
 >
-> Diagrams are Mermaid.js. "Current" = today's crates; "Target" = post-Phase-3 `hft-*` layout (ADR-0003).
+> Diagrams are Mermaid.js. "Current" = today's `arb-*` crates; "Target" = the unadopted `hft-*` sketch in `docs/DECISIONS.md` ADR-0003 (a different series from `docs/adr/0003-institutional-architecture.md`, which keeps `arb-*` names). Yellowstone on the context diagram is optional code, not the production account path. Address lookup tables are not part of Transaction v1.
 
 ---
 

@@ -202,6 +202,7 @@ pub(crate) struct KeypairSubmitter {
     pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) rpc_url: String,
     pub(crate) keypair: KeypairV1,
+    pub(crate) skip_preflight: bool,
 }
 
 impl Submitter for KeypairSubmitter {
@@ -233,7 +234,11 @@ impl Submitter for KeypairSubmitter {
             "sendTransaction",
             json!([
                 wire_b64,
-                { "encoding": "base64", "skipPreflight": true }
+                {
+                    "encoding": "base64",
+                    "skipPreflight": self.skip_preflight,
+                    "preflightCommitment": "confirmed"
+                }
             ]),
         )?;
         result

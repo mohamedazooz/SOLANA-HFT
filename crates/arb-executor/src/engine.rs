@@ -20,7 +20,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute,
+    evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -100,14 +100,16 @@ pub struct CycleReport {
     pub hop_count: usize,
 }
 
+/// Discovery evaluation plus optional execution report for one loop.
+#[derive(Debug)]
+pub struct RunOnceResult {
+    pub discovery: crate::loop_eval::LoopEvaluationOutcome,
+    pub report: Option<CycleReport>,
+}
+
 /// Minimum legal flash-loan principal: the kLend minimum origination fee of
 /// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
 pub(crate) const MIN_LOAN_AMOUNT: u64 = 2;
-
-/// Live multi-hop execution is capped well below the graph discovery ceiling:
-/// every extra hop grows the account set toward the V1 64-address cap and the
-/// transaction size limit, so only 2..=3-hop routes are sealable today.
-const MAX_LIVE_ROUTE_HOPS: usize = 3;
 
 /// Oracle quote plus its derived lamport conversion price.
 pub(crate) struct ResolvedOracleQuote {
@@ -401,11 +403,18 @@ impl Engine {
         accounts: &FlashArbAccounts,
         blockhash: &BlockhashContext,
         block_height: u64,
-    ) -> ArbResult<Option<CycleReport>> {
-        let evaluation = self.evaluate_loop_opportunity(loop_def, clock)?;
-        let Some(prepared) = evaluation.prepared else {
-            let _ = &evaluation;
-            return Ok(None);
+    ) -> ArbResult<RunOnceResult> {
+        if self.executor.kill_switch.is_engaged() {
+            return Err(ArbError::Risk(arb_errors::RiskRejection::KillSwitch(
+                "kill switch engaged before cycle".into(),
+            )));
+        }
+        let mut evaluation = self.evaluate_loop_opportunity(loop_def, clock)?;
+        let Some(prepared) = evaluation.prepared.take() else {
+            return Ok(RunOnceResult {
+                discovery: evaluation,
+                report: None,
+            });
         };
 
         let PreparedLoop {
@@ -467,7 +476,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk) = self.seal_for_execution(
+        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -488,6 +497,7 @@ impl Engine {
             blockhash,
             block_height,
             &execution_risk,
+            measured_simulation,
         )?;
         let sign_send_elapsed_ns =
             u64::try_from(sign_send_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -514,25 +524,28 @@ impl Engine {
             .map(|(n, d)| u16::try_from((n * 10_000) / d.max(1)).unwrap_or(10_000))
             .unwrap_or(self.strategy.landing_prior_bps);
 
-        Ok(Some(CycleReport {
-            loop_def: loop_def.clone(),
-            outcome,
-            loan_amount: plan.loan_amount,
-            net_profit_raw: plan.net_profit_raw,
-            gross_profit_raw: plan.gross_profit_raw,
-            cost_lamports: plan.cost_lamports,
-            priority_fee_lamports,
-            tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
-            candidates_evaluated: report.evaluated,
-            candidates_infeasible: report.infeasible,
-            optimization_elapsed_ns: report.elapsed_ns,
-            compose_simulate_elapsed_ns,
-            sign_send_elapsed_ns,
-            expected_p_land_bps,
-            measured_cu_limit: budget.compute_unit_limit,
-            oracle_quote,
-            hop_count: 2,
-        }))
+        Ok(RunOnceResult {
+            discovery: evaluation,
+            report: Some(CycleReport {
+                loop_def: loop_def.clone(),
+                outcome,
+                loan_amount: plan.loan_amount,
+                net_profit_raw: plan.net_profit_raw,
+                gross_profit_raw: plan.gross_profit_raw,
+                cost_lamports: plan.cost_lamports,
+                priority_fee_lamports,
+                tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
+                candidates_evaluated: report.evaluated,
+                candidates_infeasible: report.infeasible,
+                optimization_elapsed_ns: report.elapsed_ns,
+                compose_simulate_elapsed_ns,
+                sign_send_elapsed_ns,
+                expected_p_land_bps,
+                measured_cu_limit: budget.compute_unit_limit,
+                oracle_quote,
+                hop_count: 2,
+            }),
+        })
     }
 
     /// Resolve and validate the freshness-bounded oracle quote (A2) for one
@@ -589,7 +602,7 @@ impl Engine {
         blockhash_hash: solana_sdk::hash::Hash,
         constraints: &TxConstraints,
         effective_staleness: u64,
-    ) -> ArbResult<(SealedV1, RiskConfig)> {
+    ) -> ArbResult<(SealedV1, RiskConfig, Option<crate::SimulationReport>)> {
         let mut execution_risk = self.risk.clone();
         execution_risk.max_staleness_slots = effective_staleness;
         let mut sealed = seal_message_v1(
@@ -599,6 +612,7 @@ impl Engine {
             blockhash_hash,
             constraints,
         )?;
+        let mut measured_probe: Option<crate::SimulationReport> = None;
         if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
             let probe_report = self
                 .executor
@@ -629,9 +643,15 @@ impl Engine {
                     blockhash_hash,
                     constraints,
                 )?;
+                measured_probe =
+                    Some(self.executor.simulator.simulate(&sealed).map_err(|e| {
+                        ArbError::Simulation(SimulationError::Failed(e.to_string()))
+                    })?);
+            } else {
+                measured_probe = Some(probe_report);
             }
         }
-        Ok((sealed, execution_risk))
+        Ok((sealed, execution_risk, measured_probe))
     }
 
     /// Discover the full working set (required + optional accounts) for one
@@ -717,7 +737,7 @@ impl Engine {
     ) -> ArbResult<Option<MultiHopRoute>> {
         let mut best: Option<(i128, &MultiHopRoute)> = None;
         for route in routes {
-            if route.hops.len() < 2 || route.hops.len() > MAX_LIVE_ROUTE_HOPS {
+            if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
                 continue;
             }
             let view = match self.build_route_view(route, clock) {
@@ -779,9 +799,9 @@ impl Engine {
                 "kill switch engaged before cycle".into(),
             )));
         }
-        if route.hops.len() < 2 || route.hops.len() > MAX_LIVE_ROUTE_HOPS {
+        if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
             return Err(ArbError::Routing(format!(
-                "live multi-hop route requires 2..={MAX_LIVE_ROUTE_HOPS} hops, got {}",
+                "live multi-hop route requires 2..={MAX_ROUTE_HOPS} hops, got {}",
                 route.hops.len()
             )));
         }
@@ -935,7 +955,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk) = self.seal_for_execution(
+        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -957,6 +977,7 @@ impl Engine {
             blockhash,
             block_height,
             &execution_risk,
+            measured_simulation,
         )?;
         let sign_send_elapsed_ns =
             u64::try_from(sign_send_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1151,9 +1172,9 @@ mod tests {
             lb_pair.activation_type = 0;
             lb_pair.token_x_mint = loan_mint;
             lb_pair.token_y_mint = mid_mint;
-            lb_pair.reserve_x = Pubkey::new_unique();
-            lb_pair.reserve_y = Pubkey::new_unique();
-            lb_pair.oracle = Pubkey::new_unique();
+            lb_pair.reserve_x = commons::derive_reserve_pda(loan_mint, *pool).0;
+            lb_pair.reserve_y = commons::derive_reserve_pda(mid_mint, *pool).0;
+            lb_pair.oracle = commons::derive_oracle_pda(*pool).0;
             lb_pair.base_key = Pubkey::new_unique();
             lb_pair.bin_array_bitmap[8] |= 1;
 
@@ -1202,7 +1223,7 @@ mod tests {
                         pubkey: reserve,
                         owner: spl_token::ID,
                         data: std::sync::Arc::from(token_account_bytes(
-                            &reserve,
+                            pool,
                             &mint,
                             10_000_000_000_000,
                         )),
@@ -1246,8 +1267,12 @@ mod tests {
         reserve.last_update.stale = 0;
         reserve.lending_market = lending_market;
         reserve.liquidity.mint_pubkey = loan_mint;
-        reserve.liquidity.supply_vault = Pubkey::new_unique();
-        reserve.liquidity.fee_vault = Pubkey::new_unique();
+        let vault_pdas =
+            klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
+        reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
+        reserve.liquidity.fee_vault = vault_pdas.fee_vault;
+        reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
+        reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
         reserve.liquidity.total_available_amount = 1_000_000_000;
         reserve.liquidity.token_program = spl_token::ID;
         reserve.config.status = 0;
@@ -1360,6 +1385,7 @@ mod tests {
                 1,
             )
             .expect("cycle")
+            .report
             .expect("profitable fixture");
 
         assert!(report.net_profit_raw > 0, "net {}", report.net_profit_raw);
@@ -1392,6 +1418,7 @@ mod tests {
                 1,
             )
             .unwrap()
+            .report
             .unwrap();
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 1);
         assert_eq!(report.measured_cu_limit, h.engine.risk.compute_unit_limit);
@@ -1447,6 +1474,7 @@ mod tests {
                 1,
             )
             .expect("cycle")
+            .report
             .expect("profitable fixture");
 
         match report.outcome {
@@ -1460,20 +1488,21 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_does_not_block_the_cycle() {
+    fn kill_switch_blocks_the_two_pool_cycle() {
         let h = build_engine(true);
         h.engine.executor.kill_switch.engage("test");
         let bh = MockBlockhashSource;
-        let result = h.engine.run_once(
-            &h.loop_def,
-            h.clock,
-            &h.accounts,
-            &bh.latest_blockhash().unwrap(),
-            1,
-        );
-        if let Err(err) = &result {
-            assert!(!err.to_string().contains("kill switch"), "{err}");
-        }
+        let err = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect_err("kill switch must stop the cycle before dispatch");
+        assert!(err.to_string().contains("kill switch"), "{err}");
     }
 
     #[test]
@@ -1521,6 +1550,7 @@ mod tests {
                     1,
                 )
                 .expect("cycle")
+                .report
                 .expect("profitable fixture");
         }
         let iterations = 2_000usize;
@@ -1537,6 +1567,7 @@ mod tests {
                     1,
                 )
                 .expect("cycle")
+                .report
                 .expect("profitable fixture");
             samples.push(start.elapsed().as_micros());
         }
@@ -1624,6 +1655,18 @@ mod discovery_tests {
             Ok(TokenPair {
                 x: self.loan,
                 y: self.mid,
+            })
+        }
+
+        fn mint_identity(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _mint: &Pubkey,
+        ) -> ArbResult<arb_protocol_interface::MintIdentity> {
+            Ok(arb_protocol_interface::MintIdentity {
+                token_program: Pubkey::default(),
+                decimals: 9,
             })
         }
 
@@ -1899,6 +1942,17 @@ mod discovery_tests {
                 Ok(TokenPair {
                     x: self.loan,
                     y: self.mid,
+                })
+            }
+            fn mint_identity(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _mint: &Pubkey,
+            ) -> ArbResult<arb_protocol_interface::MintIdentity> {
+                Ok(arb_protocol_interface::MintIdentity {
+                    token_program: Pubkey::default(),
+                    decimals: 9,
                 })
             }
             fn discover_account_keys(

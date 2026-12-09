@@ -79,9 +79,19 @@ impl KaminoKlendAdapter {
             .into());
         }
         // from_account_data checks discriminator + length + alignment.
-        from_account_data::<Reserve>(&snap.data)
+        let reserve = from_account_data::<Reserve>(&snap.data)
             .copied()
-            .map_err(|e| protocol_err("reserve decode", e))
+            .map_err(|e| protocol_err("reserve decode", e))?;
+        // The liquidity token program must be Tokenkeg or Token-2022.
+        if reserve.liquidity.token_program != spl_token::ID
+            && reserve.liquidity.token_program != spl_token_2022::ID
+        {
+            return Err(ArbError::Protocol(format!(
+                "reserve liquidity token program {} is not spl_token or spl_token_2022",
+                reserve.liquidity.token_program
+            )));
+        }
+        Ok(reserve)
     }
 
     fn reserve_from_view(&self, reserve: &Pubkey, view: &SnapshotView) -> ArbResult<Reserve> {
@@ -133,6 +143,39 @@ impl KaminoKlendAdapter {
         Some((sf, 1u64 << 60))
     }
 
+    fn validate_reserve_vault_pdas(
+        program_id: &Pubkey,
+        reserve_key: &Pubkey,
+        decoded: &Reserve,
+    ) -> ArbResult<()> {
+        let pdas = ReservePdas::derive(program_id, reserve_key);
+        if pdas.liquidity_supply_vault != decoded.liquidity.supply_vault {
+            return Err(ArbError::Protocol(format!(
+                "reserve {reserve_key} supply vault {} does not match derived PDA {}",
+                decoded.liquidity.supply_vault, pdas.liquidity_supply_vault
+            )));
+        }
+        if pdas.fee_vault != decoded.liquidity.fee_vault {
+            return Err(ArbError::Protocol(format!(
+                "reserve {reserve_key} fee vault {} does not match derived PDA {}",
+                decoded.liquidity.fee_vault, pdas.fee_vault
+            )));
+        }
+        if pdas.collateral_mint != decoded.collateral.mint_pubkey {
+            return Err(ArbError::Protocol(format!(
+                "reserve {reserve_key} collateral mint {} does not match derived PDA {}",
+                decoded.collateral.mint_pubkey, pdas.collateral_mint
+            )));
+        }
+        if pdas.collateral_supply_vault != decoded.collateral.supply_vault {
+            return Err(ArbError::Protocol(format!(
+                "reserve {reserve_key} collateral supply vault {} does not match derived PDA {}",
+                decoded.collateral.supply_vault, pdas.collateral_supply_vault
+            )));
+        }
+        Ok(())
+    }
+
     fn validate_flash_loanable(reserve: &Reserve) -> ArbResult<()> {
         if reserve.status() != RESERVE_STATUS_ACTIVE {
             return Err(ArbError::FlashLoan(FlashLoanError::Decode(format!(
@@ -171,6 +214,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
             )));
         }
         let decoded = self.reserve_from_view(reserve, view)?;
+        Self::validate_reserve_vault_pdas(&self.program_id, reserve, &decoded)?;
         Self::validate_flash_loanable(&decoded)?;
 
         let available = decoded.available_liquidity();
@@ -219,6 +263,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
         // Parity guard: the reserve/mint/market state this instruction pair is
         // built from must be bit-identical to the state the terms came from.
         let decoded = self.reserve_from_view(reserve, view)?;
+        Self::validate_reserve_vault_pdas(&self.program_id, reserve, &decoded)?;
         let required = self.required_account_list(reserve, &decoded);
         let mut current_digests: Vec<(Pubkey, u64)> = required
             .iter()
@@ -250,6 +295,13 @@ impl FlashLoanSource for KaminoKlendAdapter {
         }
 
         let pdas = ReservePdas::derive(&self.program_id, reserve);
+        if pdas.liquidity_supply_vault != decoded.liquidity.supply_vault
+            || pdas.fee_vault != decoded.liquidity.fee_vault
+        {
+            return Err(ArbError::Protocol(
+                "flash-loan reserve vault pubkeys do not match derived PDAs".into(),
+            ));
+        }
         let (lending_market_authority, _bump) =
             pda::lending_market_authority(&self.program_id, &decoded.lending_market);
 
@@ -262,9 +314,9 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 lending_market: decoded.lending_market,
                 reserve: *reserve,
                 reserve_liquidity_mint: decoded.liquidity.mint_pubkey,
-                reserve_source_liquidity: pdas.liquidity_supply_vault,
+                reserve_source_liquidity: decoded.liquidity.supply_vault,
                 user_destination_liquidity: *user_destination_liquidity,
-                reserve_liquidity_fee_receiver: pdas.fee_vault,
+                reserve_liquidity_fee_receiver: decoded.liquidity.fee_vault,
                 referrer_token_state: None,
                 referrer_account: None,
                 token_program: decoded.liquidity.token_program,
@@ -279,9 +331,9 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 lending_market: decoded.lending_market,
                 reserve: *reserve,
                 reserve_liquidity_mint: decoded.liquidity.mint_pubkey,
-                reserve_destination_liquidity: pdas.liquidity_supply_vault,
+                reserve_destination_liquidity: decoded.liquidity.supply_vault,
                 user_source_liquidity: *repay_source_liquidity,
-                reserve_liquidity_fee_receiver: pdas.fee_vault,
+                reserve_liquidity_fee_receiver: decoded.liquidity.fee_vault,
                 referrer_token_state: None,
                 referrer_account: None,
                 token_program: decoded.liquidity.token_program,

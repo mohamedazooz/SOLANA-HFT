@@ -10,4 +10,9 @@ paths = [
   '''^target/''',
   '''\.env\.example$''',
   '''^deploy/vps/.*\.example''',
+  '''crates/arb-meteora-dlmm/tests/fixtures/''',
+]
+regexes = [
+  # RFC 6455 section 1.3 sample nonce, not a credential.
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
 ]

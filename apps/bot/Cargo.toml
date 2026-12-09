@@ -14,6 +14,15 @@ path = "src/main.rs"
 name = "generate_loops"
 path = "src/bin/generate_loops.rs"
 
+[features]
+default = []
+geyser = [
+    "dep:yellowstone-grpc-client",
+    "dep:yellowstone-grpc-proto",
+    "dep:tokio",
+    "dep:futures",
+]
+
 [dependencies]
 arb-config = { workspace = true }
 arb-errors = { workspace = true }
@@ -36,6 +45,7 @@ solana-account-decoder-client-types = "2.3"
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
 klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "686913ee421e0c5f3dc44c4c8344461ee0e4fb89" }
 anyhow = "1"
+crossbeam-channel = "0.5"
 arb-math = { workspace = true }
 spl-discriminator = "0.5"
 serde = { workspace = true }
@@ -43,10 +53,14 @@ base64 = { workspace = true }
 serde_json = { workspace = true }
 ureq = { workspace = true }
 spl-token = { workspace = true }
-solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Pin matches workspace `solana-sdk` lock (2.3.x); v6.0.0+solana.2.2.0 tag does not exist upstream.
+yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8", optional = true }
+yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8", optional = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"], optional = true }
+futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }

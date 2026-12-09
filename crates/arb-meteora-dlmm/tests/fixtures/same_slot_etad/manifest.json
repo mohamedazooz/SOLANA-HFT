@@ -1,0 +1,38 @@
+{
+  "vector_id": "sdk-spl-test-pair-etad-same-slot",
+  "same_slot_bundle": true,
+  "evidence_class": "VERIFIED_IN_OFFICIAL_SDK",
+  "slot": 100,
+  "block_time_unix": 1700000000,
+  "provenance": {
+    "source": "MeteoraAg/dlmm-sdk commons/tests/fixtures @ 1532e54",
+    "note": "All account bytes from one SDK capture; bin_array_3 adjunct for adapter bin walk."
+  },
+  "lb_pair": "EtAdVRLFH22rjWh3mcUasKFF27WtHhsaCvK27tPFFWig",
+  "accounts": {
+    "oracle": "Fnkg415DEx72GSPooKUWTbPS9wzKucQe4qnvFrrvcZK2",
+    "token_x_mint": "Df6yfrKC8kZE3KNkrHERKzAetSxbrWeniQfyJY4Jpump",
+    "token_y_mint": "So11111111111111111111111111111111111111112",
+    "reserve_x": "BmW4cCRpJwwL8maFB1AoAuEQf96t64Eq5gUvXikZardM",
+    "reserve_y": "FDZDrPtCjmSHeq14goCxp5pCJSRekSXY3XSgGz5Rvass",
+    "bin_arrays": [
+      "5Sm2ecMeqohRkNpFJPWSqHL1BkA7AEW4ck8TmdF1gD4t",
+      "E6gur9Jw8675DCR7GpJVhoSrkruRgt8EdEVqLAc5RLUt",
+      "DTMpP9nUdBvJurud1QDKCD1vNpEe8i43ZmZ84NaMBacK"
+    ]
+  },
+  "bin_files": {
+    "5Sm2ecMeqohRkNpFJPWSqHL1BkA7AEW4ck8TmdF1gD4t": "bin_array_1.bin",
+    "E6gur9Jw8675DCR7GpJVhoSrkruRgt8EdEVqLAc5RLUt": "bin_array_2.bin",
+    "DTMpP9nUdBvJurud1QDKCD1vNpEe8i43ZmZ84NaMBacK": "bin_array_3.bin"
+  },
+  "quote_case": {
+    "amount_in": 100000,
+    "swap_for_y": false,
+    "commons_quote_exact_in": {
+      "amount_out": 68323,
+      "fee": 1047,
+      "protocol_fee": 0
+    }
+  }
+}

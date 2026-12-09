@@ -262,7 +262,11 @@ pub fn build_double_entry_journal(
         LedgerUnit::LoanTokenRaw,
         i128::from(flash_fee_raw),
     );
-    let token_counterparty = -(loan_token_delta_raw + i128::from(flash_fee_raw));
+    let flash_fee = i128::from(flash_fee_raw);
+    let token_sum = loan_token_delta_raw
+        .checked_add(flash_fee)
+        .ok_or(MathError::AddOverflow)?;
+    let token_counterparty = token_sum.checked_neg().ok_or(MathError::NegOverflow)?;
     push(
         &mut lines,
         LedgerAccount::ClearingCounterparty,
@@ -296,22 +300,29 @@ pub fn build_double_entry_journal(
         ata_rent_delta_lamports,
     );
     // Income is a credit when positive (`-realized_pnl_lamports`).
+    let income = i128::from(realized_pnl_lamports)
+        .checked_neg()
+        .ok_or(MathError::NegOverflow)?;
     push(
         &mut lines,
         LedgerAccount::IncomeRealizedPnl,
         LedgerUnit::Lamports,
-        -i128::from(realized_pnl_lamports),
+        income,
     );
     let lamport_sum = i128::from(base_fee_lamports)
-        + i128::from(priority_fee_lamports)
-        + i128::from(tip_lamports)
-        + ata_rent_delta_lamports
-        - i128::from(realized_pnl_lamports);
+        .checked_add(i128::from(priority_fee_lamports))
+        .and_then(|s| s.checked_add(i128::from(tip_lamports)))
+        .and_then(|s| s.checked_add(ata_rent_delta_lamports))
+        .ok_or(MathError::AddOverflow)?;
+    let lamport_sum = lamport_sum
+        .checked_sub(i128::from(realized_pnl_lamports))
+        .ok_or(MathError::SubUnderflow)?;
+    let clearing_counterparty = lamport_sum.checked_neg().ok_or(MathError::NegOverflow)?;
     push(
         &mut lines,
         LedgerAccount::ClearingCounterparty,
         LedgerUnit::Lamports,
-        -lamport_sum,
+        clearing_counterparty,
     );
 
     verify_double_entry_zero_sum(&lines)?;
