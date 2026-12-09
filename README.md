@@ -8,8 +8,10 @@ sizing, transaction composition, ingestion/state, and bot operations.
 **Scope:** Borrow token A -> DEX pool 1 swaps A->B -> DEX pool 2 swaps B->A -> repay A, all in one Solana Transaction v1 (up to 4,096 bytes), subject to the exact current protocol instruction rules.
 
 This repository is not certified production-ready trading software and makes
-no profitability guarantee. Mainnet live execution remains gated by the
-operational, security, and shadow-validation requirements below.
+no profitability guarantee. `Config::default` is Production with
+`enable_live_submit=true`. A configured signer in that mode submits.
+`SignerBackend::Disabled` builds no submitter, and Shadow or ReadOnly stays
+simulation-only even when the submit flag is true.
 
 ## Documentation (start here)
 
@@ -86,7 +88,13 @@ gates, without moving I/O into protocol crates:
 See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
 defaults. These features do **not** replace the production gates: shadow soak,
 provider fault-injection, independent review and human approval are still
-required, and live submission stays disabled by default.
+required. The code default is Production with `enable_live_submit=true`
+(operator approval 2026-12-09; `Config::default` in `crates/arb-config`).
+The signer backend stays `Disabled` until `SIGNER_BACKEND` is set, so
+bootstrap loads no keypair and builds no submitter. `APP_MODE=shadow` or
+`APP_MODE=read-only` stays simulation-only. `ENABLE_LIVE_SUBMIT=false`
+also keeps submission off. `CONFIG_PROFILE=shadow` changes the mode to
+Shadow and does not clear the submit flag.
 
 ## Ubuntu 24.04 VPS handoff
 
@@ -107,7 +115,7 @@ The VPS template is shadow-only: `APP_MODE=shadow`, `SIGNER_BACKEND=disabled`,
 - No stale-state fallback, guessed account metas, hard-coded dynamic fees, or silent Token-2022 assumptions.
 - Every quote carries slot/provenance, traversed bins, required accounts and fee breakdown.
 - Simulate the final compiled transaction; a quote simulation is not a guarantee of landing.
-- Live signing/submission remains disabled until every production gate passes.
+- Live submit is the code default. Signing still requires `SIGNER_BACKEND` other than `disabled`. Shadow and read-only modes do not submit.
 
 ## Important protocol caveat
 Meteora's public developer documentation describes the DLMM account model and SDK integrations, but the on-chain program source is not publicly open-sourced in the developer guide. Pin and verify the deployed program ID, IDL and SDK commit. Do not assume off-chain Rust helpers are suitable for on-chain CPI.
@@ -115,7 +123,7 @@ Meteora's public developer documentation describes the DLMM account model and SD
 
 ## Submission journal and realized accounting status
 
-The bot now persists signed Transaction V1 signatures before network dispatch, correlates Jito bundles to the locally extracted signature, waits for finalized signature status, fetches `getTransaction` with V1 support, reconciles exact loan-ATA token deltas plus actual fees/tips and wallet SOL balance movements, and writes an idempotent signature-keyed realized-PnL ledger. See [`docs/19-finalized-transaction-reconciliation.md`](docs/19-finalized-transaction-reconciliation.md) for the accounting invariants and remaining safety gates. The configured loan-mint valuation still needs a freshness-bounded oracle for non-WSOL assets. This follow-up has not been Rust-compiled in the current environment; live execution remains disabled.
+The bot now persists signed Transaction V1 signatures before network dispatch, correlates Jito bundles to the locally extracted signature, waits for finalized signature status, fetches `getTransaction` with V1 support, reconciles exact loan-ATA token deltas plus actual fees/tips and wallet SOL balance movements, and writes an idempotent signature-keyed realized-PnL ledger. See [`docs/19-finalized-transaction-reconciliation.md`](docs/19-finalized-transaction-reconciliation.md) for the accounting invariants and remaining safety gates. The configured loan-mint valuation still needs a freshness-bounded oracle for non-WSOL assets. With the default disabled signer, a live policy fails closed: dispatch reports that no submitter is configured.
 
 ## Discovery and Flash Sizing guide
 
