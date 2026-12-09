@@ -13,7 +13,7 @@ parity uses the pinned BPF artifact from the same SDK revision.
 | Local copy (optional) | `crates/arb-meteora-dlmm/tests/fixtures/artifacts/` — see README there |
 
 `.so` files are **not** committed (size); copy from the Cargo git checkout or run
-`cargo fetch -p arb-meteora-dlmm` first.
+`cargo fetch --locked` first.
 
 ## Upstream program-test (recommended)
 

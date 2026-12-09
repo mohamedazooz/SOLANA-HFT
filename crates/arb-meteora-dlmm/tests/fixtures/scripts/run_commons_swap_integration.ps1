@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 $Rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1"
 $Checkout = Join-Path $env:USERPROFILE ".cargo\git\checkouts\dlmm-sdk-b7e0ae9abf17c113\1532e54"
 if (-not (Test-Path $Checkout)) {
-    Write-Error "SDK checkout missing at $Checkout — run: cargo fetch -p arb-meteora-dlmm"
+    Write-Error "SDK checkout missing at $Checkout — run: cargo fetch --locked"
 }
 Push-Location $Checkout
 try {
