@@ -5,7 +5,7 @@ use arb_ingestion::{AccountUpdate, YellowstoneAccountNotice, YellowstoneGrpcConf
 use crossbeam_channel::Sender;
 use solana_pubkey::Pubkey;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 #[cfg_attr(not(feature = "geyser"), allow(dead_code))]
 pub(crate) const GRPC_PROVIDER: &str = "yellowstone-grpc";
@@ -53,12 +53,12 @@ fn run_grpc_loop(
 ) {
     #[cfg(feature = "geyser")]
     {
-        return crate::geyser_impl::run_grpc_loop(config, updates, tracked_keys);
+        crate::geyser_impl::run_grpc_loop(config, updates, tracked_keys)
     }
     #[cfg(not(feature = "geyser"))]
     {
         let _ = (config, updates, tracked_keys);
-        error!(
+        tracing::error!(
             "GRPC_ENDPOINT is set but bot was built without the `geyser` feature; \
              rebuild with `cargo build -p bot --features geyser`"
         );
