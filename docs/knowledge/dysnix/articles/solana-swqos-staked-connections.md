@@ -2,8 +2,8 @@
 
 **Tags:** `Tx Landing`, `RPC`, `Beam`, `Jito`
 
-**Source:** https://rpcfast.com/blog/solana-swqos-staked-connections  
-**Author:** Olha Diachuk. **Published:** 2026-07-07. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/solana-swqos-staked-connections
+**Author:** Olha Diachuk. **Published:** 2026-07-07. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.
 Summary only.
 
 ## What the article argues

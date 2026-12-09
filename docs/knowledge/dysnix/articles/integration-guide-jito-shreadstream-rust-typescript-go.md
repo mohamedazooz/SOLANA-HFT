@@ -2,9 +2,9 @@
 
 **Tags:** `ShredStream`, `Yellowstone gRPC`, `RPC`, `Solana HFT`
 
-**Source:** https://rpcfast.com/blog/integration-guide-jito-shreadstream-rust-typescript-go  
-The slug spells “shreadstream”. That is the URL.  
-**Published:** 2025-12-18. **Updated:** 2026-07-16. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/integration-guide-jito-shreadstream-rust-typescript-go
+The slug spells “shreadstream”. That is the URL.
+**Published:** 2025-12-18. **Updated:** 2026-07-16. **Retrieved:** 2026-12-08.
 Summary only. Code samples on the page were **not** copied.
 
 ## What the article argues

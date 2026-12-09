@@ -508,6 +508,7 @@ pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
 
+pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
 pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 

@@ -2,8 +2,8 @@
 
 **Tags:** `Tx Landing`, `Jito`, `RPC`, `Beam`
 
-**Source:** https://rpcfast.com/blog/how-to-land-transactions-solana  
-**Author:** Olha Diachuk. **Published:** 2026-03-15. **Updated:** 2026-11-06. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/how-to-land-transactions-solana
+**Author:** Olha Diachuk. **Published:** 2026-03-15. **Updated:** 2026-11-06. **Retrieved:** 2026-12-08.
 Summary only. Product parameters below are what the page printed, not checkout prices.
 
 ## What the article argues

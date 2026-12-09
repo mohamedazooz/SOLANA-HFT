@@ -2,8 +2,8 @@
 
 **Tags:** `MEV`, `RPC`, `Hardware`
 
-**Source:** https://dysnix.com/blog/dysnix-roadmap-mev-projects  
-**Author:** Daniel Yavorovych (CTO). **Published:** 2023-07-10. **Updated:** 2026-09-15. **Retrieved:** 2026-12-08.  
+**Source:** https://dysnix.com/blog/dysnix-roadmap-mev-projects
+**Author:** Daniel Yavorovych (CTO). **Published:** 2023-07-10. **Updated:** 2026-09-15. **Retrieved:** 2026-12-08.
 Summary only. The update date did not refresh the technical examples.
 
 ## What the article argues

@@ -2,8 +2,8 @@
 
 **Tags:** `Tx Landing`, `Jito`, `Arbitrage`, `RPC`
 
-**Source:** https://rpcfast.com/blog/solana-transaction-fees-explained  
-**Author:** Olha Diachuk. **Published:** 2026-06-05. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/solana-transaction-fees-explained
+**Author:** Olha Diachuk. **Published:** 2026-06-05. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.
 Summary only. Fee constants below are the article’s reading of Solana docs. This pass did not re-fetch those docs (Solana MCP failed earlier).
 
 ## What the article argues

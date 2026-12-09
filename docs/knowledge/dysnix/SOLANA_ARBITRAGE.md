@@ -2,7 +2,7 @@
 
 **Tags:** `Arbitrage`, `Solana HFT`, `Meteora`, `Jito`, `Tx Landing`
 
-Source: https://dysnix.com/blog/solana-arbitrage-bot-setup  
+Source: https://dysnix.com/blog/solana-arbitrage-bot-setup
 Published **2026-05-05**, updated **2026-09-15**. Author Maksym Bohdan. Summary only.
 
 ## What the article argues

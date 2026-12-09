@@ -2,8 +2,8 @@
 
 **Tags:** `Tx Landing`, `Jito`, `RPC`
 
-**Source:** https://rpcfast.com/blog/why-do-solana-transactions-get-dropped  
-**Author:** Maksym Bogdan. **Published:** 2026-06-03. **Updated:** 2026-10-29. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/why-do-solana-transactions-get-dropped
+**Author:** Maksym Bogdan. **Published:** 2026-06-03. **Updated:** 2026-10-29. **Retrieved:** 2026-12-08.
 Summary only.
 
 ## What the article argues

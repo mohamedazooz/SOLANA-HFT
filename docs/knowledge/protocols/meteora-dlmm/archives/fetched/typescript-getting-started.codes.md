@@ -10,21 +10,21 @@ Narrative and tables: open the source URL. KB math: `02`–`04` in parent direct
 
 ```bash theme={"system"}
 > npm install @meteora-ag/dlmm @solana/web3.js
-> 
+>
 ```
 
 ## Block 2 (`bash theme={"system"}`)
 
 ```bash theme={"system"}
 > pnpm install @meteora-ag/dlmm @solana/web3.js
-> 
+>
 ```
 
 ## Block 3 (`bash theme={"system"}`)
 
 ```bash theme={"system"}
 > yarn add @meteora-ag/dlmm @solana/web3.js
-> 
+>
 ```
 
 ## Block 4 (`typescript theme={"system"}`)

@@ -2,8 +2,8 @@
 
 **Tags:** `Jito`, `MEV`, `ShredStream`, `Tx Landing`, `Arbitrage`
 
-**Source:** https://rpcfast.com/blog/jito-explained-bundles-tips-mev-solana  
-**Author:** Maksym Bogdan. **Published:** 2026-05-21. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/jito-explained-bundles-tips-mev-solana
+**Author:** Maksym Bogdan. **Published:** 2026-05-21. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.
 Summary only. Vendor article. RPC Fast is the author’s product. Benchmarks are self-reported.
 
 ## What the article argues

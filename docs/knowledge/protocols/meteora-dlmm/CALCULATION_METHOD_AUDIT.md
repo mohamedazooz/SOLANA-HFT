@@ -1,9 +1,9 @@
 # Meteora DLMM (`lb_clmm`) — calculation method audit
 
-**Retrieval date:** 2026-12-08  
-**Pinned SDK:** `commons` @ `1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1` ([`dlmm-sdk`](https://github.com/MeteoraAg/dlmm-sdk))  
-**Adapter:** `crates/arb-meteora-dlmm/src/lib.rs`  
-**Local `commons` checkout (Cargo git cache):**  
+**Retrieval date:** 2026-12-08
+**Pinned SDK:** `commons` @ `1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1` ([`dlmm-sdk`](https://github.com/MeteoraAg/dlmm-sdk))
+**Adapter:** `crates/arb-meteora-dlmm/src/lib.rs`
+**Local `commons` checkout (Cargo git cache):**
 `%USERPROFILE%\.cargo\git\checkouts\dlmm-sdk-b7e0ae9abf17c113\1532e54\`
 
 ---

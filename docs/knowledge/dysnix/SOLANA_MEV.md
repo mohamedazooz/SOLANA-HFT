@@ -2,7 +2,7 @@
 
 **Tags:** `MEV`, `Jito`, `Yellowstone gRPC`, `ShredStream`, `Tx Landing`, `Beam`
 
-Source: https://dysnix.com/blog/solana-mev-infrastructure  
+Source: https://dysnix.com/blog/solana-mev-infrastructure
 Published and updated **2026-11-05**. Author Maksym Bohdan. The URL https://dysnix.com/blog/solana-rpc-for-mev returned the same article on 2026-12-08.
 
 The author writes that RPC Fast is their product and that Beam numbers are their own benchmark. That sentence is the right frame for the rest.

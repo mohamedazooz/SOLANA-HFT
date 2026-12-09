@@ -2,8 +2,8 @@
 
 **Tags:** `MEV`, `Arbitrage`, `Jito`, `TxStream`, `Beam`, `Meteora`
 
-**Source:** https://rpcfast.com/blog/solana-mev  
-**Author:** Maksym Bogdan. **Published:** 2025-05-12. **Updated:** 2026-10-29. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/solana-mev
+**Author:** Maksym Bogdan. **Published:** 2025-05-12. **Updated:** 2026-10-29. **Retrieved:** 2026-12-08.
 Summary only. This is the RPC Fast URL, not https://dysnix.com/blog/solana-mev-infrastructure (already used as S6).
 
 ## What the article argues

@@ -1,6 +1,6 @@
 # Layering execution bundle | حزمة طبقات التنفيذ
 
-**Folder:** `docs/agents/layering-execution/`  
+**Folder:** `docs/agents/layering-execution/`
 **Related Cursor subagents:** [`.cursor/agents/layering/`](../../../.cursor/agents/layering/README.md)
 
 هذا المجلد يجمع **الخطة الكاملة** (6 مراحل) و**روستر الوكلاء الأربعة** لمهمة فصل الطبقات، حوضين

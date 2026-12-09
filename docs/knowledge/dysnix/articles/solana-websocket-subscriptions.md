@@ -2,8 +2,8 @@
 
 **Tags:** `WebSocket`, `RPC`, `Yellowstone gRPC`, `Solana HFT`
 
-**Source:** https://rpcfast.com/blog/solana-websocket-subscriptions  
-**Author:** Olha Diachuk. **Published:** 2026-06-24. **Updated:** 2026-11-06. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/solana-websocket-subscriptions
+**Author:** Olha Diachuk. **Published:** 2026-06-24. **Updated:** 2026-11-06. **Retrieved:** 2026-12-08.
 Summary only. This page is the one RPC Fast article that still treats JSON-RPC PubSub as a production ingestion path.
 
 ## What the article argues

@@ -1,6 +1,6 @@
 # Layering execution — agent roster | روستر الوكلاء
 
-**Group:** `layering-execution`  
+**Group:** `layering-execution`
 **Plan:** [`PLAN.md`](PLAN.md)
 
 ## الوكلاء الأربعة | Four agents

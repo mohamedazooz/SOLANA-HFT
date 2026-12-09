@@ -2,8 +2,8 @@
 
 **Tags:** `Jito`, `Tx Landing`, `ShredStream`, `Yellowstone gRPC`
 
-**Source:** https://rpcfast.com/blog/how-to-improve-your-jito-bundle-landing-rate-on-solana  
-**Author:** Maksym Bogdan. **Published:** 2026-07-13. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/how-to-improve-your-jito-bundle-landing-rate-on-solana
+**Author:** Maksym Bogdan. **Published:** 2026-07-13. **Updated:** 2026-09-07. **Retrieved:** 2026-12-08.
 Summary only. Same author and product as [jito-explained-bundles-tips-mev-solana.md](jito-explained-bundles-tips-mev-solana.md). Repeating a claim here is not a second measurement.
 
 ## What the article argues

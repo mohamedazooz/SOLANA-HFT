@@ -1,6 +1,6 @@
 # Cursor subagents — layering execution group
 
-**Group id:** `layering-execution`  
+**Group id:** `layering-execution`
 **Docs index:** [`docs/agents/layering-execution/README.md`](../../../docs/agents/layering-execution/README.md)
 
 | File | `name` (invoke this) |

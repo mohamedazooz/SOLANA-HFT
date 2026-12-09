@@ -6,7 +6,7 @@ Two layers: what Dysnix published, and what we re-checked on **2026-12-08**. Dys
 
 ## Dysnix comparison page
 
-https://dysnix.com/blog/helius-vs-quicknode-vs-alchemy-vs-chainstack-vs-rpcfast  
+https://dysnix.com/blog/helius-vs-quicknode-vs-alchemy-vs-chainstack-vs-rpcfast
 Updated **2026-11-10**. Disclaimer: features and prices checked against official sources on **2026-10-27**. Performance numbers are attributed to their publishers. The Beam 330 ms vs 457 ms line is **not** a five-vendor shootout. The article says so. Class: **marketing** if that delta is used to rank Helius or QuickNode.
 
 Their table’s own free row (October check): RPC Fast 1.5M CU and 15 rps; Helius 1M credits and 10 rps; QuickNode 10M credits as a **one-month trial**; Alchemy 30M CU; Chainstack 3M request units. Entry paid prices on that page (Focus $45, Helius Developer $49, QuickNode Build $49, Chainstack Growth $49, Alchemy PAYG) were **not** re-verified except Helius Free and RPC Fast’s December pricing page, which already moved (Focus printed at **$44** on 2026-12-08, not $45).

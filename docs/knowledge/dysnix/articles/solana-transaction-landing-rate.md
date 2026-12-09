@@ -2,8 +2,8 @@
 
 **Tags:** `Tx Landing`, `Benchmarks`, `Claims`, `Beam`
 
-**Source:** https://rpcfast.com/blog/solana-transaction-landing-rate  
-**Author:** Maksym Bogdan. **Published:** 2026-09-30. **Updated:** 2026-09-30. **Retrieved:** 2026-12-08.  
+**Source:** https://rpcfast.com/blog/solana-transaction-landing-rate
+**Author:** Maksym Bogdan. **Published:** 2026-09-30. **Updated:** 2026-09-30. **Retrieved:** 2026-12-08.
 Summary only. This page is the most useful of the landing set because it argues against headline percentages.
 
 ## What the article argues

@@ -2,8 +2,8 @@
 
 **Tags:** `RPC`, `Pricing`, `Free tier`, `Benchmarks`, `Hardware`
 
-**Source:** https://dysnix.com/blog/solana-node-providers  
-**Author:** Olha Diachuk. **Published:** 2026-01-25. **Updated:** 2026-09-16. **Retrieved:** 2026-12-08.  
+**Source:** https://dysnix.com/blog/solana-node-providers
+**Author:** Olha Diachuk. **Published:** 2026-01-25. **Updated:** 2026-09-16. **Retrieved:** 2026-12-08.
 Summary only. Comparison marketing. The page tells the reader to re-check benchmarks. This note does not rank providers.
 
 ## What the article argues
