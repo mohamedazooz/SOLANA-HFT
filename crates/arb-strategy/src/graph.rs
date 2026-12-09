@@ -294,13 +294,6 @@ pub fn evaluate_multi_hop_route(
             route.hops.len()
         )));
     }
-    require_same_mint_identity(
-        dex,
-        view,
-        &route.loan_mint,
-        &route.hops[0].pool,
-        &route.hops[route.hops.len() - 1].pool,
-    )?;
 
     let mut seen_pools = HashSet::with_capacity(route.hops.len());
     for (idx, hop) in route.hops.iter().enumerate() {
@@ -336,6 +329,7 @@ pub fn evaluate_multi_hop_route(
         } else {
             None
         };
+        let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
         if idx > 0 {
             require_same_mint_identity(
                 dex,
@@ -345,7 +339,15 @@ pub fn evaluate_multi_hop_route(
                 &hop.pool,
             )?;
         }
-        let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
+        if idx + 1 == route.hops.len() {
+            require_same_mint_identity(
+                dex,
+                view,
+                &route.loan_mint,
+                &route.hops[0].pool,
+                &hop.pool,
+            )?;
+        }
         if verified_dir != hop.direction {
             return Err(ArbError::Routing(format!(
                 "hop {idx} pool {} direction mismatch: expected {:?} ({} -> {}), got {:?} ({} -> {})",

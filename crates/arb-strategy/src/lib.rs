@@ -278,6 +278,16 @@ pub fn evaluate_loop(
             "leg A output equals the loan mint; loop is degenerate".into(),
         ));
     }
+
+    // Resolve pool B before comparing mint identity. A pool that does not
+    // list the mint is a routing disconnect, not an identity mismatch.
+    let dir_b = derive_leg_direction(
+        dex,
+        &loop_def.pool_b,
+        view,
+        &dir_a.output_mint,
+        Some(&loop_def.loan_mint),
+    )?;
     require_same_mint_identity(
         dex,
         view,
@@ -299,14 +309,6 @@ pub fn evaluate_loop(
             "leg A produces zero output; pool has no liquidity in range".into(),
         ));
     }
-
-    let dir_b = derive_leg_direction(
-        dex,
-        &loop_def.pool_b,
-        view,
-        &dir_a.output_mint,
-        Some(&loop_def.loan_mint),
-    )?;
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
