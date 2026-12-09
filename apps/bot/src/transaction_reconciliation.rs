@@ -361,11 +361,16 @@ pub fn reconcile_finalized_transaction(
     };
     let magnitude = i64::try_from(magnitude).map_err(|_| "realized PnL exceeds i64")?;
     let token_pnl = if token_delta < 0 {
-        -magnitude
+        magnitude
+            .checked_neg()
+            .ok_or("realized PnL magnitude neg overflow")?
     } else {
         magnitude
     };
-    let realized = i128::from(token_pnl) - i128::from(fee) - i128::from(tip_lamports);
+    let realized = i128::from(token_pnl)
+        .checked_sub(i128::from(fee))
+        .and_then(|v| v.checked_sub(i128::from(tip_lamports)))
+        .ok_or("net realized PnL overflow")?;
     let realized = i64::try_from(realized).map_err(|_| "net realized PnL exceeds i64")?;
     let slot = parse_u64(
         result.get("slot").ok_or("transaction slot missing")?,

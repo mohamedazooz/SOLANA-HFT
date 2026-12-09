@@ -1,0 +1,52 @@
+{
+  "vector_id": "sdk-spl-test-pair-etad",
+  "evidence_class": "VERIFIED_IN_OFFICIAL_SDK",
+  "provenance": {
+    "source": "MeteoraAg/dlmm-sdk commons/tests/fixtures and tests/integration/test_swap.rs",
+    "git_rev": "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1",
+    "copied_to_repo": "2026-12-08",
+    "note": "Historical mainnet account bytes bundled with the pinned SDK. Not a fresh RPC pull."
+  },
+  "network": "mainnet-beta",
+  "lb_pair": "EtAdVRLFH22rjWh3mcUasKFF27WtHhsaCvK27tPFFWig",
+  "accounts": {
+    "lb_pair": "EtAdVRLFH22rjWh3mcUasKFF27WtHhsaCvK27tPFFWig",
+    "oracle": "Fnkg415DEx72GSPooKUWTbPS9wzKucQe4qnvFrrvcZK2",
+    "bin_array_1": "5Sm2ecMeqohRkNpFJPWSqHL1BkA7AEW4ck8TmdF1gD4t",
+    "bin_array_2": "E6gur9Jw8675DCR7GpJVhoSrkruRgt8EdEVqLAc5RLUt",
+    "bin_array_3": "DTMpP9nUdBvJurud1QDKCD1vNpEe8i43ZmZ84NaMBacK",
+    "token_x_mint": "Df6yfrKC8kZE3KNkrHERKzAetSxbrWeniQfyJY4Jpump",
+    "token_y_mint": "So11111111111111111111111111111111111111112",
+    "reserve_x": "BmW4cCRpJwwL8maFB1AoAuEQf96t64Eq5gUvXikZardM",
+    "reserve_y": "FDZDrPtCjmSHeq14goCxp5pCJSRekSXY3XSgGz5Rvass"
+  },
+  "files": {
+    "lb_pair": "lb_pair.bin",
+    "oracle": "oracle.bin",
+    "bin_array_1": "bin_array_1.bin",
+    "bin_array_2": "bin_array_2.bin",
+    "bin_array_3": "bin_array_3.bin",
+    "token_x_mint": "token_x_mint.bin",
+    "reserve_x": "reserve_x.bin",
+    "reserve_y": "reserve_y.bin"
+  },
+  "quote_cases": [
+    {
+      "name": "y_to_x_exact_in_100k",
+      "amount_in": 100000,
+      "swap_for_y": false,
+      "clock": {
+        "slot": 100,
+        "epoch": 0,
+        "unix_timestamp": 1700000000
+      },
+      "commons_quote_exact_in": {
+        "amount_out": 68323,
+        "fee": 1047,
+        "protocol_fee": 0,
+        "observed": "2026-12-08",
+        "test": "sdk_historical_mainnet_bytes_quote_matches_commons_and_adapter"
+      }
+    }
+  ]
+}

@@ -15,6 +15,3 @@ solana-instruction = { workspace = true }
 solana-sdk = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }
-# Enables the additive `openssl-vendored` feature so the unconditional openssl
-# dependency of solana-secp256r1-program builds without a system libssl.
-solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }

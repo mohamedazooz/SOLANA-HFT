@@ -462,7 +462,15 @@ impl RaydiumCpmmAdapter {
             ))
             .into());
         }
-        view.require(&state.observation_key)?;
+        // The observation account must be owned by this program; existence
+        // alone would accept an unrelated account at the declared key.
+        let observation = view.require(&state.observation_key)?;
+        if observation.owner != self.program_id {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: self.program_id.to_string(),
+                actual: observation.owner.to_string(),
+            }));
+        }
 
         let (net_0, net_1) = self.net_vault_amounts(&state, (vault_0_amount, vault_1_amount))?;
         let (in_net, out_net) = if swap_for_y.0 {

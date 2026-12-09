@@ -97,9 +97,9 @@ fn build_pool_fixture(
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = *mint_x;
     lb_pair.token_y_mint = *mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.reserve_x = commons::derive_reserve_pda(*mint_x, *pool).0;
+    lb_pair.reserve_y = commons::derive_reserve_pda(*mint_y, *pool).0;
+    lb_pair.oracle = commons::derive_oracle_pda(*pool).0;
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
 
@@ -157,8 +157,11 @@ fn build_fixture() -> Fixture {
     reserve.last_update.stale = 0;
     reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = loan_mint;
-    reserve.liquidity.supply_vault = Pubkey::new_unique();
-    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    let vault_pdas = klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
+    reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
+    reserve.liquidity.fee_vault = vault_pdas.fee_vault;
+    reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
+    reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
     reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
     reserve.liquidity.token_program = spl_token::ID;
     reserve.config.status = 0;
@@ -184,22 +187,22 @@ fn build_fixture() -> Fixture {
         snap(
             &pool_a_fix.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&pool_a_fix.reserve_x, &loan_mint, pool_reserve_amount),
+            token_account_bytes(&pool_a, &loan_mint, pool_reserve_amount),
         ),
         snap(
             &pool_a_fix.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&pool_a_fix.reserve_y, &mid_mint, pool_reserve_amount),
+            token_account_bytes(&pool_a, &mid_mint, pool_reserve_amount),
         ),
         snap(
             &pool_b_fix.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&pool_b_fix.reserve_x, &loan_mint, pool_reserve_amount),
+            token_account_bytes(&pool_b, &loan_mint, pool_reserve_amount),
         ),
         snap(
             &pool_b_fix.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&pool_b_fix.reserve_y, &mid_mint, pool_reserve_amount),
+            token_account_bytes(&pool_b, &mid_mint, pool_reserve_amount),
         ),
         snap(&pool_a_fix.oracle, &dex.program_id(), oracle_bytes()),
         snap(&pool_b_fix.oracle, &dex.program_id(), oracle_bytes()),
@@ -697,6 +700,11 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
     reserve.liquidity.mint_decimals = 6;
     reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
     reserve.liquidity.token_program = spl_token::ID;
+    let vault_pdas = klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
+    reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
+    reserve.liquidity.fee_vault = vault_pdas.fee_vault;
+    reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
+    reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
     reserve.config.status = 0;
     reserve.config.fees.flash_loan_fee_sf = 0;
     let mut reserve_data = klend_interface::state::Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
@@ -710,7 +718,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
             snap(
                 &fix.reserve_x,
                 &spl_token::ID,
-                token_account_bytes(&fix.reserve_x, &mint_a, 10_000_000_000),
+                token_account_bytes(&p, &mint_a, 10_000_000_000),
             ),
         );
         entries.insert(
@@ -718,7 +726,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
             snap(
                 &fix.reserve_y,
                 &spl_token::ID,
-                token_account_bytes(&fix.reserve_y, &mint_b, 10_000_000_000),
+                token_account_bytes(&p, &mint_b, 10_000_000_000),
             ),
         );
         entries.insert(
@@ -740,7 +748,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_ab.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&fix_ab.reserve_x, &mint_a, 10_000_000_000),
+            token_account_bytes(&pool_ab, &mint_a, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -748,7 +756,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_ab.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&fix_ab.reserve_y, &mint_b, 10_000_000_000),
+            token_account_bytes(&pool_ab, &mint_b, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -756,7 +764,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_bc.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&fix_bc.reserve_x, &mint_b, 10_000_000_000),
+            token_account_bytes(&pool_bc, &mint_b, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -764,7 +772,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_bc.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&fix_bc.reserve_y, &mint_c, 10_000_000_000),
+            token_account_bytes(&pool_bc, &mint_c, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -772,7 +780,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_ca.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&fix_ca.reserve_x, &mint_c, 10_000_000_000),
+            token_account_bytes(&pool_ca, &mint_c, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -780,7 +788,7 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(
             &fix_ca.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&fix_ca.reserve_y, &mint_a, 10_000_000_000),
+            token_account_bytes(&pool_ca, &mint_a, 10_000_000_000),
         ),
     );
     for m in [mint_a, mint_b, mint_c] {

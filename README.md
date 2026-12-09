@@ -31,7 +31,7 @@ Current code audit (discovery / hot path / profit): [`docs/audit/`](docs/audit/R
 2. `docs/00-project-overview-ar.md`
 3. `docs/01-architecture.md`
 4. `docs/02-workspace-and-crate-ownership.md`
-5. `docs/meteora/00-index.md`
+5. `docs/meteora/00-index.md` and the verified protocol KB `docs/knowledge/protocols/meteora-dlmm/README.md`
 6. `docs/kamino/00-index.md`
 7. `docs/11-single-bin-flash-loan-sizing.md` (single-bin flash-loan sizing model: `Δ*`)
 8. `docs/12-cross-dex-opportunity-evaluation.md` (4-stage opportunity funnel: marginal filter, absolute-profit sizing, net-profit hurdle with dynamic Jito tip, EV ranking)
@@ -45,6 +45,7 @@ Current code audit (discovery / hot path / profit): [`docs/audit/`](docs/audit/R
 16. `docs/reports/HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
 17. `docs/roadmap/phase-plan.md`
 18. `docs/adr/0002-landing-aware-ranking-and-feed-batching.md` (landing-aware sizing + bounded WebSocket batches)
+19. `docs/agents/layering-execution/` (plan + agents L1–L4) + `docs/adr/0004-multi-source-write-version-and-feed-merge.md` (gRPC/WS layering)
 
 ## Latest implementation work
 
@@ -86,7 +87,7 @@ gates, without moving I/O into protocol crates:
 See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
 defaults. These features do **not** replace the production gates: shadow soak,
 provider fault-injection, independent review and human approval are still
-required, and live submission stays disabled by default.
+required. The code default is Production with `enable_live_submit=true` (operator approval 2026-12-09). The signer stays disabled until `SIGNER_BACKEND` is set, and `CONFIG_PROFILE=shadow` turns live submit off.
 
 ## Ubuntu 24.04 VPS handoff
 

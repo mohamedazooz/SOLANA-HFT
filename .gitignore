@@ -20,3 +20,16 @@ __pycache__/
 
 # Local test run captures (not documentation)
 TEST_REPORT_RUN.txt
+
+# Pinned DLMM BPF copies (see crates/arb-meteora-dlmm/tests/fixtures/artifacts/README.md)
+crates/arb-meteora-dlmm/tests/fixtures/artifacts/*.so
+
+# Knowledge-crawl scratch state (digests/extract passes); promoted articles
+# live under docs/knowledge/dysnix/articles/.
+docs/knowledge/dysnix/_sitemap_tmp/
+
+# OS and linker junk. Not source.
+.DS_Store
+Thumbs.db
+*.pdb
+*.obj

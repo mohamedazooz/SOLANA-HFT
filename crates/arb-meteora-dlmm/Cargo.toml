@@ -19,10 +19,12 @@ solana-sdk = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }
 anyhow = "1"
-# Enables the additive `openssl-vendored` feature so the unconditional openssl
-# dependency of solana-secp256r1-program builds without a system libssl.
-solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 
 [dev-dependencies]
 solana-sdk = { workspace = true }
 bytemuck = { workspace = true }
+serde_json = "1"
+
+[[example]]
+name = "list_swap_bin_arrays"
+path = "examples/list_swap_bin_arrays.rs"

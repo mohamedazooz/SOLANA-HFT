@@ -19,6 +19,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         wallet,
         feed_programs,
         cycle_limit,
+        _grpc_worker: _,
     } = runtime;
 
     if cycle_limit == Some(0) {
@@ -40,7 +41,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     bot.store.set_live_feed_active(true);
     let mut consecutive_failures: u32 = 0;
     let mut cycles: u64 = 1;
-    let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet, true) {
+    let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet) {
         Ok(had_error) => had_error,
         Err(err) => {
             error!(error = %err, "initial bootstrap failed; continuing on the websocket cycle");
@@ -158,7 +159,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                     }
 
                     cycles += 1;
-                    match bot.run_cycle(&blockhash_source, &wallet, false) {
+                    match bot.run_cycle(&blockhash_source, &wallet) {
                         Ok(had_error) => {
                             if record_cycle_outcome(
                                 &bot,

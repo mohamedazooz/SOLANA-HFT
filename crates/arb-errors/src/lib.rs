@@ -68,6 +68,8 @@ pub enum MathError {
     AddOverflow,
     #[error("checked sub underflow")]
     SubUnderflow,
+    #[error("checked neg overflow")]
+    NegOverflow,
     #[error("checked mul overflow")]
     MulOverflow,
     #[error("division by zero")]

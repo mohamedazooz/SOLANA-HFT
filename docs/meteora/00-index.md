@@ -1,5 +1,8 @@
 # Meteora DLMM Study Index
 
+Verified protocol knowledge base (pinned SDK, evidence classes):
+[`knowledge/protocols/meteora-dlmm/README.md`](../knowledge/protocols/meteora-dlmm/README.md).
+
 Read in order:
 1. `01-protocol-model.md`
 2. `02-accounts-pdas-bin-arrays.md`

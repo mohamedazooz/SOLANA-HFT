@@ -1,0 +1,62 @@
+# Open questions
+
+Unresolved after the 2026-12-08 pass. None of these were guessed into the
+formula pages.
+
+1. **Deployed bytecode versus `commons` `1532e54`.** BPF artifacts ship in the
+   pinned SDK checkout (`artifacts/lb_clmm.so`). Run
+   `tests/fixtures/scripts/run_commons_swap_integration.ps1` locally for program-test
+   evidence. No `solana program dump` of live mainnet bytecode and no in-repo RPC
+   `simulateTransaction` harness yet. Default CI remains quote-level only.
+
+2. **Live pool vector.** Addressed for quotes (not simulation):
+   `VALIDATION_TEST_VECTORS.md`, `tests/fixtures/sdk_mainnet/…`, and
+   `tests/sdk_historical_vector.rs`. Live pull at slot `479042184` under
+   `tests/fixtures/live_mainnet/`. Residual: same-slot bundle, operator RPC
+   policy, and `simulateTransaction` vs `quote_exact_in`.
+
+3. **Composition fee implementation site.** The formulas page describes it.
+   `commons/src` has no `composition_fee` symbol. It may live only in the
+   closed program or in the TypeScript client. Irrelevant to swap quotes
+   until a deposit path is built.
+
+4. **Reward update during swap.** The formulas page says v2 swaps can split
+   rewards across crossed bins. The exact-in quote return struct has no
+   reward fields. Whether a swap changes bin reward checkpoints in a way
+   that affects output was not confirmed. Output math read here does not
+   subtract rewards from `amount_out`.
+
+5. **`fee_on_input` on an invalid mode byte.** The SDK treats unknown modes
+   as input-fee. On-chain behavior for the same byte is unknown without the
+   program.
+
+6. **GitHub `MeteoraAg/docs` MDX versus Mintlify.** `docs/meteora/00-index.md`
+   still points at the GitHub tree. Those URLs were not re-fetched. Prefer
+   `https://docs.meteora.ag/` until someone checks the GitHub tree.
+
+7. **DLMM Pro program id and whether any "DLMM" pool in the bot universe is
+   actually Pro.** This KB does not list a Pro program id because the Pro
+   pages were not fully read. A pool owned by a different program must not
+   enter `arb-meteora-dlmm`.
+
+8. **Current paid RPC plan for the VPS.** Vendor list prices were collected.
+   The host, plan, and WebSocket connection count actually configured in
+   `/etc/solana-hft` were not read. Do not put that host's secrets into this
+   file.
+
+9. **Multi-bin variable-fee `cargo test` (workspace).** Addressed in
+   `crates/arb-meteora-dlmm/tests/fixtures.rs`:
+   `volatility_accumulator_raises_fee_monotonically_and_matches_sdk_formula`
+   (accumulator math) and
+   `adapter_quote_matches_independent_sdk_math_with_fees_across_bins`
+   (two-bin exact-in quote with rising variable fee vs an independent
+   formula mirror). No live RPC or `lb_clmm.so`. Residual: only
+   `golden_quote_matches_pinned_commons_without_host_or_composition_deduction`
+   calls `commons::quote_exact_in` directly (single bin). A second direct
+   SDK call on the two-bin ladder would be optional redundancy, not required
+   for adapter parity. `06-numerical-validation.md` defers multi-bin variable
+   fee to those Rust tests (not the Python script).
+
+10. **Host fee if `hostFeeIn` is ever a real token account.** Current build
+    uses the program-id placeholder. The on-chain host transfer was not
+    executed.

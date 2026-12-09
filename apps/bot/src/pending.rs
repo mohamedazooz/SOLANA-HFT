@@ -21,6 +21,11 @@ use tracing::{error, info, warn};
 use arb_state::reconcile::reconcile;
 
 use crate::bot::Bot;
+
+/// Remote tip accounts must be a non-empty subset of the configured allowlist.
+pub(crate) fn jito_tip_accounts_match(remote: &[String], allowlist: &HashSet<String>) -> bool {
+    !remote.is_empty() && remote.iter().all(|account| allowlist.contains(account))
+}
 use crate::realized_pnl_ledger::{PersistedDoubleEntryLine, RealizedPnlRecord};
 use crate::rpc::fetch_jito_tip_accounts;
 use crate::transaction_reconciliation::reconcile_finalized_transaction;
@@ -396,7 +401,8 @@ impl Bot {
 
     /// Polls Jito `getTipAccounts` on the configured cadence and validates
     /// against the configured allowlist (Plan §7.2 / F9). Any mismatch engages
-    /// the kill switch so no tip can go to an unapproved account.
+    /// the kill switch so no tip can go to an unapproved account. A transport
+    /// failure keeps the last verified allowlist.
     pub(crate) fn refresh_and_verify_jito_tip_accounts(&mut self) {
         if !self.jito_bundle_enabled || self.jito_tip_refresh_secs == 0 {
             return;
@@ -407,11 +413,12 @@ impl Bot {
         self.last_jito_tip_refresh = Instant::now();
         match fetch_jito_tip_accounts(&self.transport, &self.jito_block_engine_url) {
             Ok(remote) => {
-                let remote_set: HashSet<String> = remote.into_iter().collect();
-                if remote_set.is_empty() || !remote_set.is_subset(&self.jito_tip_allowlist) {
+                if !jito_tip_accounts_match(&remote, &self.jito_tip_allowlist) {
                     error!(
-                        "Jito getTipAccounts diverged from configured allowlist; dispatch continues"
+                        "Jito getTipAccounts diverged from configured allowlist; kill switch engaged"
                     );
+                    self.kill_switch
+                        .engage("Jito getTipAccounts diverged from configured allowlist");
                 }
             }
             Err(err) => {
@@ -776,5 +783,21 @@ mod tests {
         assert_eq!(stored.recompute_from_raw().unwrap(), 10_000);
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(wal);
+    }
+
+    #[test]
+    fn tip_allowlist_rejects_empty_and_unknown_accounts() {
+        use std::collections::HashSet;
+
+        let allowlist: HashSet<String> = ["allowed".to_string()].into_iter().collect();
+        assert!(super::jito_tip_accounts_match(
+            &["allowed".to_string()],
+            &allowlist
+        ));
+        assert!(!super::jito_tip_accounts_match(&[], &allowlist));
+        assert!(!super::jito_tip_accounts_match(
+            &["other".to_string()],
+            &allowlist
+        ));
     }
 }

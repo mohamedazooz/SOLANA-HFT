@@ -97,9 +97,9 @@ fn build_pool_fixture(
     lb_pair.activation_type = 0;
     lb_pair.token_x_mint = *mint_x;
     lb_pair.token_y_mint = *mint_y;
-    lb_pair.reserve_x = Pubkey::new_unique();
-    lb_pair.reserve_y = Pubkey::new_unique();
-    lb_pair.oracle = Pubkey::new_unique();
+    lb_pair.reserve_x = commons::derive_reserve_pda(*mint_x, *pool).0;
+    lb_pair.reserve_y = commons::derive_reserve_pda(*mint_y, *pool).0;
+    lb_pair.oracle = commons::derive_oracle_pda(*pool).0;
     lb_pair.base_key = Pubkey::new_unique();
     lb_pair.bin_array_bitmap[8] |= 1;
 
@@ -297,8 +297,11 @@ fn build_fixture_with_reserve(
     reserve.last_update.stale = 0;
     reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = loan_mint;
-    reserve.liquidity.supply_vault = Pubkey::new_unique();
-    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    let vault_pdas = klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
+    reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
+    reserve.liquidity.fee_vault = vault_pdas.fee_vault;
+    reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
+    reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
     reserve.liquidity.total_available_amount = reserve_available;
     reserve.liquidity.token_program = spl_token::ID;
     reserve.config.status = 0;
@@ -328,22 +331,22 @@ fn build_fixture_with_reserve(
         snap(
             &pool_a_fix.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&pool_a_fix.reserve_x, &loan_mint, pool_reserve_amount),
+            token_account_bytes(&pool_a, &loan_mint, pool_reserve_amount),
         ),
         snap(
             &pool_a_fix.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&pool_a_fix.reserve_y, &mid_mint, pool_reserve_amount),
+            token_account_bytes(&pool_a, &mid_mint, pool_reserve_amount),
         ),
         snap(
             &pool_b_fix.reserve_x,
             &spl_token::ID,
-            token_account_bytes(&pool_b_fix.reserve_x, &loan_mint, pool_reserve_amount),
+            token_account_bytes(&pool_b, &loan_mint, pool_reserve_amount),
         ),
         snap(
             &pool_b_fix.reserve_y,
             &spl_token::ID,
-            token_account_bytes(&pool_b_fix.reserve_y, &mid_mint, pool_reserve_amount),
+            token_account_bytes(&pool_b, &mid_mint, pool_reserve_amount),
         ),
         snap(&pool_a_fix.oracle, &dex.program_id(), oracle_bytes()),
         snap(&pool_b_fix.oracle, &dex.program_id(), oracle_bytes()),
@@ -567,12 +570,12 @@ fn disconnected_mid_mint_is_a_routing_error() {
             snap(
                 &fix.reserve_x,
                 &spl_token::ID,
-                token_account_bytes(&fix.reserve_x, &mint_z, BIN_LIQUIDITY),
+                token_account_bytes(&pool_c, &mint_z, BIN_LIQUIDITY),
             ),
             snap(
                 &fix.reserve_y,
                 &spl_token::ID,
-                token_account_bytes(&fix.reserve_y, &mint_w, BIN_LIQUIDITY),
+                token_account_bytes(&pool_c, &mint_w, BIN_LIQUIDITY),
             ),
             snap(&fix.oracle, &f.dex.program_id(), oracle_bytes()),
             snap(&mint_z, &spl_token::ID, classic_mint_bytes()),

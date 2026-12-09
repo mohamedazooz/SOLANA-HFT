@@ -53,6 +53,7 @@ pub(crate) struct Runtime {
     pub(crate) wallet: Pubkey,
     pub(crate) feed_programs: Vec<Pubkey>,
     pub(crate) cycle_limit: Option<u64>,
+    pub(crate) _grpc_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 fn inventory_has_pools(path: &str) -> ArbResult<bool> {
@@ -303,8 +304,25 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     }
-    let feed =
+    info!(
+        websocket_providers = ws_endpoints.len(),
+        websocket_primary = %redacted_url(ws_endpoints.first().expect("ws url")),
+        pipeline_capacity = config.runtime.pipeline_capacity,
+        "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
+    );
+    let mut feed =
         crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?;
+    let mut grpc_worker = None;
+    let mut grpc_tx = None;
+    let mut grpc_tracked_keys = None;
+    if config.runtime.grpc_endpoint.is_some() {
+        let (tx, grpc_rx) = crossbeam_channel::bounded(config.runtime.pipeline_capacity.max(64));
+        feed = feed.with_grpc_updates(grpc_rx);
+        grpc_tx = Some(tx);
+        grpc_tracked_keys = Some(Arc::new(std::sync::RwLock::new(
+            std::collections::BTreeSet::new(),
+        )));
+    }
 
     let keypair = match config.signer_backend {
         SignerBackend::FileKeypair => {
@@ -374,6 +392,7 @@ pub(crate) fn bootstrap(
             transport: Arc::clone(&transport),
             rpc_url: rpc_url.clone(),
             keypair,
+            skip_preflight: config.runtime.skip_preflight_on_send,
         }) as Box<dyn Submitter>
     });
     let simulator = Box::new(RpcSimulator {
@@ -558,6 +577,15 @@ pub(crate) fn bootstrap(
         .collect();
     let jito_tip_allowlist: HashSet<String> = jito_tip_accounts.iter().cloned().collect();
 
+    if let Some(keys) = grpc_tracked_keys.as_ref() {
+        if let Ok(mut guard) = keys.write() {
+            guard.extend(tracked_keys.iter().copied());
+        }
+    }
+    if let (Some(tx), Some(keys)) = (grpc_tx, grpc_tracked_keys.clone()) {
+        grpc_worker = crate::yellowstone_grpc::spawn_grpc_worker(&config, tx, keys);
+    }
+
     let bot = Bot {
         transport,
         fetcher,
@@ -571,6 +599,7 @@ pub(crate) fn bootstrap(
         risk,
         loops,
         tracked_keys,
+        grpc_tracked_keys,
         write_version_counter: AtomicU64::new(0),
         kill_switch,
         kill_switch_file: config.runtime.kill_switch_file.map(PathBuf::from),
@@ -601,7 +630,7 @@ pub(crate) fn bootstrap(
         last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
         audit,
-        discovery_cache: std::collections::HashMap::new(),
+        pool_bundle_cache: Default::default(),
         eval_parallelism: config.strategy.eval_parallelism,
         pending_exposures: std::collections::HashMap::new(),
         consecutive_reconcile_divergences: 0,
@@ -614,5 +643,6 @@ pub(crate) fn bootstrap(
         wallet,
         feed_programs,
         cycle_limit,
+        _grpc_worker: grpc_worker,
     }))
 }

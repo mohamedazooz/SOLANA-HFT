@@ -1,0 +1,33 @@
+---
+description: Mandatory Meteora DLMM knowledge review before any DLMM-related work
+alwaysApply: true
+---
+
+# Meteora DLMM — knowledge required
+
+This rule applies when **any** of the following is true:
+
+- Editing or reviewing `crates/arb-meteora-dlmm`, `arb-meteora-dlmm`, or `MeteoraDlmmAdapter`
+- Touching DLMM quotes, bin traversal, bitmap extension, dynamic fees, or swap instructions
+- Changing docs, tests, bot scanner, strategy, or config that reference `lb_clmm`, `LbPair`, or Meteora DLMM pools
+- User asks about DLMM math, Meteora bins, or adapter parity
+
+## Before you edit or advise
+
+1. Read `docs/knowledge/protocols/meteora-dlmm/README.md`.
+2. Read the matching topic page (`01`–`08`) and, for code work,
+   `SDK_SOURCE_INDEX.md` + `REPO_CODE_INDEX.md`.
+3. Confirm the pinned `commons` revision in `crates/arb-meteora-dlmm/Cargo.toml`.
+4. Use `.cursor/skills/meteora-dlmm-knowledge/SKILL.md` (read the protocol KB first) and `.cursor/skills/meteora-dlmm-engineering/SKILL.md` (implementation gate).
+
+## Product boundaries
+
+- Program: classic DLMM `lb_clmm` — bin step ladder. Not DLMM Pro ticks, not DAMM v2.
+- Adapter owns Meteora-specific logic only; no HTTP/WebSocket clients in the protocol crate.
+- Missing state, unknown fee inputs, unsupported token extensions → **reject**.
+- Do not reimplement DEX math outside pinned `commons` (see `AGENTS.md` rule 7).
+
+## After you verify something new
+
+Update the KB page, `SOURCE_REGISTRY.md`, and the code indexes if paths changed.
+Log unresolved on-chain parity in `OPEN_QUESTIONS.md`.

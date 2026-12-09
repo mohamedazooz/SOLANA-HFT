@@ -1,5 +1,13 @@
 # Multi-Agent Work Allocation
 
+## Layering execution bundle (Dec 2026)
+
+Four **numbered** Cursor subagents under [`.cursor/agents/layering/`](../../.cursor/agents/layering/README.md)
+with docs in [`layering-execution/`](layering-execution/README.md) (**L1–L4**, names `layering-*`).
+Use that roster for ingest/gRPC/pool/QA workstreams; this file remains the **general** crate ownership map.
+
+---
+
 ## Agent 0 — Architecture Owner / Integrator
 Owns interfaces, ADRs, workspace integration and final review. One owner only.
 

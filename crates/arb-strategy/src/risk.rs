@@ -195,6 +195,15 @@ impl PoolExposureLedger {
             *entry = entry.saturating_sub(amount);
         }
     }
+
+    pub fn exposure_raw(&self, pool: &Pubkey) -> u64 {
+        self.exposure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(pool)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -687,5 +696,24 @@ mod tests {
 
         ledger.record_realized_pnl(T0, -50);
         assert_eq!(ledger.daily_loss_lamports(T0), 50);
+    }
+
+    #[test]
+    fn pool_exposure_record_and_release_restores_cap_headroom() {
+        let ledger = PoolExposureLedger::new();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let amount = 1_000_000u64;
+        let cap = 1_500_000u64;
+        ledger.check(&pool_a, amount, cap).unwrap();
+        ledger.record(pool_a, amount);
+        ledger.check(&pool_a, amount, cap).unwrap_err();
+        ledger.release(&pool_a, amount);
+        assert_eq!(ledger.exposure_raw(&pool_a), 0);
+        ledger.check(&pool_a, amount, cap).unwrap();
+        ledger.record(pool_b, amount);
+        assert_eq!(ledger.exposure_raw(&pool_b), amount);
+        ledger.release(&pool_b, amount);
+        assert_eq!(ledger.exposure_raw(&pool_b), 0);
     }
 }

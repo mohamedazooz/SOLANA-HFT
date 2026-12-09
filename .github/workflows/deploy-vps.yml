@@ -25,6 +25,8 @@ jobs:
           components: rustfmt, clippy
       - name: Cargo Cache
         uses: Swatinem/rust-cache@v2
+      - name: Install system OpenSSL
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - name: Format Check
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -66,8 +68,8 @@ jobs:
             echo "VPS_HOST or VPS_USER secret is not configured; skipping SSH deploy."
             exit 0
           fi
-          if [ -z "$VPS_SSH_KEY" ] && [ -z "$VPS_SSH_KEY_B64" ]; then
-            echo "VPS_SSH_KEY or VPS_SSH_KEY_B64 must be set; skipping SSH deploy."
+          if [ -z "$VPS_SSH_KEY_B64" ] && [ -z "$VPS_SSH_KEY" ]; then
+            echo "VPS_SSH_KEY_B64 or VPS_SSH_KEY must be set; skipping SSH deploy."
             exit 0
           fi
           chmod +x dist/bot
@@ -75,7 +77,10 @@ jobs:
           mkdir -p ~/.ssh
           key_file=~/.ssh/id_deploy
           if [ -n "$VPS_SSH_KEY_B64" ]; then
-            printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 -d > "$key_file"
+            if ! printf '%s' "$VPS_SSH_KEY_B64" | tr -d '\r\n ' | base64 -d > "$key_file"; then
+              echo "::error::VPS_SSH_KEY_B64 is not valid base64."
+              exit 1
+            fi
           else
             printf '%s' "$VPS_SSH_KEY" | tr -d '\r' > "$key_file"
             if ! grep -q '^-----BEGIN .* PRIVATE KEY-----' "$key_file"; then

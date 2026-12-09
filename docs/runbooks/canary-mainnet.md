@@ -1,0 +1,62 @@
+# Canary and live mainnet gates
+
+Operator approval on 2026-12-09 set the code default to `AppMode::Production`
+and `enable_live_submit=true`. The signer backend stays `Disabled`. A process
+with no `SIGNER_KEYPAIR_JSON` and no keypair file does not build a submitter,
+so it cannot sign. When a signer is configured in the environment, that
+default submits.
+
+`APP_MODE` and `ENABLE_LIVE_SUBMIT` still override the default.
+`CONFIG_PROFILE=shadow` forces shadow mode and `enable_live_submit=false`.
+CI must not contain production keys.
+
+## Preconditions (all modes)
+
+- `cargo fmt --all -- --check`, `cargo test --workspace`, and
+  `cargo clippy --workspace --all-targets -- -D warnings` pass on the release commit.
+- ADR [0004](../adr/0004-multi-source-write-version-and-feed-merge.md) merge policy
+  verified under dual-feed soak (gRPC + WS) in shadow.
+- Kill switch file and `RiskLedger` limits configured in `config.json`.
+- Submission journal and realized PnL ledger paths are durable and backed up.
+
+## Shadow (explicit opt-out)
+
+- `APP_MODE=shadow` or `CONFIG_PROFILE=shadow`.
+- `CONFIG_PROFILE=shadow` also sets `enable_live_submit=false`.
+- `ENABLE_LIVE_SUBMIT=false` keeps the production mode from sending.
+- `SIGNER_BACKEND=disabled` on VPS templates (`docs/reports/HANDOFF.md`).
+- Ingest: WebSocket required; optional gRPC with
+  `cargo build -p bot --features geyser` when `GRPC_ENDPOINT` is set.
+
+## Canary (limited live intent, still gated)
+
+Canary means **prepared** transactions and full ops metrics, but submission stays
+off until both config and operator checkbox allow it.
+
+1. Run shadow soak ≥ documented minimum (`docs/runbooks/institutional-ops.md`).
+2. Set `APP_MODE=canary` only after soak metrics are stable (reject rate, slot skew,
+   reconciliation divergences, feed health).
+3. Keep `enable_live_submit=false` during canary **dry** period; verify simulate +
+   journal + exposure `record`/`release` pairing in logs.
+4. Tighten `risk` JSON: low `max_trades_per_minute`, pool exposure caps, daily loss cap.
+5. Human review: ADR 0004 dual-feed behavior, Kamino/Meteora validation paths,
+   and pending reconciliation (`apps/bot/src/pending.rs`).
+
+## Live mainnet-beta (explicit human approval)
+
+All must be true:
+
+- Written operator approval recorded (change ticket / sign-off).
+- `enable_live_submit=true` and signer backend enabled with KMS or HSM path
+  (ADR-0005; no keys on disk in CI).
+- `preflightCommitment=confirmed` aligned with blockhash source (default transport).
+- Jito tip allowlist verified on cadence.
+- Rollback: kill switch file, systemd stop, and journal replay procedure tested.
+
+**Never** enable live submit in CI or via unreviewed config drift.
+
+## Related docs
+
+- [layering-execution-plan.md](../roadmap/layering-execution-plan.md)
+- [0001-production-ops-layer.md](../adr/0001-production-ops-layer.md)
+- [15-execution-best-practices.md](../15-execution-best-practices.md)

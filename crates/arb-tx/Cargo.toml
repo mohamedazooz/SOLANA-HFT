@@ -22,10 +22,6 @@ solana-transaction-4 = { workspace = true }
 solana-keypair-4 = { workspace = true }
 solana-instruction-3 = { workspace = true }
 solana-address = { version = "2" }
-# Enables the additive `openssl-vendored` feature so the unconditional openssl
-# dependency of solana-secp256r1-program (via solana-sdk) builds without a
-# system libssl.
-solana-secp256r1-program = { version = "2.2", features = ["openssl-vendored"] }
 base64 = { workspace = true }
 bincode = "1.3"
 

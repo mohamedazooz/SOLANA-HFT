@@ -14,12 +14,16 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use solana_pubkey::Pubkey;
 use tracing::debug;
 
+pub mod channel_feed;
+pub mod composite_feed;
 pub mod data_feed;
 pub mod yellowstone;
+pub use channel_feed::ChannelAccountFeed;
+pub use composite_feed::CompositeDataFeed;
 pub use data_feed::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 pub use yellowstone::{
-    normalize_yellowstone_update, MultiSourceNormalizer, ProviderArrivalStats, StreamSourceKind,
-    YellowstoneAccountNotice, YellowstoneGrpcConfig,
+    is_chain_provider, normalize_yellowstone_update, MultiSourceNormalizer, ProviderArrivalStats,
+    StreamSourceKind, YellowstoneAccountNotice, YellowstoneGrpcConfig,
 };
 
 /// Raw account update from WebSocket PubSub or deterministic replay.

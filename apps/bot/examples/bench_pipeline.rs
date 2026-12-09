@@ -79,9 +79,9 @@ fn build_pool(
     lb.bin_step = 10;
     lb.token_x_mint = *mint_x;
     lb.token_y_mint = *mint_y;
-    lb.reserve_x = Pubkey::new_unique();
-    lb.reserve_y = Pubkey::new_unique();
-    lb.oracle = Pubkey::new_unique();
+    lb.reserve_x = commons::derive_reserve_pda(*mint_x, *pool).0;
+    lb.reserve_y = commons::derive_reserve_pda(*mint_y, *pool).0;
+    lb.oracle = commons::derive_oracle_pda(*pool).0;
     lb.base_key = Pubkey::new_unique();
     lb.bin_array_bitmap[8] |= 1;
     let mut lb_data = LB_PAIR_DISC.to_vec();
@@ -178,6 +178,11 @@ fn main() {
     reserve.liquidity.mint_decimals = 6;
     reserve.liquidity.total_available_amount = 1_000_000_000;
     reserve.liquidity.token_program = spl_token::ID;
+    let vault_pdas = klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
+    reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
+    reserve.liquidity.fee_vault = vault_pdas.fee_vault;
+    reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
+    reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
     let mut reserve_data = Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
     reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
     entries.insert(

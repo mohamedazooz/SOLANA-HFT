@@ -7,7 +7,7 @@
 //! re-sent.
 
 use arb_config::AppMode;
-use arb_errors::{ArbError, ArbResult, SimulationError};
+use arb_errors::{ArbError, ArbResult, SimulationError, TransactionError};
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
 use arb_tx::{ComposedFlashArb, SealedV1};
@@ -473,10 +473,20 @@ pub struct ExecutionPolicy {
 
 impl ExecutionPolicy {
     pub fn decide(&self) -> LandingDecision {
-        // Kill switch, simulation, risk admission, and signer policy still
-        // reject a bad attempt. Mode and `enable_live_submit` do not.
-        let _ = (self.app_mode, self.enable_live_submit);
-        LandingDecision::LiveSubmit
+        if self.app_mode.allows_live_submission() && self.enable_live_submit {
+            LandingDecision::LiveSubmit
+        } else {
+            let reason = if !self.enable_live_submit {
+                "enable_live_submit is false"
+            } else {
+                match self.app_mode {
+                    AppMode::ReadOnly => "read-only mode",
+                    AppMode::Shadow => "shadow mode",
+                    AppMode::Canary | AppMode::Production => "app mode blocks live submission",
+                }
+            };
+            LandingDecision::SimulateOnly { reason }
+        }
     }
 }
 
@@ -487,6 +497,7 @@ pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
 
+pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
 pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 
@@ -584,15 +595,28 @@ impl Executor {
         blockhash: &BlockhashContext,
         block_height: u64,
         risk: &arb_config::RiskConfig,
+        pre_simulation: Option<SimulationReport>,
     ) -> ArbResult<ExecutionOutcome> {
-        let _ = (blockhash, block_height);
+        if block_height.saturating_add(self.min_blockhash_margin)
+            > blockhash.last_valid_block_height
+        {
+            return Err(ArbError::Transaction(TransactionError::Blockhash));
+        }
         RiskGate::new(risk, &self.kill_switch).admit(plan, view, head_slot)?;
 
-        let report = self
-            .simulator
-            .simulate(sealed)
-            .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?;
-        let _ = (report.units_consumed, risk.compute_unit_limit);
+        let report = match pre_simulation {
+            Some(report) => report,
+            None => self
+                .simulator
+                .simulate(sealed)
+                .map_err(|e| ArbError::Simulation(SimulationError::Failed(e.to_string())))?,
+        };
+        if report.units_consumed > u64::from(risk.compute_unit_limit) {
+            return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                units: report.units_consumed,
+                max: u64::from(risk.compute_unit_limit),
+            }));
+        }
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
@@ -767,17 +791,33 @@ mod tests {
     }
 
     #[test]
-    fn policy_always_decides_live_submit() {
-        for mode in [
-            AppMode::ReadOnly,
-            AppMode::Shadow,
-            AppMode::Canary,
-            AppMode::Production,
-        ] {
-            for live in [false, true] {
-                assert_eq!(policy(mode, live).decide(), LandingDecision::LiveSubmit);
+    fn policy_respects_mode_ladder() {
+        assert_eq!(
+            policy(AppMode::ReadOnly, true).decide(),
+            LandingDecision::SimulateOnly {
+                reason: "read-only mode"
             }
-        }
+        );
+        assert_eq!(
+            policy(AppMode::Shadow, true).decide(),
+            LandingDecision::SimulateOnly {
+                reason: "shadow mode"
+            }
+        );
+        assert_eq!(
+            policy(AppMode::Canary, false).decide(),
+            LandingDecision::SimulateOnly {
+                reason: "enable_live_submit is false"
+            }
+        );
+        assert_eq!(
+            policy(AppMode::Canary, true).decide(),
+            LandingDecision::LiveSubmit
+        );
+        assert_eq!(
+            policy(AppMode::Production, true).decide(),
+            LandingDecision::LiveSubmit
+        );
     }
 
     #[test]
@@ -795,19 +835,24 @@ mod tests {
             })),
             KillSwitch::new(),
         );
-        let result = exec.execute(
-            &test_plan(),
-            &empty_view(),
-            1,
-            &test_composed(),
-            &sealed(),
-            &blockhash_ctx(),
-            999,
-            &risk(),
+        let err = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &test_composed(),
+                &sealed(),
+                &blockhash_ctx(),
+                999,
+                &risk(),
+                None,
+            )
+            .expect_err("blockhash margin must reject before simulation");
+        assert!(
+            err.to_string().contains("blockhash"),
+            "unexpected error: {err}"
         );
-        if let Err(err) = result {
-            assert!(!err.to_string().contains("expires"), "{err}");
-        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -836,6 +881,7 @@ mod tests {
             &blockhash_ctx(),
             1,
             &risk(),
+            None,
         );
         let err = result.expect_err("kill switch must block before simulator/submitter");
         assert!(
@@ -870,6 +916,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .unwrap_err();
         assert!(err.to_string().contains("simulation failed"), "{err}");
@@ -877,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_unit_overrun_still_submits() {
+    fn compute_unit_overrun_blocks_submission() {
         let calls = Arc::new(AtomicUsize::new(0));
         let exec = Executor::new(
             policy(AppMode::Canary, true),
@@ -891,7 +938,7 @@ mod tests {
             })),
             KillSwitch::new(),
         );
-        let outcome = exec
+        let err = exec
             .execute(
                 &test_plan(),
                 &empty_view(),
@@ -901,21 +948,18 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
-            .expect("configured compute-unit cap no longer blocks submission");
-        match outcome {
-            ExecutionOutcome::Submitted { units_consumed, .. } => {
-                assert_eq!(units_consumed, 2_000_000);
-            }
-            ExecutionOutcome::SimulatedOnly { .. } | ExecutionOutcome::BundleSubmitted { .. } => {
-                panic!("fixture submits via RPC");
-            }
-        }
-        assert!(calls.load(Ordering::SeqCst) >= 1);
+            .expect_err("compute-unit overrun must block submission");
+        assert!(
+            err.to_string().contains("compute units"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "simulated once");
     }
 
     #[test]
-    fn shadow_mode_submits_after_simulation() {
+    fn shadow_mode_simulates_without_submit() {
         let submit_calls = Arc::new(AtomicUsize::new(0));
         let sim_calls = Arc::new(AtomicUsize::new(0));
         let exec = Executor::new(
@@ -940,20 +984,18 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
-            .expect("submitted");
+            .expect("simulated");
         match outcome {
-            ExecutionOutcome::Submitted {
-                units_consumed,
-                signature,
-            } => {
+            ExecutionOutcome::SimulatedOnly { units_consumed, .. } => {
                 assert_eq!(units_consumed, 100);
-                assert_eq!(signature, Signature::from([7u8; 64]).to_string());
             }
-            ExecutionOutcome::SimulatedOnly { .. } => panic!("shadow no longer blocks submit"),
-            ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow fixture submits via RPC"),
+            ExecutionOutcome::Submitted { .. } | ExecutionOutcome::BundleSubmitted { .. } => {
+                panic!("shadow must not submit");
+            }
         }
-        assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
         assert_eq!(sim_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -982,6 +1024,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("submitted");
         match outcome {
@@ -1016,6 +1059,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .unwrap_err();
         assert!(err.to_string().contains("no submitter"), "{err}");
@@ -1229,6 +1273,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("supported bundle");
         match outcome {
@@ -1286,6 +1331,7 @@ mod tests {
                 &blockhash_ctx(),
                 1,
                 &risk(),
+                None,
             )
             .expect("transport dispatcher decides whether DBI supports the full v1 wire");
         assert!(matches!(outcome, ExecutionOutcome::BundleSubmitted { .. }));
