@@ -89,10 +89,15 @@ gates, without moving I/O into protocol crates:
 See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
 defaults. These features do **not** replace the production gates: shadow soak,
 provider fault-injection, independent review and human approval are still
-required. The code default is Production with `enable_live_submit=true`
-(operator approval 2026-12-09; `Config::default` in `crates/arb-config`).
-The signer backend stays `Disabled` until `SIGNER_BACKEND` is set, so
-bootstrap loads no keypair and builds no submitter. `APP_MODE=shadow` or
+required. **The code default is fail-closed:** `AppMode::Shadow` with
+`enable_live_submit=false` and `SignerBackend::Disabled` (`Config::default`
+in `crates/arb-config`). Live mainnet submission is impossible without ALL
+of: `APP_MODE=production` (or canary), `ENABLE_LIVE_SUBMIT=true`, an enabled
+signer backend, and the explicit `I_UNDERSTAND_LIVE_TRADING=1`
+acknowledgment — any one missing is a hard config-validation error.
+Legacy live aliases (`DRY_RUN=false`, `LIVE`, `EXECUTE_LIVE`,
+`SOLANA_LIVE_EXECUTION`, `ARB_LIVE`, `ARB_MODE=live`) are inert: they never
+escalate the mode or grant submission authority. `APP_MODE=shadow` or
 `APP_MODE=read-only` stays simulation-only. `ENABLE_LIVE_SUBMIT=false`
 also keeps submission off. `CONFIG_PROFILE=shadow` changes the mode to
 Shadow and sets `enable_live_submit=false`.

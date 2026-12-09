@@ -5,5 +5,8 @@
 - **Non-WSOL loan oracle**: requires Kamino reserve ratio or configured `loan_mint_raw_per_lamport`; missing oracle → quote cost rejection (`UnknownFeeInput`).
 - **DEX SDK parity**: fixture tests cover Meteora/Raydium paths; not every mainnet pool variant has independent SDK comparison in CI.
 - **OpenSSL on Windows**: full `cargo test --workspace` may require OpenSSL for `solana-secp256r1` dev-deps; Linux CI is authoritative.
-- **Live mainnet submit**: disabled by default; not enabled in this audit branch.
+- **Live mainnet submit**: fail-closed — default is Shadow with
+  `enable_live_submit=false` and `SignerBackend::Disabled`; live additionally
+  requires `I_UNDERSTAND_LIVE_TRADING=1` plus an enabled signer and a live
+  app mode (`crates/arb-config/src/validate.rs`).
 - **Measured hot-path p99**: requires production-like WS load; unit tests only verify histogram export wiring.
