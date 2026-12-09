@@ -30,12 +30,12 @@ pub struct MintIdentity {
 /// Read mint decimals from the base mint layout. Token-2022 keeps the same
 /// prefix and appends TLV extensions after it.
 pub fn spl_mint_decimals(data: &[u8]) -> ArbResult<u8> {
-    data.get(SPL_MINT_DECIMALS_OFFSET).copied().ok_or_else(|| {
-        ArbError::Decode(DecodeError::TooShort {
+    data.get(SPL_MINT_DECIMALS_OFFSET)
+        .copied()
+        .ok_or(ArbError::Decode(DecodeError::TooShort {
             need: SPL_MINT_DECIMALS_OFFSET + 1,
             got: data.len(),
-        })
-    })
+        }))
 }
 
 /// A protocol-native exact-in quote with complete accounting of what it consumed.
