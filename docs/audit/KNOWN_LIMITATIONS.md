@@ -8,5 +8,8 @@
 - **Live mainnet submit**: fail-closed — default is Shadow with
   `enable_live_submit=false` and `SignerBackend::Disabled`; live additionally
   requires `I_UNDERSTAND_LIVE_TRADING=1` plus an enabled signer and a live
-  app mode (`crates/arb-config/src/validate.rs`).
+  app mode (`crates/arb-config/src/validate.rs`). Canary exposure ceilings
+  (`CANARY_MAX_*`) follow `APP_MODE` at every configuration path; conflicting
+  `CONFIG_PROFILE`/`APP_MODE` combinations are rejected. A manual kill-switch
+  stop (marker file) latches until an explicit operator clears it.
 - **Measured hot-path p99**: requires production-like WS load; unit tests only verify histogram export wiring.

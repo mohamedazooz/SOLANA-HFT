@@ -1,5 +1,6 @@
 //! Event-loop lifecycle: feed event draining, `FeedState` continuity recovery,
-//! external kill-switch marker polling, disconnect barriers, and shutdown.
+//! external kill-switch marker polling (manual stops latch until an operator
+//! clears the marker file), disconnect barriers, and shutdown.
 
 use arb_errors::ArbResult;
 use arb_executor::metrics::Metrics;
@@ -73,7 +74,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         }
         if let Some(marker_path) = &bot.kill_switch_file {
             if bot.kill_switch.check_marker_file(marker_path) {
-                error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; continuing");
+                error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; manual stop latched until the marker file is cleared");
             }
         }
         if bot

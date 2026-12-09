@@ -209,11 +209,24 @@ impl PoolExposureLedger {
 struct KillSwitchInner {
     engaged: AtomicBool,
     engaged_at_ms: AtomicU64,
+    /// Set when the engagement came from a manual operator action (the
+    /// external marker file). A latched manual stop is never cleared by
+    /// `maybe_auto_reset`; only an explicit operator action (removing the
+    /// marker file, or `reset`) can clear it.
+    manual_latched: AtomicBool,
+    /// True when the manual engagement is the sole cause of the current
+    /// engagement. When the operator clears the marker file and no automatic
+    /// condition is also active, the stop is lifted; otherwise the automatic
+    /// engagement (with its own auto-reset eligibility) remains.
+    manual_only: AtomicBool,
     reason: Mutex<Option<String>>,
 }
 
 /// Global kill switch, shared across the engine, with reason audit trail,
-/// external marker file support, and optional auto-reset.
+/// external marker file support, and optional auto-reset. Manual stops (the
+/// marker file) latch: they survive the auto-reset timeout and process
+/// restarts while the marker file exists, and can only be cleared by an
+/// explicit operator action.
 #[derive(Debug, Default)]
 pub struct KillSwitch(Arc<KillSwitchInner>);
 
@@ -222,18 +235,44 @@ impl KillSwitch {
         Self::default()
     }
 
+    /// Engages the kill switch from an automatic in-process condition (state
+    /// uncertainty, allowlist divergence, ...). Auto engagements stay
+    /// eligible for `maybe_auto_reset` unless a manual stop is latched.
     pub fn engage(&self, reason: &str) {
+        self.engage_fresh(reason);
+    }
+
+    /// Returns `true` when this call created a fresh engagement (no prior
+    /// active engagement recorded the reason).
+    fn engage_fresh(&self, reason: &str) -> bool {
         let mut guard = self
             .0
             .reason
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.is_none() {
+        let fresh = guard.is_none();
+        if fresh {
             *guard = Some(reason.to_string());
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             self.0.engaged_at_ms.store(now_ms, Ordering::SeqCst);
         }
         self.0.engaged.store(true, Ordering::SeqCst);
+        fresh
+    }
+
+    /// Engages the kill switch from a manual operator action. The stop
+    /// latches: automatic recovery can never clear it.
+    pub fn engage_manual(&self, reason: &str) {
+        let fresh = self.engage_fresh(reason);
+        if fresh {
+            self.0.manual_only.store(true, Ordering::SeqCst);
+        }
+        self.0.manual_latched.store(true, Ordering::SeqCst);
+    }
+
+    /// True while a manual operator stop is latched.
+    pub fn manual_latched(&self) -> bool {
+        self.0.manual_latched.load(Ordering::SeqCst)
     }
 
     pub fn is_engaged(&self) -> bool {
@@ -252,7 +291,8 @@ impl KillSwitch {
         self.0.engaged_at_ms.load(Ordering::SeqCst)
     }
 
-    /// Explicitly resets the kill switch (e.g., after operator review).
+    /// Explicitly resets the kill switch (e.g., after operator review). This
+    /// is the only in-process action that clears a latched manual stop.
     pub fn reset(&self, _operator_reason: &str) {
         let mut guard = self
             .0
@@ -262,26 +302,44 @@ impl KillSwitch {
         *guard = None;
         self.0.engaged_at_ms.store(0, Ordering::SeqCst);
         self.0.engaged.store(false, Ordering::SeqCst);
+        self.0.manual_latched.store(false, Ordering::SeqCst);
+        self.0.manual_only.store(false, Ordering::SeqCst);
     }
 
-    /// Checks an external marker file on disk; if present, engages the kill switch.
+    /// Checks an external marker file on disk. If present, engages the kill
+    /// switch as a manual operator stop (latched). If the marker is absent
+    /// while a manual stop is latched, the operator has explicitly cleared it:
+    /// the manual latch is dropped, and the engagement is lifted when the
+    /// manual stop was its only cause (a coexisting automatic engagement
+    /// remains until its own recovery path runs).
     pub fn check_marker_file(&self, path: &Path) -> bool {
         if path.exists() {
             let content = std::fs::read_to_string(path).unwrap_or_default();
             let reason = content.trim();
             if reason.is_empty() {
-                self.engage("external kill switch marker file present");
+                self.engage_manual("external kill switch marker file present");
             } else {
-                self.engage(&format!("external kill switch marker: {reason}"));
+                self.engage_manual(&format!("external kill switch marker: {reason}"));
             }
             return true;
+        }
+        if self.0.manual_latched.swap(false, Ordering::SeqCst)
+            && self.0.manual_only.swap(false, Ordering::SeqCst)
+        {
+            self.reset("manual kill-switch marker file cleared by operator");
         }
         false
     }
 
-    /// If `auto_reset_after_secs > 0`, resets non-fatal kill switch engagements after elapsed time.
+    /// If `auto_reset_after_secs > 0`, resets non-fatal automatic kill switch
+    /// engagements after elapsed time. A latched manual stop is never cleared
+    /// here: only an explicit operator action can lift it.
     pub fn maybe_auto_reset(&self, now_ms: u64, auto_reset_after_secs: u64) -> bool {
         if auto_reset_after_secs == 0 || !self.is_engaged() {
+            return false;
+        }
+        if self.0.manual_latched.load(Ordering::SeqCst) || self.0.manual_only.load(Ordering::SeqCst)
+        {
             return false;
         }
         let engaged_at = self.engaged_at_ms();
@@ -782,6 +840,99 @@ mod tests {
         assert!(ks.check_marker_file(&marker));
         assert!(ks.is_engaged());
         assert!(ks.reason().unwrap().contains("emergency stop"));
+        let _ = std::fs::remove_file(marker);
+    }
+
+    fn unique_marker_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "hft-ks-latch-{label}-{}.flag",
+            arb_types::now_unix_ns().0
+        ))
+    }
+
+    fn real_now_ms() -> u64 {
+        arb_types::now_unix_ns().0 / 1_000_000
+    }
+
+    #[test]
+    fn manual_marker_stop_survives_the_auto_reset_timeout() {
+        let ks = KillSwitch::new();
+        let marker = unique_marker_path("survive");
+        std::fs::write(&marker, "manual stop").unwrap();
+
+        assert!(ks.check_marker_file(&marker));
+        assert!(ks.is_engaged());
+        assert!(ks.manual_latched());
+
+        // One full day past the engagement, far beyond any sane auto-reset
+        // window: the manual stop must still be latched.
+        assert!(!ks.maybe_auto_reset(real_now_ms() + 86_400_000, 1));
+        assert!(ks.is_engaged());
+        assert!(ks.manual_latched());
+
+        // The only in-process action that lifts it is an explicit reset.
+        ks.reset("operator authorized restart");
+        assert!(!ks.is_engaged());
+        assert!(!ks.manual_latched());
+        let _ = std::fs::remove_file(marker);
+    }
+
+    #[test]
+    fn clearing_the_marker_file_lifts_a_manual_only_stop() {
+        let ks = KillSwitch::new();
+        let marker = unique_marker_path("clear");
+        std::fs::write(&marker, "manual stop").unwrap();
+        assert!(ks.check_marker_file(&marker));
+        assert!(ks.is_engaged());
+
+        // The operator's explicit action: remove the marker file.
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!ks.check_marker_file(&marker));
+        assert!(!ks.is_engaged());
+        assert!(!ks.manual_latched());
+    }
+
+    #[test]
+    fn auto_recovery_cannot_clear_a_latched_manual_stop() {
+        let ks = KillSwitch::new();
+        ks.engage("state uncertainty");
+        assert!(ks.is_engaged());
+
+        let marker = unique_marker_path("mixed");
+        std::fs::write(&marker, "manual stop").unwrap();
+        assert!(ks.check_marker_file(&marker));
+        assert!(ks.manual_latched());
+
+        // While the marker file exists, auto recovery must not run.
+        assert!(!ks.maybe_auto_reset(real_now_ms() + 86_400_000, 1));
+        assert!(ks.is_engaged());
+
+        // Operator clears the marker: the manual latch drops, but the
+        // automatic condition still holds the switch engaged.
+        std::fs::remove_file(&marker).unwrap();
+        assert!(!ks.check_marker_file(&marker));
+        assert!(!ks.manual_latched());
+        assert!(ks.is_engaged());
+
+        // Now the automatic engagement recovers through its own path.
+        assert!(ks.maybe_auto_reset(real_now_ms() + 86_400_000, 1));
+        assert!(!ks.is_engaged());
+    }
+
+    #[test]
+    fn restart_with_a_present_marker_re_latches_the_manual_stop() {
+        let marker = unique_marker_path("restart");
+        std::fs::write(&marker, "manual stop").unwrap();
+
+        // A fresh KillSwitch models a process restart while the marker file
+        // is still on disk: the stop must re-engage immediately and stay
+        // latched against auto-reset.
+        let ks = KillSwitch::new();
+        assert!(ks.check_marker_file(&marker));
+        assert!(ks.is_engaged());
+        assert!(ks.manual_latched());
+        assert!(!ks.maybe_auto_reset(real_now_ms() + 86_400_000, 1));
+        assert!(ks.is_engaged());
         let _ = std::fs::remove_file(marker);
     }
 

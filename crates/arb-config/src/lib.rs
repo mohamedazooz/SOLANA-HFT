@@ -15,6 +15,14 @@ mod validate;
 /// Never use `0` as an unlimited sentinel for risk caps (see `docs/audit/DISCOVERY_AUDIT.md`).
 pub const UNLIMITED_CAP: u64 = u64::MAX;
 
+/// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
+/// configuration path (env/profile clamping in `env.rs`, hard rejection in
+/// `validate.rs`), so no profile, JSON file, or override can run canary mode
+/// with production-scale exposure.
+pub const CANARY_MAX_NOTIONAL_RAW: u64 = 100_000_000;
+pub const CANARY_MAX_DAILY_LOSS_LAMPORTS: u64 = 100_000_000;
+pub const CANARY_MAX_TRADES_PER_MINUTE: u32 = 10;
+
 /// Secret configuration value whose Debug representation is always redacted.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -713,9 +721,15 @@ impl Config {
 
     /// Same validation with an explicit live-authorization value instead of
     /// reading `I_UNDERSTAND_LIVE_TRADING` from the process env. Production
-    /// callers use [`Config::validate`]; this variant exists for deterministic
-    /// policy tests and programmatic loaders.
-    pub fn validate_with_live_authorization(&self, live_authorized: bool) -> ArbResult<Self> {
+    /// callers use [`Config::validate`]; this variant is `pub(crate)` so it
+    /// stays available to deterministic policy tests and programmatic loaders
+    /// inside this crate, but cannot be used by an external crate to inject a
+    /// live authorization the process environment never granted.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn validate_with_live_authorization(
+        &self,
+        live_authorized: bool,
+    ) -> ArbResult<Self> {
         validate::validate_config_with_live_authorization(self, live_authorized)?;
         Ok(self.clone())
     }
@@ -1026,6 +1040,7 @@ pub fn load_file(path: &Path) -> ArbResult<Config> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::validate::live_authorization_from_env;
     use arb_errors::ArbError;
     use std::str::FromStr;
     use std::sync::{Mutex, MutexGuard};
@@ -1043,6 +1058,15 @@ mod tests {
             app_mode: AppMode::ReadOnly,
             enable_live_submit: false,
             ..Config::default()
+        }
+    }
+
+    fn canary_risk_caps() -> RiskConfig {
+        RiskConfig {
+            max_notional_raw: CANARY_MAX_NOTIONAL_RAW,
+            max_daily_loss_lamports: CANARY_MAX_DAILY_LOSS_LAMPORTS,
+            max_trades_per_minute: CANARY_MAX_TRADES_PER_MINUTE,
+            ..RiskConfig::default()
         }
     }
 
@@ -1333,6 +1357,7 @@ mod tests {
             enable_live_submit: true,
             signer_backend: SignerBackend::EnvKeypair,
             rpc_http_url: Some("https://rpc.example".into()),
+            risk: canary_risk_caps(),
             ..Config::default()
         };
         assert!(signer.validate_with_live_authorization(true).is_ok());
@@ -1350,6 +1375,270 @@ mod tests {
             ..signer
         };
         assert!(missing_ack.validate_with_live_authorization(false).is_err());
+    }
+
+    // --- P0 canary safety: exposure limits follow APP_MODE ---
+
+    /// Saves, overrides, and restores process env keys for one test.
+    struct EnvSnapshot(Vec<(String, Option<std::ffi::OsString>)>);
+
+    impl EnvSnapshot {
+        fn take(keys: &[&str]) -> Self {
+            let saved: Vec<_> = keys
+                .iter()
+                .map(|k| ((*k).to_string(), std::env::var_os(k)))
+                .collect();
+            unsafe {
+                for key in keys {
+                    std::env::remove_var(key);
+                }
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvSnapshot {
+        fn drop(&mut self) {
+            unsafe {
+                for (key, value) in &self.0 {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn app_mode_canary_clamps_exposure_without_a_profile() {
+        let _env_guard = env_test_lock();
+        let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
+        unsafe {
+            std::env::set_var("APP_MODE", "canary");
+        }
+        let cfg = Config::default()
+            .with_env_overrides()
+            .expect("canary default");
+        assert_eq!(cfg.app_mode, AppMode::Canary);
+        assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+        assert_eq!(
+            cfg.risk.max_daily_loss_lamports,
+            CANARY_MAX_DAILY_LOSS_LAMPORTS
+        );
+        assert_eq!(cfg.risk.max_trades_per_minute, CANARY_MAX_TRADES_PER_MINUTE);
+    }
+
+    #[test]
+    fn risk_env_overrides_cannot_widen_a_canary_run() {
+        let _env_guard = env_test_lock();
+        let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE", "MAX_NOTIONAL_RAW"]);
+        unsafe {
+            std::env::set_var("APP_MODE", "canary");
+            std::env::set_var("MAX_NOTIONAL_RAW", "UNLIMITED");
+        }
+        let cfg = Config::default()
+            .with_env_overrides()
+            .expect("canary clamp");
+        assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+    }
+
+    #[test]
+    fn conflicting_profile_and_app_mode_are_rejected() {
+        let _env_guard = env_test_lock();
+        for (profile, mode) in [
+            ("production", "canary"),
+            ("canary", "production"),
+            ("shadow", "canary"),
+            ("canary", "shadow"),
+            ("live", "shadow"),
+            ("shadow", "live"),
+        ] {
+            let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
+            unsafe {
+                std::env::set_var("CONFIG_PROFILE", profile);
+                std::env::set_var("APP_MODE", mode);
+            }
+            let err = Config::default()
+                .with_env_overrides()
+                .expect_err("conflicting mode selection must be rejected");
+            assert!(
+                format!("{err}").contains("conflicting mode selection"),
+                "CONFIG_PROFILE={profile} + APP_MODE={mode}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn agreeing_profile_and_app_mode_are_accepted() {
+        let _env_guard = env_test_lock();
+        {
+            let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
+            unsafe {
+                std::env::set_var("CONFIG_PROFILE", "canary");
+                std::env::set_var("APP_MODE", "canary");
+            }
+            let cfg = Config::default()
+                .with_env_overrides()
+                .expect("canary agree");
+            assert_eq!(cfg.app_mode, AppMode::Canary);
+            assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+        }
+        {
+            let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
+            unsafe {
+                std::env::set_var("CONFIG_PROFILE", "live");
+                std::env::set_var("APP_MODE", "production");
+            }
+            let cfg = Config::default()
+                .with_env_overrides()
+                .expect("production agree");
+            assert_eq!(cfg.app_mode, AppMode::Production);
+        }
+    }
+
+    #[test]
+    fn json_canary_config_with_production_caps_is_rejected() {
+        let oversized = r#"{
+            "app_mode": "canary",
+            "risk": { "max_notional_raw": 9223372036854775807 }
+        }"#;
+        let err = parse_json(oversized).expect_err("canary JSON must not widen exposure");
+        assert!(format!("{err}").contains("max_notional_raw"));
+
+        let bounded = r#"{
+            "app_mode": "canary",
+            "risk": {
+                "max_notional_raw": 1000000,
+                "max_daily_loss_lamports": 50000000,
+                "max_trades_per_minute": 5
+            }
+        }"#;
+        let cfg = parse_json(bounded).expect("canary JSON within caps");
+        assert_eq!(cfg.app_mode, AppMode::Canary);
+    }
+
+    // --- P0 live-execution authorization regression ---
+
+    fn live_json_config() -> String {
+        r#"{
+            "cluster": "mainnet-beta",
+            "app_mode": "production",
+            "enable_live_submit": true,
+            "signer_backend": "env-keypair",
+            "rpc_http_url": "https://rpc.example",
+            "risk": { "min_net_profit_raw": 1000, "max_notional_raw": 1000000 }
+        }"#
+        .to_string()
+    }
+
+    #[test]
+    fn load_or_default_live_json_with_conflicting_env_stays_fail_closed() {
+        let _env_guard = env_test_lock();
+        let path = std::env::temp_dir().join(format!(
+            "arb-config-live-json-{}.json",
+            arb_types_like_unique()
+        ));
+        std::fs::write(&path, live_json_config()).unwrap();
+
+        // Live JSON file, but the environment selects shadow: the config file
+        // must not win, and the live flag must not survive the downgrade.
+        {
+            let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PATH"]);
+            unsafe {
+                std::env::set_var("APP_MODE", "shadow");
+            }
+            let err = Config::load_or_default(path.to_str())
+                .expect_err("live JSON + APP_MODE=shadow must fail closed");
+            assert!(format!("{err}").contains("production (or canary)"));
+        }
+
+        // Every legacy escalation flag is inert: a live-capable JSON file plus
+        // DRY_RUN=false, LIVE, EXECUTE_LIVE, ARB_MODE=live still rejects while
+        // the explicit acknowledgment is missing.
+        {
+            let _env = EnvSnapshot::take(&[
+                "APP_MODE",
+                "CONFIG_PATH",
+                "I_UNDERSTAND_LIVE_TRADING",
+                "DRY_RUN",
+                "LIVE",
+                "EXECUTE_LIVE",
+                "SOLANA_LIVE_EXECUTION",
+                "ARB_LIVE",
+                "ARB_MODE",
+            ]);
+            unsafe {
+                std::env::set_var("DRY_RUN", "false");
+                std::env::set_var("LIVE", "true");
+                std::env::set_var("EXECUTE_LIVE", "true");
+                std::env::set_var("SOLANA_LIVE_EXECUTION", "true");
+                std::env::set_var("ARB_LIVE", "true");
+                std::env::set_var("ARB_MODE", "live");
+            }
+            let err = Config::load_or_default(path.to_str())
+                .expect_err("legacy flags must never authorize live submission");
+            assert!(format!("{err}").contains("I_UNDERSTAND_LIVE_TRADING"));
+
+            unsafe {
+                std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
+            }
+            Config::load_or_default(path.to_str())
+                .expect("explicit acknowledgment completes the authorization conjunction");
+        }
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn arb_types_like_unique() -> u128 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    }
+
+    #[test]
+    fn live_authorization_ack_parsing_is_exact() {
+        let _env_guard = env_test_lock();
+        let cfg = Config {
+            app_mode: AppMode::Canary,
+            enable_live_submit: true,
+            signer_backend: SignerBackend::EnvKeypair,
+            rpc_http_url: Some("https://rpc.example".into()),
+            risk: canary_risk_caps(),
+            ..Config::default()
+        };
+        let _env = EnvSnapshot::take(&["I_UNDERSTAND_LIVE_TRADING"]);
+
+        for accepted in ["1", " 1", "1 ", " 1 "] {
+            unsafe {
+                std::env::set_var("I_UNDERSTAND_LIVE_TRADING", accepted);
+            }
+            assert!(
+                live_authorization_from_env(),
+                "trimmed '1' must be accepted: {accepted:?}"
+            );
+            assert!(cfg.validate().is_ok(), "ack {accepted:?} must authorize");
+        }
+        for rejected in ["01", "0", "true", "1x", "1 1", ""] {
+            unsafe {
+                std::env::set_var("I_UNDERSTAND_LIVE_TRADING", rejected);
+            }
+            assert!(
+                !live_authorization_from_env(),
+                "only the exact value 1 must be accepted: {rejected:?}"
+            );
+            assert!(
+                cfg.validate().is_err(),
+                "ack {rejected:?} must not authorize"
+            );
+        }
+        unsafe {
+            std::env::remove_var("I_UNDERSTAND_LIVE_TRADING");
+        }
+        assert!(!live_authorization_from_env());
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
@@ -1551,7 +1840,7 @@ mod tests {
             risk: RiskConfig {
                 max_notional_raw: 1_000_000,
                 max_priority_fee_lamports: 0,
-                ..RiskConfig::default()
+                ..canary_risk_caps()
             },
             ..Config::default()
         };
