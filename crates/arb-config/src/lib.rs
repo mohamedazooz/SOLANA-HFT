@@ -645,6 +645,11 @@ pub struct Config {
     /// must match it.
     #[serde(with = "pubkey_opt_serde")]
     pub wallet_pubkey: Option<Pubkey>,
+    /// Destination for operator-triggered profit sweeps
+    /// (`bot --sweep-profits <LAMPORTS>`). Never used by the trading engine:
+    /// the executor has no transfer path to it. Unset disables sweeps.
+    #[serde(with = "pubkey_opt_serde")]
+    pub profit_wallet_pubkey: Option<Pubkey>,
     pub risk: RiskConfig,
     pub jito: JitoConfig,
     pub meteora: MeteoraConfig,
@@ -683,6 +688,7 @@ impl Default for Config {
             enable_live_submit: false,
             keypair_path: None,
             wallet_pubkey: None,
+            profit_wallet_pubkey: None,
             risk: RiskConfig::default(),
             jito: JitoConfig::default(),
             meteora: MeteoraConfig::default(),

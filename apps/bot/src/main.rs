@@ -74,6 +74,14 @@ struct Args {
     #[arg(long)]
     probe_rpc: bool,
 
+    /// Operator-triggered profit sweep: transfer the supplied amount of
+    /// lamports from the hot (signer) wallet to the configured profit wallet
+    /// and exit. Requires PROFIT_WALLET_PUBKEY, an enabled signer backend, a
+    /// disengaged kill switch, and this explicit command; the trading engine
+    /// itself has no transfer path to the profit wallet.
+    #[arg(long, value_name = "LAMPORTS")]
+    sweep_profits: Option<u64>,
+
     /// Engage the kill switch and exit after this many consecutive cycles
     /// that failed at the process level.
     #[arg(long, default_value_t = 10)]

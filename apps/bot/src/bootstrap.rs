@@ -19,7 +19,8 @@ use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
 use arb_strategy::risk::{KillSwitch, PoolExposureLedger, RiskLedger, TRADE_WINDOW_MS};
 use arb_strategy::ArbLoop;
-use arb_tx::{KeypairSignerTrait, SignerPolicy};
+use arb_tx::{KeypairSignerTrait, KeypairV1, SignerPolicy};
+use serde_json::json;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
 use std::collections::HashSet;
@@ -176,6 +177,11 @@ pub(crate) fn bootstrap(
             std::fs::remove_file(path)?;
         }
         println!("kill switch marker cleared at {path}: {reason}");
+        return Ok(None);
+    }
+    if let Some(sweep_lamports) = args.sweep_profits {
+        let cfg = Config::load_or_default(args.config.as_deref())?;
+        run_profit_sweep(&cfg, sweep_lamports, &audit)?;
         return Ok(None);
     }
 
@@ -649,4 +655,159 @@ pub(crate) fn bootstrap(
         cycle_limit,
         _grpc_worker: grpc_worker,
     }))
+}
+
+/// Validates an operator profit-sweep request. Fail-closed: the profit wallet
+/// must be configured explicitly, differ from the signing (hot) wallet, and
+/// the amount must be positive.
+fn validate_sweep_request(
+    profit_wallet: Option<Pubkey>,
+    hot_wallet: Pubkey,
+    sweep_lamports: u64,
+) -> ArbResult<Pubkey> {
+    let profit = profit_wallet.ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "PROFIT_WALLET_PUBKEY",
+            reason: "required for --sweep-profits: set the profit wallet explicitly".into(),
+        })
+    })?;
+    if profit == hot_wallet {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "PROFIT_WALLET_PUBKEY",
+            reason: "profit wallet must differ from the signing (hot) wallet".into(),
+        }));
+    }
+    if sweep_lamports == 0 {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "--sweep-profits",
+            reason: "amount must be > 0 lamports".into(),
+        }));
+    }
+    Ok(profit)
+}
+
+fn load_sweep_signer(cfg: &Config) -> ArbResult<KeypairV1> {
+    match cfg.signer_backend {
+        SignerBackend::FileKeypair => {
+            let path = cfg
+                .keypair_path
+                .as_deref()
+                .ok_or(ArbError::Config(ConfigError::LiveModeIncomplete))?;
+            load_keypair(path)
+        }
+        SignerBackend::EnvKeypair => {
+            let var_name = cfg
+                .signer_keypair_env
+                .as_deref()
+                .unwrap_or("SIGNER_KEYPAIR_JSON");
+            load_keypair_from_env(var_name)
+        }
+        SignerBackend::Disabled => Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SIGNER_BACKEND",
+            reason: "profit sweep requires an enabled signer backend".into(),
+        })),
+    }
+}
+
+/// Operator-triggered profit sweep: one system-program transfer from the hot
+/// (signer) wallet to the configured profit wallet, confirmed on-chain, then
+/// exit. This is the only funds-moving path in the process, it runs solely on
+/// the explicit `--sweep-profits` CLI action, and it refuses to run while the
+/// kill switch is engaged.
+fn run_profit_sweep(
+    cfg: &Config,
+    sweep_lamports: u64,
+    audit: &Arc<crate::audit::AuditLogger>,
+) -> ArbResult<()> {
+    let signer = load_sweep_signer(cfg)?;
+    let hot_wallet = Pubkey::new_from_array(signer.pubkey().to_bytes());
+    let profit_wallet =
+        validate_sweep_request(cfg.profit_wallet_pubkey, hot_wallet, sweep_lamports)?;
+
+    let marker = cfg
+        .runtime
+        .kill_switch_file
+        .as_deref()
+        .unwrap_or("data/kill-switch.flag");
+    if std::path::Path::new(marker).exists() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "KILL_SWITCH_FILE",
+            reason: format!(
+                "kill switch is engaged at {marker}; reset it explicitly before sweeping"
+            ),
+        }));
+    }
+
+    let rpc_url = cfg.rpc_http_url.clone().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "rpc_http_url",
+            reason: "required: the sweep needs an RPC endpoint".into(),
+        })
+    })?;
+    let rpc_timeout = Duration::from_millis(cfg.runtime.rpc_request_timeout_ms);
+    let rpc = new_rpc_with_commitment(&rpc_url, CommitmentConfig::confirmed(), rpc_timeout);
+
+    let transfer =
+        solana_sdk::system_instruction::transfer(&hot_wallet, &profit_wallet, sweep_lamports);
+    let blockhash = rpc
+        .get_latest_blockhash()
+        .map_err(|e| ArbError::Executor(format!("sweep blockhash failed: {e}")))?;
+    let sweep_keypair = solana_sdk::signature::Keypair::try_from(signer.to_bytes().as_slice())
+        .map_err(|e| ArbError::Executor(format!("sweep keypair conversion failed: {e}")))?;
+    let tx = solana_sdk::transaction::Transaction::new_signed_with_payer(
+        &[transfer],
+        Some(&hot_wallet),
+        &[&sweep_keypair],
+        blockhash,
+    );
+    for instruction in &tx.message.instructions {
+        let program = tx.message.account_keys[instruction.program_id_index as usize];
+        if program != solana_sdk::system_program::ID {
+            return Err(ArbError::Executor(format!(
+                "sweep rejected unexpected program {program}"
+            )));
+        }
+    }
+
+    let signature = rpc
+        .send_and_confirm_transaction(&tx)
+        .map_err(|e| ArbError::Executor(format!("sweep submission failed: {e}")))?;
+    audit.emit(
+        "profit_sweep",
+        json!({
+            "signature": signature.to_string(),
+            "lamports": sweep_lamports,
+            "hot_wallet": hot_wallet.to_string(),
+            "profit_wallet": profit_wallet.to_string(),
+        }),
+    );
+    println!("profit sweep confirmed: {signature} ({sweep_lamports} lamports -> {profit_wallet})");
+    Ok(())
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn sweep_request_fails_closed_on_missing_or_degenerate_targets() {
+        let hot = Pubkey::new_from_array([7u8; 32]);
+
+        let err = validate_sweep_request(None, hot, 1_000).unwrap_err();
+        assert!(err.to_string().contains("PROFIT_WALLET_PUBKEY"), "{err}");
+
+        let err = validate_sweep_request(Some(hot), hot, 1_000).unwrap_err();
+        assert!(
+            err.to_string().contains("must differ from the signing"),
+            "{err}"
+        );
+
+        let profit = Pubkey::new_from_array([9u8; 32]);
+        let err = validate_sweep_request(Some(profit), hot, 0).unwrap_err();
+        assert!(err.to_string().contains("must be > 0 lamports"), "{err}");
+
+        let resolved = validate_sweep_request(Some(profit), hot, 5_000).expect("valid sweep");
+        assert_eq!(resolved, profit);
+        assert_ne!(resolved, hot);
+    }
 }

@@ -68,6 +68,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "ARB_MODE",
     "KEYPAIR_PATH",
     "WALLET_PUBKEY",
+    "PROFIT_WALLET_PUBKEY",
     "JITO_BLOCK_ENGINE_URL",
     "JITO_BLOCK_ENGINE_FALLBACK_URLS",
     "JITO_BUNDLE_ENABLED",
@@ -615,6 +616,19 @@ fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
                     })?,
                 );
             cfg.origins.insert("wallet_pubkey", ConfigOrigin::Env);
+        }
+    }
+    if let Ok(v) = std::env::var("PROFIT_WALLET_PUBKEY") {
+        if !v.trim().is_empty() {
+            cfg.profit_wallet_pubkey =
+                Some(
+                    Pubkey::from_str(v.trim()).map_err(|err| ConfigError::InvalidValue {
+                        field: "PROFIT_WALLET_PUBKEY",
+                        reason: format!("invalid public key: {err}"),
+                    })?,
+                );
+            cfg.origins
+                .insert("profit_wallet_pubkey", ConfigOrigin::Env);
         }
     }
     if let Ok(v) = std::env::var("JITO_BLOCK_ENGINE_URL") {
