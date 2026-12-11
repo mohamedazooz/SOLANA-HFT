@@ -35,6 +35,13 @@ impl DataFeedProvider for CompositeDataFeed {
         Ok(())
     }
 
+    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        for feed in &mut self.feeds {
+            feed.unsubscribe(keys)?;
+        }
+        Ok(())
+    }
+
     fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>> {
         if self.feeds.is_empty() {
             return Ok(None);

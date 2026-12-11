@@ -647,6 +647,7 @@ pub(crate) fn bootstrap(
         grpc_worker = crate::yellowstone_grpc::spawn_grpc_worker(&config, tx, keys);
     }
 
+    let protected_subscription_keys = tracked_keys.iter().copied().collect();
     let bot = Bot {
         transport,
         fetcher,
@@ -662,6 +663,9 @@ pub(crate) fn bootstrap(
         pool_universe,
         flash_reserves,
         multi_hop_route_cursor: 0,
+        protected_subscription_keys,
+        subscription_last_used_cycle: std::collections::HashMap::new(),
+        multi_hop_cycle_count: 0,
         tracked_keys,
         grpc_tracked_keys,
         write_version_counter: AtomicU64::new(0),

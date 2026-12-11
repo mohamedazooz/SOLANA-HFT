@@ -254,6 +254,15 @@ impl AccountStore {
         self.snapshots.read().expect("store lock").get(key).cloned()
     }
 
+    /// Remove snapshots only after the corresponding live subscriptions have
+    /// been acknowledged as unsubscribed. The head slot remains monotonic.
+    pub fn remove_many(&self, keys: &[Pubkey]) -> usize {
+        let mut snapshots = self.snapshots.write().expect("store lock");
+        keys.iter()
+            .filter(|key| snapshots.remove(key).is_some())
+            .count()
+    }
+
     /// Snapshot of all tracked keys (used by finalized reconciliation).
     pub fn keys(&self) -> Vec<Pubkey> {
         self.snapshots
@@ -362,6 +371,28 @@ mod tests {
             epoch: 0,
             unix_timestamp: 0,
         }
+    }
+
+    #[test]
+    fn remove_many_releases_only_requested_snapshots_without_rewinding_head() {
+        let store = AccountStore::new();
+        let keep = Pubkey::new_unique();
+        let release_a = Pubkey::new_unique();
+        let release_b = Pubkey::new_unique();
+        store.apply(update(keep, 40, 1)).unwrap();
+        store.apply(update(release_a, 45, 1)).unwrap();
+        store.apply(update(release_b, 50, 1)).unwrap();
+
+        assert_eq!(store.remove_many(&[release_a, release_b, release_b]), 2);
+        assert!(store.get(&keep).is_some());
+        assert!(store.get(&release_a).is_none());
+        assert!(store.get(&release_b).is_none());
+        assert_eq!(store.head_slot(), 50);
+        assert!(matches!(
+            store.bundle(&[release_a], clock(50), 0, 0),
+            Err(ArbError::Snapshot(SnapshotRejection::Missing { pubkey })) if pubkey == release_a
+        ));
+        assert_eq!(store.remove_many(&[release_a, release_b]), 0);
     }
 
     #[test]

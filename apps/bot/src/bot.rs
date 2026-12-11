@@ -45,6 +45,12 @@ pub(crate) struct Bot {
     pub(crate) flash_reserves: Vec<InventoryReserve>,
     /// Round-robin cursor over bounded multi-hop route hydration work.
     pub(crate) multi_hop_route_cursor: usize,
+    /// Keys that must never be evicted from the live WebSocket feed.
+    pub(crate) protected_subscription_keys: HashSet<Pubkey>,
+    /// Last hydration cycle that used each temporary account subscription.
+    pub(crate) subscription_last_used_cycle: HashMap<Pubkey, u64>,
+    /// Monotonic cycle counter used by subscription leases.
+    pub(crate) multi_hop_cycle_count: u64,
     pub(crate) tracked_keys: Vec<Pubkey>,
     /// Shared with the optional Yellowstone worker; refreshed on a 5s poll in `yellowstone_grpc`.
     pub(crate) grpc_tracked_keys: Option<Arc<std::sync::RwLock<BTreeSet<Pubkey>>>>,

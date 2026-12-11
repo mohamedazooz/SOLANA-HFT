@@ -17,15 +17,65 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+use crate::bot::Bot;
+use crate::pool_bundle::{loop_discovery_fingerprint, pool_bundle_cache_key};
+use crate::route_identity::RouteIdentity;
+use crate::transports::derive_ata;
+use crate::universe::InventoryPool;
+use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
+
 const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
 const MAX_MULTI_HOP_CANDIDATES: usize = 2_048;
 const MAX_MULTI_HOP_SCAN_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
 const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 32;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
+const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
 
-use crate::pool_bundle::{loop_discovery_fingerprint, pool_bundle_cache_key};
-use crate::route_identity::RouteIdentity;
+fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
+    let mut graph = RouteGraph::new();
+    for pool in pools {
+        graph.add_bidirectional_pool(
+            pool.key,
+            pool.mint_x,
+            pool.mint_y,
+            PoolMechanism::Unknown,
+            None,
+            None,
+        );
+    }
+    graph
+}
+
+fn advance_route_cursor(start: usize, scanned_routes: usize, route_count: usize) -> usize {
+    if route_count == 0 {
+        0
+    } else {
+        start.saturating_add(scanned_routes) % route_count
+    }
+}
+
+fn expired_multi_hop_subscription_candidates(
+    protected: &std::collections::HashSet<Pubkey>,
+    active: &std::collections::HashSet<Pubkey>,
+    subscribed: &std::collections::HashSet<Pubkey>,
+    last_used_cycle: &std::collections::HashMap<Pubkey, u64>,
+    current_cycle: u64,
+    lease_cycles: u64,
+) -> Vec<(u64, Pubkey)> {
+    let mut candidates: Vec<(u64, Pubkey)> = last_used_cycle
+        .iter()
+        .filter_map(|(key, last_used)| {
+            (!protected.contains(key)
+                && !active.contains(key)
+                && subscribed.contains(key)
+                && current_cycle.saturating_sub(*last_used) >= lease_cycles)
+                .then_some((*last_used, *key))
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates
+}
 
 fn discovery_telegram_summary(
     loop_def: &ArbLoop,
@@ -66,10 +116,6 @@ fn discovery_telegram_summary(
         failure_reason,
     }
 }
-
-use crate::bot::Bot;
-use crate::transports::derive_ata;
-use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
 
 impl Bot {
     /// derivation, blockhash, and one `run_once` per configured loop.
@@ -617,21 +663,11 @@ impl Bot {
     /// Inventory metadata only contributes edges; every candidate is later
     /// checked against actual account state before dependency discovery/quoting.
     fn build_route_graph(&self, loops: &[ArbLoop], clock: ClockContext) -> ArbResult<RouteGraph> {
-        let mut graph = RouteGraph::new();
         if !self.pool_universe.is_empty() {
-            for pool in &self.pool_universe {
-                graph.add_bidirectional_pool(
-                    pool.key,
-                    pool.mint_x,
-                    pool.mint_y,
-                    PoolMechanism::Unknown,
-                    None,
-                    None,
-                );
-            }
-            return Ok(graph);
+            return Ok(route_graph_from_inventory(&self.pool_universe));
         }
 
+        let mut graph = RouteGraph::new();
         // Backward-compatible path for hand-written loop configurations that
         // do not provide a discovery inventory.
         let mut pools: Vec<Pubkey> = Vec::new();
@@ -687,6 +723,109 @@ impl Bot {
         })
     }
 
+    /// Evict only temporary subscriptions that have not been used for a full
+    /// route-scan window. Configured loops, Clock, and primary oracle reserves
+    /// are protected from eviction.
+    fn admit_multi_hop_subscriptions(
+        &mut self,
+        requested: Vec<Pubkey>,
+        active_route_keys: &std::collections::HashSet<Pubkey>,
+        cycle: u64,
+    ) -> Vec<Pubkey> {
+        let maximum = self.feed.max_account_subscriptions();
+        let current = self.feed.account_subscription_count();
+        let new_requested = requested
+            .iter()
+            .filter(|key| !self.feed.is_subscribed(key))
+            .count();
+        let projected = current.saturating_add(new_requested);
+        let needed = projected.saturating_sub(maximum);
+
+        if needed > 0 {
+            let subscribed_keys: std::collections::HashSet<Pubkey> = self
+                .subscription_last_used_cycle
+                .keys()
+                .filter(|key| self.feed.is_subscribed(key))
+                .copied()
+                .collect();
+            let candidates = expired_multi_hop_subscription_candidates(
+                &self.protected_subscription_keys,
+                active_route_keys,
+                &subscribed_keys,
+                &self.subscription_last_used_cycle,
+                cycle,
+                MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES,
+            );
+
+            let evictions: Vec<Pubkey> = candidates
+                .into_iter()
+                .take(needed)
+                .map(|(_, key)| key)
+                .collect();
+            if !evictions.is_empty() {
+                let requested_evictions = evictions.len();
+                let unsubscribe_result = self.feed.unsubscribe(&evictions);
+                let actually_evicted: Vec<Pubkey> = evictions
+                    .into_iter()
+                    .filter(|key| !self.feed.is_subscribed(key))
+                    .collect();
+                if !actually_evicted.is_empty() {
+                    let evicted_set: std::collections::HashSet<Pubkey> =
+                        actually_evicted.iter().copied().collect();
+                    self.tracked_keys.retain(|key| !evicted_set.contains(key));
+                    self.subscription_last_used_cycle
+                        .retain(|key, _| !evicted_set.contains(key));
+                    self.store.remove_many(&actually_evicted);
+                    if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                        if let Ok(mut guard) = grpc_keys.write() {
+                            for key in &actually_evicted {
+                                guard.remove(key);
+                            }
+                        }
+                    }
+                    debug!(
+                        evicted = actually_evicted.len(),
+                        active_route_keys = active_route_keys.len(),
+                        tracked_accounts = self.tracked_keys.len(),
+                        "expired multi-hop account subscriptions recycled"
+                    );
+                }
+                if let Err(err) = unsubscribe_result {
+                    warn!(
+                        error = %err,
+                        requested_evictions,
+                        "some expired WebSocket subscriptions could not be released"
+                    );
+                }
+            }
+        }
+
+        let available = maximum.saturating_sub(self.feed.account_subscription_count());
+        let mut accepted = Vec::with_capacity(requested.len().min(available));
+        let mut new_count = 0usize;
+        let mut deferred = 0usize;
+        for key in requested {
+            if self.feed.is_subscribed(&key) {
+                accepted.push(key);
+            } else if new_count < available {
+                accepted.push(key);
+                new_count += 1;
+            } else {
+                deferred += 1;
+            }
+        }
+        if deferred > 0 {
+            warn!(
+                deferred,
+                available,
+                tracked_accounts = self.feed.account_subscription_count(),
+                maximum,
+                "multi-hop hydration deferred keys until a temporary subscription lease expires"
+            );
+        }
+        accepted
+    }
+
     /// Hydrate candidate route dependencies over bounded WebSocket batches.
     /// A route becomes quote-ready only after every required account exists,
     /// the complete bundle is slot-coherent, and dependency discovery reaches
@@ -701,9 +840,12 @@ impl Bot {
             return Vec::new();
         }
 
+        self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
+        let cycle = self.multi_hop_cycle_count;
+        let mut active_route_keys = std::collections::HashSet::new();
         let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
         let start = self.multi_hop_route_cursor % routes.len();
-        self.multi_hop_route_cursor = (start + scan_count) % routes.len();
+        let mut scanned_routes = 0usize;
         let mut required_subscriptions = std::collections::BTreeSet::new();
         let mut optional_subscriptions = std::collections::BTreeSet::new();
         let mut ready = Vec::with_capacity(MAX_MULTI_HOP_READY_PER_CYCLE);
@@ -715,7 +857,14 @@ impl Bot {
                 break;
             }
             let route = &routes[(start + offset) % routes.len()];
+            scanned_routes += 1;
             let bootstrap_keys = Self::multi_hop_bootstrap_keys(route);
+            for key in &bootstrap_keys {
+                if self.feed.is_subscribed(key) {
+                    active_route_keys.insert(*key);
+                    self.subscription_last_used_cycle.insert(*key, cycle);
+                }
+            }
             let missing_base: Vec<Pubkey> = bootstrap_keys
                 .iter()
                 .filter(|key| self.store.get(key).is_none())
@@ -749,6 +898,12 @@ impl Bot {
                 Ok(keys) => keys,
                 Err(_) => continue,
             };
+            for key in discovered.required.iter().chain(discovered.optional.iter()) {
+                if self.feed.is_subscribed(key) {
+                    active_route_keys.insert(*key);
+                    self.subscription_last_used_cycle.insert(*key, cycle);
+                }
+            }
             let max_rounds = self
                 .engine
                 .strategy
@@ -782,6 +937,12 @@ impl Bot {
                     break;
                 }
 
+                for key in discovered.required.iter().chain(discovered.optional.iter()) {
+                    if self.feed.is_subscribed(key) {
+                        active_route_keys.insert(*key);
+                        self.subscription_last_used_cycle.insert(*key, cycle);
+                    }
+                }
                 let mut view_keys = bootstrap_keys.clone();
                 view_keys.extend(discovered.required.iter().copied());
                 view_keys.extend(
@@ -820,6 +981,10 @@ impl Bot {
             }
         }
 
+        self.multi_hop_route_cursor = advance_route_cursor(start, scanned_routes, routes.len());
+
+        let required_subscription_count = required_subscriptions.len();
+        let optional_subscription_count = optional_subscriptions.len();
         let mut fresh: Vec<Pubkey> = required_subscriptions
             .into_iter()
             .take(MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE)
@@ -833,10 +998,14 @@ impl Bot {
             }
         }
         fresh.retain(|key| !self.tracked_keys.contains(key));
+        fresh = self.admit_multi_hop_subscriptions(fresh, &active_route_keys, cycle);
         if !fresh.is_empty() {
             match self.feed.subscribe(&fresh) {
                 Ok(()) => {
                     self.tracked_keys.extend(fresh.iter().copied());
+                    for key in &fresh {
+                        self.subscription_last_used_cycle.insert(*key, cycle);
+                    }
                     if let Some(grpc_keys) = &self.grpc_tracked_keys {
                         if let Ok(mut guard) = grpc_keys.write() {
                             guard.extend(fresh.iter().copied());
@@ -844,8 +1013,14 @@ impl Bot {
                     }
                     debug!(
                         count = fresh.len(),
+                        required_candidates = required_subscription_count,
+                        optional_candidates = optional_subscription_count,
                         ready_routes = ready.len(),
-                        scanned_routes = scan_count,
+                        scanned_routes,
+                        route_cursor = self.multi_hop_route_cursor,
+                        tracked_accounts = self.tracked_keys.len(),
+                        ws_subscriptions = self.feed.account_subscription_count(),
+                        ws_subscription_limit = self.feed.max_account_subscriptions(),
                         "multi-hop dependency subscriptions installed; awaiting WebSocket account notifications"
                     );
                 }
@@ -858,8 +1033,14 @@ impl Bot {
             }
         } else {
             debug!(
+                required_candidates = required_subscription_count,
+                optional_candidates = optional_subscription_count,
                 ready_routes = ready.len(),
-                scanned_routes = scan_count,
+                scanned_routes,
+                route_cursor = self.multi_hop_route_cursor,
+                tracked_accounts = self.tracked_keys.len(),
+                ws_subscriptions = self.feed.account_subscription_count(),
+                ws_subscription_limit = self.feed.max_account_subscriptions(),
                 "multi-hop dependency hydration scan complete"
             );
         }
@@ -929,6 +1110,7 @@ impl Bot {
         };
         starts.sort_unstable();
         starts.dedup();
+        let reserve_start_count = starts.len();
         let mut routes: Vec<MultiHopRoute> = Vec::new();
         let mut seen_routes: std::collections::HashSet<RouteIdentity> =
             std::collections::HashSet::new();
@@ -957,9 +1139,22 @@ impl Bot {
             }
         }
         if routes.is_empty() {
+            debug!(
+                graph_pools = graph.pool_count(),
+                reserve_starts = reserve_start_count,
+                "route graph contained no supported 3..=6 hop cycles"
+            );
             return Ok(false);
         }
 
+        debug!(
+            inventory_pools = self.pool_universe.len(),
+            graph_pools = graph.pool_count(),
+            reserve_starts = reserve_start_count,
+            candidate_routes = routes.len(),
+            candidate_cap = MAX_MULTI_HOP_CANDIDATES,
+            "route universe projected into multi-hop graph"
+        );
         let ready_routes = self.hydrate_multi_hop_routes(&routes, clock);
         if ready_routes.is_empty() {
             return Ok(false);
@@ -982,17 +1177,52 @@ impl Bot {
         }
         route_keys.sort_unstable();
         route_keys.dedup();
-        let fresh: Vec<Pubkey> = route_keys
+
+        let active_route_keys: std::collections::HashSet<Pubkey> =
+            route_keys.iter().copied().collect();
+        let cycle = self.multi_hop_cycle_count;
+        let mut newly_tracked = Vec::new();
+        for key in &route_keys {
+            if self.feed.is_subscribed(key) {
+                self.subscription_last_used_cycle.insert(*key, cycle);
+                if !self.tracked_keys.contains(key) {
+                    self.tracked_keys.push(*key);
+                    newly_tracked.push(*key);
+                }
+            }
+        }
+        if !newly_tracked.is_empty() {
+            if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                if let Ok(mut guard) = grpc_keys.write() {
+                    guard.extend(newly_tracked);
+                }
+            }
+        }
+
+        let requested: Vec<Pubkey> = route_keys
             .iter()
-            .filter(|key| !self.tracked_keys.contains(key))
+            .filter(|key| !self.feed.is_subscribed(key))
             .copied()
             .collect();
+        let fresh =
+            self.admit_multi_hop_subscriptions(requested.clone(), &active_route_keys, cycle);
+        if fresh.len() != requested.len() {
+            warn!(
+                requested = requested.len(),
+                admitted = fresh.len(),
+                "selected multi-hop route deferred because required account subscriptions are at capacity"
+            );
+            return Ok(false);
+        }
         if !fresh.is_empty() {
             if let Err(err) = self.feed.subscribe(&fresh) {
                 warn!(error = %err, "failed to subscribe to multi-hop accounts");
                 return Ok(true);
             }
             self.tracked_keys.extend(fresh.iter().copied());
+            for key in &fresh {
+                self.subscription_last_used_cycle.insert(*key, cycle);
+            }
             if let Some(grpc_keys) = &self.grpc_tracked_keys {
                 if let Ok(mut guard) = grpc_keys.write() {
                     guard.extend(fresh.iter().copied());
@@ -1114,5 +1344,128 @@ impl Bot {
             user_loan_ata: derive_ata(wallet, &loop_def.loan_mint, &loan_program),
             user_mid_ata: derive_ata(wallet, &mid_mint, &mid_program),
         })
+    }
+}
+
+#[cfg(test)]
+mod route_universe_graph_tests {
+    use super::*;
+
+    #[test]
+    fn every_selected_pool_is_registered_once_in_the_route_graph() {
+        let mut inventory = Vec::new();
+        for dex_index in 0..4 {
+            for rank in 0..600u128 {
+                inventory.push(InventoryPool {
+                    key: Pubkey::new_unique(),
+                    mint_x: Pubkey::new_unique(),
+                    mint_y: Pubkey::new_unique(),
+                    dex: format!("dex-{dex_index}"),
+                    rank,
+                });
+            }
+        }
+        // Inventory files can contain duplicate pool rows; selection must
+        // eliminate them before graph construction.
+        inventory.push(inventory[0].clone());
+
+        let selected = crate::universe::select_route_universe(inventory, 500);
+        assert_eq!(selected.len(), 2_000);
+        for dex_index in 0..4 {
+            assert_eq!(
+                selected
+                    .iter()
+                    .filter(|pool| pool.dex == format!("dex-{dex_index}"))
+                    .count(),
+                500
+            );
+        }
+
+        let graph = route_graph_from_inventory(&selected);
+        assert_eq!(
+            graph.pool_count(),
+            selected.len(),
+            "every selected inventory pool must contribute exactly one graph pool"
+        );
+        for pool in &selected {
+            assert!(
+                graph.edges_from(&pool.mint_x).iter().any(|edge| {
+                    edge.pool == pool.key
+                        && edge.input_mint == pool.mint_x
+                        && edge.output_mint == pool.mint_y
+                }),
+                "missing X-to-Y graph edge for {}",
+                pool.key
+            );
+            assert!(
+                graph.edges_from(&pool.mint_y).iter().any(|edge| {
+                    edge.pool == pool.key
+                        && edge.input_mint == pool.mint_y
+                        && edge.output_mint == pool.mint_x
+                }),
+                "missing Y-to-X graph edge for {}",
+                pool.key
+            );
+        }
+    }
+
+    #[test]
+    fn hydration_cursor_advances_only_by_routes_actually_scanned() {
+        let route_count = 2_048;
+        let mut cursor = 0usize;
+        let mut visited = vec![false; route_count];
+
+        for _ in 0..(route_count / 32) {
+            let start = cursor;
+            let processed = 32; // Simulates the required-subscription budget stopping early.
+            for offset in 0..processed {
+                visited[(start + offset) % route_count] = true;
+            }
+            cursor = advance_route_cursor(start, processed, route_count);
+        }
+
+        assert!(visited.into_iter().all(|was_visited| was_visited));
+        assert_eq!(cursor, 0);
+        assert_eq!(advance_route_cursor(17, 0, route_count), 17);
+        assert_eq!(advance_route_cursor(17, 32, route_count), 49);
+        assert_eq!(advance_route_cursor(17, 128, 64), 17);
+        assert_eq!(advance_route_cursor(17, 128, 0), 0);
+    }
+
+    #[test]
+    fn expired_subscription_lease_candidates_are_lru_and_never_include_protected_or_active_keys() {
+        let old_a = Pubkey::new_unique();
+        let old_b = Pubkey::new_unique();
+        let protected = Pubkey::new_unique();
+        let active = Pubkey::new_unique();
+        let recently_used = Pubkey::new_unique();
+        let already_unsubscribed = Pubkey::new_unique();
+
+        let protected_keys = [protected].into_iter().collect();
+        let active_keys = [active].into_iter().collect();
+        let subscribed_keys = [old_a, old_b, protected, active, recently_used]
+            .into_iter()
+            .collect();
+        let last_used = [
+            (old_a, 2),
+            (old_b, 10),
+            (protected, 1),
+            (active, 3),
+            (recently_used, 90),
+            (already_unsubscribed, 1),
+        ]
+        .into_iter()
+        .collect();
+
+        let candidates = expired_multi_hop_subscription_candidates(
+            &protected_keys,
+            &active_keys,
+            &subscribed_keys,
+            &last_used,
+            100,
+            MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES,
+        );
+
+        assert_eq!(candidates, vec![(2, old_a), (10, old_b)]);
     }
 }
