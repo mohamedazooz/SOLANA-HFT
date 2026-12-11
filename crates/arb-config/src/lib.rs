@@ -651,10 +651,19 @@ pub struct Config {
 }
 
 impl Default for Config {
+    /// Fail-closed defaults (P0 live-execution safety):
+    /// - Shadow mode and `enable_live_submit = false`: no config source alone
+    ///   (default, file, `.env.example` copy, or a legacy env var) can reach a
+    ///   live submission path.
+    /// - `MainnetBeta` selects the network only; it never enables execution.
+    /// - Live submission requires ALL of: `APP_MODE=production` (or canary),
+    ///   `ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and the
+    ///   explicit `I_UNDERSTAND_LIVE_TRADING=1` acknowledgment (enforced in
+    ///   `validate`; see `arb_config::LIVE_AUTHORIZATION_ENV`).
     fn default() -> Self {
         Self {
             cluster: Cluster::MainnetBeta,
-            app_mode: AppMode::Production,
+            app_mode: AppMode::Shadow,
             rpc_http_url: None,
             rpc_http_fallback_urls: Vec::new(),
             ws_url: None,
@@ -663,7 +672,7 @@ impl Default for Config {
             signer_keypair_env: Some("SIGNER_KEYPAIR_JSON".to_string()),
             signer_allowed_programs: Vec::new(),
             signer_max_tx_value_lamports: 1_000_000_000,
-            enable_live_submit: true,
+            enable_live_submit: false,
             keypair_path: None,
             wallet_pubkey: None,
             risk: RiskConfig::default(),
@@ -695,8 +704,19 @@ impl Config {
         self.validate()
     }
 
+    /// Full validation including the env-sourced explicit live-trading
+    /// acknowledgment (`I_UNDERSTAND_LIVE_TRADING=1`).
     pub fn validate(&self) -> ArbResult<Self> {
         validate::validate_config(self)?;
+        Ok(self.clone())
+    }
+
+    /// Same validation with an explicit live-authorization value instead of
+    /// reading `I_UNDERSTAND_LIVE_TRADING` from the process env. Production
+    /// callers use [`Config::validate`]; this variant exists for deterministic
+    /// policy tests and programmatic loaders.
+    pub fn validate_with_live_authorization(&self, live_authorized: bool) -> ArbResult<Self> {
+        validate::validate_config_with_live_authorization(self, live_authorized)?;
         Ok(self.clone())
     }
 
@@ -1027,10 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_production_with_live_submit() {
+    fn defaults_are_shadow_without_live_submission() {
         let cfg = Config::default();
-        assert_eq!(cfg.app_mode, AppMode::Production);
-        assert!(cfg.enable_live_submit);
+        assert_eq!(cfg.app_mode, AppMode::Shadow, "default must be shadow");
+        assert!(!cfg.enable_live_submit, "default must not submit");
         assert_eq!(cfg.signer_backend, SignerBackend::Disabled);
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
@@ -1060,6 +1080,7 @@ mod tests {
             "SOLANA_LIVE_EXECUTION",
             "ARB_LIVE",
             "ARB_MODE",
+            "I_UNDERSTAND_LIVE_TRADING",
             "SOLANA_CLUSTER",
             "RPC_HTTP_URL",
             "SIGNER_BACKEND",
@@ -1096,6 +1117,7 @@ mod tests {
             std::env::set_var("SIGNER_BACKEND", "file");
             std::env::set_var("KEYPAIR_PATH", "/tmp/keypair.json");
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
+            std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
             std::env::set_var("MIN_NET_PROFIT_RAW", "123456789");
             std::env::set_var("MAX_NOTIONAL_RAW", "42000000000");
             std::env::set_var("MAX_SLIPPAGE_BPS", "120");
@@ -1289,29 +1311,45 @@ mod tests {
     }
 
     #[test]
-    fn read_only_and_shadow_accept_live_submit_flag() {
+    fn live_submit_flag_rejected_outside_the_live_mode_rung() {
         let read_only = Config {
             app_mode: AppMode::ReadOnly,
             enable_live_submit: true,
             ..Config::default()
         };
-        assert!(read_only.validate().is_ok());
+        assert!(read_only.validate_with_live_authorization(true).is_err());
         let shadow = Config {
             app_mode: AppMode::Shadow,
             enable_live_submit: true,
             ..Config::default()
         };
-        assert!(shadow.validate().is_ok());
+        assert!(shadow.validate_with_live_authorization(true).is_err());
     }
 
     #[test]
     fn canary_requires_signer_and_rpc() {
-        let cfg = Config {
+        let signer = Config {
             app_mode: AppMode::Canary,
             enable_live_submit: true,
+            signer_backend: SignerBackend::EnvKeypair,
+            rpc_http_url: Some("https://rpc.example".into()),
             ..Config::default()
         };
-        assert!(cfg.validate().is_ok());
+        assert!(signer.validate_with_live_authorization(true).is_ok());
+
+        let disabled_signer = Config {
+            signer_backend: SignerBackend::Disabled,
+            ..signer.clone()
+        };
+        assert!(disabled_signer
+            .validate_with_live_authorization(true)
+            .is_err());
+
+        let missing_ack = Config {
+            signer_backend: SignerBackend::EnvKeypair,
+            ..signer
+        };
+        assert!(missing_ack.validate_with_live_authorization(false).is_err());
     }
 
     #[test]
@@ -1517,7 +1555,9 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(devnet_zero_fee.validate().is_ok());
+        assert!(devnet_zero_fee
+            .validate_with_live_authorization(true)
+            .is_ok());
 
         let mainnet_unlimited = Config {
             cluster: Cluster::MainnetBeta,
@@ -1532,7 +1572,9 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(mainnet_unlimited.validate().is_ok());
+        assert!(mainnet_unlimited
+            .validate_with_live_authorization(true)
+            .is_ok());
 
         let mainnet_zero_profit = Config {
             cluster: Cluster::MainnetBeta,
@@ -1547,7 +1589,9 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(mainnet_zero_profit.validate().is_ok());
+        assert!(mainnet_zero_profit
+            .validate_with_live_authorization(true)
+            .is_ok());
     }
 
     #[test]
@@ -1566,14 +1610,14 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(cfg.validate().is_ok());
+        assert!(cfg.validate_with_live_authorization(true).is_ok());
 
         let env_signer = Config {
             signer_backend: SignerBackend::EnvKeypair,
             keypair_path: None,
             ..cfg
         };
-        assert!(env_signer.validate().is_ok());
+        assert!(env_signer.validate_with_live_authorization(true).is_ok());
     }
 
     #[test]
@@ -1696,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_live_flags_set_production_unless_explicit_mode_wins() {
+    fn legacy_live_flags_never_grant_live_authorization() {
         let _env_guard = env_test_lock();
         let keys = [
             "APP_MODE",
@@ -1726,7 +1770,7 @@ mod tests {
                 std::env::set_var("SIGNER_BACKEND", "env");
             }
         };
-        let mut loaded = Vec::new();
+        // Every legacy live alias alone leaves the config shadow + no live.
         for (key, value) in [
             ("DRY_RUN", "false"),
             ("LIVE", "true"),
@@ -1739,19 +1783,30 @@ mod tests {
             unsafe {
                 std::env::set_var(key, value);
             }
-            loaded.push(Config::default().with_env_overrides());
+            let cfg = Config::default()
+                .with_env_overrides()
+                .expect("legacy alias stays loadable");
+            assert_eq!(
+                cfg.app_mode,
+                AppMode::Shadow,
+                "{key}={value} must not escalate the mode"
+            );
+            assert!(
+                !cfg.enable_live_submit,
+                "{key}={value} must not enable live submission"
+            );
         }
+        // DRY_RUN=true + LIVE=true together: still no live, no escalation.
         arm_devnet();
         unsafe {
             std::env::set_var("DRY_RUN", "true");
             std::env::set_var("LIVE", "true");
         }
-        let dry_run_does_not_block_live = Config::default().with_env_overrides();
-        arm_devnet();
-        unsafe {
-            std::env::set_var("DRY_RUN", "true");
-        }
-        let dry_run_alone = Config::default().with_env_overrides();
+        let both = Config::default().with_env_overrides().expect("loads");
+        assert_eq!(both.app_mode, AppMode::Shadow);
+        assert!(!both.enable_live_submit);
+        // Every legacy live flag at once cannot override an explicit shadow
+        // config file choice.
         arm_devnet();
         unsafe {
             std::env::set_var("APP_MODE", "shadow");
@@ -1763,7 +1818,17 @@ mod tests {
             std::env::set_var("ARB_LIVE", "1");
             std::env::set_var("ARB_MODE", "live");
         }
-        let explicit = Config::default().with_env_overrides();
+        let explicit = Config::default().with_env_overrides().expect("loads");
+        assert_eq!(explicit.app_mode, AppMode::Shadow);
+        assert!(!explicit.enable_live_submit);
+        // DRY_RUN=true alone is equally inert.
+        arm_devnet();
+        unsafe {
+            std::env::set_var("DRY_RUN", "true");
+        }
+        let dry_run_true = Config::default().with_env_overrides().expect("loads");
+        assert_eq!(dry_run_true.app_mode, AppMode::Shadow);
+        assert!(!dry_run_true.enable_live_submit);
         unsafe {
             for (key, value) in previous {
                 match value {
@@ -1772,23 +1837,6 @@ mod tests {
                 }
             }
         }
-
-        for cfg in loaded {
-            let cfg = cfg.expect("legacy live flag");
-            assert_eq!(cfg.app_mode, AppMode::Production);
-            assert!(cfg.enable_live_submit);
-        }
-        let dry_run_does_not_block_live =
-            dry_run_does_not_block_live.expect("LIVE overrides DRY_RUN");
-        assert_eq!(dry_run_does_not_block_live.app_mode, AppMode::Production);
-        assert!(dry_run_does_not_block_live.enable_live_submit);
-        let dry_run_alone =
-            dry_run_alone.expect("DRY_RUN=true does not downgrade the production default");
-        assert_eq!(dry_run_alone.app_mode, AppMode::Production);
-        assert!(dry_run_alone.enable_live_submit);
-        let explicit = explicit.expect("explicit APP_MODE and ENABLE_LIVE_SUBMIT");
-        assert_eq!(explicit.app_mode, AppMode::Shadow);
-        assert!(!explicit.enable_live_submit);
     }
 
     #[test]
@@ -1830,5 +1878,173 @@ mod tests {
         assert_eq!(cfg.app_mode, AppMode::Shadow);
         assert!(!cfg.enable_live_submit);
         assert_eq!(cfg.signer_backend, SignerBackend::EnvKeypair);
+    }
+
+    /// Group B/D: the env-sourced acknowledgment is mandatory. A fully armed
+    /// live configuration (production + signer + ENABLE_LIVE_SUBMIT) is
+    /// rejected at validation without `I_UNDERSTAND_LIVE_TRADING=1` and only
+    /// validates with it. No error is swallowed into a fallback.
+    #[test]
+    fn live_gate_requires_explicit_env_authorization() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "RPC_HTTP_URL",
+            "SIGNER_BACKEND",
+            "I_UNDERSTAND_LIVE_TRADING",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        unsafe {
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            std::env::set_var("APP_MODE", "production");
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
+            std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
+            std::env::set_var("SIGNER_BACKEND", "env");
+        }
+        let without_ack = Config::default().with_env_overrides();
+        assert!(
+            without_ack.is_err(),
+            "armed live config must be rejected without the acknowledgment"
+        );
+        unsafe {
+            std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
+        }
+        let with_ack = Config::default().with_env_overrides();
+        assert!(
+            with_ack.is_ok(),
+            "armed live config plus the acknowledgment must validate"
+        );
+        unsafe {
+            std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "0");
+        }
+        let wrong_value = Config::default().with_env_overrides();
+        assert!(
+            wrong_value.is_err(),
+            "any value other than exactly 1 must be rejected"
+        );
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// Group B: deterministic policy matrix over
+    /// (APP_MODE, ENABLE_LIVE_SUBMIT, explicit authorization). Live is only
+    /// accepted on the production/canary rung with the acknowledgment; every
+    /// other cell is rejected or stays simulation-only.
+    #[test]
+    fn live_authorization_matrix_rejects_every_incomplete_combination() {
+        let live_cfg = |app_mode: AppMode, enable_live_submit: bool| Config {
+            app_mode,
+            enable_live_submit,
+            signer_backend: SignerBackend::EnvKeypair,
+            rpc_http_url: Some("https://rpc.example".into()),
+            ..Config::default()
+        };
+        // shadow + live flag: rejected even with the acknowledgment.
+        assert!(live_cfg(AppMode::Shadow, true)
+            .validate_with_live_authorization(true)
+            .is_err());
+        // read-only + live flag: rejected even with the acknowledgment.
+        assert!(live_cfg(AppMode::ReadOnly, true)
+            .validate_with_live_authorization(true)
+            .is_err());
+        // production + live flag without the acknowledgment: rejected.
+        assert!(live_cfg(AppMode::Production, true)
+            .validate_with_live_authorization(false)
+            .is_err());
+        // production + live flag with the acknowledgment: the remaining
+        // gates (signer, network, risk) decide — this minimal arm validates.
+        assert!(live_cfg(AppMode::Production, true)
+            .validate_with_live_authorization(true)
+            .is_ok());
+        // production without the live flag: never live, no acknowledgment
+        // required, harmless.
+        let no_flag = live_cfg(AppMode::Production, false);
+        assert!(!no_flag.enable_live_submit);
+        assert!(no_flag.validate_with_live_authorization(false).is_ok());
+        // shadow/read-only defaults stay valid with no acknowledgment.
+        let shadow = live_cfg(AppMode::Shadow, false);
+        assert!(shadow.validate_with_live_authorization(false).is_ok());
+    }
+
+    /// Group D security regression: no single configuration source — a legacy
+    /// flag, the cluster choice, the mode, the live flag, the signer, or a
+    /// private key — can enable live submission on its own.
+    #[test]
+    fn no_single_source_enables_live_submission_alone() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "ENABLE_LIVE_SUBMIT",
+            "SOLANA_CLUSTER",
+            "RPC_HTTP_URL",
+            "SIGNER_BACKEND",
+            "I_UNDERSTAND_LIVE_TRADING",
+            "DRY_RUN",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (key.to_string(), std::env::var_os(key)))
+            .collect();
+        let arm = || {
+            for key in keys {
+                unsafe { std::env::remove_var(key) };
+            }
+            unsafe {
+                std::env::set_var("SOLANA_CLUSTER", "mainnet-beta");
+                std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
+                std::env::set_var("SIGNER_BACKEND", "env");
+                std::env::set_var("DRY_RUN", "false");
+            }
+        };
+        // mainnet + enabled signer + DRY_RUN=false: shadow, no live.
+        arm();
+        let cfg = Config::default().with_env_overrides().expect("loads");
+        assert_eq!(cfg.app_mode, AppMode::Shadow);
+        assert!(!cfg.enable_live_submit);
+        // APP_MODE=production alone: capable mode, but live stays off.
+        arm();
+        unsafe {
+            std::env::set_var("APP_MODE", "production");
+        }
+        let cfg = Config::default().with_env_overrides().expect("loads");
+        assert_eq!(cfg.app_mode, AppMode::Production);
+        assert!(!cfg.enable_live_submit);
+        // ENABLE_LIVE_SUBMIT=true alone: rejected (shadow rung + no ack).
+        arm();
+        unsafe {
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
+        }
+        assert!(Config::default().with_env_overrides().is_err());
+        // Struct-level: a bare mainnet production config with a signer and a
+        // key present is still not live without the flag and acknowledgment.
+        let armed_struct = Config {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::Production,
+            signer_backend: SignerBackend::EnvKeypair,
+            rpc_http_url: Some("https://rpc.example".into()),
+            ..Config::default()
+        };
+        assert!(!armed_struct.enable_live_submit);
+        assert!(armed_struct.validate_with_live_authorization(false).is_ok());
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
     }
 }

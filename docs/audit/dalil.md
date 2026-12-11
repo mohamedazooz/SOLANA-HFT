@@ -50,7 +50,13 @@ net   = gross - lamport_costs_in_loan_units (conservative ceil)
 
 ## 6. Safety
 
-- Live mainnet submit: **off** by default (`APP_MODE`, `ENABLE_LIVE_SUBMIT`, signer backend).
+- Live mainnet submit: **fail-closed by default** — `Config::default` is
+  Shadow with `enable_live_submit=false` and `SignerBackend::Disabled`.
+  Live requires ALL of `APP_MODE=production` (or canary) +
+  `ENABLE_LIVE_SUBMIT=true` + an enabled signer +
+  `I_UNDERSTAND_LIVE_TRADING=1` (`crates/arb-config/src/validate.rs`).
+  Legacy flags (`DRY_RUN=false`, `LIVE`, `EXECUTE_LIVE`, `ARB_LIVE`,
+  `ARB_MODE=live`) are inert and never grant live authority.
 - See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md) and [`../09-security-and-operations.md`](../09-security-and-operations.md).
 
 ## 7. Tests

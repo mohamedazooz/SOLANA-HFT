@@ -2,7 +2,30 @@ use crate::{Config, ConfigError, SignerBackend};
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
 
+/// Environment variable that must be set to exactly `1` to authorize live
+/// submission. This is the explicit human opt-in: without it, a live-capable
+/// configuration (production/canary mode + enabled signer +
+/// `ENABLE_LIVE_SUBMIT=true`) is rejected at validation time and no live
+/// submission path is ever constructed. No other variable, default, or legacy
+/// flag can substitute for it.
+pub const LIVE_AUTHORIZATION_ENV: &str = "I_UNDERSTAND_LIVE_TRADING";
+
+/// Reads the explicit live-trading acknowledgment from the process environment.
+pub fn live_authorization_from_env() -> bool {
+    std::env::var(LIVE_AUTHORIZATION_ENV)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+}
+
 pub(crate) fn validate_config(cfg: &Config) -> ArbResult<()> {
+    validate_config_with_live_authorization(cfg, live_authorization_from_env())
+}
+
+pub(crate) fn validate_config_with_live_authorization(
+    cfg: &Config,
+    live_authorized: bool,
+) -> ArbResult<()> {
+    validate_live_execution_gate(cfg, live_authorized)?;
     for (field, url) in cfg
         .rpc_http_url
         .iter()
@@ -296,6 +319,57 @@ pub(crate) fn validate_config(cfg: &Config) -> ArbResult<()> {
         return Err(ConfigError::InvalidValue {
             field: "kamino.reserve",
             reason: "configured reserve is not used by any strategy.loops entry".to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Fail-closed live-submission gate (P0 live-execution safety).
+///
+/// `enable_live_submit = true` is accepted only when ALL of the following
+/// hold; any single miss rejects the whole configuration, so an incomplete or
+/// conflicting setup can never fall back into a live-capable process:
+/// 1. `APP_MODE` is on the live rung of the mode ladder (production/canary) —
+///    shadow and read-only stay simulation-only regardless of this flag.
+/// 2. The signer backend is enabled — a `Disabled` signer can never sign.
+/// 3. The explicit `I_UNDERSTAND_LIVE_TRADING=1` acknowledgment is present.
+///
+/// With `enable_live_submit = false` this gate is inert: network choice,
+/// production mode, a present signer, or a private key alone never enable
+/// live execution (`ExecutionPolicy` enforces the same conjunction at the
+/// executor boundary).
+fn validate_live_execution_gate(cfg: &Config, live_authorized: bool) -> ArbResult<()> {
+    if !cfg.enable_live_submit {
+        return Ok(());
+    }
+    if !cfg.app_mode.allows_live_submission() {
+        return Err(ConfigError::InvalidValue {
+            field: "ENABLE_LIVE_SUBMIT",
+            reason: format!(
+                "live submission requires APP_MODE=production (or canary); \
+                 {:?} stays simulation-only",
+                cfg.app_mode
+            ),
+        }
+        .into());
+    }
+    if matches!(cfg.signer_backend, SignerBackend::Disabled) {
+        return Err(ConfigError::InvalidValue {
+            field: "ENABLE_LIVE_SUBMIT",
+            reason: "live submission requires an enabled signer backend \
+                     (SIGNER_BACKEND=env or file)"
+                .to_string(),
+        }
+        .into());
+    }
+    if !live_authorized {
+        return Err(ConfigError::InvalidValue {
+            field: "ENABLE_LIVE_SUBMIT",
+            reason: format!(
+                "live submission requires the explicit human opt-in \
+                 {LIVE_AUTHORIZATION_ENV}=1"
+            ),
         }
         .into());
     }

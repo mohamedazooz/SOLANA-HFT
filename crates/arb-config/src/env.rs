@@ -59,6 +59,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "SIGNER_ALLOWED_PROGRAMS",
     "SIGNER_MAX_TX_VALUE_LAMPORTS",
     "ENABLE_LIVE_SUBMIT",
+    "I_UNDERSTAND_LIVE_TRADING",
     "DRY_RUN",
     "LIVE",
     "EXECUTE_LIVE",
@@ -286,40 +287,18 @@ pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
     apply_risk_overrides(cfg)?;
     apply_strategy_and_protocol_overrides(cfg)?;
     apply_runtime_overrides(cfg)?;
-    apply_legacy_live_aliases(cfg)?;
     Ok(())
 }
 
-/// Legacy flags the process already exports. Explicit `APP_MODE` and
-/// `ENABLE_LIVE_SUBMIT` (origin `Env`) win. `DRY_RUN=true` does not turn live
-/// submission back off when another live flag is set.
-fn apply_legacy_live_aliases(cfg: &mut Config) -> ArbResult<()> {
-    if !legacy_live_requested()? {
-        return Ok(());
-    }
-    if cfg.origins.get("app_mode") != Some(&ConfigOrigin::Env) {
-        cfg.app_mode = AppMode::Production;
-        cfg.origins.insert("app_mode", ConfigOrigin::Env);
-    }
-    if cfg.origins.get("enable_live_submit") != Some(&ConfigOrigin::Env) {
-        cfg.enable_live_submit = true;
-        cfg.origins.insert("enable_live_submit", ConfigOrigin::Env);
-    }
-    Ok(())
-}
-
-fn legacy_live_requested() -> ArbResult<bool> {
-    let dry_run_off = matches!(env_bool("DRY_RUN", "DRY_RUN")?, Some(false));
-    let live = env_bool("LIVE", "LIVE")?.unwrap_or(false);
-    let execute_live = env_bool("EXECUTE_LIVE", "EXECUTE_LIVE")?.unwrap_or(false);
-    let solana_live = env_bool("SOLANA_LIVE_EXECUTION", "SOLANA_LIVE_EXECUTION")?.unwrap_or(false);
-    let arb_live = env_bool("ARB_LIVE", "ARB_LIVE")?.unwrap_or(false);
-    let arb_mode_live = std::env::var("ARB_MODE")
-        .map(|value| value.trim().eq_ignore_ascii_case("live"))
-        .unwrap_or(false);
-    Ok(dry_run_off || live || execute_live || solana_live || arb_live || arb_mode_live)
-}
-
+// P0 live-execution safety: legacy live aliases (`DRY_RUN=false`, `LIVE`,
+// `EXECUTE_LIVE`, `SOLANA_LIVE_EXECUTION`, `ARB_LIVE`, `ARB_MODE=live`) are
+// deliberately inert. They are still accepted (and listed in
+// `KNOWN_STRICT_ENV_KEYS`) for compatibility, but a passive-looking legacy
+// variable must never grant live-submission authority, override a stricter
+// config-file mode, or escalate Shadow/ReadOnly into Production. Live
+// submission is authorized only by the explicit conjunction enforced in
+// `crate::validate::validate_live_execution_gate` (APP_MODE on the live rung
+// + ENABLE_LIVE_SUBMIT=true + enabled signer + `I_UNDERSTAND_LIVE_TRADING=1`).
 fn apply_endpoint_overrides(cfg: &mut Config) {
     let mut rpc_fallbacks = cfg.rpc_http_fallback_urls.clone();
     let mut ws_fallbacks = cfg.ws_fallback_urls.clone();
