@@ -18,7 +18,7 @@ use solana_client::{
 };
 use solana_sdk::{commitment_config::CommitmentConfig, pubkey::Pubkey};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     str::FromStr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -31,6 +31,7 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 const ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCOUNT_SUBSCRIBE_RETRIES: usize = 1;
 
 /// Normalized events from the live feed.
@@ -60,12 +61,14 @@ pub enum FeedEvent {
 /// Push-capable account feed. Subscription intent is retained across reconnects.
 pub trait DataFeedProvider: Send {
     fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
+    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
     fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>>;
     fn describe(&self) -> String;
 }
 
 enum FeedCommand {
     Subscribe(Vec<Pubkey>, SyncSender<Result<(), String>>),
+    Unsubscribe(Vec<Pubkey>, SyncSender<Result<(), String>>),
     SubscribeLogs(Vec<Pubkey>, SyncSender<Result<(), String>>),
     Shutdown,
 }
@@ -207,13 +210,17 @@ impl Drop for SolanaWebSocketProvider {
     }
 }
 
+fn fresh_unique_subscription_keys(existing: &BTreeSet<Pubkey>, keys: &[Pubkey]) -> Vec<Pubkey> {
+    let mut seen = BTreeSet::new();
+    keys.iter()
+        .copied()
+        .filter(|key| !existing.contains(key) && seen.insert(*key))
+        .collect()
+}
+
 impl DataFeedProvider for SolanaWebSocketProvider {
     fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-        let fresh: Vec<Pubkey> = keys
-            .iter()
-            .filter(|key| !self.subscribed.contains(key))
-            .copied()
-            .collect();
+        let fresh = fresh_unique_subscription_keys(&self.subscribed, keys);
         if fresh.is_empty() {
             return Ok(());
         }
@@ -234,6 +241,37 @@ impl DataFeedProvider for SolanaWebSocketProvider {
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(transport_error("WebSocket subscription worker stopped"))
+            }
+        }
+    }
+
+    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        let removable: Vec<Pubkey> = keys
+            .iter()
+            .copied()
+            .filter(|key| self.subscribed.contains(key))
+            .collect();
+        if removable.is_empty() {
+            return Ok(());
+        }
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(FeedCommand::Unsubscribe(removable.clone(), ack_tx))
+            .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
+        match ack_rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(())) => {
+                for key in removable {
+                    self.subscribed.remove(&key);
+                }
+                Ok(())
+            }
+            Ok(Err(reason)) => Err(transport_error(reason)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
+                "timed out waiting for accountUnsubscribe acknowledgements",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(transport_error("WebSocket unsubscription worker stopped"))
             }
         }
     }
@@ -381,6 +419,12 @@ fn run_worker(
                                 subscribed.extend(keys);
                                 let _ = ack.send(Ok(()));
                             }
+                            Some(FeedCommand::Unsubscribe(keys, ack)) => {
+                                for key in keys {
+                                    subscribed.remove(&key);
+                                }
+                                let _ = ack.send(Ok(()));
+                            }
                             Some(FeedCommand::SubscribeLogs(programs, ack)) => {
                                 // Retain log subscription intent while disconnected.
                                 log_programs.extend(programs);
@@ -403,6 +447,7 @@ fn run_worker(
             // Keep every local subscription task so a failed session cannot
             // leave streams alive while the worker connects to a new endpoint.
             let mut subscription_tasks = Vec::new();
+            let mut account_tasks = HashMap::<Pubkey, AccountSubscriptionTask>::new();
             let account_subscription_context = AccountSubscriptionContext {
                 client: Arc::clone(&client),
                 provider: provider_name.clone(),
@@ -421,7 +466,7 @@ fn run_worker(
                 start_account_subscriptions(
                     account_subscription_context.clone(),
                     subscribed.iter().copied().collect(),
-                    &mut subscription_tasks,
+                    &mut account_tasks,
                     &mut subscribed,
                 )
                 .await?;
@@ -449,6 +494,9 @@ fn run_worker(
             .await;
 
             if let Err(reason) = startup_result {
+                for task in account_tasks.values() {
+                    task.join.abort();
+                }
                 for task in subscription_tasks.drain(..) {
                     task.abort();
                 }
@@ -487,6 +535,9 @@ fn run_worker(
                         match command {
                             None | Some(FeedCommand::Shutdown) => {
                                 healthy.store(false, Ordering::Release);
+                                for task in account_tasks.values() {
+                                    task.join.abort();
+                                }
                                 for task in subscription_tasks.drain(..) {
                                     task.abort();
                                 }
@@ -500,7 +551,7 @@ fn run_worker(
                                 match start_account_subscriptions(
                                     account_subscription_context.clone(),
                                     fresh,
-                                    &mut subscription_tasks,
+                                    &mut account_tasks,
                                     &mut subscribed,
                                 ).await {
                                     Ok(()) => {
@@ -511,6 +562,16 @@ fn run_worker(
                                         break reason;
                                     }
                                 }
+                            }
+                            Some(FeedCommand::Unsubscribe(keys, ack)) => {
+                                for key in keys {
+                                    if let Some(task) = account_tasks.remove(&key) {
+                                        let _ = task.cancel.send(());
+                                        let _ = task.join.await;
+                                    }
+                                    subscribed.remove(&key);
+                                }
+                                let _ = ack.send(Ok(()));
                             }
                             Some(FeedCommand::SubscribeLogs(programs, ack)) => {
                                 let mut failed = Vec::new();
@@ -572,6 +633,10 @@ fn run_worker(
 
             // Abort all old streams before reconnecting; otherwise their Arc client
             // handles can keep the previous socket alive and emit stale updates.
+            for task in account_tasks.values() {
+                task.join.abort();
+            }
+            account_tasks.clear();
             for task in subscription_tasks.drain(..) {
                 task.abort();
             }
@@ -592,10 +657,15 @@ struct AccountSubscriptionContext {
     write_version: Arc<AtomicU64>,
 }
 
+struct AccountSubscriptionTask {
+    cancel: oneshot::Sender<()>,
+    join: tokio::task::JoinHandle<()>,
+}
+
 async fn start_account_subscriptions(
     context: AccountSubscriptionContext,
     keys: Vec<Pubkey>,
-    tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    tasks: &mut HashMap<Pubkey, AccountSubscriptionTask>,
     subscribed: &mut BTreeSet<Pubkey>,
 ) -> Result<(), String> {
     // A bounded fan-out avoids serial round-trips for large account sets while
@@ -603,7 +673,8 @@ async fn start_account_subscriptions(
     // A timed-out ACK is retried once for that key only; successful streams are
     // retained and are never resubscribed during the retry.
     let provider_name = context.provider.clone();
-    let mut pending_keys = keys;
+    let mut seen = BTreeSet::new();
+    let mut pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
     let mut terminal_failures = Vec::new();
     for attempt in 0..=ACCOUNT_SUBSCRIBE_RETRIES {
         let requests = futures_util::stream::iter(pending_keys.into_iter().map(|key| {
@@ -621,7 +692,7 @@ async fn start_account_subscriptions(
                     // Subscription intent becomes durable only after the server
                     // acknowledges accountSubscribe.
                     subscribed.insert(key);
-                    tasks.push(task);
+                    tasks.insert(key, task);
                 }
                 Err(reason)
                     if attempt < ACCOUNT_SUBSCRIBE_RETRIES
@@ -655,7 +726,7 @@ async fn start_account_subscriptions(
 async fn start_account_subscription(
     context: AccountSubscriptionContext,
     key: Pubkey,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+) -> Result<AccountSubscriptionTask, String> {
     let AccountSubscriptionContext {
         client,
         provider,
@@ -664,6 +735,7 @@ async fn start_account_subscription(
         write_version,
     } = context;
     let (ready_tx, ready_rx) = oneshot::channel();
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let task = tokio::task::spawn_local(async move {
         let config = RpcAccountInfoConfig {
             encoding: Some(solana_account_decoder_client_types::UiAccountEncoding::Base64),
@@ -676,27 +748,45 @@ async fn start_account_subscription(
         )
         .await;
         match subscription {
-            Ok(Ok((mut notifications, _unsubscribe))) => {
+            Ok(Ok((mut notifications, unsubscribe))) => {
                 let _ = ready_tx.send(Ok(()));
-                while let Some(notification) = notifications.next().await {
-                    let version = write_version.fetch_add(1, Ordering::Relaxed);
-                    let update = map_account_update(
-                        key,
-                        notification.context.slot,
-                        notification.value,
-                        &provider,
-                        version,
-                    );
-                    let event = update.map(FeedEvent::Account);
-                    match event_tx.try_send(event) {
-                        Ok(()) => {}
-                        Err(TrySendError::Full(_)) => {
-                            let _ = failure_tx
-                                .send("WebSocket consumer queue overflowed; state is unsafe".into())
-                                .await;
+                loop {
+                    tokio::select! {
+                        _ = &mut cancel_rx => {
+                            if tokio::time::timeout(ACCOUNT_UNSUBSCRIBE_TIMEOUT, unsubscribe())
+                                .await
+                                .is_err()
+                            {
+                                let _ = failure_tx.try_send(format!(
+                                    "accountUnsubscribe timed out for {key}; WebSocket session must be rebuilt"
+                                ));
+                            }
                             return;
                         }
-                        Err(TrySendError::Disconnected(_)) => return,
+                        notification = notifications.next() => {
+                            let Some(notification) = notification else {
+                                break;
+                            };
+                            let version = write_version.fetch_add(1, Ordering::Relaxed);
+                            let update = map_account_update(
+                                key,
+                                notification.context.slot,
+                                notification.value,
+                                &provider,
+                                version,
+                            );
+                            let event = update.map(FeedEvent::Account);
+                            match event_tx.try_send(event) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    let _ = failure_tx
+                                        .send("WebSocket consumer queue overflowed; state is unsafe".into())
+                                        .await;
+                                    return;
+                                }
+                                Err(TrySendError::Disconnected(_)) => return,
+                            }
+                        }
                     }
                 }
                 let _ = failure_tx
@@ -718,7 +808,10 @@ async fn start_account_subscription(
     });
 
     match ready_rx.await {
-        Ok(Ok(())) => Ok(task),
+        Ok(Ok(())) => Ok(AccountSubscriptionTask {
+            cancel: cancel_tx,
+            join: task,
+        }),
         Ok(Err(reason)) => {
             task.abort();
             Err(reason)
@@ -949,6 +1042,24 @@ mod batch_tests {
             provider: ProviderId::new("batch-test"),
             received_at_ns: arb_types::UnixTimestampNs(write_version),
         }
+    }
+
+    #[test]
+    fn subscription_request_deduplicates_keys_and_excludes_existing_subscriptions() {
+        let existing = [Pubkey::new_from_array([1; 32])].into_iter().collect();
+        let duplicate = Pubkey::new_from_array([2; 32]);
+        let requested = [
+            Pubkey::new_from_array([1; 32]),
+            duplicate,
+            duplicate,
+            Pubkey::new_from_array([3; 32]),
+            duplicate,
+        ];
+
+        assert_eq!(
+            fresh_unique_subscription_keys(&existing, &requested),
+            vec![duplicate, Pubkey::new_from_array([3; 32])]
+        );
     }
 
     #[test]

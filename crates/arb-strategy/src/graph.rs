@@ -42,6 +42,7 @@ pub struct PoolEdge {
 #[derive(Debug, Clone, Default)]
 pub struct RouteGraph {
     adjacency: HashMap<Pubkey, Vec<PoolEdge>>,
+    pool_keys: HashSet<Pubkey>,
     pool_count: usize,
 }
 
@@ -87,7 +88,7 @@ impl RouteGraph {
         rate_xy: Option<(u128, u128)>,
         rate_yx: Option<(u128, u128)>,
     ) {
-        if mint_x == mint_y {
+        if mint_x == mint_y || !self.pool_keys.insert(pool) {
             return;
         }
         let edges_xy = self.adjacency.entry(mint_x).or_default();
@@ -118,7 +119,7 @@ impl RouteGraph {
                 marginal_rate: rate_yx,
             });
         }
-        self.pool_count += 1;
+        self.pool_count = self.pool_keys.len();
     }
 
     pub fn node_count(&self) -> usize {
@@ -924,6 +925,43 @@ mod tests {
             let unique: HashSet<Pubkey> = r.hops.iter().map(|h| h.pool).collect();
             assert_eq!(unique.len(), r.hops.len(), "no repeated pools in cycle");
         }
+    }
+
+    #[test]
+    fn duplicate_pool_registration_keeps_graph_pool_count_and_edges_idempotent() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pool = Pubkey::new_unique();
+        let mut graph = RouteGraph::new();
+
+        for _ in 0..5 {
+            graph.add_bidirectional_pool(
+                pool,
+                mint_x,
+                mint_y,
+                PoolMechanism::SingleBinLadder,
+                None,
+                None,
+            );
+        }
+
+        assert_eq!(graph.pool_count(), 1);
+        assert_eq!(
+            graph
+                .edges_from(&mint_x)
+                .iter()
+                .filter(|edge| edge.pool == pool)
+                .count(),
+            1
+        );
+        assert_eq!(
+            graph
+                .edges_from(&mint_y)
+                .iter()
+                .filter(|edge| edge.pool == pool)
+                .count(),
+            1
+        );
     }
 
     #[test]

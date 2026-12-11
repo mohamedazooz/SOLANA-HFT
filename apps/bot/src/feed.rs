@@ -11,7 +11,7 @@ use arb_ingestion::{
     YellowstoneAccountNotice,
 };
 use solana_pubkey::Pubkey;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -341,6 +341,10 @@ fn drain_websocket_shards(
     Ok(())
 }
 
+fn last_available_shard(counts: &[usize], per_shard_limit: usize) -> Option<usize> {
+    counts.iter().rposition(|count| *count < per_shard_limit)
+}
+
 /// WebSocket subscriptions split across connections so more than 50 pools
 /// per venue do not share one `accountSubscribe` socket. This is the live
 /// cycle transport. HTTP account reads stay on bootstrap and reconnect.
@@ -350,6 +354,7 @@ pub(crate) struct ShardedAccountFeed {
     endpoints: Vec<String>,
     capacity: usize,
     subscribed: BTreeSet<Pubkey>,
+    shard_by_key: HashMap<Pubkey, usize>,
     max_account_subscriptions: usize,
     grpc_updates: Option<crossbeam_channel::Receiver<AccountUpdate>>,
     grpc_event_reserve_min: usize,
@@ -377,6 +382,7 @@ impl ShardedAccountFeed {
             endpoints,
             capacity,
             subscribed: BTreeSet::new(),
+            shard_by_key: HashMap::new(),
             max_account_subscriptions: clamp_account_subscription_limit(
                 std::env::var("WS_MAX_ACCOUNT_SUBS").ok().as_deref(),
             ),
@@ -425,15 +431,18 @@ impl ShardedAccountFeed {
 
         let mut rest = fresh.as_slice();
         while !rest.is_empty() {
-            if self.counts.last().copied().unwrap_or(WS_SHARD_SIZE) >= WS_SHARD_SIZE {
-                let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
-                    self.endpoints.clone(),
-                    self.capacity,
-                )?;
-                self.shards.push(shard);
-                self.counts.push(0);
-            }
-            let index = self.shards.len() - 1;
+            let index = match last_available_shard(&self.counts, WS_SHARD_SIZE) {
+                Some(index) => index,
+                None => {
+                    let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
+                        self.endpoints.clone(),
+                        self.capacity,
+                    )?;
+                    self.shards.push(shard);
+                    self.counts.push(0);
+                    self.shards.len() - 1
+                }
+            };
             let room = WS_SHARD_SIZE.saturating_sub(self.counts[index]);
             // Acknowledge a small batch. One accountSubscribe per key inside a
             // 60-second ack, so a full shard of 100 keys can time out.
@@ -441,10 +450,61 @@ impl ShardedAccountFeed {
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
-            self.subscribed.extend(chunk.iter().copied());
+            for key in chunk {
+                self.subscribed.insert(*key);
+                self.shard_by_key.insert(*key, index);
+            }
             rest = tail;
         }
         Ok(())
+    }
+
+    pub(crate) fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        let mut by_shard = BTreeMap::<usize, Vec<Pubkey>>::new();
+        for key in keys {
+            if let Some(index) = self.shard_by_key.get(key).copied() {
+                by_shard.entry(index).or_default().push(*key);
+            }
+        }
+
+        for (index, shard_keys) in by_shard {
+            self.shards[index].unsubscribe(&shard_keys)?;
+            for key in &shard_keys {
+                self.shard_by_key.remove(key);
+                self.subscribed.remove(key);
+            }
+            self.counts[index] = self.counts[index].saturating_sub(shard_keys.len());
+        }
+
+        // Drop empty secondary sockets so released capacity also releases
+        // idle slot-subscription connections. Keep shard zero for slot/log feed.
+        let mut index = 1usize;
+        while index < self.shards.len() {
+            if self.counts[index] == 0 {
+                self.shards.remove(index);
+                self.counts.remove(index);
+                for assigned_shard in self.shard_by_key.values_mut() {
+                    if *assigned_shard > index {
+                        *assigned_shard -= 1;
+                    }
+                }
+            } else {
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn account_subscription_count(&self) -> usize {
+        self.subscribed.len()
+    }
+
+    pub(crate) fn is_subscribed(&self, key: &Pubkey) -> bool {
+        self.subscribed.contains(key)
+    }
+
+    pub(crate) fn max_account_subscriptions(&self) -> usize {
+        self.max_account_subscriptions
     }
 
     pub(crate) fn subscribe_logs(&mut self, programs: &[Pubkey]) -> ArbResult<()> {
@@ -503,6 +563,7 @@ impl ShardedAccountFeed {
             endpoints: Vec::new(),
             capacity: 0,
             subscribed: BTreeSet::new(),
+            shard_by_key: HashMap::new(),
             max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
             grpc_updates: Some(receiver),
             grpc_event_reserve_min: 4,
@@ -515,6 +576,13 @@ impl ShardedAccountFeed {
 mod feed_batch_barrier_tests {
     use super::*;
     use arb_state::AccountStore;
+
+    #[test]
+    fn shard_selection_reuses_freed_capacity_before_allocating_another_socket() {
+        assert_eq!(last_available_shard(&[100, 100, 17, 100], 100), Some(2));
+        assert_eq!(last_available_shard(&[100, 100, 100], 100), None);
+        assert_eq!(last_available_shard(&[], 100), None);
+    }
 
     #[test]
     fn account_subscription_limit_uses_safe_default_and_hard_ceiling() {
