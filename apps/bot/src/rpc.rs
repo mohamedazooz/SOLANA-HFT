@@ -531,4 +531,28 @@ mod rpc_provider_tests {
             assert!(!id.to_string().contains("password"));
         }
     }
+
+    #[test]
+    fn live_configuration_without_an_rpc_endpoint_fails_closed() {
+        // A live-armed configuration (production + live submit + env signer)
+        // that somehow lost its RPC endpoint must never bootstrap: the pool
+        // constructor is the last fail-closed barrier before any submission
+        // path can exist.
+        let cfg = arb_config::Config {
+            app_mode: arb_config::AppMode::Production,
+            enable_live_submit: true,
+            signer_backend: arb_config::SignerBackend::EnvKeypair,
+            rpc_http_url: None,
+            ..arb_config::Config::default()
+        };
+        let err = rpc_pool(&cfg).expect_err("missing RPC must fail closed");
+        assert!(format!("{err}").contains("rpc_http_url"));
+
+        let with_primary = arb_config::Config {
+            rpc_http_url: Some("https://rpc.primary.example".into()),
+            ..cfg
+        };
+        let pool = rpc_pool(&with_primary).expect("primary endpoint builds the pool");
+        assert_eq!(pool, vec!["https://rpc.primary.example".to_string()]);
+    }
 }

@@ -215,9 +215,6 @@ pub(crate) fn apply_profile(cfg: &mut Config, profile: ConfigProfile) {
         }
         ConfigProfile::Canary => {
             cfg.app_mode = AppMode::Canary;
-            cfg.risk.max_notional_raw = cfg.risk.max_notional_raw.min(100_000_000);
-            cfg.risk.max_daily_loss_lamports = cfg.risk.max_daily_loss_lamports.min(100_000_000);
-            cfg.risk.max_trades_per_minute = cfg.risk.max_trades_per_minute.min(10);
             cfg.origins.insert("app_mode", ConfigOrigin::Profile);
         }
         ConfigProfile::Live => {
@@ -227,9 +224,36 @@ pub(crate) fn apply_profile(cfg: &mut Config, profile: ConfigProfile) {
     }
 }
 
+/// Clamps the canary exposure ceilings (`CANARY_MAX_*`). Idempotent; applied
+/// whenever the effective `app_mode` is Canary so the limits follow `APP_MODE`
+/// itself, not just `CONFIG_PROFILE`.
+fn enforce_canary_limits(cfg: &mut Config) {
+    cfg.risk.max_notional_raw = cfg
+        .risk
+        .max_notional_raw
+        .min(crate::CANARY_MAX_NOTIONAL_RAW);
+    cfg.risk.max_daily_loss_lamports = cfg
+        .risk
+        .max_daily_loss_lamports
+        .min(crate::CANARY_MAX_DAILY_LOSS_LAMPORTS);
+    cfg.risk.max_trades_per_minute = cfg
+        .risk
+        .max_trades_per_minute
+        .min(crate::CANARY_MAX_TRADES_PER_MINUTE);
+}
+
+fn profile_mode(profile: ConfigProfile) -> AppMode {
+    match profile {
+        ConfigProfile::Shadow => AppMode::Shadow,
+        ConfigProfile::Canary => AppMode::Canary,
+        ConfigProfile::Live => AppMode::Production,
+    }
+}
+
 pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
     check_strict_env_keys()?;
 
+    let mut applied_profile_mode: Option<AppMode> = None;
     if let Ok(v) = std::env::var("CONFIG_PROFILE") {
         let trimmed = v.trim();
         if !trimmed.is_empty() {
@@ -245,6 +269,7 @@ pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
                     .into())
                 }
             };
+            applied_profile_mode = Some(profile_mode(profile));
             apply_profile(cfg, profile);
         }
     }
@@ -264,6 +289,19 @@ pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
             }
         };
         cfg.origins.insert("app_mode", ConfigOrigin::Env);
+        if let Some(wanted) = applied_profile_mode {
+            if wanted != cfg.app_mode {
+                return Err(ConfigError::InvalidValue {
+                    field: "CONFIG_PROFILE / APP_MODE",
+                    reason: format!(
+                        "conflicting mode selection: CONFIG_PROFILE selects {wanted:?} but \
+                         APP_MODE selects {:?}; set only one, or make both agree",
+                        cfg.app_mode
+                    ),
+                }
+                .into());
+            }
+        }
     }
 
     if let Ok(v) = std::env::var("SOLANA_CLUSTER") {
@@ -287,6 +325,14 @@ pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
     apply_risk_overrides(cfg)?;
     apply_strategy_and_protocol_overrides(cfg)?;
     apply_runtime_overrides(cfg)?;
+
+    // P0 canary safety: the exposure ceilings follow the effective APP_MODE,
+    // whatever source selected it (profile, env, or config file), and are
+    // re-applied after the RISK_* overrides so a late env override can never
+    // widen a canary run back to production-scale limits.
+    if cfg.app_mode == AppMode::Canary {
+        enforce_canary_limits(cfg);
+    }
     Ok(())
 }
 

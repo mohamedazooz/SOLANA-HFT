@@ -1,4 +1,7 @@
-use crate::{Config, ConfigError, SignerBackend};
+use crate::{
+    AppMode, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
+    CANARY_MAX_NOTIONAL_RAW, CANARY_MAX_TRADES_PER_MINUTE,
+};
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
 
@@ -26,6 +29,7 @@ pub(crate) fn validate_config_with_live_authorization(
     live_authorized: bool,
 ) -> ArbResult<()> {
     validate_live_execution_gate(cfg, live_authorized)?;
+    validate_canary_exposure_limits(cfg)?;
     for (field, url) in cfg
         .rpc_http_url
         .iter()
@@ -319,6 +323,54 @@ pub(crate) fn validate_config_with_live_authorization(
         return Err(ConfigError::InvalidValue {
             field: "kamino.reserve",
             reason: "configured reserve is not used by any strategy.loops entry".to_string(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// P0 canary safety: a canary-mode configuration is rejected when any exposure
+/// cap exceeds the canary ceilings (`CANARY_MAX_*`). The env/profile loaders
+/// clamp these values, so this rejection only fires for configuration paths
+/// that bypass them (a hand-written JSON file, a programmatic constructor),
+/// which must fail closed instead of silently widening canary exposure.
+fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
+    if cfg.app_mode != AppMode::Canary {
+        return Ok(());
+    }
+    if cfg.risk.max_notional_raw > CANARY_MAX_NOTIONAL_RAW {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_notional_raw",
+            reason: format!(
+                "APP_MODE=canary caps notional at {CANARY_MAX_NOTIONAL_RAW} raw loan units, \
+                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
+                 which clamp it",
+                cfg.risk.max_notional_raw
+            ),
+        }
+        .into());
+    }
+    if cfg.risk.max_daily_loss_lamports > CANARY_MAX_DAILY_LOSS_LAMPORTS {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_daily_loss_lamports",
+            reason: format!(
+                "APP_MODE=canary caps daily loss at {CANARY_MAX_DAILY_LOSS_LAMPORTS} lamports, \
+                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
+                 which clamp it",
+                cfg.risk.max_daily_loss_lamports
+            ),
+        }
+        .into());
+    }
+    if cfg.risk.max_trades_per_minute > CANARY_MAX_TRADES_PER_MINUTE {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_trades_per_minute",
+            reason: format!(
+                "APP_MODE=canary caps trade rate at {CANARY_MAX_TRADES_PER_MINUTE} per minute, \
+                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
+                 which clamp it",
+                cfg.risk.max_trades_per_minute
+            ),
         }
         .into());
     }
