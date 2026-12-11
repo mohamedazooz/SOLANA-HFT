@@ -21,6 +21,7 @@ mod oracle;
 mod pending;
 mod pool_bundle;
 mod realized_pnl_ledger;
+mod route_identity;
 mod router;
 mod rpc;
 mod submission_journal;

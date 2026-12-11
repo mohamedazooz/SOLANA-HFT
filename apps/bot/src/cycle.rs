@@ -5,6 +5,7 @@ use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
 use arb_executor::metrics::Metrics;
 use arb_executor::{BlockhashContext, BlockhashSource, RunOnceResult};
 use arb_ingestion::AccountUpdate;
+use arb_protocol_interface::PoolMechanism;
 use arb_provider::AccountFetcher;
 use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
 use arb_strategy::ArbLoop;
@@ -17,8 +18,14 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
+const MAX_MULTI_HOP_CANDIDATES: usize = 2_048;
+const MAX_MULTI_HOP_SCAN_PER_CYCLE: usize = 128;
+const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
+const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 32;
+const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
 
 use crate::pool_bundle::{loop_discovery_fingerprint, pool_bundle_cache_key};
+use crate::route_identity::RouteIdentity;
 
 fn discovery_telegram_summary(
     loop_def: &ArbLoop,
@@ -606,9 +613,27 @@ impl Bot {
         Ok(true)
     }
 
-    /// Builds the directed pool graph over every configured loop pool. Pools
-    /// whose state cannot be decoded are excluded from multi-hop discovery.
+    /// Build candidate topology from the full ranked inventory when available.
+    /// Inventory metadata only contributes edges; every candidate is later
+    /// checked against actual account state before dependency discovery/quoting.
     fn build_route_graph(&self, loops: &[ArbLoop], clock: ClockContext) -> ArbResult<RouteGraph> {
+        let mut graph = RouteGraph::new();
+        if !self.pool_universe.is_empty() {
+            for pool in &self.pool_universe {
+                graph.add_bidirectional_pool(
+                    pool.key,
+                    pool.mint_x,
+                    pool.mint_y,
+                    PoolMechanism::Unknown,
+                    None,
+                    None,
+                );
+            }
+            return Ok(graph);
+        }
+
+        // Backward-compatible path for hand-written loop configurations that
+        // do not provide a discovery inventory.
         let mut pools: Vec<Pubkey> = Vec::new();
         for loop_def in loops {
             pools.push(loop_def.pool_a);
@@ -616,7 +641,6 @@ impl Bot {
         }
         pools.sort_unstable();
         pools.dedup();
-        let mut graph = RouteGraph::new();
         for pool in pools {
             let view = self.engine.store.bundle(
                 &[pool],
@@ -629,6 +653,217 @@ impl Bot {
             }
         }
         Ok(graph)
+    }
+
+    fn multi_hop_bootstrap_keys(route: &MultiHopRoute) -> Vec<Pubkey> {
+        let mut keys = vec![route.flash_reserve, route.loan_mint];
+        for hop in &route.hops {
+            keys.push(hop.pool);
+            keys.push(hop.direction.input_mint);
+            keys.push(hop.direction.output_mint);
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Resolve one metadata route against the actual pool state. The inventory
+    /// cannot override the adapter's decoded mint pair or swap direction.
+    fn route_matches_snapshot(
+        &self,
+        route: &MultiHopRoute,
+        view: &arb_types::SnapshotView,
+    ) -> bool {
+        route.hops.iter().all(|hop| {
+            let pair = match self.engine.dex.pool_mints(&hop.pool, view) {
+                Ok(pair) => pair,
+                Err(_) => return false,
+            };
+            let (input, output) = match hop.direction.swap_for_y {
+                arb_types::SwapForY::X_TO_Y => (pair.x, pair.y),
+                arb_types::SwapForY::Y_TO_X => (pair.y, pair.x),
+            };
+            input == hop.direction.input_mint && output == hop.direction.output_mint
+        })
+    }
+
+    /// Hydrate candidate route dependencies over bounded WebSocket batches.
+    /// A route becomes quote-ready only after every required account exists,
+    /// the complete bundle is slot-coherent, and dependency discovery reaches
+    /// a fixpoint. Missing optional accounts are subscribed when capacity
+    /// allows, but never turn into fabricated required state.
+    fn hydrate_multi_hop_routes(
+        &mut self,
+        routes: &[MultiHopRoute],
+        clock: ClockContext,
+    ) -> Vec<MultiHopRoute> {
+        if routes.is_empty() {
+            return Vec::new();
+        }
+
+        let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
+        let start = self.multi_hop_route_cursor % routes.len();
+        self.multi_hop_route_cursor = (start + scan_count) % routes.len();
+        let mut required_subscriptions = std::collections::BTreeSet::new();
+        let mut optional_subscriptions = std::collections::BTreeSet::new();
+        let mut ready = Vec::with_capacity(MAX_MULTI_HOP_READY_PER_CYCLE);
+
+        for offset in 0..scan_count {
+            if ready.len() >= MAX_MULTI_HOP_READY_PER_CYCLE
+                || required_subscriptions.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
+            {
+                break;
+            }
+            let route = &routes[(start + offset) % routes.len()];
+            let bootstrap_keys = Self::multi_hop_bootstrap_keys(route);
+            let missing_base: Vec<Pubkey> = bootstrap_keys
+                .iter()
+                .filter(|key| self.store.get(key).is_none())
+                .copied()
+                .collect();
+            for key in &missing_base {
+                if !self.tracked_keys.contains(key)
+                    && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
+                {
+                    required_subscriptions.insert(*key);
+                }
+            }
+            if !missing_base.is_empty() {
+                continue;
+            }
+
+            let mut view = match self.store.bundle(
+                &bootstrap_keys,
+                clock,
+                self.engine.risk.max_slot_skew,
+                self.engine.effective_max_staleness_slots(),
+            ) {
+                Ok(view) => view,
+                Err(_) => continue,
+            };
+            if !self.route_matches_snapshot(route, &view) {
+                continue;
+            }
+
+            let mut discovered = match self.engine.discover_route_keys(route, &view) {
+                Ok(keys) => keys,
+                Err(_) => continue,
+            };
+            let max_rounds = self
+                .engine
+                .strategy
+                .max_discovery_rounds
+                .clamp(1, MAX_MULTI_HOP_DEPENDENCY_ROUNDS);
+            let mut converged = false;
+
+            for _ in 0..max_rounds {
+                let missing_required: Vec<Pubkey> = discovered
+                    .required
+                    .iter()
+                    .filter(|key| self.store.get(key).is_none())
+                    .copied()
+                    .collect();
+                for key in &missing_required {
+                    if !self.tracked_keys.contains(key)
+                        && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
+                    {
+                        required_subscriptions.insert(*key);
+                    }
+                }
+                for key in &discovered.optional {
+                    if self.store.get(key).is_none()
+                        && !self.tracked_keys.contains(key)
+                        && optional_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
+                    {
+                        optional_subscriptions.insert(*key);
+                    }
+                }
+                if !missing_required.is_empty() {
+                    break;
+                }
+
+                let mut view_keys = bootstrap_keys.clone();
+                view_keys.extend(discovered.required.iter().copied());
+                view_keys.extend(
+                    discovered
+                        .optional
+                        .iter()
+                        .filter(|key| self.store.get(key).is_some())
+                        .copied(),
+                );
+                view_keys.sort_unstable();
+                view_keys.dedup();
+                let next_view = match self.store.bundle(
+                    &view_keys,
+                    clock,
+                    self.engine.risk.max_slot_skew,
+                    self.engine.effective_max_staleness_slots(),
+                ) {
+                    Ok(view) => view,
+                    Err(_) => break,
+                };
+                let next_discovered = match self.engine.discover_route_keys(route, &next_view) {
+                    Ok(keys) => keys,
+                    Err(_) => break,
+                };
+                if next_discovered == discovered {
+                    converged = true;
+                    view = next_view;
+                    break;
+                }
+                discovered = next_discovered;
+                view = next_view;
+            }
+
+            if converged && self.route_matches_snapshot(route, &view) {
+                ready.push(route.clone());
+            }
+        }
+
+        let mut fresh: Vec<Pubkey> = required_subscriptions
+            .into_iter()
+            .take(MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE)
+            .collect();
+        for key in optional_subscriptions {
+            if fresh.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE {
+                break;
+            }
+            if !fresh.contains(&key) {
+                fresh.push(key);
+            }
+        }
+        fresh.retain(|key| !self.tracked_keys.contains(key));
+        if !fresh.is_empty() {
+            match self.feed.subscribe(&fresh) {
+                Ok(()) => {
+                    self.tracked_keys.extend(fresh.iter().copied());
+                    if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                        if let Ok(mut guard) = grpc_keys.write() {
+                            guard.extend(fresh.iter().copied());
+                        }
+                    }
+                    debug!(
+                        count = fresh.len(),
+                        ready_routes = ready.len(),
+                        scanned_routes = scan_count,
+                        "multi-hop dependency subscriptions installed; awaiting WebSocket account notifications"
+                    );
+                }
+                Err(err) => warn!(
+                    error = %err,
+                    requested = fresh.len(),
+                    ready_routes = ready.len(),
+                    "multi-hop dependency subscription batch rejected"
+                ),
+            }
+        } else {
+            debug!(
+                ready_routes = ready.len(),
+                scanned_routes = scan_count,
+                "multi-hop dependency hydration scan complete"
+            );
+        }
+        ready
     }
 
     /// Derives the wallet ATAs for one multi-hop route: the loan ATA plus one
@@ -681,31 +916,59 @@ impl Bot {
         if graph.pool_count() < 3 {
             return Ok(false);
         }
+        let mut starts: Vec<(Pubkey, Pubkey)> = if !self.flash_reserves.is_empty() {
+            self.flash_reserves
+                .iter()
+                .map(|reserve| (reserve.key, reserve.mint))
+                .collect()
+        } else {
+            loops
+                .iter()
+                .map(|loop_def| (loop_def.flash_reserve, loop_def.loan_mint))
+                .collect()
+        };
+        starts.sort_unstable();
+        starts.dedup();
         let mut routes: Vec<MultiHopRoute> = Vec::new();
-        let mut seen_routes: std::collections::HashSet<(Pubkey, Vec<Pubkey>)> =
+        let mut seen_routes: std::collections::HashSet<RouteIdentity> =
             std::collections::HashSet::new();
-        for loop_def in loops {
+        for (flash_reserve, loan_mint) in starts {
             for route in graph.discover_cycles(
-                loop_def.flash_reserve,
-                loop_def.loan_mint,
+                flash_reserve,
+                loan_mint,
                 MAX_ROUTE_HOPS,
                 MAX_MULTI_HOP_ROUTES_PER_LOOP,
             ) {
                 if route.hops.len() < 3 {
                     continue;
                 }
-                let mut pools: Vec<Pubkey> = route.hops.iter().map(|h| h.pool).collect();
-                pools.sort_unstable();
-                if seen_routes.insert((route.loan_mint, pools)) {
+                // Route identity is directional and ordered. The reserve is
+                // part of identity because two Kamino reserves for the same
+                // mint may have different fees or available liquidity.
+                if seen_routes.insert(RouteIdentity::from_route(&route)) {
                     routes.push(route);
+                    if routes.len() >= MAX_MULTI_HOP_CANDIDATES {
+                        break;
+                    }
                 }
+            }
+            if routes.len() >= MAX_MULTI_HOP_CANDIDATES {
+                break;
             }
         }
         if routes.is_empty() {
             return Ok(false);
         }
 
-        let selected = match self.engine.select_best_multi_hop_route(&routes, clock) {
+        let ready_routes = self.hydrate_multi_hop_routes(&routes, clock);
+        if ready_routes.is_empty() {
+            return Ok(false);
+        }
+
+        let selected = match self
+            .engine
+            .select_best_multi_hop_route(&ready_routes, clock)
+        {
             Ok(Some(route)) => route,
             Ok(None) => return Ok(false),
             Err(err) => return Err(err),

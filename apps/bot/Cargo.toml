@@ -22,6 +22,11 @@ geyser = [
     "dep:tokio",
     "dep:futures",
 ]
+# Opt-in only for local Windows builds when a system OpenSSL SDK is absent.
+windows-openssl-vendored = ["dep:openssl"]
+
+[target.'cfg(windows)'.dependencies]
+openssl = { version = "0.10", features = ["vendored"], optional = true }
 
 [dependencies]
 arb-config = { workspace = true }
@@ -64,3 +69,7 @@ futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Build Solana secp256r1 precompile verification with bundled OpenSSL on Windows test hosts.
+solana-secp256r1-program = { version = "=2.2.4", features = ["openssl-vendored"] }

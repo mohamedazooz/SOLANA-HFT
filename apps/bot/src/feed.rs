@@ -11,6 +11,7 @@ use arb_ingestion::{
     YellowstoneAccountNotice,
 };
 use solana_pubkey::Pubkey;
+use std::collections::BTreeSet;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -279,6 +280,16 @@ pub(crate) fn record_cycle_outcome(
 }
 
 pub(crate) const WS_SHARD_SIZE: usize = 100;
+const DEFAULT_MAX_ACCOUNT_SUBS: usize = 1_024;
+const HARD_MAX_ACCOUNT_SUBS: usize = 10_000;
+
+fn clamp_account_subscription_limit(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(DEFAULT_MAX_ACCOUNT_SUBS)
+        .clamp(1, HARD_MAX_ACCOUNT_SUBS)
+}
 
 /// gRPC account-event budget before WebSocket drain (ADR 0004 §3).
 pub(crate) fn grpc_event_cap(max_events: usize, reserve_min: usize, reserve_bps: u32) -> usize {
@@ -338,6 +349,8 @@ pub(crate) struct ShardedAccountFeed {
     counts: Vec<usize>,
     endpoints: Vec<String>,
     capacity: usize,
+    subscribed: BTreeSet<Pubkey>,
+    max_account_subscriptions: usize,
     grpc_updates: Option<crossbeam_channel::Receiver<AccountUpdate>>,
     grpc_event_reserve_min: usize,
     grpc_event_reserve_bps: u32,
@@ -363,6 +376,10 @@ impl ShardedAccountFeed {
             counts: vec![0],
             endpoints,
             capacity,
+            subscribed: BTreeSet::new(),
+            max_account_subscriptions: clamp_account_subscription_limit(
+                std::env::var("WS_MAX_ACCOUNT_SUBS").ok().as_deref(),
+            ),
             grpc_updates: None,
             grpc_event_reserve_min: 4,
             grpc_event_reserve_bps: 3_000,
@@ -384,7 +401,29 @@ impl ShardedAccountFeed {
     }
 
     pub(crate) fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-        let mut rest = keys;
+        let mut batch_seen = BTreeSet::new();
+        let fresh: Vec<Pubkey> = keys
+            .iter()
+            .copied()
+            .filter(|key| !self.subscribed.contains(key) && batch_seen.insert(*key))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let projected = self.subscribed.len().saturating_add(fresh.len());
+        if projected > self.max_account_subscriptions {
+            warn!(
+                currently_subscribed = self.subscribed.len(),
+                requested = fresh.len(),
+                maximum = self.max_account_subscriptions,
+                "WebSocket account subscription limit reached; rejecting additional keys"
+            );
+            return Err(ArbError::Ingestion(
+                arb_errors::IngestionError::Backpressure,
+            ));
+        }
+
+        let mut rest = fresh.as_slice();
         while !rest.is_empty() {
             if self.counts.last().copied().unwrap_or(WS_SHARD_SIZE) >= WS_SHARD_SIZE {
                 let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
@@ -402,6 +441,7 @@ impl ShardedAccountFeed {
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
+            self.subscribed.extend(chunk.iter().copied());
             rest = tail;
         }
         Ok(())
@@ -417,8 +457,10 @@ impl ShardedAccountFeed {
 
     pub(crate) fn describe(&self) -> String {
         format!(
-            "sharded-websocket(shards={}, size={WS_SHARD_SIZE})",
-            self.shards.len()
+            "sharded-websocket(shards={}, size={WS_SHARD_SIZE}, accounts={}/{})",
+            self.shards.len(),
+            self.subscribed.len(),
+            self.max_account_subscriptions
         )
     }
 
@@ -460,6 +502,8 @@ impl ShardedAccountFeed {
             counts: Vec::new(),
             endpoints: Vec::new(),
             capacity: 0,
+            subscribed: BTreeSet::new(),
+            max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
             grpc_updates: Some(receiver),
             grpc_event_reserve_min: 4,
             grpc_event_reserve_bps: 3_000,
@@ -471,6 +515,16 @@ impl ShardedAccountFeed {
 mod feed_batch_barrier_tests {
     use super::*;
     use arb_state::AccountStore;
+
+    #[test]
+    fn account_subscription_limit_uses_safe_default_and_hard_ceiling() {
+        assert_eq!(clamp_account_subscription_limit(None), 1_024);
+        assert_eq!(clamp_account_subscription_limit(Some("")), 1_024);
+        assert_eq!(clamp_account_subscription_limit(Some("0")), 1_024);
+        assert_eq!(clamp_account_subscription_limit(Some("512")), 512);
+        assert_eq!(clamp_account_subscription_limit(Some("20000")), 10_000);
+        assert_eq!(clamp_account_subscription_limit(Some("invalid")), 1_024);
+    }
 
     #[test]
     fn queued_disconnect_invalidates_earlier_account_batches_only() {

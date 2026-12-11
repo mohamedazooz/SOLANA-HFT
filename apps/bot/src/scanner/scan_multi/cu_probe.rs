@@ -71,7 +71,16 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
         load_inventory()?
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
-    let candidates = build_candidates(&pools, &best_reserve);
+    let wsol_reserve = best_reserve
+        .get(&WSOL_MINT)
+        .map(|reserve| reserve.key)
+        .or_else(|| {
+            reserves
+                .iter()
+                .find(|reserve| reserve.mint == WSOL_MINT)
+                .map(|r| r.key)
+        });
+    let candidates = build_candidates(&pools, &best_reserve, wsol_reserve);
     eprintln!(
         "cu_probe: {} two-pool candidates available",
         candidates.len()
@@ -171,7 +180,7 @@ fn probe_candidate_cu(
     flash: &KaminoKlendAdapter,
     payer_raw: &str,
 ) -> Result<Value, Box<dyn Error>> {
-    let base_keys = [
+    let mut base_keys = vec![
         candidate.pool_a,
         candidate.pool_b,
         candidate.flash_reserve,
@@ -179,6 +188,9 @@ fn probe_candidate_cu(
         candidate.mid_mint,
         CLOCK_SYSVAR_ID,
     ];
+    if let Some(wsol_reserve) = candidate.wsol_reserve {
+        base_keys.push(wsol_reserve);
+    }
     let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
     bootstrap.coherent(0)?;
 
@@ -231,7 +243,14 @@ fn probe_candidate_cu(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
-    let (costs, costs_complete) = external_costs(dex, &view, &loop_def, candidate.mid_mint)?;
+    let (costs, costs_complete, cost_valuation_source) = external_costs(
+        dex,
+        flash,
+        &view,
+        &loop_def,
+        candidate.mid_mint,
+        candidate.wsol_reserve,
+    )?;
     let sizing = optimize_loan_amount(
         &loop_def,
         flash,
@@ -268,6 +287,8 @@ fn probe_candidate_cu(
         "total_repayment": plan.total_repayment.to_string(),
         "net_profit_raw": plan.net_profit_raw,
         "costs_complete": costs_complete,
+        "network_cost_valuation_source": cost_valuation_source,
+        "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
         "status": classify_profit(plan.net_profit_raw, costs_complete),
         "simulation": simulation,
     }))

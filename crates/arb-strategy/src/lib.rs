@@ -309,7 +309,6 @@ pub fn evaluate_loop(
             "leg A produces zero output; pool has no liquidity in range".into(),
         ));
     }
-
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["vendor/solana-pubsub-client"]
 members = [
     "crates/arb-types",
     "crates/arb-errors",
@@ -75,3 +76,9 @@ panic = "abort"
 
 [profile.test]
 overflow-checks = true
+
+# Local compatibility patch: some JavaScript-backed RPC providers round the
+# u64::MAX rentEpoch sentinel beyond u64, causing accountSubscribe notifications
+# to be silently dropped by solana-pubsub-client 2.3.13's typed stream parser.
+[patch.crates-io]
+solana-pubsub-client = { path = "vendor/solana-pubsub-client" }

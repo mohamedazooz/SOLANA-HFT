@@ -29,6 +29,10 @@ use std::{
 };
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
+const ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
+const ACCOUNT_SUBSCRIBE_RETRIES: usize = 1;
+
 /// Normalized events from the live feed.
 #[derive(Debug, Clone)]
 pub enum FeedEvent {
@@ -313,6 +317,7 @@ fn run_worker(
 
         loop {
             let mut connected: Option<(Arc<PubsubClient>, String)> = None;
+            let mut connection_failures = Vec::with_capacity(endpoints.len());
             for offset in 0..endpoints.len() {
                 let index = (endpoint_index + offset) % endpoints.len();
                 let endpoint = endpoints[index].clone();
@@ -328,13 +333,22 @@ fn run_worker(
                         break;
                     }
                     Ok(Err(err)) => {
+                        // Client errors can contain the original URL. Replace it
+                        // before surfacing diagnostics so API-key query values do
+                        // not enter logs or the caller-visible startup error.
+                        let reason = err.to_string().replace(&endpoint, &redact_url(&endpoint));
+                        connection_failures.push(format!("{}: {reason}", redact_url(&endpoint)));
                         tracing::warn!(
                             endpoint = %redact_url(&endpoint),
-                            error = %err,
+                            error = %reason,
                             "WebSocket connection failed; trying next endpoint"
                         );
                     }
                     Err(_) => {
+                        connection_failures.push(format!(
+                            "{}: connection timed out after 10s",
+                            redact_url(&endpoint)
+                        ));
                         tracing::warn!(
                             endpoint = %redact_url(&endpoint),
                             "WebSocket connection timed out; trying next endpoint"
@@ -346,7 +360,14 @@ fn run_worker(
             let Some((client, endpoint)) = connected else {
                 healthy.store(false, Ordering::Release);
                 if let Some(ready) = first_ready_tx.take() {
-                    let _ = ready.send(Err("all configured WebSocket endpoints failed".into()));
+                    let summary = if connection_failures.is_empty() {
+                        "no endpoint attempt produced a result".to_string()
+                    } else {
+                        connection_failures.join(" | ")
+                    };
+                    let _ = ready.send(Err(format!(
+                        "all configured WebSocket endpoints failed: {summary}"
+                    )));
                     return;
                 }
                 tokio::select! {
@@ -382,6 +403,13 @@ fn run_worker(
             // Keep every local subscription task so a failed session cannot
             // leave streams alive while the worker connects to a new endpoint.
             let mut subscription_tasks = Vec::new();
+            let account_subscription_context = AccountSubscriptionContext {
+                client: Arc::clone(&client),
+                provider: provider_name.clone(),
+                event_tx: event_tx.clone(),
+                failure_tx: failure_tx.clone(),
+                write_version: Arc::clone(&write_version),
+            };
             let startup_result = async {
                 start_slot_subscription(
                     Arc::clone(&client),
@@ -390,18 +418,13 @@ fn run_worker(
                     &mut subscription_tasks,
                 )
                 .await?;
-                for key in subscribed.iter().copied() {
-                    start_account_subscription(
-                        Arc::clone(&client),
-                        key,
-                        provider_name.clone(),
-                        event_tx.clone(),
-                        failure_tx.clone(),
-                        Arc::clone(&write_version),
-                        &mut subscription_tasks,
-                    )
-                    .await?;
-                }
+                start_account_subscriptions(
+                    account_subscription_context.clone(),
+                    subscribed.iter().copied().collect(),
+                    &mut subscription_tasks,
+                    &mut subscribed,
+                )
+                .await?;
                 // Log notifications are telemetry: a failed logsSubscribe must
                 // not tear down the account feed, so its errors stay non-fatal.
                 for program in log_programs.iter().copied() {
@@ -470,32 +493,22 @@ fn run_worker(
                                 return;
                             },
                             Some(FeedCommand::Subscribe(keys, ack)) => {
-                                let mut reason = None;
-                                for key in keys {
-                                    if !subscribed.contains(&key) {
-                                        if let Err(err) = start_account_subscription(
-                                            Arc::clone(&client),
-                                            key,
-                                            provider_name.clone(),
-                                            event_tx.clone(),
-                                            failure_tx.clone(),
-                                            Arc::clone(&write_version),
-                                            &mut subscription_tasks,
-                                        ).await {
-                                            reason = Some(err);
-                                            break;
-                                        }
-                                        // Record only acknowledged subscriptions; failed starts must be retryable.
-                                        subscribed.insert(key);
+                                let fresh = keys
+                                    .into_iter()
+                                    .filter(|key| !subscribed.contains(key))
+                                    .collect::<Vec<_>>();
+                                match start_account_subscriptions(
+                                    account_subscription_context.clone(),
+                                    fresh,
+                                    &mut subscription_tasks,
+                                    &mut subscribed,
+                                ).await {
+                                    Ok(()) => {
+                                        let _ = ack.send(Ok(()));
                                     }
-                                }
-                                match reason {
-                                    Some(reason) => {
+                                    Err(reason) => {
                                         let _ = ack.send(Err(reason.clone()));
                                         break reason;
-                                    }
-                                    None => {
-                                        let _ = ack.send(Ok(()));
                                     }
                                 }
                             }
@@ -570,15 +583,86 @@ fn run_worker(
     });
 }
 
-async fn start_account_subscription(
+#[derive(Clone)]
+struct AccountSubscriptionContext {
     client: Arc<PubsubClient>,
-    key: Pubkey,
     provider: String,
     event_tx: Sender<ArbResult<FeedEvent>>,
     failure_tx: tokio_mpsc::Sender<String>,
     write_version: Arc<AtomicU64>,
+}
+
+async fn start_account_subscriptions(
+    context: AccountSubscriptionContext,
+    keys: Vec<Pubkey>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    subscribed: &mut BTreeSet<Pubkey>,
 ) -> Result<(), String> {
+    // A bounded fan-out avoids serial round-trips for large account sets while
+    // preventing an unbounded burst against providers with PubSub quotas.
+    // A timed-out ACK is retried once for that key only; successful streams are
+    // retained and are never resubscribed during the retry.
+    let provider_name = context.provider.clone();
+    let mut pending_keys = keys;
+    let mut terminal_failures = Vec::new();
+    for attempt in 0..=ACCOUNT_SUBSCRIBE_RETRIES {
+        let requests = futures_util::stream::iter(pending_keys.into_iter().map(|key| {
+            let context = context.clone();
+            async move {
+                let result = start_account_subscription(context, key).await;
+                (key, result)
+            }
+        }));
+        let mut pending = requests.buffer_unordered(ACCOUNT_SUBSCRIBE_CONCURRENCY);
+        let mut retry_keys = Vec::new();
+        while let Some((key, result)) = pending.next().await {
+            match result {
+                Ok(task) => {
+                    // Subscription intent becomes durable only after the server
+                    // acknowledges accountSubscribe.
+                    subscribed.insert(key);
+                    tasks.push(task);
+                }
+                Err(reason)
+                    if attempt < ACCOUNT_SUBSCRIBE_RETRIES
+                        && reason.contains("acknowledgement timed out") =>
+                {
+                    tracing::warn!(
+                        provider = %provider_name,
+                        account = %key,
+                        retry = attempt + 1,
+                        "accountSubscribe acknowledgement timed out; retrying this account only"
+                    );
+                    retry_keys.push(key);
+                }
+                Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
+            }
+        }
+        if retry_keys.is_empty() {
+            break;
+        }
+        pending_keys = retry_keys;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    if terminal_failures.is_empty() {
+        Ok(())
+    } else {
+        Err(terminal_failures.join(" | "))
+    }
+}
+
+async fn start_account_subscription(
+    context: AccountSubscriptionContext,
+    key: Pubkey,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let AccountSubscriptionContext {
+        client,
+        provider,
+        event_tx,
+        failure_tx,
+        write_version,
+    } = context;
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::task::spawn_local(async move {
         let config = RpcAccountInfoConfig {
@@ -586,8 +670,13 @@ async fn start_account_subscription(
             commitment: Some(CommitmentConfig::confirmed()),
             ..RpcAccountInfoConfig::default()
         };
-        match client.account_subscribe(&key, Some(config)).await {
-            Ok((mut notifications, _unsubscribe)) => {
+        let subscription = tokio::time::timeout(
+            ACCOUNT_SUBSCRIBE_TIMEOUT,
+            client.account_subscribe(&key, Some(config)),
+        )
+        .await;
+        match subscription {
+            Ok(Ok((mut notifications, _unsubscribe))) => {
                 let _ = ready_tx.send(Ok(()));
                 while let Some(notification) = notifications.next().await {
                     let version = write_version.fetch_add(1, Ordering::Relaxed);
@@ -614,18 +703,33 @@ async fn start_account_subscription(
                     .send(format!("accountSubscribe stream ended for account {key}"))
                     .await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 let reason = format!("accountSubscribe failed for {key}: {err}");
-                let _ = ready_tx.send(Err(reason.clone()));
-                let _ = failure_tx.send(reason).await;
+                let _ = ready_tx.send(Err(reason));
+            }
+            Err(_) => {
+                let reason = format!(
+                    "accountSubscribe acknowledgement timed out for {key} after {} seconds",
+                    ACCOUNT_SUBSCRIBE_TIMEOUT.as_secs()
+                );
+                let _ = ready_tx.send(Err(reason));
             }
         }
     });
-    tasks.push(task);
 
-    ready_rx
-        .await
-        .map_err(|_| "account subscription task exited before acknowledgement".to_string())?
+    match ready_rx.await {
+        Ok(Ok(())) => Ok(task),
+        Ok(Err(reason)) => {
+            task.abort();
+            Err(reason)
+        }
+        Err(_) => {
+            task.abort();
+            Err(format!(
+                "account subscription task exited before acknowledgement for {key}"
+            ))
+        }
+    }
 }
 
 /// Starts a program-log subscription. Returns the startup error to the caller

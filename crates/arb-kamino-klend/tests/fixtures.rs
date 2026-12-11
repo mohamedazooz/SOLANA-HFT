@@ -10,6 +10,7 @@ use arb_types::{
 };
 use klend_interface::state::{Reserve, SplDiscriminate};
 use solana_pubkey::Pubkey;
+use spl_token_2022::state::AccountState;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -30,6 +31,22 @@ fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> AccountSnapshot {
 fn reserve_bytes(reserve: &Reserve) -> Vec<u8> {
     let mut data = Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
     data.extend_from_slice(bytemuck::bytes_of(reserve));
+    data
+}
+
+fn token_account_bytes(mint: Pubkey, owner: Pubkey, amount: u64) -> Vec<u8> {
+    // SPL Token account base layout (165 bytes): mint, owner, amount,
+    // delegate=None, initialized state, is_native=None, delegated_amount,
+    // close_authority=None. StateWithExtensions accepts the base layout.
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(owner.as_ref());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[72..76].copy_from_slice(&0u32.to_le_bytes());
+    data[108] = AccountState::Initialized as u8;
+    data[109..113].copy_from_slice(&0u32.to_le_bytes());
+    data[121..129].copy_from_slice(&0u64.to_le_bytes());
+    data[129..133].copy_from_slice(&0u32.to_le_bytes());
     data
 }
 
@@ -56,13 +73,18 @@ fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixtur
     reserve.last_update.stale = 0;
     reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = mint;
-    let pdas = klend_interface::pda::ReservePdas::derive(&adapter.program_id(), &reserve_key);
-    reserve.liquidity.supply_vault = pdas.liquidity_supply_vault;
-    reserve.liquidity.fee_vault = pdas.fee_vault;
-    reserve.collateral.mint_pubkey = pdas.collateral_mint;
-    reserve.collateral.supply_vault = pdas.collateral_supply_vault;
+    // Deliberately use arbitrary existing account keys, not the interface's
+    // PDA helpers: deployed mainnet reserves store their actual vaults on-chain.
+    let supply_vault = Pubkey::new_unique();
+    let fee_vault = Pubkey::new_unique();
+    reserve.liquidity.supply_vault = supply_vault;
+    reserve.liquidity.fee_vault = fee_vault;
+    reserve.collateral.mint_pubkey = Pubkey::new_unique();
+    reserve.collateral.supply_vault = Pubkey::new_unique();
     reserve.liquidity.total_available_amount = available;
     reserve.liquidity.token_program = spl_token::ID;
+    let market_authority =
+        klend_interface::pda::lending_market_authority(&adapter.program_id(), &lending_market).0;
     reserve.config.status = 0;
     reserve.config.fees.flash_loan_fee_sf = match flash_loan_fee {
         None => u64::MAX,
@@ -86,6 +108,22 @@ fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixtur
                 snap(&lending_market, &adapter.program_id(), vec![0u8; 8 + 256]),
             ),
             (mint, snap(&mint, &spl_token::ID, vec![0u8; 82])),
+            (
+                supply_vault,
+                snap(
+                    &supply_vault,
+                    &spl_token::ID,
+                    token_account_bytes(mint, market_authority, available),
+                ),
+            ),
+            (
+                fee_vault,
+                snap(
+                    &fee_vault,
+                    &spl_token::ID,
+                    token_account_bytes(mint, market_authority, 0),
+                ),
+            ),
         ]),
     );
 
@@ -286,9 +324,14 @@ fn instructions_borrow_then_repay_with_index() {
         "repay pulls from user source"
     );
 
-    let pdas = klend_interface::pda::ReservePdas::derive(&f.adapter.program_id(), &f.reserve_key);
-    assert_eq!(borrow_ix.accounts[5].pubkey, pdas.liquidity_supply_vault);
-    assert_eq!(borrow_ix.accounts[7].pubkey, pdas.fee_vault);
+    assert_eq!(
+        borrow_ix.accounts[5].pubkey, f.reserve.liquidity.supply_vault,
+        "flash borrow uses the supply vault stored in the reserve"
+    );
+    assert_eq!(
+        borrow_ix.accounts[7].pubkey, f.reserve.liquidity.fee_vault,
+        "flash borrow uses the fee vault stored in the reserve"
+    );
 }
 
 #[test]

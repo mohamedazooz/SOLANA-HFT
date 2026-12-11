@@ -188,14 +188,14 @@ pub(crate) fn bootstrap(
         return Ok(None);
     }
 
+    let inv_path = config
+        .discovery
+        .inventory_file
+        .clone()
+        .or_else(|| std::env::var("SCAN_INVENTORY_FILE").ok())
+        .filter(|path| !path.trim().is_empty())
+        .unwrap_or_else(|| "data/discovery-inventory.json".to_string());
     if config.strategy.loops.is_empty() {
-        let inv_path = config
-            .discovery
-            .inventory_file
-            .clone()
-            .or_else(|| std::env::var("SCAN_INVENTORY_FILE").ok())
-            .filter(|path| !path.trim().is_empty())
-            .unwrap_or_else(|| "data/discovery-inventory.json".to_string());
         if !std::path::Path::new(&inv_path).exists() {
             info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
             crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages)?;
@@ -215,6 +215,40 @@ pub(crate) fn bootstrap(
             "built two-leg loops from discovery inventory"
         );
     }
+
+    // Load the broader route graph even when two-leg loops were configured by
+    // hand. A pool does not need a duplicate pair to be a valid middle hop.
+    let route_universe_limit = std::env::var("SCAN_MAX_POOLS_PER_DEX")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(config.discovery.max_pools_per_dex);
+    let (pool_universe, flash_reserves) = if std::path::Path::new(&inv_path).exists() {
+        match std::fs::read_to_string(&inv_path)
+            .map_err(ArbError::from)
+            .and_then(|raw| crate::universe::parse_inventory(&raw))
+        {
+            Ok((pools, reserves)) => {
+                let pool_universe =
+                    crate::universe::select_route_universe(pools, route_universe_limit);
+                let flash_reserves =
+                    crate::universe::select_route_starts(&pool_universe, &reserves);
+                info!(
+                    source = %inv_path,
+                    inventory_pools = pool_universe.len(),
+                    flash_reserve_starts = flash_reserves.len(),
+                    per_dex_limit = route_universe_limit,
+                    "loaded full multi-hop pool universe and Kamino starts"
+                );
+                (pool_universe, flash_reserves)
+            }
+            Err(err) => {
+                warn!(error = %err, source = %inv_path, "full route universe unavailable; falling back to configured loop pools");
+                (Vec::new(), Vec::new())
+            }
+        }
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let risk = config.risk.clone();
     let strategy = config.strategy.clone();
     let app_mode = config.app_mode;
@@ -522,6 +556,7 @@ pub(crate) fn bootstrap(
         Arc::clone(&store),
         kamino_adapter,
         &loops,
+        &flash_reserves,
         strategy.max_price_age_ms,
     )));
 
@@ -538,6 +573,28 @@ pub(crate) fn bootstrap(
             }
         }
     }
+    // Keep one deterministic primary oracle reserve per supported mint hot.
+    // Alternative reserves remain route candidates, but hydrate lazily only
+    // when that specific reserve is considered, preserving WebSocket capacity
+    // for the BinArray/TickArray and token dependencies of real candidates.
+    let mut primary_reserves_by_mint = std::collections::BTreeMap::new();
+    for reserve in &flash_reserves {
+        primary_reserves_by_mint
+            .entry(reserve.mint)
+            .or_insert(reserve.key);
+    }
+    for reserve_key in primary_reserves_by_mint.values() {
+        if !tracked_keys.contains(reserve_key) {
+            tracked_keys.push(*reserve_key);
+        }
+    }
+    info!(
+        initial_tracked_accounts = tracked_keys.len(),
+        primary_kamino_reserves = primary_reserves_by_mint.len(),
+        all_kamino_route_starts = flash_reserves.len(),
+        inventory_pools = pool_universe.len(),
+        "initial WebSocket working set prepared; alternate reserves and route dependencies hydrate on demand"
+    );
 
     let pnl_path = std::env::var("HFT_REALIZED_PNL_LEDGER")
         .unwrap_or_else(|_| "data/realized-pnl-ledger.json".to_string());
@@ -602,6 +659,9 @@ pub(crate) fn bootstrap(
         pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
         loops,
+        pool_universe,
+        flash_reserves,
+        multi_hop_route_cursor: 0,
         tracked_keys,
         grpc_tracked_keys,
         write_version_counter: AtomicU64::new(0),

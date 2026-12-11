@@ -65,6 +65,7 @@ fn token_account_bytes(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
     data[0..32].copy_from_slice(&mint.to_bytes());
     data[32..64].copy_from_slice(&owner.to_bytes());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = spl_token::state::AccountState::Initialized as u8;
     data
 }
 
@@ -171,6 +172,8 @@ fn build_fixture() -> Fixture {
     reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
 
     let pool_reserve_amount = BIN_LIQUIDITY * 10;
+    let (market_authority, _) =
+        klend_interface::pda::lending_market_authority(&flash.program_id(), &lending_market);
     let snaps = vec![
         snap(&pool_a, &dex.program_id(), pool_a_fix.lb_pair_data),
         snap(
@@ -211,11 +214,12 @@ fn build_fixture() -> Fixture {
         snap(
             &reserve.liquidity.supply_vault,
             &spl_token::ID,
-            token_account_bytes(
-                &reserve.liquidity.supply_vault,
-                &loan_mint,
-                RESERVE_AVAILABLE,
-            ),
+            token_account_bytes(&market_authority, &loan_mint, RESERVE_AVAILABLE),
+        ),
+        snap(
+            &reserve.liquidity.fee_vault,
+            &spl_token::ID,
+            token_account_bytes(&market_authority, &loan_mint, 0),
         ),
         snap(&reserve_key, &flash.program_id(), reserve_data),
         snap(&lending_market, &flash.program_id(), vec![0u8; 8 + 256]),
@@ -695,7 +699,8 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
 
     let mut reserve: klend_interface::state::Reserve = zeroed();
     reserve.version = 1;
-    reserve.lending_market = Pubkey::new_unique();
+    let lending_market = Pubkey::new_unique();
+    reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = mint_a;
     reserve.liquidity.mint_decimals = 6;
     reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
@@ -709,6 +714,8 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
     reserve.config.fees.flash_loan_fee_sf = 0;
     let mut reserve_data = klend_interface::state::Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
     reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
+    let (market_authority, _) =
+        klend_interface::pda::lending_market_authority(&flash.program_id(), &lending_market);
 
     let mut entries = std::collections::HashMap::new();
     for (p, fix) in [(pool_ab, &fix_ab), (pool_bc, &fix_bc), (pool_ca, &fix_ca)] {
@@ -799,8 +806,24 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         snap(&reserve_key, &flash.program_id(), reserve_data),
     );
     entries.insert(
-        reserve.lending_market,
-        snap(&reserve.lending_market, &flash.program_id(), vec![0u8; 64]),
+        lending_market,
+        snap(&lending_market, &flash.program_id(), vec![0u8; 64]),
+    );
+    entries.insert(
+        reserve.liquidity.supply_vault,
+        snap(
+            &reserve.liquidity.supply_vault,
+            &spl_token::ID,
+            token_account_bytes(&market_authority, &mint_a, RESERVE_AVAILABLE),
+        ),
+    );
+    entries.insert(
+        reserve.liquidity.fee_vault,
+        snap(
+            &reserve.liquidity.fee_vault,
+            &spl_token::ID,
+            token_account_bytes(&market_authority, &mint_a, 0),
+        ),
     );
     let view = SnapshotView::new(
         ClockContext {

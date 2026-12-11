@@ -346,6 +346,24 @@ pub fn evaluate_multi_hop_route(
             )?;
         }
         let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
+        if idx > 0 {
+            require_same_mint_identity(
+                dex,
+                view,
+                &current_mint,
+                &route.hops[idx - 1].pool,
+                &hop.pool,
+            )?;
+        }
+        if idx + 1 == route.hops.len() {
+            require_same_mint_identity(
+                dex,
+                view,
+                &route.loan_mint,
+                &route.hops[0].pool,
+                &hop.pool,
+            )?;
+        }
         if verified_dir != hop.direction {
             return Err(ArbError::Routing(format!(
                 "hop {idx} pool {} direction mismatch: expected {:?} ({} -> {}), got {:?} ({} -> {})",

@@ -138,6 +138,52 @@ pub fn select_routable(
     keep_most_liquid(candidate_pools, limit)
 }
 
+/// Select the full graph-discovery universe, independently of whether a pool
+/// has a matching second pool or a flash reserve for its pair. Singleton pairs
+/// must remain available because they can be the intermediate hops of a
+/// 3..=6-hop cycle. Per-DEX liquidity ranking is the only universe cut.
+pub fn select_route_universe(
+    pools: Vec<InventoryPool>,
+    per_dex_limit: usize,
+) -> Vec<InventoryPool> {
+    let mut seen = HashSet::new();
+    let unique = pools
+        .into_iter()
+        .filter(|pool| pool.mint_x != pool.mint_y && seen.insert(pool.key))
+        .collect();
+    let mut selected = keep_most_liquid(unique, clamp_pools_per_dex(per_dex_limit));
+    // Put the highest-ranked pools first so bounded graph traversal explores
+    // the most liquid inventory before lower-ranked alternatives.
+    selected.sort_by(|a, b| {
+        b.rank
+            .cmp(&a.rank)
+            .then(a.dex.cmp(&b.dex))
+            .then(a.key.cmp(&b.key))
+    });
+    selected
+}
+
+/// Every Kamino reserve whose mint is represented in the selected pool graph.
+/// Multiple reserves for one mint remain distinct candidates because their
+/// fees and available liquidity can differ on-chain.
+pub fn select_route_starts(
+    pools: &[InventoryPool],
+    reserves: &[InventoryReserve],
+) -> Vec<InventoryReserve> {
+    let pool_mints: HashSet<Pubkey> = pools
+        .iter()
+        .flat_map(|pool| [pool.mint_x, pool.mint_y])
+        .collect();
+    let mut seen = HashSet::new();
+    let mut selected: Vec<_> = reserves
+        .iter()
+        .filter(|reserve| pool_mints.contains(&reserve.mint) && seen.insert(reserve.key))
+        .cloned()
+        .collect();
+    selected.sort_by_key(|reserve| (reserve.mint, reserve.key));
+    selected
+}
+
 pub fn loops_from_inventory_file(path: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
     let raw = fs::read_to_string(path).map_err(|err| {
         ArbError::Config(ConfigError::InvalidValue {
@@ -670,5 +716,53 @@ mod tests {
             "both directions of every pool pair stay, got {}",
             loops.len()
         );
+    }
+
+    #[test]
+    fn route_universe_keeps_singleton_pairs_even_when_two_leg_pairs_exist() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let tail = Pubkey::new_unique();
+        let pools = vec![
+            pool(Pubkey::new_unique(), loan, mid, "Meteora-DLMM"),
+            pool(Pubkey::new_unique(), mid, loan, "Raydium-CLMM"),
+            pool(Pubkey::new_unique(), mid, tail, "Raydium-CPMM"),
+        ];
+        let reserve = InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: loan,
+        };
+        let two_leg = select_routable(pools.clone(), std::slice::from_ref(&reserve), 10);
+        let full = select_route_universe(pools, 10);
+        assert_eq!(two_leg.len(), 2);
+        assert_eq!(full.len(), 3);
+        assert!(full
+            .iter()
+            .any(|pool| pool.mint_x == mid && pool.mint_y == tail));
+    }
+
+    #[test]
+    fn route_starts_keep_distinct_reserves_for_supported_mints_only() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let outside = Pubkey::new_unique();
+        let pools = vec![pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM")];
+        let reserves = vec![
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: mint_x,
+            },
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: mint_x,
+            },
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: outside,
+            },
+        ];
+        let starts = select_route_starts(&pools, &reserves);
+        assert_eq!(starts.len(), 2);
+        assert!(starts.iter().all(|reserve| reserve.mint == mint_x));
     }
 }

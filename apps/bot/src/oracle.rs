@@ -2,6 +2,7 @@
 //! Pool swap prices stay inside each DEX quote. This oracle only converts
 //! lamport costs into the borrowed mint.
 
+use crate::universe::InventoryReserve;
 use arb_errors::{ArbError, ArbResult, StateError};
 use arb_kamino_klend::{raw_units_per_lamport, KaminoKlendAdapter};
 use arb_state::AccountStore;
@@ -24,15 +25,24 @@ impl KaminoSnapshotOracle {
         store: Arc<AccountStore>,
         adapter: KaminoKlendAdapter,
         loops: &[ArbLoop],
+        reserves: &[InventoryReserve],
         max_age_ms: u64,
     ) -> Self {
         let mut by_mint = HashMap::new();
         let mut wsol_reserve = None;
+        // `select_route_starts` returns a deterministic (mint, reserve) order;
+        // use the first reserve for each mint as the conservative price source.
+        for reserve in reserves {
+            by_mint.entry(reserve.mint).or_insert(reserve.key);
+            if reserve.mint == WSOL_MINT && wsol_reserve.is_none() {
+                wsol_reserve = Some(reserve.key);
+            }
+        }
         for loop_def in loops {
             by_mint
                 .entry(loop_def.loan_mint)
                 .or_insert(loop_def.flash_reserve);
-            if loop_def.loan_mint == WSOL_MINT {
+            if loop_def.loan_mint == WSOL_MINT && wsol_reserve.is_none() {
                 wsol_reserve = Some(loop_def.flash_reserve);
             }
         }

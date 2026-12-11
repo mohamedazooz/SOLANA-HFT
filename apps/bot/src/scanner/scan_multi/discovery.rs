@@ -189,24 +189,44 @@ pub(super) fn fetch_program_accounts(
     .into())
 }
 
-/// Fetch SPL token account amounts (8 bytes at offset 64) in batches of 100.
+/// Fetch SPL token account amounts (8 bytes at offset 64).
+/// Uses bounded batches, exponential retry delay, and provider failover.
 /// A missing or unparsable account is treated as a zero balance.
 pub(super) fn fetch_token_account_amounts(
     rpc_urls: &[String],
     keys: &[Pubkey],
 ) -> Result<HashMap<Pubkey, u64>, Box<dyn Error>> {
-    const BATCH: usize = 100;
+    const DEFAULT_BATCH: usize = 50;
+    const MAX_BATCH: usize = 100;
+    const MAX_ATTEMPTS_PER_PROVIDER: usize = 3;
+
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if rpc_urls.is_empty() {
+        return Err("token account amount fetch has no configured RPC providers".into());
+    }
+
+    let batch_size = std::env::var("SCAN_TOKEN_ACCOUNT_BATCH_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_BATCH)
+        .clamp(1, MAX_BATCH);
+
     let mut amounts = HashMap::with_capacity(keys.len());
-    for batch in keys.chunks(BATCH) {
-        let mut failures = Vec::new();
+    for (batch_index, batch) in keys.chunks(batch_size).enumerate() {
+        let mut provider_failures = Vec::new();
+        let mut batch_succeeded = false;
+
         for url in rpc_urls {
             let rpc = RpcClient::new_with_timeout_and_commitment(
                 url.clone(),
-                Duration::from_secs(30),
+                Duration::from_secs(45),
                 CommitmentConfig::confirmed(),
             );
-            let mut attempt = 0;
-            loop {
+
+            let mut last_error = None;
+            for attempt in 0..MAX_ATTEMPTS_PER_PROVIDER {
                 match rpc
                     .get_multiple_accounts_with_commitment(batch, CommitmentConfig::confirmed())
                 {
@@ -216,38 +236,52 @@ pub(super) fn fetch_token_account_amounts(
                                 .as_ref()
                                 .and_then(|acc| {
                                     let data = &acc.data;
-                                    if data.len() >= 72 {
-                                        Some(u64::from_le_bytes(data[64..72].try_into().unwrap()))
-                                    } else {
-                                        None
-                                    }
+                                    (data.len() >= 72).then(|| {
+                                        u64::from_le_bytes(data[64..72].try_into().unwrap())
+                                    })
                                 })
                                 .unwrap_or(0);
                             amounts.insert(*key, amount);
                         }
+                        batch_succeeded = true;
                         break;
                     }
-                    Err(err) => {
-                        attempt += 1;
-                        if attempt >= 3 {
-                            failures.push(format!("{url}: {err}"));
-                            break;
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        if attempt + 1 < MAX_ATTEMPTS_PER_PROVIDER {
+                            let delay_ms = 500u64.saturating_mul(1u64 << attempt);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
                         }
                     }
                 }
             }
-            if failures.is_empty() {
+
+            if batch_succeeded {
                 break;
             }
+            if let Some(error) = last_error {
+                // Do not include the full RPC URL: providers may embed API keys in it.
+                let authority = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+                let host = authority
+                    .split(['/', '?', '#'])
+                    .next()
+                    .filter(|host| !host.is_empty())
+                    .unwrap_or("unparseable-provider-url");
+                provider_failures.push(format!("{host}: {error}"));
+            }
         }
-        if !failures.is_empty() {
+
+        if !batch_succeeded {
             return Err(format!(
-                "token account amount fetch failed across providers: {}",
-                failures.join(" | ")
+                "token account amount batch {} ({} keys) failed across configured RPC providers: {}",
+                batch_index + 1,
+                batch.len(),
+                provider_failures.join(" | ")
             )
             .into());
         }
     }
+
     Ok(amounts)
 }
 
@@ -461,6 +495,9 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
         candidate.loan_mint,
         candidate.mid_mint,
     ]);
+    if let Some(wsol_reserve) = candidate.wsol_reserve {
+        monitored.insert(wsol_reserve);
+    }
     if let Some(keys) = evaluation
         .get("monitored_account_keys")
         .and_then(Value::as_array)

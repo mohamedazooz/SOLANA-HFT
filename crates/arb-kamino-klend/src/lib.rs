@@ -19,11 +19,13 @@ use klend_interface::instructions::flash::{
     flash_borrow_reserve_liquidity, flash_repay_reserve_liquidity,
     FlashBorrowReserveLiquidityAccounts, FlashRepayReserveLiquidityAccounts,
 };
-use klend_interface::pda::{self, ReservePdas};
+use klend_interface::pda;
 use klend_interface::state::{from_account_data, Reserve};
 use klend_interface::KLEND_PROGRAM_ID;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
+use spl_token_2022::extension::StateWithExtensions;
+use spl_token_2022::state::Account as TokenAccountState;
 
 /// u64::MAX flash-loan fee marks the reserve as flash-loan disabled on chain.
 const FLASH_LOAN_DISABLED_SENTINEL: u64 = u64::MAX;
@@ -105,6 +107,10 @@ impl KaminoKlendAdapter {
             *reserve,
             decoded.lending_market,
             decoded.liquidity.mint_pubkey,
+            // Existing mainnet reserves store the actual vault account keys in
+            // Reserve. Include both in quote provenance; do not re-derive them.
+            decoded.liquidity.supply_vault,
+            decoded.liquidity.fee_vault,
         ]
     }
 
@@ -143,36 +149,71 @@ impl KaminoKlendAdapter {
         Some((sf, 1u64 << 60))
     }
 
-    fn validate_reserve_vault_pdas(
+    fn validate_liquidity_vault_account(
+        view: &SnapshotView,
+        vault_key: &Pubkey,
+        expected_mint: &Pubkey,
+        expected_authority: &Pubkey,
+        expected_token_program: &Pubkey,
+        label: &str,
+    ) -> ArbResult<()> {
+        let snapshot = view.require(vault_key)?;
+        if snapshot.owner != *expected_token_program {
+            return Err(DecodeError::Owner {
+                expected: expected_token_program.to_string(),
+                actual: snapshot.owner.to_string(),
+            }
+            .into());
+        }
+        let unpacked = StateWithExtensions::<TokenAccountState>::unpack(&snapshot.data)
+            .map_err(|error| protocol_err(&format!("{label} token account decode"), error))?;
+        if unpacked.base.mint != *expected_mint {
+            return Err(ArbError::Protocol(format!(
+                "reserve {label} vault {vault_key} mint {} does not match reserve liquidity mint {expected_mint}",
+                unpacked.base.mint
+            )));
+        }
+        if unpacked.base.owner != *expected_authority {
+            return Err(ArbError::Protocol(format!(
+                "reserve {label} vault {vault_key} authority {} does not match lending market authority {expected_authority}",
+                unpacked.base.owner
+            )));
+        }
+        if unpacked.base.state != spl_token_2022::state::AccountState::Initialized {
+            return Err(ArbError::Protocol(format!(
+                "reserve {label} vault {vault_key} is not initialized"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Existing deployed reserves carry their vault addresses in the Reserve
+    /// account. Some legacy mainnet reserves do not match the SDK's current
+    /// `reserve_liq_supply`/`fee_receiver` PDA helpers. Trust the decoded keys
+    /// only after verifying both token accounts' program, mint and authority.
+    fn validate_reserve_liquidity_vaults(
         program_id: &Pubkey,
-        reserve_key: &Pubkey,
+        view: &SnapshotView,
         decoded: &Reserve,
     ) -> ArbResult<()> {
-        let pdas = ReservePdas::derive(program_id, reserve_key);
-        if pdas.liquidity_supply_vault != decoded.liquidity.supply_vault {
-            return Err(ArbError::Protocol(format!(
-                "reserve {reserve_key} supply vault {} does not match derived PDA {}",
-                decoded.liquidity.supply_vault, pdas.liquidity_supply_vault
-            )));
-        }
-        if pdas.fee_vault != decoded.liquidity.fee_vault {
-            return Err(ArbError::Protocol(format!(
-                "reserve {reserve_key} fee vault {} does not match derived PDA {}",
-                decoded.liquidity.fee_vault, pdas.fee_vault
-            )));
-        }
-        if pdas.collateral_mint != decoded.collateral.mint_pubkey {
-            return Err(ArbError::Protocol(format!(
-                "reserve {reserve_key} collateral mint {} does not match derived PDA {}",
-                decoded.collateral.mint_pubkey, pdas.collateral_mint
-            )));
-        }
-        if pdas.collateral_supply_vault != decoded.collateral.supply_vault {
-            return Err(ArbError::Protocol(format!(
-                "reserve {reserve_key} collateral supply vault {} does not match derived PDA {}",
-                decoded.collateral.supply_vault, pdas.collateral_supply_vault
-            )));
-        }
+        let (market_authority, _) =
+            pda::lending_market_authority(program_id, &decoded.lending_market);
+        Self::validate_liquidity_vault_account(
+            view,
+            &decoded.liquidity.supply_vault,
+            &decoded.liquidity.mint_pubkey,
+            &market_authority,
+            &decoded.liquidity.token_program,
+            "supply",
+        )?;
+        Self::validate_liquidity_vault_account(
+            view,
+            &decoded.liquidity.fee_vault,
+            &decoded.liquidity.mint_pubkey,
+            &market_authority,
+            &decoded.liquidity.token_program,
+            "fee",
+        )?;
         Ok(())
     }
 
@@ -214,7 +255,6 @@ impl FlashLoanSource for KaminoKlendAdapter {
             )));
         }
         let decoded = self.reserve_from_view(reserve, view)?;
-        Self::validate_reserve_vault_pdas(&self.program_id, reserve, &decoded)?;
         Self::validate_flash_loanable(&decoded)?;
 
         let available = decoded.available_liquidity();
@@ -224,6 +264,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 have: available,
             }));
         }
+        Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
 
         let origination_fee = Self::calculate_origination_fee(&decoded, amount)?;
         let snapshot_refs: Vec<&AccountSnapshot> = self
@@ -263,7 +304,6 @@ impl FlashLoanSource for KaminoKlendAdapter {
         // Parity guard: the reserve/mint/market state this instruction pair is
         // built from must be bit-identical to the state the terms came from.
         let decoded = self.reserve_from_view(reserve, view)?;
-        Self::validate_reserve_vault_pdas(&self.program_id, reserve, &decoded)?;
         let required = self.required_account_list(reserve, &decoded);
         let mut current_digests: Vec<(Pubkey, u64)> = required
             .iter()
@@ -294,14 +334,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
             ));
         }
 
-        let pdas = ReservePdas::derive(&self.program_id, reserve);
-        if pdas.liquidity_supply_vault != decoded.liquidity.supply_vault
-            || pdas.fee_vault != decoded.liquidity.fee_vault
-        {
-            return Err(ArbError::Protocol(
-                "flash-loan reserve vault pubkeys do not match derived PDAs".into(),
-            ));
-        }
+        Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
         let (lending_market_authority, _bump) =
             pda::lending_market_authority(&self.program_id, &decoded.lending_market);
 

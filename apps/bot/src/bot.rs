@@ -24,6 +24,7 @@ use crate::pool_bundle::PoolBundleCache;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
 use crate::rpc::RpcLandingStatusSource;
 use crate::rpc::{FailoverRpcFetcher, RpcFetcher};
+use crate::universe::{InventoryPool, InventoryReserve};
 
 pub(crate) struct Bot {
     pub(crate) transport: Arc<PooledRpcTransport>,
@@ -38,6 +39,12 @@ pub(crate) struct Bot {
     pub(crate) pipeline: IngestionPipeline,
     pub(crate) risk: arb_config::RiskConfig,
     pub(crate) loops: Vec<ArbLoop>,
+    /// Full ranked pool metadata used to discover routes beyond configured pairs.
+    pub(crate) pool_universe: Vec<InventoryPool>,
+    /// Kamino reserve starts whose mints occur in the selected pool universe.
+    pub(crate) flash_reserves: Vec<InventoryReserve>,
+    /// Round-robin cursor over bounded multi-hop route hydration work.
+    pub(crate) multi_hop_route_cursor: usize,
     pub(crate) tracked_keys: Vec<Pubkey>,
     /// Shared with the optional Yellowstone worker; refreshed on a 5s poll in `yellowstone_grpc`.
     pub(crate) grpc_tracked_keys: Option<Arc<std::sync::RwLock<BTreeSet<Pubkey>>>>,
