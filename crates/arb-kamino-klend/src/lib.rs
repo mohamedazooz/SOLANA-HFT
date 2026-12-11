@@ -562,40 +562,6 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a.max(1)
 }
 
-#[cfg(test)]
-mod ratio_tests {
-    use super::{compare_positive_fractions, fit_ratio};
-
-    #[test]
-    fn fit_ratio_preserves_small_exact_fractions() {
-        assert_eq!(fit_ratio(3, 10).unwrap(), (3, 10));
-        assert_eq!(fit_ratio(15, 5).unwrap(), (3, 1));
-    }
-
-    #[test]
-    fn fit_ratio_compresses_large_terms_with_a_conservative_ceiling() {
-        let numerator = (1u128 << 100) + 12_345;
-        let denominator = (1u128 << 101) + 23_457;
-        let (compressed_num, compressed_den) = fit_ratio(numerator, denominator).unwrap();
-
-        assert!(compressed_num > 0);
-        assert!(compressed_den > 0);
-        assert!(
-            compare_positive_fractions(
-                (u128::from(compressed_num), u128::from(compressed_den)),
-                (numerator, denominator),
-            ) != std::cmp::Ordering::Less,
-            "compressed ratio must never understate the Kamino fee valuation"
-        );
-    }
-
-    #[test]
-    fn fit_ratio_rejects_zero_and_unrepresentable_integer_parts() {
-        assert!(fit_ratio(0, 1).is_err());
-        assert!(fit_ratio(u128::from(u64::MAX) + 1, 1).is_err());
-    }
-}
-
 /// The kLend adapter is not a DEX: swaps are not supported.
 impl DexAdapter for KaminoKlendAdapter {
     fn program_id(&self) -> Pubkey {
@@ -644,5 +610,39 @@ impl DexAdapter for KaminoKlendAdapter {
         Err(ArbError::Protocol(
             "kamino-klend is a flash-loan source, not a swap venue".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod ratio_tests {
+    use super::{compare_positive_fractions, fit_ratio};
+
+    #[test]
+    fn fit_ratio_preserves_small_exact_fractions() {
+        assert_eq!(fit_ratio(3, 10).unwrap(), (3, 10));
+        assert_eq!(fit_ratio(15, 5).unwrap(), (3, 1));
+    }
+
+    #[test]
+    fn fit_ratio_compresses_large_terms_with_a_conservative_ceiling() {
+        let numerator = (1u128 << 100) + 12_345;
+        let denominator = (1u128 << 101) + 23_457;
+        let (compressed_num, compressed_den) = fit_ratio(numerator, denominator).unwrap();
+
+        assert!(compressed_num > 0);
+        assert!(compressed_den > 0);
+        assert!(
+            compare_positive_fractions(
+                (u128::from(compressed_num), u128::from(compressed_den)),
+                (numerator, denominator),
+            ) != std::cmp::Ordering::Less,
+            "compressed ratio must never understate the Kamino fee valuation"
+        );
+    }
+
+    #[test]
+    fn fit_ratio_rejects_zero_and_unrepresentable_integer_parts() {
+        assert!(fit_ratio(0, 1).is_err());
+        assert!(fit_ratio(u128::from(u64::MAX) + 1, 1).is_err());
     }
 }

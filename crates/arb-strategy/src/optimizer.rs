@@ -86,6 +86,23 @@ pub struct SizingReport {
     pub elapsed_ns: u64,
 }
 
+impl SizingReport {
+    /// Return a borrow amount only when the best evaluated plan is strictly
+    /// profitable after every cost supplied to the optimizer. Callers must
+    /// separately verify that their external cost inputs are complete. A
+    /// zero/negative best plan is diagnostic data, never a sizing recommendation.
+    pub fn profitable_loan_amount(&self) -> Option<u64> {
+        (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
+    }
+
+    /// Whether every point in the generated candidate set received an exact
+    /// quote evaluation. This does not imply every integer in the full
+    /// u64-sized domain was exhaustively searched.
+    pub fn candidate_set_fully_evaluated(&self) -> bool {
+        self.skipped_by_budget == 0
+    }
+}
+
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SizingHint {

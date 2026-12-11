@@ -163,6 +163,23 @@ fn evaluate_candidate_inner(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
+    let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, &view);
+    let marginal_spread_verdict = flash_fee_fraction
+        .map(|fee| marginal_spread_filter(&loop_def, dex, Some(fee), 0, &view))
+        .unwrap_or(SpreadVerdict::Unknown);
+    let leg_a_marginal_rate = dex
+        .depth_profile(&candidate.pool_a, &view, direction_a)
+        .and_then(|depth| depth.rate());
+    let leg_b_marginal_rate = dex
+        .depth_profile(&candidate.pool_b, &view, direction_b)
+        .and_then(|depth| depth.rate());
+    let loan_mint_decimals = dex
+        .mint_identity(&candidate.pool_a, &view, &candidate.loan_mint)?
+        .decimals;
+    let mid_mint_decimals = dex
+        .mint_identity(&candidate.pool_a, &view, &candidate.mid_mint)?
+        .decimals;
+
     let cost_quote = external_costs(
         dex,
         flash,
@@ -181,25 +198,51 @@ fn evaluate_candidate_inner(
             min_loan_amount: 1,
             max_loan_amount: reserve_available,
         },
-        128,
+        0,
         costs,
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; network_cost_valuation_source={}; costs_incomplete_reasons={:?}",
+            "{error}; marginal_spread={marginal_spread_verdict:?}; leg_a_rate={leg_a_marginal_rate:?}; leg_b_rate={leg_b_marginal_rate:?}; network_cost_valuation_source={}; costs_incomplete_reasons={:?}",
             cost_quote.valuation_source,
             cost_quote.incomplete_reasons()
         )
         .into()
     })?;
+    let candidate_set_fully_evaluated = sizing.candidate_set_fully_evaluated();
+    let best_profitable_loan_amount = sizing.profitable_loan_amount();
+    let optimal_loan_amount = if cost_quote.costs_complete && candidate_set_fully_evaluated {
+        best_profitable_loan_amount
+    } else {
+        None
+    };
     let plan = sizing.plan;
+    let gross_edge_bps = plan
+        .gross_profit_raw
+        .checked_mul(10_000)
+        .map(|scaled| scaled / i128::from(plan.loan_amount));
+    let after_modeled_costs_edge_bps = plan
+        .net_profit_raw
+        .checked_mul(10_000)
+        .map(|scaled| scaled / i128::from(plan.loan_amount));
+    let actual_leg_a_rate = (
+        u128::from(plan.leg_a.amount_out),
+        u128::from(plan.loan_amount),
+    );
+    let actual_leg_b_rate = (
+        u128::from(plan.leg_b.amount_out),
+        u128::from(plan.leg_a.amount_out),
+    );
     let mut status = classify_profit(plan.net_profit_raw, cost_quote.costs_complete);
+    if plan.net_profit_raw > 0 && cost_quote.costs_complete && !candidate_set_fully_evaluated {
+        status = "positive_estimate_optimizer_budget_incomplete";
+    }
     let net_profit = if cost_quote.costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
     } else {
         serde_json::Value::Null
     };
-    let simulation = if cost_quote.costs_complete && plan.net_profit_raw > 0 {
+    let simulation = if optimal_loan_amount.is_some() {
         match std::env::var("SCAN_SIMULATE").as_deref() {
             Ok("1") | Ok("true") | Ok("yes") => match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
@@ -227,7 +270,14 @@ fn evaluate_candidate_inner(
             _ => serde_json::json!({"status":"not_requested"}),
         }
     } else {
-        serde_json::json!({"status":"skipped","reason":"candidate is not positive after complete modeled costs"})
+        let reason = if plan.net_profit_raw <= 0 {
+            "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
+        } else if !cost_quote.costs_complete {
+            "external_cost_inputs_are_incomplete"
+        } else {
+            "optimizer_candidate_budget_was_exhausted"
+        };
+        serde_json::json!({"status":"skipped","reason":reason})
     };
 
     Ok(serde_json::json!({
@@ -244,9 +294,42 @@ fn evaluate_candidate_inner(
         "quote_slot": view.clock.slot.0,
         "all_quote_accounts_same_slot": true,
         "snapshot_account_count": view.len(),
+        "loan_mint_decimals": loan_mint_decimals,
+        "intermediate_mint_decimals": mid_mint_decimals,
+        "marginal_spread_verdict": format!("{marginal_spread_verdict:?}"),
+        "marginal_spread_reject_reason": if marginal_spread_verdict == SpreadVerdict::Reject {
+            Some("fee_free_marginal_prices_do_not_cover_the_flash_loan_fee")
+        } else {
+            None
+        },
+        "leg_a_marginal_rate_raw": leg_a_marginal_rate.map(|(num, den)| {
+            serde_json::json!({"numerator": num.to_string(), "denominator": den.to_string()})
+        }),
+        "leg_b_marginal_rate_raw": leg_b_marginal_rate.map(|(num, den)| {
+            serde_json::json!({"numerator": num.to_string(), "denominator": den.to_string()})
+        }),
+        "leg_a_actual_rate_raw": {
+            "numerator": actual_leg_a_rate.0.to_string(),
+            "denominator": actual_leg_a_rate.1.to_string()
+        },
+        "leg_b_actual_rate_raw": {
+            "numerator": actual_leg_b_rate.0.to_string(),
+            "denominator": actual_leg_b_rate.1.to_string()
+        },
+        "gross_edge_bps": gross_edge_bps,
+        "after_modeled_costs_edge_bps": after_modeled_costs_edge_bps,
+        "optimizer_objective": "maximize_net_profit_after_dex_flash_loan_base_priority_and_jito_costs",
+        "optimizer_search_scope": "generated_exact_quote_candidate_set_not_every_integer_amount",
+        "optimizer_candidate_set_fully_evaluated": candidate_set_fully_evaluated,
+        "optimizer_min_positive_input_raw": sizing.min_profitable_input,
+        "optimizer_max_safe_input_raw": sizing.max_safe_input,
+        "optimizer_elapsed_ns": sizing.elapsed_ns,
         "flash_reserve_available_raw": reserve_available,
         "flash_loan_fee_sf": reserve_state.config.fees.flash_loan_fee_sf,
-        "optimal_loan_amount_raw": plan.loan_amount,
+        "optimal_loan_amount_raw": optimal_loan_amount,
+        "best_evaluated_loan_amount_raw": plan.loan_amount,
+        "best_evaluated_profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
+        "profitable_loan_amount_available": optimal_loan_amount.is_some(),
         "leg_a_amount_out_raw": plan.leg_a.amount_out,
         "leg_b_amount_out_raw": plan.leg_b.amount_out,
         "total_repayment_raw": plan.total_repayment,
