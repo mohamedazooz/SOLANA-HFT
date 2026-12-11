@@ -15,4 +15,7 @@ paths = [
 regexes = [
   # RFC 6455 section 1.3 sample nonce, not a credential.
   '''dGhlIHNhbXBsZSBub25jZQ==''',
+  '''^EVY9jms5xqkqGt5M3NL8x6wVsDx5X1A42bYTVpQ7Ywqa$''',
+  '''^J13x2a6EBEpoBpYbcQkwWWoEd1vWp953xutAXXdKVAWW$''',
+  '''^regUFehW9oycnaV2auYyfqyYjKG1W1uLNT7rtUeemQr$''',
 ]

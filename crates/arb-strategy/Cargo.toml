@@ -16,10 +16,6 @@ solana-pubkey = { workspace = true }
 
 [dev-dependencies]
 proptest = "1"
-
-[target.'cfg(windows)'.dev-dependencies]
-# Ensure transitive Solana OpenSSL users share the vendored feature in Windows tests.
-openssl = { version = "0.10", features = ["vendored"] }
 solana-instruction = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
@@ -28,3 +24,7 @@ klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "6869
 solana-sdk = { workspace = true }
 bytemuck = { workspace = true }
 spl-token = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Ensure transitive Solana OpenSSL users share the vendored feature in Windows tests.
+openssl = { version = "0.10", features = ["vendored"] }
