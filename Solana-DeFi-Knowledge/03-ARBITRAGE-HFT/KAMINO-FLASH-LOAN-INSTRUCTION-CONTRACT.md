@@ -1,7 +1,7 @@
 # Kamino KLend Flash Loan — Exact Instruction Contract
 
-**Pinned program source:** `Kamino-Finance/klend@c3258aaab68c1820fb0e34cab33d0d5e09ebf118`  
-**KLend program:** `1.28.1`  
+**Pinned program source:** `Kamino-Finance/klend@c3258aaab68c1820fb0e34cab33d0d5e09ebf118`\
+**KLend program:** `1.28.1`\
 **Interface crate:** `klend-interface 0.12.0`
 
 ## Instruction arguments

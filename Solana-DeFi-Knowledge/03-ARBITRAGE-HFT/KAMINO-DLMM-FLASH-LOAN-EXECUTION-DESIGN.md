@@ -1,6 +1,6 @@
 # Kamino KLend + Meteora DLMM Flash-Loan Arbitrage
 
-**Research date:** 2026-12-11  
+**Research date:** 2026-12-11\
 **Status:** source-backed integration design; no live flash-loan transaction executed.
 
 ## Decision

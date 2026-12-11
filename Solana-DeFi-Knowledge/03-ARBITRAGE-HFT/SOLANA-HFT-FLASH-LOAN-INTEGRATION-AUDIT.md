@@ -1,8 +1,8 @@
 # SOLANA-HFT Existing Kamino Flash-Loan Integration Audit
 
-**Audit date:** 2026-12-11  
-**Repository:** https://github.com/mohamedazooz/SOLANA-HFT  
-**Audited main commit:** de144c3910f717abd3868b7c38262cc5e6c503ae  
+**Audit date:** 2026-12-11\
+**Repository:** https://github.com/mohamedazooz/SOLANA-HFT\
+**Audited main commit:** de144c3910f717abd3868b7c38262cc5e6c503ae\
 **Result:** Kamino flash-loan execution is already implemented in the current main tree. Do not create duplicate flash-loan crates or a second quote engine.
 
 ## 1. Executive result

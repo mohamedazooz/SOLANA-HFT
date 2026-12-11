@@ -75,7 +75,7 @@ Fetch `currentSlot` once per workflow and pass it into lending action builders. 
   const isReservePartOfObligation = kaminoMarket!.isReserveInObligation(obligation, reserve);
 ```
 
-### Getting a list of user obligations for a specific reserve 
+### Getting a list of user obligations for a specific reserve
 ```ts
   const kaminoMarket = await KaminoMarket.load(env.provider.connection, marketAddress, DEFAULT_RECENT_SLOT_DURATION_MS, programId);
 
@@ -86,13 +86,13 @@ Fetch `currentSlot` once per workflow and pass it into lending action builders. 
 ### Getting a list of user obligations for a specific reserve with caching
 1. Fetch all user obligations, this should be cached as it takes longer to fetch
 ```ts
-  const kaminoMarket = await KaminoMarket.load(env.provider.connection, marketAddress, DEFAULT_RECENT_SLOT_DURATION_MS, programId); 
-	
+  const kaminoMarket = await KaminoMarket.load(env.provider.connection, marketAddress, DEFAULT_RECENT_SLOT_DURATION_MS, programId);
+
   const slot = await env.provider.connection.getSlot();
   const allUserObligations = await kaminoMarket!.getAllUserObligations(user, BigInt(slot));
 ```
 
-```ts 
+```ts
   allUserObligations.forEach(obligation  => {
     if (obligation !== null) {
       for (const deposits of obligation.deposits.keys()) {

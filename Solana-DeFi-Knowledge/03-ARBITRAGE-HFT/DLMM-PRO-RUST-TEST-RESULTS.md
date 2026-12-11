@@ -1,9 +1,9 @@
 # DLMM Pro Rust Commons — Test Results
 
-**Repository:** `MeteoraAg/dlmm-pro-sdk`  
-**Commit:** `908b1d8c46c26b86b0b42ad3ce2a6db787a238a8`  
-**Crate:** `dlmm-pro-commons 0.1.1`  
-**Command:** `cargo test -p dlmm-pro-commons -- --nocapture`  
+**Repository:** `MeteoraAg/dlmm-pro-sdk`\
+**Commit:** `908b1d8c46c26b86b0b42ad3ce2a6db787a238a8`\
+**Crate:** `dlmm-pro-commons 0.1.1`\
+**Command:** `cargo test -p dlmm-pro-commons -- --nocapture`\
 **Initial successful toolchain:** installed stable Rust `1.100.0` (the source's declared Rust 1.94.0 toolchain is being installed for a second reproducibility run).
 
 ## Result

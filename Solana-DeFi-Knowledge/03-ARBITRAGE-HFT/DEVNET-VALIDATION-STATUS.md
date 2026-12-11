@@ -1,7 +1,7 @@
 # Devnet Validation Status
 
-**Date:** 2026-12-10  
-**Cluster:** Solana Devnet  
+**Date:** 2026-12-10\
+**Cluster:** Solana Devnet\
 **RPC endpoint:** `https://api.devnet.solana.com` (public endpoint; no private key or RPC token used)
 
 ## Read-only checks completed

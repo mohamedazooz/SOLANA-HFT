@@ -1,6 +1,6 @@
 # RPCFast Infrastructure Review for SOLANA-HFT
 
-**Reviewed:** 2026-12-11  
+**Reviewed:** 2026-12-11\
 **Scope:** RPCFast as infrastructure for a Rust DLMM/Kamino arbitrage bot.
 
 ## What the supplied docs establish

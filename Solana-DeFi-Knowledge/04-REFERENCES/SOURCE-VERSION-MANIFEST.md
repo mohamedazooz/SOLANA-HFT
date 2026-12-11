@@ -1,7 +1,7 @@
 # Upstream Source and Version Pin Manifest
 
-**Research date:** 2026-12-10  
-**Purpose:** reproducible source baseline for the DLMM Pro, DAMM v1 and Kamino integrations.  
+**Research date:** 2026-12-10\
+**Purpose:** reproducible source baseline for the DLMM Pro, DAMM v1 and Kamino integrations.\
 **Rule:** never infer a program deployment version from an SDK package version. They are separate release streams.
 
 ## Meteora DLMM Pro

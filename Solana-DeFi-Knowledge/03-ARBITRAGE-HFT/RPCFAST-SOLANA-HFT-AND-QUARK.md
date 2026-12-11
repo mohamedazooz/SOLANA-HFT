@@ -1,7 +1,7 @@
 # RPCFast Documentation and Blog Review — Solana HFT
 
-**Review date:** 2026-12-11  
-**User supplied:** RPCFast Solana SaaS Introduction and RPCFast Blog index.  
+**Review date:** 2026-12-11\
+**User supplied:** RPCFast Solana SaaS Introduction and RPCFast Blog index.\
 **Scope:** Solana RPC, WebSocket, DeFi discovery, streaming, transaction delivery, HFT and MEV articles.
 
 ## 1. Executive verdict

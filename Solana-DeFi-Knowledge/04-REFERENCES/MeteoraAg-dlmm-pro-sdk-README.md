@@ -1,4 +1,4 @@
-﻿# DLMM Pro SDK
+# DLMM Pro SDK
 
 TypeScript SDK and Rust crate for the Meteora DLMM Pro program.
 
@@ -203,4 +203,3 @@ cargo test --workspace --locked
 
 This SDK is released under the [MIT License](https://github.com/MeteoraAg/dlmm-pro-sdk/blob/908b1d8c46c26b86b0b42ad3ce2a6db787a238a8/LICENSE). The on-chain DLMM
 Pro program is not covered by this license.
-
