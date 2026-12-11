@@ -151,8 +151,15 @@ pub fn swap_compounding(
     u64::try_from(out).map_err(|_| protocol_overflow("compounding output"))
 }
 
-/// Maximum input absorbable by the concentrated range without leaving it
-/// (rounding up, capped at `u64::MAX` like the program's own bound helper).
+/// Conservative maximum input absorbable by the concentrated range
+/// without leaving it, capped at `u64::MAX`.
+///
+/// The two directions have different input-token units:
+/// - A→B: `Δa = L·(√P−√Pmin)/(√P·√Pmin)`.
+/// - B→A: `Δb = L·(√Pmax−√P)/2^128`.
+///
+/// Using the A→B denominator for B→A underestimates (or overestimates at
+/// other prices) the available input depth and mis-sizes the loan.
 pub fn max_absorbable_input_concentrated(
     sqrt_price: u128,
     liquidity: u128,
@@ -171,11 +178,20 @@ pub fn max_absorbable_input_concentrated(
     if lower >= upper {
         return None;
     }
-    // L·(upper − lower) / (lower·upper), ceiling.
+
     let delta = upper.checked_sub(lower)?;
     let numerator = mul_u128(liquidity, delta);
-    let denominator = mul_u128(lower, upper);
-    let (q, _) = numerator.div_ceil(denominator)?;
+    let denominator = if a_to_b {
+        if lower == 0 {
+            return None;
+        }
+        mul_u128(lower, upper)
+    } else {
+        U256::shifted_up(1)
+    };
+    // Floor is deliberate: a depth hint must never exceed the input that the
+    // exact quote math can absorb before crossing the configured range.
+    let (q, _) = numerator.div_rem(denominator)?;
     match q.to_u64_checked() {
         Some(v) => Some(v),
         None => Some(u64::MAX),
@@ -283,16 +299,29 @@ mod tests {
     }
 
     #[test]
-    fn max_absorbable_is_exact_bound() {
-        // At price 1.0 with both sides at 10^12:
-        // A→B to sqrt_min = Q64/2: in = L(√P−√min)/(√min·√P) = L/√P = 10^12.
-        let got = max_absorbable_input_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, true)
-            .expect("ok");
-        assert_eq!(got, 1_000_000_000_000);
-        // B→A towards sqrt_max = 2·Q64: in = L(√max−√P)/(√P·√max) = 10^12/2.
-        let got = max_absorbable_input_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, false)
-            .expect("ok");
-        assert_eq!(got, 500_000_000_000);
+    fn max_absorbable_is_direction_specific_and_matches_exact_quote_boundaries() {
+        // At price 1.0 with both sides holding 10^12 raw units:
+        // A→B to sqrt_min = Q64/2: Δa = L(√P−√min)/(√min·√P) = 10^12.
+        let max_a = max_absorbable_input_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, true)
+            .expect("A-to-B depth");
+        assert_eq!(max_a, 1_000_000_000_000);
+        let quote_a = swap_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, max_a, true)
+            .expect("A-to-B maximum depth remains inside the band");
+        assert_eq!(quote_a.next_sqrt_price, Q64 / 2);
+        assert!(
+            swap_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, max_a + 1, true,).is_err()
+        );
+
+        // B→A uses the B-input equation Δb = L(√max−√P)/2^128 = 10^12.
+        let max_b = max_absorbable_input_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, false)
+            .expect("B-to-A depth");
+        assert_eq!(max_b, 1_000_000_000_000);
+        let quote_b = swap_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, max_b, false)
+            .expect("B-to-A maximum depth remains inside the band");
+        assert_eq!(quote_b.next_sqrt_price, 2 * Q64);
+        assert!(
+            swap_concentrated(Q64, L_AT_PRICE_ONE, Q64 / 2, 2 * Q64, max_b + 1, false,).is_err()
+        );
     }
 
     #[test]
