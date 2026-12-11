@@ -1,0 +1,78 @@
+{
+  "cluster": "devnet",
+  "rpc": "https://api.devnet.solana.com",
+  "programId": "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n",
+  "sdkVersion": "0.1.4",
+  "sdkCommit": "908b1d8c46c26b86b0b42ad3ce2a6db787a238a8",
+  "startedAt": "2026-12-10T21:41:47.169Z",
+  "poolCount": 249,
+  "candidates": [
+    {
+      "pool": "14dugAq7TcLCLpbbcPUQGHbfMtKFXAxL8aDRSnQqKs3J",
+      "tokenXMint": "EVY9jms5xqkqGt5M3NL8x6wVsDx5X1A42bYTVpQ7Ywqa",
+      "tokenYMint": "So11111111111111111111111111111111111111112",
+      "swapForY": false,
+      "inputAmount": "1000000",
+      "consumedInAmount": "1000000",
+      "transferFeeIn": "0",
+      "amountLeft": "0",
+      "grossOutAmount": "849179579",
+      "transferFeeOut": "0",
+      "netOutAmount": "849179579",
+      "mmFee": "8000",
+      "limitOrderFee": "0",
+      "protocolFee": "2000",
+      "hostFee": "0",
+      "partnerFee": "0",
+      "feesOnTokenX": false,
+      "nextSqrtPrice": "629890860617945887",
+      "nextTickId": -67546,
+      "nextLiquidity": "226820060914",
+      "consumedTickArrayIndexes": [
+        -6
+      ],
+      "tickArrays": [
+        "EFP82j6UFNPY1FkiA8mMbdqJeF8YdV3AvJmMP3dnLqcs"
+      ],
+      "tickArrayBitmapExtension": null
+    }
+  ],
+  "quote": {
+    "pool": "14dugAq7TcLCLpbbcPUQGHbfMtKFXAxL8aDRSnQqKs3J",
+    "tokenXMint": "EVY9jms5xqkqGt5M3NL8x6wVsDx5X1A42bYTVpQ7Ywqa",
+    "tokenYMint": "So11111111111111111111111111111111111111112",
+    "swapForY": false,
+    "inputAmount": "1000000",
+    "consumedInAmount": "1000000",
+    "transferFeeIn": "0",
+    "amountLeft": "0",
+    "grossOutAmount": "849179579",
+    "transferFeeOut": "0",
+    "netOutAmount": "849179579",
+    "mmFee": "8000",
+    "limitOrderFee": "0",
+    "protocolFee": "2000",
+    "hostFee": "0",
+    "partnerFee": "0",
+    "feesOnTokenX": false,
+    "nextSqrtPrice": "629890860617945887",
+    "nextTickId": -67546,
+    "nextLiquidity": "226820060914",
+    "consumedTickArrayIndexes": [
+      -6
+    ],
+    "tickArrays": [
+      "EFP82j6UFNPY1FkiA8mMbdqJeF8YdV3AvJmMP3dnLqcs"
+    ],
+    "tickArrayBitmapExtension": null
+  },
+  "simulation": null,
+  "execution": null,
+  "warnings": [],
+  "slotAtStart": 531681263,
+  "wsolCandidateCount": 223,
+  "testWallet": "J13x2a6EBEpoBpYbcQkwWWoEd1vWp953xutAXXdKVAWW",
+  "walletBalanceLamports": 0,
+  "fatalError": "Error: Disposable Devnet wallet is not funded. Fund J13x2a6EBEpoBpYbcQkwWWoEd1vWp953xutAXXdKVAWW with at least 0.2 SOL using https://faucet.solana.com, then rerun. Current balance: 0 lamports.",
+  "finishedAt": "2026-12-10T21:41:56.477Z"
+}

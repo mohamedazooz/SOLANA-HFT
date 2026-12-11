@@ -6,7 +6,67 @@ pub(super) fn evaluate_candidate(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
-    let base_keys = [
+    let mut monitored_keys = HashSet::new();
+    let mut drift_retries = 0usize;
+    loop {
+        let mut attempt_keys = HashSet::new();
+        match evaluate_candidate_inner(urls, candidate, dex, flash, &mut attempt_keys) {
+            Ok(mut evaluation) => {
+                monitored_keys.extend(attempt_keys);
+                let mut keys = monitored_keys
+                    .into_iter()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<_>>();
+                keys.sort_unstable();
+                evaluation["monitored_account_keys"] = serde_json::json!(keys);
+                return Ok(evaluation);
+            }
+            Err(error) => {
+                monitored_keys.extend(attempt_keys);
+                let reason = error.to_string();
+                let snapshot_drift =
+                    reason.contains("changed while discovering its quote account set");
+                if snapshot_drift && drift_retries < 1 {
+                    drift_retries += 1;
+                    eprintln!(
+                        "route snapshot drift detected; retrying account discovery ({drift_retries}/1)"
+                    );
+                    continue;
+                }
+                let reason = if snapshot_drift {
+                    format!("snapshot drift retry exhausted: {reason}")
+                } else {
+                    reason
+                };
+                // Keep the discovered DLMM bin arrays / CLMM tick arrays even when
+                // quote sizing fails. Otherwise the scanner subscribes only to the
+                // pool state and silently misses the accounts that actually move.
+                let mut keys = monitored_keys
+                    .into_iter()
+                    .map(|key| key.to_string())
+                    .collect::<Vec<_>>();
+                keys.sort_unstable();
+                return Ok(serde_json::json!({
+                    "status": "quote_rejected",
+                    "loan_mint": candidate.loan_mint,
+                    "pool_a": candidate.pool_a,
+                    "pool_b": candidate.pool_b,
+                    "reason": reason,
+                    "monitored_account_keys": keys
+                }));
+            }
+        }
+    }
+}
+
+fn evaluate_candidate_inner(
+    urls: &[String],
+    candidate: &Candidate,
+    dex: &dyn DexAdapter,
+    flash: &KaminoKlendAdapter,
+    monitored_keys: &mut HashSet<Pubkey>,
+) -> Result<serde_json::Value, Box<dyn Error>> {
+    let mut base_keys = vec![
         candidate.pool_a,
         candidate.pool_b,
         candidate.flash_reserve,
@@ -14,6 +74,15 @@ pub(super) fn evaluate_candidate(
         candidate.mid_mint,
         CLOCK_SYSVAR_ID,
     ];
+    if let Some(wsol_reserve) = candidate.wsol_reserve {
+        base_keys.push(wsol_reserve);
+    }
+    monitored_keys.extend(
+        base_keys
+            .iter()
+            .copied()
+            .filter(|key| *key != CLOCK_SYSVAR_ID),
+    );
     let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
     bootstrap.coherent(0)?;
 
@@ -31,6 +100,12 @@ pub(super) fn evaluate_candidate(
     let initial_b = dex.discover_account_keys(&candidate.pool_b, &bootstrap, direction_b)?;
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
     let first_keys = merge_discovered_keys(&base_keys, &initial_a, &initial_b, &initial_flash);
+    monitored_keys.extend(
+        first_keys
+            .iter()
+            .copied()
+            .filter(|key| *key != CLOCK_SYSVAR_ID),
+    );
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
     ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_a)?;
     ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_b)?;
@@ -42,6 +117,12 @@ pub(super) fn evaluate_candidate(
     let refined_b = dex.discover_account_keys(&candidate.pool_b, &discovery_view, direction_b)?;
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
     let final_keys = merge_discovered_keys(&first_keys, &refined_a, &refined_b, &refined_flash);
+    monitored_keys.extend(
+        final_keys
+            .iter()
+            .copied()
+            .filter(|key| *key != CLOCK_SYSVAR_ID),
+    );
     let view = fetch_snapshot_view(urls, &final_keys)?;
     ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_a)?;
     ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_b)?;
@@ -82,7 +163,14 @@ pub(super) fn evaluate_candidate(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
-    let (costs, costs_complete) = external_costs(dex, &view, &loop_def, candidate.mid_mint)?;
+    let (costs, costs_complete, cost_valuation_source) = external_costs(
+        dex,
+        flash,
+        &view,
+        &loop_def,
+        candidate.mid_mint,
+        candidate.wsol_reserve,
+    )?;
     let sizing = optimize_loan_amount(
         &loop_def,
         flash,
@@ -158,6 +246,8 @@ pub(super) fn evaluate_candidate(
         "profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
         "net_profit_raw": net_profit,
         "costs_complete": costs_complete,
+        "network_cost_valuation_source": cost_valuation_source,
+        "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
         "profit_semantics": if costs_complete {
             "after_dex_fees_flash_fee_base_priority_and_jito_costs; still requires transaction simulation"
         } else {
@@ -182,8 +272,15 @@ pub(super) fn evaluate_candidate(
         "optimizer_total_candidates": sizing.total_candidates,
         "depth_capped_max_raw": sizing.depth_capped_max,
         "analytic_estimate_raw": sizing.analytic_estimate,
-        "monitored_account_keys": final_keys.iter().map(ToString::to_string).collect::<Vec<_>>()
+        "monitored_account_keys": monitored_keys.iter().map(ToString::to_string).collect::<Vec<_>>()
     }))
+}
+
+fn route_event_slot(slot: u64, evaluation: &Value) -> Option<u64> {
+    (slot > 0)
+        .then_some(slot)
+        .or_else(|| evaluation.get("quote_slot").and_then(Value::as_u64))
+        .filter(|observed| *observed > 0)
 }
 
 pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evaluation: &Value) {
@@ -193,7 +290,7 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
             "event": event,
             "timestamp_unix_ns": now_unix_ns(),
             "route_index": route_index,
-            "slot": slot,
+            "slot": route_event_slot(slot, evaluation),
             "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
             "profit_after_modeled_costs_raw": evaluation
@@ -203,4 +300,30 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
             "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null)
         })
     );
+}
+
+#[cfg(test)]
+mod event_slot_tests {
+    use super::route_event_slot;
+
+    #[test]
+    fn initial_route_event_uses_coherent_quote_slot_when_feed_slot_is_missing() {
+        let evaluation = serde_json::json!({ "quote_slot": 480_038_781 });
+        assert_eq!(route_event_slot(0, &evaluation), Some(480_038_781));
+    }
+
+    #[test]
+    fn live_head_slot_takes_precedence_over_quote_slot() {
+        let evaluation = serde_json::json!({ "quote_slot": 480_038_781 });
+        assert_eq!(
+            route_event_slot(480_038_900, &evaluation),
+            Some(480_038_900)
+        );
+    }
+
+    #[test]
+    fn missing_slot_is_null_instead_of_a_fake_zero() {
+        let evaluation = serde_json::json!({ "status": "quote_rejected" });
+        assert_eq!(route_event_slot(0, &evaluation), None);
+    }
 }

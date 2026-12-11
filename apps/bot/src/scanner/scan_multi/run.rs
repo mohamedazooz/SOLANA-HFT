@@ -141,6 +141,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let wsol_reserve = best_reserve
+        .get(&WSOL_MINT)
+        .map(|reserve| reserve.key)
+        .or_else(|| {
+            reserves
+                .iter()
+                .find(|reserve| reserve.mint == WSOL_MINT)
+                .map(|r| r.key)
+        });
     eprintln!(
         "{} flash-loanable Kamino reserve mints discovered",
         best_reserve.len()
@@ -160,7 +169,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
     );
 
-    let mut candidates = build_candidates(&pools, &best_reserve);
+    let mut candidates = build_candidates(&pools, &best_reserve, wsol_reserve);
     eprintln!(
         "built {} two-pool routes across all DEX families",
         candidates.len()
@@ -198,7 +207,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(32);
+        // Drain WebSocket events between route refreshes. A large batch here
+        // can monopolize the loop for tens of seconds while synchronous RPC
+        // quote discovery runs, making account notifications appear to be 0.
+        .unwrap_or(1);
 
     // Quote each selected route once to discover its complete account closure.
     // The same closure is subscribed below; WebSocket events are triggers only.
@@ -249,12 +261,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_rotation = WeightedRotation::new(endpoint_weights(&ws_urls));
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    let mut ws_account_subscription_acks = 0usize;
     for chunk in ws_account_keys.chunks(ws_shard_size) {
         let mut feed =
             connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|_| {
                 std::io::Error::other("could not connect to configured WebSocket endpoints")
             })?;
         feed.subscribe(chunk)?;
+        ws_account_subscription_acks += chunk.len();
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
     }
@@ -275,6 +289,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
+    let mut ws_pool_account_notifications = 0usize;
+    let mut ws_dependency_account_notifications = 0usize;
+    let mut ws_account_update_counts: HashMap<Pubkey, usize> = HashMap::new();
+    let mut ws_slot_notifications = 0usize;
+    let mut ws_connected_events = 0usize;
+    let mut ws_disconnect_events = 0usize;
+    let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
     let mut ws_route_reevaluations = 0usize;
     let mut ws_route_trigger_events = 0usize;
@@ -283,7 +304,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_reevals_deferred = 0usize;
     let mut ws_max_event_batch = 0usize;
     let mut ws_loop_iterations = 0usize;
+    // Queue wait and actual quote duration are separate metrics. The old
+    // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
+    let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
     let mut dirty_routes: HashSet<usize> = (0..exact_evaluations.len()).collect();
     let startup_dirty_at = Instant::now();
@@ -299,14 +323,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|url| match documented_quota(url) {
             Some(quota) => serde_json::json!({
-                "endpoint": url,
+                "endpoint": arb_provider::probe::redact_url(url),
                 "documented_req_per_sec": quota.req_per_sec,
                 "monthly_units": quota.monthly_units,
                 "documented_ws_connections": quota.ws_connections,
                 "source": quota.source,
             }),
             None => serde_json::json!({
-                "endpoint": url,
+                "endpoint": arb_provider::probe::redact_url(url),
                 "documented_req_per_sec": Value::Null,
                 "monthly_units": "unverified",
                 "documented_ws_connections": Value::Null,
@@ -345,14 +369,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             fresh_pools.dedup_by_key(|pool| pool.key);
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
+            let fresh_wsol_reserve = fresh_best
+                .get(&WSOL_MINT)
+                .map(|reserve| reserve.key)
+                .or_else(|| {
+                    fresh_reserves
+                        .iter()
+                        .find(|reserve| reserve.mint == WSOL_MINT)
+                        .map(|reserve| reserve.key)
+                });
             let (fresh_pools, _) =
                 select_monitored_pools(fresh_pools, &fresh_best, monitored_pools_per_dex());
-            let fresh_candidates = build_candidates(&fresh_pools, &fresh_best);
+            let fresh_candidates = build_candidates(&fresh_pools, &fresh_best, fresh_wsol_reserve);
             let mut added = 0usize;
             for candidate in fresh_candidates {
                 if candidates.iter().any(|existing| {
                     existing.flash_reserve == candidate.flash_reserve
                         && existing.loan_mint == candidate.loan_mint
+                        && existing.wsol_reserve == candidate.wsol_reserve
                         && existing.pool_a == candidate.pool_a
                         && existing.pool_b == candidate.pool_b
                 }) {
@@ -460,11 +494,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             match event {
                 FeedEvent::Account(update) => {
                     ws_notifications += 1;
+                    *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     ws_head_slot = ws_head_slot.max(update.slot);
                     if pool_keys.contains(&update.pubkey) {
+                        ws_pool_account_notifications += 1;
                         pool_slots.insert(update.pubkey, update.slot);
                     }
                     if let Some(routes) = account_routes.get(&update.pubkey) {
+                        ws_dependency_account_notifications += 1;
                         ws_route_trigger_events += routes.len();
                         let (marked, coalesced) = mark_routes_dirty(
                             routes.iter().copied(),
@@ -479,11 +516,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 FeedEvent::AccountBatch(updates) => {
                     for update in updates {
                         ws_notifications += 1;
+                        *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                         ws_head_slot = ws_head_slot.max(update.slot);
                         if pool_keys.contains(&update.pubkey) {
+                            ws_pool_account_notifications += 1;
                             pool_slots.insert(update.pubkey, update.slot);
                         }
                         if let Some(routes) = account_routes.get(&update.pubkey) {
+                            ws_dependency_account_notifications += 1;
                             ws_route_trigger_events += routes.len();
                             let (marked, coalesced) = mark_routes_dirty(
                                 routes.iter().copied(),
@@ -496,23 +536,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                FeedEvent::Slot { slot } => ws_head_slot = ws_head_slot.max(slot),
+                FeedEvent::Slot { slot } => {
+                    ws_slot_notifications += 1;
+                    ws_head_slot = ws_head_slot.max(slot);
+                }
                 FeedEvent::Disconnected { provider, reason } => {
+                    ws_disconnect_events += 1;
+                    ws_reconnect_pending = true;
                     eprintln!(
                         "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
                     );
                 }
 
                 FeedEvent::Connected { provider } => {
-                    let (marked, coalesced) = mark_routes_dirty(
-                        0..exact_evaluations.len(),
-                        &mut dirty_routes,
-                        &mut dirty_since,
-                        Instant::now(),
-                    );
-                    ws_routes_marked_dirty += marked;
-                    ws_coalesced_dirty_marks += coalesced;
-                    eprintln!("WebSocket shard connected: {provider}; scheduling reconciliation");
+                    ws_connected_events += 1;
+                    // Initial route quotes were taken immediately before the
+                    // subscriptions were established. Re-quote everything
+                    // only after a real disconnect/reconnect gap.
+                    if ws_reconnect_pending {
+                        let (marked, coalesced) = mark_routes_dirty(
+                            0..exact_evaluations.len(),
+                            &mut dirty_routes,
+                            &mut dirty_since,
+                            Instant::now(),
+                        );
+                        ws_routes_marked_dirty += marked;
+                        ws_coalesced_dirty_marks += coalesced;
+                        ws_reconnect_pending = false;
+                    }
+                    eprintln!("WebSocket shard connected: {provider}");
                 }
                 FeedEvent::ProgramLogs { .. } => {
                     // Telemetry only; scanner state is driven by account updates
@@ -544,6 +596,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "ws_shards": feeds.len(),
                     "ws_accounts": ws_account_keys.len(),
                     "ws_notifications": ws_notifications,
+                    "ws_pool_account_notifications": ws_pool_account_notifications,
+                    "ws_dependency_account_notifications": ws_dependency_account_notifications,
+                    "ws_slot_notifications": ws_slot_notifications,
+                    "ws_connected_events": ws_connected_events,
+                    "ws_disconnect_events": ws_disconnect_events,
+                    "ws_account_subscription_acks": ws_account_subscription_acks,
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -557,6 +615,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
                     "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
                     "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
+                    "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
                     "head_slot": ws_head_slot
                 })
             );
@@ -572,6 +632,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
             };
+            let evaluation_started = Instant::now();
             let evaluation = evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
                 .unwrap_or_else(|err| {
                     serde_json::json!({
@@ -582,6 +643,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         "reason": err.to_string()
                     })
                 });
+            let evaluation_duration_us = evaluation_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            if reevaluation_duration_samples_us.len() >= 4_096 {
+                reevaluation_duration_samples_us.drain(..2_048);
+            }
+            reevaluation_duration_samples_us.push(evaluation_duration_us);
             if let Some(started) = dirty_since.remove(&route_index) {
                 let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 if reevaluation_latency_samples_us.len() >= 4_096 {
@@ -618,11 +687,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             std::io::Error::other("could not connect an additional WebSocket shard")
                         })?;
                     feed.subscribe(&[key])?;
+                    ws_account_subscription_acks += 1;
                     feeds.push(feed);
                     feed_shard_sizes.push(1);
                 } else {
                     let shard = feeds.len() - 1;
                     feeds[shard].subscribe(&[key])?;
+                    ws_account_subscription_acks += 1;
                     feed_shard_sizes[shard] += 1;
                 }
             }
@@ -714,6 +785,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "candidate_route_count": candidates.len(),
         "ws_subscribed_account_count": ws_account_keys.len(),
         "ws_account_notifications": ws_notifications,
+        "ws_pool_account_notifications": ws_pool_account_notifications,
+        "ws_dependency_account_notifications": ws_dependency_account_notifications,
+        "ws_slot_notifications": ws_slot_notifications,
+        "ws_connected_events": ws_connected_events,
+        "ws_disconnect_events": ws_disconnect_events,
+        "ws_account_subscription_acks": ws_account_subscription_acks,
+        "ws_account_update_counts": ws_account_update_counts.iter().map(|(key, count)| serde_json::json!({"account": key, "notifications": count})).collect::<Vec<_>>(),
         "ws_route_trigger_events": ws_route_trigger_events,
         "ws_routes_marked_dirty": ws_routes_marked_dirty,
         "ws_coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -723,9 +801,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "ws_reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
         "ws_reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
         "ws_reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+        "ws_reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
+        "ws_reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
         "ws_subscription_shard_count": feeds.len(),
         "ws_shard_size": ws_shard_size,
         "ws_head_slot": ws_head_slot,
+        "ws_last_observed_slot": (ws_head_slot > 0).then_some(ws_head_slot),
         "ws_watch_seconds": watch_seconds,
         "inventory_rescan_seconds": rescan_seconds,
         "candidate_routes": report_routes,

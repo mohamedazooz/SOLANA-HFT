@@ -744,10 +744,15 @@ impl Engine {
                 Ok(view) => view,
                 Err(_) => continue,
             };
+            // Use the same freshness-validated reserve oracle as the regular
+            // two-leg path. This permits non-WSOL flash-reserve starts without
+            // inventing a static conversion rate; unsupported/stale prices fail
+            // closed and simply remove that route from ranking.
+            let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
-                .strategy
-                .loan_mint_raw_per_lamport
-                .or_else(|| (route.loan_mint == WSOL_MINT).then_some((1, 1)));
+                .resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)
+                .ok()
+                .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
                 continue;
             };
@@ -1291,6 +1296,28 @@ mod tests {
                 received_at_ns: arb_types::UnixTimestampNs(0),
             })
             .expect("apply reserve");
+        // Kamino's required working set includes both reserve vault accounts.
+        // Give the fixture valid SPL token-account headers owned by the lending
+        // market authority so the executor tests exercise the current adapter
+        // contract rather than failing at snapshot assembly.
+        let (market_authority, _) =
+            klend_interface::pda::lending_market_authority(&flash.program_id(), &lending_market);
+        for vault in [reserve.liquidity.supply_vault, reserve.liquidity.fee_vault] {
+            let mut vault_data = token_account_bytes(&market_authority, &loan_mint, 1_000_000_000);
+            vault_data[108] = 1; // SPL Token AccountState::Initialized
+            store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: vault,
+                    owner: spl_token::ID,
+                    data: std::sync::Arc::from(vault_data),
+                    slot: SLOT,
+                    write_version: 1,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply Kamino liquidity vault");
+        }
+
         store
             .apply(arb_ingestion::AccountUpdate {
                 pubkey: lending_market,

@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn build_candidates(
     pools: &[Pool],
     reserves: &HashMap<Pubkey, LoanReserve>,
+    wsol_reserve: Option<Pubkey>,
 ) -> Vec<Candidate> {
     let inventory_pools = pools
         .iter()
@@ -25,6 +26,7 @@ pub(super) fn build_candidates(
         .into_iter()
         .map(|loop_def| Candidate {
             flash_reserve: loop_def.flash_reserve,
+            wsol_reserve,
             loan_mint: loop_def.loan_mint,
             mid_mint: loop_def.mid_mint,
             pool_a: loop_def.pool_a,

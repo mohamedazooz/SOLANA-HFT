@@ -1,0 +1,22 @@
+[package]
+name = "dynamic-amm"
+version = "0.6.1"
+description = "Created with Anchor"
+edition = "2021"
+publish = false
+
+[features]
+default = ["cpi"]
+no-entrypoint = []
+cpi = ["no-entrypoint"]
+localnet = []
+staging = []
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "dynamic_amm"
+
+[dependencies]
+anchor-lang = { version = "0.28.0", features = ["event-cpi"] }
+anchor-spl = "0.28.0"
+solana-program = "1.16.0"

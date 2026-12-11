@@ -65,6 +65,7 @@ fn token_account_bytes(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
     data[0..32].copy_from_slice(&mint.to_bytes());
     data[32..64].copy_from_slice(&owner.to_bytes());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1; // SPL AccountState::Initialized
     data
 }
 
@@ -309,13 +310,14 @@ fn build_fixture_with_reserve(
     reserve.last_update.stale = 0;
     reserve.lending_market = lending_market;
     reserve.liquidity.mint_pubkey = loan_mint;
-    let vault_pdas = klend_interface::pda::ReservePdas::derive(&flash.program_id(), &reserve_key);
-    reserve.liquidity.supply_vault = vault_pdas.liquidity_supply_vault;
-    reserve.liquidity.fee_vault = vault_pdas.fee_vault;
-    reserve.collateral.mint_pubkey = vault_pdas.collateral_mint;
-    reserve.collateral.supply_vault = vault_pdas.collateral_supply_vault;
+    reserve.liquidity.supply_vault = Pubkey::new_unique();
+    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    reserve.collateral.mint_pubkey = Pubkey::new_unique();
+    reserve.collateral.supply_vault = Pubkey::new_unique();
     reserve.liquidity.total_available_amount = reserve_available;
     reserve.liquidity.token_program = spl_token::ID;
+    let market_authority =
+        klend_interface::pda::lending_market_authority(&flash.program_id(), &lending_market).0;
     reserve.config.status = 0;
     reserve.config.fees.flash_loan_fee_sf = match flash_loan_fee {
         None => u64::MAX,
@@ -367,11 +369,12 @@ fn build_fixture_with_reserve(
         snap(
             &reserve.liquidity.supply_vault,
             &spl_token::ID,
-            token_account_bytes(
-                &reserve.liquidity.supply_vault,
-                &loan_mint,
-                reserve_available,
-            ),
+            token_account_bytes(&market_authority, &loan_mint, reserve_available),
+        ),
+        snap(
+            &reserve.liquidity.fee_vault,
+            &spl_token::ID,
+            token_account_bytes(&market_authority, &loan_mint, 0),
         ),
         snap(&reserve_key, &flash.program_id(), reserve_data),
         snap(&lending_market, &flash.program_id(), vec![0u8; 8 + 256]),
@@ -533,6 +536,60 @@ fn kamino_fee_is_counted_once_in_net() {
     assert_eq!(fee.mint, f.loan_mint);
 }
 
+#[test]
+fn combined_flash_dex_token_and_lamport_costs_are_counted_once() {
+    let f = build_fixture(1u128 << 63, Some(Some(1u128 << 59)));
+    let dex = FeeBearingDex {
+        pool_a: f.pool_a,
+        pool_b: f.pool_b,
+        loan_mint: f.loan_mint,
+        mid_mint: f.mid_mint,
+    };
+    let costs = ExternalCosts {
+        network_fee_lamports: 5_000,
+        priority_fee_lamports: 5_000,
+        tip_lamports: 5_000,
+        raw_per_lamport: Some((3, 7)),
+    };
+
+    let plan = evaluate_loop(&loop_of(&f), &f.flash, &dex, &f.view, 1_000_000, &costs)
+        .expect("combined fee-bearing flash-loan plan");
+
+    // Quotes already return 1_800_000 raw units after DEX/creator/Token-2022
+    // charges. Kamino charges 500_000; lamport costs ceil(15_000 * 3 / 7)=6_429.
+    assert_eq!(plan.total_repayment, 1_500_000);
+    assert_eq!(plan.gross_profit_raw, 300_000);
+    assert_eq!(plan.cost_lamports, 15_000);
+    assert_eq!(plan.net_profit_raw, 293_571);
+
+    let entries = plan.fee_ledger.entries();
+    assert!(entries
+        .iter()
+        .any(|e| { e.component == FeeComponent::KaminoOriginationFee && e.raw == 500_000 }));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::NetworkFeeLamports)
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::PriorityFeeLamports)
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.component == FeeComponent::JitoTipLamports)
+            .count(),
+        1
+    );
+    // The DEX/Token-2022 ledger is diagnostic and is not subtracted twice.
+    assert_eq!(plan.net_profit_raw, 1_800_000 - 1_500_000 - 6_429);
+}
 #[test]
 fn lamport_costs_convert_conservatively_ceil() {
     let f = build_fixture(1u128 << 63, Some(None));

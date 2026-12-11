@@ -150,7 +150,7 @@ fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
         mint: mint_x,
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
-    let routes = build_candidates(&[dlmm_a, dlmm_b, clmm], &reserves);
+    let routes = build_candidates(&[dlmm_a, dlmm_b, clmm], &reserves, None);
 
     assert!(!routes.is_empty());
     assert_ne!(routes[0].pool_a_dex, routes[0].pool_b_dex);
@@ -174,7 +174,7 @@ fn builds_both_directions_for_cross_dex_pair() {
         mint: mint_y,
     };
     let reserves = HashMap::from([(mint_x, reserve_x), (mint_y, reserve_y)]);
-    let routes = build_candidates(&[dlmm.clone(), clmm.clone()], &reserves);
+    let routes = build_candidates(&[dlmm.clone(), clmm.clone()], &reserves, None);
 
     assert_eq!(routes.len(), 4);
     assert!(routes
@@ -201,7 +201,7 @@ fn ignores_duplicate_rows_for_the_same_pool() {
         mint: mint_x,
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
-    assert!(build_candidates(&[only.clone(), only], &reserves).is_empty());
+    assert!(build_candidates(&[only.clone(), only], &reserves, None).is_empty());
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn ignores_single_pool_pairs_and_same_pool_routes() {
         mint: mint_x,
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
-    assert!(build_candidates(&[only], &reserves).is_empty());
+    assert!(build_candidates(&[only], &reserves, None).is_empty());
 }
 
 #[test]
@@ -275,6 +275,7 @@ fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
 fn route_monitor_keys_exclude_the_clock_sysvar() {
     let candidate = Candidate {
         flash_reserve: Pubkey::new_unique(),
+        wsol_reserve: Some(Pubkey::new_unique()),
         loan_mint: Pubkey::new_unique(),
         mid_mint: Pubkey::new_unique(),
         pool_a: Pubkey::new_unique(),
@@ -282,8 +283,12 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
         pool_b: Pubkey::new_unique(),
         pool_b_dex: "Raydium-CLMM",
     };
+    let discovered_bin_array = Pubkey::new_unique();
     let evaluation = serde_json::json!({
+        "status": "quote_rejected",
+        "reason": "flash-loan quote failed after DLMM account discovery",
         "monitored_account_keys": [
+            discovered_bin_array.to_string(),
             Pubkey::new_unique().to_string(),
             CLOCK_SYSVAR_ID.to_string(),
             "not-a-pubkey"
@@ -291,12 +296,14 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
     });
     let monitored = route_monitor_keys(&candidate, &evaluation);
     assert!(!monitored.contains(&CLOCK_SYSVAR_ID));
+    assert!(monitored.contains(&candidate.wsol_reserve.unwrap()));
     assert!(monitored.contains(&candidate.pool_a));
     assert!(monitored.contains(&candidate.pool_b));
     assert!(monitored.contains(&candidate.flash_reserve));
     assert!(monitored.contains(&candidate.loan_mint));
     assert!(monitored.contains(&candidate.mid_mint));
-    assert_eq!(monitored.len(), 6);
+    assert!(monitored.contains(&discovered_bin_array));
+    assert_eq!(monitored.len(), 8);
 }
 
 #[test]

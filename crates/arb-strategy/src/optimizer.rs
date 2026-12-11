@@ -235,16 +235,20 @@ where
 
     let mut min_profitable_input: Option<u64> = None;
     let mut max_safe_input: u64 = 0;
+    // Preserve the first quote failure. Previously all protocol/adapter errors
+    // were collapsed into an opaque `infeasible` count, hiding systemic bugs.
+    let mut first_infeasible_reason: Option<(u64, String)> = None;
+    let mut infeasible_reason_counts: HashMap<String, usize> = HashMap::new();
 
-    let probe = |amount: u64,
-                 memo: &mut HashMap<u64, Option<ArbPlan>>,
-                 best_amount: &mut Option<u64>,
-                 best_score: &mut Option<(i128, i128)>,
-                 min_profitable_input: &mut Option<u64>,
-                 max_safe_input: &mut u64,
-                 infeasible: &mut usize,
-                 evaluated: &mut usize,
-                 budget: &mut usize|
+    let mut probe = |amount: u64,
+                     memo: &mut HashMap<u64, Option<ArbPlan>>,
+                     best_amount: &mut Option<u64>,
+                     best_score: &mut Option<(i128, i128)>,
+                     min_profitable_input: &mut Option<u64>,
+                     max_safe_input: &mut u64,
+                     infeasible: &mut usize,
+                     evaluated: &mut usize,
+                     budget: &mut usize|
      -> ArbResult<()> {
         if *budget == 0 {
             return Ok(());
@@ -268,7 +272,12 @@ where
                     *best_amount = Some(amount);
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                let reason = error.to_string();
+                if first_infeasible_reason.is_none() {
+                    first_infeasible_reason = Some((amount, reason.clone()));
+                }
+                *infeasible_reason_counts.entry(reason).or_default() += 1;
                 *infeasible += 1;
                 memo.insert(amount, None);
             }
@@ -332,8 +341,20 @@ where
 
     let skipped_by_budget = total_candidates.saturating_sub(evaluated + infeasible);
     let chosen = best_amount.ok_or_else(|| {
+        let first_failure = first_infeasible_reason
+            .as_ref()
+            .map(|(amount, reason)| format!("amount {amount}: {reason}"))
+            .unwrap_or_else(|| "no quote failure detail captured".into());
+        let mut reasons = infeasible_reason_counts.into_iter().collect::<Vec<_>>();
+        reasons.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let reason_summary = reasons
+            .into_iter()
+            .take(5)
+            .map(|(reason, count)| format!("{count}x {reason}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
         ArbError::Optimizer(format!(
-            "no feasible loan amount in [{}, {}]: evaluated {evaluated}, infeasible {infeasible}",
+            "no feasible loan amount in [{}, {}]: evaluated {evaluated}, infeasible {infeasible}; first failure: {first_failure}; failure histogram: {reason_summary}",
             bounds.min_loan_amount, bounds.max_loan_amount
         ))
     })?;

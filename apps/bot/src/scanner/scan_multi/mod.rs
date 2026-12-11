@@ -14,6 +14,7 @@ use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
 };
+use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::{
     derive_leg_direction,
     optimizer::{optimize_loan_amount, SizingBounds},
@@ -74,6 +75,7 @@ struct LoanReserve {
 #[derive(Debug, Clone)]
 struct Candidate {
     flash_reserve: Pubkey,
+    wsol_reserve: Option<Pubkey>,
     loan_mint: Pubkey,
     mid_mint: Pubkey,
     pool_a: Pubkey,
