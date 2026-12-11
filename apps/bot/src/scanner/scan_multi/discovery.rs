@@ -263,7 +263,7 @@ pub(super) fn fetch_token_account_amounts(
                 // Do not include the full RPC URL: providers may embed API keys in it.
                 let authority = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
                 let host = authority
-                    .split(|character| matches!(character, '/' | '?' | '#'))
+                    .split(['/', '?', '#'])
                     .next()
                     .filter(|host| !host.is_empty())
                     .unwrap_or("unparseable-provider-url");

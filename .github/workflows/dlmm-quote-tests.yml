@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Fetch dlmm-sdk via arb-meteora-dlmm pin
+      - name: Fetch dlmm-sdk via the workspace lockfile
         run: cargo fetch --locked
       - name: Run commons integration swap tests
         run: bash crates/arb-meteora-dlmm/tests/fixtures/scripts/run_commons_swap_integration.sh

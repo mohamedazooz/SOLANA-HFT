@@ -294,6 +294,13 @@ pub fn evaluate_multi_hop_route(
             route.hops.len()
         )));
     }
+    require_same_mint_identity(
+        dex,
+        view,
+        &route.loan_mint,
+        &route.hops[0].pool,
+        &route.hops[route.hops.len() - 1].pool,
+    )?;
 
     let mut seen_pools = HashSet::with_capacity(route.hops.len());
     for (idx, hop) in route.hops.iter().enumerate() {
@@ -329,6 +336,15 @@ pub fn evaluate_multi_hop_route(
         } else {
             None
         };
+        if idx > 0 {
+            require_same_mint_identity(
+                dex,
+                view,
+                &current_mint,
+                &route.hops[idx - 1].pool,
+                &hop.pool,
+            )?;
+        }
         let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
         if idx > 0 {
             require_same_mint_identity(

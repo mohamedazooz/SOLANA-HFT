@@ -1,6 +1,7 @@
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use solana_pubkey::Pubkey;
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     env, fs,
     str::FromStr,
@@ -81,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let mut changed_accounts = account_update_counts.into_iter().collect::<Vec<_>>();
-    changed_accounts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    changed_accounts.sort_unstable_by_key(|account| Reverse(account.1));
     println!(
         "PROBE watch_seconds={watch_seconds} subscribed_accounts={} slots={slots} first_slot={:?} last_slot={last_slot} account_updates={account_updates} changed_accounts={changed_accounts:?} disconnects={disconnects} reconnects={reconnects} healthy={}",
         accounts.len(), first_slot, feed.is_healthy()
