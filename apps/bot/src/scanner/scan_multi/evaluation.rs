@@ -163,7 +163,7 @@ fn evaluate_candidate_inner(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
-    let (costs, costs_complete, cost_valuation_source) = external_costs(
+    let cost_quote = external_costs(
         dex,
         flash,
         &view,
@@ -171,6 +171,7 @@ fn evaluate_candidate_inner(
         candidate.mid_mint,
         candidate.wsol_reserve,
     )?;
+    let costs = &cost_quote.costs;
     let sizing = optimize_loan_amount(
         &loop_def,
         flash,
@@ -181,21 +182,29 @@ fn evaluate_candidate_inner(
             max_loan_amount: reserve_available,
         },
         128,
-        &costs,
-    )?;
+        costs,
+    )
+    .map_err(|error| -> Box<dyn Error> {
+        format!(
+            "{error}; network_cost_valuation_source={}; costs_incomplete_reasons={:?}",
+            cost_quote.valuation_source,
+            cost_quote.incomplete_reasons()
+        )
+        .into()
+    })?;
     let plan = sizing.plan;
-    let mut status = classify_profit(plan.net_profit_raw, costs_complete);
-    let net_profit = if costs_complete {
+    let mut status = classify_profit(plan.net_profit_raw, cost_quote.costs_complete);
+    let net_profit = if cost_quote.costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
     } else {
         serde_json::Value::Null
     };
-    let simulation = if costs_complete && plan.net_profit_raw > 0 {
+    let simulation = if cost_quote.costs_complete && plan.net_profit_raw > 0 {
         match std::env::var("SCAN_SIMULATE").as_deref() {
             Ok("1") | Ok("true") | Ok("yes") => match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
                     ensure_simulation_prerequisites(urls, &payer, &plan, &view)?;
-                    match simulate_flash_plan(urls, &payer, flash, dex, &view, &plan, &costs) {
+                    match simulate_flash_plan(urls, &payer, flash, dex, &view, &plan, costs) {
                         Ok(result) => {
                             if result["status"].as_str() == Some("passed") {
                                 status = "positive_candidate_simulation_passed";
@@ -245,13 +254,20 @@ fn evaluate_candidate_inner(
         "gross_profit_raw": plan.gross_profit_raw.to_string(),
         "profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
         "net_profit_raw": net_profit,
-        "costs_complete": costs_complete,
-        "network_cost_valuation_source": cost_valuation_source,
+        "costs_complete": cost_quote.costs_complete,
+        "cost_inputs": {
+            "base_fee_lamports_configured": cost_quote.base_fee_configured,
+            "priority_fee_lamports_configured": cost_quote.priority_fee_configured,
+            "jito_tip_lamports_configured": cost_quote.tip_configured,
+            "lamport_conversion_complete": cost_quote.conversion_complete
+        },
+        "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
+        "network_cost_valuation_source": cost_quote.valuation_source,
         "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
-        "profit_semantics": if costs_complete {
+        "profit_semantics": if cost_quote.costs_complete {
             "after_dex_fees_flash_fee_base_priority_and_jito_costs; still requires transaction simulation"
         } else {
-            "after_dex_fees_flash_fee_and_only_configured_lamport_costs; incomplete and not net profit"
+            "after_dex_fees_flash_fee_and modeled lamport costs; incomplete and not verified net profit"
         },
         "network_fee_lamports": costs.network_fee_lamports,
         "priority_fee_lamports": costs.priority_fee_lamports,

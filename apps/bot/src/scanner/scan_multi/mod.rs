@@ -110,7 +110,7 @@ use env::{
     websocket_to_http,
 };
 use evaluation::{evaluate_candidate, log_route_event};
-use kamino::select_active_kamino_reserves;
+use kamino::{select_active_kamino_reserves, select_wsol_price_reserve};
 use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{ensure_simulation_prerequisites, simulate_flash_plan};
 use smoke::run_devnet_smoke;
