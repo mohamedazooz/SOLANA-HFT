@@ -14,13 +14,14 @@ use crate::{
 };
 use arb_errors::{ArbError, ArbResult, MathError};
 use arb_protocol_interface::{
-    DexAdapter, FlashLoanSource, FlashLoanTerms, PoolMechanism, ProtocolQuote,
+    DexAdapter, FlashLoanSource, FlashLoanTerms, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, FeeComponent, FeeLedger, QuoteProvenance, SnapshotView, SwapForY, UnixTimestampNs,
 };
 use solana_pubkey::Pubkey;
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
 /// Hard ceiling on cycle hops so graph DFS and transaction compilation remain
 /// bounded in hot paths.
@@ -479,6 +480,933 @@ pub fn evaluate_multi_hop_route(
     })
 }
 
+type BellmanStateKey = (
+    Pubkey,
+    u64,
+    usize,
+    Option<Pubkey>,
+    Vec<Pubkey>,
+    Vec<Pubkey>,
+    Vec<Pubkey>,
+);
+
+/// Bellman-search limits for one exact loan amount.
+/// Reaching either bound is reported as an incomplete search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BellmanSearchOptions {
+    pub max_hops: usize,
+    pub max_states: usize,
+    pub max_accounts: usize,
+}
+
+/// Result of the bounded Bellman search for one borrow amount.
+#[derive(Debug, Clone)]
+pub struct BellmanSearchReport {
+    pub plan: Option<MultiHopArbPlan>,
+    pub states_visited: usize,
+    pub quotes_attempted: usize,
+    pub quote_rejections: usize,
+    pub depth_rejections: usize,
+    pub memoized_hits: usize,
+    pub truncated: bool,
+}
+
+/// Bounded dynamic programming over the directed pool graph for a fixed loan
+/// amount. Each transition is the adapter's exact-in quote. Depth profiles are
+/// finite working-set caps only for DLMM, CLMM and concentrated DAMM ranges.
+/// CPMM reserve scales are never treated as hard maximum inputs.
+///
+/// Bellman recurrence:
+/// V(m,a,U,W,h) = max(terminal_net(a), max_e V(m_e,Q_e(a),U+e,W+m_e,h-1))
+/// where Q_e is the protocol-specific exact quote.
+#[allow(clippy::too_many_arguments)]
+pub fn bellman_best_cycle(
+    graph: &RouteGraph,
+    flash_reserve: Pubkey,
+    loan_mint: Pubkey,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+    options: BellmanSearchOptions,
+) -> ArbResult<BellmanSearchReport> {
+    if loan_amount == 0 {
+        return Err(ArbError::Optimizer(
+            "Bellman loan amount must be positive".into(),
+        ));
+    }
+    if options.max_states == 0 || options.max_accounts == 0 {
+        return Err(ArbError::Optimizer(
+            "Bellman max_states and max_accounts must be positive".into(),
+        ));
+    }
+    let max_hops = options.max_hops.clamp(2, MAX_ROUTE_HOPS);
+    let flash_terms = flash_source.flash_loan_terms(&flash_reserve, view, loan_amount)?;
+    if flash_terms.mint != loan_mint || flash_terms.principal != loan_amount {
+        return Err(ArbError::Routing(
+            "Bellman flash-loan terms do not match requested mint and principal".into(),
+        ));
+    }
+    let repayment = flash_terms.total_repayment()?;
+    let cost_lamports = costs.total_lamports()?;
+    let cost_in_loan =
+        convert_costs_conservative(cost_lamports, &loan_mint, costs.raw_per_lamport)?;
+    let cost_i128 = i128::try_from(cost_in_loan).map_err(|_| MathError::NotU64)?;
+
+    struct Search<'a> {
+        graph: &'a RouteGraph,
+        dex: &'a dyn DexAdapter,
+        view: &'a SnapshotView,
+        loan_mint: Pubkey,
+        max_hops: usize,
+        max_states: usize,
+        max_accounts: usize,
+        states_visited: usize,
+        quotes_attempted: usize,
+        quote_rejections: usize,
+        depth_rejections: usize,
+        truncated: bool,
+        depth_cache: HashMap<(Pubkey, bool), Option<PoolDepth>>,
+        seen_states: HashSet<BellmanStateKey>,
+        memoized_hits: usize,
+        best_net: Option<i128>,
+        best_route: Option<MultiHopRoute>,
+        best_tie: Option<(usize, usize)>,
+        flash_reserve: Pubkey,
+    }
+
+    impl Search<'_> {
+        #[allow(clippy::too_many_arguments)]
+        fn visit(
+            &mut self,
+            current_mint: Pubkey,
+            current_amount: u64,
+            path: &mut Vec<RouteHop>,
+            visited_pools: &mut HashSet<Pubkey>,
+            visited_mints: &mut HashSet<Pubkey>,
+            accounts: &mut HashSet<Pubkey>,
+            repayment: u64,
+            cost_i128: i128,
+        ) {
+            // Bellman state identity includes exact amount, remaining hops,
+            // last pool (mint-identity continuity), and the visited pool/mint
+            // and account closures that constrain all future actions.
+            let mut pool_state = visited_pools.iter().copied().collect::<Vec<_>>();
+            pool_state.sort_unstable();
+            let mut mint_state = visited_mints.iter().copied().collect::<Vec<_>>();
+            mint_state.sort_unstable();
+            let mut account_state = accounts.iter().copied().collect::<Vec<_>>();
+            account_state.sort_unstable();
+            let state_key = (
+                current_mint,
+                current_amount,
+                self.max_hops.saturating_sub(path.len()),
+                path.last().map(|hop| hop.pool),
+                pool_state,
+                mint_state,
+                account_state,
+            );
+            if !self.seen_states.insert(state_key) {
+                self.memoized_hits += 1;
+                return;
+            }
+            if self.states_visited >= self.max_states {
+                self.truncated = true;
+                return;
+            }
+            self.states_visited += 1;
+
+            let edges = self.graph.edges_from(&current_mint).to_vec();
+            for edge in edges {
+                if path.len() >= self.max_hops {
+                    break;
+                }
+                if self.states_visited >= self.max_states {
+                    self.truncated = true;
+                    break;
+                }
+                if visited_pools.contains(&edge.pool) {
+                    continue;
+                }
+
+                let verified = match derive_leg_direction(
+                    self.dex,
+                    &edge.pool,
+                    self.view,
+                    &current_mint,
+                    Some(&edge.output_mint),
+                ) {
+                    Ok(direction) if direction.swap_for_y == edge.swap_for_y => direction,
+                    _ => {
+                        self.quote_rejections += 1;
+                        continue;
+                    }
+                };
+
+                if let Some(previous) = path.last() {
+                    if require_same_mint_identity(
+                        self.dex,
+                        self.view,
+                        &current_mint,
+                        &previous.pool,
+                        &edge.pool,
+                    )
+                    .is_err()
+                    {
+                        self.quote_rejections += 1;
+                        continue;
+                    }
+                }
+
+                let depth_key = (edge.pool, edge.swap_for_y.0);
+                let depth = *self.depth_cache.entry(depth_key).or_insert_with(|| {
+                    self.dex
+                        .depth_profile(&edge.pool, self.view, edge.swap_for_y)
+                });
+
+                let finite_depth = matches!(
+                    edge.mechanism,
+                    PoolMechanism::SingleBinLadder
+                        | PoolMechanism::ConcentratedTick
+                        | PoolMechanism::ConcentratedRange
+                );
+                if finite_depth
+                    && depth.is_some_and(|profile| {
+                        profile.absorbable_input > 0
+                            && u128::from(current_amount) > profile.absorbable_input
+                    })
+                {
+                    self.depth_rejections += 1;
+                    continue;
+                }
+
+                self.quotes_attempted += 1;
+                let quote = match self.dex.quote_exact_in(
+                    &edge.pool,
+                    self.view,
+                    current_amount,
+                    verified.swap_for_y,
+                ) {
+                    Ok(quote) if quote.amount_out > 0 && quote.consumed_input == current_amount => {
+                        quote
+                    }
+                    _ => {
+                        self.quote_rejections += 1;
+                        continue;
+                    }
+                };
+
+                let mut added_accounts = Vec::new();
+                for key in &quote.required_accounts {
+                    if accounts.insert(*key) {
+                        added_accounts.push(*key);
+                    }
+                }
+                if accounts.len() > self.max_accounts {
+                    for key in added_accounts {
+                        accounts.remove(&key);
+                    }
+                    self.depth_rejections += 1;
+                    continue;
+                }
+
+                path.push(RouteHop {
+                    pool: edge.pool,
+                    direction: LegDirection {
+                        swap_for_y: verified.swap_for_y,
+                        input_mint: verified.input_mint,
+                        output_mint: verified.output_mint,
+                    },
+                });
+                visited_pools.insert(edge.pool);
+
+                if edge.output_mint == self.loan_mint {
+                    if path.len() >= 2
+                        && require_same_mint_identity(
+                            self.dex,
+                            self.view,
+                            &self.loan_mint,
+                            &path[0].pool,
+                            &edge.pool,
+                        )
+                        .is_ok()
+                    {
+                        let net = i128::from(quote.amount_out) - i128::from(repayment) - cost_i128;
+                        let tie = (path.len(), accounts.len());
+                        let is_better = self.best_net.is_none_or(|best| {
+                            net > best || (net == best && self.best_tie.is_none_or(|b| tie < b))
+                        });
+                        if is_better {
+                            self.best_net = Some(net);
+                            self.best_tie = Some(tie);
+                            self.best_route = Some(MultiHopRoute {
+                                flash_reserve: self.flash_reserve,
+                                loan_mint: self.loan_mint,
+                                hops: path.clone(),
+                            });
+                        }
+                    }
+                } else if path.len() < self.max_hops && !visited_mints.contains(&edge.output_mint) {
+                    visited_mints.insert(edge.output_mint);
+                    self.visit(
+                        edge.output_mint,
+                        quote.amount_out,
+                        path,
+                        visited_pools,
+                        visited_mints,
+                        accounts,
+                        repayment,
+                        cost_i128,
+                    );
+                    visited_mints.remove(&edge.output_mint);
+                }
+
+                path.pop();
+                visited_pools.remove(&edge.pool);
+                for key in added_accounts {
+                    accounts.remove(&key);
+                }
+            }
+        }
+    }
+
+    let mut accounts: HashSet<Pubkey> = flash_terms.required_accounts.iter().copied().collect();
+    if accounts.len() > options.max_accounts {
+        return Err(ArbError::Routing(format!(
+            "Bellman flash-loan account closure {} exceeds max_accounts {}",
+            accounts.len(),
+            options.max_accounts
+        )));
+    }
+    let mut search = Search {
+        graph,
+        dex,
+        view,
+        loan_mint,
+        max_hops,
+        max_states: options.max_states,
+        max_accounts: options.max_accounts,
+        states_visited: 0,
+        quotes_attempted: 0,
+        quote_rejections: 0,
+        depth_rejections: 0,
+        truncated: false,
+        depth_cache: HashMap::new(),
+        seen_states: HashSet::with_capacity(options.max_states),
+        memoized_hits: 0,
+        best_net: None,
+        best_route: None,
+        best_tie: None,
+        flash_reserve,
+    };
+    let mut path = Vec::with_capacity(max_hops);
+    let mut visited_pools = HashSet::with_capacity(max_hops);
+    let mut visited_mints = HashSet::with_capacity(max_hops);
+    visited_mints.insert(loan_mint);
+    search.visit(
+        loan_mint,
+        loan_amount,
+        &mut path,
+        &mut visited_pools,
+        &mut visited_mints,
+        &mut accounts,
+        repayment,
+        cost_i128,
+    );
+
+    let Some(route) = search.best_route else {
+        return Ok(BellmanSearchReport {
+            plan: None,
+            states_visited: search.states_visited,
+            quotes_attempted: search.quotes_attempted,
+            quote_rejections: search.quote_rejections,
+            depth_rejections: search.depth_rejections,
+            memoized_hits: search.memoized_hits,
+            truncated: search.truncated,
+        });
+    };
+    let plan = evaluate_multi_hop_route(&route, flash_source, dex, view, loan_amount, costs)?;
+    if Some(plan.net_profit_raw) != search.best_net {
+        return Err(ArbError::Optimizer(format!(
+            "Bellman objective parity mismatch: search={:?}, canonical={}",
+            search.best_net, plan.net_profit_raw
+        )));
+    }
+
+    Ok(BellmanSearchReport {
+        plan: Some(plan),
+        states_visited: search.states_visited,
+        quotes_attempted: search.quotes_attempted,
+        quote_rejections: search.quote_rejections,
+        depth_rejections: search.depth_rejections,
+        memoized_hits: search.memoized_hits,
+        truncated: search.truncated,
+    })
+}
+
+#[derive(Debug, Default)]
+struct DepthCandidateCollection {
+    /// One independent group per directed edge reached from the loan mint.
+    /// Grouping prevents DLMM's many bins from starving boundaries from other pools.
+    groups: Vec<Vec<u64>>,
+    boundaries_seen: usize,
+    boundaries_sampled: usize,
+    boundaries_mapped: usize,
+    mapping_rejections: usize,
+    path_states_visited: usize,
+    truncated: bool,
+}
+
+fn sample_evenly(values: &[u64], max_items: usize) -> Vec<u64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() <= max_items {
+        return sorted;
+    }
+    if max_items == 0 {
+        return Vec::new();
+    }
+    if max_items == 1 {
+        return vec![sorted[sorted.len() / 2]];
+    }
+    (0..max_items)
+        .map(|index| {
+            let source = index * (sorted.len() - 1) / (max_items - 1);
+            sorted[source]
+        })
+        .collect()
+}
+
+/// Exact output of a fixed prefix of a route for an initial loan amount.
+/// The cache is per prefix and snapshot, so multiple downstream bin/tick/range
+/// thresholds reuse the same intermediate exact quotes.
+fn cached_prefix_output(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+    prefix: &[PoolEdge],
+    amount_in: u64,
+    cache: &mut HashMap<u64, Option<u64>>,
+) -> Option<u64> {
+    if let Some(cached) = cache.get(&amount_in) {
+        return *cached;
+    }
+
+    let mut amount = amount_in;
+    let mut current_mint = loan_mint;
+    let mut previous_pool = None;
+    for edge in prefix {
+        if edge.input_mint != current_mint {
+            cache.insert(amount_in, None);
+            return None;
+        }
+        let direction = match derive_leg_direction(
+            dex,
+            &edge.pool,
+            view,
+            &current_mint,
+            Some(&edge.output_mint),
+        ) {
+            Ok(direction) if direction.swap_for_y == edge.swap_for_y => direction,
+            _ => {
+                cache.insert(amount_in, None);
+                return None;
+            }
+        };
+        if let Some(previous) = previous_pool {
+            if require_same_mint_identity(dex, view, &current_mint, &previous, &edge.pool).is_err()
+            {
+                cache.insert(amount_in, None);
+                return None;
+            }
+        }
+        let quote = match dex.quote_exact_in(&edge.pool, view, amount, direction.swap_for_y) {
+            Ok(quote) if quote.consumed_input == amount && quote.amount_out > 0 => quote,
+            _ => {
+                cache.insert(amount_in, None);
+                return None;
+            }
+        };
+        amount = quote.amount_out;
+        current_mint = edge.output_mint;
+        previous_pool = Some(edge.pool);
+    }
+    cache.insert(amount_in, Some(amount));
+    Some(amount)
+}
+
+/// Convert a downstream pool-input boundary back into the first pool's loan
+/// units using exact quotes through the prefix. The inverse is found by
+/// monotone integer bisection within the prefix's feasible input interval.
+/// Unquotable prefixes are rejected, never converted using marginal-rate math.
+fn map_depth_boundary_to_loan(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+    prefix: &[PoolEdge],
+    target_input: u128,
+    bounds: SizingBounds,
+    cache: &mut HashMap<u64, Option<u64>>,
+) -> Option<u64> {
+    let target = u64::try_from(target_input).ok()?;
+    if prefix.is_empty() {
+        return (target >= bounds.min_loan_amount && target <= bounds.max_loan_amount)
+            .then_some(target);
+    }
+
+    let probes = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, 24);
+    let seed = probes.into_iter().find(|amount| {
+        cached_prefix_output(dex, view, loan_mint, prefix, *amount, cache).is_some()
+    })?;
+    let seed_output = cached_prefix_output(dex, view, loan_mint, prefix, seed, cache)?;
+
+    let mut feasible_high = bounds.max_loan_amount;
+    if cached_prefix_output(dex, view, loan_mint, prefix, feasible_high, cache).is_none() {
+        // Exact quotes can reject inputs beyond the finite loaded range.
+        // Find the top of the contiguous feasible interval above the seed.
+        let mut low = seed;
+        let mut high = feasible_high;
+        while low.saturating_add(1) < high {
+            let mid = low + (high - low) / 2;
+            if cached_prefix_output(dex, view, loan_mint, prefix, mid, cache).is_some() {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        feasible_high = low;
+    }
+
+    let high_output = cached_prefix_output(dex, view, loan_mint, prefix, feasible_high, cache)?;
+    if high_output < target {
+        return None;
+    }
+    if seed_output >= target {
+        return Some(seed);
+    }
+
+    let mut low = seed;
+    let mut high = feasible_high;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match cached_prefix_output(dex, view, loan_mint, prefix, mid, cache) {
+            Some(output) if output >= target => high = mid,
+            Some(_) => low = mid.saturating_add(1),
+            None => high = mid.saturating_sub(1),
+        }
+    }
+    cached_prefix_output(dex, view, loan_mint, prefix, low, cache)
+        .filter(|output| *output >= target)
+        .map(|_| low)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_depth_candidates_recursive(
+    graph: &RouteGraph,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+    current_mint: Pubkey,
+    bounds: SizingBounds,
+    max_hops: usize,
+    max_path_states: usize,
+    prefix: &mut Vec<PoolEdge>,
+    visited_pools: &mut HashSet<Pubkey>,
+    visited_mints: &mut HashSet<Pubkey>,
+    collection: &mut DepthCandidateCollection,
+) {
+    let edges = graph.edges_from(&current_mint).to_vec();
+    for edge in edges {
+        if collection.path_states_visited >= max_path_states {
+            collection.truncated = true;
+            return;
+        }
+        if prefix.len() >= max_hops
+            || visited_pools.contains(&edge.pool)
+            || (edge.output_mint != loan_mint && visited_mints.contains(&edge.output_mint))
+            || edge.input_mint != current_mint
+        {
+            continue;
+        }
+        collection.path_states_visited += 1;
+
+        let mut targets = Vec::new();
+        if let Some(depth) = dex.depth_profile(&edge.pool, view, edge.swap_for_y) {
+            if depth.first_step_depth > 0 {
+                targets.push(u128::from(depth.first_step_depth));
+            }
+            // For CPMM this is a reserve-scale hint, not a hard cap. It is
+            // sampled as a candidate only; Bellman enforces caps by mechanism.
+            if depth.absorbable_input > 0 {
+                targets.push(depth.absorbable_input);
+            }
+        }
+        if let Some(boundaries) = dex.depth_boundaries(&edge.pool, view, edge.swap_for_y) {
+            targets.extend(
+                boundaries
+                    .into_iter()
+                    .map(|boundary| boundary.cumulative_input),
+            );
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        collection.boundaries_seen += targets.len();
+        let convertible_targets = targets
+            .into_iter()
+            .filter_map(|target| u64::try_from(target).ok())
+            .collect::<Vec<_>>();
+        let sampled_targets = sample_evenly(&convertible_targets, 16);
+        collection.boundaries_sampled += sampled_targets.len();
+        collection.mapping_rejections += convertible_targets
+            .len()
+            .saturating_sub(sampled_targets.len());
+
+        let mut prefix_cache = HashMap::new();
+        let mut mapped = Vec::with_capacity(sampled_targets.len());
+        for target in sampled_targets {
+            match map_depth_boundary_to_loan(
+                dex,
+                view,
+                loan_mint,
+                prefix,
+                u128::from(target),
+                bounds,
+                &mut prefix_cache,
+            ) {
+                Some(amount) => mapped.push(amount),
+                None => collection.mapping_rejections += 1,
+            }
+        }
+        mapped.sort_unstable();
+        mapped.dedup();
+        collection.boundaries_mapped += mapped.len();
+        if !mapped.is_empty() {
+            // Keep every directed edge represented before the outer amount
+            // budget is applied; threshold inversion is capped per edge above.
+            collection.groups.push(mapped);
+        }
+
+        if prefix.len() + 1 < max_hops && edge.output_mint != loan_mint {
+            prefix.push(edge.clone());
+            visited_pools.insert(edge.pool);
+            visited_mints.insert(edge.output_mint);
+            collect_depth_candidates_recursive(
+                graph,
+                dex,
+                view,
+                loan_mint,
+                edge.output_mint,
+                bounds,
+                max_hops,
+                max_path_states,
+                prefix,
+                visited_pools,
+                visited_mints,
+                collection,
+            );
+            visited_mints.remove(&edge.output_mint);
+            visited_pools.remove(&edge.pool);
+            prefix.pop();
+        }
+    }
+}
+
+fn collect_depth_candidates(
+    graph: &RouteGraph,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+    bounds: SizingBounds,
+    max_hops: usize,
+    max_path_states: usize,
+) -> DepthCandidateCollection {
+    let mut collection = DepthCandidateCollection::default();
+    let mut prefix = Vec::with_capacity(max_hops);
+    let mut visited_pools = HashSet::with_capacity(max_hops);
+    let mut visited_mints = HashSet::with_capacity(max_hops);
+    visited_mints.insert(loan_mint);
+    collect_depth_candidates_recursive(
+        graph,
+        dex,
+        view,
+        loan_mint,
+        loan_mint,
+        bounds,
+        max_hops,
+        max_path_states.max(1),
+        &mut prefix,
+        &mut visited_pools,
+        &mut visited_mints,
+        &mut collection,
+    );
+    collection
+}
+
+fn select_stratified_boundary_centers(groups: &[Vec<u64>], max_centers: usize) -> Vec<u64> {
+    if groups.is_empty() || max_centers == 0 {
+        return Vec::new();
+    }
+
+    // Round-robin across path/edge groups so a dense DLMM boundary set cannot
+    // consume every slot before a smaller CLMM tick or DAMM range group appears.
+    let mut cursors = vec![0usize; groups.len()];
+    let mut selected = Vec::with_capacity(max_centers);
+    let mut selected_set = HashSet::with_capacity(max_centers);
+    loop {
+        let mut progressed = false;
+        for (group_index, group) in groups.iter().enumerate() {
+            while cursors[group_index] < group.len() {
+                let candidate = group[cursors[group_index]];
+                cursors[group_index] += 1;
+                progressed = true;
+                if selected_set.insert(candidate) {
+                    selected.push(candidate);
+                    break;
+                }
+            }
+            if selected.len() >= max_centers {
+                break;
+            }
+        }
+        if selected.len() >= max_centers || !progressed {
+            break;
+        }
+    }
+    selected.sort_unstable();
+    selected
+}
+
+/// Depth-aware Bellman sizing result over the generated exact-quote candidate set.
+/// It is not a global integer optimum unless every candidate and graph state complete.
+#[derive(Debug, Clone)]
+pub struct BellmanSizingReport {
+    pub plan: MultiHopArbPlan,
+    pub min_profitable_input: Option<u64>,
+    pub max_safe_input: u64,
+    pub candidates_evaluated: usize,
+    pub total_candidate_inputs: usize,
+    pub skipped_by_budget: usize,
+    pub states_visited: usize,
+    pub quotes_attempted: usize,
+    pub quote_rejections: usize,
+    pub depth_rejections: usize,
+    pub memoized_hits: usize,
+    pub truncated_searches: usize,
+    pub depth_boundary_candidates: usize,
+    pub depth_boundaries_seen: usize,
+    pub depth_boundaries_sampled: usize,
+    pub depth_boundaries_mapped: usize,
+    pub depth_boundary_mapping_rejections: usize,
+    pub depth_path_states_visited: usize,
+    pub depth_search_truncated: bool,
+    pub depth_boundary_inputs: Vec<u64>,
+    pub infeasible_inputs: usize,
+    pub elapsed_ns: u64,
+}
+
+impl BellmanSizingReport {
+    pub fn candidate_set_fully_evaluated(&self) -> bool {
+        self.skipped_by_budget == 0 && self.truncated_searches == 0 && !self.depth_search_truncated
+    }
+
+    pub fn profitable_loan_amount(&self) -> Option<u64> {
+        (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
+    }
+}
+
+/// Outer Bellman sizing loop:
+/// A* = argmax_A V_0(loan_mint, A, empty_path).
+/// Amount candidates combine a bounded grid with per-pool first-step depth and
+/// protocol-exposed bin/tick/range boundaries.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_bellman_loan_amount(
+    graph: &RouteGraph,
+    flash_reserve: Pubkey,
+    loan_mint: Pubkey,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_hops: usize,
+    max_candidates: usize,
+    max_states_per_candidate: usize,
+    max_accounts: usize,
+    costs: &ExternalCosts,
+) -> ArbResult<BellmanSizingReport> {
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid Bellman sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let started = Instant::now();
+    let budget = if max_candidates == 0 {
+        128
+    } else {
+        max_candidates.clamp(2, 512)
+    };
+    let base_grid = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, budget);
+    let depth_candidates = collect_depth_candidates(
+        graph,
+        dex,
+        view,
+        loan_mint,
+        bounds,
+        max_hops,
+        max_states_per_candidate,
+    );
+
+    // Build the complete bounded candidate union first for transparent
+    // accounting. Then reserve a fixed portion of the evaluation budget for
+    // depth boundaries, selected round-robin by directed edge/path, and retain
+    // their immediate integer neighbours to preserve rounding transitions.
+    let mut all_candidates = base_grid.clone();
+    for group in &depth_candidates.groups {
+        for center in group {
+            for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
+                if amount >= bounds.min_loan_amount && amount <= bounds.max_loan_amount {
+                    all_candidates.push(amount);
+                }
+            }
+        }
+    }
+    all_candidates.sort_unstable();
+    all_candidates.dedup();
+    let total_candidate_inputs = all_candidates.len();
+
+    let boundary_center_budget = if budget >= 6 { budget / 6 } else { 0 };
+    let selected_boundary_centers =
+        select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
+    let mut selected_boundary_inputs = HashSet::new();
+    for center in &selected_boundary_centers {
+        for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
+            if amount >= bounds.min_loan_amount && amount <= bounds.max_loan_amount {
+                selected_boundary_inputs.insert(amount);
+            }
+        }
+    }
+
+    let base_budget = budget.saturating_sub(selected_boundary_inputs.len());
+    let selected_base = sample_evenly(&base_grid, base_budget);
+    let mut candidates = selected_base
+        .into_iter()
+        .chain(selected_boundary_inputs.iter().copied())
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.len() < budget {
+        let mut selected_set = candidates.iter().copied().collect::<HashSet<_>>();
+        for amount in &base_grid {
+            if candidates.len() >= budget {
+                break;
+            }
+            if selected_set.insert(*amount) {
+                candidates.push(*amount);
+            }
+        }
+        candidates.sort_unstable();
+    }
+    let skipped_by_budget = total_candidate_inputs.saturating_sub(candidates.len());
+    let depth_boundary_inputs = selected_boundary_centers;
+    let mut best: Option<MultiHopArbPlan> = None;
+    let mut min_profitable_input: Option<u64> = None;
+    let mut max_safe_input = 0u64;
+    let mut candidates_evaluated = 0usize;
+    let mut states_visited = 0usize;
+    let mut quotes_attempted = 0usize;
+    let mut quote_rejections = 0usize;
+    let mut depth_rejections = 0usize;
+    let mut memoized_hits = 0usize;
+    let mut truncated_searches = 0usize;
+    let mut infeasible_inputs = 0usize;
+
+    for amount in candidates {
+        match bellman_best_cycle(
+            graph,
+            flash_reserve,
+            loan_mint,
+            flash_source,
+            dex,
+            view,
+            amount,
+            costs,
+            BellmanSearchOptions {
+                max_hops,
+                max_states: max_states_per_candidate,
+                max_accounts,
+            },
+        ) {
+            Ok(report) => {
+                candidates_evaluated += 1;
+                states_visited += report.states_visited;
+                quotes_attempted += report.quotes_attempted;
+                quote_rejections += report.quote_rejections;
+                depth_rejections += report.depth_rejections;
+                memoized_hits += report.memoized_hits;
+                truncated_searches += usize::from(report.truncated);
+
+                if let Some(plan) = report.plan {
+                    max_safe_input = max_safe_input.max(amount);
+                    if plan.net_profit_raw > 0 {
+                        min_profitable_input = Some(
+                            min_profitable_input.map_or(amount, |current| current.min(amount)),
+                        );
+                    }
+                    let is_better = best.as_ref().is_none_or(|current| {
+                        plan.net_profit_raw > current.net_profit_raw
+                            || (plan.net_profit_raw == current.net_profit_raw
+                                && plan.ranking_score().hop_count
+                                    < current.ranking_score().hop_count)
+                    });
+                    if is_better {
+                        best = Some(plan);
+                    }
+                } else {
+                    infeasible_inputs += 1;
+                }
+            }
+            Err(_) => {
+                candidates_evaluated += 1;
+                infeasible_inputs += 1;
+            }
+        }
+    }
+
+    let plan = best.ok_or_else(|| {
+        ArbError::Optimizer(format!(
+            "Bellman sizing found no feasible cycle across {} evaluated inputs",
+            candidates_evaluated
+        ))
+    })?;
+
+    Ok(BellmanSizingReport {
+        plan,
+        min_profitable_input,
+        max_safe_input,
+        candidates_evaluated,
+        total_candidate_inputs,
+        skipped_by_budget,
+        states_visited,
+        quotes_attempted,
+        quote_rejections,
+        depth_rejections,
+        memoized_hits,
+        truncated_searches,
+        depth_boundary_candidates: depth_candidates.boundaries_mapped,
+        depth_boundaries_seen: depth_candidates.boundaries_seen,
+        depth_boundaries_sampled: depth_candidates.boundaries_sampled,
+        depth_boundaries_mapped: depth_candidates.boundaries_mapped,
+        depth_boundary_mapping_rejections: depth_candidates.mapping_rejections,
+        depth_path_states_visited: depth_candidates.path_states_visited,
+        depth_search_truncated: depth_candidates.truncated,
+        depth_boundary_inputs,
+        infeasible_inputs,
+        elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    })
+}
+
 /// Composite deterministic ranking key for comparing multi-hop plans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteRankingScore {
@@ -680,6 +1608,7 @@ mod tests {
     struct GraphMockDex {
         program: Pubkey,
         pools: HashMap<Pubkey, (Pubkey, Pubkey, u128, u128)>,
+        boundaries: HashMap<(Pubkey, bool), Vec<arb_protocol_interface::DepthBoundary>>,
     }
 
     impl DexAdapter for GraphMockDex {
@@ -700,6 +1629,14 @@ mod tests {
                 token_program: Pubkey::default(),
                 decimals: 9,
             })
+        }
+        fn depth_boundaries(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            swap_for_y: SwapForY,
+        ) -> Option<Vec<arb_protocol_interface::DepthBoundary>> {
+            self.boundaries.get(&(*pool, swap_for_y.0)).cloned()
         }
         fn depth_profile(
             &self,
@@ -980,7 +1917,11 @@ mod tests {
         pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
         pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
-        let dex = GraphMockDex { program, pools };
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries: HashMap::new(),
+        };
         let flash = ZeroFlash {
             program,
             mint: mint_a,
@@ -997,6 +1938,32 @@ mod tests {
             .iter()
             .find(|r| r.hops[0].pool == p_ab)
             .expect("forward A->B->C->A route");
+
+        let bellman = bellman_best_cycle(
+            &graph,
+            reserve,
+            mint_a,
+            &flash,
+            &dex,
+            &view,
+            100_000,
+            &ExternalCosts {
+                network_fee_lamports: 5_000,
+                priority_fee_lamports: 0,
+                tip_lamports: 0,
+                raw_per_lamport: Some((1, 1)),
+            },
+            BellmanSearchOptions {
+                max_hops: 3,
+                max_states: 64,
+                max_accounts: 16,
+            },
+        )
+        .unwrap();
+        let bellman_plan = bellman.plan.unwrap();
+        assert_eq!(bellman_plan.route.hops.len(), 3);
+        assert_eq!(bellman_plan.net_profit_raw, 15_999);
+        assert!(!bellman.truncated);
 
         let costs = ExternalCosts {
             network_fee_lamports: 5_000,
@@ -1036,6 +2003,272 @@ mod tests {
     }
 
     #[test]
+    fn depth_boundary_sampler_represents_each_path_group_before_oversampling_dense_groups() {
+        let groups = vec![
+            vec![10, 20, 30, 40, 50, 60],
+            vec![1_000],
+            vec![2_000, 3_000],
+        ];
+        let selected = select_stratified_boundary_centers(&groups, 3);
+        assert_eq!(selected, vec![10, 1_000, 2_000]);
+    }
+
+    #[test]
+    fn downstream_depth_boundary_is_inverted_through_exact_prefix_quotes() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let first_pool = Pubkey::new_unique();
+        let closing_pool = Pubkey::new_unique();
+
+        let pools = HashMap::from([
+            (first_pool, (mint_a, mint_b, 20_000, 5_000)),
+            (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
+        ]);
+        let boundaries = HashMap::from([(
+            (closing_pool, false),
+            vec![arb_protocol_interface::DepthBoundary {
+                cumulative_input: 500,
+                segment_input: 500,
+                segment_output: 300,
+                marginal_rate: (6, 10),
+            }],
+        )]);
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries,
+        };
+        let view = view_for(&[first_pool, closing_pool], program);
+        let prefix = vec![PoolEdge {
+            pool: first_pool,
+            input_mint: mint_a,
+            output_mint: mint_b,
+            swap_for_y: SwapForY::X_TO_Y,
+            mechanism: PoolMechanism::SingleBinLadder,
+            marginal_rate: Some((2, 1)),
+        }];
+        let mut cache = HashMap::new();
+
+        let mapped = map_depth_boundary_to_loan(
+            &dex,
+            &view,
+            mint_a,
+            &prefix,
+            500,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+            &mut cache,
+        );
+
+        assert_eq!(mapped, Some(250));
+        assert_eq!(
+            cached_prefix_output(&dex, &view, mint_a, &prefix, 249, &mut cache),
+            Some(498)
+        );
+        assert_eq!(
+            cached_prefix_output(&dex, &view, mint_a, &prefix, 250, &mut cache),
+            Some(500)
+        );
+        assert_eq!(
+            cached_prefix_output(&dex, &view, mint_a, &prefix, 251, &mut cache),
+            Some(502)
+        );
+
+        let mut graph = RouteGraph::new();
+        graph.add_bidirectional_pool(
+            first_pool,
+            mint_a,
+            mint_b,
+            PoolMechanism::SingleBinLadder,
+            Some((20_000, 5_000)),
+            Some((5_000, 20_000)),
+        );
+        graph.add_bidirectional_pool(
+            closing_pool,
+            mint_a,
+            mint_b,
+            PoolMechanism::SingleBinLadder,
+            Some((5_000, 6_000)),
+            Some((6_000, 5_000)),
+        );
+        let collected = collect_depth_candidates(
+            &graph,
+            &dex,
+            &view,
+            mint_a,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+            2,
+            128,
+        );
+        assert!(collected.boundaries_seen >= 1);
+        assert!(collected.boundaries_mapped >= 1);
+        assert!(collected
+            .groups
+            .iter()
+            .flatten()
+            .any(|amount| *amount == 250));
+
+        let reserve = Pubkey::new_unique();
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let costs = ExternalCosts {
+            network_fee_lamports: 10,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+        let sizing = optimize_bellman_loan_amount(
+            &graph,
+            reserve,
+            mint_a,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+            2,
+            16,
+            64,
+            16,
+            &costs,
+        )
+        .unwrap();
+        assert!(sizing.depth_boundary_inputs.contains(&250));
+        assert!(sizing.depth_boundaries_mapped >= 1);
+        assert!(!sizing.depth_search_truncated);
+        assert!(sizing.candidates_evaluated <= 16);
+    }
+
+    #[test]
+    fn bellman_search_selects_the_best_exact_pool_path_and_sizes_by_depth_candidates() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let p_ab_fast = Pubkey::new_unique();
+        let p_ab_slow = Pubkey::new_unique();
+
+        let mut pools = HashMap::new();
+        // A->B on fast pool: 1.10x. B->A on slow pool: 1.05x.
+        // The opposite order returns only 0.90x * 0.90x.
+        pools.insert(p_ab_fast, (mint_a, mint_b, 11_000, 9_000));
+        pools.insert(p_ab_slow, (mint_a, mint_b, 9_000, 10_500));
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[p_ab_fast, p_ab_slow], program);
+
+        let mut graph = RouteGraph::new();
+        graph.add_bidirectional_pool(
+            p_ab_fast,
+            mint_a,
+            mint_b,
+            PoolMechanism::SingleBinLadder,
+            Some((11_000, 10_000)),
+            Some((9_000, 10_000)),
+        );
+        graph.add_bidirectional_pool(
+            p_ab_slow,
+            mint_a,
+            mint_b,
+            PoolMechanism::SingleBinLadder,
+            Some((9_000, 10_000)),
+            Some((10_500, 10_000)),
+        );
+
+        let costs = ExternalCosts {
+            network_fee_lamports: 10,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+        let report = bellman_best_cycle(
+            &graph,
+            reserve,
+            mint_a,
+            &flash,
+            &dex,
+            &view,
+            1_000,
+            &costs,
+            BellmanSearchOptions {
+                max_hops: 3,
+                max_states: 64,
+                max_accounts: 16,
+            },
+        )
+        .unwrap();
+
+        let plan = report.plan.unwrap();
+        assert_eq!(plan.route.hops.len(), 2);
+        assert_eq!(plan.route.hops[0].pool, p_ab_fast);
+        assert_eq!(plan.route.hops[1].pool, p_ab_slow);
+        assert_eq!(plan.legs[0].amount_out, 1_100);
+        assert_eq!(plan.legs[1].amount_out, 1_155);
+        assert_eq!(plan.net_profit_raw, 144);
+        assert!(!report.truncated);
+
+        let bounded = bellman_best_cycle(
+            &graph,
+            reserve,
+            mint_a,
+            &flash,
+            &dex,
+            &view,
+            1_000,
+            &costs,
+            BellmanSearchOptions {
+                max_hops: 3,
+                max_states: 1,
+                max_accounts: 16,
+            },
+        )
+        .unwrap();
+        assert!(bounded.plan.is_none());
+        assert!(bounded.truncated);
+        assert_eq!(bounded.states_visited, 1);
+
+        let sized = optimize_bellman_loan_amount(
+            &graph,
+            reserve,
+            mint_a,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+            3,
+            32,
+            64,
+            16,
+            &costs,
+        )
+        .unwrap();
+        assert_eq!(sized.plan.loan_amount, 1_000);
+        assert!(sized.plan.net_profit_raw > 0);
+        assert!(sized.candidate_set_fully_evaluated());
+        assert_eq!(sized.infeasible_inputs, 0);
+    }
+
+    #[test]
     fn multi_hop_rejects_repeated_pool() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
@@ -1044,7 +2277,11 @@ mod tests {
         let pool = Pubkey::new_unique();
         let mut pools = HashMap::new();
         pools.insert(pool, (mint_a, mint_b, 10_000, 10_000));
-        let dex = GraphMockDex { program, pools };
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries: HashMap::new(),
+        };
         let flash = ZeroFlash {
             program,
             mint: mint_a,

@@ -26,8 +26,8 @@ pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput}
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
+    PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -596,6 +596,36 @@ impl DexAdapter for DammV2Adapter {
         }
         let state = self.decode_pool_snapshot(view.get(pool)?).ok()?;
         Some(self.depth_from_state(&state, swap_for_y))
+    }
+
+    fn depth_boundaries(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<Vec<DepthBoundary>> {
+        // A concentrated DAMM pool has one finite sqrt-price range. CP mode
+        // is a continuous asymptotic curve and deliberately exposes no hard
+        // reserve boundary.
+        if self.mechanism(pool, view) != PoolMechanism::ConcentratedRange {
+            return None;
+        }
+        let depth = self.depth_profile(pool, view, swap_for_y)?;
+        let input = u64::try_from(depth.absorbable_input).ok()?;
+        let (rate_num, rate_den) = depth.rate()?;
+        if input == 0 {
+            return None;
+        }
+        let quote = self.quote_exact_in(pool, view, input, swap_for_y).ok()?;
+        if quote.consumed_input != input || quote.amount_out == 0 {
+            return None;
+        }
+        Some(vec![DepthBoundary {
+            cumulative_input: u128::from(input),
+            segment_input: u128::from(input),
+            segment_output: u128::from(quote.amount_out),
+            marginal_rate: (rate_num, rate_den),
+        }])
     }
 
     fn build_swap_instruction(
