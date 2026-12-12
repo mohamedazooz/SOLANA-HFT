@@ -121,7 +121,7 @@ The VPS template is shadow-only: `APP_MODE=shadow`, `SIGNER_BACKEND=disabled`,
 - No stale-state fallback, guessed account metas, hard-coded dynamic fees, or silent Token-2022 assumptions.
 - Every quote carries slot/provenance, traversed bins, required accounts and fee breakdown.
 - Simulate the final compiled transaction; a quote simulation is not a guarantee of landing.
-- Live submit is the code default. Signing still requires `SIGNER_BACKEND` other than `disabled`. Shadow and read-only modes do not submit.
+- Live submit is off by default: `AppMode::Shadow` with `enable_live_submit=false` and a disabled signer. Submission requires Production/canary mode, `ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and `I_UNDERSTAND_LIVE_TRADING=1`. Shadow and read-only modes do not submit.
 
 ## Important protocol caveat
 Meteora's public developer documentation describes the DLMM account model and SDK integrations, but the on-chain program source is not publicly open-sourced in the developer guide. Pin and verify the deployed program ID, IDL and SDK commit. Do not assume off-chain Rust helpers are suitable for on-chain CPI.
