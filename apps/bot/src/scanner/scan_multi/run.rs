@@ -56,10 +56,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &[
                     "WS_FALLBACK_URLS",
                     "SOLANA_WS_PRIMARY",
-                    "SOLANA_WS_URL",
                     "HELIUS_WS_URL",
+                    "HELIUS_WSS_URL",
                     "HELIUS_WS_URL_1",
                     "HELIUS_WS_URL_2",
+                    "SOLAMI_WS_URL",
+                    "SOLANA_WS_URL",
+                    "SOLANA_WS_1_URL",
+                    "SOLANA_WS_2_URL",
+                    "SOLANA_MAINNET_PUBLIC_WS",
+                    "SOLANA_PUBLICNODE_WS",
                     "ALCHEMY_WS_URL",
                 ],
             )?,
@@ -826,9 +832,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     println!("Multi-DEX scan report: {}", report_path.display());
     println!(
-        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 refresh latency={}us; head_slot={ws_head_slot}",
+        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 dirty-to-refresh={}us; p95 quote duration={}us; head_slot={ws_head_slot}",
         candidates.len(),
-        latency_percentile_us(&reevaluation_latency_samples_us, 95).unwrap_or_default()
+        latency_percentile_us(&reevaluation_latency_samples_us, 95).unwrap_or_default(),
+        latency_percentile_us(&reevaluation_duration_samples_us, 95).unwrap_or_default()
     );
     for (index, candidate) in candidates.iter().take(20).enumerate() {
         println!(
