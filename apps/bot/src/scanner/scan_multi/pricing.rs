@@ -21,6 +21,36 @@ pub(super) fn swap_for_input(
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ExternalCostQuote {
+    pub costs: ExternalCosts,
+    pub costs_complete: bool,
+    pub valuation_source: &'static str,
+    pub base_fee_configured: bool,
+    pub priority_fee_configured: bool,
+    pub tip_configured: bool,
+    pub conversion_complete: bool,
+}
+
+impl ExternalCostQuote {
+    pub fn incomplete_reasons(&self) -> Vec<&'static str> {
+        let mut reasons = Vec::new();
+        if !self.base_fee_configured {
+            reasons.push("base_fee_uses_code_default_not_explicit_config");
+        }
+        if !self.priority_fee_configured {
+            reasons.push("priority_fee_not_explicitly_configured");
+        }
+        if !self.tip_configured {
+            reasons.push("jito_tip_not_explicitly_configured");
+        }
+        if !self.conversion_complete {
+            reasons.push("lamport_to_loan_mint_valuation_unavailable");
+        }
+        reasons
+    }
+}
+
 pub(super) fn external_costs(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
@@ -28,12 +58,12 @@ pub(super) fn external_costs(
     loop_def: &ArbLoop,
     mid_mint: Pubkey,
     wsol_reserve: Option<Pubkey>,
-) -> Result<(ExternalCosts, bool, &'static str), Box<dyn Error>> {
-    let (base_fee_lamports, base_configured) = configured_lamports(
+) -> Result<ExternalCostQuote, Box<dyn Error>> {
+    let (base_fee_lamports, base_fee_configured) = configured_lamports(
         "SCAN_BASE_FEE_LAMPORTS",
         arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
     )?;
-    let (priority_fee_lamports, priority_configured) =
+    let (priority_fee_lamports, priority_fee_configured) =
         configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     let (tip_lamports, tip_configured) = configured_lamports("SCAN_JITO_TIP_LAMPORTS", 0)?;
 
@@ -49,21 +79,24 @@ pub(super) fn external_costs(
     } else if let Some(ratio) = identity_or_configured {
         (Some(ratio), "configured-env")
     } else if let Some(wsol_reserve) = wsol_reserve {
-        // Prefer the existing Kamino reserve-price oracle. Both reserve
-        // snapshots are part of this exact quote slot; stale/invalid prices
-        // leave valuation unavailable rather than silently using a DEX spot.
-        let ratio = kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve)?;
-        match ratio {
-            Some(ratio) => (Some(ratio), "kamino-reserve"),
-            None => (None, "kamino-reserve-unavailable"),
-        }
+        // Both oracle reserves must be present in this coherent quote view.
+        // Preserve the precise failure rather than flattening it into None.
+        (
+            Some(kamino_snapshot_ratio(
+                flash,
+                view,
+                wsol_reserve,
+                loop_def.flash_reserve,
+            )?),
+            "kamino-reserve",
+        )
     } else if mid_mint == WSOL_MINT {
         match infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
             Some(ratio) => (Some(ratio), "route-wsol-bridge"),
             None => (None, "route-wsol-bridge-unavailable"),
         }
     } else {
-        (None, "unavailable")
+        (None, "wsol-price-reserve-unavailable")
     };
 
     let costs = ExternalCosts {
@@ -74,8 +107,16 @@ pub(super) fn external_costs(
     };
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
     let costs_complete =
-        base_configured && priority_configured && tip_configured && conversion_complete;
-    Ok((costs, costs_complete, valuation_source))
+        base_fee_configured && priority_fee_configured && tip_configured && conversion_complete;
+    Ok(ExternalCostQuote {
+        costs,
+        costs_complete,
+        valuation_source,
+        base_fee_configured,
+        priority_fee_configured,
+        tip_configured,
+        conversion_complete,
+    })
 }
 
 fn kamino_snapshot_ratio(
@@ -83,27 +124,38 @@ fn kamino_snapshot_ratio(
     view: &SnapshotView,
     wsol_reserve: Pubkey,
     loan_reserve: Pubkey,
-) -> Result<Option<(u64, u64)>, Box<dyn Error>> {
-    let Some(wsol_snapshot) = view.get(&wsol_reserve) else {
-        return Ok(None);
-    };
-    let Some(loan_snapshot) = view.get(&loan_reserve) else {
-        return Ok(None);
-    };
-    let Ok(wsol_state) = flash.decode_reserve(wsol_snapshot) else {
-        return Ok(None);
-    };
-    let Ok(loan_state) = flash.decode_reserve(loan_snapshot) else {
-        return Ok(None);
-    };
+) -> Result<(u64, u64), Box<dyn Error>> {
+    let wsol_snapshot = view
+        .get(&wsol_reserve)
+        .ok_or_else(|| format!("missing WSOL price-reserve snapshot {wsol_reserve}"))?;
+    let loan_snapshot = view
+        .get(&loan_reserve)
+        .ok_or_else(|| format!("missing loan-mint price-reserve snapshot {loan_reserve}"))?;
+    let wsol_state = flash
+        .decode_reserve(wsol_snapshot)
+        .map_err(|error| format!("cannot decode WSOL price reserve {wsol_reserve}: {error}"))?;
+    let loan_state = flash.decode_reserve(loan_snapshot).map_err(|error| {
+        format!("cannot decode loan-mint price reserve {loan_reserve}: {error}")
+    })?;
     let (max_price_age_ms, _) = configured_lamports("MAX_PRICE_AGE_MS", 5_000)?;
-    let Some(max_price_age_secs) = max_price_age_seconds(max_price_age_ms) else {
-        // The reserve timestamp has second precision. A zero/sub-second
-        // bound cannot be enforced safely, so do not accept the oracle price.
-        return Ok(None);
-    };
+    let max_price_age_secs = max_price_age_seconds(max_price_age_ms).ok_or_else(|| {
+        format!(
+            "MAX_PRICE_AGE_MS={max_price_age_ms} is below 1000ms; Kamino timestamps have second precision"
+        )
+    })?;
     let now_unix_secs = i64::try_from(now_unix_ns().0 / 1_000_000_000)?;
-    Ok(raw_units_per_lamport(&wsol_state, &loan_state, now_unix_secs, max_price_age_secs).ok())
+    raw_units_per_lamport(
+        &wsol_state,
+        &loan_state,
+        now_unix_secs,
+        max_price_age_secs,
+    )
+    .map_err(|error| {
+        format!(
+            "Kamino lamport valuation failed (WSOL reserve {wsol_reserve}, loan reserve {loan_reserve}, max age {max_price_age_secs}s): {error}"
+        )
+        .into()
+    })
 }
 
 /// The configured ratio belongs to one mint. Require an explicit mint selector
@@ -338,5 +390,32 @@ mod tests {
         assert!(fraction_greater(larger, smaller));
         assert!(!fraction_greater(smaller, larger));
         assert_eq!(compare_positive_fractions((1, 3), (2, 6)), Ordering::Equal);
+    }
+
+    #[test]
+    fn incomplete_cost_quote_explains_each_unconfigured_input() {
+        let quote = ExternalCostQuote {
+            costs: ExternalCosts {
+                network_fee_lamports: 5_000,
+                priority_fee_lamports: 0,
+                tip_lamports: 0,
+                raw_per_lamport: Some((2, 1)),
+            },
+            costs_complete: false,
+            valuation_source: "kamino-reserve",
+            base_fee_configured: false,
+            priority_fee_configured: false,
+            tip_configured: false,
+            conversion_complete: true,
+        };
+
+        assert_eq!(
+            quote.incomplete_reasons(),
+            vec![
+                "base_fee_uses_code_default_not_explicit_config",
+                "priority_fee_not_explicitly_configured",
+                "jito_tip_not_explicitly_configured",
+            ]
+        );
     }
 }

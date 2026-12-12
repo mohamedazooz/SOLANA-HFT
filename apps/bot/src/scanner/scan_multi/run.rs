@@ -147,15 +147,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
-    let wsol_reserve = best_reserve
-        .get(&WSOL_MINT)
-        .map(|reserve| reserve.key)
-        .or_else(|| {
-            reserves
-                .iter()
-                .find(|reserve| reserve.mint == WSOL_MINT)
-                .map(|r| r.key)
-        });
+    let wsol_reserve = select_wsol_price_reserve(&rpc_urls, &reserves, &flash_source)?;
     eprintln!(
         "{} flash-loanable Kamino reserve mints discovered",
         best_reserve.len()
@@ -375,15 +367,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             fresh_pools.dedup_by_key(|pool| pool.key);
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
-            let fresh_wsol_reserve = fresh_best
-                .get(&WSOL_MINT)
-                .map(|reserve| reserve.key)
-                .or_else(|| {
-                    fresh_reserves
-                        .iter()
-                        .find(|reserve| reserve.mint == WSOL_MINT)
-                        .map(|reserve| reserve.key)
-                });
+            let fresh_wsol_reserve =
+                select_wsol_price_reserve(&rpc_urls, &fresh_reserves, &flash_source)?;
             let (fresh_pools, _) =
                 select_monitored_pools(fresh_pools, &fresh_best, monitored_pools_per_dex());
             let fresh_candidates = build_candidates(&fresh_pools, &fresh_best, fresh_wsol_reserve);

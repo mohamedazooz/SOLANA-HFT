@@ -903,6 +903,8 @@ fn optimizer_prefers_the_profitable_pool_pair() {
     .expect("sizing succeeds");
 
     assert_eq!(bad.plan.net_profit_raw, 0);
+    assert_eq!(bad.profitable_loan_amount(), None);
+    assert_eq!(good.profitable_loan_amount(), Some(good.plan.loan_amount));
     assert!(good.plan.net_profit_raw > bad.plan.net_profit_raw);
     assert_eq!(good.plan.net_profit_raw, i128::from(good.plan.loan_amount));
     assert!(good.evaluated <= 16);
@@ -937,6 +939,52 @@ fn optimizer_scored_api_uses_the_caller_objective() {
     .expect("scored sizing succeeds");
 
     assert_eq!(report.plan.loan_amount, bounds.min_loan_amount);
+}
+
+#[test]
+fn optimizer_selects_the_size_with_maximum_profit_after_all_modeled_costs() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_015,
+    };
+    let costs = ExternalCosts {
+        network_fee_lamports: 5_000,
+        priority_fee_lamports: 1_000,
+        tip_lamports: 500,
+        raw_per_lamport: Some((1, 1_000)),
+    };
+
+    let mut exhaustive_best: Option<(u64, i128)> = None;
+    for amount in bounds.min_loan_amount..=bounds.max_loan_amount {
+        if let Ok(plan) = evaluate_loop(&loop_of(&f), &f.flash, &f.dex, &f.view, amount, &costs) {
+            let candidate = (amount, plan.net_profit_raw);
+            if exhaustive_best.is_none_or(|best| candidate.1 > best.1) {
+                exhaustive_best = Some(candidate);
+            }
+        }
+    }
+
+    let report = optimize_loan_amount(&loop_of(&f), &f.flash, &f.dex, &f.view, bounds, 64, &costs)
+        .expect("sizing succeeds");
+
+    let (_, expected_net) = exhaustive_best.expect("fixture has feasible sizes");
+    assert_eq!(report.plan.net_profit_raw, expected_net);
+    let selected = evaluate_loop(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        report.plan.loan_amount,
+        &costs,
+    )
+    .expect("selected size remains exactly quotable");
+    assert_eq!(selected.net_profit_raw, expected_net);
+    assert!(report.candidate_set_fully_evaluated());
+    assert_eq!(
+        report.profitable_loan_amount(),
+        (expected_net > 0).then_some(report.plan.loan_amount)
+    );
 }
 
 #[test]

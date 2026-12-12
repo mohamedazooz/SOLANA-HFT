@@ -439,16 +439,19 @@ fn golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale() {
 
     let mut wsol = zeroed_reserve();
     let mut usdc = zeroed_reserve();
+    // Illustrative $2,000 SOL and $1 USDC oracle prices. USDC has 6 decimals,
+    // so one lamport converts to exactly 2 raw USDC units.
     wsol.liquidity.market_price_sf = PodU128::from_primitive(2_000);
     wsol.liquidity.market_price_last_updated_ts = 1_700_000_000;
     wsol.liquidity.mint_decimals = 9;
     usdc.liquidity.mint_pubkey = Pubkey::new_unique();
-    usdc.liquidity.market_price_sf = PodU128::from_primitive(1_000);
+    usdc.liquidity.market_price_sf = PodU128::from_primitive(1);
     usdc.liquidity.market_price_last_updated_ts = 1_700_000_000;
-    usdc.liquidity.mint_decimals = 9;
+    usdc.liquidity.mint_decimals = 6;
 
     let (num, den) = raw_units_per_lamport(&wsol, &usdc, 1_700_000_010, 30).expect("ratio");
     assert_eq!((num, den), (2, 1));
+    assert_eq!(5_000u128 * u128::from(num) / u128::from(den), 10_000);
 
     let stale = raw_units_per_lamport(&wsol, &usdc, 1_700_000_100, 30);
     assert!(stale.is_err(), "price older than 30s must be rejected");

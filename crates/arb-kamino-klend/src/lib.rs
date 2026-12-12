@@ -453,17 +453,104 @@ fn fit_ratio(num: u128, den: u128) -> ArbResult<(u64, u64)> {
     if den == 0 {
         return Err(ArbError::Math(MathError::DivByZero));
     }
-    let g = gcd_u128(num, den);
-    let num = num / g;
-    let den = den / g;
-    let num = u64::try_from(num).map_err(|_| MathError::NotU64)?;
-    let den = u64::try_from(den).map_err(|_| MathError::NotU64)?;
     if num == 0 {
         return Err(ArbError::Protocol(
             "kamino price ratio rounded to zero raw units per lamport".into(),
         ));
     }
+
+    let divisor = gcd_u128(num, den);
+    let reduced_num = num / divisor;
+    let reduced_den = den / divisor;
+    if let (Ok(num), Ok(den)) = (u64::try_from(reduced_num), u64::try_from(reduced_den)) {
+        return Ok((num, den));
+    }
+
+    // Keep the public u64 ratio contract without rejecting valid large
+    // Kamino prices. Approximate upward (never downward), using the largest
+    // denominator that leaves room for the integer part. This can only add
+    // less than one fraction unit per lamport to the modeled cost.
+    let integer = reduced_num / reduced_den;
+    let remainder = reduced_num % reduced_den;
+    let integer = u64::try_from(integer).map_err(|_| MathError::NotU64)?;
+    if remainder == 0 {
+        return Ok((integer, 1));
+    }
+    if integer == u64::MAX {
+        return Err(ArbError::Math(MathError::NotU64));
+    }
+
+    let scale = u128::from(u64::MAX) / (u128::from(integer) + 1);
+    let scale = u64::try_from(scale).map_err(|_| MathError::NotU64)?;
+    if scale == 0 {
+        return Err(ArbError::Math(MathError::NotU64));
+    }
+    let fractional_num = ceil_fraction_scaled(remainder, reduced_den, scale);
+    let scaled_num = u128::from(integer)
+        .checked_mul(u128::from(scale))
+        .and_then(|value| value.checked_add(u128::from(fractional_num)))
+        .ok_or(MathError::MulOverflow)?;
+
+    let divisor = gcd_u128(scaled_num, u128::from(scale));
+    let num = u64::try_from(scaled_num / divisor).map_err(|_| MathError::NotU64)?;
+    let den = u64::try_from(u128::from(scale) / divisor).map_err(|_| MathError::NotU64)?;
     Ok((num, den))
+}
+
+fn ceil_fraction_scaled(remainder: u128, denominator: u128, scale: u64) -> u64 {
+    debug_assert!(remainder > 0 && remainder < denominator && scale > 0);
+    let mut low = 0u64;
+    let mut high = scale;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match compare_positive_fractions(
+            (u128::from(middle), u128::from(scale)),
+            (remainder, denominator),
+        ) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Equal | std::cmp::Ordering::Greater => high = middle,
+        }
+    }
+    low
+}
+
+fn compare_positive_fractions(
+    (mut a_num, mut a_den): (u128, u128),
+    (mut b_num, mut b_den): (u128, u128),
+) -> std::cmp::Ordering {
+    debug_assert!(a_den > 0 && b_den > 0);
+    let mut reverse = false;
+    loop {
+        let ordering = (a_num / a_den).cmp(&(b_num / b_den));
+        if ordering != std::cmp::Ordering::Equal {
+            return if reverse {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+        }
+
+        let a_remainder = a_num % a_den;
+        let b_remainder = b_num % b_den;
+        let ordering = match (a_remainder == 0, b_remainder == 0) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => {
+                a_num = a_den;
+                a_den = a_remainder;
+                b_num = b_den;
+                b_den = b_remainder;
+                reverse = !reverse;
+                continue;
+            }
+        };
+        return if reverse {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+    }
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
@@ -523,5 +610,39 @@ impl DexAdapter for KaminoKlendAdapter {
         Err(ArbError::Protocol(
             "kamino-klend is a flash-loan source, not a swap venue".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod ratio_tests {
+    use super::{compare_positive_fractions, fit_ratio};
+
+    #[test]
+    fn fit_ratio_preserves_small_exact_fractions() {
+        assert_eq!(fit_ratio(3, 10).unwrap(), (3, 10));
+        assert_eq!(fit_ratio(15, 5).unwrap(), (3, 1));
+    }
+
+    #[test]
+    fn fit_ratio_compresses_large_terms_with_a_conservative_ceiling() {
+        let numerator = (1u128 << 100) + 12_345;
+        let denominator = (1u128 << 101) + 23_457;
+        let (compressed_num, compressed_den) = fit_ratio(numerator, denominator).unwrap();
+
+        assert!(compressed_num > 0);
+        assert!(compressed_den > 0);
+        assert!(
+            compare_positive_fractions(
+                (u128::from(compressed_num), u128::from(compressed_den)),
+                (numerator, denominator),
+            ) != std::cmp::Ordering::Less,
+            "compressed ratio must never understate the Kamino fee valuation"
+        );
+    }
+
+    #[test]
+    fn fit_ratio_rejects_zero_and_unrepresentable_integer_parts() {
+        assert!(fit_ratio(0, 1).is_err());
+        assert!(fit_ratio(u128::from(u64::MAX) + 1, 1).is_err());
     }
 }

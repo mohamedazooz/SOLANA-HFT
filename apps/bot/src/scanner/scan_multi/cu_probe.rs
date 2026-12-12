@@ -243,7 +243,7 @@ fn probe_candidate_cu(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
-    let (costs, costs_complete, cost_valuation_source) = external_costs(
+    let cost_quote = external_costs(
         dex,
         flash,
         &view,
@@ -251,6 +251,7 @@ fn probe_candidate_cu(
         candidate.mid_mint,
         candidate.wsol_reserve,
     )?;
+    let costs = &cost_quote.costs;
     let sizing = optimize_loan_amount(
         &loop_def,
         flash,
@@ -261,11 +262,19 @@ fn probe_candidate_cu(
             max_loan_amount: reserve_available,
         },
         128,
-        &costs,
-    )?;
+        costs,
+    )
+    .map_err(|error| -> Box<dyn Error> {
+        format!(
+            "{error}; network_cost_valuation_source={}; costs_incomplete_reasons={:?}",
+            cost_quote.valuation_source,
+            cost_quote.incomplete_reasons()
+        )
+        .into()
+    })?;
     let plan = sizing.plan;
 
-    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, &costs) {
+    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, costs) {
         Ok(result) => result,
         Err(error) => serde_json::json!({
             "status": "failed",
@@ -286,10 +295,17 @@ fn probe_candidate_cu(
         "loan_amount": plan.loan_amount.to_string(),
         "total_repayment": plan.total_repayment.to_string(),
         "net_profit_raw": plan.net_profit_raw,
-        "costs_complete": costs_complete,
-        "network_cost_valuation_source": cost_valuation_source,
+        "costs_complete": cost_quote.costs_complete,
+        "cost_inputs": {
+            "base_fee_lamports_configured": cost_quote.base_fee_configured,
+            "priority_fee_lamports_configured": cost_quote.priority_fee_configured,
+            "jito_tip_lamports_configured": cost_quote.tip_configured,
+            "lamport_conversion_complete": cost_quote.conversion_complete
+        },
+        "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
+        "network_cost_valuation_source": cost_quote.valuation_source,
         "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
-        "status": classify_profit(plan.net_profit_raw, costs_complete),
+        "status": classify_profit(plan.net_profit_raw, cost_quote.costs_complete),
         "simulation": simulation,
     }))
 }
