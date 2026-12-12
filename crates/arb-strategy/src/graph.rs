@@ -1221,6 +1221,44 @@ impl BellmanSizingReport {
 /// Amount candidates combine a bounded grid with per-pool first-step depth and
 /// protocol-exposed bin/tick/range boundaries.
 #[allow(clippy::too_many_arguments)]
+fn select_budgeted_candidate_inputs(
+    all_candidates: &[u64],
+    boundary_centers: &[u64],
+    budget: usize,
+) -> Vec<u64> {
+    if all_candidates.len() <= budget {
+        return all_candidates.to_vec();
+    }
+    let mut boundary = HashSet::new();
+    for center in boundary_centers {
+        for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
+            if all_candidates.binary_search(&amount).is_ok() {
+                boundary.insert(amount);
+            }
+        }
+    }
+    let mut boundary = boundary.into_iter().collect::<Vec<_>>();
+    boundary.sort_unstable();
+    if boundary.len() >= budget {
+        return sample_evenly(&boundary, budget);
+    }
+    let remaining = all_candidates
+        .iter()
+        .copied()
+        .filter(|amount| !boundary.contains(amount))
+        .collect::<Vec<_>>();
+    let mut selected = sample_evenly(&remaining, budget - boundary.len())
+        .into_iter()
+        .chain(boundary)
+        .collect::<Vec<_>>();
+    selected.sort_unstable();
+    selected.dedup();
+    selected
+}
+
+// This public orchestration boundary intentionally keeps execution context,
+// sizing bounds, and bounded-search policy explicit for callers.
+#[allow(clippy::too_many_arguments)]
 pub fn optimize_bellman_loan_amount(
     graph: &RouteGraph,
     flash_reserve: Pubkey,
@@ -1276,40 +1314,12 @@ pub fn optimize_bellman_loan_amount(
     all_candidates.dedup();
     let total_candidate_inputs = all_candidates.len();
 
-    let boundary_center_budget = if budget >= 6 { budget / 6 } else { 0 };
-    let selected_boundary_centers =
+    let boundary_center_budget = if budget >= 6 { budget / 4 } else { 0 };
+    let depth_boundary_inputs =
         select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
-    let mut selected_boundary_inputs = HashSet::new();
-    for center in &selected_boundary_centers {
-        for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
-            if amount >= bounds.min_loan_amount && amount <= bounds.max_loan_amount {
-                selected_boundary_inputs.insert(amount);
-            }
-        }
-    }
-
-    let base_budget = budget.saturating_sub(selected_boundary_inputs.len());
-    let selected_base = sample_evenly(&base_grid, base_budget);
-    let mut candidates = selected_base
-        .into_iter()
-        .chain(selected_boundary_inputs.iter().copied())
-        .collect::<Vec<_>>();
-    candidates.sort_unstable();
-    candidates.dedup();
-    if candidates.len() < budget {
-        let mut selected_set = candidates.iter().copied().collect::<HashSet<_>>();
-        for amount in &base_grid {
-            if candidates.len() >= budget {
-                break;
-            }
-            if selected_set.insert(*amount) {
-                candidates.push(*amount);
-            }
-        }
-        candidates.sort_unstable();
-    }
+    let candidates =
+        select_budgeted_candidate_inputs(&all_candidates, &depth_boundary_inputs, budget);
     let skipped_by_budget = total_candidate_inputs.saturating_sub(candidates.len());
-    let depth_boundary_inputs = selected_boundary_centers;
     let mut best: Option<MultiHopArbPlan> = None;
     let mut min_profitable_input: Option<u64> = None;
     let mut max_safe_input = 0u64;
@@ -1798,6 +1808,25 @@ mod tests {
             },
             map,
         )
+    }
+
+    #[test]
+    fn bellman_budget_evaluates_complete_union_when_it_fits() {
+        let all = (1u64..=12).collect::<Vec<_>>();
+        assert_eq!(select_budgeted_candidate_inputs(&all, &[6, 10], 12), all);
+    }
+
+    #[test]
+    fn bellman_budget_preserves_depth_boundaries_when_sampling() {
+        let all = (1u64..=20).collect::<Vec<_>>();
+        let selected = select_budgeted_candidate_inputs(&all, &[8, 15], 8);
+        assert_eq!(selected.len(), 8);
+        for boundary in [7, 8, 9, 14, 15, 16] {
+            assert!(
+                selected.contains(&boundary),
+                "missing boundary input {boundary}"
+            );
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use arb_raydium::{
     CPMM_POOL_STATE_LEN,
 };
 use arb_strategy::costs::WSOL_MINT;
-use arb_strategy::evaluation::{marginal_spread_filter, SpreadVerdict};
+use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
     derive_leg_direction, optimize_bellman_loan_amount,
     optimizer::{optimize_loan_amount, SizingBounds},
@@ -50,6 +50,90 @@ const MAX_REPORT_ROUTES: usize = 200;
 const DEFAULT_WS_SHARD_SIZE: usize = 100;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
+/// Compare WebSocket update slots only when both pools have an observed update.
+/// `None` means unknown, not different.
+fn optional_slots_match(slot_a: Option<u64>, slot_b: Option<u64>) -> Option<bool> {
+    match (slot_a, slot_b) {
+        (Some(a), Some(b)) => Some(a == b),
+        _ => None,
+    }
+}
+
+fn slot_comparison_label(same_slot: Option<bool>) -> &'static str {
+    match same_slot {
+        Some(true) => "same",
+        Some(false) => "different",
+        None => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsAccountUpdateRole {
+    ClockSysvar,
+    PoolState,
+    Vault,
+    BinArray,
+    TickArray,
+    OtherDependency,
+}
+
+/// Classify the actual accountNotification payload, not its pubkey name.
+/// This keeps role counts tied to the owner/layout received from the provider.
+fn classify_ws_account_update_role(
+    pubkey: Pubkey,
+    owner: Pubkey,
+    data: &[u8],
+    pool_keys: &HashSet<Pubkey>,
+) -> WsAccountUpdateRole {
+    const METEORA_BIN_ARRAY_DISCRIMINATOR: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+
+    // The Clock account is subscribed separately for Devnet liveness and its
+    // changes must not be counted as pool/dependency updates.
+    if pubkey == CLOCK_SYSVAR_ID {
+        return WsAccountUpdateRole::ClockSysvar;
+    }
+    if pool_keys.contains(&pubkey) {
+        return WsAccountUpdateRole::PoolState;
+    }
+    if owner == arb_config::pins::dlmm_program_id()
+        && data.starts_with(&METEORA_BIN_ARRAY_DISCRIMINATOR)
+    {
+        return WsAccountUpdateRole::BinArray;
+    }
+    if owner == arb_config::pins::raydium_clmm_program_id()
+        && data.starts_with(&arb_raydium::CLMM_TICK_ARRAY_DISC)
+    {
+        return WsAccountUpdateRole::TickArray;
+    }
+    let token_program = arb_config::pins::token_program_id();
+    let token_2022_program = arb_config::pins::token_2022_program_id();
+    if (owner == token_program || owner == token_2022_program)
+        && data.len() >= 165
+        && data
+            .get(108)
+            .is_some_and(|state| *state == 1 || *state == 2)
+    {
+        return WsAccountUpdateRole::Vault;
+    }
+    WsAccountUpdateRole::OtherDependency
+}
+
+/// Return the HTTP context slot only when the exact quote explicitly confirms
+/// that every account used by that quote came from the same snapshot slot.
+fn coherent_quote_snapshot_slot(evaluation: Option<&Value>) -> Option<u64> {
+    let evaluation = evaluation?;
+    let accounts_same_slot = evaluation
+        .get("all_quote_accounts_same_slot")
+        .and_then(Value::as_bool)?;
+    if !accounts_same_slot {
+        return None;
+    }
+    evaluation
+        .get("quote_slot")
+        .and_then(Value::as_u64)
+        .filter(|slot| *slot > 0)
+}
+
 #[derive(Debug, Clone)]
 struct Pool {
     key: Pubkey,
@@ -81,8 +165,36 @@ struct Candidate {
     mid_mint: Pubkey,
     pool_a: Pubkey,
     pool_a_dex: &'static str,
+    pool_a_rank: u128,
     pool_b: Pubkey,
     pool_b_dex: &'static str,
+    pool_b_rank: u128,
+}
+
+fn resolve_min_loan_amount(raw: Option<&str>, default: u64) -> Result<u64, String> {
+    let amount = match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value
+            .parse::<u64>()
+            .map_err(|error| format!("MIN_LOAN_AMOUNT must be a raw-unit integer: {error}"))?,
+        None => default,
+    };
+    if amount < 2 {
+        return Err(format!("MIN_LOAN_AMOUNT must be >= 2 raw units for Kamino kLend origination fees; got {amount}"));
+    }
+    Ok(amount)
+}
+
+pub(super) fn configured_min_loan_amount() -> Result<u64, Box<dyn Error>> {
+    let config = match std::env::var("CONFIG_PATH")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+    {
+        Some(path) => arb_config::Config::load_file(&path)?,
+        None => arb_config::Config::default(),
+    };
+    let raw = std::env::var("MIN_LOAN_AMOUNT").ok();
+    resolve_min_loan_amount(raw.as_deref(), config.strategy.min_loan_amount)
+        .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message).into())
 }
 
 mod candidates;
@@ -101,7 +213,10 @@ mod snapshot;
 pub use cu_probe::run_cu_probe;
 pub use run::run;
 
-use candidates::{build_candidates, count_multi_pool_pairs, route_kind};
+use candidates::{
+    build_candidates, count_multi_pool_pairs, prioritize_candidates,
+    route_bottleneck_liquidity_rank, route_kind,
+};
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     route_monitor_keys, select_monitored_pools, take_dirty_budget,

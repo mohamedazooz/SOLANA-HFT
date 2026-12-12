@@ -244,6 +244,7 @@ fn probe_candidate_cu(
         return Err("Kamino reserve has no available liquidity".into());
     }
     let cost_quote = external_costs(
+        urls,
         dex,
         flash,
         &view,
@@ -258,7 +259,7 @@ fn probe_candidate_cu(
         dex,
         &view,
         SizingBounds {
-            min_loan_amount: 1,
+            min_loan_amount: configured_min_loan_amount()?,
             max_loan_amount: reserve_available,
         },
         128,

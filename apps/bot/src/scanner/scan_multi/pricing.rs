@@ -30,6 +30,14 @@ pub(super) struct ExternalCostQuote {
     pub priority_fee_configured: bool,
     pub tip_configured: bool,
     pub conversion_complete: bool,
+    pub priority_fee_source: String,
+    pub priority_fee_sample_count: usize,
+    pub priority_fee_percentile_bps: u16,
+    pub jito_tip_source: &'static str,
+    pub jito_tip_profit_bps: Option<u16>,
+    pub max_tip_lamports: u64,
+    pub min_jito_tip_lamports: u64,
+    pub valuation_fallback_reason: Option<&'static str>,
 }
 
 impl ExternalCostQuote {
@@ -51,7 +59,234 @@ impl ExternalCostQuote {
     }
 }
 
+type PriorityFeeCacheEntry = (Instant, Result<Vec<u64>, String>);
+type PriorityFeeSampleCache = std::sync::Mutex<HashMap<Vec<Pubkey>, PriorityFeeCacheEntry>>;
+
+static PRIORITY_FEE_SAMPLE_CACHE: std::sync::OnceLock<PriorityFeeSampleCache> =
+    std::sync::OnceLock::new();
+
+fn cached_priority_fee_samples(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    refresh_ms: u64,
+) -> Result<Vec<u64>, String> {
+    let mut accounts = writable_accounts.to_vec();
+    accounts.sort_unstable();
+    accounts.dedup();
+    if accounts.is_empty() || accounts.len() > 128 {
+        return Err(format!(
+            "priority fee account set must contain 1..=128 writable accounts (got {})",
+            accounts.len()
+        ));
+    }
+
+    let cache = PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
+    if let Ok(guard) = cache.lock() {
+        if let Some((fetched_at, samples)) = guard.get(&accounts) {
+            if fetched_at.elapsed() < Duration::from_millis(refresh_ms.max(1)) {
+                return samples.clone();
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    for url in rpc_urls {
+        let rpc = RpcClient::new_with_timeout_and_commitment(
+            url.clone(),
+            Duration::from_secs(4),
+            CommitmentConfig::confirmed(),
+        );
+        match rpc.get_recent_prioritization_fees(&accounts) {
+            Ok(entries) => {
+                let samples = entries
+                    .into_iter()
+                    .map(|entry| entry.prioritization_fee)
+                    .collect::<Vec<_>>();
+                if let Ok(mut guard) = cache.lock() {
+                    if guard.len() >= 1_024 {
+                        guard.clear();
+                    }
+                    guard.insert(accounts.clone(), (Instant::now(), Ok(samples.clone())));
+                }
+                return Ok(samples);
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    let error = if errors.is_empty() {
+        "no HTTP RPC endpoint is configured for priority-fee sampling".to_string()
+    } else {
+        format!(
+            "all configured RPC endpoints failed priority-fee sampling: {}",
+            errors.join("; ")
+        )
+    };
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 1_024 {
+            guard.clear();
+        }
+        // Negative-cache provider failures for the same short refresh window.
+        // This prevents every dirty-route reevaluation from retrying a dead RPC.
+        guard.insert(accounts, (Instant::now(), Err(error.clone())));
+    }
+    Err(error)
+}
+
+fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!("{name} must be true/false or 1/0").into()),
+        },
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().parse::<u16>()?)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn priority_fee_quote(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+) -> Result<(u64, String, usize, u16), Box<dyn Error>> {
+    let (cap_lamports, _) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
+    let (cu_limit_raw, _) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
+    let cu_limit = u32::try_from(cu_limit_raw).map_err(|_| "COMPUTE_UNIT_LIMIT exceeds u32")?;
+    if cu_limit == 0 {
+        return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
+    }
+    let (max_cu_price, _) = configured_lamports("MAX_COMPUTE_UNIT_PRICE", 500_000)?;
+    let (percentile_raw, _) = configured_lamports("PRIORITY_FEE_PERCENTILE_BPS", 7_500)?;
+    let percentile_bps =
+        u16::try_from(percentile_raw).map_err(|_| "PRIORITY_FEE_PERCENTILE_BPS exceeds u16")?;
+    if percentile_bps > 10_000 {
+        return Err("PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000".into());
+    }
+    let (refresh_ms, _) = configured_lamports("PRIORITY_FEE_REFRESH_MS", 1_000)?;
+    let conservative_cap = arb_executor::priority_fee::priority_fee_total_lamports(
+        max_cu_price,
+        cu_limit,
+        cap_lamports,
+    );
+
+    // A positive SCAN override is an explicit fixed test value. The template's
+    // zero means "auto", so it cannot silently disable live sampling.
+    let (fixed_scan_fee, _) = configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
+    if fixed_scan_fee > 0 {
+        return Ok((
+            fixed_scan_fee.min(cap_lamports),
+            "scan-fixed-override".to_string(),
+            0,
+            percentile_bps,
+        ));
+    }
+
+    match cached_priority_fee_samples(rpc_urls, writable_accounts, refresh_ms) {
+        Ok(samples) if !samples.is_empty() => {
+            let fee = arb_executor::priority_fee::estimate_priority_fee(
+                &samples,
+                percentile_bps,
+                cu_limit,
+                cap_lamports,
+            )?;
+            Ok((
+                fee,
+                "rpc-getRecentPrioritizationFees".to_string(),
+                samples.len(),
+                percentile_bps,
+            ))
+        }
+        Ok(_) => Ok((
+            conservative_cap,
+            "configured-cu-price-cap-no-rpc-samples".to_string(),
+            0,
+            percentile_bps,
+        )),
+        Err(_) => Ok((
+            conservative_cap,
+            "configured-cu-price-cap-rpc-unavailable".to_string(),
+            0,
+            percentile_bps,
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JitoTipPolicy {
+    tip_lamports: u64,
+    configured: bool,
+    source: &'static str,
+    dynamic_profit_bps: Option<u16>,
+}
+
+fn resolve_jito_tip_policy(
+    bundle_enabled: bool,
+    profit_bps: Option<u16>,
+    fixed_tip_lamports: u64,
+    max_tip_lamports: u64,
+    min_tip_lamports: u64,
+) -> Result<JitoTipPolicy, Box<dyn Error>> {
+    if profit_bps.is_some_and(|bps| bps > 10_000) {
+        return Err("JITO_TIP_PROFIT_BPS must be in 0..=10000".into());
+    }
+    if !bundle_enabled {
+        if fixed_tip_lamports > 0 {
+            return Err(
+                "SCAN_JITO_TIP_LAMPORTS is non-zero while JITO_BUNDLE_ENABLED=false;                  enable bundles or remove the fixed tip override to match execution policy"
+                    .into(),
+            );
+        }
+        return Ok(JitoTipPolicy {
+            tip_lamports: 0,
+            configured: true,
+            source: "jito-bundle-disabled",
+            dynamic_profit_bps: None,
+        });
+    }
+
+    if let Some(bps) = profit_bps {
+        return Ok(JitoTipPolicy {
+            tip_lamports: 0,
+            configured: true,
+            source: "jito-dynamic-profit-share",
+            dynamic_profit_bps: (bps > 0).then_some(bps),
+        });
+    }
+
+    if fixed_tip_lamports > 0 {
+        if max_tip_lamports < min_tip_lamports {
+            return Err(format!(
+                "MAX_TIP_LAMPORTS {max_tip_lamports} is below Jito minimum {min_tip_lamports}"
+            )
+            .into());
+        }
+        return Ok(JitoTipPolicy {
+            tip_lamports: fixed_tip_lamports
+                .min(max_tip_lamports)
+                .max(min_tip_lamports),
+            configured: true,
+            source: "scan-fixed-tip-override",
+            dynamic_profit_bps: None,
+        });
+    }
+
+    Ok(JitoTipPolicy {
+        tip_lamports: 0,
+        configured: false,
+        source: "jito-tip-policy-missing",
+        dynamic_profit_bps: None,
+    })
+}
+
 pub(super) fn external_costs(
+    rpc_urls: &[String],
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     view: &SnapshotView,
@@ -63,9 +298,31 @@ pub(super) fn external_costs(
         "SCAN_BASE_FEE_LAMPORTS",
         arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
     )?;
-    let (priority_fee_lamports, priority_fee_configured) =
-        configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
-    let (tip_lamports, tip_configured) = configured_lamports("SCAN_JITO_TIP_LAMPORTS", 0)?;
+    let (
+        priority_fee_lamports,
+        priority_fee_source,
+        priority_fee_sample_count,
+        priority_fee_percentile_bps,
+    ) = priority_fee_quote(rpc_urls, &[loop_def.pool_a, loop_def.pool_b])?;
+
+    // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
+    // is disabled; when enabled, use its profit-share bps and hard cap.
+    let bundle_enabled = env_bool("JITO_BUNDLE_ENABLED", false)?;
+    let jito_tip_profit_bps = optional_u16_env("JITO_TIP_PROFIT_BPS")?;
+    let (max_tip_lamports, _) = configured_lamports("MAX_TIP_LAMPORTS", 500_000)?;
+    let min_jito_tip_lamports = arb_tx::MIN_BUNDLE_TIP_LAMPORTS;
+    let (scan_fixed_tip, _) = configured_lamports("SCAN_JITO_TIP_LAMPORTS", 0)?;
+    let jito_tip_policy = resolve_jito_tip_policy(
+        bundle_enabled,
+        jito_tip_profit_bps,
+        scan_fixed_tip,
+        max_tip_lamports,
+        min_jito_tip_lamports,
+    )?;
+    let tip_lamports = jito_tip_policy.tip_lamports;
+    let tip_configured = jito_tip_policy.configured;
+    let jito_tip_source = jito_tip_policy.source;
+    let dynamic_tip_bps = jito_tip_policy.dynamic_profit_bps;
 
     // WSOL is the exact identity even if an unrelated ENV ratio is present.
     let configured_ratio = if loop_def.loan_mint == WSOL_MINT {
@@ -74,22 +331,28 @@ pub(super) fn external_costs(
         configured_loan_mint_ratio(loop_def.loan_mint)?
     };
     let identity_or_configured = wsol_identity_ratio(loop_def.loan_mint, configured_ratio);
+    let mut valuation_fallback_reason = None;
     let (raw_per_lamport, valuation_source) = if loop_def.loan_mint == WSOL_MINT {
         (identity_or_configured, "wsol-identity")
     } else if let Some(ratio) = identity_or_configured {
         (Some(ratio), "configured-env")
     } else if let Some(wsol_reserve) = wsol_reserve {
-        // Both oracle reserves must be present in this coherent quote view.
-        // Preserve the precise failure rather than flattening it into None.
-        (
-            Some(kamino_snapshot_ratio(
-                flash,
-                view,
-                wsol_reserve,
-                loop_def.flash_reserve,
-            )?),
-            "kamino-reserve",
-        )
+        match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
+            Ok(ratio) => (Some(ratio), "kamino-reserve"),
+            Err(_) if mid_mint == WSOL_MINT => {
+                if let Some(ratio) = infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+                    valuation_fallback_reason =
+                        Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
+                    (Some(ratio), "route-wsol-bridge-fallback")
+                } else {
+                    return Err(format!(
+                        "Kamino WSOL valuation failed for loan mint {} and the route WSOL bridge could not produce a conservative rate",
+                        loop_def.loan_mint
+                    ).into());
+                }
+            }
+            Err(error) => return Err(error),
+        }
     } else if mid_mint == WSOL_MINT {
         match infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
             Some(ratio) => (Some(ratio), "route-wsol-bridge"),
@@ -106,16 +369,23 @@ pub(super) fn external_costs(
         raw_per_lamport,
     };
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
-    let costs_complete =
-        base_fee_configured && priority_fee_configured && tip_configured && conversion_complete;
+    let costs_complete = base_fee_configured && tip_configured && conversion_complete;
     Ok(ExternalCostQuote {
         costs,
         costs_complete,
         valuation_source,
         base_fee_configured,
-        priority_fee_configured,
+        priority_fee_configured: true,
         tip_configured,
         conversion_complete,
+        priority_fee_source,
+        priority_fee_sample_count,
+        priority_fee_percentile_bps,
+        jito_tip_source,
+        jito_tip_profit_bps: dynamic_tip_bps,
+        max_tip_lamports,
+        min_jito_tip_lamports,
+        valuation_fallback_reason,
     })
 }
 
@@ -407,6 +677,14 @@ mod tests {
             priority_fee_configured: false,
             tip_configured: false,
             conversion_complete: true,
+            priority_fee_source: "test-fallback".to_string(),
+            priority_fee_sample_count: 0,
+            priority_fee_percentile_bps: 7_500,
+            jito_tip_source: "jito-tip-policy-missing",
+            jito_tip_profit_bps: None,
+            max_tip_lamports: 500_000,
+            min_jito_tip_lamports: 1_000,
+            valuation_fallback_reason: None,
         };
 
         assert_eq!(
@@ -416,6 +694,58 @@ mod tests {
                 "priority_fee_not_explicitly_configured",
                 "jito_tip_not_explicitly_configured",
             ]
+        );
+    }
+
+    #[test]
+    fn jito_tip_policy_matches_bundle_execution_configuration() {
+        assert_eq!(
+            resolve_jito_tip_policy(false, Some(500), 0, 500_000, 1_000).unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 0,
+                configured: true,
+                source: "jito-bundle-disabled",
+                dynamic_profit_bps: None
+            }
+        );
+        assert!(resolve_jito_tip_policy(false, None, 2_000, 500_000, 1_000).is_err());
+        assert_eq!(
+            resolve_jito_tip_policy(true, Some(250), 0, 500_000, 1_000).unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 0,
+                configured: true,
+                source: "jito-dynamic-profit-share",
+                dynamic_profit_bps: Some(250)
+            }
+        );
+        assert_eq!(
+            resolve_jito_tip_policy(true, Some(0), 0, 500_000, 1_000).unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 0,
+                configured: true,
+                source: "jito-dynamic-profit-share",
+                dynamic_profit_bps: None
+            }
+        );
+        assert_eq!(
+            resolve_jito_tip_policy(true, None, 500, 500_000, 1_000).unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 1_000,
+                configured: true,
+                source: "scan-fixed-tip-override",
+                dynamic_profit_bps: None
+            }
+        );
+        assert!(resolve_jito_tip_policy(true, Some(10_001), 0, 500_000, 1_000).is_err());
+        assert!(resolve_jito_tip_policy(true, None, 500, 500, 1_000).is_err());
+        assert_eq!(
+            resolve_jito_tip_policy(true, None, 0, 500_000, 1_000).unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 0,
+                configured: false,
+                source: "jito-tip-policy-missing",
+                dynamic_profit_bps: None
+            }
         );
     }
 }

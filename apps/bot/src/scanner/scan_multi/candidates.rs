@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 pub(super) fn build_candidates(
     pools: &[Pool],
@@ -15,6 +16,10 @@ pub(super) fn build_candidates(
             rank: pool.rank,
         })
         .collect::<Vec<_>>();
+    let pool_ranks = pools
+        .iter()
+        .map(|pool| (pool.key, pool.rank))
+        .collect::<HashMap<_, _>>();
     let inventory_reserves = reserves
         .values()
         .map(|reserve| crate::universe::InventoryReserve {
@@ -31,10 +36,76 @@ pub(super) fn build_candidates(
             mid_mint: loop_def.mid_mint,
             pool_a: loop_def.pool_a,
             pool_a_dex: intern_dex(&loop_def.pool_a_dex),
+            pool_a_rank: pool_ranks
+                .get(&loop_def.pool_a)
+                .copied()
+                .unwrap_or_default(),
             pool_b: loop_def.pool_b,
             pool_b_dex: intern_dex(&loop_def.pool_b_dex),
+            pool_b_rank: pool_ranks
+                .get(&loop_def.pool_b)
+                .copied()
+                .unwrap_or_default(),
         })
         .collect()
+}
+
+/// Spread exact-quote work fairly across directional DEX pairs. Within each
+/// pair, prefer routes whose weaker pool has the highest inventory liquidity
+/// proxy. This is a discovery priority, not a price-spread/profit estimate.
+pub(super) fn prioritize_candidates(candidates: &mut Vec<Candidate>) {
+    let mut buckets: BTreeMap<(String, String), Vec<Candidate>> = BTreeMap::new();
+    for candidate in candidates.drain(..) {
+        buckets
+            .entry((
+                candidate.pool_a_dex.to_string(),
+                candidate.pool_b_dex.to_string(),
+            ))
+            .or_default()
+            .push(candidate);
+    }
+    let mut iterators = buckets
+        .into_values()
+        .map(|mut bucket| {
+            bucket.sort_by(|a, b| {
+                candidate_liquidity_score(b)
+                    .cmp(&candidate_liquidity_score(a))
+                    .then_with(|| a.loan_mint.cmp(&b.loan_mint))
+                    .then_with(|| a.flash_reserve.cmp(&b.flash_reserve))
+                    .then_with(|| a.pool_a.cmp(&b.pool_a))
+                    .then_with(|| a.pool_b.cmp(&b.pool_b))
+            });
+            bucket.into_iter()
+        })
+        .collect::<Vec<_>>();
+    let mut ordered = Vec::new();
+    loop {
+        let mut added = false;
+        for bucket in &mut iterators {
+            if let Some(candidate) = bucket.next() {
+                ordered.push(candidate);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    *candidates = ordered;
+}
+
+fn candidate_liquidity_score(candidate: &Candidate) -> (u128, u128) {
+    if candidate.pool_a_rank == 0 || candidate.pool_b_rank == 0 {
+        return (0, 0);
+    }
+    (
+        candidate.pool_a_rank.min(candidate.pool_b_rank),
+        candidate.pool_a_rank.max(candidate.pool_b_rank),
+    )
+}
+
+pub(super) fn route_bottleneck_liquidity_rank(candidate: &Candidate) -> u128 {
+    candidate_liquidity_score(candidate).0
 }
 
 /// Route taxonomy: two pools on one DEX share one program, one fee model,

@@ -139,6 +139,49 @@ fn websocket_urls_derive_the_http_rpc_transport() {
 }
 
 #[test]
+fn configured_min_loan_amount_uses_default_and_enforces_kamino_floor() {
+    assert_eq!(resolve_min_loan_amount(None, 2).unwrap(), 2);
+    assert_eq!(resolve_min_loan_amount(Some("15000"), 2).unwrap(), 15_000);
+    assert!(resolve_min_loan_amount(Some("1"), 2).is_err());
+    assert!(resolve_min_loan_amount(Some("bad"), 2).is_err());
+}
+
+#[test]
+fn exact_quote_selection_round_robins_dex_pairs_and_ranks_weaker_leg() {
+    let mint = Pubkey::new_unique();
+    let mid = Pubkey::new_unique();
+    let reserve = Pubkey::new_unique();
+    let make =
+        |id: u8, dex_a: &'static str, dex_b: &'static str, rank_a: u128, rank_b: u128| Candidate {
+            flash_reserve: reserve,
+            wsol_reserve: None,
+            loan_mint: mint,
+            mid_mint: mid,
+            pool_a: Pubkey::new_from_array([id; 32]),
+            pool_a_dex: dex_a,
+            pool_a_rank: rank_a,
+            pool_b: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+            pool_b_dex: dex_b,
+            pool_b_rank: rank_b,
+        };
+    let mut candidates = vec![
+        make(1, "Meteora-DLMM", "Meteora-DLMM", 100, 200),
+        make(3, "Meteora-DLMM", "Meteora-DLMM", 70, 300),
+        make(5, "Meteora-DLMM", "Raydium-CLMM", 60, 400),
+        make(7, "Raydium-CLMM", "Meteora-DLMM", 50, 500),
+    ];
+    prioritize_candidates(&mut candidates);
+    assert_eq!(route_bottleneck_liquidity_rank(&candidates[0]), 100);
+    let first_three_pairs = candidates
+        .iter()
+        .take(3)
+        .map(|item| (item.pool_a_dex, item.pool_b_dex))
+        .collect::<HashSet<_>>();
+    assert_eq!(first_three_pairs.len(), 3);
+    assert_eq!(route_bottleneck_liquidity_rank(&candidates[3]), 70);
+}
+
+#[test]
 fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
     let mint_x = Pubkey::new_unique();
     let mint_y = Pubkey::new_unique();
@@ -280,8 +323,10 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
         mid_mint: Pubkey::new_unique(),
         pool_a: Pubkey::new_unique(),
         pool_a_dex: "Meteora-DLMM",
+        pool_a_rank: 0,
         pool_b: Pubkey::new_unique(),
         pool_b_dex: "Raydium-CLMM",
+        pool_b_rank: 0,
     };
     let discovered_bin_array = Pubkey::new_unique();
     let evaluation = serde_json::json!({
@@ -309,7 +354,8 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
 #[test]
 fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
     let mut dirty_routes: HashSet<usize> = (0..10).collect();
-    let batch = take_dirty_budget(&mut dirty_routes, 3);
+    let mut cursor = 0usize;
+    let batch = take_dirty_budget(&mut dirty_routes, 3, &mut cursor);
     assert_eq!(batch.len(), 3);
     assert_eq!(dirty_routes.len(), 7);
     let mut evaluated = batch.clone();
@@ -318,10 +364,53 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
     assert_eq!(evaluated, (0..10).collect::<Vec<usize>>());
 
     let mut small: HashSet<usize> = [1usize, 2].into_iter().collect();
-    let mut batch = take_dirty_budget(&mut small, 8);
+    let mut cursor = 0usize;
+    let mut batch = take_dirty_budget(&mut small, 8, &mut cursor);
     batch.sort_unstable();
     assert_eq!(batch, vec![1, 2]);
     assert!(small.is_empty());
+}
+
+#[test]
+fn quote_snapshot_slot_requires_a_coherent_exact_quote() {
+    let coherent = serde_json::json!({
+        "quote_slot": 480_570_839,
+        "all_quote_accounts_same_slot": true
+    });
+    let mixed = serde_json::json!({
+        "quote_slot": 480_570_839,
+        "all_quote_accounts_same_slot": false
+    });
+    let missing_slot = serde_json::json!({
+        "all_quote_accounts_same_slot": true
+    });
+
+    assert_eq!(
+        coherent_quote_snapshot_slot(Some(&coherent)),
+        Some(480_570_839)
+    );
+    assert_eq!(coherent_quote_snapshot_slot(Some(&mixed)), None);
+    assert_eq!(coherent_quote_snapshot_slot(Some(&missing_slot)), None);
+    assert_eq!(coherent_quote_snapshot_slot(None), None);
+}
+
+#[test]
+fn websocket_pool_slot_comparison_preserves_unknown_state() {
+    assert_eq!(optional_slots_match(None, None), None);
+    assert_eq!(optional_slots_match(Some(480_000_001), None), None);
+    assert_eq!(optional_slots_match(None, Some(480_000_001)), None);
+    assert_eq!(
+        optional_slots_match(Some(480_000_001), Some(480_000_001)),
+        Some(true)
+    );
+    assert_eq!(
+        optional_slots_match(Some(480_000_001), Some(480_000_002)),
+        Some(false)
+    );
+
+    assert_eq!(slot_comparison_label(None), "unknown");
+    assert_eq!(slot_comparison_label(Some(true)), "same");
+    assert_eq!(slot_comparison_label(Some(false)), "different");
 }
 
 #[test]
@@ -528,4 +617,89 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
             scanner_limits.closing_min_outputs(&plan).unwrap()
         );
     }
+}
+
+#[test]
+fn websocket_account_updates_are_classified_by_owner_and_layout() {
+    let pool_key = Pubkey::new_unique();
+    let pool_keys = HashSet::from([pool_key]);
+    assert_eq!(
+        classify_ws_account_update_role(CLOCK_SYSVAR_ID, Pubkey::new_unique(), &[], &pool_keys),
+        WsAccountUpdateRole::ClockSysvar
+    );
+    assert_eq!(
+        classify_ws_account_update_role(pool_key, Pubkey::new_unique(), &[], &pool_keys),
+        WsAccountUpdateRole::PoolState
+    );
+
+    let mut bin_array_data = vec![0u8; 64];
+    bin_array_data[..8].copy_from_slice(&[92, 142, 92, 220, 5, 148, 70, 181]);
+    assert_eq!(
+        classify_ws_account_update_role(
+            Pubkey::new_unique(),
+            arb_config::pins::dlmm_program_id(),
+            &bin_array_data,
+            &pool_keys
+        ),
+        WsAccountUpdateRole::BinArray
+    );
+
+    let mut tick_array_data = vec![0u8; arb_raydium::CLMM_TICK_ARRAY_LEN];
+    tick_array_data[..8].copy_from_slice(&arb_raydium::CLMM_TICK_ARRAY_DISC);
+    assert_eq!(
+        classify_ws_account_update_role(
+            Pubkey::new_unique(),
+            arb_config::pins::raydium_clmm_program_id(),
+            &tick_array_data,
+            &pool_keys
+        ),
+        WsAccountUpdateRole::TickArray
+    );
+
+    let mut vault_data = vec![0u8; 165];
+    vault_data[108] = 1;
+    assert_eq!(
+        classify_ws_account_update_role(
+            Pubkey::new_unique(),
+            arb_config::pins::token_program_id(),
+            &vault_data,
+            &pool_keys
+        ),
+        WsAccountUpdateRole::Vault
+    );
+    assert_eq!(
+        classify_ws_account_update_role(
+            Pubkey::new_unique(),
+            arb_config::pins::token_2022_program_id(),
+            &vault_data,
+            &pool_keys
+        ),
+        WsAccountUpdateRole::Vault
+    );
+
+    vault_data[108] = 0;
+    assert_eq!(
+        classify_ws_account_update_role(
+            Pubkey::new_unique(),
+            arb_config::pins::token_program_id(),
+            &vault_data,
+            &pool_keys
+        ),
+        WsAccountUpdateRole::OtherDependency
+    );
+}
+
+#[test]
+fn dirty_budget_round_robins_without_starving_high_route_indexes() {
+    let mut dirty: HashSet<usize> = (0..10).collect();
+    let mut cursor = 0usize;
+    let mut visited = Vec::new();
+
+    for _ in 0..10 {
+        visited.extend(take_dirty_budget(&mut dirty, 1, &mut cursor));
+    }
+
+    assert_eq!(visited, (0..10).collect::<Vec<_>>());
+    assert!(dirty.is_empty());
+    assert_eq!(cursor, 10);
 }

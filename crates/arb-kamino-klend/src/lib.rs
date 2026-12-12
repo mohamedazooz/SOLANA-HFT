@@ -408,20 +408,28 @@ pub fn raw_units_per_lamport(
     }
     fresh_price(wsol, now_unix, max_age_secs)?;
     fresh_price(loan, now_unix, max_age_secs)?;
-    let sol_px = wsol.market_price();
-    let token_px = loan.market_price();
+    market_price_ratio(
+        wsol.market_price(),
+        loan.market_price(),
+        loan.mint_decimals(),
+    )
+}
+
+/// Convert the ratio of two same-quote-currency market prices into raw
+/// loan-mint units per lamport. Kept pure so decimal scaling is regression-tested.
+fn market_price_ratio(sol_px: u128, token_px: u128, loan_decimals: u64) -> ArbResult<(u64, u64)> {
     if sol_px == 0 || token_px == 0 {
         return Err(ArbError::Protocol(
             "kamino reserve market price is zero".into(),
         ));
     }
-    let decimals = loan.mint_decimals();
-    if decimals > 18 {
+    if loan_decimals > 18 {
         return Err(ArbError::Protocol(format!(
-            "kamino mint decimals {decimals} exceed 18"
+            "kamino mint decimals {loan_decimals} exceed 18"
         )));
     }
-    let ten_decimals = 10u128.pow(u32::try_from(decimals).unwrap_or(18));
+    let exponent = u32::try_from(loan_decimals).map_err(|_| MathError::NotU64)?;
+    let ten_decimals = 10u128.pow(exponent);
     let num = sol_px
         .checked_mul(ten_decimals)
         .ok_or(MathError::MulOverflow)?;
@@ -615,7 +623,7 @@ impl DexAdapter for KaminoKlendAdapter {
 
 #[cfg(test)]
 mod ratio_tests {
-    use super::{compare_positive_fractions, fit_ratio};
+    use super::{compare_positive_fractions, fit_ratio, market_price_ratio};
 
     #[test]
     fn fit_ratio_preserves_small_exact_fractions() {
@@ -644,5 +652,23 @@ mod ratio_tests {
     fn fit_ratio_rejects_zero_and_unrepresentable_integer_parts() {
         assert!(fit_ratio(0, 1).is_err());
         assert!(fit_ratio(u128::from(u64::MAX) + 1, 1).is_err());
+    }
+    #[test]
+    fn wsol_usdc_price_conversion_respects_six_decimal_raw_units() {
+        // SOL=$200, USDC=$1: one lamport is 0.2 USDC raw units.
+        assert_eq!(market_price_ratio(200, 1, 6).unwrap(), (1, 5));
+
+        // SOL=$2,000, USDC=$1: one lamport is 2 USDC raw units.
+        assert_eq!(market_price_ratio(2_000, 1, 6).unwrap(), (2, 1));
+
+        // Equal USD prices with 9-decimal loan token produce WSOL-like scale.
+        assert_eq!(market_price_ratio(1, 1, 9).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn market_price_conversion_rejects_zero_prices_and_excess_decimals() {
+        assert!(market_price_ratio(0, 1, 6).is_err());
+        assert!(market_price_ratio(1, 0, 6).is_err());
+        assert!(market_price_ratio(1, 1, 19).is_err());
     }
 }

@@ -516,15 +516,33 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
 /// Drain the dirty set for one loop iteration, capped at `budget` routes.
 /// Routes beyond the budget are returned to the set so they are re-evaluated
 /// in a later iteration instead of starving the WebSocket event drain.
-pub(super) fn take_dirty_budget(dirty_routes: &mut HashSet<usize>, budget: usize) -> Vec<usize> {
-    let drained: Vec<usize> = dirty_routes.drain().collect();
-    if drained.len() <= budget {
-        return drained;
+pub(super) fn take_dirty_budget(
+    dirty_routes: &mut HashSet<usize>,
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
+    if budget == 0 || dirty_routes.is_empty() {
+        return Vec::new();
     }
-    for route in &drained[budget..] {
+
+    let mut drained: Vec<usize> = dirty_routes.drain().collect();
+    drained.sort_unstable();
+
+    // Rotate at the next route index so a small per-tick budget cannot keep
+    // selecting the same low indexes while higher indexes remain dirty.
+    let split = drained.partition_point(|route| *route < *next_route_cursor);
+    drained.rotate_left(split);
+
+    let selected_len = budget.min(drained.len());
+    let selected = drained[..selected_len].to_vec();
+    for route in &drained[selected_len..] {
         dirty_routes.insert(*route);
     }
-    drained[..budget].to_vec()
+
+    if let Some(last_selected) = selected.last() {
+        *next_route_cursor = last_selected.saturating_add(1);
+    }
+    selected
 }
 
 pub(super) fn mark_routes_dirty<I>(
@@ -547,4 +565,22 @@ where
         }
     }
     (newly_dirty, coalesced)
+}
+
+/// Read optional pagination coverage emitted by scan_multi.ps1. Legacy inventory
+/// files remain valid, but their API-page completeness is reported as unknown.
+pub(super) fn inventory_coverage() -> Value {
+    let Some(path) = std::env::var("SCAN_INVENTORY_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    else {
+        return Value::Null;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Value::Null;
+    };
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|inventory| inventory.get("coverage").cloned())
+        .unwrap_or(Value::Null)
 }

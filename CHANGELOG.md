@@ -4,6 +4,29 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-12 (multi-DEX opportunity coverage and sizing)
+- **Candidate selection:** Replace lexicographic-prefix exact quoting with round-robin directional DEX-pair selection and bottleneck-liquidity prioritization; reports explicitly state this is not a marginal-spread or profitability score.
+- **Loan bounds:** Apply configured MIN_LOAN_AMOUNT from the environment or CONFIG_PATH to scanner sizing and CU probes; reject values below Kamino's two-raw-unit floor or above current reserve liquidity.
+- **Inventory coverage:** Default the bootstrap to full pagination and persist per-source page counts/completeness for DLMM, DAMM v2, and Raydium; bounded or unavailable sources are visible as incomplete.
+- **Bellman sizing:** Evaluate the full candidate union when it fits the budget; otherwise retain stratified depth-boundary neighbours and sample the remaining candidate domain. Preserve the bounded 128-input/128-state defaults to avoid increasing scanner latency without measurement.
+- **Tests:** Add exact-route fairness, bottleneck-liquidity ranking, configured minimum-loan, and Bellman candidate-budget regression coverage.
+
+### Fixed ? 2026-12-12 (multi-DEX scanner live cost and latency)
+- **WebSocket evidence:** Classify actual account notifications into pool state, SPL/Token-2022 vault, Meteora BinArray, Raydium CLMM TickArray, and other dependencies; report both notification totals and unique updated accounts.
+- **Priority fee:** Estimate a route fee from getRecentPrioritizationFees, percentile and compute-unit limit, with a capped configured CU-price fallback and a short cache for provider failures.
+- **Jito:** Use the configured bundle-enabled/profit-share policy, enforce the bundle tip floor/cap, and re-run Bellman sizing until the modeled dynamic tip converges or the candidate remains incomplete.
+- **Valuation:** Test SOL-to-USDC raw-unit scaling and allow a conservative route-WSOL valuation fallback when Kamino reserve prices are stale and WSOL is the route bridge.
+- **Latency:** Reuse the first coherent snapshot when the final dependency closure is unchanged; add Bellman candidate/state budgets and fair round-robin dirty-route scheduling.
+- **Tests:** Add account-role classification and six-decimal USDC valuation regression coverage.
+
+
+### Fixed — 2026-12-12 (multi-DEX scanner slot provenance)
+- **Scanner telemetry:** Separate coherent HTTP quote snapshot slots from last observed per-pool WebSocket update slots. Missing WebSocket updates remain `null`/`unknown` instead of being reported as a slot mismatch; disconnects clear pre-gap pool update slots.
+- **Subscription coverage:** Report acknowledged per-route dependency subscription coverage separately from actual pool account notifications, keep dependency closures current after quote reevaluation, and count subscriptions added during inventory rescan.
+- **Observability:** Split WebSocket notifications into Clock, pool state, vault, DLMM BinArray, Raydium TickArray and other dependencies so Clock heartbeats cannot be misread as pool updates.
+- **Tests:** Cover unknown, matching, and differing WebSocket pool-slot comparisons, and verify Clock notifications are classified separately.
+- **Devnet smoke:** The Windows PowerShell smoke script now enables the existing vendored-OpenSSL feature automatically on Windows; Linux invocation remains unchanged.
+
 ### Changed — 2026-12-07 (Documentation consolidation)
 - **Docs:** Single entry point [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md). December audit bundle moved to [`docs/audit/`](docs/audit/README.md). Arabic guide: [`docs/guides/dalil-ar.md`](docs/guides/dalil-ar.md). Superseded root audits and old reports archived under [`docs/archive/`](docs/archive/README.md). Root [`dalil.md`](dalil.md) is a redirect only.
 

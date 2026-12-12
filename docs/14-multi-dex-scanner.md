@@ -71,16 +71,20 @@ Reference: https://solana.com/docs/rpc/http/getmultipleaccounts
 
 `SCAN_WATCH_SECONDS=0` enables indefinite service mode. A positive value remains useful for bounded smoke tests.
 
-- WebSocket notifications are change triggers, not quote snapshots.
-- The Clock sysvar is subscribed so a Devnet smoke test can verify account notifications even when the discovered route set is empty.
-- Dirty routes are coalesced and only affected routes are re-quoted.
+- WebSocket notifications are change triggers, not quote snapshots. `pool_a_ws_slot` / `pool_b_ws_slot` contain only the last actual `accountNotification` slot observed in the current connection epoch; they remain `null` until that pool account emits an update.
+- `quote_snapshot_slot` is separate: it is the confirmed HTTP `getMultipleAccounts` context used for the exact quote. The per-pool quote snapshot slot fields are populated only when `quote_snapshot_accounts_same_slot=true`.
+- `pool_accounts_same_slot` compares observed WebSocket update slots only. It is `null` (and `pool_ws_slot_comparison="unknown"`) when either pool has not emitted an update, rather than reporting `false` for missing evidence. A disconnect clears prior WebSocket update slots so pre-gap observations are not compared with post-reconnect updates.
+- `ws_subscription_coverage_complete` means all route dependency keys have acknowledged subscriptions; it does **not** mean every account has emitted a notification. `ws_monitor_coverage_complete` remains as a backward-compatible alias.
+- An `accountSubscribe` acknowledgement confirms only that the provider accepted the subscription. It does not prove an initial payload or a state change occurred. The role counters count received account payloads only; a zero count in a bounded watch is reported as no update observed, not silently treated as a successful update.
+- The Clock sysvar is subscribed so a Devnet smoke test can verify account notifications even when the discovered route set is empty. Its `accountNotification` events are counted separately as `ws_clock_account_notifications`; they are not pool/dependency updates and are distinct from `slotSubscribe` heartbeats.
+- Dirty routes are coalesced and only affected routes are re-quoted. When the per-tick budget is smaller than the dirty set, routes are selected with a deterministic round-robin cursor so high route indexes are not starved.
 - Every route's dependency set is subscribed; there is no application-wide 400-account cap.
 - Subscriptions are sharded across independent WebSocket connections. Default shard size is 100 accounts and can be changed with `SCAN_WS_SHARD_SIZE`. Provider-specific subscription/connection quotas still apply.
-- Newly selected DLMM bins and CLMM tick arrays are subscribed as they are discovered.
+- Newly selected DLMM bins and CLMM tick arrays are subscribed as they are discovered. WebSocket notification telemetry classifies actual account payloads by owner and layout into pool state, SPL/Token-2022 vault, Meteora BinArray, Raydium CLMM TickArray, and other dependency counts. Both total notifications and unique accounts with updates are reported; a subscription ACK alone is never counted as an account update.
 - Reconnect triggers a reconciliation of all tracked routes because PubSub does not replay missed account history.
 - Inventory is refreshed every `SCAN_RESCAN_SECONDS` (default 300) and newly discovered routes are registered incrementally.
 - Initial route evaluations, route re-evaluations, inventory refreshes, and heartbeats are emitted as structured JSON lines on stdout; systemd captures them in journald.
-- SCAN_DEVNET_SMOKE_ONLY=1 exercises a coherent RPC Clock snapshot and requires at least two distinct Clock-account notification slots from WebSocket. This separates RPC/WS connectivity validation from test-pool availability.
+- SCAN_DEVNET_SMOKE_ONLY=1 exercises a coherent RPC Clock snapshot and requires distinct Clock-account notification slots from WebSocket. This separates RPC/WS connectivity validation from test-pool availability; it does not prove that a real Pool/Vault/BinArray/TickArray emitted an update.
 
 References:
 - https://solana.com/docs/rpc/websocket/accountsubscribe
@@ -88,9 +92,13 @@ References:
 
 ## Exact sizing and candidate coverage
 
-All discovered pools are grouped by unordered mint pair. Every supported cross-DEX pair and both directions are considered; the old 16-pools-per-pair and 512-route truncations have been removed. Exact quotes are attempted for all discovered candidates by default. Set `SCAN_MAX_EXACT_ROUTES` to a positive integer only when deliberately applying an operator workload budget; zero/unset means all.
+All discovered pools are grouped by unordered mint pair. Every supported cross-DEX pair and both directions are considered; the old 16-pools-per-pair and 512-route truncations have been removed. Exact-quote selection is round-robin across directional DEX-pair buckets; within each bucket, routes with a stronger weaker-leg liquidity proxy are considered first. This improves DEX coverage and avoids lexicographic-prefix bias, but it is **not** marginal-price-spread ranking and does not imply profitability. Set SCAN_MAX_EXACT_ROUTES to a positive integer only when deliberately applying an operator workload budget; zero/unset means all.
 
-This can be expensive on a very large mainnet inventory. For production use, shard scanner instances by mint-pair range or DEX universe rather than silently dropping routes.
+MIN_LOAN_AMOUNT is applied to both exact Bellman sizing and the CU probe. It is read from the environment (overriding the strategy.min_loan_amount value in CONFIG_PATH) and is expressed in raw units of the borrowed token mint, not USD or SOL. It must be at least 2 raw units for the Kamino kLend minimum origination fee and must not exceed the reserve's current available liquidity.
+
+Bellman sizing is depth-aware: it combines an amount grid with mapped pool/bin/tick boundaries and neighbouring integer amounts. The scanner preserves the bounded strategy defaults of 128 candidate inputs and 128 graph states per input; SCAN_BELLMAN_MAX_CANDIDATES=0/unset selects the 128 default (positive values are clamped to 2..=512), and SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE is clamped to 1..=4096. Raise either budget explicitly only after measuring quote latency and CPU headroom. When the complete candidate union fits within the budget, every input is evaluated; otherwise depth-transition neighbours are retained first and the remainder is sampled across the full candidate union. The report exposes candidate counts, skipped candidates, state/quote counts, depth-boundary coverage, truncation, and elapsed time; a budget-exhausted search is not reported as a proven optimum.
+
+The bootstrap inventory records API pagination coverage independently for Meteora DLMM, Meteora DAMM v2, and Raydium concentrated/standard pools. inventory_coverage.complete=false means at least one source page set was capped or unavailable; legacy/manual inventory files without coverage metadata remain unknown rather than being declared complete. The script defaults MaxPages=0 (all reported pages); a positive value is an explicit bounded sample.
 
 ## Simulation gate
 
@@ -108,14 +116,17 @@ Reference: https://solana.com/docs/rpc/http/simulatetransaction
 
 ## Profit and cost semantics
 
-DEX and Token-2022 fees already reflected in quote output are not subtracted twice. Kamino repayment/fee and configured lamport costs are applied by the strategy cost ledger.
+DEX and Token-2022 fees already reflected in quote output are not subtracted twice. Kamino repayment/fee and transaction lamport costs are applied once through the strategy cost ledger.
 
-Explicitly configure:
-- `SCAN_BASE_FEE_LAMPORTS`
-- `SCAN_PRIORITY_FEE_LAMPORTS`
-- `SCAN_JITO_TIP_LAMPORTS`
+- SCAN_BASE_FEE_LAMPORTS is an explicit base-fee input.
+- Unless SCAN_PRIORITY_FEE_LAMPORTS is positive (fixed override), the scanner samples getRecentPrioritizationFees for the route's writable pool accounts. PRIORITY_FEE_PERCENTILE_BPS selects the nearest-rank percentile (default 7500); COMPUTE_UNIT_LIMIT converts micro-lamports/CU to total lamports; MAX_COMPUTE_UNIT_PRICE and MAX_PRIORITY_FEE_LAMPORTS cap the conservative fallback. PRIORITY_FEE_REFRESH_MS caches both successful samples and short-lived RPC failures so repeated route updates do not hammer a failed endpoint. The report records source, sample count and percentile.
+- JITO_BUNDLE_ENABLED=false means no Jito tip is part of the route's policy. A non-zero SCAN_JITO_TIP_LAMPORTS is rejected while bundles are disabled, because the execution engine would not pay that tip. When bundles are enabled, configure JITO_TIP_PROFIT_BPS to derive the tip from gross profit in lamports, capped by MAX_TIP_LAMPORTS; positive dynamic tips respect MIN_BUNDLE_TIP_LAMPORTS. SCAN_JITO_TIP_LAMPORTS>0 is a fixed override only when bundle mode is enabled. Dynamic tips are fed back into Bellman sizing for a bounded convergence pass; a non-converged tip makes the quote incomplete.
 
-Costs must also be convertible into the loan-mint denomination. If any input or conversion is missing, `net_profit_raw` is null and `profit_after_modeled_costs_raw` is only an estimate. A fully costed positive candidate is labelled `positive_candidate_requires_simulation` until the simulation gate passes.
+The scanner's SCAN_PRIORITY_FEE_LAMPORTS=0 and SCAN_JITO_TIP_LAMPORTS=0 values therefore mean "use the configured dynamic policy", not zero fees by assumption.
+
+For a WSOL loan mint, lamport valuation is exactly 1/1. For a non-WSOL mint such as USDC, Kamino WSOL and loan-reserve market prices are combined with the loan mint's raw decimals: raw_per_lamport = SOL_price * 10^loan_decimals / (loan_price * 10^9). Both reserve prices must be present and fresh in the coherent quote snapshot. If the Kamino prices are stale/unavailable and the route's intermediate mint is WSOL, the scanner can fall back to a conservative route-derived WSOL bridge; otherwise valuation fails closed. A manual LOAN_MINT_RAW_PER_LAMPORT ratio is scoped to exactly one LOAN_MINT_RAW_PER_LAMPORT_MINT.
+
+When required inputs or conversion are missing, net_profit_raw is null and profit_after_modeled_costs_raw is only an estimate. A fully costed positive candidate remains positive_candidate_requires_simulation until the simulation gate passes. Fee source, percentile, Jito policy/convergence, valuation fallback and Bellman budget are emitted in fee_and_optimizer_diagnostics.
 
 ## Run locally
 

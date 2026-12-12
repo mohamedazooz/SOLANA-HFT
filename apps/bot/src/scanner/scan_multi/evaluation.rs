@@ -166,7 +166,14 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    let view = fetch_snapshot_view(urls, &final_keys)?;
+    // The refined dependency closure often matches the first hydrated set.
+    // Reuse that immutable coherent snapshot instead of issuing an identical
+    // third getMultipleAccounts round when no new bitmap/bin/tick key appeared.
+    let view = if final_keys == first_keys {
+        discovery_view.clone()
+    } else {
+        fetch_snapshot_view(urls, &final_keys)?
+    };
     ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_a)?;
     ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_b)?;
     view.coherent(0)?;
@@ -206,6 +213,10 @@ fn evaluate_candidate_inner(
     if reserve_available == 0 {
         return Err("Kamino reserve has no available liquidity".into());
     }
+    let min_loan_amount = configured_min_loan_amount()?;
+    if min_loan_amount > reserve_available {
+        return Err(format!("configured MIN_LOAN_AMOUNT {min_loan_amount} exceeds Kamino available liquidity {reserve_available}").into());
+    }
     let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, &view);
     let loan_mint_decimals = dex
         .mint_identity(&candidate.pool_a, &view, &candidate.loan_mint)?
@@ -215,6 +226,7 @@ fn evaluate_candidate_inner(
         .decimals;
 
     let cost_quote = external_costs(
+        urls,
         dex,
         flash,
         &view,
@@ -222,43 +234,121 @@ fn evaluate_candidate_inner(
         candidate.mid_mint,
         candidate.wsol_reserve,
     )?;
-    let costs = &cost_quote.costs;
+    let mut modeled_costs = cost_quote.costs;
 
-    // RouteGraph is built from the same coherent, fully hydrated snapshot.
-    // MultiDexRouter dispatches the depth and exact-quote calls to the owner
-    // adapter of each pool (DLMM, DAMM-V2, Raydium CLMM or CPMM).
+    // Expose the graph search budget instead of hard-coding it. A zero
+    // candidate value preserves the strategy crate's adaptive default.
+    let max_candidates = std::env::var("SCAN_BELLMAN_MAX_CANDIDATES")
+        .ok()
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(128);
+    let max_candidates = if max_candidates == 0 {
+        0
+    } else {
+        max_candidates.clamp(2, 512)
+    };
+    let max_states_per_candidate = std::env::var("SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE")
+        .ok()
+        .map(|value| value.parse::<usize>())
+        .transpose()?
+        .unwrap_or(128)
+        .clamp(1, 4_096);
+
+    // Build Bellman over the same coherent, fully hydrated snapshot.
     let mut route_graph = RouteGraph::new();
     route_graph.add_pool_from_view(candidate.pool_a, dex, &view)?;
     route_graph.add_pool_from_view(candidate.pool_b, dex, &view)?;
-    let bellman = optimize_bellman_loan_amount(
-        &route_graph,
-        candidate.flash_reserve,
-        candidate.loan_mint,
-        flash,
-        dex,
-        &view,
-        SizingBounds {
-            min_loan_amount: 1,
-            max_loan_amount: reserve_available,
-        },
-        2,
-        0,
-        128,
-        64,
-        costs,
-    )
-    .map_err(|error| -> Box<dyn Error> {
-        format!(
-            "{error}; Bellman candidate set was depth-aware; network_cost_valuation_source={}; costs_incomplete_reasons={:?}",
-            cost_quote.valuation_source,
-            cost_quote.incomplete_reasons()
-        )
-        .into()
-    })?;
 
-    let candidate_set_fully_evaluated = bellman.candidate_set_fully_evaluated();
+    let run_bellman = |costs: &ExternalCosts| -> Result<_, Box<dyn Error>> {
+        optimize_bellman_loan_amount(
+            &route_graph,
+            candidate.flash_reserve,
+            candidate.loan_mint,
+            flash,
+            dex,
+            &view,
+            SizingBounds {
+                min_loan_amount,
+                max_loan_amount: reserve_available,
+            },
+            2,
+            max_candidates,
+            max_states_per_candidate,
+            64,
+            costs,
+        )
+        .map_err(|error| -> Box<dyn Error> {
+            format!(
+                "{error}; Bellman candidate set was depth-aware; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?}",
+                cost_quote.priority_fee_source,
+                cost_quote.priority_fee_sample_count,
+                cost_quote.priority_fee_percentile_bps,
+                cost_quote.jito_tip_source,
+                cost_quote.jito_tip_profit_bps,
+                cost_quote.valuation_source,
+                cost_quote.valuation_fallback_reason,
+                cost_quote.incomplete_reasons()
+            )
+            .into()
+        })
+    };
+
+    let mut bellman = run_bellman(&modeled_costs)?;
+    let mut dynamic_tip_converged = cost_quote.jito_tip_profit_bps.is_none();
+    if let Some(tip_bps) = cost_quote.jito_tip_profit_bps {
+        dynamic_tip_converged = false;
+        if modeled_costs.raw_per_lamport.is_some() {
+            for _ in 0..2 {
+                let calculated_tip = dynamic_tip_lamports(
+                    bellman.plan.gross_profit_raw,
+                    tip_bps,
+                    modeled_costs.raw_per_lamport,
+                    cost_quote.max_tip_lamports,
+                )?;
+                let calculated_tip = if calculated_tip > 0 {
+                    if cost_quote.max_tip_lamports < cost_quote.min_jito_tip_lamports {
+                        return Err(format!(
+                            "MAX_TIP_LAMPORTS {} is below Jito minimum {}",
+                            cost_quote.max_tip_lamports, cost_quote.min_jito_tip_lamports
+                        )
+                        .into());
+                    }
+                    calculated_tip.max(cost_quote.min_jito_tip_lamports)
+                } else {
+                    0
+                };
+                if calculated_tip == modeled_costs.tip_lamports {
+                    dynamic_tip_converged = true;
+                    break;
+                }
+                modeled_costs.tip_lamports = calculated_tip;
+                bellman = run_bellman(&modeled_costs)?;
+            }
+
+            if !dynamic_tip_converged {
+                let expected_tip = dynamic_tip_lamports(
+                    bellman.plan.gross_profit_raw,
+                    tip_bps,
+                    modeled_costs.raw_per_lamport,
+                    cost_quote.max_tip_lamports,
+                )?;
+                let expected_tip = if expected_tip > 0 {
+                    expected_tip.max(cost_quote.min_jito_tip_lamports)
+                } else {
+                    0
+                };
+                dynamic_tip_converged = expected_tip == modeled_costs.tip_lamports;
+            }
+        }
+    }
+    let costs = &modeled_costs;
+    let costs_complete = cost_quote.costs_complete && dynamic_tip_converged;
+
+    let candidate_set_fully_evaluated =
+        bellman.candidate_set_fully_evaluated() && dynamic_tip_converged;
     let best_profitable_loan_amount = bellman.profitable_loan_amount();
-    let optimal_loan_amount = if cost_quote.costs_complete && candidate_set_fully_evaluated {
+    let optimal_loan_amount = if costs_complete && candidate_set_fully_evaluated {
         best_profitable_loan_amount
     } else {
         None
@@ -333,11 +423,11 @@ fn evaluate_candidate_inner(
         u128::from(plan.leg_b.amount_out),
         u128::from(plan.leg_a.amount_out),
     );
-    let mut status = classify_profit(plan.net_profit_raw, cost_quote.costs_complete);
-    if plan.net_profit_raw > 0 && cost_quote.costs_complete && !candidate_set_fully_evaluated {
+    let mut status = classify_profit(plan.net_profit_raw, costs_complete);
+    if plan.net_profit_raw > 0 && costs_complete && !candidate_set_fully_evaluated {
         status = "positive_estimate_optimizer_budget_incomplete";
     }
-    let net_profit = if cost_quote.costs_complete {
+    let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
     } else {
         serde_json::Value::Null
@@ -374,6 +464,8 @@ fn evaluate_candidate_inner(
             "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
         } else if !cost_quote.costs_complete {
             "external_cost_inputs_are_incomplete"
+        } else if !dynamic_tip_converged {
+            "dynamic_jito_tip_did_not_converge_with_bellman_sizing"
         } else {
             "optimizer_candidate_budget_was_exhausted"
         };
@@ -388,6 +480,21 @@ fn evaluate_candidate_inner(
         "path_states_visited": bellman.depth_path_states_visited,
         "search_truncated": bellman.depth_search_truncated,
         "selected_boundary_inputs_raw": bellman.depth_boundary_inputs
+    });
+
+    let fee_and_optimizer_diagnostics = serde_json::json!({
+        "priority_fee_source": cost_quote.priority_fee_source,
+        "priority_fee_sample_count": cost_quote.priority_fee_sample_count,
+        "priority_fee_percentile_bps": cost_quote.priority_fee_percentile_bps,
+        "jito_tip_source": cost_quote.jito_tip_source,
+        "jito_tip_profit_bps": cost_quote.jito_tip_profit_bps,
+        "jito_tip_converged_with_bellman": dynamic_tip_converged,
+        "jito_tip_cap_lamports": cost_quote.max_tip_lamports,
+        "jito_tip_minimum_lamports": cost_quote.min_jito_tip_lamports,
+        "valuation_fallback_reason": cost_quote.valuation_fallback_reason,
+        "min_loan_amount_raw": min_loan_amount,
+        "bellman_max_candidates_configured": max_candidates,
+        "bellman_max_states_per_candidate_configured": max_states_per_candidate
     });
 
     Ok(serde_json::json!({
@@ -477,7 +584,8 @@ fn evaluate_candidate_inner(
         "gross_profit_raw": plan.gross_profit_raw.to_string(),
         "profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
         "net_profit_raw": net_profit,
-        "costs_complete": cost_quote.costs_complete,
+        "costs_complete": costs_complete,
+        "fee_and_optimizer_diagnostics": fee_and_optimizer_diagnostics,
         "cost_inputs": {
             "base_fee_lamports_configured": cost_quote.base_fee_configured,
             "priority_fee_lamports_configured": cost_quote.priority_fee_configured,
@@ -487,7 +595,7 @@ fn evaluate_candidate_inner(
         "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
         "network_cost_valuation_source": cost_quote.valuation_source,
         "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
-        "profit_semantics": if cost_quote.costs_complete {
+        "profit_semantics": if costs_complete {
             "after_dex_fees_flash_fee_base_priority_and_jito_costs; still requires transaction simulation"
         } else {
             "after_dex_fees_flash_fee_and modeled lamport costs; incomplete and not verified net profit"

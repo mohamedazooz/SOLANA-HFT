@@ -146,6 +146,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
+    let discovered_pool_count = pools.len();
+    let mut discovered_pool_counts = HashMap::<String, usize>::new();
+    for pool in &pools {
+        *discovered_pool_counts
+            .entry(pool.dex.to_string())
+            .or_default() += 1;
+    }
+    let inventory_coverage = if cluster == "devnet" {
+        Value::Null
+    } else {
+        discovery::inventory_coverage()
+    };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     let wsol_reserve = select_wsol_price_reserve(&rpc_urls, &reserves, &flash_source)?;
     eprintln!(
@@ -186,6 +198,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0);
+    prioritize_candidates(&mut candidates);
 
     let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
         .ok()
@@ -287,7 +300,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
+    let mut ws_clock_account_notifications = 0usize;
     let mut ws_pool_account_notifications = 0usize;
+    let mut ws_vault_account_notifications = 0usize;
+    let mut ws_bin_array_account_notifications = 0usize;
+    let mut ws_tick_array_account_notifications = 0usize;
+    let mut ws_other_dependency_account_notifications = 0usize;
+    let mut ws_pool_accounts_with_update = HashSet::new();
+    let mut ws_vault_accounts_with_update = HashSet::new();
+    let mut ws_bin_array_accounts_with_update = HashSet::new();
+    let mut ws_tick_array_accounts_with_update = HashSet::new();
     let mut ws_dependency_account_notifications = 0usize;
     let mut ws_account_update_counts: HashMap<Pubkey, usize> = HashMap::new();
     let mut ws_slot_notifications = 0usize;
@@ -308,6 +330,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
     let mut dirty_routes: HashSet<usize> = (0..exact_evaluations.len()).collect();
+    let mut next_dirty_route_cursor = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
@@ -344,6 +367,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "cluster": cluster,
             "candidate_routes": candidates.len(),
             "evaluated_routes": exact_evaluations.len(),
+            "inventory_coverage": inventory_coverage,
             "ws_accounts": ws_account_keys.len(),
             "ws_shards": feeds.len(),
             "ws_shard_size": ws_shard_size,
@@ -371,7 +395,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 select_wsol_price_reserve(&rpc_urls, &fresh_reserves, &flash_source)?;
             let (fresh_pools, _) =
                 select_monitored_pools(fresh_pools, &fresh_best, monitored_pools_per_dex());
-            let fresh_candidates = build_candidates(&fresh_pools, &fresh_best, fresh_wsol_reserve);
+            let mut fresh_candidates =
+                build_candidates(&fresh_pools, &fresh_best, fresh_wsol_reserve);
+            prioritize_candidates(&mut fresh_candidates);
             let mut added = 0usize;
             for candidate in fresh_candidates {
                 if candidates.iter().any(|existing| {
@@ -417,11 +443,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         )
                                     })?;
                             feed.subscribe(&[*key])?;
+                            ws_account_subscription_acks += 1;
                             feeds.push(feed);
                             feed_shard_sizes.push(1);
                         } else {
                             let shard = feeds.len() - 1;
                             feeds[shard].subscribe(&[*key])?;
+                            ws_account_subscription_acks += 1;
                             feed_shard_sizes[shard] += 1;
                         }
                     }
@@ -487,9 +515,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     ws_head_slot = ws_head_slot.max(update.slot);
-                    if pool_keys.contains(&update.pubkey) {
-                        ws_pool_account_notifications += 1;
-                        pool_slots.insert(update.pubkey, update.slot);
+                    match classify_ws_account_update_role(
+                        update.pubkey,
+                        update.owner,
+                        &update.data,
+                        &pool_keys,
+                    ) {
+                        WsAccountUpdateRole::ClockSysvar => {
+                            ws_clock_account_notifications += 1;
+                        }
+                        WsAccountUpdateRole::PoolState => {
+                            ws_pool_account_notifications += 1;
+                            ws_pool_accounts_with_update.insert(update.pubkey);
+                            pool_slots.insert(update.pubkey, update.slot);
+                        }
+                        WsAccountUpdateRole::Vault => {
+                            ws_vault_account_notifications += 1;
+                            ws_vault_accounts_with_update.insert(update.pubkey);
+                        }
+                        WsAccountUpdateRole::BinArray => {
+                            ws_bin_array_account_notifications += 1;
+                            ws_bin_array_accounts_with_update.insert(update.pubkey);
+                        }
+                        WsAccountUpdateRole::TickArray => {
+                            ws_tick_array_account_notifications += 1;
+                            ws_tick_array_accounts_with_update.insert(update.pubkey);
+                        }
+                        WsAccountUpdateRole::OtherDependency => {
+                            ws_other_dependency_account_notifications += 1;
+                        }
                     }
                     if let Some(routes) = account_routes.get(&update.pubkey) {
                         ws_dependency_account_notifications += 1;
@@ -509,9 +563,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                         ws_head_slot = ws_head_slot.max(update.slot);
-                        if pool_keys.contains(&update.pubkey) {
-                            ws_pool_account_notifications += 1;
-                            pool_slots.insert(update.pubkey, update.slot);
+                        match classify_ws_account_update_role(
+                            update.pubkey,
+                            update.owner,
+                            &update.data,
+                            &pool_keys,
+                        ) {
+                            WsAccountUpdateRole::ClockSysvar => {
+                                ws_clock_account_notifications += 1;
+                            }
+                            WsAccountUpdateRole::PoolState => {
+                                ws_pool_account_notifications += 1;
+                                ws_pool_accounts_with_update.insert(update.pubkey);
+                                pool_slots.insert(update.pubkey, update.slot);
+                            }
+                            WsAccountUpdateRole::Vault => {
+                                ws_vault_account_notifications += 1;
+                                ws_vault_accounts_with_update.insert(update.pubkey);
+                            }
+                            WsAccountUpdateRole::BinArray => {
+                                ws_bin_array_account_notifications += 1;
+                                ws_bin_array_accounts_with_update.insert(update.pubkey);
+                            }
+                            WsAccountUpdateRole::TickArray => {
+                                ws_tick_array_account_notifications += 1;
+                                ws_tick_array_accounts_with_update.insert(update.pubkey);
+                            }
+                            WsAccountUpdateRole::OtherDependency => {
+                                ws_other_dependency_account_notifications += 1;
+                            }
                         }
                         if let Some(routes) = account_routes.get(&update.pubkey) {
                             ws_dependency_account_notifications += 1;
@@ -534,6 +614,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 FeedEvent::Disconnected { provider, reason } => {
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
+                    // A disconnect breaks continuity. Do not compare pre-gap WS
+                    // account slots with updates received after reconnect.
+                    pool_slots.clear();
                     eprintln!(
                         "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
                     );
@@ -587,7 +670,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "ws_shards": feeds.len(),
                     "ws_accounts": ws_account_keys.len(),
                     "ws_notifications": ws_notifications,
+                    "ws_clock_account_notifications": ws_clock_account_notifications,
                     "ws_pool_account_notifications": ws_pool_account_notifications,
+                    "ws_pool_accounts_with_update": ws_pool_accounts_with_update.len(),
+                    "ws_vault_account_notifications": ws_vault_account_notifications,
+                    "ws_vault_accounts_with_update": ws_vault_accounts_with_update.len(),
+                    "ws_bin_array_account_notifications": ws_bin_array_account_notifications,
+                    "ws_bin_array_accounts_with_update": ws_bin_array_accounts_with_update.len(),
+                    "ws_tick_array_account_notifications": ws_tick_array_account_notifications,
+                    "ws_tick_array_accounts_with_update": ws_tick_array_accounts_with_update.len(),
+                    "ws_other_dependency_account_notifications": ws_other_dependency_account_notifications,
                     "ws_dependency_account_notifications": ws_dependency_account_notifications,
                     "ws_slot_notifications": ws_slot_notifications,
                     "ws_connected_events": ws_connected_events,
@@ -617,7 +709,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             continue;
         }
 
-        let dirty = take_dirty_budget(&mut dirty_routes, max_reevals_per_tick);
+        let dirty = take_dirty_budget(
+            &mut dirty_routes,
+            max_reevals_per_tick,
+            &mut next_dirty_route_cursor,
+        );
         ws_reevals_deferred += dirty_routes.len();
         for route_index in dirty {
             let Some(candidate) = candidates.get(route_index) else {
@@ -652,24 +748,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
             // bins/tick arrays. Open another WS shard only when the last fills.
+            let monitored = route_monitor_keys(candidate, &evaluation);
             let mut newly_discovered = Vec::new();
-            if let Some(keys) = evaluation
-                .get("monitored_account_keys")
-                .and_then(Value::as_array)
-            {
-                for raw in keys.iter().filter_map(Value::as_str) {
-                    let Ok(key) = Pubkey::from_str(raw) else {
-                        continue;
-                    };
-                    if subscribed_keys.insert(key) {
-                        ws_account_keys.push(key);
-                        newly_discovered.push(key);
-                    }
-                    let routes = account_routes.entry(key).or_default();
-                    if !routes.contains(&route_index) {
-                        routes.push(route_index);
-                    }
+            for key in &monitored {
+                if subscribed_keys.insert(*key) {
+                    ws_account_keys.push(*key);
+                    newly_discovered.push(*key);
                 }
+                let routes = account_routes.entry(*key).or_default();
+                if !routes.contains(&route_index) {
+                    routes.push(route_index);
+                }
+            }
+            // Keep the per-route dependency closure in sync with newly selected
+            // DLMM bins / CLMM tick arrays discovered by the latest exact quote.
+            if let Some(route_keys) = route_monitor_accounts.get_mut(route_index) {
+                *route_keys = monitored;
             }
             for key in newly_discovered {
                 if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
@@ -737,9 +831,32 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .take(MAX_REPORT_ROUTES)
         .enumerate()
         .map(|(route_index, candidate)| {
+            // WebSocket update slots and HTTP quote snapshot slots are distinct
+            // provenance. A pool with no account notification remains WS-unknown,
+            // even though its exact quote may have a coherent HTTP context slot.
             let slot_a = pool_slots.get(&candidate.pool_a).copied();
             let slot_b = pool_slots.get(&candidate.pool_b).copied();
-            let pool_accounts_same_slot = matches!((slot_a, slot_b), (Some(a), Some(b)) if a == b);
+            let pool_ws_slots_same = optional_slots_match(slot_a, slot_b);
+            let evaluation = exact_evaluations.get(route_index);
+            let quote_accounts_same_slot = evaluation
+                .and_then(|item| item.get("all_quote_accounts_same_slot"))
+                .and_then(Value::as_bool);
+            let quote_snapshot_slot = coherent_quote_snapshot_slot(evaluation);
+
+            let route_keys = route_monitor_accounts.get(route_index);
+            let required_account_count = route_keys.map_or(0, HashSet::len);
+            let subscribed_account_count = route_keys.map_or(0, |keys| {
+                keys.iter()
+                    .filter(|key| subscribed_keys.contains(key))
+                    .count()
+            });
+            let subscription_coverage_complete = route_monitor_complete
+                .get(route_index)
+                .copied()
+                .unwrap_or(false)
+                && required_account_count > 0
+                && subscribed_account_count == required_account_count;
+
             serde_json::json!({
                 "flash_reserve": candidate.flash_reserve,
                 "loan_mint": candidate.loan_mint,
@@ -748,11 +865,32 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_a_dex": candidate.pool_a_dex,
                 "pool_b": candidate.pool_b,
                 "pool_b_dex": candidate.pool_b_dex,
+                "pool_a_liquidity_rank_raw": candidate.pool_a_rank.to_string(),
+                "pool_b_liquidity_rank_raw": candidate.pool_b_rank.to_string(),
+                "route_bottleneck_liquidity_rank_raw": route_bottleneck_liquidity_rank(candidate).to_string(),
                 "route_kind": route_kind(candidate.pool_a_dex, candidate.pool_b_dex),
+
+                // Last actual accountNotification slots; null means no WS update
+                // has been observed for that pool in the current connection epoch.
                 "pool_a_ws_slot": slot_a,
                 "pool_b_ws_slot": slot_b,
-                "pool_accounts_same_slot": pool_accounts_same_slot,
-                "ws_monitor_coverage_complete": route_monitor_complete.get(route_index).copied().unwrap_or(false),
+                "pool_a_ws_update_observed": slot_a.is_some(),
+                "pool_b_ws_update_observed": slot_b.is_some(),
+                "pool_accounts_same_slot": pool_ws_slots_same,
+                "pool_ws_slot_comparison": slot_comparison_label(pool_ws_slots_same),
+
+                // The exact quote reads both pools from one coherent HTTP snapshot.
+                "quote_snapshot_slot": quote_snapshot_slot,
+                "pool_a_quote_snapshot_slot": quote_snapshot_slot,
+                "pool_b_quote_snapshot_slot": quote_snapshot_slot,
+                "quote_snapshot_accounts_same_slot": quote_accounts_same_slot,
+
+                // This measures acknowledged dependency subscriptions, not updates.
+                "ws_required_account_count": required_account_count,
+                "ws_subscribed_account_count": subscribed_account_count,
+                "ws_subscription_coverage_complete": subscription_coverage_complete,
+                // Backward-compatible alias; prefer ws_subscription_coverage_complete.
+                "ws_monitor_coverage_complete": subscription_coverage_complete,
                 "status": "candidate_requires_exact_quote"
             })
         })
@@ -764,6 +902,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "service_mode": watch_seconds == 0,
         "discovery_transport": "official-meteora-raydium-kamino-rest-inventory",
         "live_monitor_transport": "solana-websocket-accountSubscribe",
+        "inventory_coverage": inventory_coverage,
+        "discovered_pool_count": discovered_pool_count,
+        "discovered_pool_counts_by_dex": discovered_pool_counts,
+        "monitored_pool_count": pools.len(),
+        "monitor_dropped_pool_count": monitor_dropped,
+        "exact_quote_selection": {
+            "limit": exact_limit,
+            "ordering": "round_robin_by_directional_dex_pair_then_bottleneck_liquidity",
+            "uses_marginal_price_spread": false,
+            "liquidity_rank_is_profitability_evidence": false
+        },
         "pool_counts": {
             "meteora_dlmm": dlmm_count,
             "meteora_damm_v2": damm_count,
@@ -776,7 +925,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "candidate_route_count": candidates.len(),
         "ws_subscribed_account_count": ws_account_keys.len(),
         "ws_account_notifications": ws_notifications,
+        "ws_clock_account_notifications": ws_clock_account_notifications,
         "ws_pool_account_notifications": ws_pool_account_notifications,
+        "ws_pool_accounts_with_update": ws_pool_accounts_with_update.len(),
+        "ws_vault_account_notifications": ws_vault_account_notifications,
+        "ws_vault_accounts_with_update": ws_vault_accounts_with_update.len(),
+        "ws_bin_array_account_notifications": ws_bin_array_account_notifications,
+        "ws_bin_array_accounts_with_update": ws_bin_array_accounts_with_update.len(),
+        "ws_tick_array_account_notifications": ws_tick_array_account_notifications,
+        "ws_tick_array_accounts_with_update": ws_tick_array_accounts_with_update.len(),
+        "ws_other_dependency_account_notifications": ws_other_dependency_account_notifications,
+        "ws_latest_pool_account_update_slot": pool_slots.values().copied().max(),
         "ws_dependency_account_notifications": ws_dependency_account_notifications,
         "ws_slot_notifications": ws_slot_notifications,
         "ws_connected_events": ws_connected_events,

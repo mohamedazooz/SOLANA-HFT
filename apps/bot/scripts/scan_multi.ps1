@@ -1,10 +1,25 @@
 param(
     [int]$MeteoraPageSize = 500,
     [int]$RaydiumPageSize = 200,
-    [int]$MaxPages = 10,
+    [int]$MaxPages = 0,
     [int]$WatchSeconds = 5,
     [int]$MaxExactRoutes = 0
 )
+
+# PowerShell 7 is required for bounded parallel API pagination. Relay parameters
+# explicitly when invoked from Windows PowerShell 5.1.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $pwsh = Get-Command pwsh -ErrorAction SilentlyContinue
+    if (-not $pwsh) { throw 'PowerShell 7 (pwsh) is required for parallel inventory pagination.' }
+    $pwshArgs = @('-NoLogo', '-NoProfile', '-File', $PSCommandPath,
+        '-MeteoraPageSize', $MeteoraPageSize,
+        '-RaydiumPageSize', $RaydiumPageSize,
+        '-MaxPages', $MaxPages,
+        '-WatchSeconds', $WatchSeconds,
+        '-MaxExactRoutes', $MaxExactRoutes)
+    & $pwsh.Source @pwshArgs
+    exit $LASTEXITCODE
+}
 
 $ErrorActionPreference = 'Stop'
 if ($MeteoraPageSize -lt 1 -or $RaydiumPageSize -lt 1 -or $MaxPages -lt 0 -or $WatchSeconds -lt 0 -or $MaxExactRoutes -lt 0) {
@@ -42,6 +57,37 @@ function Invoke-JsonWithRetry {
     }
 }
 
+function Invoke-ParallelJsonPages {
+    param(
+        [Parameter(Mandatory = $true)][int[]]$Pages,
+        [Parameter(Mandatory = $true)][string]$UriTemplate,
+        [int]$ThrottleLimit = 6
+    )
+
+    $results = @($Pages | ForEach-Object -Parallel {
+        $page = [int]$_
+        $template = $using:UriTemplate
+        $uri = $template.Replace('{page}', [string]$page)
+        $response = $null
+        $lastError = $null
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                $response = Invoke-RestMethod -Uri $uri -TimeoutSec 30 -ErrorAction Stop
+                break
+            } catch {
+                $lastError = $_
+                if ($attempt -lt 4) {
+                    Start-Sleep -Seconds ([int][Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15))
+                }
+            }
+        }
+        if ($null -eq $response) { throw "Page $page failed after retries: $lastError" }
+        [pscustomobject]@{ Page = $page; Response = $response }
+    } -ThrottleLimit $ThrottleLimit)
+
+    return @($results | Sort-Object Page)
+}
+
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 $pools = [System.Collections.Generic.List[object]]::new()
 $reserves = [System.Collections.Generic.List[object]]::new()
@@ -53,13 +99,17 @@ $meteoraPages = if ($MaxPages -gt 0) { [Math]::Min($meteoraReportedPages, $MaxPa
 if ($MaxPages -gt 0 -and $meteoraReportedPages -gt $MaxPages) {
     Write-Warning "Meteora inventory truncated: API reports $meteoraReportedPages pages; MaxPages=$MaxPages"
 }
-for ($page = 1; $page -le $meteoraPages; $page++) {
-    Write-Host "Meteora page $page/$meteoraPages"
-    if ($page -eq 1) {
-        $response = $firstMeteora
-    } else {
-        $response = Invoke-JsonWithRetry -Uri "https://dlmm.datapi.meteora.ag/pools?page=$page&page_size=$MeteoraPageSize" -TimeoutSec 30
-    }
+$meteoraPageResponses = [System.Collections.Generic.List[object]]::new()
+$meteoraPageResponses.Add([pscustomobject]@{ Page = 1; Response = $firstMeteora })
+if ($meteoraPages -gt 1) {
+    Write-Host "Fetching Meteora DLMM pages 2-$meteoraPages with bounded parallelism (6 workers)..."
+    $remainingPages = Invoke-ParallelJsonPages -Pages (2..$meteoraPages) -UriTemplate "https://dlmm.datapi.meteora.ag/pools?page={page}&page_size=$MeteoraPageSize" -ThrottleLimit 6
+    foreach ($pageResult in $remainingPages) { $meteoraPageResponses.Add($pageResult) }
+}
+$meteoraPagesScanned = 0
+foreach ($pageResult in $meteoraPageResponses) {
+    $meteoraPagesScanned++
+    $response = $pageResult.Response
     foreach ($pool in @($response.data)) {
         if ($pool.is_blacklisted -eq $true) { continue }
         if (-not $pool.address -or -not $pool.token_x.address -or -not $pool.token_y.address) { continue }
@@ -75,13 +125,25 @@ for ($page = 1; $page -le $meteoraPages; $page++) {
 
 Write-Host 'Discovering Meteora DAMM v2 pools...'
 $dammPageSize = [Math]::Min($MeteoraPageSize, 500)
+$dammReportedPages = 0
+$dammPages = 0
+$dammPagesScanned = 0
+$dammAvailable = $false
 try {
     $firstDamm = Invoke-JsonWithRetry -Uri "https://damm-v2.datapi.meteora.ag/pools?page=1&page_size=$dammPageSize" -TimeoutSec 30
+    $dammAvailable = $true
     $dammReportedPages = [Math]::Max(1, [int]$firstDamm.pages)
     $dammPages = if ($MaxPages -gt 0) { [Math]::Min($dammReportedPages, [Math]::Max(1, [int][Math]::Ceiling($MaxPages / 2.0))) } else { $dammReportedPages }
-    for ($page = 1; $page -le $dammPages; $page++) {
-        Write-Host "Meteora DAMM v2 page $page/$dammPages"
-        $response = if ($page -eq 1) { $firstDamm } else { Invoke-JsonWithRetry -Uri "https://damm-v2.datapi.meteora.ag/pools?page=$page&page_size=$dammPageSize" -TimeoutSec 30 }
+    $dammPageResponses = [System.Collections.Generic.List[object]]::new()
+    $dammPageResponses.Add([pscustomobject]@{ Page = 1; Response = $firstDamm })
+    if ($dammPages -gt 1) {
+        Write-Host "Fetching Meteora DAMM v2 pages 2-$dammPages with bounded parallelism (4 workers)..."
+        $remainingDammPages = Invoke-ParallelJsonPages -Pages (2..$dammPages) -UriTemplate "https://damm-v2.datapi.meteora.ag/pools?page={page}&page_size=$dammPageSize" -ThrottleLimit 4
+        foreach ($pageResult in $remainingDammPages) { $dammPageResponses.Add($pageResult) }
+    }
+    foreach ($pageResult in $dammPageResponses) {
+        $dammPagesScanned++
+        $response = $pageResult.Response
         foreach ($pool in @($response.data)) {
             if ($pool.is_blacklisted -eq $true) { continue }
             if (-not $pool.address -or -not $pool.token_x.address -or -not $pool.token_y.address) { continue }
@@ -100,10 +162,13 @@ try {
 }
 
 Write-Host 'Discovering Raydium CLMM & CPMM pools (sorted by liquidity)...'
+$raydiumCoverage = [ordered]@{}
 foreach ($raydiumType in @('concentrated', 'standard')) {
+    $raydiumPagesScanned = 0
     $raydiumHasNextPage = $false
     for ($page = 1; ; $page++) {
         Write-Host "Raydium ($raydiumType) page $page"
+        $raydiumPagesScanned++
         $url = "https://api-v3.raydium.io/pools/info/list?poolType=$raydiumType&poolSortField=liquidity&sortType=desc&pageSize=$RaydiumPageSize&page=$page"
         $response = Invoke-JsonWithRetry -Uri $url -TimeoutSec 30
         if (-not $response.data.data) { break }
@@ -123,6 +188,7 @@ foreach ($raydiumType in @('concentrated', 'standard')) {
         if (-not $raydiumHasNextPage) { break }
         if ($MaxPages -gt 0 -and $page -ge $MaxPages) { break }
     }
+    $raydiumCoverage[$raydiumType] = [ordered]@{ pages_scanned = $raydiumPagesScanned; api_has_next_page = [bool]$raydiumHasNextPage; complete = (-not [bool]$raydiumHasNextPage) }
 }
 
 Write-Host 'Discovering Kamino reserves across mainnet markets...'
@@ -156,7 +222,21 @@ if ($reserves.Count -eq 0) { throw 'No Kamino reserve metrics were returned for 
 Write-Host "Kamino markets queried=$marketCount; unique reserve accounts=$($reserves.Count)"
 
 $inventoryPath = Join-Path $env:TEMP 'solana-hft-multi-dex-inventory.json'
+$poolCountsByDex = [ordered]@{}
+foreach ($group in @($pools | Group-Object dex)) { if ($group.Name) { $poolCountsByDex[$group.Name] = $group.Count } }
+$raydiumComplete = @($raydiumCoverage.Values | Where-Object { -not $_.complete }).Count -eq 0
+$inventoryComplete = ($meteoraPages -ge $meteoraReportedPages) -and $dammAvailable -and ($dammPagesScanned -ge $dammReportedPages) -and $raydiumComplete
+$coverage = [ordered]@{
+    complete = $inventoryComplete
+    configured_max_pages = $MaxPages
+    meteora_dlmm = [ordered]@{ pages_scanned = $meteoraPages; pages_reported = $meteoraReportedPages; complete = ($meteoraPages -ge $meteoraReportedPages) }
+    meteora_damm_v2 = [ordered]@{ available = $dammAvailable; pages_scanned = $dammPagesScanned; pages_reported = $dammReportedPages; complete = ($dammAvailable -and $dammPagesScanned -ge $dammReportedPages) }
+    raydium = $raydiumCoverage
+    pools_collected = $pools.Count
+    pools_by_dex = $poolCountsByDex
+}
 $inventory = [ordered]@{
+    coverage = $coverage
     generated_at_utc = [DateTime]::UtcNow.ToString('o')
     kamino_markets_scanned = $marketCount
     pools = $pools.ToArray()
@@ -165,7 +245,8 @@ $inventory = [ordered]@{
 $json = ConvertTo-Json -InputObject $inventory -Depth 8
 [System.IO.File]::WriteAllText($inventoryPath, $json, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "Inventory ready: pools=$($pools.Count), Kamino reserves=$($reserves.Count)"
+Write-Host "Inventory ready: pools=$($pools.Count), Kamino reserves=$($reserves.Count); pagination_complete=$inventoryComplete"
+Write-Host ("Coverage: " + (ConvertTo-Json -InputObject $coverage -Depth 8 -Compress))
 Write-Host "Inventory file: $inventoryPath"
 
 $env:SCAN_INVENTORY_FILE = $inventoryPath
@@ -173,5 +254,10 @@ $env:SCAN_WATCH_SECONDS = [string]$WatchSeconds
 $env:SCAN_MAX_EXACT_ROUTES = [string]$MaxExactRoutes
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'
-& cargo run --locked -p bot --bin scan_multi
+$cargoArgs = @('run', '--locked', '-p', 'bot', '--bin', 'scan_multi')
+if ($env:OS -eq 'Windows_NT') {
+    # Match the Windows vendored-OpenSSL feature used by the local validation workflow.
+    $cargoArgs += @('--features', 'windows-openssl-vendored')
+}
+& cargo @cargoArgs
 exit $LASTEXITCODE
