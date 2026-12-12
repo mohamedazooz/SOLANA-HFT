@@ -51,14 +51,27 @@ The amount search combines:
 
 1. A bounded geometric/linear candidate grid over the borrow domain.
 2. first_step_depth hints to sample around local price movement.
-3. Adapter-provided cumulative bin/tick/range boundaries and neighbouring raw
-   inputs (boundary - 1, boundary, boundary + 1).
-4. Exact Bellman route evaluation for every selected amount.
+3. Adapter-provided cumulative bin/tick/range boundaries for every edge in
+   each simple route prefix. A downstream boundary is inverted to a loan-mint
+   input amount by integer bisection over exact quotes through the prefix; no
+   spot-rate multiplication is used for this conversion.
+4. Each mapped boundary contributes its immediate integer neighbours
+   (boundary - 1, boundary, boundary + 1), preserving protocol rounding edges.
+5. A stratified boundary sampler allocates points across directed pool/path
+   groups so a DLMM's large bin count cannot crowd out another pool's tick or
+   DAMM range boundary.
+6. Exact Bellman route evaluation for every selected amount.
 
 The default search is bounded (128 amount candidates and 128 graph states per
 amount in the current scanner). The strategy library accepts explicit budgets.
-It reports skipped amount candidates, infeasible inputs, exact quote attempts,
-depth rejections, memoized-state hits and graph truncation. A bounded search is
+It reports boundaries seen, sampled, mapped back to the loan mint, rejected
+during inversion, path-search states and truncation, as well as retained
+loan-mint boundary inputs. The inverse search caches prefix quotes and finds
+the threshold within the currently quote-feasible input interval. It assumes
+the adapter's exact-in output is monotone over that interval; the final
+amount is still re-quoted by the canonical evaluator. It also reports skipped
+amount candidates, infeasible inputs, exact quote attempts, depth rejections,
+memoized-state hits and graph truncation. A bounded search is
 not an exhaustive search of every integer u64 input. If an amount or graph
 budget is exhausted, candidate_set_fully_evaluated is false and the scanner
 must not mark the amount as globally optimal.

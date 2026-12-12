@@ -380,6 +380,16 @@ fn evaluate_candidate_inner(
         serde_json::json!({"status":"skipped","reason":reason})
     };
 
+    let depth_search_diagnostics = serde_json::json!({
+        "boundaries_seen": bellman.depth_boundaries_seen,
+        "boundaries_sampled": bellman.depth_boundaries_sampled,
+        "boundaries_mapped_to_loan_input": bellman.depth_boundaries_mapped,
+        "boundary_mapping_rejections": bellman.depth_boundary_mapping_rejections,
+        "path_states_visited": bellman.depth_path_states_visited,
+        "search_truncated": bellman.depth_search_truncated,
+        "selected_boundary_inputs_raw": bellman.depth_boundary_inputs
+    });
+
     Ok(serde_json::json!({
         "status": status,
         "simulation": simulation,
@@ -430,6 +440,7 @@ fn evaluate_candidate_inner(
         "bellman_memoized_state_hits": bellman.memoized_hits,
         "bellman_truncated_searches": bellman.truncated_searches,
         "bellman_depth_boundary_candidates": bellman.depth_boundary_candidates,
+        "bellman_depth_search": depth_search_diagnostics,
         "pool_depths": [
             {
                 "pool": selected_pool_a.to_string(),
