@@ -163,6 +163,26 @@ fn exact_quote_selection_round_robins_dex_pairs_and_ranks_weaker_leg() {
             pool_b: Pubkey::new_from_array([id.wrapping_add(1); 32]),
             pool_b_dex: dex_b,
             pool_b_rank: rank_b,
+            route_hops: vec![
+                RouteHop {
+                    pool: Pubkey::new_from_array([id; 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint,
+                        output_mint: mid,
+                    },
+                },
+                RouteHop {
+                    pool: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid,
+                        output_mint: mint,
+                    },
+                },
+            ],
+            route_dexes: vec![dex_a, dex_b],
+            route_ranks: vec![rank_a, rank_b],
         };
     let mut candidates = vec![
         make(1, "Meteora-DLMM", "Meteora-DLMM", 100, 200),
@@ -316,17 +336,43 @@ fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
 
 #[test]
 fn route_monitor_keys_exclude_the_clock_sysvar() {
+    let flash_reserve = Pubkey::new_unique();
+    let wsol_reserve = Pubkey::new_unique();
+    let loan_mint = Pubkey::new_unique();
+    let mid_mint = Pubkey::new_unique();
+    let pool_a = Pubkey::new_unique();
+    let pool_b = Pubkey::new_unique();
     let candidate = Candidate {
-        flash_reserve: Pubkey::new_unique(),
-        wsol_reserve: Some(Pubkey::new_unique()),
-        loan_mint: Pubkey::new_unique(),
-        mid_mint: Pubkey::new_unique(),
-        pool_a: Pubkey::new_unique(),
+        flash_reserve,
+        wsol_reserve: Some(wsol_reserve),
+        loan_mint,
+        mid_mint,
+        pool_a,
         pool_a_dex: "Meteora-DLMM",
         pool_a_rank: 0,
-        pool_b: Pubkey::new_unique(),
+        pool_b,
         pool_b_dex: "Raydium-CLMM",
         pool_b_rank: 0,
+        route_hops: vec![
+            RouteHop {
+                pool: pool_a,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: loan_mint,
+                    output_mint: mid_mint,
+                },
+            },
+            RouteHop {
+                pool: pool_b,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::Y_TO_X,
+                    input_mint: mid_mint,
+                    output_mint: loan_mint,
+                },
+            },
+        ],
+        route_dexes: vec!["Meteora-DLMM", "Raydium-CLMM"],
+        route_ranks: vec![0, 0],
     };
     let discovered_bin_array = Pubkey::new_unique();
     let evaluation = serde_json::json!({

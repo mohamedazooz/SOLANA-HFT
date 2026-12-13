@@ -251,6 +251,7 @@ fn probe_candidate_cu(
         &loop_def,
         candidate.mid_mint,
         candidate.wsol_reserve,
+        &[candidate.pool_a, candidate.pool_b],
     )?;
     let costs = &cost_quote.costs;
     let sizing = optimize_loan_amount(

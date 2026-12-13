@@ -77,8 +77,9 @@ pub(super) fn load_dotenv() -> Result<(), Box<dyn Error>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
+    let raw = raw.trim_start_matches('\u{feff}');
     for line in raw.lines() {
-        let line = line.trim();
+        let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }

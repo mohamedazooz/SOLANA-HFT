@@ -15,7 +15,8 @@ PowerShell setup:
     RUST_LOG=info .\target\release\bot.exe --config config.json
 
 Run initially in read-only or shadow. Live signing/submission remains
-disabled by default.
+disabled by default. The process loads `.env` from the working directory and
+ignores a leading UTF-8 BOM.
 
 | Flag | Default | Meaning |
 |---|---:|---|

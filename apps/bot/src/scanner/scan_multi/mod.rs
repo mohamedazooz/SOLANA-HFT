@@ -9,7 +9,9 @@ use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter};
+use arb_protocol_interface::{
+    DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
+};
 use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
@@ -19,7 +21,7 @@ use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, Spr
 use arb_strategy::{
     derive_leg_direction, optimize_bellman_loan_amount,
     optimizer::{optimize_loan_amount, SizingBounds},
-    ArbLoop, ExternalCosts, RouteGraph,
+    ArbLoop, ExternalCosts, LegDirection, RouteGraph, RouteHop,
 };
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
@@ -47,7 +49,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
-const DEFAULT_WS_SHARD_SIZE: usize = 100;
+const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
 /// Compare WebSocket update slots only when both pools have an observed update.
@@ -169,6 +171,11 @@ struct Candidate {
     pool_b: Pubkey,
     pool_b_dex: &'static str,
     pool_b_rank: u128,
+    /// Ordered closed WSOL route. The first/last fields above remain as
+    /// compatibility metadata for the existing two-leg reporting surface.
+    route_hops: Vec<RouteHop>,
+    route_dexes: Vec<&'static str>,
+    route_ranks: Vec<u128>,
 }
 
 fn resolve_min_loan_amount(raw: Option<&str>, default: u64) -> Result<u64, String> {
@@ -213,13 +220,15 @@ mod snapshot;
 pub use cu_probe::run_cu_probe;
 pub use run::run;
 
+#[cfg(test)]
+use candidates::route_kind;
 use candidates::{
-    build_candidates, count_multi_pool_pairs, prioritize_candidates,
-    route_bottleneck_liquidity_rank, route_kind,
+    build_candidates, build_global_candidates, count_multi_pool_pairs, prioritize_candidates,
+    route_bottleneck_liquidity_rank, route_kind_for_dexes,
 };
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, take_dirty_budget,
+    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
 };
 use env::{
     env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,

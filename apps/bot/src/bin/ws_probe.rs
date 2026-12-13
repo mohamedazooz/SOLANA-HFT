@@ -17,8 +17,9 @@ fn load_dotenv_file() -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => return Err(err.into()),
     };
 
+    let raw = raw.trim_start_matches('\u{feff}');
     for (index, line) in raw.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }

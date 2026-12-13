@@ -293,17 +293,24 @@ pub(super) fn external_costs(
     loop_def: &ArbLoop,
     mid_mint: Pubkey,
     wsol_reserve: Option<Pubkey>,
+    writable_pool_accounts: &[Pubkey],
 ) -> Result<ExternalCostQuote, Box<dyn Error>> {
     let (base_fee_lamports, base_fee_configured) = configured_lamports(
         "SCAN_BASE_FEE_LAMPORTS",
         arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
     )?;
+    let fallback_writable_accounts = [loop_def.pool_a, loop_def.pool_b];
+    let priority_fee_accounts = if writable_pool_accounts.is_empty() {
+        fallback_writable_accounts.as_slice()
+    } else {
+        writable_pool_accounts
+    };
     let (
         priority_fee_lamports,
         priority_fee_source,
         priority_fee_sample_count,
         priority_fee_percentile_bps,
-    ) = priority_fee_quote(rpc_urls, &[loop_def.pool_a, loop_def.pool_b])?;
+    ) = priority_fee_quote(rpc_urls, priority_fee_accounts)?;
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.

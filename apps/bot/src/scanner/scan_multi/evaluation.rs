@@ -59,28 +59,28 @@ pub(super) fn evaluate_candidate(
     }
 }
 
-fn combine_discovered_keys(first: &DiscoveredKeys, second: &DiscoveredKeys) -> DiscoveredKeys {
-    let mut required = first
-        .required
+fn combine_discovered_key_sets(sets: &[DiscoveredKeys]) -> DiscoveredKeys {
+    let mut required = sets
         .iter()
-        .chain(second.required.iter())
-        .copied()
+        .flat_map(|set| set.required.iter().copied())
         .collect::<Vec<_>>();
     required.sort_unstable();
     required.dedup();
 
     let required_set = required.iter().copied().collect::<HashSet<_>>();
-    let mut optional = first
-        .optional
+    let mut optional = sets
         .iter()
-        .chain(second.optional.iter())
-        .copied()
+        .flat_map(|set| set.optional.iter().copied())
         .filter(|key| !required_set.contains(key))
         .collect::<Vec<_>>();
     optional.sort_unstable();
     optional.dedup();
-
     DiscoveredKeys { required, optional }
+}
+
+#[cfg(test)]
+fn combine_discovered_keys(first: &DiscoveredKeys, second: &DiscoveredKeys) -> DiscoveredKeys {
+    combine_discovered_key_sets(&[first.clone(), second.clone()])
 }
 
 fn evaluate_candidate_inner(
@@ -90,17 +90,33 @@ fn evaluate_candidate_inner(
     flash: &KaminoKlendAdapter,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    if candidate.route_hops.len() < 2
+        || candidate.route_hops.len() > arb_strategy::graph::MAX_ROUTE_HOPS
+    {
+        return Err(format!(
+            "candidate route must contain 2..={} hops, got {}",
+            arb_strategy::graph::MAX_ROUTE_HOPS,
+            candidate.route_hops.len()
+        )
+        .into());
+    }
     let mut base_keys = vec![
-        candidate.pool_a,
-        candidate.pool_b,
         candidate.flash_reserve,
         candidate.loan_mint,
-        candidate.mid_mint,
         CLOCK_SYSVAR_ID,
     ];
+    for hop in &candidate.route_hops {
+        base_keys.extend([
+            hop.pool,
+            hop.direction.input_mint,
+            hop.direction.output_mint,
+        ]);
+    }
     if let Some(wsol_reserve) = candidate.wsol_reserve {
         base_keys.push(wsol_reserve);
     }
+    base_keys.sort_unstable();
+    base_keys.dedup();
     monitored_keys.extend(
         base_keys
             .iter()
@@ -110,32 +126,58 @@ fn evaluate_candidate_inner(
     let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
     bootstrap.coherent(0)?;
 
-    let pair_a = dex.pool_mints(&candidate.pool_a, &bootstrap)?;
-    let pair_b = dex.pool_mints(&candidate.pool_b, &bootstrap)?;
-    if pair_a.other(&candidate.loan_mint) != Some(candidate.mid_mint)
-        || pair_b.other(&candidate.mid_mint) != Some(candidate.loan_mint)
-    {
-        return Err("candidate pool mints do not form a closed two-pool cycle".into());
+    // Validate the complete directed cycle against decoded on-chain mints and
+    // hydrate both directions of each pool, so Bellman can compare alternative
+    // orderings without silently missing the reverse bin/tick account set.
+    let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    for (index, hop) in candidate.route_hops.iter().enumerate() {
+        let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
+        let verified = derive_leg_direction(
+            dex,
+            &hop.pool,
+            &bootstrap,
+            &hop.direction.input_mint,
+            Some(&hop.direction.output_mint),
+        )?;
+        if verified != hop.direction {
+            return Err(format!(
+                "candidate route hop {index} direction differs from decoded pool mints"
+            )
+            .into());
+        }
+        let reverse_input = hop.direction.output_mint;
+        let reverse = swap_for_input(pair, reverse_input)?;
+        initial_sets.push(dex.discover_account_keys(
+            &hop.pool,
+            &bootstrap,
+            hop.direction.swap_for_y,
+        )?);
+        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
     }
-    let direction_a = swap_for_input(pair_a, candidate.loan_mint)?;
-    let direction_b = swap_for_input(pair_b, candidate.mid_mint)?;
-    // Bellman may select either pool first. Hydrate quote dependencies for
-    // both directions of both pools so the reverse ordering is just as
-    // executable as the inventory's original A->B order.
-    let reverse_direction_a = swap_for_input(pair_a, candidate.mid_mint)?;
-    let reverse_direction_b = swap_for_input(pair_b, candidate.loan_mint)?;
-
-    let initial_a = dex.discover_account_keys(&candidate.pool_a, &bootstrap, direction_a)?;
-    let initial_a_reverse =
-        dex.discover_account_keys(&candidate.pool_a, &bootstrap, reverse_direction_a)?;
-    let initial_b = dex.discover_account_keys(&candidate.pool_b, &bootstrap, direction_b)?;
-    let initial_b_reverse =
-        dex.discover_account_keys(&candidate.pool_b, &bootstrap, reverse_direction_b)?;
-    let initial_a_all = combine_discovered_keys(&initial_a, &initial_a_reverse);
-    let initial_b_all = combine_discovered_keys(&initial_b, &initial_b_reverse);
+    if candidate
+        .route_hops
+        .first()
+        .map(|hop| hop.direction.input_mint)
+        != Some(candidate.loan_mint)
+        || candidate
+            .route_hops
+            .last()
+            .map(|hop| hop.direction.output_mint)
+            != Some(candidate.loan_mint)
+        || candidate
+            .route_hops
+            .windows(2)
+            .any(|pair| pair[0].direction.output_mint != pair[1].direction.input_mint)
+    {
+        return Err("candidate route is not a continuous closed WSOL cycle".into());
+    }
+    let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
-    let first_keys =
-        merge_discovered_keys(&base_keys, &initial_a_all, &initial_b_all, &initial_flash);
+    let empty = DiscoveredKeys {
+        required: Vec::new(),
+        optional: Vec::new(),
+    };
+    let first_keys = merge_discovered_keys(&base_keys, &initial_all, &empty, &initial_flash);
     monitored_keys.extend(
         first_keys
             .iter()
@@ -143,47 +185,42 @@ fn evaluate_candidate_inner(
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
-    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_a)?;
-    ensure_pool_unchanged(&bootstrap, &discovery_view, &candidate.pool_b)?;
+    for hop in &candidate.route_hops {
+        ensure_pool_unchanged(&bootstrap, &discovery_view, &hop.pool)?;
+    }
 
-    // Re-discover after loading optional bitmap extensions. CLMM/DLMM can
-    // select a different auxiliary-account working set when the extension
-    // exists, so the final account set is closed over this second pass.
-    let refined_a = dex.discover_account_keys(&candidate.pool_a, &discovery_view, direction_a)?;
-    let refined_a_reverse =
-        dex.discover_account_keys(&candidate.pool_a, &discovery_view, reverse_direction_a)?;
-    let refined_b = dex.discover_account_keys(&candidate.pool_b, &discovery_view, direction_b)?;
-    let refined_b_reverse =
-        dex.discover_account_keys(&candidate.pool_b, &discovery_view, reverse_direction_b)?;
-    let refined_a_all = combine_discovered_keys(&refined_a, &refined_a_reverse);
-    let refined_b_all = combine_discovered_keys(&refined_b, &refined_b_reverse);
+    // Re-discover after optional bitmap/tick extensions have been hydrated.
+    let mut refined_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    for hop in &candidate.route_hops {
+        let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
+        let reverse = swap_for_input(pair, hop.direction.output_mint)?;
+        refined_sets.push(dex.discover_account_keys(
+            &hop.pool,
+            &discovery_view,
+            hop.direction.swap_for_y,
+        )?);
+        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
+    }
+    let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
-    let final_keys =
-        merge_discovered_keys(&first_keys, &refined_a_all, &refined_b_all, &refined_flash);
+    let final_keys = merge_discovered_keys(&first_keys, &refined_all, &empty, &refined_flash);
     monitored_keys.extend(
         final_keys
             .iter()
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    // The refined dependency closure often matches the first hydrated set.
-    // Reuse that immutable coherent snapshot instead of issuing an identical
-    // third getMultipleAccounts round when no new bitmap/bin/tick key appeared.
     let view = if final_keys == first_keys {
         discovery_view.clone()
     } else {
         fetch_snapshot_view(urls, &final_keys)?
     };
-    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_a)?;
-    ensure_pool_unchanged(&bootstrap, &view, &candidate.pool_b)?;
+    for hop in &candidate.route_hops {
+        ensure_pool_unchanged(&bootstrap, &view, &hop.pool)?;
+    }
     view.coherent(0)?;
 
-    for key in refined_a_all
-        .required
-        .iter()
-        .chain(refined_b_all.required.iter())
-        .chain(refined_flash.iter())
-    {
+    for key in refined_all.required.iter().chain(refined_flash.iter()) {
         if view.get(key).is_none() {
             return Err(
                 format!("required quote account missing from coherent snapshot: {key}").into(),
@@ -191,11 +228,21 @@ fn evaluate_candidate_inner(
         }
     }
 
+    let first_pool = candidate
+        .route_hops
+        .first()
+        .ok_or("candidate route has no first hop")?
+        .pool;
+    let last_pool = candidate
+        .route_hops
+        .last()
+        .ok_or("candidate route has no last hop")?
+        .pool;
     let loop_def = ArbLoop {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
-        pool_a: candidate.pool_a,
-        pool_b: candidate.pool_b,
+        pool_a: first_pool,
+        pool_b: last_pool,
     };
     let reserve_snapshot = view
         .get(&candidate.flash_reserve)
@@ -225,6 +272,11 @@ fn evaluate_candidate_inner(
         .mint_identity(&candidate.pool_a, &view, &candidate.mid_mint)?
         .decimals;
 
+    let route_pool_keys = candidate
+        .route_hops
+        .iter()
+        .map(|hop| hop.pool)
+        .collect::<Vec<_>>();
     let cost_quote = external_costs(
         urls,
         dex,
@@ -233,6 +285,7 @@ fn evaluate_candidate_inner(
         &loop_def,
         candidate.mid_mint,
         candidate.wsol_reserve,
+        &route_pool_keys,
     )?;
     let mut modeled_costs = cost_quote.costs;
 
@@ -255,10 +308,16 @@ fn evaluate_candidate_inner(
         .unwrap_or(128)
         .clamp(1, 4_096);
 
-    // Build Bellman over the same coherent, fully hydrated snapshot.
+    // Build Bellman over every pool in the candidate cycle, using the same
+    // coherent and dependency-complete snapshot for all exact quotes.
     let mut route_graph = RouteGraph::new();
-    route_graph.add_pool_from_view(candidate.pool_a, dex, &view)?;
-    route_graph.add_pool_from_view(candidate.pool_b, dex, &view)?;
+    for pool in &route_pool_keys {
+        route_graph.add_pool_from_view(*pool, dex, &view)?;
+    }
+    let max_route_hops = candidate
+        .route_hops
+        .len()
+        .clamp(2, arb_strategy::graph::MAX_ROUTE_HOPS);
 
     let run_bellman = |costs: &ExternalCosts| -> Result<_, Box<dyn Error>> {
         optimize_bellman_loan_amount(
@@ -272,7 +331,7 @@ fn evaluate_candidate_inner(
                 min_loan_amount,
                 max_loan_amount: reserve_available,
             },
-            2,
+            max_route_hops,
             max_candidates,
             max_states_per_candidate,
             64,
@@ -354,53 +413,109 @@ fn evaluate_candidate_inner(
         None
     };
 
-    if bellman.plan.route.hops.len() != 2 {
-        return Err(format!(
-            "scanner execution supports exactly two swap legs, Bellman returned {}",
-            bellman.plan.route.hops.len()
-        )
-        .into());
-    }
-    let selected_hop_a = &bellman.plan.route.hops[0];
-    let selected_hop_b = &bellman.plan.route.hops[1];
+    let selected_hop_a = bellman
+        .plan
+        .route
+        .hops
+        .first()
+        .ok_or("Bellman returned an empty route")?;
+    let selected_hop_b = bellman
+        .plan
+        .route
+        .hops
+        .last()
+        .ok_or("Bellman returned an empty route")?;
     let selected_pool_a = selected_hop_a.pool;
     let selected_pool_b = selected_hop_b.pool;
-    let selected_pool_a_dex = if selected_pool_a == candidate.pool_a {
-        candidate.pool_a_dex
-    } else {
-        candidate.pool_b_dex
+    let route_dex_for_pool = |pool: Pubkey| {
+        candidate
+            .route_hops
+            .iter()
+            .position(|hop| hop.pool == pool)
+            .and_then(|index| candidate.route_dexes.get(index).copied())
+            .unwrap_or("Unknown")
     };
-    let selected_pool_b_dex = if selected_pool_b == candidate.pool_a {
-        candidate.pool_a_dex
-    } else {
-        candidate.pool_b_dex
-    };
+    let selected_pool_a_dex = route_dex_for_pool(selected_pool_a);
+    let selected_pool_b_dex = route_dex_for_pool(selected_pool_b);
+    let selected_route_dexes = bellman
+        .plan
+        .route
+        .hops
+        .iter()
+        .map(|hop| route_dex_for_pool(hop.pool))
+        .collect::<Vec<_>>();
+    let selected_route_hop_count = bellman.plan.route.hops.len();
     let selected_loop = ArbLoop {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
         pool_a: selected_pool_a,
         pool_b: selected_pool_b,
     };
-    let marginal_spread_verdict = flash_fee_fraction
-        .map(|fee| marginal_spread_filter(&selected_loop, dex, Some(fee), 0, &view))
-        .unwrap_or(SpreadVerdict::Unknown);
+    let marginal_spread_verdict = if selected_route_hop_count == 2 {
+        flash_fee_fraction
+            .map(|fee| marginal_spread_filter(&selected_loop, dex, Some(fee), 0, &view))
+            .unwrap_or(SpreadVerdict::Unknown)
+    } else {
+        SpreadVerdict::Unknown
+    };
+    let selected_route_steps = bellman
+        .plan
+        .route
+        .hops
+        .iter()
+        .zip(bellman.plan.legs.iter())
+        .enumerate()
+        .map(|(index, (hop, quote))| {
+            serde_json::json!({
+                "hop_index": index,
+                "pool": hop.pool,
+                "dex": selected_route_dexes.get(index).copied().unwrap_or("Unknown"),
+                "input_mint": hop.direction.input_mint,
+                "output_mint": hop.direction.output_mint,
+                "swap_for_y": format!("{:?}", hop.direction.swap_for_y),
+                "amount_in_raw": quote.consumed_input,
+                "amount_out_raw": quote.amount_out,
+                "fee_raw": quote.fee,
+                "protocol_fee_raw": quote.protocol_fee,
+                "creator_fee_raw": quote.creator_fee,
+                "input_transfer_fee_raw": quote.input_transfer_fee,
+                "output_transfer_fee_raw": quote.output_transfer_fee,
+                "required_account_count": quote.required_accounts.len(),
+                "price_impact_bps": quote.price_impact_bps,
+                "next_initialized_tick": quote.next_initialized_tick,
+                "end_bin": quote.end_bin
+            })
+        })
+        .collect::<Vec<_>>();
+    let selected_route_pool_depths = bellman
+        .plan
+        .route
+        .hops
+        .iter()
+        .enumerate()
+        .map(|(index, hop)| {
+            let depth = dex.depth_profile(&hop.pool, &view, hop.direction.swap_for_y);
+            let boundary_count = dex
+                .depth_boundaries(&hop.pool, &view, hop.direction.swap_for_y)
+                .map_or(0, |boundaries| boundaries.len());
+            serde_json::json!({
+                "hop_index": index,
+                "pool": hop.pool,
+                "dex": selected_route_dexes.get(index).copied().unwrap_or("Unknown"),
+                "mechanism": format!("{:?}", dex.mechanism(&hop.pool, &view)),
+                "absorbable_input_hint_raw": depth.map(|profile| profile.absorbable_input.to_string()),
+                "first_step_depth_raw": depth.map(|profile| profile.first_step_depth),
+                "step_bps": depth.map(|profile| profile.step_bps),
+                "depth_boundary_count": boundary_count
+            })
+        })
+        .collect::<Vec<_>>();
     let leg_a_marginal_rate = dex
         .depth_profile(&selected_pool_a, &view, selected_hop_a.direction.swap_for_y)
         .and_then(|depth| depth.rate());
     let leg_b_marginal_rate = dex
         .depth_profile(&selected_pool_b, &view, selected_hop_b.direction.swap_for_y)
         .and_then(|depth| depth.rate());
-    let selected_pool_a_depth =
-        dex.depth_profile(&selected_pool_a, &view, selected_hop_a.direction.swap_for_y);
-    let selected_pool_b_depth =
-        dex.depth_profile(&selected_pool_b, &view, selected_hop_b.direction.swap_for_y);
-    let selected_pool_a_boundary_count = dex
-        .depth_boundaries(&selected_pool_a, &view, selected_hop_a.direction.swap_for_y)
-        .map_or(0, |boundaries| boundaries.len());
-    let selected_pool_b_boundary_count = dex
-        .depth_boundaries(&selected_pool_b, &view, selected_hop_b.direction.swap_for_y)
-        .map_or(0, |boundaries| boundaries.len());
-
     // The current executor composes two swap instructions. Keep the Bellman
     // output constrained to that verified surface until variable-hop
     // instruction composition has its own end-to-end parity tests.
@@ -426,13 +541,29 @@ fn evaluate_candidate_inner(
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
     if plan.net_profit_raw > 0 && costs_complete && !candidate_set_fully_evaluated {
         status = "positive_estimate_optimizer_budget_incomplete";
+    } else if plan.net_profit_raw > 0
+        && costs_complete
+        && candidate_set_fully_evaluated
+        && selected_route_hop_count > 2
+    {
+        status = "positive_quote_multi_hop_executor_not_ready";
     }
     let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
     } else {
         serde_json::Value::Null
     };
-    let simulation = if optimal_loan_amount.is_some() {
+    let is_sol_loan = candidate.loan_mint == WSOL_MINT && loan_mint_decimals == 9;
+    let sol_amount = |raw: i128| is_sol_loan.then(|| format_sol_from_lamports(raw));
+    let simulation = if selected_route_hop_count > 2 {
+        serde_json::json!({
+            "status": "skipped",
+            "reason": "current_transaction_composer_supports_two_swap_instructions_only",
+            "route_hop_count": selected_route_hop_count,
+            "transaction_signed": false,
+            "transaction_submitted": false
+        })
+    } else if optimal_loan_amount.is_some() {
         match std::env::var("SCAN_SIMULATE").as_deref() {
             Ok("1") | Ok("true") | Ok("yes") => match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
@@ -501,13 +632,42 @@ fn evaluate_candidate_inner(
         "status": status,
         "simulation": simulation,
         "loan_mint": candidate.loan_mint,
+        "profit_currency": if is_sol_loan { "SOL" } else { "loan_mint" },
+        "optimal_loan_amount_sol": if is_sol_loan {
+            optimal_loan_amount.map(|amount| format_sol_from_lamports(i128::from(amount)))
+        } else {
+            None
+        },
+        "best_evaluated_loan_amount_sol": sol_amount(i128::from(plan.loan_amount)),
+        "total_repayment_sol": sol_amount(i128::from(plan.total_repayment)),
+        "gross_profit_sol": sol_amount(plan.gross_profit_raw),
+        "profit_after_modeled_costs_sol": sol_amount(plan.net_profit_raw),
+        "net_profit_sol": if costs_complete {
+            sol_amount(plan.net_profit_raw)
+        } else {
+            None
+        },
+        "flash_loan_fee_sol": sol_amount(i128::from(plan.flash_terms.origination_fee)),
+        "network_fee_sol": sol_amount(i128::from(costs.network_fee_lamports)),
+        "priority_fee_sol": sol_amount(i128::from(costs.priority_fee_lamports)),
+        "jito_tip_sol": sol_amount(i128::from(costs.tip_lamports)),
         "intermediate_mint": candidate.mid_mint,
         "flash_reserve": candidate.flash_reserve,
         "pool_a": selected_pool_a,
         "pool_a_dex": selected_pool_a_dex,
         "pool_b": selected_pool_b,
         "pool_b_dex": selected_pool_b_dex,
-        "route_kind": route_kind(selected_pool_a_dex, selected_pool_b_dex),
+        "route_kind": route_kind_for_dexes(&selected_route_dexes),
+        "route_hop_count": selected_route_hop_count,
+        "route_dexes": selected_route_dexes,
+        "route_hops": selected_route_steps,
+        "route_pool_depths": selected_route_pool_depths,
+        "route_executable_by_current_composer": selected_route_hop_count == 2,
+        "route_execution_status": if selected_route_hop_count == 2 {
+            "two_hop_composition_supported"
+        } else {
+            "quote_only_multi_hop_composition_not_implemented"
+        },
         "quote_slot": view.clock.slot.0,
         "all_quote_accounts_same_slot": true,
         "snapshot_account_count": view.len(),
@@ -535,8 +695,11 @@ fn evaluate_candidate_inner(
         },
         "gross_edge_bps": gross_edge_bps,
         "after_modeled_costs_edge_bps": after_modeled_costs_edge_bps,
-        "optimizer_objective": "bellman_max_net_profit_after_dex_flash_loan_base_priority_and_jito_costs",
-        "optimizer_search_scope": "bounded_bellman_graph_search_over_generated_amounts_and_pool_depth_boundaries_not_every_integer_amount",
+        "optimizer_objective": "maximize_net_profit_sol_over_the_evaluated_loan_amounts_for_this_closed_route_after_exact_dex_flash_priority_and_jito_costs",
+        "optimizer_search_scope": "bounded_memoized_bellman_exact_quotes_over_global_pool_graph_and_depth_boundary_aware_amount_candidates; not every integer amount or an unbounded proof of global optimum",
+        "optimizer_route_hop_limit": max_route_hops,
+        "optimizer_route_pool_count": route_pool_keys.len(),
+        "optimizer_route_graph_pool_count": route_pool_keys.len(),
         "optimizer_candidate_set_fully_evaluated": candidate_set_fully_evaluated,
         "optimizer_algorithm": "memoized_bellman_exact_quote_search",
         "bellman_value_function": "V(m,a)=max(final_net(a), V(next_mint, exact_quote(pool,a)))",
@@ -548,26 +711,7 @@ fn evaluate_candidate_inner(
         "bellman_truncated_searches": bellman.truncated_searches,
         "bellman_depth_boundary_candidates": bellman.depth_boundary_candidates,
         "bellman_depth_search": depth_search_diagnostics,
-        "pool_depths": [
-            {
-                "pool": selected_pool_a.to_string(),
-                "dex": selected_pool_a_dex,
-                "mechanism": format!("{:?}", dex.mechanism(&selected_pool_a, &view)),
-                "absorbable_input_hint_raw": selected_pool_a_depth.map(|depth| depth.absorbable_input.to_string()),
-                "first_step_depth_raw": selected_pool_a_depth.map(|depth| depth.first_step_depth),
-                "step_bps": selected_pool_a_depth.map(|depth| depth.step_bps),
-                "depth_boundary_count": selected_pool_a_boundary_count
-            },
-            {
-                "pool": selected_pool_b.to_string(),
-                "dex": selected_pool_b_dex,
-                "mechanism": format!("{:?}", dex.mechanism(&selected_pool_b, &view)),
-                "absorbable_input_hint_raw": selected_pool_b_depth.map(|depth| depth.absorbable_input.to_string()),
-                "first_step_depth_raw": selected_pool_b_depth.map(|depth| depth.first_step_depth),
-                "step_bps": selected_pool_b_depth.map(|depth| depth.step_bps),
-                "depth_boundary_count": selected_pool_b_boundary_count
-            }
-        ],
+        "pool_depths": selected_route_pool_depths,
         "optimizer_min_positive_input_raw": bellman.min_profitable_input,
         "optimizer_max_safe_input_raw": bellman.max_safe_input,
         "optimizer_elapsed_ns": bellman.elapsed_ns,
@@ -579,6 +723,14 @@ fn evaluate_candidate_inner(
         "profitable_loan_amount_available": optimal_loan_amount.is_some(),
         "leg_a_amount_out_raw": plan.leg_a.amount_out,
         "leg_b_amount_out_raw": plan.leg_b.amount_out,
+        "multi_hop_total_legs": bellman.plan.legs.len(),
+        "multi_hop_aggregate_fee_components": {
+            "dex_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.fee).collect::<Vec<_>>(),
+            "protocol_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.protocol_fee).collect::<Vec<_>>(),
+            "creator_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.creator_fee).collect::<Vec<_>>(),
+            "input_transfer_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.input_transfer_fee).collect::<Vec<_>>(),
+            "output_transfer_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.output_transfer_fee).collect::<Vec<_>>()
+        },
         "total_repayment_raw": plan.total_repayment,
         "flash_loan_fee_raw": plan.flash_terms.origination_fee,
         "gross_profit_raw": plan.gross_profit_raw.to_string(),
@@ -623,6 +775,32 @@ fn evaluate_candidate_inner(
     }))
 }
 
+fn format_sol_from_lamports(raw: i128) -> String {
+    const LAMPORTS_PER_SOL: u128 = 1_000_000_000;
+    let negative = raw < 0;
+    let absolute = raw.unsigned_abs();
+    let whole = absolute / LAMPORTS_PER_SOL;
+    let fractional = absolute % LAMPORTS_PER_SOL;
+    let sign = if negative { "-" } else { "" };
+    if fractional == 0 {
+        return format!("{sign}{whole}");
+    }
+    let fractional = format!("{fractional:09}");
+    format!("{sign}{whole}.{}", fractional.trim_end_matches('0'))
+}
+
+#[cfg(test)]
+mod sol_format_tests {
+    use super::format_sol_from_lamports;
+
+    #[test]
+    fn formats_lamports_as_exact_decimal_sol_without_float_rounding() {
+        assert_eq!(format_sol_from_lamports(1), "0.000000001");
+        assert_eq!(format_sol_from_lamports(1_500_000_000), "1.5");
+        assert_eq!(format_sol_from_lamports(-1), "-0.000000001");
+        assert_eq!(format_sol_from_lamports(0), "0");
+    }
+}
 fn route_event_slot(slot: u64, evaluation: &Value) -> Option<u64> {
     (slot > 0)
         .then_some(slot)
@@ -640,6 +818,11 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
             "slot": route_event_slot(slot, evaluation),
             "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_sol": evaluation
+                .get("profit_after_modeled_costs_sol")
+                .cloned()
+                .unwrap_or(Value::Null),
             "profit_after_modeled_costs_raw": evaluation
                 .get("profit_after_modeled_costs_raw")
                 .cloned()

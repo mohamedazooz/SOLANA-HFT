@@ -1256,6 +1256,35 @@ fn select_budgeted_candidate_inputs(
     selected
 }
 
+fn build_depth_aware_candidate_inputs(
+    min_loan_amount: u64,
+    max_loan_amount: u64,
+    boundary_centers: &[u64],
+    budget: usize,
+) -> Vec<u64> {
+    let mut boundary_neighborhood = HashSet::new();
+    for center in boundary_centers {
+        for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
+            if amount >= min_loan_amount && amount <= max_loan_amount {
+                boundary_neighborhood.insert(amount);
+            }
+        }
+    }
+
+    let mut boundary_neighborhood = boundary_neighborhood.into_iter().collect::<Vec<_>>();
+    boundary_neighborhood.sort_unstable();
+
+    // Reserve budget for exact depth transitions before generating the coarse
+    // grid. Otherwise the full grid consumes the budget and boundary inputs
+    // are added only to be discarded by the outer selector.
+    let grid_budget = budget.saturating_sub(boundary_neighborhood.len()).max(2);
+    let mut candidates = generate_candidates(min_loan_amount, max_loan_amount, grid_budget);
+    candidates.extend(boundary_neighborhood);
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
 // This public orchestration boundary intentionally keeps execution context,
 // sizing bounds, and bounded-search policy explicit for callers.
 #[allow(clippy::too_many_arguments)]
@@ -1285,7 +1314,6 @@ pub fn optimize_bellman_loan_amount(
     } else {
         max_candidates.clamp(2, 512)
     };
-    let base_grid = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, budget);
     let depth_candidates = collect_depth_candidates(
         graph,
         dex,
@@ -1296,27 +1324,20 @@ pub fn optimize_bellman_loan_amount(
         max_states_per_candidate,
     );
 
-    // Build the complete bounded candidate union first for transparent
-    // accounting. Then reserve a fixed portion of the evaluation budget for
-    // depth boundaries, selected round-robin by directed edge/path, and retain
-    // their immediate integer neighbours to preserve rounding transitions.
-    let mut all_candidates = base_grid.clone();
-    for group in &depth_candidates.groups {
-        for center in group {
-            for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
-                if amount >= bounds.min_loan_amount && amount <= bounds.max_loan_amount {
-                    all_candidates.push(amount);
-                }
-            }
-        }
-    }
-    all_candidates.sort_unstable();
-    all_candidates.dedup();
-    let total_candidate_inputs = all_candidates.len();
-
+    // Reserve a fixed portion of the evaluation budget for depth boundaries,
+    // selected round-robin by directed edge/path. Their immediate integer
+    // neighbours are retained to preserve rounding transitions; the coarse
+    // grid uses only the remaining budget.
     let boundary_center_budget = if budget >= 6 { budget / 4 } else { 0 };
     let depth_boundary_inputs =
         select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
+    let all_candidates = build_depth_aware_candidate_inputs(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &depth_boundary_inputs,
+        budget,
+    );
+    let total_candidate_inputs = all_candidates.len();
     let candidates =
         select_budgeted_candidate_inputs(&all_candidates, &depth_boundary_inputs, budget);
     let skipped_by_budget = total_candidate_inputs.saturating_sub(candidates.len());
@@ -1827,6 +1848,23 @@ mod tests {
                 "missing boundary input {boundary}"
             );
         }
+    }
+
+    #[test]
+    fn bellman_candidate_union_reserves_budget_for_depth_boundaries() {
+        let candidates = build_depth_aware_candidate_inputs(2, 1_000, &[100, 900], 8);
+
+        assert!(candidates.len() <= 8);
+        for boundary in [99, 100, 101, 899, 900, 901] {
+            assert!(
+                candidates.contains(&boundary),
+                "missing depth boundary neighbour {boundary}"
+            );
+        }
+        assert_eq!(
+            select_budgeted_candidate_inputs(&candidates, &[100, 900], 8),
+            candidates
+        );
     }
 
     #[test]

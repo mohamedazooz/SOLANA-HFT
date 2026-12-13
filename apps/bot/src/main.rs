@@ -112,8 +112,24 @@ fn load_dotenv_file() -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
 
+    for (key, value) in dotenv_assignments(&raw)? {
+        if std::env::var_os(&key).is_some() {
+            continue;
+        }
+        std::env::set_var(key, value);
+    }
+    Ok(())
+}
+
+/// Parse `.env` text into assignments. A leading UTF-8 BOM (common when
+/// Windows editors save the file) is ignored so a BOM-prefixed comment is
+/// not rejected as a malformed assignment. Existing process environment is
+/// not consulted here.
+fn dotenv_assignments(raw: &str) -> std::io::Result<Vec<(String, String)>> {
+    let raw = raw.trim_start_matches('\u{feff}');
+    let mut assignments = Vec::new();
     for (index, line) in raw.lines().enumerate() {
-        let line = line.trim();
+        let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
@@ -131,9 +147,6 @@ fn load_dotenv_file() -> std::io::Result<()> {
                 format!(".env line {} has an empty key", index + 1),
             ));
         }
-        if std::env::var_os(key).is_some() {
-            continue;
-        }
 
         let value = raw_value.trim();
         let value = if value.len() >= 2
@@ -147,9 +160,9 @@ fn load_dotenv_file() -> std::io::Result<()> {
                 .map(|(value, _)| value.trim_end().to_string())
                 .unwrap_or_else(|| value.to_string())
         };
-        std::env::set_var(key, value);
+        assignments.push((key.to_string(), value));
     }
-    Ok(())
+    Ok(assignments)
 }
 
 fn main() {
@@ -213,4 +226,29 @@ fn main() {
     );
     audit.flush();
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod dotenv_tests {
+    use super::dotenv_assignments;
+
+    #[test]
+    fn utf8_bom_does_not_reject_a_leading_comment() {
+        let raw =
+            "\u{feff}# saved by a Windows editor\nAPP_MODE=shadow\nENABLE_LIVE_SUBMIT=false\n";
+        let assignments = dotenv_assignments(raw).expect("BOM-prefixed comment is valid");
+        assert_eq!(
+            assignments,
+            vec![
+                ("APP_MODE".to_string(), "shadow".to_string()),
+                ("ENABLE_LIVE_SUBMIT".to_string(), "false".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn assignment_without_equals_is_still_rejected() {
+        let err = dotenv_assignments("NOT_AN_ASSIGNMENT\n").expect_err("missing equals");
+        assert!(err.to_string().contains("line 1 is missing '='"));
+    }
 }

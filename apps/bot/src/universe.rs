@@ -13,12 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
-use std::time::Duration;
-
-pub const DEFAULT_POOLS_PER_DEX: usize = 200;
-pub const MAX_POOLS_PER_DEX: usize = 500;
-pub const DEFAULT_MAX_PAGES: u32 = 4;
-pub const MAX_PAGES: u32 = 20;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryPool {
@@ -46,19 +41,22 @@ pub struct TwoLegLoop {
     pub pool_b_dex: String,
 }
 
+/// Zero means exhaustive pagination/retention. Nonzero values are
+/// operator-selected limits; they are never raised or silently capped.
 pub fn clamp_pools_per_dex(limit: usize) -> usize {
     if limit == 0 {
-        DEFAULT_POOLS_PER_DEX
+        usize::MAX
     } else {
-        limit.clamp(1, MAX_POOLS_PER_DEX)
+        limit
     }
 }
 
+/// Zero means fetch pages until the upstream API reports no next page.
 pub fn clamp_pages(pages: u32) -> u32 {
     if pages == 0 {
-        DEFAULT_MAX_PAGES
+        u32::MAX
     } else {
-        pages.clamp(1, MAX_PAGES)
+        pages
     }
 }
 
@@ -325,6 +323,15 @@ pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
         }));
     }
     let body = json!({
+        "coverage": {
+            "complete": true,
+            "pagination": "all pages fetched until the upstream API reports an empty page or hasNextPage=false",
+            "configured_max_pages": if max_pages == 0 { Value::Null } else { json!(max_pages) }
+        },
+        "generated_at_unix_seconds": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default(),
         "pools": pools.iter().map(|pool| json!({
             "key": pool.key.to_string(),
             "mint_x": pool.mint_x.to_string(),
@@ -503,16 +510,16 @@ fn fetch_meteora_pages(
 ) -> ArbResult<()> {
     for page in 1..=pages {
         let url = format!("{base}?page={page}&page_size={page_size}");
-        let body = match get_json(agent, &url) {
-            Ok(body) => body,
-            Err(err) => {
-                tracing::warn!(dex, page, error = %err, "inventory page skipped");
-                break;
-            }
-        };
-        let Some(rows) = body["data"].as_array() else {
-            break;
-        };
+        // Never return a "successful" inventory after silently skipping a
+        // failed page. Callers must retain the previous snapshot and report
+        // incomplete discovery rather than presenting a partial universe.
+        let body = get_json(agent, &url)?;
+        let rows = body["data"].as_array().ok_or_else(|| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("{dex} page {page} did not contain a data array"),
+            })
+        })?;
         if rows.is_empty() {
             break;
         }
@@ -555,16 +562,15 @@ fn fetch_raydium_pages(
         let url = format!(
             "https://api-v3.raydium.io/pools/info/list?poolType={pool_type}&poolSortField=liquidity&sortType=desc&pageSize=100&page={page}"
         );
-        let body = match get_json(agent, &url) {
-            Ok(body) => body,
-            Err(err) => {
-                tracing::warn!(pool_type, page, error = %err, "raydium inventory page skipped");
-                break;
-            }
-        };
-        let Some(rows) = body["data"]["data"].as_array() else {
-            break;
-        };
+        // Pagination failures are fatal for this refresh; do not mark a
+        // truncated Raydium universe as a successful discovery snapshot.
+        let body = get_json(agent, &url)?;
+        let rows = body["data"]["data"].as_array().ok_or_else(|| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("Raydium {pool_type} page {page} did not contain data.data"),
+            })
+        })?;
         if rows.is_empty() {
             break;
         }
@@ -716,6 +722,24 @@ mod tests {
             "both directions of every pool pair stay, got {}",
             loops.len()
         );
+    }
+
+    #[test]
+    fn zero_discovery_limits_mean_unlimited_pages_and_pools() {
+        assert_eq!(clamp_pools_per_dex(0), usize::MAX);
+        assert_eq!(clamp_pages(0), u32::MAX);
+        assert_eq!(clamp_pools_per_dex(501), 501);
+        assert_eq!(clamp_pages(21), 21);
+    }
+
+    #[test]
+    fn zero_pool_cap_keeps_more_than_five_hundred_pools_per_dex() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pools = (0..501)
+            .map(|_| pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"))
+            .collect::<Vec<_>>();
+        assert_eq!(select_route_universe(pools, 0).len(), 501);
     }
 
     #[test]

@@ -370,11 +370,8 @@ pub(super) fn keep_most_liquid_per_dex(pools: Vec<Pool>, limit: usize) -> (Vec<P
     (kept, dropped)
 }
 
-/// Default pools retained per DEX. Shared with `DISCOVERY_MAX_POOLS_PER_DEX`.
-pub(super) const DEFAULT_POOLS_PER_DEX: usize = 200;
-/// Hard ceiling. Above this, account subscriptions stop being operable.
-pub(super) const MAX_POOLS_PER_DEX: usize = 500;
-
+/// A value of zero means the complete discovered pool universe is retained.
+/// Exact quote work remains separately bounded by the route-candidate budget.
 pub(super) fn monitored_pools_per_dex() -> usize {
     std::env::var("DISCOVERY_MAX_POOLS_PER_DEX")
         .ok()
@@ -384,8 +381,41 @@ pub(super) fn monitored_pools_per_dex() -> usize {
                 .ok()
                 .and_then(|value| value.parse::<usize>().ok())
         })
-        .unwrap_or(DEFAULT_POOLS_PER_DEX)
-        .clamp(1, MAX_POOLS_PER_DEX)
+        .unwrap_or(0)
+}
+
+/// Retain every distinct supported pool, including singleton token pairs and
+/// pools with no direct WSOL edge. Those pools may form intermediate hops in
+/// a longer cycle. A nonzero limit is an explicit operator cap, never an
+/// implicit discovery default.
+pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (Vec<Pool>, usize) {
+    let mut seen = HashSet::new();
+    let mut unique = pools
+        .into_iter()
+        .filter(|pool| pool.mint_x != pool.mint_y && seen.insert(pool.key))
+        .collect::<Vec<_>>();
+    // Graph DFS follows adjacency insertion order, so rank the full universe
+    // by liquidity before building edges. When an explicit per-DEX cap exists,
+    // apply it independently, then restore the same global rank ordering.
+    unique.sort_by(|a, b| {
+        b.rank
+            .cmp(&a.rank)
+            .then_with(|| a.dex.cmp(b.dex))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    if per_dex_limit == 0 {
+        return (unique, 0);
+    }
+    let before = unique.len();
+    let (mut kept, _) = keep_most_liquid_per_dex(unique, per_dex_limit);
+    kept.sort_by(|a, b| {
+        b.rank
+            .cmp(&a.rank)
+            .then_with(|| a.dex.cmp(b.dex))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let dropped = before.saturating_sub(kept.len());
+    (kept, dropped)
 }
 
 /// Filters the raw inventory down to pools whose normalized mint pair appears in
@@ -488,13 +518,12 @@ fn intern_inventory_dex(dex: &str) -> &'static str {
 /// excluded: it changes every slot (~400ms) and would re-dirty every route
 /// each slot, so it is subscribed once for head-slot freshness instead.
 pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> HashSet<Pubkey> {
-    let mut monitored = HashSet::from([
-        candidate.pool_a,
-        candidate.pool_b,
-        candidate.flash_reserve,
-        candidate.loan_mint,
-        candidate.mid_mint,
-    ]);
+    let mut monitored = HashSet::from([candidate.flash_reserve, candidate.loan_mint]);
+    for hop in &candidate.route_hops {
+        monitored.insert(hop.pool);
+        monitored.insert(hop.direction.input_mint);
+        monitored.insert(hop.direction.output_mint);
+    }
     if let Some(wsol_reserve) = candidate.wsol_reserve {
         monitored.insert(wsol_reserve);
     }

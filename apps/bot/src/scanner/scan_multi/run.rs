@@ -28,6 +28,26 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
+fn strategy_pools_for_base_currency(pools: Vec<Pool>, _sol_base_only: bool) -> (Vec<Pool>, usize) {
+    // The base currency constrains the flash-loan mint and route closure, not
+    // the intermediate token universe. Keep non-WSOL pools for multi-hop paths.
+    (pools, 0)
+}
+
+fn strategy_reserves_for_base_currency(
+    reserves: &HashMap<Pubkey, LoanReserve>,
+    sol_base_only: bool,
+) -> Result<HashMap<Pubkey, LoanReserve>, Box<dyn Error>> {
+    if !sol_base_only {
+        return Ok(reserves.clone());
+    }
+    let wsol = reserves
+        .get(&WSOL_MINT)
+        .cloned()
+        .ok_or("SCAN_BASE_CURRENCY=SOL requires an active, flash-loanable Kamino WSOL reserve")?;
+    Ok(HashMap::from([(WSOL_MINT, wsol)]))
+}
+
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
@@ -36,6 +56,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             format!("unsupported SOLANA_CLUSTER={cluster}; use mainnet-beta or devnet").into(),
         );
     }
+    let configured_base_currency =
+        std::env::var("SCAN_BASE_CURRENCY").unwrap_or_else(|_| "ANY".to_string());
+    let sol_base_only = match configured_base_currency
+        .trim()
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "SOL" | "WSOL" => true,
+        "ANY" | "ALL" | "" => false,
+        other => {
+            return Err(format!("unsupported SCAN_BASE_CURRENCY={other}; use SOL or ANY").into())
+        }
+    };
+    let report_base_currency = if sol_base_only { "SOL" } else { "loan_mint" };
     let (ws_urls, mut rpc_urls) = if cluster == "devnet" {
         (
             env_urls_or_default(
@@ -159,16 +193,33 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         discovery::inventory_coverage()
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
-    let wsol_reserve = select_wsol_price_reserve(&rpc_urls, &reserves, &flash_source)?;
+    let strategy_reserves = strategy_reserves_for_base_currency(&best_reserve, sol_base_only)?;
+    // A SOL-denominated route borrows WSOL. Its cost conversion is exact 1:1
+    // with lamports, so it must not depend on a stale external WSOL oracle.
+    let wsol_reserve = if sol_base_only {
+        eprintln!("SOL base mode: using WSOL identity valuation; Kamino WSOL price oracle is not required");
+        None
+    } else {
+        select_wsol_price_reserve(&rpc_urls, &reserves, &flash_source)?
+    };
     eprintln!(
         "{} flash-loanable Kamino reserve mints discovered",
         best_reserve.len()
     );
     let per_dex_limit = monitored_pools_per_dex();
-    let (pools, monitor_dropped) = select_monitored_pools(pools, &best_reserve, per_dex_limit);
+    let (strategy_pools, base_currency_pool_dropped) =
+        strategy_pools_for_base_currency(pools, sol_base_only);
+    let (pools, monitor_dropped) = if sol_base_only {
+        select_route_universe(strategy_pools, per_dex_limit)
+    } else {
+        select_monitored_pools(strategy_pools, &strategy_reserves, per_dex_limit)
+    };
     eprintln!(
-        "monitoring the most liquid routable pools per DEX (limit {per_dex_limit}): kept {}, dropped {monitor_dropped}",
-        pools.len()
+        "route pool universe: kept {}, dropped {}; base-currency filter dropped {}; per-DEX limit {} (0=unlimited)",
+        pools.len(),
+        monitor_dropped,
+        base_currency_pool_dropped,
+        per_dex_limit
     );
 
     let dlmm_count = pools.iter().filter(|p| p.dex == "Meteora-DLMM").count();
@@ -179,10 +230,34 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
     );
 
-    let mut candidates = build_candidates(&pools, &best_reserve, wsol_reserve);
+    let max_route_hops = std::env::var("SCAN_MAX_ROUTE_HOPS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(2, arb_strategy::graph::MAX_ROUTE_HOPS);
+    let max_route_candidates = std::env::var("SCAN_MAX_ROUTE_CANDIDATES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(10_000)
+        .clamp(1, 250_000);
+    let mut candidates = if sol_base_only {
+        build_global_candidates(
+            &pools,
+            &strategy_reserves,
+            max_route_hops,
+            max_route_candidates,
+        )
+    } else {
+        build_candidates(&pools, &strategy_reserves, wsol_reserve)
+    };
+    let route_candidate_limit_reached = sol_base_only && candidates.len() >= max_route_candidates;
     eprintln!(
-        "built {} two-pool routes across all DEX families",
-        candidates.len()
+        "built {} SOL-anchored routes from {} pools (max hops {}, route budget {}, limit reached: {})",
+        candidates.len(),
+        pools.len(),
+        max_route_hops,
+        max_route_candidates,
+        route_candidate_limit_reached
     );
 
     let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
@@ -198,6 +273,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0);
+    // Zero/unset total budget means every discovered candidate remains
+    // schedulable. Only the first small batch is quoted before WS monitoring;
+    // all remaining candidates enter the dirty queue and are evaluated
+    // progressively, with quote work interleaved with event draining.
+    let max_exact_route_budget = exact_limit.unwrap_or(usize::MAX);
+    let configured_initial_exact_routes = std::env::var("SCAN_INITIAL_EXACT_ROUTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(128);
+    let initial_exact_route_count = configured_initial_exact_routes
+        .min(candidates.len())
+        .min(max_exact_route_budget);
     prioritize_candidates(&mut candidates);
 
     let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
@@ -223,25 +311,56 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // quote discovery runs, making account notifications appear to be 0.
         .unwrap_or(1);
 
-    // Quote each selected route once to discover its complete account closure.
-    // The same closure is subscribed below; WebSocket events are triggers only.
-    let mut exact_evaluations = Vec::new();
-    let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::new();
-    for candidate in candidates
+    // Quote only a bounded initial batch before opening WebSockets. Keep a
+    // placeholder and the minimal pool/mint watch set for every remaining
+    // candidate so pool notifications can dirty the relevant routes and the
+    // queue can progressively exact-quote the entire eligible universe.
+    let mut pool_vaults_by_key = pools
         .iter()
-        .take(exact_limit.unwrap_or(candidates.len()))
-    {
-        let evaluation = evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
-            .unwrap_or_else(|err| {
-                serde_json::json!({
-                    "status": "quote_rejected",
-                    "loan_mint": candidate.loan_mint,
-                    "pool_a": candidate.pool_a,
-                    "pool_b": candidate.pool_b,
-                    "reason": err.to_string()
-                })
-            });
-        let monitored = route_monitor_keys(candidate, &evaluation);
+        .map(|pool| (pool.key, (pool.vault_x, pool.vault_y)))
+        .collect::<HashMap<_, _>>();
+    let mut exact_evaluations = Vec::with_capacity(candidates.len());
+    let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
+    for (route_index, candidate) in candidates.iter().enumerate() {
+        let evaluation = if route_index < initial_exact_route_count {
+            evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source).unwrap_or_else(
+                |err| {
+                    serde_json::json!({
+                        "status": "quote_rejected",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b,
+                        "reason": err.to_string()
+                    })
+                },
+            )
+        } else if route_index < max_exact_route_budget {
+            serde_json::json!({
+                "status": "awaiting_exact_quote",
+                "reason": "candidate_is_queued_for_progressive_exact_quote",
+                "loan_mint": candidate.loan_mint,
+                "pool_a": candidate.pool_a,
+                "pool_b": candidate.pool_b
+            })
+        } else {
+            serde_json::json!({
+                "status": "exact_evaluation_budget_exhausted",
+                "reason": "candidate_is_monitored_but_outside_explicit_exact_route_budget",
+                "loan_mint": candidate.loan_mint,
+                "pool_a": candidate.pool_a,
+                "pool_b": candidate.pool_b
+            })
+        };
+        let mut monitored = route_monitor_keys(candidate, &evaluation);
+        for hop in &candidate.route_hops {
+            if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
+                for vault in [*vault_x, *vault_y] {
+                    if vault != Pubkey::default() {
+                        monitored.insert(vault);
+                    }
+                }
+            }
+        }
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
@@ -258,10 +377,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if subscribed_keys.insert(*key) {
                 ws_account_keys.push(*key);
             }
-            let routes = account_routes.entry(*key).or_default();
-            if !routes.contains(&route_index) {
-                routes.push(route_index);
+            if route_index < max_exact_route_budget {
+                let routes = account_routes.entry(*key).or_default();
+                if !routes.contains(&route_index) {
+                    routes.push(route_index);
+                }
             }
+        }
+    }
+
+    // Monitor every discovered pool state and every known vault, even when a
+    // route has not yet received an exact quote. Dependency closure for DLMM
+    // bin arrays / CLMM tick arrays is added per exact route as it is hydrated.
+    let mut pool_universe_watch_keys = HashSet::new();
+    for pool in &pools {
+        pool_universe_watch_keys.insert(pool.key);
+        if pool.vault_x != Pubkey::default() {
+            pool_universe_watch_keys.insert(pool.vault_x);
+        }
+        if pool.vault_y != Pubkey::default() {
+            pool_universe_watch_keys.insert(pool.vault_y);
+        }
+    }
+    for key in pool_universe_watch_keys.iter().copied() {
+        if subscribed_keys.insert(key) {
+            ws_account_keys.push(key);
         }
     }
     if subscribed_keys.insert(CLOCK_SYSVAR_ID) {
@@ -294,10 +434,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         cluster
     );
 
-    let mut pool_keys: HashSet<Pubkey> = candidates
-        .iter()
-        .flat_map(|candidate| [candidate.pool_a, candidate.pool_b])
-        .collect();
+    let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
     let mut ws_clock_account_notifications = 0usize;
@@ -329,15 +466,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut reevaluation_latency_samples_us = Vec::new();
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
-    let mut dirty_routes: HashSet<usize> = (0..exact_evaluations.len()).collect();
-    let mut next_dirty_route_cursor = 0usize;
+    let mut dirty_routes: HashSet<usize> =
+        (initial_exact_route_count..candidates.len().min(max_exact_route_budget)).collect();
+    let mut next_dirty_route_cursor = initial_exact_route_count;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
         .map(|route| (*route, startup_dirty_at))
         .collect();
     let mut last_health_log = Instant::now();
-    for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
+    for (route_index, evaluation) in exact_evaluations
+        .iter()
+        .take(initial_exact_route_count)
+        .enumerate()
+    {
         log_route_event("initial_route_evaluated", route_index, 0, evaluation);
     }
     let provider_quotas: Vec<Value> = ws_urls
@@ -365,8 +507,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "event": "scanner_started",
             "timestamp_unix_ns": now_unix_ns(),
             "cluster": cluster,
+        "base_currency": report_base_currency,
+        "base_currency_mode": if sol_base_only { "WSOL loan mint, exact 1:1 SOL" } else { "multi-mint loan currency" },
             "candidate_routes": candidates.len(),
-            "evaluated_routes": exact_evaluations.len(),
+            "evaluated_routes": initial_exact_route_count,
+            "pending_exact_quote_routes": dirty_routes.len(),
+            "max_exact_route_budget": max_exact_route_budget,
             "inventory_coverage": inventory_coverage,
             "ws_accounts": ws_account_keys.len(),
             "ws_shards": feeds.len(),
@@ -391,44 +537,116 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             fresh_pools.dedup_by_key(|pool| pool.key);
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
-            let fresh_wsol_reserve =
-                select_wsol_price_reserve(&rpc_urls, &fresh_reserves, &flash_source)?;
-            let (fresh_pools, _) =
-                select_monitored_pools(fresh_pools, &fresh_best, monitored_pools_per_dex());
-            let mut fresh_candidates =
-                build_candidates(&fresh_pools, &fresh_best, fresh_wsol_reserve);
+            let fresh_strategy_reserves =
+                strategy_reserves_for_base_currency(&fresh_best, sol_base_only)?;
+            let fresh_wsol_reserve = if sol_base_only {
+                None
+            } else {
+                select_wsol_price_reserve(&rpc_urls, &fresh_reserves, &flash_source)?
+            };
+            let (fresh_strategy_pools, _) =
+                strategy_pools_for_base_currency(fresh_pools, sol_base_only);
+            let (fresh_pools, _) = if sol_base_only {
+                select_route_universe(fresh_strategy_pools, per_dex_limit)
+            } else {
+                select_monitored_pools(
+                    fresh_strategy_pools,
+                    &fresh_strategy_reserves,
+                    per_dex_limit,
+                )
+            };
+            let mut fresh_candidates = if sol_base_only {
+                build_global_candidates(
+                    &fresh_pools,
+                    &fresh_strategy_reserves,
+                    max_route_hops,
+                    max_route_candidates,
+                )
+            } else {
+                build_candidates(&fresh_pools, &fresh_strategy_reserves, fresh_wsol_reserve)
+            };
             prioritize_candidates(&mut fresh_candidates);
+
+            // Expand the live pool-state watch set on every successful
+            // inventory refresh, including pools that are not in the exact
+            // quote batch yet.
+            for pool in &fresh_pools {
+                pool_keys.insert(pool.key);
+                pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
+                for key in [pool.key, pool.vault_x, pool.vault_y] {
+                    if key == Pubkey::default() {
+                        continue;
+                    }
+                    pool_universe_watch_keys.insert(key);
+                    if !subscribed_keys.insert(key) {
+                        continue;
+                    }
+                    ws_account_keys.push(key);
+                    if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
+                        let mut feed =
+                            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
+                                .map_err(|_| {
+                                    std::io::Error::other(
+                                        "could not connect a pool-universe rescan WebSocket shard",
+                                    )
+                                })?;
+                        feed.subscribe(&[key])?;
+                        ws_account_subscription_acks += 1;
+                        feeds.push(feed);
+                        feed_shard_sizes.push(1);
+                    } else {
+                        let shard = feeds.len() - 1;
+                        feeds[shard].subscribe(&[key])?;
+                        ws_account_subscription_acks += 1;
+                        feed_shard_sizes[shard] += 1;
+                    }
+                }
+            }
+
             let mut added = 0usize;
             for candidate in fresh_candidates {
                 if candidates.iter().any(|existing| {
                     existing.flash_reserve == candidate.flash_reserve
                         && existing.loan_mint == candidate.loan_mint
                         && existing.wsol_reserve == candidate.wsol_reserve
-                        && existing.pool_a == candidate.pool_a
-                        && existing.pool_b == candidate.pool_b
+                        && existing.route_hops == candidate.route_hops
                 }) {
                     continue;
                 }
-                if exact_limit.is_some_and(|limit| exact_evaluations.len() >= limit) {
-                    break;
-                }
-                let evaluation =
-                    evaluate_candidate(&rpc_urls, &candidate, &dex_router, &flash_source)
-                        .unwrap_or_else(|error| {
-                            serde_json::json!({
-                                "status":"quote_rejected",
-                                "loan_mint":candidate.loan_mint,
-                                "pool_a":candidate.pool_a,
-                                "pool_b":candidate.pool_b,
-                                "reason":error.to_string()
-                            })
-                        });
                 let route_index = candidates.len();
-                let monitored = route_monitor_keys(&candidate, &evaluation);
+                let evaluation = if route_index < max_exact_route_budget {
+                    serde_json::json!({
+                        "status": "awaiting_exact_quote",
+                        "reason": "new_inventory_route_queued_for_progressive_exact_quote",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b
+                    })
+                } else {
+                    serde_json::json!({
+                        "status": "exact_evaluation_budget_exhausted",
+                        "reason": "new_inventory_route_is_monitored_but_outside_explicit_exact_route_budget",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b
+                    })
+                };
+                let mut monitored = route_monitor_keys(&candidate, &evaluation);
+                for hop in &candidate.route_hops {
+                    if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
+                        for vault in [*vault_x, *vault_y] {
+                            if vault != Pubkey::default() {
+                                monitored.insert(vault);
+                            }
+                        }
+                    }
+                }
                 for key in &monitored {
-                    let routes = account_routes.entry(*key).or_default();
-                    if !routes.contains(&route_index) {
-                        routes.push(route_index);
+                    if route_index < max_exact_route_budget {
+                        let routes = account_routes.entry(*key).or_default();
+                        if !routes.contains(&route_index) {
+                            routes.push(route_index);
+                        }
                     }
                     if subscribed_keys.insert(*key) {
                         ws_account_keys.push(*key);
@@ -454,25 +672,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                pool_keys.insert(candidate.pool_a);
-                pool_keys.insert(candidate.pool_b);
+                pool_keys.extend(candidate.route_hops.iter().map(|hop| hop.pool));
                 route_monitor_accounts.push(monitored);
                 route_monitor_complete.push(true);
                 log_route_event(
-                    "inventory_route_added",
+                    "inventory_route_queued",
                     route_index,
                     ws_head_slot,
                     &evaluation,
                 );
                 candidates.push(candidate);
                 exact_evaluations.push(evaluation);
-                let (marked, _) = mark_routes_dirty(
-                    std::iter::once(route_index),
-                    &mut dirty_routes,
-                    &mut dirty_since,
-                    Instant::now(),
-                );
-                ws_routes_marked_dirty += marked;
+                if route_index < max_exact_route_budget {
+                    let (marked, _) = mark_routes_dirty(
+                        std::iter::once(route_index),
+                        &mut dirty_routes,
+                        &mut dirty_since,
+                        Instant::now(),
+                    );
+                    ws_routes_marked_dirty += marked;
+                }
                 added += 1;
             }
             println!(
@@ -748,7 +967,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
             // bins/tick arrays. Open another WS shard only when the last fills.
-            let monitored = route_monitor_keys(candidate, &evaluation);
+            let mut monitored = route_monitor_keys(candidate, &evaluation);
+            for hop in &candidate.route_hops {
+                if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
+                    for vault in [*vault_x, *vault_y] {
+                        if vault != Pubkey::default() {
+                            monitored.insert(vault);
+                        }
+                    }
+                }
+            }
             let mut newly_discovered = Vec::new();
             for key in &monitored {
                 if subscribed_keys.insert(*key) {
@@ -809,6 +1037,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             item.get("status").and_then(Value::as_str) == Some("positive_estimate_costs_incomplete")
         })
         .count();
+    let unquoted_candidate_route_count = exact_evaluations
+        .iter()
+        .filter(|item| item.get("status").and_then(Value::as_str) == Some("awaiting_exact_quote"))
+        .count();
+    let exact_budget_exhausted_route_count = exact_evaluations
+        .iter()
+        .filter(|item| {
+            item.get("status").and_then(Value::as_str) == Some("exact_evaluation_budget_exhausted")
+        })
+        .count();
+    let evaluated_exact_route_count = exact_evaluations
+        .len()
+        .saturating_sub(unquoted_candidate_route_count)
+        .saturating_sub(exact_budget_exhausted_route_count);
     for (index, item) in exact_evaluations.iter().enumerate() {
         if item
             .get("status")
@@ -816,11 +1058,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .is_some_and(|status| status.starts_with("positive_"))
         {
             println!(
-                "POSITIVE CANDIDATE #{index}: loan={} amount_raw={} modeled_profit_raw={} net_profit_raw={} slot={}",
+                "POSITIVE CANDIDATE #{index}: currency={} loan={} amount_sol={} modeled_profit_sol={} net_profit_sol={} slot={}",
+                item.get("profit_currency").unwrap_or(&Value::Null),
                 item.get("loan_mint").unwrap_or(&Value::Null),
-                item.get("optimal_loan_amount_raw").unwrap_or(&Value::Null),
-                item.get("profit_after_modeled_costs_raw").unwrap_or(&Value::Null),
-                item.get("net_profit_raw").unwrap_or(&Value::Null),
+                item.get("optimal_loan_amount_sol").unwrap_or(&Value::Null),
+                item.get("profit_after_modeled_costs_sol").unwrap_or(&Value::Null),
+                item.get("net_profit_sol").unwrap_or(&Value::Null),
                 item.get("quote_slot").unwrap_or(&Value::Null)
             );
         }
@@ -836,12 +1079,30 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             // even though its exact quote may have a coherent HTTP context slot.
             let slot_a = pool_slots.get(&candidate.pool_a).copied();
             let slot_b = pool_slots.get(&candidate.pool_b).copied();
-            let pool_ws_slots_same = optional_slots_match(slot_a, slot_b);
+            let route_pool_ws_slots = candidate.route_hops.iter()
+                .map(|hop| pool_slots.get(&hop.pool).copied())
+                .collect::<Vec<_>>();
+            let route_pool_slots_complete = route_pool_ws_slots.iter().all(Option::is_some);
+            let route_pool_slots_match = route_pool_ws_slots
+                .first()
+                .and_then(|first| *first)
+                .is_some_and(|first| {
+                    route_pool_ws_slots.iter().all(|slot| *slot == Some(first))
+                });
+            let pool_ws_slots_same = optional_slots_match(slot_a, slot_b)
+                .map(|pair_match| {
+                    pair_match && route_pool_slots_complete && route_pool_slots_match
+                });
             let evaluation = exact_evaluations.get(route_index);
             let quote_accounts_same_slot = evaluation
                 .and_then(|item| item.get("all_quote_accounts_same_slot"))
                 .and_then(Value::as_bool);
             let quote_snapshot_slot = coherent_quote_snapshot_slot(evaluation);
+            let route_dexes = candidate.route_dexes.clone();
+            let evaluation_status = evaluation
+                .and_then(|item| item.get("status"))
+                .cloned()
+                .unwrap_or_else(|| Value::String("candidate_requires_exact_quote".to_string()));
 
             let route_keys = route_monitor_accounts.get(route_index);
             let required_account_count = route_keys.map_or(0, HashSet::len);
@@ -868,7 +1129,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_a_liquidity_rank_raw": candidate.pool_a_rank.to_string(),
                 "pool_b_liquidity_rank_raw": candidate.pool_b_rank.to_string(),
                 "route_bottleneck_liquidity_rank_raw": route_bottleneck_liquidity_rank(candidate).to_string(),
-                "route_kind": route_kind(candidate.pool_a_dex, candidate.pool_b_dex),
+                "route_kind": route_kind_for_dexes(&route_dexes),
+                "route_hop_count": candidate.route_hops.len(),
+                "route_dexes": route_dexes,
+                "route_hops": candidate.route_hops.iter().enumerate().map(|(index, hop)| {
+                    serde_json::json!({
+                        "hop_index": index,
+                        "pool": hop.pool,
+                        "input_mint": hop.direction.input_mint,
+                        "output_mint": hop.direction.output_mint
+                    })
+                }).collect::<Vec<_>>(),
+                "route_pools_ws_slots": route_pool_ws_slots,
+                "route_candidate_exact_evaluation_status": evaluation_status,
 
                 // Last actual accountNotification slots; null means no WS update
                 // has been observed for that pool in the current connection epoch.
@@ -891,7 +1164,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "ws_subscription_coverage_complete": subscription_coverage_complete,
                 // Backward-compatible alias; prefer ws_subscription_coverage_complete.
                 "ws_monitor_coverage_complete": subscription_coverage_complete,
-                "status": "candidate_requires_exact_quote"
+                "status": evaluation_status
             })
         })
         .collect();
@@ -899,17 +1172,43 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let report = serde_json::json!({
         "scanner": "multi-dex-hft-service-v2",
         "cluster": cluster,
+        "base_currency": report_base_currency,
+        "base_currency_mode": if sol_base_only { "WSOL loan mint, exact 1:1 SOL" } else { "multi-mint loan currency" },
         "service_mode": watch_seconds == 0,
         "discovery_transport": "official-meteora-raydium-kamino-rest-inventory",
         "live_monitor_transport": "solana-websocket-accountSubscribe",
         "inventory_coverage": inventory_coverage,
+        "pool_universe_coverage_semantics": "all pools present in the loaded inventory within the four wired adapters; source inventory completeness is separately reported",
+        "discovery_source_completeness": if inventory_coverage.is_null() {
+            "unknown_inventory_file_coverage"
+        } else {
+            "inventory_coverage_metadata_available"
+        },
         "discovered_pool_count": discovered_pool_count,
         "discovered_pool_counts_by_dex": discovered_pool_counts,
+        "supported_pool_count": pools.iter().filter(|pool| pool.dex != "Unknown").count(),
+        "unsupported_pool_count": pools.iter().filter(|pool| pool.dex == "Unknown").count(),
         "monitored_pool_count": pools.len(),
+        "pool_universe_watch_key_count": pool_universe_watch_keys.len(),
+        "pool_universe_watch_keys_acknowledged": pool_universe_watch_keys.iter().filter(|key| subscribed_keys.contains(key)).count(),
+        "pool_universe_watch_coverage_complete": pool_universe_watch_keys.iter().all(|key| subscribed_keys.contains(key))
+            && ws_account_subscription_acks == ws_account_keys.len(),
         "monitor_dropped_pool_count": monitor_dropped,
+        "configured_per_dex_pool_cap": per_dex_limit,
+        "max_route_hops": max_route_hops,
+        "max_route_candidates": max_route_candidates,
+        "route_candidate_limit_reached": route_candidate_limit_reached,
+        "exact_evaluated_route_count": evaluated_exact_route_count,
+        "unquoted_candidate_route_count": unquoted_candidate_route_count,
+        "exact_evaluation_budget_exhausted_route_count": exact_budget_exhausted_route_count,
+        "initial_exact_route_batch_size": initial_exact_route_count,
+        "max_exact_route_budget": max_exact_route_budget,
+        "exact_routes_pending_queue": dirty_routes.len(),
         "exact_quote_selection": {
-            "limit": exact_limit,
-            "ordering": "round_robin_by_directional_dex_pair_then_bottleneck_liquidity",
+            "total_limit": exact_limit,
+            "initial_batch_limit": initial_exact_route_count,
+            "scheduling": "initial_exact_batch_then_progressive_dirty_queue_round_robin",
+            "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
         },
