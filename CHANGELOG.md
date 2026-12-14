@@ -4,6 +4,20 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-14 (multi-hop dynamic tip now re-sizes the loan, fail-closed)
+- **Engine (`run_once_multi_hop`):** the loan amount was previously sized with
+  tip-free costs and only re-evaluated at the same amount after the Jito tip
+  was priced, so the submitted size was optimal for costs the auction would
+  not charge. New `arb_strategy::graph::converge_multi_hop_tip_with_sizing`
+  re-sizes under tip-inclusive costs until the tip implied by the plan's gross
+  profit equals the modeled tip (bounded passes, non-convergence fails closed,
+  final plan re-evaluated under final costs). `CycleReport` still carries the
+  last sizing pass's `candidates_evaluated`/`candidates_infeasible`.
+- **Tests:** mock-adapter unit tests (unit scope only; live execution keeps
+  real adapters and on-chain accounts): tip-consistency invariants on the
+  profitable 1.21x triangle and fail-closed rejection of an oscillating tip
+  policy. Workspace: 626 passed, 0 failed.
+
 ### Added — 2026-12-14 (multi-hop scanner simulation closes the L-001 gap)
 - **Simulation (`scan_multi::simulation`):** New `simulate_multi_hop_plan`
   composes and seals the exact N-hop (3..=6) transaction the live engine's
