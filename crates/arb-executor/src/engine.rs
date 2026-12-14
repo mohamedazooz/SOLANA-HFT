@@ -20,7 +20,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    evaluate_multi_hop_route, optimize_multi_hop_loan_amount, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing, evaluate_multi_hop_route, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -852,44 +852,38 @@ impl Engine {
             min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
             max_loan_amount: self.risk.max_notional_raw,
         };
-        let sizing_report = optimize_multi_hop_loan_amount(
+        let tip_cap = self.risk.max_tip_lamports;
+        let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
+            let mut tip = dynamic_tip_lamports(
+                gross_profit_raw,
+                self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                raw_per_lamport,
+                tip_cap,
+            )?;
+            if tip > 0 {
+                if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+                    tip = 0;
+                } else {
+                    tip = tip.max(MIN_BUNDLE_TIP_LAMPORTS);
+                }
+            }
+            Ok(tip)
+        };
+        let convergence = converge_multi_hop_tip_with_sizing(
             route,
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
             bounds,
             self.strategy.optimizer_candidates,
-            &costs,
+            &mut costs,
+            compute_tip,
+            3,
         )?;
+        let plan = convergence.plan;
+        let tip_lamports = convergence.tip_lamports;
         let optimization_elapsed_ns =
             u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        let mut plan = sizing_report.plan;
-
-        let tip_cap = self.risk.max_tip_lamports;
-        let mut tip_lamports = dynamic_tip_lamports(
-            plan.gross_profit_raw,
-            self.strategy.jito_tip_profit_bps.unwrap_or(0),
-            raw_per_lamport,
-            tip_cap,
-        )?;
-        if tip_lamports > 0 {
-            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-                tip_lamports = 0;
-            } else {
-                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-            }
-        }
-        if tip_lamports > 0 {
-            costs.tip_lamports = tip_lamports;
-            plan = evaluate_multi_hop_route(
-                route,
-                self.flash.as_ref(),
-                self.dex.as_ref(),
-                &view,
-                plan.loan_amount,
-                &costs,
-            )?;
-        }
 
         let limits = TxExecutionLimits::from(&self.risk);
         let min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
@@ -1019,8 +1013,8 @@ impl Engine {
             cost_lamports: plan.cost_lamports,
             priority_fee_lamports,
             tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
-            candidates_evaluated: sizing_report.evaluated,
-            candidates_infeasible: sizing_report.infeasible,
+            candidates_evaluated: convergence.candidates_evaluated,
+            candidates_infeasible: convergence.candidates_infeasible,
             optimization_elapsed_ns,
             compose_simulate_elapsed_ns,
             sign_send_elapsed_ns,

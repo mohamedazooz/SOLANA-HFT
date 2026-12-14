@@ -179,7 +179,7 @@ Implementation decisions:
 - WebSocket subscriptions are sharded across independent connections; the former global 400-account cap is removed. Provider-specific limits remain operational configuration, not a silently incomplete route result.
 - The scanner runs indefinitely with periodic inventory refresh and incremental route registration when SCAN_WATCH_SECONDS=0.
 - Devnet discovery uses filtered getProgramAccounts plus on-chain decode/owner checks. The Meteora Devnet Data API is not trusted as an inventory source until its rows pass on-chain validation.
-- Optional simulation builds an unsigned v1 flash-loan/two-swap message and calls simulateTransaction only. It never signs or submits a transaction; a funded Devnet payer and pre-existing loan/mid token accounts are required.
+- Optional simulation builds an unsigned v1 flash-loan/N-swap message (2-hop or compose_multi_hop_flash_arb) and calls simulateTransaction only. It never signs or submits a transaction; a funded Devnet payer and pre-existing loan/mid token accounts are required.
 
 
 ## Dynamic-fee boundary parity correction (2026-12-04)

@@ -105,10 +105,15 @@ The bootstrap inventory records API pagination coverage independently for Meteor
 A positive candidate with complete modeled costs can be simulated when:
 - `SCAN_SIMULATE=1`
 - `SCAN_SIMULATION_PAYER` is a funded Devnet public key
-- The payer and both loan/mid associated token accounts already exist
+- The payer, the loan ATA, and (for >2-hop routes) every intermediate ATA already exist
 - The required cost inputs are explicitly configured
 
-The scanner composes the flash-loan + two-swap v1 message, applies the configured slippage bound, and calls `simulateTransaction` with `sigVerify=false` and `replaceRecentBlockhash=true`. It records simulation error, logs, compute units, message size, and `transaction_submitted=false`.
+The scanner composes the flash-loan + N-swap v1 message (2-hop
+`compose_flash_arb`, or `compose_multi_hop_flash_arb` for 3..=6-hop routes with
+engine-identical per-hop min-out floors), applies the configured slippage
+bound, and calls `simulateTransaction` with `sigVerify=false` and
+`replaceRecentBlockhash=true`. It records simulation error, logs, compute
+units, message size, and `transaction_submitted=false`.
 
 It does not create token accounts implicitly, sign the message, or submit it. If payer/ATAs are missing, simulation fails closed. A successful simulation is still not an execution authorization; executor risk checks, fee calculation, Jito auction/landing, and explicit operator approval remain separate gates.
 

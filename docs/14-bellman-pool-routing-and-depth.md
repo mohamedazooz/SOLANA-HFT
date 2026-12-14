@@ -83,11 +83,15 @@ on-chain owner. The Bellman layer therefore consumes one common interface for
 Meteora DLMM, Meteora DAMM-V2, Raydium CLMM and Raydium CPMM.
 
 The multi-hop strategy library can evaluate closed cycles up to the configured
-hop limit (six maximum). The current scanner/executor integration deliberately
-sets max_hops = 2: the production transaction composer currently has a verified
-two-swap instruction surface. It must not project a 3+ hop plan into the existing
-two-leg execution shim. Supporting execution of longer routes requires a separate
-variable-hop transaction compiler, account ordering and size/CU parity tests.
+hop limit (six maximum). The production transaction composer
+(`compose_multi_hop_flash_arb`) builds the full N-hop instruction chain
+(borrow → N swaps → repay), the live engine's multi-hop stage
+(`run_once_multi_hop`) evaluates and may submit 3..=6-hop routes, and the
+scanner simulator (`simulate_multi_hop_plan`) composes and seals the same
+N-hop transaction for pre-submission simulation with engine-identical per-hop
+min-out floors and intermediate-ATA prerequisites. The 2-pool execution shim
+remains only the executor's tracking projection (admission, observability,
+pending tracking); it never rewrites the plan's exact totals.
 
 Because Bellman can reverse the order of a two-pool cycle, scanner hydration
 discovers quote dependencies for both directions of both pools and loads the union
@@ -109,10 +113,11 @@ canonical evaluator before any transaction construction path can use it.
 
 ## Current scope
 
-The scanner applies Bellman sizing and two-pool order selection to each discovered
-candidate route across the configured pool inventory. The strategy graph supports
-longer routes for research and unit tests, but production scanning is intentionally
-limited to the verified two-swap transaction path. The amount candidate set and
+The scanner applies Bellman sizing and route order selection to each discovered
+candidate route across the configured pool inventory. The strategy graph,
+the transaction composer, the live engine's multi-hop stage, and the scanner
+simulator all support 2..=6-hop routes; the 2-pool execution shim is only the
+executor's tracking projection. The amount candidate set and
 graph exploration are bounded, so the result is the best validated result within
 the reported search scope, not a mathematical guarantee over all possible inputs,
 all unobserved bins/ticks, future state changes, or every possible pool combination.

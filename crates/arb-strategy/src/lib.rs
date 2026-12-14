@@ -27,10 +27,11 @@ pub mod slot_cadence;
 pub mod tx_limits;
 
 pub use graph::{
-    bellman_best_cycle, evaluate_multi_hop_route, optimize_bellman_loan_amount,
-    optimize_multi_hop_loan_amount, rank_multi_hop_plans, BellmanSearchOptions,
-    BellmanSearchReport, BellmanSizingReport, MultiHopArbPlan, MultiHopRoute, MultiHopSizingReport,
-    PoolEdge, RouteGraph, RouteHop, RouteRankingScore,
+    bellman_best_cycle, converge_multi_hop_tip_with_sizing, evaluate_multi_hop_route,
+    optimize_bellman_loan_amount, optimize_multi_hop_loan_amount, rank_multi_hop_plans,
+    BellmanSearchOptions, BellmanSearchReport, BellmanSizingReport, MultiHopArbPlan, MultiHopRoute,
+    MultiHopSizingReport, MultiHopTipConvergence, PoolEdge, RouteGraph, RouteHop,
+    RouteRankingScore,
 };
 
 /// External per-transaction costs the executor intends to pay. Each component

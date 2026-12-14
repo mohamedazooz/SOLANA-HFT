@@ -24,7 +24,8 @@ use arb_strategy::{
     ArbLoop, ExternalCosts, LegDirection, RouteGraph, RouteHop,
 };
 use arb_tx::{
-    compose_flash_arb, seal_message_v1, FlashArbAccounts, TipTransfer, TxConstraints, V1Budget,
+    compose_flash_arb, compose_multi_hop_flash_arb, seal_message_v1, FlashArbAccounts,
+    MultiHopFlashArbAccounts, SealedV1, TipTransfer, TxConstraints, V1Budget,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, SwapForY,
@@ -237,7 +238,10 @@ use env::{
 use evaluation::{evaluate_candidate, log_route_event};
 use kamino::{select_active_kamino_reserves, select_wsol_price_reserve};
 use pricing::{classify_profit, external_costs, swap_for_input};
-use simulation::{ensure_simulation_prerequisites, simulate_flash_plan};
+use simulation::{
+    ensure_multi_hop_simulation_prerequisites, ensure_simulation_prerequisites,
+    simulate_flash_plan, simulate_multi_hop_plan,
+};
 use smoke::run_devnet_smoke;
 use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};
 

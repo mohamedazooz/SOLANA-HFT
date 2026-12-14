@@ -749,3 +749,135 @@ fn dirty_budget_round_robins_without_starving_high_route_indexes() {
     assert!(dirty.is_empty());
     assert_eq!(cursor, 10);
 }
+
+#[test]
+fn multi_hop_simulation_accounts_match_engine_derivation_and_hop_order() {
+    use arb_strategy::MultiHopRoute;
+    use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, WriteVersion};
+    use std::{collections::HashMap, sync::Arc};
+
+    // Canonical ATA PDA (same seeds and program id as the live engine's
+    // `transports::derive_ata`), used here to pin the scanner's derivation.
+    let associated_token_program =
+        Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    let derive_ata = |wallet: &Pubkey, mint: &Pubkey, token_program: &Pubkey| {
+        Pubkey::find_program_address(
+            &[wallet.as_ref(), token_program.as_ref(), mint.as_ref()],
+            &associated_token_program,
+        )
+        .0
+    };
+
+    let token_program = spl_token::ID;
+    let payer = Pubkey::new_unique();
+    let loan_mint = Pubkey::new_unique();
+    let mid_a = Pubkey::new_unique();
+    let mid_b = Pubkey::new_unique();
+    let pool_1 = Pubkey::new_unique();
+    let pool_2 = Pubkey::new_unique();
+    let pool_3 = Pubkey::new_unique();
+
+    let mut entries = HashMap::new();
+    for mint in [loan_mint, mid_a, mid_b] {
+        entries.insert(
+            mint,
+            AccountSnapshot {
+                pubkey: mint,
+                owner: token_program,
+                data: Arc::from(&[0u8; 82][..]),
+                slot: Slot(100),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(0),
+            },
+        );
+    }
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(100),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        },
+        entries,
+    );
+
+    let route = MultiHopRoute {
+        flash_reserve: Pubkey::new_unique(),
+        loan_mint,
+        hops: vec![
+            RouteHop {
+                pool: pool_1,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: loan_mint,
+                    output_mint: mid_a,
+                },
+            },
+            RouteHop {
+                pool: pool_2,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: mid_a,
+                    output_mint: mid_b,
+                },
+            },
+            RouteHop {
+                pool: pool_3,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::Y_TO_X,
+                    input_mint: mid_b,
+                    output_mint: loan_mint,
+                },
+            },
+        ],
+    };
+
+    let accounts =
+        simulation::multi_hop_token_accounts(&payer, &route, &view).expect("ATA derivation");
+    assert_eq!(accounts.user, payer);
+    assert_eq!(
+        accounts.user_loan_ata,
+        derive_ata(&payer, &loan_mint, &token_program)
+    );
+    assert_eq!(
+        accounts.intermediate_atas,
+        vec![
+            derive_ata(&payer, &mid_a, &token_program),
+            derive_ata(&payer, &mid_b, &token_program)
+        ]
+    );
+    assert_eq!(accounts.intermediate_atas.len(), route.hops.len() - 1);
+}
+
+#[test]
+fn multi_hop_token_accounts_reject_mint_missing_from_snapshot() {
+    use arb_strategy::MultiHopRoute;
+    use arb_types::{ClockContext, Slot};
+
+    let payer = Pubkey::new_unique();
+    let loan_mint = Pubkey::new_unique();
+    let missing_mid = Pubkey::new_unique();
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(1),
+            epoch: 0,
+            unix_timestamp: 0,
+        },
+        std::collections::HashMap::new(),
+    );
+    let route = MultiHopRoute {
+        flash_reserve: Pubkey::new_unique(),
+        loan_mint,
+        hops: vec![RouteHop {
+            pool: Pubkey::new_unique(),
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: loan_mint,
+                output_mint: missing_mid,
+            },
+        }],
+    };
+    let error = simulation::multi_hop_token_accounts(&payer, &route, &view)
+        .expect_err("mint missing from snapshot must fail closed");
+    assert!(error.to_string().contains("missing from quote snapshot"));
+}

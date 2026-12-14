@@ -4,6 +4,53 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-14 (multi-hop dynamic tip now re-sizes the loan, fail-closed)
+- **Engine (`run_once_multi_hop`):** the loan amount was previously sized with
+  tip-free costs and only re-evaluated at the same amount after the Jito tip
+  was priced, so the submitted size was optimal for costs the auction would
+  not charge. New `arb_strategy::graph::converge_multi_hop_tip_with_sizing`
+  re-sizes under tip-inclusive costs until the tip implied by the plan's gross
+  profit equals the modeled tip (bounded passes, non-convergence fails closed,
+  final plan re-evaluated under final costs). `CycleReport` still carries the
+  last sizing pass's `candidates_evaluated`/`candidates_infeasible`.
+- **Tests:** mock-adapter unit tests (unit scope only; live execution keeps
+  real adapters and on-chain accounts): tip-consistency invariants on the
+  profitable 1.21x triangle and fail-closed rejection of an oscillating tip
+  policy. Workspace: 626 passed, 0 failed.
+
+### Added — 2026-12-14 (multi-hop scanner simulation closes the L-001 gap)
+- **Simulation (`scan_multi::simulation`):** New `simulate_multi_hop_plan`
+  composes and seals the exact N-hop (3..=6) transaction the live engine's
+  multi-hop stage submits: engine-identical per-hop min-out floors
+  (`TxExecutionLimits::multi_hop_min_outputs`), intermediate ATAs, V1 sealing,
+  and the same pooled-RPC `simulateTransaction` transport as 2-hop sims.
+- **Prerequisites:** `ensure_multi_hop_simulation_prerequisites` derives and
+  verifies payer + loan ATA + every intermediate ATA (canonical ATA PDA,
+  engine-identical derivation pinned by regression test); missing accounts
+  fail closed with an explicit reason instead of a bogus RPC failure.
+- **Account derivation:** `multi_hop_token_accounts` mirrors the engine's
+  `build_multi_hop_accounts` (loan ATA + one ATA per non-closing hop output
+  mint, hop order preserved); tested against the canonical ATA PDA and for
+  fail-closed missing-snapshot rejection (2 new tests; workspace 624 passed).
+- **Status classification:** removed the stale
+  `positive_quote_multi_hop_executor_not_ready` gate — >2-hop candidates now
+  flow into real simulation exactly like 2-hop ones;
+  `route_executable_by_current_composer` now reports the composer's actual
+  2..=6-hop support.
+
+### Fixed — 2026-12-14 (Phase-Zero re-verification session)
+- **Fixed:** Garbled interior-whitespace run in the
+  `SCAN_JITO_TIP_LAMPORTS` + `JITO_BUNDLE_ENABLED=false` rejection message
+  (`apps/bot/src/scanner/scan_multi/pricing.rs`); logic unchanged, existing
+  Jito policy tests cover the path.
+- **Docs:** Regenerated the Phase-Zero deliverable set as verified evidence:
+  `ENGINEERING_BASELINE.md` (git/toolchain/test baseline: 622 tests green,
+  fmt/clippy clean), `MODULE_INVENTORY.md` (crate ownership + dependency
+  direction), `KNOWN_ISSUES.md` (fresh audit findings F-001 and verified-clean
+  list for the direct-to-main commits `9dc6ceb`/`7cc611d`),
+  `EXECUTION_PATH.md` (canonical engine + scanner pipelines),
+  `PERFORMANCE_BASELINE.md` (measured vs inherited vs unmeasured).
+
 ### Fixed — 2026-12-12 (multi-DEX opportunity coverage and sizing)
 - **Candidate selection:** Replace lexicographic-prefix exact quoting with round-robin directional DEX-pair selection and bottleneck-liquidity prioritization; reports explicitly state this is not a marginal-spread or profitability score.
 - **Loan bounds:** Apply configured MIN_LOAN_AMOUNT from the environment or CONFIG_PATH to scanner sizing and CU probes; reject values below Kamino's two-raw-unit floor or above current reserve liquidity.
