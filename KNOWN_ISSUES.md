@@ -1,20 +1,78 @@
 # Known Issues — Fresh Audit (this session)
 
-Each finding: ID, severity, file/line, evidence, status. Baseline `9dc6ceb`.
+Each finding: ID, severity, file/line, evidence, status. Baseline `1c11b813`.
+Earlier-session findings (fixed at prior baselines) are kept at the bottom for
+history; their baselines are noted inline.
 
 ## Fixed in this session
 
-### F-001 · S3 · garbled multi-line error string in Jito policy rejection
-- **Where:** `apps/bot/src/scanner/scan_multi/pricing.rs` (`resolve_jito_tip_policy`)
-- **Evidence:** The rejection message for
-  `SCAN_JITO_TIP_LAMPORTS` set while `JITO_BUNDLE_ENABLED=false` contained a
-  run of ~17 interior spaces (`"...ENABLED=false;                  enable..."`)
-  from an earlier manual line-wrap, so operator logs and reports showed a
-  corrupted reason string.
-- **Impact:** Cosmetic/observability only; rejection logic itself was correct.
-- **Fix:** Rewrapped as a proper Rust continued string literal.
-- **Test:** Existing `jito_tip_policy_matches_bundle_execution_configuration`
-  covers the rejection path; `cargo fmt`/`clippy -D warnings` clean.
+### F-002 · S2 · multi-hop (N>2) borrow-index instruction ordering was untested
+- **Where:** `crates/arb-tx/tests/compose.rs` (test-only gap over
+  `crates/arb-tx/src/lib.rs::compose_multi_hop_flash_arb`)
+- **Evidence:** The 2-hop composer had `tip_shifts_borrow_index_to_one`, but the
+  multi-hop composer was only exercised with `tip = None`, so the mandated
+  regression ("borrow index computed from the final assembled vector, for each
+  supported instruction ordering") had no coverage on the N-hop path. A wrong
+  borrow index there would make the on-chain kLend flash-repay check fail
+  (`programs/klend/src/lending_market/flash_ixs.rs` loads the instruction at
+  that index from the instruction sysvar and requires it to be the matching
+  flash borrow), failing the whole atomic transaction.
+- **Fix:** Extracted the 3-hop real-adapter fixture into
+  `build_three_hop_fixture()` (shared by both tests) and added
+  `multi_hop_tip_precedes_borrow_and_repay_encodes_that_index`, which composes
+  a 3-hop plan with a leading `MIN_BUNDLE_TIP_LAMPORTS` tip transfer and
+  asserts: `borrow_index == 1`, instruction[0] is the tip transfer, the flash
+  borrow sits at `borrow_index`, and the flash-repay instruction data encodes
+  that exact index (klend-interface wire layout: discriminator(8) ||
+  liquidity_amount(u64 LE) || borrow_instruction_index(u8)), plus V1 seal+sign.
+- **Test:** both 3-hop compose tests pass; workspace 627 passed / 0 failed.
+
+### F-003 · S3 · panic path when the optional Yellowstone gRPC worker thread cannot spawn
+- **Where:** `apps/bot/src/yellowstone_grpc.rs::spawn_grpc_worker`
+- **Evidence:** `.expect("spawn yellowstone grpc worker")` on
+  `std::thread::Builder::spawn`. A thread-spawn failure (resource exhaustion at
+  startup) aborted the bot instead of degrading to the supported WebSocket-only
+  ingestion path, which the module's own invariant documents as the production
+  account source.
+- **Fix:** Match on the spawn result; on failure, `warn!` and return `None`
+  (worker disabled), matching the existing invalid-config handling in the same
+  function.
+- **Test:** no automated test (OS thread-spawn failure is not injectable in
+  unit tests without platform-specific fault injection); verified by
+  `cargo check -p bot --features geyser` and the workspace suite.
+
+## Verified in this session (against pinned sources; no action)
+
+### V-007 · Kamino flash-loan fee parity re-verified against pinned on-chain source
+- **Where:** `crates/arb-kamino-klend/src/lib.rs::calculate_origination_fee`
+  vs `klend @ 686913e` `programs/klend/src/state/reserve.rs::calculate_fees`
+  and `programs/klend/src/utils/fraction.rs::to_round`.
+- **Evidence:** On-chain Exclusive path is `amount.mul(Fraction::from_bits(fee_sf))`,
+  floored at a minimum fee of `1`, `>= amount` → `BorrowTooSmall`, then
+  `to_round()` = `self.round().to_num()` on the same `fixed` U68F60 type
+  (round-half-away-from-zero). The adapter performs exactly this sequence with
+  `Fraction::from_bits(u128::from(fee_sf))`, `max(Fraction::ONE)`, the same
+  `BorrowTooSmall` guard, and `fee_f.round().to_num::<u64>()`. No-referrer path
+  (`referral_fee = 0`) matches `None` referrer accounts in both instructions.
+  Bit-identical; the A7 parity tests remain valid.
+
+### V-008 · Devnet transaction evidence could NOT be independently verified from this session's sandbox — evidence downgraded
+- **Where:** `docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md` (claims
+  finalized tx `bzjJs2C8…z2Vm` with reconciled +2,958,935 lamports PnL).
+- **Evidence:** Verification attempts from this sandbox: direct Devnet RPC
+  (`api.devnet.solana.com` `getTransaction`) blocked (no outbound HTTP from the
+  sandbox shell); Solscan HTML page is JS-rendered (no tx data in static
+  content); Solscan public API endpoints returned 404 / unreachable. The
+  signature therefore remains **unverified third-party self-reported evidence**
+  (class: `HYPOTHESIS` in the knowledge-base evidence taxonomy). It must not be
+  cited as `VERIFIED_ON_CHAIN` until someone with RPC access fetches the
+  finalized transaction, its metadata, pre/post token balances, fee data and
+  independently recomputes the PnL. This conflicts with treating the Devnet
+  report as settled proof (as `KNOWN_ISSUES.md` V-004 and the old baseline did)
+  and supports PR #65's stricter stance; PR #65's claim that Devnet proof is
+  *entirely blocked* is itself stronger than the evidence (the pipeline,
+  simulation and composition proof chain is real; only the on-chain
+  transaction's provenance is unverified).
 
 ## Reviewed and verified clean (no action)
 
@@ -107,3 +165,14 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `9dc6ceb`.
 No code was deleted in this session; nothing to register. The freshest
 candidate for future dead-code review remains `docs/` archive material
 (`docs/archive/`), which is documentation, not compiled code.
+
+## Earlier sessions (history, baseline `9dc6ceb` unless noted)
+
+### F-001 · S3 · garbled multi-line error string in Jito policy rejection — FIXED (prior session)
+- **Where:** `apps/bot/src/scanner/scan_multi/pricing.rs` (`resolve_jito_tip_policy`)
+- **Evidence:** The rejection message for `SCAN_JITO_TIP_LAMPORTS` set while
+  `JITO_BUNDLE_ENABLED=false` contained ~17 interior spaces from an earlier
+  manual line-wrap. Cosmetic/observability only; rejection logic was correct.
+- **Fix:** Rewrapped as a proper Rust continued string literal.
+- **Test:** `jito_tip_policy_matches_bundle_execution_configuration` covers the
+  rejection path.
