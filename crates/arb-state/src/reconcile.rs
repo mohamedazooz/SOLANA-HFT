@@ -81,14 +81,18 @@ pub fn reconcile(
         };
 
         if local_snapshot.slot.0 < remote_snapshot.slot.0 {
-            let delta = remote_snapshot.slot.0 - local_snapshot.slot.0;
-            if delta > max_slot_delta {
-                report.divergences.push(Divergence::SlotLag {
-                    pubkey: remote_snapshot.pubkey,
-                    local_slot: local_snapshot.slot.0,
-                    remote_slot: remote_snapshot.slot.0,
-                    delta,
-                });
+            let identical_state = local_snapshot.owner == remote_snapshot.owner
+                && local_snapshot.data_digest() == remote_snapshot.data_digest();
+            if !identical_state {
+                let delta = remote_snapshot.slot.0 - local_snapshot.slot.0;
+                if delta > max_slot_delta {
+                    report.divergences.push(Divergence::SlotLag {
+                        pubkey: remote_snapshot.pubkey,
+                        local_slot: local_snapshot.slot.0,
+                        remote_slot: remote_snapshot.slot.0,
+                        delta,
+                    });
+                }
             }
         } else if local_snapshot.slot == remote_snapshot.slot
             && (local_snapshot.owner != remote_snapshot.owner
@@ -193,6 +197,15 @@ mod tests {
         );
         // Within the tolerated gap is fine.
         assert!(reconcile(&store, &[snapshot(key, 14, b"new")], 5).is_clean());
+    }
+
+    #[test]
+    fn unchanged_account_at_newer_finalized_slot_is_not_slot_lag() {
+        let key = Pubkey::new_unique();
+        let store = AccountStore::new();
+        store.apply(update(key, 10, b"unchanged")).unwrap();
+        let report = reconcile(&store, &[snapshot(key, 200, b"unchanged")], 5);
+        assert!(report.is_clean(), "{:?}", report.divergences);
     }
 
     #[test]

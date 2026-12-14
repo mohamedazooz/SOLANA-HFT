@@ -69,6 +69,8 @@ fn signed_delta(after: u64, before: u64) -> i128 {
     i128::from(after) - i128::from(before)
 }
 
+const WSOL_MINT_STR: &str = "So11111111111111111111111111111111111111112";
+
 /// Validates finalized transaction identity, derives spendable loan-token delta,
 /// attributes fee/tip and proves the fee-payer lamport delta is fully explained
 /// by fee + configured Jito tip + wallet-owned token-account rent movements.
@@ -254,6 +256,13 @@ pub fn reconcile_finalized_transaction(
         token_account_lamport_delta = token_account_lamport_delta
             .checked_add(signed_delta(post, pre))
             .ok_or("token account lamport delta overflow")?;
+    }
+    if loan_mint == WSOL_MINT_STR {
+        // WSOL token balances are backed 1:1 by lamports inside the WSOL ATA, so
+        // exclude the loan token delta when reconciling wallet-owned ATA rent.
+        token_account_lamport_delta = token_account_lamport_delta
+            .checked_sub(token_delta)
+            .ok_or("wsol token account lamport delta adjustment overflow")?;
     }
 
     let mut tip_lamports = 0u64;
@@ -546,5 +555,52 @@ mod tests {
                 .expect("v0 loadedAddresses reconciliation");
         assert_eq!(rec.loan_token_delta_raw, 11_000);
         assert_eq!(rec.realized_pnl_lamports, 6_000);
+    }
+
+    #[test]
+    fn reconciles_wsol_flash_loan_profit_without_lamport_double_count() {
+        let sig = "sig-wsol-profit";
+        let tx = json!({
+            "slot": 530_093_245u64,
+            "blockTime": 1_796_557_751u64,
+            "meta": {
+                "err": null,
+                "fee": 705_000u64,
+                "preBalances": [4_998_486_050u64, 2_039_280u64],
+                "postBalances": [4_997_781_050u64, 5_703_215u64],
+                "preTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": WSOL_MINT_STR,
+                    "owner": "wallet",
+                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "uiTokenAmount": {"amount": "0", "decimals": 9}
+                }],
+                "postTokenBalances": [{
+                    "accountIndex": 1,
+                    "mint": WSOL_MINT_STR,
+                    "owner": "wallet",
+                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                    "uiTokenAmount": {"amount": "3663935", "decimals": 9}
+                }],
+                "innerInstructions": []
+            },
+            "transaction": {
+                "signatures": [sig],
+                "message": {"accountKeys": ["wallet", "wsol-ata"], "instructions": []}
+            }
+        });
+        let rec = reconcile_finalized_transaction(
+            &tx,
+            sig,
+            "wallet",
+            "wsol-ata",
+            WSOL_MINT_STR,
+            (1, 1),
+            &[],
+        )
+        .expect("wsol profit reconciliation must succeed");
+        assert_eq!(rec.loan_token_delta_raw, 3_663_935);
+        assert_eq!(rec.ata_rent_delta_lamports, 0);
+        assert_eq!(rec.realized_pnl_lamports, 2_958_935);
     }
 }

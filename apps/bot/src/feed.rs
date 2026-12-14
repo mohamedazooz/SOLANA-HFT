@@ -88,6 +88,7 @@ pub(crate) fn try_recover_degraded(
     match bot.rebuild_snapshot() {
         Ok(()) => {
             bot.store.set_live_feed_active(true);
+            bot.mark_all_loops_dirty();
             *feed_state = FeedState::Live;
             *consecutive_failures = 0;
             info!("internal HTTP snapshot rebuild succeeded; feed state restored to Live");
@@ -194,16 +195,35 @@ pub(crate) fn process_account_updates(
             continue;
         }
 
-        if let Some(existing) = bot.store.get(&update.pubkey) {
-            if update.slot < existing.slot.0 {
-                let reason = format!(
-                    "account {} regressed from slot {} to {}",
-                    update.pubkey, existing.slot.0, update.slot
+        let update_pubkey = update.pubkey;
+        let update_slot = update.slot;
+        let prev_slot = if let Some(existing) = bot.store.get(&update_pubkey) {
+            if update_slot < existing.slot.0 && existing.provider.0.starts_with("http:") {
+                // HTTP rebuild snapshot is newer than a lagging WS node notification;
+                // drop the older WS packet instead of triggering an infinite rebuild loop.
+                debug!(
+                    pubkey = %update_pubkey,
+                    http_slot = existing.slot.0,
+                    ws_slot = update_slot,
+                    "ignoring lagging WebSocket notification behind HTTP snapshot"
                 );
-                bot.store.mark_uncertain_external(reason.clone());
-                feed_state.degrade(reason.clone());
-                warn!(reason = %reason, "account slot regression; rebuilding tracked state");
+                continue;
+            }
+            Some(existing.slot.0)
+        } else {
+            None
+        };
 
+        let state_started = Instant::now();
+        if let Err(err) = bot.store.apply(update) {
+            if matches!(
+                err,
+                ArbError::State(arb_errors::StateError::ForkDetected { .. })
+            ) {
+                let reason = format!("account fork detected: {err}");
+                bot.store.mark_uncertain_external(reason.clone());
+                feed_state.degrade(reason);
+                warn!(error = %err, "deep slot regression; rebuilding tracked state");
                 if try_recover_degraded(bot, feed_state, consecutive_failures) {
                     return true;
                 }
@@ -213,10 +233,6 @@ pub(crate) fn process_account_updates(
                 }
                 return false;
             }
-        }
-
-        let state_started = Instant::now();
-        if let Err(err) = bot.store.apply(update) {
             if is_fatal_state_error(&err) {
                 let reason = format!("account feed state integrity failure: {err}");
                 bot.store.mark_uncertain_external(reason.clone());
@@ -228,6 +244,9 @@ pub(crate) fn process_account_updates(
             continue;
         }
         Metrics::observe(&bot.metrics.state_update_latency, state_started.elapsed());
+        if prev_slot.is_none_or(|s| update_slot >= s) {
+            bot.dirty_keys.insert(update_pubkey);
+        }
         changed = true;
     }
     Metrics::observe(

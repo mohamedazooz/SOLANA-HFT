@@ -18,7 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tracing::{error, info, warn};
 
-use arb_state::reconcile::reconcile;
+use arb_state::reconcile::{reconcile, Divergence};
 
 use crate::bot::Bot;
 
@@ -666,11 +666,14 @@ impl Bot {
     /// caller counts the event and may engage the kill switch on repetition.
     pub(crate) fn reconcile_once(&mut self) -> ArbResult<bool> {
         let remote = self.finalized_fetcher.fetch_accounts(&self.tracked_keys)?;
-        let report = reconcile(
+        let mut report = reconcile(
             &self.store,
             &remote,
             self.engine.strategy.max_reconcile_slot_delta,
         );
+        // RPC providers rarely stream `accountSubscribe` ticks for the Clock sysvar;
+        // a SlotLag on Clock alone reflects missed sysvar ticks, not stale pool data.
+        strip_clock_slot_lag(&mut report);
         if report.is_clean() {
             return Ok(true);
         }
@@ -682,6 +685,15 @@ impl Bot {
         self.store.set_live_feed_active(true);
         Ok(false)
     }
+}
+
+fn strip_clock_slot_lag(report: &mut arb_state::reconcile::ReconciliationReport) {
+    report.divergences.retain(|div| {
+        !matches!(
+            div,
+            Divergence::SlotLag { pubkey, .. } if *pubkey == solana_sdk::sysvar::clock::ID
+        )
+    });
 }
 
 #[cfg(test)]
@@ -798,6 +810,35 @@ mod tests {
         assert!(!super::jito_tip_accounts_match(
             &["other".to_string()],
             &allowlist
+        ));
+    }
+
+    #[test]
+    fn strip_clock_slot_lag_ignores_only_clock_slot_lag() {
+        use arb_state::reconcile::{Divergence, ReconciliationReport};
+        use solana_pubkey::Pubkey;
+
+        let pool = Pubkey::new_unique();
+        let mut report = ReconciliationReport {
+            checked: 2,
+            divergences: vec![
+                Divergence::SlotLag {
+                    pubkey: solana_sdk::sysvar::clock::ID,
+                    local_slot: 100,
+                    remote_slot: 160,
+                    delta: 60,
+                },
+                Divergence::DataMismatch {
+                    pubkey: pool,
+                    slot: 160,
+                },
+            ],
+        };
+        super::strip_clock_slot_lag(&mut report);
+        assert_eq!(report.divergences.len(), 1);
+        assert!(matches!(
+            report.divergences[0],
+            Divergence::DataMismatch { pubkey, .. } if pubkey == pool
         ));
     }
 }

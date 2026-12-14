@@ -351,10 +351,10 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
 
     if cfg.cluster == Cluster::Devnet {
         for key in [
-            "RPC_HTTP_URL",
             "DEVNET_RPC_HTTP_URL",
             "SOLANA_DEVNET_RPC_URL",
             "SHYFT_DEVNET_RPC_URL",
+            "RPC_HTTP_URL",
         ] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
@@ -364,8 +364,24 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
                 }
             }
         }
-        for key in ["RPC_HTTP_FALLBACK_URLS", "DEVNET_RPC_HTTP_FALLBACK_URLS"] {
+        let mut devnet_rpc_fallbacks = Vec::new();
+        for key in [
+            "DEVNET_RPC_HTTP_FALLBACK_URLS",
+            "SOLANA_DEVNET_RPC_URL",
+            "SHYFT_DEVNET_RPC_URL",
+        ] {
             if let Ok(value) = std::env::var(key) {
+                devnet_rpc_fallbacks.extend(
+                    value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                        .map(str::to_string),
+                );
+            }
+        }
+        if devnet_rpc_fallbacks.is_empty() {
+            if let Ok(value) = std::env::var("RPC_HTTP_FALLBACK_URLS") {
                 rpc_fallbacks.extend(
                     value
                         .split(',')
@@ -374,16 +390,11 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
                         .map(str::to_string),
                 );
             }
-        }
-        for key in ["SOLANA_DEVNET_RPC_URL", "SHYFT_DEVNET_RPC_URL"] {
-            if let Ok(value) = std::env::var(key) {
-                if !value.trim().is_empty() {
-                    rpc_fallbacks.push(value.trim().to_string());
-                }
-            }
+        } else {
+            rpc_fallbacks.extend(devnet_rpc_fallbacks);
         }
 
-        for key in ["WS_URL", "DEVNET_WS_URL"] {
+        for key in ["DEVNET_WS_URL", "WS_URL"] {
             if let Ok(value) = std::env::var(key) {
                 if !value.trim().is_empty() {
                     cfg.ws_url = Some(value.trim().to_string());
@@ -392,8 +403,18 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
                 }
             }
         }
-        for key in ["WS_FALLBACK_URLS", "DEVNET_WS_FALLBACK_URLS"] {
-            if let Ok(value) = std::env::var(key) {
+        let mut devnet_ws_fallbacks = Vec::new();
+        if let Ok(value) = std::env::var("DEVNET_WS_FALLBACK_URLS") {
+            devnet_ws_fallbacks.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string),
+            );
+        }
+        if devnet_ws_fallbacks.is_empty() {
+            if let Ok(value) = std::env::var("WS_FALLBACK_URLS") {
                 ws_fallbacks.extend(
                     value
                         .split(',')
@@ -402,6 +423,8 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
                         .map(str::to_string),
                 );
             }
+        } else {
+            ws_fallbacks.extend(devnet_ws_fallbacks);
         }
     } else {
         for key in [

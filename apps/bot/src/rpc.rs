@@ -136,31 +136,33 @@ impl AccountFetcher for RpcFetcher {
 }
 
 impl RpcFetcher {
-    /// Returns the raw per-key results plus the RPC context slot.
+    /// Returns the raw per-key results plus the latest RPC context slot,
+    /// chunked at Solana's 100-account `getMultipleAccounts` limit.
     fn get_multiple(&self, keys: &[Pubkey]) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
+        const MAX_ACCOUNTS_PER_BATCH: usize = 100;
         if keys.is_empty() {
             return Ok((Slot(0), Vec::new()));
         }
-        let response = self
-            .rpc
-            .get_multiple_accounts_with_commitment(keys, self.commitment)
-            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
-
-        let slot = Slot(response.context.slot);
-        if response.value.len() != keys.len() {
-            return Err(ArbError::Provider(ProviderError::Transport(format!(
-                "getMultipleAccounts returned {} values for {} requested keys",
-                response.value.len(),
-                keys.len()
-            ))));
-        }
+        let mut latest_slot = Slot(0);
+        let mut all_snapshots = Vec::with_capacity(keys.len());
         let received_at_ns = arb_types::now_unix_ns();
-        let snapshots = response
-            .value
-            .into_iter()
-            .zip(keys.iter())
-            .map(|(account, key)| {
-                account.map(|account| AccountSnapshot {
+        for chunk in keys.chunks(MAX_ACCOUNTS_PER_BATCH) {
+            let response = self
+                .rpc
+                .get_multiple_accounts_with_commitment(chunk, self.commitment)
+                .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
+
+            let slot = Slot(response.context.slot);
+            latest_slot = Slot(latest_slot.0.max(slot.0));
+            if response.value.len() != chunk.len() {
+                return Err(ArbError::Provider(ProviderError::Transport(format!(
+                    "getMultipleAccounts returned {} values for {} requested keys",
+                    response.value.len(),
+                    chunk.len()
+                ))));
+            }
+            for (account, key) in response.value.into_iter().zip(chunk.iter()) {
+                all_snapshots.push(account.map(|account| AccountSnapshot {
                     pubkey: *key,
                     owner: account.owner,
                     data: Arc::from(account.data.as_slice()),
@@ -168,10 +170,10 @@ impl RpcFetcher {
                     write_version: WriteVersion(0),
                     provider: self.provider.clone(),
                     received_at_ns,
-                })
-            })
-            .collect();
-        Ok((slot, snapshots))
+                }));
+            }
+        }
+        Ok((latest_slot, all_snapshots))
     }
 }
 

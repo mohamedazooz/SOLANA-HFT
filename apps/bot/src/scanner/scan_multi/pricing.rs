@@ -285,6 +285,7 @@ fn resolve_jito_tip_policy(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn external_costs(
     rpc_urls: &[String],
     dex: &dyn DexAdapter,

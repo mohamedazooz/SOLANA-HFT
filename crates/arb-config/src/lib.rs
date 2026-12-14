@@ -2029,6 +2029,68 @@ mod tests {
     }
 
     #[test]
+    fn devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "SOLANA_CLUSTER",
+            "DEVNET_RPC_HTTP_URL",
+            "DEVNET_RPC_HTTP_FALLBACK_URLS",
+            "DEVNET_WS_URL",
+            "DEVNET_WS_FALLBACK_URLS",
+            "RPC_HTTP_URL",
+            "RPC_HTTP_FALLBACK_URLS",
+            "WS_URL",
+            "WS_FALLBACK_URLS",
+        ];
+        let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        unsafe {
+            for k in &keys {
+                std::env::remove_var(k);
+            }
+            std::env::set_var("APP_MODE", "read-only");
+            std::env::set_var("SOLANA_CLUSTER", "devnet");
+            std::env::set_var("RPC_HTTP_URL", "https://mainnet.example.invalid");
+            std::env::set_var(
+                "RPC_HTTP_FALLBACK_URLS",
+                "https://mainnet-fb.example.invalid",
+            );
+            std::env::set_var("WS_URL", "wss://mainnet.example.invalid");
+            std::env::set_var("WS_FALLBACK_URLS", "wss://mainnet-fb.example.invalid");
+            std::env::set_var("DEVNET_RPC_HTTP_URL", "https://devnet.example.invalid");
+            std::env::set_var(
+                "DEVNET_RPC_HTTP_FALLBACK_URLS",
+                "https://devnet-fb.example.invalid",
+            );
+            std::env::set_var("DEVNET_WS_URL", "wss://devnet.example.invalid");
+            std::env::set_var("DEVNET_WS_FALLBACK_URLS", "wss://devnet-fb.example.invalid");
+        }
+        let cfg = Config::default().with_env_overrides().unwrap();
+        assert_eq!(
+            cfg.rpc_http_url.as_deref(),
+            Some("https://devnet.example.invalid")
+        );
+        assert_eq!(
+            cfg.rpc_http_fallback_urls,
+            vec!["https://devnet-fb.example.invalid".to_string()]
+        );
+        assert_eq!(cfg.ws_url.as_deref(), Some("wss://devnet.example.invalid"));
+        assert_eq!(
+            cfg.ws_fallback_urls,
+            vec!["wss://devnet-fb.example.invalid".to_string()]
+        );
+
+        unsafe {
+            for (k, v) in prev {
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn legacy_live_flags_never_grant_live_authorization() {
         let _env_guard = env_test_lock();
         let keys = [

@@ -52,6 +52,17 @@ pub(crate) struct Bot {
     /// Monotonic cycle counter used by subscription leases.
     pub(crate) multi_hop_cycle_count: u64,
     pub(crate) tracked_keys: Vec<Pubkey>,
+    /// Optional PDAs (e.g. uninitialized DLMM bitmap extensions / distant bin arrays)
+    /// that may legitimately return `None` from `getMultipleAccounts` during rebuilds.
+    pub(crate) optional_keys: HashSet<Pubkey>,
+    /// Accounts modified since the last engine cycle (dirty-queue filtering).
+    pub(crate) dirty_keys: HashSet<Pubkey>,
+    /// Forces full-loop re-evaluation (startup, rebuild, or periodic sweep).
+    pub(crate) all_loops_dirty: bool,
+    /// Inverted index mapping each tracked account to dependent two-leg loop indices.
+    pub(crate) loop_account_index: HashMap<Pubkey, Vec<usize>>,
+    /// Counter used to run a periodic full-loop sweep even without pool writes.
+    pub(crate) cycle_sweep_counter: u64,
     /// Shared with the optional Yellowstone worker; refreshed on a 5s poll in `yellowstone_grpc`.
     pub(crate) grpc_tracked_keys: Option<Arc<std::sync::RwLock<BTreeSet<Pubkey>>>>,
     pub(crate) write_version_counter: AtomicU64,
@@ -99,5 +110,21 @@ impl Bot {
             ))
         })?;
         parse_clock_payload(&snap.data, snap.slot)
+    }
+
+    /// Associates tracked account keys with a two-leg loop index for dirty filtering.
+    pub(crate) fn register_loop_keys(&mut self, loop_index: usize, keys: &[Pubkey]) {
+        for key in keys {
+            let entry = self.loop_account_index.entry(*key).or_default();
+            if !entry.contains(&loop_index) {
+                entry.push(loop_index);
+            }
+        }
+    }
+
+    /// Marks every configured loop dirty so the next cycle evaluates the full set.
+    pub(crate) fn mark_all_loops_dirty(&mut self) {
+        self.all_loops_dirty = true;
+        self.dirty_keys.clear();
     }
 }

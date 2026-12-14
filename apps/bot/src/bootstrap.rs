@@ -648,6 +648,21 @@ pub(crate) fn bootstrap(
     }
 
     let protected_subscription_keys = tracked_keys.iter().copied().collect();
+    let mut loop_account_index: std::collections::HashMap<Pubkey, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, loop_def) in loops.iter().enumerate() {
+        for key in [
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            loop_def.pool_a,
+            loop_def.pool_b,
+        ] {
+            let entry = loop_account_index.entry(key).or_default();
+            if !entry.contains(&idx) {
+                entry.push(idx);
+            }
+        }
+    }
     let bot = Bot {
         transport,
         fetcher,
@@ -667,6 +682,11 @@ pub(crate) fn bootstrap(
         subscription_last_used_cycle: std::collections::HashMap::new(),
         multi_hop_cycle_count: 0,
         tracked_keys,
+        optional_keys: HashSet::new(),
+        dirty_keys: HashSet::new(),
+        all_loops_dirty: true,
+        loop_account_index,
+        cycle_sweep_counter: 0,
         grpc_tracked_keys,
         write_version_counter: AtomicU64::new(0),
         kill_switch,

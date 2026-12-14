@@ -217,11 +217,11 @@ pub(super) fn prioritize_candidates(candidates: &mut Vec<Candidate>) {
 }
 
 fn candidate_liquidity_score(candidate: &Candidate) -> (u128, u128) {
-    let mut ranks = candidate.route_ranks.iter().copied().collect::<Vec<_>>();
+    let mut ranks = candidate.route_ranks.to_vec();
     if ranks.is_empty() {
         ranks.extend([candidate.pool_a_rank, candidate.pool_b_rank]);
     }
-    if ranks.is_empty() || ranks.iter().any(|rank| *rank == 0) {
+    if ranks.is_empty() || ranks.contains(&0) {
         return (0, 0);
     }
     let minimum = ranks.iter().copied().min().unwrap_or_default();

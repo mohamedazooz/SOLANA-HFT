@@ -39,7 +39,26 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         "live program log telemetry subscriptions installed"
     );
 
-    bot.store.set_live_feed_active(true);
+    // Hydrate initial confirmed state over HTTP RPC so quiet reserves and pools
+    // are quote-ready from cycle 1 rather than waiting for on-chain writes.
+    match bot.rebuild_snapshot() {
+        Ok(()) => {
+            bot.store.set_live_feed_active(true);
+            bot.mark_all_loops_dirty();
+            info!(
+                accounts = bot.store.len(),
+                "initial HTTP snapshot hydrated before cycle 1"
+            );
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "initial HTTP snapshot hydration failed; marking uncertain for recovery"
+            );
+            bot.store
+                .mark_uncertain_external("initial HTTP snapshot hydration failed");
+        }
+    }
     let mut consecutive_failures: u32 = 0;
     let mut cycles: u64 = 1;
     let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet) {

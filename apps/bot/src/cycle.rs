@@ -186,11 +186,38 @@ impl Bot {
             tg.maybe_flush();
         }
 
+        self.cycle_sweep_counter = self.cycle_sweep_counter.saturating_add(1);
+        let full_sweep =
+            self.all_loops_dirty || self.loops.len() <= 8 || self.cycle_sweep_counter % 16 == 1;
+        let dirty_loop_set: Option<std::collections::HashSet<usize>> = if full_sweep {
+            None
+        } else {
+            let mut affected = std::collections::HashSet::new();
+            for key in &self.dirty_keys {
+                if *key == solana_sdk::sysvar::clock::ID {
+                    continue;
+                }
+                if let Some(indices) = self.loop_account_index.get(key) {
+                    affected.extend(indices.iter().copied());
+                }
+            }
+            Some(affected)
+        };
+        self.all_loops_dirty = false;
+        self.dirty_keys.clear();
+
         let mut cycle_had_error = false;
         let loops = self.loops.clone();
         let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
+        let mut pending_hydrate: Vec<Pubkey> = Vec::new();
+        let mut deferred_loop_indices: Vec<usize> = Vec::new();
         self.relieve_feed_pressure();
-        for loop_def in &loops {
+        for (loop_idx, loop_def) in loops.iter().enumerate() {
+            if let Some(ref dirty_set) = dirty_loop_set {
+                if !dirty_set.contains(&loop_idx) {
+                    continue;
+                }
+            }
             self.relieve_feed_pressure();
             if !self.feed.is_healthy() {
                 self.store
@@ -211,11 +238,25 @@ impl Bot {
             ) {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    warn!(error = %err, "incoherent WebSocket snapshot; cycle rejected");
-                    self.store.mark_uncertain_external(
-                        "incoherent WebSocket snapshot during loop bootstrap",
-                    );
-                    return Ok(true);
+                    for key in &bootstrap_keys {
+                        if !pending_hydrate.contains(key) {
+                            pending_hydrate.push(*key);
+                        }
+                    }
+                    let cache_key = pool_bundle_cache_key(loop_def);
+                    let fingerprint = loop_discovery_fingerprint(&self.store, loop_def);
+                    if let Some(cached_keys) = self
+                        .pool_bundle_cache
+                        .keys_if_fresh(&cache_key, fingerprint)
+                    {
+                        for key in &cached_keys {
+                            if !pending_hydrate.contains(key) {
+                                pending_hydrate.push(*key);
+                            }
+                        }
+                    }
+                    deferred_loop_indices.push(loop_idx);
+                    continue;
                 }
                 result => result,
             };
@@ -258,10 +299,19 @@ impl Bot {
                         }
                     };
                     Metrics::observe(&self.metrics.discovery_latency, discovery_started.elapsed());
+                    for key in &discovered.required {
+                        self.optional_keys.remove(key);
+                    }
+                    for key in &discovered.optional {
+                        if !discovered.required.contains(key) {
+                            self.optional_keys.insert(*key);
+                        }
+                    }
                     let mut all_keys = discovered.required;
                     all_keys.extend(discovered.optional);
                     self.pool_bundle_cache
                         .store(cache_key, all_keys.clone(), fingerprint);
+                    self.register_loop_keys(loop_idx, &all_keys);
                     all_keys
                 }
             };
@@ -278,17 +328,16 @@ impl Bot {
                 }
                 for key in &fresh {
                     self.tracked_keys.push(*key);
+                    if !pending_hydrate.contains(key) {
+                        pending_hydrate.push(*key);
+                    }
                 }
                 if let Some(grpc_keys) = &self.grpc_tracked_keys {
                     if let Ok(mut guard) = grpc_keys.write() {
                         guard.extend(fresh.iter().copied());
                     }
                 }
-                debug!(
-                    count = fresh.len(),
-                    "subscribed new accounts; waiting for WebSocket notifications before quoting"
-                );
-                cycle_had_error = true;
+                deferred_loop_indices.push(loop_idx);
                 continue;
             }
 
@@ -302,11 +351,13 @@ impl Bot {
                 Ok(accounts) => Ok(accounts),
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    warn!(error = %err, "incoherent WebSocket snapshot during account derivation");
-                    self.store.mark_uncertain_external(
-                        "incoherent WebSocket snapshot during account derivation",
-                    );
-                    return Ok(true);
+                    for key in bootstrap_keys.iter().chain(discovered_keys_all.iter()) {
+                        if !pending_hydrate.contains(key) {
+                            pending_hydrate.push(*key);
+                        }
+                    }
+                    deferred_loop_indices.push(loop_idx);
+                    continue;
                 }
                 Err(err) => Err(err),
             };
@@ -320,6 +371,61 @@ impl Bot {
                         continue;
                     }
                     warn!(error = %err, "loop account derivation failed");
+                    cycle_had_error = true;
+                }
+            }
+        }
+
+        if !pending_hydrate.is_empty() {
+            match self.fetcher.fetch_accounts(&pending_hydrate) {
+                Ok(snapshots) => {
+                    let mut hydrated_count = 0usize;
+                    for snapshot in snapshots {
+                        let update = AccountUpdate {
+                            pubkey: snapshot.pubkey,
+                            owner: snapshot.owner,
+                            data: snapshot.data,
+                            slot: snapshot.slot.0,
+                            write_version: self
+                                .write_version_counter
+                                .fetch_add(1, Ordering::SeqCst)
+                                + 1,
+                            provider: snapshot.provider,
+                            received_at_ns: snapshot.received_at_ns,
+                        };
+                        if self.store.apply(update).is_ok() {
+                            hydrated_count += 1;
+                        }
+                    }
+                    debug!(
+                        requested = pending_hydrate.len(),
+                        hydrated = hydrated_count,
+                        "batch-hydrated newly discovered loop dependencies"
+                    );
+                    for loop_idx in deferred_loop_indices {
+                        let loop_def = &loops[loop_idx];
+                        match self.build_loop_accounts(loop_def, clock, wallet) {
+                            Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
+                            Err(err) if is_incoherent_snapshot_error(&err) => {
+                                warn!(error = %err, "incoherent WebSocket snapshot persisted after targeted refresh");
+                                self.store.mark_uncertain_external(
+                                    "incoherent WebSocket snapshot after targeted refresh",
+                                );
+                                return Ok(true);
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "deferred loop hydration incomplete");
+                                cycle_had_error = true;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        requested = pending_hydrate.len(),
+                        "batch HTTP hydration of newly discovered accounts failed"
+                    );
                     cycle_had_error = true;
                 }
             }
@@ -621,7 +727,7 @@ impl Bot {
         let missing: Vec<Pubkey> = self
             .tracked_keys
             .iter()
-            .filter(|key| !returned.contains(key))
+            .filter(|key| !returned.contains(key) && !self.optional_keys.contains(key))
             .copied()
             .collect();
         if !missing.is_empty() {

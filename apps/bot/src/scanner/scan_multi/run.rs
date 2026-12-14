@@ -1169,107 +1169,238 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    let report = serde_json::json!({
-        "scanner": "multi-dex-hft-service-v2",
-        "cluster": cluster,
-        "base_currency": report_base_currency,
-        "base_currency_mode": if sol_base_only { "WSOL loan mint, exact 1:1 SOL" } else { "multi-mint loan currency" },
-        "service_mode": watch_seconds == 0,
-        "discovery_transport": "official-meteora-raydium-kamino-rest-inventory",
-        "live_monitor_transport": "solana-websocket-accountSubscribe",
-        "inventory_coverage": inventory_coverage,
-        "pool_universe_coverage_semantics": "all pools present in the loaded inventory within the four wired adapters; source inventory completeness is separately reported",
-        "discovery_source_completeness": if inventory_coverage.is_null() {
+    // Build the JSON object incrementally so macro expansion stays O(1) depth
+    // regardless of field count and never trips crate recursion_limit.
+    let mut report = serde_json::Map::with_capacity(80);
+    macro_rules! put {
+        ($key:literal, $val:expr) => {
+            report.insert($key.to_string(), serde_json::json!($val));
+        };
+    }
+
+    put!("scanner", "multi-dex-hft-service-v2");
+    put!("cluster", cluster);
+    put!("base_currency", report_base_currency);
+    put!(
+        "base_currency_mode",
+        if sol_base_only {
+            "WSOL loan mint, exact 1:1 SOL"
+        } else {
+            "multi-mint loan currency"
+        }
+    );
+    put!("service_mode", watch_seconds == 0);
+    put!(
+        "discovery_transport",
+        "official-meteora-raydium-kamino-rest-inventory"
+    );
+    put!(
+        "live_monitor_transport",
+        "solana-websocket-accountSubscribe"
+    );
+    put!("inventory_coverage", inventory_coverage);
+    put!(
+        "pool_universe_coverage_semantics",
+        "all pools present in the loaded inventory within the four wired adapters; source inventory completeness is separately reported"
+    );
+    put!(
+        "discovery_source_completeness",
+        if inventory_coverage.is_null() {
             "unknown_inventory_file_coverage"
         } else {
             "inventory_coverage_metadata_available"
-        },
-        "discovered_pool_count": discovered_pool_count,
-        "discovered_pool_counts_by_dex": discovered_pool_counts,
-        "supported_pool_count": pools.iter().filter(|pool| pool.dex != "Unknown").count(),
-        "unsupported_pool_count": pools.iter().filter(|pool| pool.dex == "Unknown").count(),
-        "monitored_pool_count": pools.len(),
-        "pool_universe_watch_key_count": pool_universe_watch_keys.len(),
-        "pool_universe_watch_keys_acknowledged": pool_universe_watch_keys.iter().filter(|key| subscribed_keys.contains(key)).count(),
-        "pool_universe_watch_coverage_complete": pool_universe_watch_keys.iter().all(|key| subscribed_keys.contains(key))
-            && ws_account_subscription_acks == ws_account_keys.len(),
-        "monitor_dropped_pool_count": monitor_dropped,
-        "configured_per_dex_pool_cap": per_dex_limit,
-        "max_route_hops": max_route_hops,
-        "max_route_candidates": max_route_candidates,
-        "route_candidate_limit_reached": route_candidate_limit_reached,
-        "exact_evaluated_route_count": evaluated_exact_route_count,
-        "unquoted_candidate_route_count": unquoted_candidate_route_count,
-        "exact_evaluation_budget_exhausted_route_count": exact_budget_exhausted_route_count,
-        "initial_exact_route_batch_size": initial_exact_route_count,
-        "max_exact_route_budget": max_exact_route_budget,
-        "exact_routes_pending_queue": dirty_routes.len(),
-        "exact_quote_selection": {
+        }
+    );
+    put!("discovered_pool_count", discovered_pool_count);
+    put!("discovered_pool_counts_by_dex", discovered_pool_counts);
+    put!(
+        "supported_pool_count",
+        pools.iter().filter(|pool| pool.dex != "Unknown").count()
+    );
+    put!(
+        "unsupported_pool_count",
+        pools.iter().filter(|pool| pool.dex == "Unknown").count()
+    );
+    put!("monitored_pool_count", pools.len());
+    put!(
+        "pool_universe_watch_key_count",
+        pool_universe_watch_keys.len()
+    );
+    put!(
+        "pool_universe_watch_keys_acknowledged",
+        pool_universe_watch_keys
+            .iter()
+            .filter(|key| subscribed_keys.contains(key))
+            .count()
+    );
+    put!(
+        "pool_universe_watch_coverage_complete",
+        pool_universe_watch_keys
+            .iter()
+            .all(|key| subscribed_keys.contains(key))
+            && ws_account_subscription_acks == ws_account_keys.len()
+    );
+    put!("monitor_dropped_pool_count", monitor_dropped);
+    put!("configured_per_dex_pool_cap", per_dex_limit);
+    put!("max_route_hops", max_route_hops);
+    put!("max_route_candidates", max_route_candidates);
+    put!(
+        "route_candidate_limit_reached",
+        route_candidate_limit_reached
+    );
+    put!("exact_evaluated_route_count", evaluated_exact_route_count);
+    put!(
+        "unquoted_candidate_route_count",
+        unquoted_candidate_route_count
+    );
+    put!(
+        "exact_evaluation_budget_exhausted_route_count",
+        exact_budget_exhausted_route_count
+    );
+    put!("initial_exact_route_batch_size", initial_exact_route_count);
+    put!("max_exact_route_budget", max_exact_route_budget);
+    put!("exact_routes_pending_queue", dirty_routes.len());
+    put!(
+        "exact_quote_selection",
+        serde_json::json!({
             "total_limit": exact_limit,
             "initial_batch_limit": initial_exact_route_count,
             "scheduling": "initial_exact_batch_then_progressive_dirty_queue_round_robin",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
-        },
-        "pool_counts": {
+        })
+    );
+    put!(
+        "pool_counts",
+        serde_json::json!({
             "meteora_dlmm": dlmm_count,
             "meteora_damm_v2": damm_count,
             "raydium_clmm": clmm_count,
             "raydium_cpmm": cpmm_count
-        },
-        "unique_pool_count": pools.len(),
-        "mint_pairs_with_multiple_pools": count_multi_pool_pairs(&pools),
-        "kamino_loanable_mints": best_reserve.len(),
-        "candidate_route_count": candidates.len(),
-        "ws_subscribed_account_count": ws_account_keys.len(),
-        "ws_account_notifications": ws_notifications,
-        "ws_clock_account_notifications": ws_clock_account_notifications,
-        "ws_pool_account_notifications": ws_pool_account_notifications,
-        "ws_pool_accounts_with_update": ws_pool_accounts_with_update.len(),
-        "ws_vault_account_notifications": ws_vault_account_notifications,
-        "ws_vault_accounts_with_update": ws_vault_accounts_with_update.len(),
-        "ws_bin_array_account_notifications": ws_bin_array_account_notifications,
-        "ws_bin_array_accounts_with_update": ws_bin_array_accounts_with_update.len(),
-        "ws_tick_array_account_notifications": ws_tick_array_account_notifications,
-        "ws_tick_array_accounts_with_update": ws_tick_array_accounts_with_update.len(),
-        "ws_other_dependency_account_notifications": ws_other_dependency_account_notifications,
-        "ws_latest_pool_account_update_slot": pool_slots.values().copied().max(),
-        "ws_dependency_account_notifications": ws_dependency_account_notifications,
-        "ws_slot_notifications": ws_slot_notifications,
-        "ws_connected_events": ws_connected_events,
-        "ws_disconnect_events": ws_disconnect_events,
-        "ws_account_subscription_acks": ws_account_subscription_acks,
-        "ws_account_update_counts": ws_account_update_counts.iter().map(|(key, count)| serde_json::json!({"account": key, "notifications": count})).collect::<Vec<_>>(),
-        "ws_route_trigger_events": ws_route_trigger_events,
-        "ws_routes_marked_dirty": ws_routes_marked_dirty,
-        "ws_coalesced_dirty_marks": ws_coalesced_dirty_marks,
-        "ws_route_reevaluations": ws_route_reevaluations,
-        "ws_max_event_batch": ws_max_event_batch,
-        "ws_loop_iterations": ws_loop_iterations,
-        "ws_reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
-        "ws_reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
-        "ws_reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
-        "ws_reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
-        "ws_reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
-        "ws_subscription_shard_count": feeds.len(),
-        "ws_shard_size": ws_shard_size,
-        "ws_head_slot": ws_head_slot,
-        "ws_last_observed_slot": (ws_head_slot > 0).then_some(ws_head_slot),
-        "ws_watch_seconds": watch_seconds,
-        "inventory_rescan_seconds": rescan_seconds,
-        "candidate_routes": report_routes,
-        "exact_quote_evaluations": exact_evaluations,
-        "positive_candidate_count": positive_candidate_count,
-        "fully_costed_candidate_count": fully_costed_candidate_count,
-        "positive_estimate_costs_incomplete_count": positive_estimate_count,
-        "important": [
+        })
+    );
+    put!("unique_pool_count", pools.len());
+    put!(
+        "mint_pairs_with_multiple_pools",
+        count_multi_pool_pairs(&pools)
+    );
+    put!("kamino_loanable_mints", best_reserve.len());
+    put!("candidate_route_count", candidates.len());
+    put!("ws_subscribed_account_count", ws_account_keys.len());
+    put!("ws_account_notifications", ws_notifications);
+    put!(
+        "ws_clock_account_notifications",
+        ws_clock_account_notifications
+    );
+    put!(
+        "ws_pool_account_notifications",
+        ws_pool_account_notifications
+    );
+    put!(
+        "ws_pool_accounts_with_update",
+        ws_pool_accounts_with_update.len()
+    );
+    put!(
+        "ws_vault_account_notifications",
+        ws_vault_account_notifications
+    );
+    put!(
+        "ws_vault_accounts_with_update",
+        ws_vault_accounts_with_update.len()
+    );
+    put!(
+        "ws_bin_array_account_notifications",
+        ws_bin_array_account_notifications
+    );
+    put!(
+        "ws_bin_array_accounts_with_update",
+        ws_bin_array_accounts_with_update.len()
+    );
+    put!(
+        "ws_tick_array_account_notifications",
+        ws_tick_array_account_notifications
+    );
+    put!(
+        "ws_tick_array_accounts_with_update",
+        ws_tick_array_accounts_with_update.len()
+    );
+    put!(
+        "ws_other_dependency_account_notifications",
+        ws_other_dependency_account_notifications
+    );
+    put!(
+        "ws_latest_pool_account_update_slot",
+        pool_slots.values().copied().max()
+    );
+    put!(
+        "ws_dependency_account_notifications",
+        ws_dependency_account_notifications
+    );
+    put!("ws_slot_notifications", ws_slot_notifications);
+    put!("ws_connected_events", ws_connected_events);
+    put!("ws_disconnect_events", ws_disconnect_events);
+    put!("ws_account_subscription_acks", ws_account_subscription_acks);
+    put!(
+        "ws_account_update_counts",
+        ws_account_update_counts
+            .iter()
+            .map(|(key, count)| serde_json::json!({"account": key, "notifications": count}))
+            .collect::<Vec<_>>()
+    );
+    put!("ws_route_trigger_events", ws_route_trigger_events);
+    put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
+    put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!("ws_route_reevaluations", ws_route_reevaluations);
+    put!("ws_max_event_batch", ws_max_event_batch);
+    put!("ws_loop_iterations", ws_loop_iterations);
+    put!(
+        "ws_reevaluation_latency_p50_us",
+        latency_percentile_us(&reevaluation_latency_samples_us, 50)
+    );
+    put!(
+        "ws_reevaluation_latency_p95_us",
+        latency_percentile_us(&reevaluation_latency_samples_us, 95)
+    );
+    put!(
+        "ws_reevaluation_latency_p99_us",
+        latency_percentile_us(&reevaluation_latency_samples_us, 99)
+    );
+    put!(
+        "ws_reevaluation_duration_p50_us",
+        latency_percentile_us(&reevaluation_duration_samples_us, 50)
+    );
+    put!(
+        "ws_reevaluation_duration_p95_us",
+        latency_percentile_us(&reevaluation_duration_samples_us, 95)
+    );
+    put!("ws_subscription_shard_count", feeds.len());
+    put!("ws_shard_size", ws_shard_size);
+    put!("ws_head_slot", ws_head_slot);
+    put!(
+        "ws_last_observed_slot",
+        (ws_head_slot > 0).then_some(ws_head_slot)
+    );
+    put!("ws_watch_seconds", watch_seconds);
+    put!("inventory_rescan_seconds", rescan_seconds);
+    put!("candidate_routes", report_routes);
+    put!("exact_quote_evaluations", exact_evaluations);
+    put!("positive_candidate_count", positive_candidate_count);
+    put!("fully_costed_candidate_count", fully_costed_candidate_count);
+    put!(
+        "positive_estimate_costs_incomplete_count",
+        positive_estimate_count
+    );
+    put!(
+        "important",
+        serde_json::json!([
             "WebSocket account updates trigger re-evaluation of affected routes; the quote itself is refreshed from one coherent HTTP getMultipleAccounts context",
             "WebSocket subscriptions are sharded; no application-level global account cap is applied",
             "a positive estimate is not a confirmed net opportunity unless base, priority, and Jito costs are all configured and priced",
             "no transaction is signed, simulated, or submitted by this scanner"
-        ]
-    });
+        ])
+    );
+    let report = Value::Object(report);
 
     let report_path = std::env::temp_dir().join("solana-hft-multi-dex-scan.json");
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
