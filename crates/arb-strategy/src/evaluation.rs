@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_tip_matches_hand_computation {
+    fn dynamic_tip_matches_hand_computation() {
         // raw_per_lamport = 100 raw per lamport (num=100, den=1):
         // gross 10_000 raw = 100 lamports; 50% tip = 50 lamports.
         assert_eq!(
