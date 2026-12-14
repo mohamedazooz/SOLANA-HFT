@@ -38,12 +38,16 @@ pub(crate) fn spawn_grpc_worker(
         geyser_feature = cfg!(feature = "geyser"),
         "optional Yellowstone worker configured; confirmed WebSocket remains the production account source"
     );
-    Some(
-        std::thread::Builder::new()
-            .name("yellowstone-grpc-feed".into())
-            .spawn(move || run_grpc_loop(grpc_cfg, updates, tracked_keys))
-            .expect("spawn yellowstone grpc worker"),
-    )
+    match std::thread::Builder::new()
+        .name("yellowstone-grpc-feed".into())
+        .spawn(move || run_grpc_loop(grpc_cfg, updates, tracked_keys))
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!(error = %err, "failed to spawn Yellowstone gRPC worker; leg disabled");
+            None
+        }
+    }
 }
 
 fn run_grpc_loop(
