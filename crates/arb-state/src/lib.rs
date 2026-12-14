@@ -134,13 +134,11 @@ impl AccountStore {
         warn!(reason = %reason, "state marked uncertain");
     }
 
-    /// Rebuild flag reset; the caller must repopulate from a fresh snapshot
-    /// before quoting again.
+    /// Enter rebuild mode without making old snapshots quoteable. Only
+    /// `replace_all` may clear uncertainty after a complete replacement has
+    /// been installed atomically.
     pub fn begin_rebuild(&self) {
-        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
-        self.live_feed_active.store(false, Ordering::SeqCst);
-        *guard = None;
-        self.uncertain.store(false, Ordering::SeqCst);
+        self.mark_uncertain("state rebuild in progress".into());
     }
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
@@ -472,10 +470,12 @@ mod tests {
             store.bundle(&[a], clock(21), 0, 5),
             Err(ArbError::State(StateError::Uncertain))
         ));
-        // Rebuild clears uncertainty.
+        // Beginning a rebuild must not expose the old snapshot. A complete
+        // replacement is the only operation that clears uncertainty.
         store.begin_rebuild();
+        assert!(store.is_uncertain());
+        store.replace_all(vec![update(a, 21, 1)]).unwrap();
         assert!(!store.is_uncertain());
-        store.apply(update(a, 21, 1)).unwrap();
         assert!(store.bundle(&[a], clock(21), 0, 2).is_ok());
     }
 
