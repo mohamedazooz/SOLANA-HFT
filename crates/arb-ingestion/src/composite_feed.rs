@@ -73,8 +73,7 @@ mod tests {
             IngestionError::ChannelClosed,
         ))]);
         let surviving = ScriptedFeed::new(vec![Ok(Some(FeedEvent::Slot { slot: 7 }))]);
-        let mut composite =
-            CompositeDataFeed::new(vec![Box::new(failed), Box::new(surviving)]);
+        let mut composite = CompositeDataFeed::new(vec![Box::new(failed), Box::new(surviving)]);
 
         assert!(composite.is_healthy());
         assert!(matches!(
