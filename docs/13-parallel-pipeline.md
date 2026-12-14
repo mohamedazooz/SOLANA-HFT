@@ -52,7 +52,7 @@ Separate discovery/fetch/subscribe from quote calculation. Batch new accounts. E
 Split Engine::run_once into evaluate_candidate, prepare_transaction and dispatch. Prepare candidates concurrently. Add wallet/capital reservations and final freshness checks. Schedule non-conflicting account lock sets concurrently; serialize conflicts.
 
 ### P4 — Proof and rollout
-Per-stage histograms and queue metrics; deterministic replay, burst/load, disconnect/reconnect, overflow, blockhash expiry and duplicate-submit tests. Devnet proof requires live WS account updates, flash-loan + two-swap simulation, submission correlation and finalized reconciliation. Shadow -> Devnet -> capped live only with operator approval.
+Per-stage histograms and queue metrics; deterministic replay, burst/load, disconnect/reconnect, overflow, blockhash expiry and duplicate-submit tests. Devnet proof requires live WS account updates, flash-loan + multi-swap simulation, submission correlation and finalized reconciliation. Shadow -> Devnet -> capped live only with operator approval.
 
 ## Current code findings (2026-12-04)
 

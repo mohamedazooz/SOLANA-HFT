@@ -80,10 +80,13 @@ before transaction construction.
 
 The current route uses one atomic Solana transaction:
 
-`[optional Jito tip] -> Kamino flash borrow -> DLMM/CPMM swap A -> CPMM/DLMM swap B -> Kamino flash repay`
+`[optional Jito tip] -> Kamino flash borrow -> swap leg 1 -> ... -> swap leg N -> Kamino flash repay`
 
-This avoids a custom wrapper program for the current two-swap flash-loan
-workflow. If either swap's `min_amount_out` or the Kamino repayment fails, the
+(`compose_flash_arb` for the 2-swap workflow, `compose_multi_hop_flash_arb`
+for 3..=6-hop routes through the same Kamino flash-borrow/repay sandwich.)
+
+This avoids a custom wrapper program for the flash-loan swap
+workflow. If any swap's `min_amount_out` or the Kamino repayment fails, the
 transaction's state changes revert. A Jito bundle is not a profit guarantee
 and does not replace on-chain swap constraints.
 

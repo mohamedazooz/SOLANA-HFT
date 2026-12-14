@@ -514,9 +514,11 @@ fn evaluate_candidate_inner(
     let leg_b_marginal_rate = dex
         .depth_profile(&selected_pool_b, &view, selected_hop_b.direction.swap_for_y)
         .and_then(|depth| depth.rate());
-    // The current executor composes two swap instructions. Keep the Bellman
-    // output constrained to that verified surface until variable-hop
-    // instruction composition has its own end-to-end parity tests.
+    // The shim is the executor's 2-pool tracking projection (admission,
+    // observability, pending tracking); totals stay the exact multi-hop
+    // values. Real N-hop composition happens in arb-tx
+    // (`compose_multi_hop_flash_arb`) and is exercised end-to-end by
+    // `simulate_multi_hop_plan` before any submission decision.
     let plan = bellman.plan.execution_shim();
     let optimizer_infeasible = bellman.infeasible_inputs;
 
