@@ -80,6 +80,11 @@ impl AccountStore {
         if updates.is_empty() {
             return Err(ArbError::State(StateError::Uncertain));
         }
+        // Serialize the uncertainty transition with concurrent feed-fault
+        // notifications. Without holding this lock through the replacement,
+        // a concurrent mark_uncertain could be overwritten by the final
+        // `uncertain = false` below.
+        let mut uncertainty_guard = self.uncertain_reason.lock().expect("uncertainty lock");
         let mut replacement: HashMap<Pubkey, AccountSnapshot> =
             HashMap::with_capacity(updates.len());
         let mut head = 0u64;
@@ -112,29 +117,30 @@ impl AccountStore {
         *head_guard = head;
         drop(head_guard);
         drop(store_guard);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        *uncertainty_guard = None;
         self.uncertain.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn mark_uncertain(&self, reason: String) {
+        // Acquire the same transition lock before publishing the atomic flag.
+        // A concurrent successful replace_all must not clear a newer fault.
+        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
         self.live_feed_active.store(false, Ordering::SeqCst);
-        self.uncertain.store(true, Ordering::SeqCst);
-        {
-            let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
-            if guard.is_none() {
-                *guard = Some(reason.clone());
-            }
+        if guard.is_none() {
+            *guard = Some(reason.clone());
         }
+        self.uncertain.store(true, Ordering::SeqCst);
         warn!(reason = %reason, "state marked uncertain");
     }
 
     /// Rebuild flag reset; the caller must repopulate from a fresh snapshot
     /// before quoting again.
     pub fn begin_rebuild(&self) {
+        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
         self.live_feed_active.store(false, Ordering::SeqCst);
+        *guard = None;
         self.uncertain.store(false, Ordering::SeqCst);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
     }
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
