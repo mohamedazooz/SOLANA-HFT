@@ -73,11 +73,18 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
 ```
 [ComputeBudget: limit (measured or configured), price]
 [ix 0] Kamino flash borrow (reserve, receiver ATA, amount)
-[ix 1] swap leg A (adapter-composed, full account metas)
-[ix 2] swap leg B
-[ix 3] Kamino flash repay (principal + origination fee, exact)
+[ix 1..N] N swap legs (adapter-composed, full account metas;
+          hop i reads hop i-1's output ATA, closing leg writes the loan ATA)
+[ix N+1] Kamino flash repay (principal + origination fee, exact)
 [Jito bundle mode: tip transfer + jitodontfront guard]
 ```
+
+The composer (`compose_multi_hop_flash_arb`) and the live engine multi-hop
+stage (`run_once_multi_hop`, 3..=6 hops) share this shape; the 2-hop
+`compose_flash_arb` is the specialization used by the configured 2-pool loops.
+The scanner simulator (`simulate_multi_hop_plan`) composes and seals the same
+N-hop transaction for pre-submission simulation, with engine-identical
+per-hop min-out floors and intermediate-ATA prerequisites.
 
 Atomicity: repay-or-revert is enforced by the Kamino program (flash repayment
 invariant), not by off-chain logic; the composer's job is exact repayment

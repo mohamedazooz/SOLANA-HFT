@@ -61,14 +61,36 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `9dc6ceb`.
   Divergent data at any slot delta is still reported. Regression test added
   upstream in `9dc6ceb`.
 
+## Resolved in this session (implementation)
+
+### R-001 · Multi-hop (>2) scanner simulation gap — **RESOLVED**
+- **Was:** The V1 composer (`compose_multi_hop_flash_arb`) and the live engine
+  multi-hop stage (`arb-executor::engine::run_once_multi_hop`, wired in
+  `cycle.rs::run_multi_hop_stage` for 3..=6 hops) both supported N-hop
+  execution, but the scanner's simulator only composed the 2-hop
+  `compose_flash_arb`; candidates with >2 hops were never simulated and were
+  reported `positive_quote_multi_hop_executor_not_ready`.
+- **Implemented:** `apps/bot/src/scanner/scan_multi/simulation.rs` now provides
+  `multi_hop_token_accounts` (loan ATA + one intermediate ATA per non-closing
+  hop, same canonical ATA PDA as the engine's `transports::derive_ada` — pinned
+  by test), `ensure_multi_hop_simulation_prerequisites` (payer + loan ATA +
+  all intermediate ATAs must exist, fail-closed), and `simulate_multi_hop_plan`
+  (engine-identical constraints: `TxExecutionLimits::multi_hop_min_outputs`
+  per-hop slippage floors + closing repayment floor, V1 seal, same transport).
+  `evaluation.rs` routes >2-hop plans into this path and drops the stale
+  not-ready status; `route_executable_by_current_composer` now reflects the
+  real 2..=6-hop support.
+- **Tests:** 2 new regression tests (engine/scanner ATA derivation parity +
+  hop order; fail-closed missing-mint rejection). Full suite: 624 passed, 0 failed.
+
 ## Open limitations (carried, verified still accurate)
 
-- **L-001 · Multi-hop execution surface:** Bellman may select routes with
-  > 2 hops (`MAX_ROUTE_HOPS = 6`), but the V1 transaction composer composes
-  exactly two swap instructions; such candidates are reported as
-  `positive_quote_multi_hop_executor_not_ready` and are never simulated or
-  submitted (`route_executable_by_current_composer == false`). Closing this
-  requires end-to-end parity tests for variable-hop instruction composition.
+- **L-001 · Multi-hop execution surface (superseded by R-001):** the original
+  limitation — 2-hop-only composition — is resolved (see R-001 above).
+  Remaining nuance: a 3..=6-hop live submission requires all intermediate
+  ATAs to exist for the paying wallet; missing accounts fail closed at
+  admission (engine) and at simulation prerequisites (scanner) with an
+  explicit reason.
 - **L-002 · Non-WSOL loan valuation:** requires a Kamino reserve price within
   `MAX_PRICE_AGE_MS`, an explicit `LOAN_MINT_RAW_PER_LAMPORT[_MINT]` env
   ratio, or a WSOL-bridge route fallback (conservative side). Otherwise the

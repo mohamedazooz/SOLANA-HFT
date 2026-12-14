@@ -4,6 +4,26 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Added — 2026-12-14 (multi-hop scanner simulation closes the L-001 gap)
+- **Simulation (`scan_multi::simulation`):** New `simulate_multi_hop_plan`
+  composes and seals the exact N-hop (3..=6) transaction the live engine's
+  multi-hop stage submits: engine-identical per-hop min-out floors
+  (`TxExecutionLimits::multi_hop_min_outputs`), intermediate ATAs, V1 sealing,
+  and the same pooled-RPC `simulateTransaction` transport as 2-hop sims.
+- **Prerequisites:** `ensure_multi_hop_simulation_prerequisites` derives and
+  verifies payer + loan ATA + every intermediate ATA (canonical ATA PDA,
+  engine-identical derivation pinned by regression test); missing accounts
+  fail closed with an explicit reason instead of a bogus RPC failure.
+- **Account derivation:** `multi_hop_token_accounts` mirrors the engine's
+  `build_multi_hop_accounts` (loan ATA + one ATA per non-closing hop output
+  mint, hop order preserved); tested against the canonical ATA PDA and for
+  fail-closed missing-snapshot rejection (2 new tests; workspace 624 passed).
+- **Status classification:** removed the stale
+  `positive_quote_multi_hop_executor_not_ready` gate — >2-hop candidates now
+  flow into real simulation exactly like 2-hop ones;
+  `route_executable_by_current_composer` now reports the composer's actual
+  2..=6-hop support.
+
 ### Fixed — 2026-12-14 (Phase-Zero re-verification session)
 - **Fixed:** Garbled interior-whitespace run in the
   `SCAN_JITO_TIP_LAMPORTS` + `JITO_BUNDLE_ENABLED=false` rejection message

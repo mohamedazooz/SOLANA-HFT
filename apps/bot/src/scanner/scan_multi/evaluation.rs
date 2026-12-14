@@ -533,12 +533,6 @@ fn evaluate_candidate_inner(
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
     if plan.net_profit_raw > 0 && costs_complete && !candidate_set_fully_evaluated {
         status = "positive_estimate_optimizer_budget_incomplete";
-    } else if plan.net_profit_raw > 0
-        && costs_complete
-        && candidate_set_fully_evaluated
-        && selected_route_hop_count > 2
-    {
-        status = "positive_quote_multi_hop_executor_not_ready";
     }
     let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
@@ -547,19 +541,48 @@ fn evaluate_candidate_inner(
     };
     let is_sol_loan = candidate.loan_mint == WSOL_MINT && loan_mint_decimals == 9;
     let sol_amount = |raw: i128| is_sol_loan.then(|| format_sol_from_lamports(raw));
-    let simulation = if selected_route_hop_count > 2 {
-        serde_json::json!({
-            "status": "skipped",
-            "reason": "current_transaction_composer_supports_two_swap_instructions_only",
-            "route_hop_count": selected_route_hop_count,
-            "transaction_signed": false,
-            "transaction_submitted": false
-        })
-    } else if optimal_loan_amount.is_some() {
+    let simulation = if optimal_loan_amount.is_some() {
         if scan_simulate_enabled() {
             match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
-                    if let Err(error) = ensure_simulation_prerequisites(urls, &payer, &plan, &view)
+                    if selected_route_hop_count > 2 {
+                        match ensure_multi_hop_simulation_prerequisites(
+                            urls,
+                            &payer,
+                            &bellman.plan.route,
+                            &view,
+                        ) {
+                            Err(error) => {
+                                status = "positive_candidate_simulation_failed";
+                                serde_json::json!({"status": "failed", "reason": error.to_string()})
+                            }
+                            Ok(accounts) => {
+                                match simulate_multi_hop_plan(
+                                    urls,
+                                    &accounts,
+                                    flash,
+                                    dex,
+                                    &view,
+                                    &bellman.plan,
+                                    costs,
+                                ) {
+                                    Ok(result) => {
+                                        if result["status"].as_str() == Some("passed") {
+                                            status = "positive_candidate_simulation_passed";
+                                        } else {
+                                            status = "positive_candidate_simulation_failed";
+                                        }
+                                        result
+                                    }
+                                    Err(error) => {
+                                        status = "positive_candidate_simulation_failed";
+                                        serde_json::json!({"status":"failed","reason":error.to_string()})
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Err(error) =
+                        ensure_simulation_prerequisites(urls, &payer, &plan, &view)
                     {
                         status = "positive_candidate_simulation_failed";
                         serde_json::json!({"status": "failed", "reason": error.to_string()})
@@ -703,15 +726,11 @@ fn evaluate_candidate_inner(
     put!("route_pool_depths", selected_route_pool_depths);
     put!(
         "route_executable_by_current_composer",
-        selected_route_hop_count == 2
+        (2..=arb_strategy::graph::MAX_ROUTE_HOPS).contains(&selected_route_hop_count)
     );
     put!(
         "route_execution_status",
-        if selected_route_hop_count == 2 {
-            "two_hop_composition_supported"
-        } else {
-            "quote_only_multi_hop_composition_not_implemented"
-        }
+        "composer_and_engine_support_2_to_6_hop_execution_live_multi_hop_stage_evaluates_3_to_6"
     );
     put!("quote_slot", view.clock.slot.0);
     put!("all_quote_accounts_same_slot", true);
