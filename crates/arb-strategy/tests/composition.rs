@@ -1305,3 +1305,174 @@ fn evaluate_loop_and_risk_gate_reject_identical_pools_and_sum_duplicate_ledger_f
         Err(ArbError::Risk(RiskRejection::PriorityFeeCap { .. }))
     ));
 }
+
+/// Real-adapter (DLMM + Kamino) 3-hop dynamic-tip convergence: a profitable
+/// A->B->C->A triangle over three synthetic DLMM pools and a synthetic kLend
+/// reserve, sized and re-sized through `converge_multi_hop_tip_with_sizing`
+/// exactly as the live engine's multi-hop stage drives it.
+#[test]
+fn multi_hop_tip_convergence_converges_on_real_adapters() {
+    use arb_strategy::{converge_multi_hop_tip_with_sizing, RouteGraph};
+
+    let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let flash = KaminoKlendAdapter::mainnet(0);
+
+    let mint_a = Pubkey::new_unique();
+    let mint_b = Pubkey::new_unique();
+    let mint_c = Pubkey::new_unique();
+    let pool_ab = Pubkey::new_unique();
+    let pool_bc = Pubkey::new_unique();
+    let pool_ca = Pubkey::new_unique();
+
+    // A->B at 1:1, B->C at 1:1, C->A at 2 A per C => a 2x closed cycle.
+    let fix_ab = build_pool_fixture(&pool_ab, &mint_a, &mint_b, Q64_64_ONE);
+    let fix_bc = build_pool_fixture(&pool_bc, &mint_b, &mint_c, Q64_64_ONE);
+    let fix_ca = build_pool_fixture(&pool_ca, &mint_c, &mint_a, 1u128 << 65);
+
+    let pool_reserve_amount = BIN_LIQUIDITY * 10;
+    let reserve_key = Pubkey::new_unique();
+    let lending_market = Pubkey::new_unique();
+    let mut reserve: Reserve = zeroed();
+    reserve.last_update.slot = SLOT - 1;
+    reserve.last_update.stale = 0;
+    reserve.lending_market = lending_market;
+    reserve.liquidity.mint_pubkey = mint_a;
+    reserve.liquidity.supply_vault = Pubkey::new_unique();
+    reserve.liquidity.fee_vault = Pubkey::new_unique();
+    reserve.collateral.mint_pubkey = Pubkey::new_unique();
+    reserve.collateral.supply_vault = Pubkey::new_unique();
+    reserve.liquidity.total_available_amount = RESERVE_AVAILABLE;
+    reserve.liquidity.token_program = spl_token::ID;
+    let market_authority =
+        klend_interface::pda::lending_market_authority(&flash.program_id(), &lending_market).0;
+    reserve.config.status = 0;
+    reserve.config.fees.flash_loan_fee_sf = 0;
+    let mut reserve_data = Reserve::SPL_DISCRIMINATOR_SLICE.to_vec();
+    reserve_data.extend_from_slice(bytemuck::bytes_of(&reserve));
+
+    let mut snaps = Vec::new();
+    for (pool, fix, mints) in [
+        (&pool_ab, &fix_ab, (&mint_a, &mint_b)),
+        (&pool_bc, &fix_bc, (&mint_b, &mint_c)),
+        (&pool_ca, &fix_ca, (&mint_c, &mint_a)),
+    ] {
+        snaps.push(snap(pool, &dex.program_id(), fix.lb_pair_data.clone()));
+        snaps.push(snap(
+            &fix.bin_array,
+            &dex.program_id(),
+            fix.bin_array_data.clone(),
+        ));
+        snaps.push(snap(
+            &fix.reserve_x,
+            &spl_token::ID,
+            token_account_bytes(pool, mints.0, pool_reserve_amount),
+        ));
+        snaps.push(snap(
+            &fix.reserve_y,
+            &spl_token::ID,
+            token_account_bytes(pool, mints.1, pool_reserve_amount),
+        ));
+        snaps.push(snap(&fix.oracle, &dex.program_id(), oracle_bytes()));
+    }
+    snaps.push(snap(&mint_a, &spl_token::ID, classic_mint_bytes()));
+    snaps.push(snap(&mint_b, &spl_token::ID, classic_mint_bytes()));
+    snaps.push(snap(&mint_c, &spl_token::ID, classic_mint_bytes()));
+    snaps.push(snap(
+        &reserve.liquidity.supply_vault,
+        &spl_token::ID,
+        token_account_bytes(&market_authority, &mint_a, RESERVE_AVAILABLE),
+    ));
+    snaps.push(snap(
+        &reserve.liquidity.fee_vault,
+        &spl_token::ID,
+        token_account_bytes(&market_authority, &mint_a, 0),
+    ));
+    snaps.push(snap(&reserve_key, &flash.program_id(), reserve_data));
+    snaps.push(snap(
+        &lending_market,
+        &flash.program_id(),
+        vec![0u8; 8 + 256],
+    ));
+
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(SLOT),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        },
+        snaps.into_iter().map(|s| (s.pubkey, s)).collect(),
+    );
+
+    let mut graph = RouteGraph::new();
+    graph.add_pool_from_view(pool_ab, &dex, &view).unwrap();
+    graph.add_pool_from_view(pool_bc, &dex, &view).unwrap();
+    graph.add_pool_from_view(pool_ca, &dex, &view).unwrap();
+    let route = graph
+        .discover_cycles(reserve_key, mint_a, 3, 10)
+        .into_iter()
+        .find(|r| r.hops.len() == 3 && r.hops[0].pool == pool_ab)
+        .expect("forward A->B->C->A route");
+
+    let bounds = arb_strategy::optimizer::SizingBounds {
+        min_loan_amount: 10_000,
+        max_loan_amount: RESERVE_AVAILABLE,
+    };
+    let mut costs = ExternalCosts {
+        network_fee_lamports: 5_000,
+        priority_fee_lamports: 0,
+        tip_lamports: 0,
+        raw_per_lamport: Some((1, 1)),
+    };
+
+    // Tip policy: 25% of gross profit, raw_per_lamport 1:1.
+    let compute_tip = |gross: i128| -> Result<u64, ArbError> {
+        if gross <= 0 {
+            return Ok(0);
+        }
+        u64::try_from(gross)
+            .ok()
+            .and_then(|g| g.checked_mul(2_500))
+            .map(|scaled| scaled / 10_000)
+            .ok_or(ArbError::Math(arb_errors::MathError::MulOverflow))
+    };
+
+    let report = converge_multi_hop_tip_with_sizing(
+        &route,
+        &flash,
+        &dex,
+        &view,
+        bounds,
+        16,
+        &mut costs,
+        compute_tip,
+        3,
+    )
+    .expect("real-adapter tip convergence");
+
+    assert_eq!(report.plan.route.hops.len(), 3);
+    assert!(
+        report.tip_lamports > 0,
+        "2x triangle must price a positive tip"
+    );
+    let expected_tip = u64::try_from(report.plan.gross_profit_raw).unwrap() * 2_500 / 10_000;
+    assert_eq!(report.tip_lamports, expected_tip);
+    assert_eq!(costs.tip_lamports, report.tip_lamports);
+
+    // Net = gross - network fee - modeled tip (1:1 lamport valuation, exact).
+    assert_eq!(
+        report.plan.net_profit_raw,
+        report.plan.gross_profit_raw
+            - i128::from(costs.network_fee_lamports)
+            - i128::from(report.tip_lamports)
+    );
+    assert!(report.plan.net_profit_raw > 0);
+    // The hop chain feeds exact outputs end to end.
+    let chained = report
+        .plan
+        .legs
+        .iter()
+        .zip(report.plan.legs.iter().skip(1))
+        .all(|(leg, next)| next.consumed_input == leg.amount_out);
+    assert!(chained, "each hop consumes the previous hop's exact output");
+    assert!(report.passes <= 3);
+}
