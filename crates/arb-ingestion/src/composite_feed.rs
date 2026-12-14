@@ -31,6 +31,61 @@ impl CompositeDataFeed {
     }
 }
 
+impl DataFeedProvider for CompositeDataFeed {
+    fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        for feed in &mut self.feeds {
+            feed.subscribe(keys)?;
+        }
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
+        for feed in &mut self.feeds {
+            feed.unsubscribe(keys)?;
+        }
+        Ok(())
+    }
+
+    fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>> {
+        if self.feeds.is_empty() {
+            return Ok(None);
+        }
+        let legs = self.feeds.len();
+        let wait = timeout;
+        for offset in 0..legs {
+            let index = (self.cursor + offset) % legs;
+            if !self.healthy[index] {
+                continue;
+            }
+            match self.feeds[index].next_event(wait) {
+                Ok(Some(event)) => {
+                    self.cursor = (index + 1) % legs;
+                    return Ok(Some(event));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.healthy[index] = false;
+                    if self.healthy.iter().all(|healthy| !healthy) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "composite({})",
+            self.feeds
+                .iter()
+                .map(|feed| feed.describe())
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,60 +153,5 @@ mod tests {
         assert!(composite.next_event(Duration::ZERO).is_err());
         assert!(!composite.is_healthy());
         assert!(composite.next_event(Duration::ZERO).unwrap().is_none());
-    }
-}
-
-impl DataFeedProvider for CompositeDataFeed {
-    fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-        for feed in &mut self.feeds {
-            feed.subscribe(keys)?;
-        }
-        Ok(())
-    }
-
-    fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-        for feed in &mut self.feeds {
-            feed.unsubscribe(keys)?;
-        }
-        Ok(())
-    }
-
-    fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>> {
-        if self.feeds.is_empty() {
-            return Ok(None);
-        }
-        let legs = self.feeds.len();
-        let wait = timeout;
-        for offset in 0..legs {
-            let index = (self.cursor + offset) % legs;
-            if !self.healthy[index] {
-                continue;
-            }
-            match self.feeds[index].next_event(wait) {
-                Ok(Some(event)) => {
-                    self.cursor = (index + 1) % legs;
-                    return Ok(Some(event));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    self.healthy[index] = false;
-                    if self.healthy.iter().all(|healthy| !healthy) {
-                        return Err(err);
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    fn describe(&self) -> String {
-        format!(
-            "composite({})",
-            self.feeds
-                .iter()
-                .map(|feed| feed.describe())
-                .collect::<Vec<_>>()
-                .join("+")
-        )
     }
 }
