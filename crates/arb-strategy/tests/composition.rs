@@ -380,11 +380,7 @@ impl DexAdapter for ConstantProductSizingDex {
             end_bin: None,
             traversed_aux_accounts: Vec::new(),
             required_accounts: Vec::new(),
-            provenance: QuoteProvenance::from_snapshots(
-                &view.clock,
-                UnixTimestampNs(0),
-                [],
-            ),
+            provenance: QuoteProvenance::from_snapshots(&view.clock, UnixTimestampNs(0), []),
         })
     }
 
@@ -1187,10 +1183,8 @@ fn optimizer_regret_is_bounded_against_exhaustive_integer_curve_oracle() {
             oracle.0
         );
         assert!(
-            report.total_candidates < usize::try_from(
-                bounds.max_loan_amount - bounds.min_loan_amount + 1
-            )
-            .unwrap(),
+            report.total_candidates
+                < usize::try_from(bounds.max_loan_amount - bounds.min_loan_amount + 1).unwrap(),
             "the benchmark must exercise a genuinely bounded candidate set"
         );
         regrets.push((budget, regret));
