@@ -573,13 +573,13 @@ fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
     // spacing index across each initialized tick.
     let mut expected_info = initial_dynamic_fee;
     expected_info.update_reference(0, timestamp);
-    let mut spacing_index = 0i32;
     let mut remaining = amount;
     let mut sqrt = Q64;
     let mut expected_total_fee = 0u64;
     let mut observed_fee_rates = Vec::new();
 
-    for boundary_tick in [10, 20, 30] {
+    for (spacing_index, boundary_tick) in [10, 20, 30].into_iter().enumerate() {
+        let spacing_index = i32::try_from(spacing_index).expect("small spacing index");
         expected_info
             .update_accumulator(spacing_index)
             .expect("volatility accumulator update");
@@ -613,7 +613,6 @@ fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
             .checked_add(step.fee_amount)
             .expect("total fee");
         sqrt = step.sqrt_price_next_x64;
-        spacing_index += 1;
     }
 
     assert_eq!(
