@@ -264,10 +264,11 @@ impl Bot {
                 Ok(bootstrap) => bootstrap,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during discovery; continuing");
-                        self.store.begin_rebuild();
-                        cycle_had_error = true;
-                        continue;
+                        warn!(error = %err, "state gap during discovery; aborting cycle for full snapshot recovery");
+                        self.store.mark_uncertain_external(format!(
+                            "state gap during discovery bootstrap: {err}"
+                        ));
+                        return Ok(true);
                     }
                     warn!(error = %err, "loop bootstrap incomplete");
                     cycle_had_error = true;
@@ -288,10 +289,11 @@ impl Bot {
                         Ok(discovered) => discovered,
                         Err(err) => {
                             if is_fatal_state_error(&err) {
-                                warn!(error = %err, "state gap during key discovery; continuing");
-                                self.store.begin_rebuild();
-                                cycle_had_error = true;
-                                continue;
+                                warn!(error = %err, "state gap during key discovery; aborting cycle for full snapshot recovery");
+                                self.store.mark_uncertain_external(format!(
+                                    "state gap during account-key discovery: {err}"
+                                ));
+                                return Ok(true);
                             }
                             warn!(error = %err, "loop key discovery failed");
                             cycle_had_error = true;
@@ -365,10 +367,11 @@ impl Bot {
                 Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during account derivation; continuing");
-                        self.store.begin_rebuild();
-                        cycle_had_error = true;
-                        continue;
+                        warn!(error = %err, "state gap during account derivation; aborting cycle for full snapshot recovery");
+                        self.store.mark_uncertain_external(format!(
+                            "state gap during account derivation: {err}"
+                        ));
+                        return Ok(true);
                     }
                     warn!(error = %err, "loop account derivation failed");
                     cycle_had_error = true;
@@ -580,10 +583,11 @@ impl Bot {
                 }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during evaluation; continuing");
-                        self.store.begin_rebuild();
-                        cycle_had_error = true;
-                        continue;
+                        warn!(error = %err, "state gap during evaluation; aborting cycle for full snapshot recovery");
+                        self.store.mark_uncertain_external(format!(
+                            "state gap during opportunity evaluation: {err}"
+                        ));
+                        return Ok(true);
                     }
                     match &err {
                         ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
