@@ -24,6 +24,13 @@ const STEP_BPS_SCALE: u128 = 10_000;
 /// Q64.64 fixed-point one.
 const Q64_ONE: u128 = 1u128 << 64;
 
+/// Convert only a known flash-fee fraction into the analytic hint model.
+/// `None` means unavailable state, never an implicit free loan.
+fn known_flash_fee_fraction(fee: Option<(u64, u64)>) -> Option<Fraction> {
+    let (num, den) = fee?;
+    Fraction::new(u128::from(num), u128::from(den))
+}
+
 /// Loan-size domain constraints for one optimization run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizingBounds {
@@ -530,10 +537,9 @@ fn build_segment_analytic_candidates(
     {
         return Vec::new();
     }
-    let (fee_num, fee_den) = flash_source
-        .flash_fee_fraction(&loop_def.flash_reserve, view)
-        .unwrap_or((0, 1));
-    let Some(flash_fee) = Fraction::new(u128::from(fee_num), u128::from(fee_den)) else {
+    let Some(flash_fee) =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))
+    else {
         return Vec::new();
     };
     let Some((rate_a_num, rate_a_den)) = depth_a.rate() else {
@@ -826,10 +832,8 @@ fn closed_form_single_bin_estimate(
     if bin_out == 0 {
         return None;
     }
-    let (flash_fee_num, flash_fee_den) = flash_source
-        .flash_fee_fraction(&loop_def.flash_reserve, view)
-        .unwrap_or((0, 1));
-    let flash_fee = Fraction::new(u128::from(flash_fee_num), u128::from(flash_fee_den))?;
+    let flash_fee =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))?;
 
     let model = SingleBinModel {
         amm: AmmLeg {
@@ -1142,6 +1146,13 @@ mod tests {
         let a = depth((0, 0), 5000, 1000, 100);
         let b = depth((5, 2), 8000, 2000, 100);
         assert_eq!(equalization_estimate(&a, &b), None);
+    }
+
+    #[test]
+    fn unavailable_flash_fee_is_not_treated_as_zero_for_analytic_hints() {
+        assert!(known_flash_fee_fraction(None).is_none());
+        assert!(known_flash_fee_fraction(Some((0, 1))).is_some());
+        assert!(known_flash_fee_fraction(Some((1, 0))).is_none());
     }
 
     #[test]
