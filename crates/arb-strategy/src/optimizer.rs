@@ -909,8 +909,15 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     let budget = budget.max(2);
     let span = u128::from(hi - lo);
-    let lo_u = u128::from(lo);
+    let cardinality = span + 1;
 
+    // Exhaustively inspect small integer domains whenever the evaluation
+    // budget covers every raw-unit amount; wider domains remain bounded.
+    if cardinality <= budget as u128 {
+        return (lo..=hi).collect();
+    }
+
+    let lo_u = u128::from(lo);
     let mut set: Vec<u64> = vec![lo, hi];
     let mut ladder = lo;
     while ladder <= hi / 2 && set.len() < budget {
@@ -975,6 +982,14 @@ mod tests {
         assert!(c.windows(2).all(|w| w[0] < w[1]));
         assert!(c.contains(&2_000));
         assert!(c.contains(&32_000));
+    }
+
+    #[test]
+    fn candidates_are_exhaustive_when_budget_covers_small_integer_domain() {
+        for (lo, hi) in [(1, 2), (10, 25), (u64::MAX - 7, u64::MAX)] {
+            let expected: Vec<u64> = (lo..=hi).collect();
+            assert_eq!(generate_candidates(lo, hi, expected.len()), expected);
+        }
     }
 
     #[test]
