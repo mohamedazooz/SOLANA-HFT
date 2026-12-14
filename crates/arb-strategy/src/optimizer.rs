@@ -537,9 +537,9 @@ fn build_segment_analytic_candidates(
     {
         return Vec::new();
     }
-    let Some(flash_fee) = known_flash_fee_fraction(
-        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view),
-    ) else {
+    let Some(flash_fee) =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))
+    else {
         return Vec::new();
     };
     let Some((rate_a_num, rate_a_den)) = depth_a.rate() else {
@@ -832,9 +832,8 @@ fn closed_form_single_bin_estimate(
     if bin_out == 0 {
         return None;
     }
-    let flash_fee = known_flash_fee_fraction(
-        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view),
-    )?;
+    let flash_fee =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))?;
 
     let model = SingleBinModel {
         amm: AmmLeg {
@@ -1172,5 +1171,4 @@ mod tests {
         assert!(known_flash_fee_fraction(Some((0, 1))).is_some());
         assert!(known_flash_fee_fraction(Some((1, 0))).is_none());
     }
-
 }
