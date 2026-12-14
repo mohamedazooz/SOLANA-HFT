@@ -264,7 +264,7 @@ impl Bot {
                 Ok(bootstrap) => bootstrap,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during discovery; continuing");
+                        warn!(error = %err, "state gap during discovery; aborting cycle for full snapshot recovery");
                         self.store.mark_uncertain_external(format!(
                             "state gap during discovery bootstrap: {err}"
                         ));
@@ -289,7 +289,7 @@ impl Bot {
                         Ok(discovered) => discovered,
                         Err(err) => {
                             if is_fatal_state_error(&err) {
-                                warn!(error = %err, "state gap during key discovery; continuing");
+                                warn!(error = %err, "state gap during key discovery; aborting cycle for full snapshot recovery");
                                 self.store.mark_uncertain_external(format!(
                                     "state gap during account-key discovery: {err}"
                                 ));
@@ -367,7 +367,7 @@ impl Bot {
                 Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during account derivation; continuing");
+                        warn!(error = %err, "state gap during account derivation; aborting cycle for full snapshot recovery");
                         self.store.mark_uncertain_external(format!(
                             "state gap during account derivation: {err}"
                         ));
@@ -583,7 +583,7 @@ impl Bot {
                 }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        warn!(error = %err, "state gap during evaluation; continuing");
+                        warn!(error = %err, "state gap during evaluation; aborting cycle for full snapshot recovery");
                         self.store.mark_uncertain_external(format!(
                             "state gap during opportunity evaluation: {err}"
                         ));
