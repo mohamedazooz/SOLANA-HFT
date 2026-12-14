@@ -289,6 +289,16 @@ pub fn clmm_swap_exact_base_input_with_limits(
     let mut fund_fee: u64 = 0;
     let mut steps: usize = 0;
 
+    // DynamicFeeInfo and tick_spacing_index are swap-scoped state in Raydium's
+    // SwapState. They must persist across initialized-tick crossings and
+    // TickArray transitions; recreating them from PoolState in each outer
+    // iteration resets volatility and produces incorrect multi-tick quotes.
+    let mut dynamic_fee = pool.dynamic_fee_info;
+    let mut tick_spacing_index = tick_spacing_index_from_tick(tick, spacing);
+    if let Some(info) = dynamic_fee.as_mut() {
+        info.update_reference(tick_spacing_index, ctx.unix_timestamp);
+    }
+
     'walk: loop {
         steps += 1;
         if steps > max_walk_steps {
@@ -381,12 +391,6 @@ pub fn clmm_swap_exact_base_input_with_limits(
             return Err(ClmmWalkError::Fatal(ArbError::Protocol(
                 "clmm: swap direction invariant violated (one_for_zero)".into(),
             )));
-        }
-
-        let mut dynamic_fee = pool.dynamic_fee_info;
-        let mut tick_spacing_index = tick_spacing_index_from_tick(tick, spacing);
-        if let Some(info) = dynamic_fee.as_mut() {
-            info.update_reference(tick_spacing_index, ctx.unix_timestamp);
         }
 
         // Raydium's dynamic-fee path may split one initialized-tick interval
