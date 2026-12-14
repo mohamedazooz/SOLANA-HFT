@@ -6,7 +6,9 @@ use arb_config::RiskConfig;
 use arb_errors::{ArbError, RiskRejection};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, ProtocolQuote};
+use arb_protocol_interface::{
+    DexAdapter, DiscoveredKeys, FlashLoanSource, PoolMechanism, ProtocolQuote,
+};
 use arb_strategy::optimizer::{
     optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
 };
@@ -248,6 +250,141 @@ impl DexAdapter for FeeBearingDex {
             traversed_aux_accounts: Vec::new(),
             required_accounts: Vec::new(),
             provenance: QuoteProvenance::from_snapshots(&view.clock, UnixTimestampNs(0), []),
+        })
+    }
+
+    fn build_swap_instruction(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _quote: &ProtocolQuote,
+        _min_amount_out: u64,
+        _user: &Pubkey,
+        _user_token_in: &Pubkey,
+        _user_token_out: &Pubkey,
+    ) -> arb_errors::ArbResult<Instruction> {
+        Ok(Instruction {
+            program_id: self.program_id(),
+            accounts: Vec::new(),
+            data: Vec::new(),
+        })
+    }
+}
+
+/// Deterministic constant-product pair used only for exhaustive optimizer
+/// regret tests. The exact-in quote uses the same integer floor convention as
+/// the constant-product curve; it does not model a deployable DEX adapter.
+struct ConstantProductSizingDex {
+    pool_a: Pubkey,
+    pool_b: Pubkey,
+    loan_mint: Pubkey,
+    mid_mint: Pubkey,
+    reserve_x_a: u64,
+    reserve_y_a: u64,
+    reserve_x_b: u64,
+    reserve_y_b: u64,
+}
+
+impl DexAdapter for ConstantProductSizingDex {
+    fn program_id(&self) -> Pubkey {
+        Pubkey::new_from_array([8; 32])
+    }
+
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::ConstantProduct
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, _view: &SnapshotView) -> arb_errors::ArbResult<TokenPair> {
+        if pool != &self.pool_a && pool != &self.pool_b {
+            return Err(ArbError::Routing(format!("unknown curve pool {pool}")));
+        }
+        Ok(TokenPair {
+            x: self.loan_mint,
+            y: self.mid_mint,
+        })
+    }
+
+    fn mint_identity(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _mint: &Pubkey,
+    ) -> arb_errors::ArbResult<arb_protocol_interface::MintIdentity> {
+        Ok(arb_protocol_interface::MintIdentity {
+            token_program: spl_token::ID,
+            decimals: 9,
+        })
+    }
+
+    fn discover_account_keys(
+        &self,
+        _pool: &Pubkey,
+        _bootstrap: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> arb_errors::ArbResult<DiscoveredKeys> {
+        Ok(DiscoveredKeys {
+            required: Vec::new(),
+            optional: Vec::new(),
+        })
+    }
+
+    fn quote_exact_in(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
+    ) -> arb_errors::ArbResult<ProtocolQuote> {
+        let (reserve_in, reserve_out, fee_mint) = match (pool, swap_for_y) {
+            (pool, SwapForY::X_TO_Y) if pool == &self.pool_a => {
+                (self.reserve_x_a, self.reserve_y_a, self.loan_mint)
+            }
+            (pool, SwapForY::Y_TO_X) if pool == &self.pool_b => {
+                (self.reserve_y_b, self.reserve_x_b, self.mid_mint)
+            }
+            _ => {
+                return Err(ArbError::Routing(
+                    "curve fixture received an unexpected pool direction".into(),
+                ));
+            }
+        };
+        if amount_in == 0 || reserve_in == 0 || reserve_out == 0 {
+            return Err(ArbError::Protocol(
+                "curve fixture requires positive input and reserves".into(),
+            ));
+        }
+        let numerator = u128::from(amount_in)
+            .checked_mul(u128::from(reserve_out))
+            .ok_or_else(|| ArbError::Protocol("curve numerator overflow".into()))?;
+        let denominator = u128::from(reserve_in)
+            .checked_add(u128::from(amount_in))
+            .ok_or_else(|| ArbError::Protocol("curve denominator overflow".into()))?;
+        let amount_out = u64::try_from(numerator / denominator)
+            .map_err(|_| ArbError::Protocol("curve output does not fit u64".into()))?;
+
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee: 0,
+            protocol_fee: 0,
+            creator_fee: 0,
+            fee_mint,
+            creator_fee_mint: fee_mint,
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: QuoteProvenance::from_snapshots(
+                &view.clock,
+                UnixTimestampNs(0),
+                [],
+            ),
         })
     }
 
@@ -984,6 +1121,85 @@ fn optimizer_selects_the_size_with_maximum_profit_after_all_modeled_costs() {
     assert_eq!(
         report.profitable_loan_amount(),
         (expected_net > 0).then_some(report.plan.loan_amount)
+    );
+}
+
+#[test]
+fn optimizer_regret_is_bounded_against_exhaustive_integer_curve_oracle() {
+    let fixture = build_fixture(1u128 << 63, Some(None));
+    let dex = ConstantProductSizingDex {
+        pool_a: fixture.pool_a,
+        pool_b: fixture.pool_b,
+        loan_mint: fixture.loan_mint,
+        mid_mint: fixture.mid_mint,
+        reserve_x_a: 10_000,
+        reserve_y_a: 30_000,
+        reserve_x_b: 12_000,
+        reserve_y_b: 20_000,
+    };
+    let loop_def = loop_of(&fixture);
+    let bounds = SizingBounds {
+        min_loan_amount: 100,
+        max_loan_amount: 5_000,
+    };
+    let costs = zero_costs();
+
+    // Independent oracle: quote every integer amount in the bounded domain.
+    let oracle = (bounds.min_loan_amount..=bounds.max_loan_amount)
+        .filter_map(|amount| {
+            evaluate_loop(
+                &loop_def,
+                &fixture.flash,
+                &dex,
+                &fixture.view,
+                amount,
+                &costs,
+            )
+            .ok()
+            .map(|plan| (plan.net_profit_raw, amount))
+        })
+        .max_by_key(|(profit, _)| *profit)
+        .expect("the synthetic curve contains feasible sizes");
+
+    let mut regrets = Vec::new();
+    for budget in [16usize, 24, 32] {
+        let report = optimize_loan_amount(
+            &loop_def,
+            &fixture.flash,
+            &dex,
+            &fixture.view,
+            bounds,
+            budget,
+            &costs,
+        )
+        .expect("bounded candidate search returns a feasible plan");
+        let regret = oracle
+            .0
+            .checked_sub(report.plan.net_profit_raw)
+            .expect("optimizer cannot exceed exhaustive oracle profit");
+
+        assert!(
+            regret <= 10,
+            "budget={budget} selected={} oracle={} profit={} oracle_profit={} regret={regret}",
+            report.plan.loan_amount,
+            oracle.1,
+            report.plan.net_profit_raw,
+            oracle.0
+        );
+        assert!(
+            report.total_candidates < usize::try_from(
+                bounds.max_loan_amount - bounds.min_loan_amount + 1
+            )
+            .unwrap(),
+            "the benchmark must exercise a genuinely bounded candidate set"
+        );
+        regrets.push((budget, regret));
+    }
+
+    let missed = regrets.iter().filter(|(_, regret)| *regret > 0).count();
+    assert!(
+        missed <= 2,
+        "candidate miss rate exceeded two of three budgets: {regrets:?}"
     );
 }
 
