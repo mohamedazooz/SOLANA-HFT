@@ -219,27 +219,18 @@ pub fn reconcile_finalized_transaction(
         .get("transaction")
         .and_then(|t| t.get("message"))
         .ok_or_else(|| err("transaction message missing"))?;
+    let transaction_config = message
+        .get("transactionConfig")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| err("finalized transaction is not Solana Transaction v1: message.transactionConfig missing"))?;
     let keys = message
         .get("accountKeys")
         .and_then(Value::as_array)
         .ok_or_else(|| err("message accountKeys missing"))?;
-    let mut key_strings: Vec<&str> = keys
+    let key_strings: Vec<&str> = keys
         .iter()
         .map(|v| account_key(v).ok_or_else(|| err("invalid account key")))
         .collect::<Result<_, _>>()?;
-    if let Some(loaded) = meta.get("loadedAddresses").and_then(Value::as_object) {
-        for bucket in ["writable", "readonly"] {
-            if let Some(arr) = loaded.get(bucket).and_then(Value::as_array) {
-                for entry in arr {
-                    key_strings.push(
-                        entry
-                            .as_str()
-                            .ok_or_else(|| err("invalid loadedAddresses entry"))?,
-                    );
-                }
-            }
-        }
-    }
     let wallet_index = key_strings
         .iter()
         .position(|k| *k == wallet)
@@ -273,18 +264,12 @@ pub fn reconcile_finalized_transaction(
         "wallet postBalance",
     )?;
     let fee = parse_u64(meta.get("fee").ok_or("meta.fee missing")?, "meta.fee")?;
-    let transaction_config = message.get("transactionConfig");
     // Transaction v1 reports the total priority fee in the message config;
     // meta.fee is the charged base + priority total.
     let priority_fee_lamports = transaction_config
-        .and_then(|config| config.get("priorityFee"))
-        .map(|value| {
-            if value.is_null() {
-                Ok(0)
-            } else {
-                parse_u64(value, "message.transactionConfig.priorityFee")
-            }
-        })
+        .get("priorityFee")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_u64(value, "message.transactionConfig.priorityFee"))
         .transpose()?;
     let base_fee_lamports = priority_fee_lamports
         .map(|priority| {
@@ -293,7 +278,7 @@ pub fn reconcile_finalized_transaction(
         })
         .transpose()?;
     let compute_unit_limit = transaction_config
-        .and_then(|config| config.get("computeUnitLimit"))
+        .get("computeUnitLimit")
         .filter(|value| !value.is_null())
         .map(|value| parse_u64(value, "message.transactionConfig.computeUnitLimit"))
         .transpose()?;
@@ -579,6 +564,19 @@ pub fn reconcile_finalized_transaction(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn with_v1_config(tx: &Value) -> Value {
+        let mut v1_tx = tx.clone();
+        let message = v1_tx
+            .pointer_mut("/transaction/message")
+            .and_then(Value::as_object_mut)
+            .expect("fixture transaction message");
+        message
+            .entry("transactionConfig".to_owned())
+            .or_insert_with(|| json!({"priorityFee": 0, "computeUnitLimit": 200_000}));
+        v1_tx
+    }
+
     #[test]
     fn aggregates_wallet_token_deltas_across_atas_and_account_lifecycle() {
         let tx = json!({
@@ -613,7 +611,7 @@ mod tests {
         });
 
         let result = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             "wallet-delta-sig",
             "wallet",
             "loan-ata",
@@ -664,7 +662,7 @@ mod tests {
         let sig = "sig1";
         let tx = json!({"slot":9,"blockTime":100,"meta":{"err":null,"fee":5000,"preBalances":[10000000,0,0,0],"postBalances":[7953720,2039280,1000,1000],"preTokenBalances":[],"postTokenBalances":[{"accountIndex":1,"mint":"mint","owner":"wallet","programId":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","uiTokenAmount":{"amount":"150","decimals":6}},{"accountIndex":2,"mint":"mid","owner":"wallet","programId":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","uiTokenAmount":{"amount":"1","decimals":6}}],"innerInstructions":[]},"transaction":{"signatures":[sig],"message":{"accountKeys":["wallet","loan-ata","mid-ata","tip"],"instructions":[{"program":"system","parsed":{"type":"transfer","info":{"source":"wallet","destination":"tip","lamports":1000}}}]}}});
         let result = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             sig,
             "wallet",
             "loan-ata",
@@ -704,7 +702,7 @@ mod tests {
             }
         });
         let result = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             "v1-fee-audit",
             "wallet",
             "unused-ata",
@@ -724,14 +722,16 @@ mod tests {
     #[test]
     fn negative_token_pnl_rounds_away_from_zero() {
         let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":0,"preBalances":[100,0],"postBalances":[100,0],"preTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"2"}}],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
-        let result = reconcile_finalized_transaction(&tx, "s", "w", "a", "m", (3, 2), &[]).unwrap();
+        let result =
+            reconcile_finalized_transaction(&with_v1_config(&tx), "s", "w", "a", "m", (3, 2), &[])
+                .unwrap();
         assert_eq!(result.realized_pnl_lamports, -1);
     }
     #[test]
     fn failed_finalized_transaction_books_network_fee_only() {
         let tx = json!({"slot":2,"blockTime":3,"meta":{"err":{"InstructionError":[0,"Custom"]},"fee":7000,"preBalances":[100000,5000],"postBalances":[93000,5000]},"transaction":{"signatures":["failed-sig"],"message":{"accountKeys":["wallet","program"]}}});
         let result = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             "failed-sig",
             "wallet",
             "unused-ata",
@@ -743,9 +743,9 @@ mod tests {
         assert_eq!(result.realized_pnl_lamports, -7000);
         assert!(!result.execution_succeeded);
         assert_eq!(result.tip_lamports, 0);
-        assert_eq!(result.base_fee_lamports, None);
-        assert_eq!(result.priority_fee_lamports, None);
-        assert_eq!(result.compute_unit_limit, None);
+        assert_eq!(result.base_fee_lamports, Some(7_000));
+        assert_eq!(result.priority_fee_lamports, Some(0));
+        assert_eq!(result.compute_unit_limit, Some(200_000));
         assert_eq!(result.compute_units_consumed, None);
     }
 
@@ -787,7 +787,7 @@ mod tests {
             }
         });
         let result = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             sig,
             "wallet",
             "loan-ata",
@@ -805,53 +805,51 @@ mod tests {
     #[test]
     fn refuses_unexplained_wallet_movement() {
         let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":5,"preBalances":[100,0],"postBalances":[90,10],"preTokenBalances":[],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
-        assert!(reconcile_finalized_transaction(&tx, "s", "w", "a", "m", (1, 1), &[]).is_err());
+        assert!(reconcile_finalized_transaction(
+            &with_v1_config(&tx),
+            "s",
+            "w",
+            "a",
+            "m",
+            (1, 1),
+            &[]
+        )
+        .is_err());
     }
 
     #[test]
-    fn reconciles_v0_transaction_with_loaded_addresses() {
-        let sig = "sig-v0";
+    fn rejects_non_v1_finalized_transactions_without_transaction_config() {
         let tx = json!({
-            "slot": 77,
-            "blockTime": 1_700_000_000u64,
+            "slot": 1,
+            "blockTime": 1,
             "meta": {
                 "err": null,
                 "fee": 5_000,
-                "preBalances": [100_000, 2_000_000, 0],
-                "postBalances": [95_000, 2_000_000, 0],
-                "loadedAddresses": {
-                    "writable": ["loan-ata"],
-                    "readonly": ["pool-readonly"]
-                },
-                "preTokenBalances": [{
-                    "accountIndex": 1,
-                    "mint": "mint-a",
-                    "owner": "wallet",
-                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-                    "uiTokenAmount": {"amount": "1000", "decimals": 6}
-                }],
-                "postTokenBalances": [{
-                    "accountIndex": 1,
-                    "mint": "mint-a",
-                    "owner": "wallet",
-                    "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
-                    "uiTokenAmount": {"amount": "12000", "decimals": 6}
-                }],
+                "preBalances": [100_000],
+                "postBalances": [95_000],
+                "loadedAddresses": {"writable": ["legacy-alt-address"], "readonly": []},
+                "preTokenBalances": [],
+                "postTokenBalances": [],
                 "innerInstructions": []
             },
             "transaction": {
-                "signatures": [sig],
-                "message": {
-                    "accountKeys": ["wallet"],
-                    "instructions": []
-                }
+                "signatures": ["non-v1"],
+                "message": {"accountKeys": ["wallet"], "instructions": []}
             }
         });
-        let rec =
-            reconcile_finalized_transaction(&tx, sig, "wallet", "loan-ata", "mint-a", (1, 1), &[])
-                .expect("v0 loadedAddresses reconciliation");
-        assert_eq!(rec.loan_token_delta_raw, 11_000);
-        assert_eq!(rec.realized_pnl_lamports, 6_000);
+
+        let error = reconcile_finalized_transaction(
+            &tx,
+            "non-v1",
+            "wallet",
+            "unused-ata",
+            "unused-mint",
+            (1, 1),
+            &[],
+        )
+        .unwrap_err();
+
+        assert!(error.contains("not Solana Transaction v1"));
     }
 
     #[test]
@@ -887,7 +885,7 @@ mod tests {
             }
         });
         let rec = reconcile_finalized_transaction(
-            &tx,
+            &with_v1_config(&tx),
             sig,
             "wallet",
             "wsol-ata",

@@ -1,26 +1,48 @@
-# Solana Transaction Versions: V1 (4096B), V0+ALT & Legacy
+# Solana Transaction V1 Only
 
-## 1. Supported Formats (`crates/arb-tx`)
-`crates/arb-tx` isolates Solana 4.x V1 crates (`solana-message-4`, `solana-transaction-4`, `solana-keypair-4`) and standard Solana 2.1 Legacy/V0 crates behind typed sealed structures (`TransactionFormat::{V1, V0, Legacy}`).
+## Supported transaction format
 
-| Property | Transaction V1 (`SealedV1`) | Transaction V0 + ALT (`SealedV0`) | Legacy (`SealedV0`) |
-|---|---|---|---|
-| **Wire Limit** | `TX_V1_MAX_SIZE = 4_096` bytes (`SIMD-0296`) | `TX_LEGACY_V0_MAX_SIZE = 1_232` bytes | `TX_LEGACY_V0_MAX_SIZE = 1_232` bytes |
-| **Address Limit** | `TX_V1_MAX_ADDRESSES = 64` inline keys (`SIMD-0385`) | Compressed via `AddressLookupTableAccount` | `TX_LEGACY_MAX_ACCOUNTS = 32` |
-| **Compute Budget** | Inline `v1::TransactionConfig` (`priorityFee` in total lamports) | `ComputeBudgetInstruction` (`set_compute_unit_limit` + `set_compute_unit_price` micro-lamports/CU) | `ComputeBudgetInstruction` |
-| **Wire Envelope** | `0x81 \| message \| signatures_tail` (base64 only) | `bincode` `VersionedTransaction` | `bincode` `VersionedTransaction` |
+`SOLANA-HFT` composes, seals, simulates, signs, submits, and reconciles Solana Transaction v1 only (`0x81`, SIMD-0296 / SIMD-0385).
 
-## 2. Transaction V1 Guarantees (`crates/arb-tx/src/lib.rs`)
-1. **Mandatory Resource Limits (`V1Budget`):** Both `compute_unit_limit` (`1..=1_400_000`) and `loaded_accounts_data_size_limit` (`> 0`) must be explicit because unset v1 config fields budget zero on-chain. Optional `heap_size` is validated as a multiple of `1024` within `32 KiB..=256 KiB`.
-2. **No `ComputeBudgetProgram` Instructions:** Rejected pre-compile because v1 treats `ComputeBudgetProgram` instructions as no-ops while charging fees via `TransactionConfig`.
-3. **No Duplicate Static Keys:** Every instruction's account metas are checked before compile; duplicate static keys are rejected with a typed `TransactionError`.
-4. **Priority & Tip Reconciliation:** Composed priority fee, base signature fees (including Ed25519/Secp256k1/Secp256r1 precompile signature fees), and Jito tip match `ArbPlan` / `MultiHopArbPlan` cost ledgers exactly.
-5. **Deserialization & Ed25519 Roundtrip (`SealedV1::from_wire`):**
-   - Validates `0x81` version byte, `<= 4096` total size, non-zero `num_signatures <= v1::MAX_SIGNATURES`, exact `1 + msg.size() == wire.len() - 64 * num_signatures`, `msg.validate()`, and `account_keys.len() <= 64`.
-   - `DeserializedV1::to_wire()` re-emits canonical wire bytes and `verify_signatures()` verifies every tail Ed25519 signature over the serialized `0x81 | message` payload.
+There is no Legacy or V0 transaction builder, no `AddressLookupTableAccount` support, no `seal_auto` format selector, and no fallback to another message version. Non-V1 wire envelopes are rejected before network I/O and non-V1 finalized transaction responses are rejected during reconciliation.
 
-## 3. V0 + Address Lookup Tables & Automatic Format Selection (`crates/arb-tx/src/v0.rs`)
-- **`seal_message_v0`:** Compiles `v0::Message::try_compile` with caller-provided `&[AddressLookupTableAccount]`, prepends `ComputeBudgetInstruction`s, enforces `priority_fee_lamports <= max_priority_fee_lamports`, and caps signed wire size at `1,232` bytes.
-- **`seal_message_legacy`:** Compiles `LegacyMessage` within `1,232` bytes for backward compatibility.
-- **`seal_auto`:** Selects `SealedTx::V1(SealedV1)` whenever unique accounts fit inside `TX_V1_MAX_ADDRESSES` (`64`), and automatically compiles `SealedTx::V0(SealedV0)` with `lookup_tables` when unique accounts exceed `64` (rejecting cleanly when >64 accounts are required and no `lookup_tables` are supplied).
-- **Reconciliation Compatibility (`apps/bot/src/transaction_reconciliation.rs`):** Finalized balance reconciliation flattens static keys followed by `meta.loadedAddresses.writable` and `meta.loadedAddresses.readonly`, reconciling both V1 and V0+ALT transactions.
+## V1 envelope limits
+
+| Property | Enforced value |
+|---|---|
+| Wire prefix | `0x81` |
+| Maximum serialized envelope | 4,096 bytes |
+| Maximum static addresses | 64 inline addresses |
+| Address Lookup Tables | Not supported |
+| Compute budget | Explicit `v1::TransactionConfig` |
+| Priority fee | Total lamports in `TransactionConfig.priorityFee` |
+| Transport encoding | Base64 |
+
+Routes requiring more than 64 inline addresses or producing an envelope larger than 4,096 bytes fail closed. They are not re-encoded as V0 or Legacy.
+
+## Resource and fee guarantees
+
+1. `V1Budget` requires an explicit compute-unit limit in `1..=1_400_000` and a non-zero loaded-accounts-data-size limit.
+2. `ComputeBudgetProgram` instructions are not appended. V1 resource limits and priority fee are represented in the message `TransactionConfig`.
+3. Static message addresses are validated against the 64-address limit. ALT resolution is not part of the V1 compiler or execution path.
+4. Base signature fees, priority fee, Jito tip, flash-loan costs, and DEX quote costs remain separate ledger components; any mismatch rejects composition.
+5. `SealedV1::from_wire` validates the V1 prefix, envelope size, message structure, signature count, and address limit. `verify_signatures` verifies the Ed25519 signature tail.
+
+## Jito routing
+
+- V1 envelopes up to 1,232 bytes use the standard Block Engine `sendBundle` endpoint.
+- V1 envelopes from 1,233 through 4,096 bytes use the separately configured and authenticated BAM DBI endpoint.
+- Legacy, V0, unknown wire prefixes, empty envelopes, and envelopes above 4,096 bytes are rejected before network I/O.
+
+## Finalized reconciliation
+
+`transaction_reconciliation.rs` requires the V1 `message.transactionConfig` marker and uses the message's inline account keys. It does not append `meta.loadedAddresses` or interpret Legacy/V0 balance arrays. RPC read methods use `maxSupportedTransactionVersion: 1`; persisted fee fields that are not explicitly present remain unknown rather than being synthesized as zero.
+
+## Acceptance tests
+
+- V1 wire roundtrip and Ed25519 signature verification.
+- Reject a non-V1 wire prefix at deserialization and Jito dispatch.
+- Reject more than 64 inline addresses; do not fall back to ALT.
+- Enforce the 4,096-byte V1 envelope limit.
+- Reject finalized transaction metadata without `message.transactionConfig`.
+- Reconcile V1 fee, CU, Jito tip, ATA rent, and wallet-wide token balance deltas.

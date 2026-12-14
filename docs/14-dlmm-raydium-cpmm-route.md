@@ -110,14 +110,15 @@ built, audited, deployed and pinned to a verified program ID.
 - The serialized envelope, including signatures, is capped at 4,096 bytes.
 - The current runtime account cap is 64 inline addresses. Do not assume the
   proposed 96-account SIMD-0596 limit; reject instead of dropping accounts.
-- v1 does not support Address Lookup Tables. Do not attach ALTs or keep v0
-  fallback logic in the v1 signing path.
-- **Jito routing is size- and route-aware:** transactions up to 1,232 bytes
-  retain the existing Block Engine `sendBundle` path. A v1 transaction from
+- Transaction v1 does not support Address Lookup Tables. Do not attach ALTs
+  or retain any Legacy/V0 fallback path; the builder and dispatcher accept V1
+  envelopes only, and routes exceeding 64 inline addresses are rejected.
+- **Jito routing is size- and route-aware:** V1 transactions up to 1,232 bytes
+  retain the existing Block Engine `sendBundle` path. A V1 transaction from
   1,233 through 4,096 bytes is sent through the separately allowlisted BAM DBI
   JSON-RPC endpoint using its own `x-jito-auth` UUID (`JITO_DBI_URL` and
-  `JITO_DBI_UUID`). The dispatcher rejects legacy/v0 above 1,232 and all
-  envelopes above 4,096 before network I/O. DBI serves BAM leader slots only;
+  `JITO_DBI_UUID`). Every non-V1 envelope and every envelope above 4,096 bytes
+  is rejected before network I/O. DBI serves BAM leader slots only;
   its ingress acknowledgement is not proof of landing, so confirm each
   transaction signature with the configured Solana RPC. If DBI credentials are
   absent, large Jito-bundle dispatch fails closed. With Jito bundles disabled,
@@ -126,8 +127,7 @@ built, audited, deployed and pinned to a verified program ID.
 - Put compute-unit limit, loaded-accounts-data limit and total priority fee in
   the v1 message `TransactionConfig`. Priority fee is total lamports, not
   micro-lamports per CU. Required resource limits must be explicit.
-- Serialize v1 transactions as base64 for RPC transport; base58 remains
-  subject to the legacy packet-size cap.
+- Serialize V1 transactions as base64 only for RPC and Jito transport; base58 is not an accepted transaction encoding.
 - Transaction-reading RPC calls (`getTransaction`, `getBlock`, `blockSubscribe`)
   must opt in with `maxSupportedTransactionVersion: 1`. Do not add that
   read-response option to `simulateTransaction` or `sendTransaction`; those

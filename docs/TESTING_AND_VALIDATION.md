@@ -25,9 +25,9 @@ All commands below executed against `HEAD` + working tree on branch `feat/dlmm-m
 - `arb-raydium`: 64 unit tests passed (integer `clmm_price_impact_bps`, CLMM/CPMM fixtures)
 - `arb-state`: 14 unit tests passed (`AccountStore` coordinated locking, `observe_slot`, fork guard)
 - `arb-strategy`: 68 unit + 27 (`composition`) = 95 passed (`RouteGraph` 2-pool & 3-hop cycles, no-repeat-pool, `rank_multi_hop_plans`, `optimize_multi_hop_loan_amount`, `RiskGate::admit_multi_hop`, `.sum()` ledger caps)
-- `arb-tx`: 21 unit + 10 (`compose`) = 31 passed (`SealedV1::from_wire` roundtrip & Ed25519 verify, `seal_message_v0` with ALT >64 accounts, `seal_auto`, Legacy 1232B, 3-hop DLMM flash composition)
+- `arb-tx`: V1-only unit and composition tests cover `SealedV1::from_wire` roundtrip, Ed25519 verification, 64-inline-address rejection, 4,096-byte envelope limits, non-V1 prefix rejection, and 3-hop DLMM flash composition. Legacy/V0/ALT builders and fallback tests are removed.
 - `arb-types`: 4 unit tests passed
-- `bot`: 23 unit (`bot`) + 3 (`generate_loops`) + 12 (`scan_multi`) = 38 passed (V0 `loadedAddresses` reconciliation, exposure release, realized PnL double-entry, WebSocket coalescing)
+- `bot`: reconciliation tests cover V1 `transactionConfig` enforcement, wallet-wide SPL balance deltas, exposure release, realized PnL double-entry, and WebSocket coalescing. Legacy/V0 `loadedAddresses` reconciliation is removed.
 
 ## 2. Reproducible Pipeline Benchmark (`apps/bot/examples/bench_pipeline.rs`)
 Executed via `cargo run --locked -p bot --example bench_pipeline` (unoptimized debug profile on Windows host; `200` iterations per micro-stage using real decoded DLMM + Kamino snapshots):

@@ -29,7 +29,7 @@ A 2026 preprint snippet returned by search describes public arbitrage bots as an
 | HTTP snapshots, blockhash, prioritization-fee samples, failover | `arb-provider`, `apps/bot` RPC bootstrap | Into protocol crates. Do not mix two RPC providers inside one snapshot |
 | Integer quotes and bin or tick traversal | The adapter that owns the venue, using pinned SDK math where the crate already does (`commons` for DLMM) | Reimplemented in `arb-strategy`, `arb-executor`, or a new “quote engine” |
 | Sizing, EV, risk, kill switch | `arb-strategy` (`optimizer`, `evaluation`, `risk`, `costs`). `arb-executor::loop_eval` calls those functions and does not contain DEX formulas | Into the executor as a second copy of DLMM math. Into an on-chain program |
-| Transaction v1 seal, byte cap, signer policy | `arb-tx` | Address lookup tables on the v1 path (**rejected**). A v0+ALT design is **future** and needs an ADR |
+| Transaction v1 seal, byte cap, signer policy | `arb-tx` | All Legacy/V0 message formats and ALT fallback are unsupported; routes exceeding 64 inline addresses fail closed |
 | `simulateTransaction` of the sealed bytes | `arb-executor::Simulator` | Treated as inclusion. Simulation is a preflight ([`simulateTransaction`](https://solana.com/docs/rpc/http/simulatetransaction)) |
 | Jito submit, tip floor, bundle status | `arb-executor` `JitoBundleDispatcher` (`ureq` HTTP) | A second relay (Beam, Astralane, Lil-JIT) without a human gate. Tip accounts copied into source. Non-zero tip under 1,000 lamports |
 | Realized PnL | Journal then finalized `getTransaction` deltas in `apps/bot` | A `bundle_id` or a `processed` balance |
@@ -54,7 +54,7 @@ All of these are **future**. None are scheduled.
 | Trigger | Why a program might then be rational | Why it is not rational now |
 | --- | --- | --- |
 | A fee or rebate is only known inside a CPI the bot cannot bound with min-out | The program can assert net output and return the rest to the payer | Current adapters reject unknown fee inputs instead of guessing. Min-out is already on the composed swap |
-| Account list exceeds Transaction v1 after every layout reduction | A program can CPI with a tighter account list, or a later ADR can adopt v0 and lookup tables | v1 and 4,096 bytes are the written envelope. ALTs on v1 are **rejected** |
+| Account list exceeds Transaction v1 after every layout reduction | A program could CPI with a tighter account list | v1 and 4,096 bytes are the written envelope. ALTs on v1 are **rejected** |
 | Several searcher transactions must share one on-chain state machine this repo owns | That is a product, not an adapter | This product is stateless search plus one atomic cycle |
 | You need logic that must not be visible in the client | Obscurity is weak. The program binary is public once deployed | No such requirement is written |
 
@@ -79,5 +79,5 @@ Helius writes that WebSockets are brittle and that Geyser is required for liquid
 1. Deploy a custom arbitrage or profit-assert program: **no** unless a new ADR names a check min-out cannot express.
 2. Turn Yellowstone on in a production process: **no** until a human approves the endpoint, the bill, and the relationship to the WebSocket path. Compiling `--features geyser` in CI is not that approval.
 3. Quote at `processed`: **no**.
-4. Add a second transaction version with lookup tables: only with an ADR.
+4. Add another transaction version or ALT path: out of scope; the current executor accepts V1 only.
 5. Enable live submit: only with the existing production gates, outside this document.
