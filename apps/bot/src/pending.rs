@@ -377,6 +377,7 @@ impl Bot {
             actual_cost_units: reconciled.cost_units,
             actual_tip_lamports: reconciled.tip_lamports,
             actual_ata_rent_delta_lamports: reconciled.ata_rent_delta_lamports,
+            actual_wallet_token_deltas: reconciled.wallet_token_deltas.clone(),
             base_fee_deviation_lamports: signed_deviation(
                 reconciled.base_fee_lamports,
                 expected_base_fee_lamports,
