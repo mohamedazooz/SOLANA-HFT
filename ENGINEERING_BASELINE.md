@@ -7,16 +7,15 @@ repository and toolchain output in this session, not copied from prior documents
 
 | Item | Value |
 |------|-------|
-| Remote `origin/main` HEAD | `9dc6ceb06177ee7b79b0b21b86521e75d1c05e05` |
-| Local HEAD at session start | `9dc6ceb` (identical, working tree clean) |
-| Branches | `main` (local + remote only) |
-| Open PRs | none |
-| Last commit | `chore: commit local scanner, config, and reconciliation updates on main` |
+| Remote `origin/main` HEAD | `1c11b8136677541cf9f5b2406c39ad287b031655` |
+| Local HEAD at session start | `1c11b813` (identical, working tree clean) |
+| Branches | `main` (local + remote) plus three `vibe/*` remotes from earlier sessions |
+| Open PRs | #64 (`vibe/phase2-quant-audit-mainnet-readiness-0f3a8c`, real-adapter 3-hop tip convergence fixture, touches `crates/arb-strategy/tests/composition.rs` only) and #65 (`vibe/mainnet-readiness-doc-0f3a8c`, MAINNET_READINESS evidence ledger + perf docs/bench example) |
+| Last commit | `Phase-Zero re-verification: fresh audit of direct-to-main commits + verified baseline deliverables (#63)` |
 
-The last two commits (`9dc6ceb`, `7cc611d`) are the highest-risk surface: both were
-direct-to-`main` pushes of previously uncommitted local work (scanner evaluation,
-incremental bot cycle, devnet endpoint isolation, WSOL reconciliation). They were
-reviewed line-by-line in this session (see KNOWN_ISSUES.md).
+The prior baseline recorded `9dc6ceb` with no open PRs; that is stale. `1c11b813` (#63)
+supersedes it. PR #64 and #65 remain open and were reviewed: this session's work avoids
+their files and does not duplicate their content.
 
 ## Toolchain
 
@@ -34,9 +33,10 @@ reviewed line-by-line in this session (see KNOWN_ISSUES.md).
 |-------|---------|--------|
 | Compile | `cargo check --workspace --all-targets` | EXIT=0, **0 warnings** |
 | Format | `cargo fmt --all -- --check` | clean |
-| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | EXIT=0 |
-| Tests | `cargo test --workspace` | **622 passed, 0 failed** (unit + integration + doc tests) |
-| CI on `main` | `gh run list` (Rust CI, Transaction Compatibility, Deploy VPS) | all `success` on `9dc6ceb` |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | EXIT=0 (re-run on final tree) |
+| Tests | `cargo test --workspace` | **627 passed, 0 failed** (unit + integration + doc tests; 626 pre-existing + 1 new regression test) |
+| Optional feature | `cargo check -p bot --features geyser` | EXIT=0 (Yellowstone pinned `v9.0.1+solana.2.3.8`) |
+| CI on `main` | `gh run list` (Rust CI, DLMM Quote Tests, Transaction Compatibility, Arbitrage Economics, Security Audit) | all `success` on `1c11b813` |
 
 ### Sandbox environment note
 
@@ -84,7 +84,9 @@ apply on Linux; Linux CI with system OpenSSL remains authoritative.
   `transaction-compatibility.yml`, `arbitrage-economics.yml`, `devnet-smoke.yml`,
   `security.yml` (gitleaks, cargo-audit, cargo-deny).
 - Devnet proof precedent: `docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`
-  (finalized tx with reconciled +2,958,935 lamports realized PnL).
+  (finalized tx with reconciled +2,958,935 lamports realized PnL). See
+  KNOWN_ISSUES.md V-008 for this session's independent-verification attempt and
+  its explicit evidence downgrade.
 
 ## Conclusion of Phase Zero
 
