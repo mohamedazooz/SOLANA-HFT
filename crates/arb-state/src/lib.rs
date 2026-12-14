@@ -465,11 +465,30 @@ mod tests {
             store.bundle(&[a], clock(21), 0, 5),
             Err(ArbError::State(StateError::Uncertain))
         ));
-        // Rebuild clears uncertainty.
+        // Entering rebuild keeps old state unquoteable. Only a complete
+        // replacement snapshot may clear uncertainty.
         store.begin_rebuild();
+        assert!(store.is_uncertain());
+        assert!(matches!(
+            store.apply(update(a, 41, 2)),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        assert!(matches!(
+            store.bundle(&[a], clock(41), 0, 5),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        store
+            .replace_all(vec![update_with_provider(
+                a,
+                41,
+                2,
+                "http:recovery",
+                8,
+                2,
+            )])
+            .unwrap();
         assert!(!store.is_uncertain());
-        store.apply(update(a, 21, 1)).unwrap();
-        assert!(store.bundle(&[a], clock(21), 0, 2).is_ok());
+        assert!(store.bundle(&[a], clock(41), 0, 0).is_ok());
     }
 
     #[test]
