@@ -1628,6 +1628,79 @@ pub fn optimize_multi_hop_loan_amount(
     })
 }
 
+/// Result of [`converge_multi_hop_tip_with_sizing`].
+#[derive(Debug, Clone)]
+pub struct MultiHopTipConvergence {
+    pub plan: MultiHopArbPlan,
+    pub tip_lamports: u64,
+    /// Candidates evaluated by the last sizing pass.
+    pub candidates_evaluated: usize,
+    /// Infeasible candidates in the last sizing pass.
+    pub candidates_infeasible: usize,
+    /// Re-sizing passes executed (0 when the initial sizing already converged).
+    pub passes: usize,
+}
+
+/// Re-size a multi-hop plan under tip-inclusive costs until the tip implied by
+/// the plan's gross profit equals the modeled tip in `costs.tip_lamports`.
+///
+/// The caller sizes initially with its current `costs.tip_lamports` (usually 0),
+/// then each pass derives the tip from the re-sized plan's gross profit, stores
+/// it in `costs`, and re-sizes. The tip depends only on gross profit, so the
+/// ordinary case converges in one or two passes; `max_passes` bounds the loop
+/// and non-convergence fails closed instead of returning a plan whose cost
+/// model disagrees with the charged tip. The returned plan is re-evaluated at
+/// the winning amount under the final costs.
+#[allow(clippy::too_many_arguments)]
+pub fn converge_multi_hop_tip_with_sizing(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &mut ExternalCosts,
+    compute_tip: impl Fn(i128) -> ArbResult<u64>,
+    max_passes: usize,
+) -> ArbResult<MultiHopTipConvergence> {
+    let size = |costs: &ExternalCosts| {
+        optimize_multi_hop_loan_amount(
+            route,
+            flash_source,
+            dex,
+            view,
+            bounds,
+            max_candidates,
+            costs,
+        )
+    };
+    let mut sizing = size(costs)?;
+    let mut plan = sizing.plan;
+    let mut tip = compute_tip(plan.gross_profit_raw)?;
+    let mut passes = 0usize;
+    while tip != costs.tip_lamports {
+        if passes >= max_passes {
+            return Err(ArbError::Optimizer(format!(
+                "dynamic tip did not converge with multi-hop sizing after {passes} passes (tip {} -> {tip})",
+                costs.tip_lamports
+            )));
+        }
+        passes += 1;
+        costs.tip_lamports = tip;
+        sizing = size(costs)?;
+        plan = sizing.plan;
+        tip = compute_tip(plan.gross_profit_raw)?;
+    }
+    let plan = evaluate_multi_hop_route(route, flash_source, dex, view, plan.loan_amount, costs)?;
+    Ok(MultiHopTipConvergence {
+        plan,
+        tip_lamports: tip,
+        candidates_evaluated: sizing.evaluated,
+        candidates_infeasible: sizing.infeasible,
+        passes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1966,6 +2039,174 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn tip_convergence_resizes_under_tip_inclusive_costs_and_stays_consistent() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let p_ab = Pubkey::new_unique();
+        let p_bc = Pubkey::new_unique();
+        let p_ca = Pubkey::new_unique();
+
+        // Same profitable 1.21x triangle as the evaluation test above.
+        let mut pools = HashMap::new();
+        pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
+        pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
+        pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[p_ab, p_bc, p_ca], program);
+
+        let mut graph = RouteGraph::new();
+        graph.add_pool_from_view(p_ab, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_bc, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_ca, &dex, &view).unwrap();
+        let route = graph
+            .discover_cycles(reserve, mint_a, 3, 10)
+            .into_iter()
+            .find(|r| r.hops[0].pool == p_ab)
+            .expect("forward A->B->C->A route");
+
+        let bounds = SizingBounds {
+            min_loan_amount: 10_000,
+            max_loan_amount: 200_000,
+        };
+        let mut costs = ExternalCosts {
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+
+        // Tip policy: 25% of gross profit (2_500 bps), raw_per_lamport 1:1.
+        let compute_tip = |gross: i128| -> ArbResult<u64> {
+            if gross <= 0 {
+                return Ok(0);
+            }
+            u64::try_from(gross)
+                .ok()
+                .and_then(|g| g.checked_mul(2_500))
+                .map(|scaled| scaled / 10_000)
+                .ok_or(ArbError::Math(MathError::MulOverflow))
+        };
+
+        let report = converge_multi_hop_tip_with_sizing(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            bounds,
+            16,
+            &mut costs,
+            compute_tip,
+            3,
+        )
+        .unwrap();
+
+        // The modeled tip equals the policy applied to the final plan's gross.
+        let expected_tip = u64::try_from(report.plan.gross_profit_raw).unwrap() * 2_500 / 10_000;
+        assert_eq!(report.tip_lamports, expected_tip);
+        assert_eq!(costs.tip_lamports, report.tip_lamports);
+        assert!(
+            report.tip_lamports > 0,
+            "profitable triangle must price a tip"
+        );
+
+        // Net profit is gross minus the network fee minus the modeled tip
+        // (raw_per_lamport is 1:1, conservative ceiling conversion is exact).
+        assert_eq!(
+            report.plan.net_profit_raw,
+            report.plan.gross_profit_raw
+                - i128::from(costs.network_fee_lamports)
+                - i128::from(report.tip_lamports)
+        );
+
+        // The plan was sized under tip-inclusive costs: its net profit must be
+        // positive and its amount must sit at the bounded optimum.
+        assert!(report.plan.net_profit_raw > 0);
+        assert_eq!(report.plan.loan_amount, 200_000);
+        assert!(report.passes <= 3);
+    }
+
+    #[test]
+    fn tip_convergence_fails_closed_when_the_policy_oscillates() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let p_ab = Pubkey::new_unique();
+        let p_bc = Pubkey::new_unique();
+        let p_ca = Pubkey::new_unique();
+
+        let mut pools = HashMap::new();
+        pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
+        pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
+        pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
+        let dex = GraphMockDex {
+            program,
+            pools,
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[p_ab, p_bc, p_ca], program);
+
+        let mut graph = RouteGraph::new();
+        graph.add_pool_from_view(p_ab, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_bc, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_ca, &dex, &view).unwrap();
+        let route = graph
+            .discover_cycles(reserve, mint_a, 3, 10)
+            .into_iter()
+            .find(|r| r.hops[0].pool == p_ab)
+            .expect("forward A->B->C->A route");
+
+        let bounds = SizingBounds {
+            min_loan_amount: 10_000,
+            max_loan_amount: 200_000,
+        };
+        let mut costs = ExternalCosts {
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+
+        // Deliberately non-convergent policy: alternate the tip every call.
+        let oscillating = |gross: i128| -> ArbResult<u64> {
+            static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let base = if gross > 0 { gross as u64 / 4 } else { 0 };
+            Ok(if n % 2 == 0 { base } else { base + 7 })
+        };
+
+        let error = converge_multi_hop_tip_with_sizing(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            bounds,
+            16,
+            &mut costs,
+            oscillating,
+            3,
+        )
+        .expect_err("oscillating tip policy must fail closed");
+        assert!(error.to_string().contains("did not converge"));
     }
 
     #[test]
