@@ -45,8 +45,9 @@ pub enum SpreadVerdict {
 /// `r_a * r_b * (1 + margin) > 1 + f_fl`.
 ///
 /// `flash_fee` is the live origination-fee fraction from the flash source
-/// (`None` = free loan). `margin_bps` is an optional extra safety buffer on
-/// the threshold. Any unavailable input yields `Unknown`, never a guess.
+/// (`Some((0, den))` = known zero fee; `None` = unavailable/unknown).
+/// `margin_bps` is an optional extra safety buffer on the threshold. Any
+/// unavailable input yields `Unknown`, never a guess.
 pub fn marginal_spread_filter(
     loop_def: &ArbLoop,
     dex: &dyn DexAdapter,
@@ -87,7 +88,7 @@ pub fn marginal_spread_filter(
     let (ffn, ffd) = match flash_fee {
         Some((n, d)) if d > 0 => (u128::from(n), u128::from(d)),
         Some(_) => return SpreadVerdict::Unknown,
-        None => (0, 1),
+        None => return SpreadVerdict::Unknown,
     };
     if ffn >= ffd {
         // A flash loan costing >= 100% can never be repaid profitably.
@@ -374,7 +375,7 @@ mod tests {
             pool_a: Pubkey::new_unique(),
             pool_b: Pubkey::new_unique(),
         };
-        let v = marginal_spread_filter(&loop_def, &dex, None, 0, &view());
+        let v = marginal_spread_filter(&loop_def, &dex, Some((0, 1)), 0, &view());
         assert_eq!(v, SpreadVerdict::Pass);
     }
 
@@ -390,7 +391,7 @@ mod tests {
             pool_b: Pubkey::new_unique(),
         };
         assert_eq!(
-            marginal_spread_filter(&loop_def, &dex, None, 0, &view()),
+            marginal_spread_filter(&loop_def, &dex, Some((0, 1)), 0, &view()),
             SpreadVerdict::Reject
         );
         // Slightly profitable free-loan spread, killed by a 1% flash fee
@@ -400,9 +401,9 @@ mod tests {
             marginal_spread_filter(&loop_def, &dex, Some((1, 100)), 0, &view()),
             SpreadVerdict::Reject
         );
-        // Same spread survives with a free loan.
+        // Same spread survives with a known zero-fee loan.
         assert_eq!(
-            marginal_spread_filter(&loop_def, &dex, None, 0, &view()),
+            marginal_spread_filter(&loop_def, &dex, Some((0, 1)), 0, &view()),
             SpreadVerdict::Pass
         );
     }
@@ -419,19 +420,24 @@ mod tests {
             pool_b: Pubkey::new_unique(),
         };
         assert_eq!(
-            marginal_spread_filter(&loop_def, &dex, None, 1, &view()),
+            marginal_spread_filter(&loop_def, &dex, Some((0, 1)), 1, &view()),
             SpreadVerdict::Pass
         );
         // Unknown rate -> Unknown, never a guess.
         let dex = adapter((0, 0), (2, 1));
         assert_eq!(
-            marginal_spread_filter(&loop_def, &dex, None, 0, &view()),
+            marginal_spread_filter(&loop_def, &dex, Some((0, 1)), 0, &view()),
             SpreadVerdict::Unknown
         );
         // Invalid flash fee denominator -> Unknown.
         let dex = adapter((201, 200), (200, 200));
         assert_eq!(
             marginal_spread_filter(&loop_def, &dex, Some((1, 0)), 0, &view()),
+            SpreadVerdict::Unknown
+        );
+        // An unavailable reserve fee is not a zero-fee loan.
+        assert_eq!(
+            marginal_spread_filter(&loop_def, &dex, None, 0, &view()),
             SpreadVerdict::Unknown
         );
     }

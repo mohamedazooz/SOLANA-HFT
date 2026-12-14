@@ -677,10 +677,15 @@ fn sealed_v1_envelope_signs_and_serializes_base64() {
     assert_eq!(decoded_unsigned.len(), sealed.size_bytes);
 }
 
-#[test]
-fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
-    use arb_strategy::{evaluate_multi_hop_route, LegDirection, MultiHopRoute, RouteHop};
-    use arb_tx::{compose_multi_hop_flash_arb, ComposeOptions, MultiHopFlashArbAccounts, SealedV1};
+struct ThreeHopFixture {
+    dex: MeteoraDlmmAdapter,
+    flash: KaminoKlendAdapter,
+    view: SnapshotView,
+    route: arb_strategy::MultiHopRoute,
+}
+
+fn build_three_hop_fixture() -> ThreeHopFixture {
+    use arb_strategy::{LegDirection, MultiHopRoute, RouteHop};
     use arb_types::SwapForY;
 
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
@@ -864,14 +869,29 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
             },
         ],
     };
+    ThreeHopFixture {
+        dex,
+        flash,
+        view,
+        route,
+    }
+}
+
+#[test]
+fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
+    use arb_tx::{compose_multi_hop_flash_arb, ComposeOptions, MultiHopFlashArbAccounts, SealedV1};
+
+    let fix = build_three_hop_fixture();
     let costs = ExternalCosts {
         network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
         priority_fee_lamports: 0,
         tip_lamports: 0,
         raw_per_lamport: Some((1, 1)),
     };
-    let plan = evaluate_multi_hop_route(&route, &flash, &dex, &view, 1_000_000, &costs)
-        .expect("3-hop eval");
+    let plan = arb_strategy::evaluate_multi_hop_route(
+        &fix.route, &fix.flash, &fix.dex, &fix.view, 1_000_000, &costs,
+    )
+    .expect("3-hop eval");
     assert_eq!(plan.legs[2].amount_out, 2_000_000);
     assert_eq!(plan.gross_profit_raw, 1_000_000);
 
@@ -888,9 +908,9 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         plan.total_repayment,
     ];
     let composed = compose_multi_hop_flash_arb(
-        &flash,
-        &dex,
-        &view,
+        &fix.flash,
+        &fix.dex,
+        &fix.view,
         &plan,
         &accts,
         &constraints(),
@@ -915,4 +935,94 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
     let deser = SealedV1::from_wire(&wire).expect("deserialize 3-hop v1");
     deser.verify_signatures().expect("verify 3-hop v1");
     assert_eq!(deser.to_wire(), wire);
+}
+
+/// Regression: in the N-hop composer a leading Jito tip transfer must shift
+/// the recorded borrow index, and the Kamino flash-repay instruction data
+/// must carry exactly that index. On chain, the kLend program loads the
+/// instruction at this index from the instruction sysvar and rejects the
+/// whole transaction when it is not the matching flash borrow.
+#[test]
+fn multi_hop_tip_precedes_borrow_and_repay_encodes_that_index() {
+    use arb_tx::{compose_multi_hop_flash_arb, ComposeOptions, MultiHopFlashArbAccounts};
+
+    let fix = build_three_hop_fixture();
+    let tip_lamports = arb_tx::MIN_BUNDLE_TIP_LAMPORTS;
+    let costs = ExternalCosts {
+        network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        priority_fee_lamports: 0,
+        tip_lamports,
+        raw_per_lamport: Some((1, 1)),
+    };
+    let plan = arb_strategy::evaluate_multi_hop_route(
+        &fix.route, &fix.flash, &fix.dex, &fix.view, 1_000_000, &costs,
+    )
+    .expect("3-hop eval");
+
+    let keypair = KeypairV1::new_from_array([9u8; 32]);
+    let user: Pubkey = keypair.pubkey().to_bytes().into();
+    let tip_account = Pubkey::new_unique();
+    let accts = MultiHopFlashArbAccounts {
+        user,
+        user_loan_ata: Pubkey::new_unique(),
+        intermediate_atas: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+    };
+    let min_outs = [
+        plan.legs[0].amount_out,
+        plan.legs[1].amount_out,
+        plan.total_repayment,
+    ];
+    let composed = compose_multi_hop_flash_arb(
+        &fix.flash,
+        &fix.dex,
+        &fix.view,
+        &plan,
+        &accts,
+        &constraints(),
+        0,
+        Some(TipTransfer {
+            tip_account,
+            lamports: tip_lamports,
+        }),
+        &min_outs,
+        ComposeOptions::default(),
+    )
+    .expect("compose 3-hop with tip");
+
+    assert_eq!(
+        composed.borrow_index, 1,
+        "leading tip transfer must shift the borrow index"
+    );
+    let tip_ix = &composed.instructions[0];
+    assert_eq!(
+        tip_ix.data.len(),
+        12,
+        "system transfer: 4-byte variant + u64 lamports"
+    );
+    assert_eq!(tip_ix.accounts[1].pubkey, tip_account);
+    let borrow_ix = &composed.instructions[usize::from(composed.borrow_index)];
+    assert_eq!(
+        borrow_ix.program_id,
+        fix.flash.program_id(),
+        "flash borrow must sit at the recorded index"
+    );
+    let repay_ix = composed.instructions.last().expect("repay present");
+    assert_eq!(repay_ix.program_id, fix.flash.program_id());
+    // klend-interface flash-repay data: discriminator(8) || liquidity_amount
+    // (u64 LE) || borrow_instruction_index(u8).
+    assert_eq!(repay_ix.data.len(), 17);
+    assert_eq!(
+        repay_ix.data[16], composed.borrow_index,
+        "flash-repay data must encode the composer's borrow index"
+    );
+
+    let sealed = seal_message_v1(
+        &user,
+        &composed.instructions,
+        &budget(),
+        Hash::new_unique(),
+        &constraints(),
+    )
+    .expect("seal 3-hop v1 with tip");
+    sealed.sign(&keypair).expect("sign 3-hop v1 with tip");
 }

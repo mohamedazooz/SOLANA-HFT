@@ -5,7 +5,11 @@ use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
 use std::time::Duration;
 
-/// Fan-in over multiple feeds; disconnect on any leg marks the composite unhealthy.
+/// Redundant fan-in over multiple feeds.
+///
+/// A failed leg is removed from rotation; the composite remains healthy while
+/// at least one feed can still deliver events and becomes unhealthy only after
+/// every leg has failed. All legs receive the same subscriptions.
 pub struct CompositeDataFeed {
     feeds: Vec<Box<dyn DataFeedProvider>>,
     healthy: Vec<bool>,
@@ -79,5 +83,75 @@ impl DataFeedProvider for CompositeDataFeed {
                 .collect::<Vec<_>>()
                 .join("+")
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arb_errors::{ArbError, IngestionError};
+    use std::collections::VecDeque;
+
+    struct ScriptedFeed {
+        events: VecDeque<ArbResult<Option<FeedEvent>>>,
+    }
+
+    impl ScriptedFeed {
+        fn new(events: Vec<ArbResult<Option<FeedEvent>>>) -> Self {
+            Self {
+                events: events.into(),
+            }
+        }
+    }
+
+    impl DataFeedProvider for ScriptedFeed {
+        fn subscribe(&mut self, _keys: &[Pubkey]) -> ArbResult<()> {
+            Ok(())
+        }
+
+        fn unsubscribe(&mut self, _keys: &[Pubkey]) -> ArbResult<()> {
+            Ok(())
+        }
+
+        fn next_event(&mut self, _timeout: Duration) -> ArbResult<Option<FeedEvent>> {
+            self.events.pop_front().unwrap_or(Ok(None))
+        }
+
+        fn describe(&self) -> String {
+            "scripted-feed".into()
+        }
+    }
+
+    #[test]
+    fn one_failed_leg_is_removed_while_a_healthy_leg_keeps_the_composite_live() {
+        let failed = ScriptedFeed::new(vec![Err(ArbError::Ingestion(
+            IngestionError::ChannelClosed,
+        ))]);
+        let surviving = ScriptedFeed::new(vec![Ok(Some(FeedEvent::Slot { slot: 7 }))]);
+        let mut composite = CompositeDataFeed::new(vec![Box::new(failed), Box::new(surviving)]);
+
+        assert!(composite.is_healthy());
+        assert!(matches!(
+            composite.next_event(Duration::ZERO).unwrap(),
+            Some(FeedEvent::Slot { slot: 7 })
+        ));
+        assert!(composite.is_healthy());
+        assert!(composite.next_event(Duration::ZERO).unwrap().is_none());
+        assert!(composite.is_healthy());
+    }
+
+    #[test]
+    fn composite_becomes_unhealthy_only_after_every_leg_fails() {
+        let first = ScriptedFeed::new(vec![Err(ArbError::Ingestion(
+            IngestionError::ChannelClosed,
+        ))]);
+        let second = ScriptedFeed::new(vec![Err(ArbError::Ingestion(
+            IngestionError::ChannelClosed,
+        ))]);
+        let mut composite = CompositeDataFeed::new(vec![Box::new(first), Box::new(second)]);
+
+        assert!(composite.next_event(Duration::ZERO).is_err());
+        assert!(!composite.is_healthy());
+        assert!(composite.next_event(Duration::ZERO).unwrap().is_none());
     }
 }

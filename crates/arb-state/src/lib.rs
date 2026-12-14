@@ -80,6 +80,9 @@ impl AccountStore {
         if updates.is_empty() {
             return Err(ArbError::State(StateError::Uncertain));
         }
+        // Serialize full replacement with concurrent uncertainty notifications.
+        // A feed fault arriving during recovery must not be cleared by this snapshot.
+        let mut uncertainty_guard = self.uncertain_reason.lock().expect("uncertainty lock");
         let mut replacement: HashMap<Pubkey, AccountSnapshot> =
             HashMap::with_capacity(updates.len());
         let mut head = 0u64;
@@ -112,29 +115,28 @@ impl AccountStore {
         *head_guard = head;
         drop(head_guard);
         drop(store_guard);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        *uncertainty_guard = None;
         self.uncertain.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn mark_uncertain(&self, reason: String) {
+        // Lock before publishing the flag so a concurrent replace_all cannot
+        // clear a newer fault after it has installed an older recovery snapshot.
+        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
         self.live_feed_active.store(false, Ordering::SeqCst);
-        self.uncertain.store(true, Ordering::SeqCst);
-        {
-            let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
-            if guard.is_none() {
-                *guard = Some(reason.clone());
-            }
+        if guard.is_none() {
+            *guard = Some(reason.clone());
         }
+        self.uncertain.store(true, Ordering::SeqCst);
         warn!(reason = %reason, "state marked uncertain");
     }
 
-    /// Rebuild flag reset; the caller must repopulate from a fresh snapshot
-    /// before quoting again.
+    /// Enter recovery without making the existing snapshots quoteable.
+    /// Uncertainty is cleared only by replace_all, after a complete HTTP
+    /// snapshot has been assembled and atomically installed.
     pub fn begin_rebuild(&self) {
-        self.live_feed_active.store(false, Ordering::SeqCst);
-        self.uncertain.store(false, Ordering::SeqCst);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        self.mark_uncertain("state rebuild in progress".to_string());
     }
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
@@ -466,11 +468,23 @@ mod tests {
             store.bundle(&[a], clock(21), 0, 5),
             Err(ArbError::State(StateError::Uncertain))
         ));
-        // Rebuild clears uncertainty.
+        // Entering rebuild keeps old state unquoteable. Only a complete
+        // replacement snapshot may clear uncertainty.
         store.begin_rebuild();
+        assert!(store.is_uncertain());
+        assert!(matches!(
+            store.apply(update(a, 41, 2)),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        assert!(matches!(
+            store.bundle(&[a], clock(41), 0, 5),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        store
+            .replace_all(vec![update_with_provider(a, 41, 2, "http:recovery", 8, 2)])
+            .unwrap();
         assert!(!store.is_uncertain());
-        store.apply(update(a, 21, 1)).unwrap();
-        assert!(store.bundle(&[a], clock(21), 0, 2).is_ok());
+        assert!(store.bundle(&[a], clock(41), 0, 0).is_ok());
     }
 
     #[test]
@@ -496,6 +510,42 @@ mod tests {
         // A caller may explicitly permit a bounded spread, but zero remains
         // strict even while the WebSocket feed is active.
         assert!(store.bundle(&[a, b], clock(100), 90, 0).is_ok());
+    }
+
+    #[test]
+    fn begin_rebuild_keeps_old_snapshots_unquoteable_until_replace_all() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        store.apply(update(a, 10, 1)).unwrap();
+        store.apply(update(b, 10, 1)).unwrap();
+        store.set_live_feed_active(true);
+
+        store.mark_uncertain_external("detected fork");
+        store.begin_rebuild();
+
+        assert!(store.is_uncertain());
+        assert_eq!(
+            store.uncertainty_reason().as_deref(),
+            Some("detected fork"),
+            "the original failure reason must survive recovery entry"
+        );
+        assert!(matches!(
+            store.bundle(&[a, b], clock(10), 0, u64::MAX),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+
+        store
+            .replace_all(vec![
+                update_with_provider(a, 11, 2, "http:recovery", 8, 11),
+                update_with_provider(b, 11, 2, "http:recovery", 9, 11),
+            ])
+            .unwrap();
+        assert!(!store.is_uncertain());
+        assert!(!store.live_feed_active.load(Ordering::SeqCst));
+        let view = store.bundle(&[a, b], clock(11), 0, 0).unwrap();
+        assert_eq!(view.get(&a).unwrap().slot.0, 11);
+        assert_eq!(view.get(&b).unwrap().slot.0, 11);
     }
 
     #[test]

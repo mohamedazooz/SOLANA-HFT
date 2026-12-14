@@ -503,6 +503,130 @@ fn dynamic_fee_rate_is_quadratic_and_capped_like_raydium() {
 }
 
 #[test]
+fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
+    let pool_key = Pubkey::new_from_array([9u8; 32]);
+    let timestamp = 1_700_000_000i64;
+    let base_fee_rate = 10_000u32;
+    let initial_dynamic_fee = ClmmDynamicFeeInfo {
+        filter_period: 60,
+        decay_period: 3_600,
+        reduction_factor: 5_000,
+        dynamic_fee_control: 99_999,
+        max_volatility_accumulator: 100_000,
+        tick_spacing_index_reference: 0,
+        volatility_reference: 0,
+        volatility_accumulator: 10_000,
+        last_update_timestamp: 1_699_999_000,
+    };
+
+    let mut pool = walk_pool(10);
+    pool.dynamic_fee_enabled = true;
+    pool.dynamic_fee_info = Some(initial_dynamic_fee);
+    pool.tick_array_bitmap = bmp1024(&[512]);
+
+    // Three consecutive initialized spacing boundaries force three outer
+    // iterations of the swap walk while keeping liquidity constant.
+    let mut arrays = BTreeMap::new();
+    arrays.insert(
+        0,
+        array_with_ticks(
+            0,
+            &pool_key,
+            vec![
+                tick_in_array(0, 0, 0),
+                tick_in_array(10, 0, 1),
+                tick_in_array(20, 0, 1),
+                tick_in_array(30, 0, 1),
+            ],
+        ),
+    );
+    let limit = get_sqrt_price_at_tick(30).expect("tick 30 sqrt price");
+    let amount = u64::MAX / 4;
+    let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+        arrays
+            .get(&start)
+            .cloned()
+            .ok_or_else(|| ArbError::Protocol("missing tick array in dynamic-fee fixture".into()))
+    };
+    let mut ctx = ClmmSwapContext {
+        pool: &pool,
+        pool_key: &pool_key,
+        config: ClmmAmmConfig {
+            protocol_fee_rate: 0,
+            trade_fee_rate: base_fee_rate,
+            fund_fee_rate: 0,
+        },
+        extension: None,
+        load_tick_array: &mut loader,
+        max_tick_arrays: 2,
+        unix_timestamp: timestamp,
+        depth_mode: false,
+    };
+
+    let outcome = clmm_swap_exact_base_input(&mut ctx, amount, limit, false)
+        .expect("dynamic-fee walk crosses all three initialized ticks");
+    assert_eq!(outcome.sqrt_price_end_x64, limit);
+    assert_eq!(outcome.tick_array_starts, vec![0]);
+
+    // Independent step-by-step expectation using the official lifecycle:
+    // update_reference once at swap start, then carry the accumulator and
+    // spacing index across each initialized tick.
+    let mut expected_info = initial_dynamic_fee;
+    expected_info.update_reference(0, timestamp);
+    let mut remaining = amount;
+    let mut sqrt = Q64;
+    let mut expected_total_fee = 0u64;
+    let mut observed_fee_rates = Vec::new();
+
+    for (spacing_index, boundary_tick) in [10, 20, 30].into_iter().enumerate() {
+        let spacing_index = i32::try_from(spacing_index).expect("small spacing index");
+        expected_info
+            .update_accumulator(spacing_index)
+            .expect("volatility accumulator update");
+        let fee_rate = expected_info
+            .fee_rate(10, base_fee_rate)
+            .expect("dynamic fee rate");
+        observed_fee_rates.push(fee_rate);
+
+        let target = get_sqrt_price_at_tick(boundary_tick).expect("boundary sqrt price");
+        let step = compute_swap_step(
+            sqrt,
+            target,
+            pool.liquidity,
+            remaining,
+            fee_rate,
+            false,
+            true,
+        )
+        .expect("boundary step");
+        assert_eq!(
+            step.sqrt_price_next_x64, target,
+            "fixture input must reach every initialized tick"
+        );
+
+        let consumed = step
+            .amount_in
+            .checked_add(step.fee_amount)
+            .expect("input plus fee");
+        remaining = remaining.checked_sub(consumed).expect("remaining input");
+        expected_total_fee = expected_total_fee
+            .checked_add(step.fee_amount)
+            .expect("total fee");
+        sqrt = step.sqrt_price_next_x64;
+    }
+
+    assert_eq!(
+        observed_fee_rates,
+        vec![10_025, 10_225, 10_625],
+        "the single-swap accumulator must progress from 5k to 15k to 25k"
+    );
+    assert_eq!(
+        outcome.trade_fee, expected_total_fee,
+        "the swap must not reset DynamicFeeInfo at each initialized tick"
+    );
+}
+
+#[test]
 fn dynamic_fee_reference_obeys_filter_decay_and_reset_windows() {
     let initial = ClmmDynamicFeeInfo {
         filter_period: 60,

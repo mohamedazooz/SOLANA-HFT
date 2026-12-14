@@ -1945,3 +1945,173 @@ fn depth_hint_shrinks_absorbable_input_by_the_current_total_fee() {
     // fee-free ceiling is the 1_000_000 Y inventory at price 1.
     assert_eq!(depth.absorbable_input, 999_900);
 }
+
+/// Inputs for a standard DLMM fixture whose active bin carries limit-order fields.
+#[derive(Clone, Copy)]
+struct LimitOrderFixtureSpec {
+    /// 2 = LimitOrder, 1 = LiquidityMining.
+    function_type: u8,
+    bin_array_index: i64,
+    bin_id: i32,
+    open_order_amount: u64,
+    processed_order_remaining_amount: u64,
+    ask_side: u8,
+}
+
+fn custom_fixture_with_limit_order(
+    active_id: i32,
+    arrays: &[CustomArraySpec],
+    spec: LimitOrderFixtureSpec,
+) -> CustomFixture {
+    let mut fixture = custom_fixture(
+        active_id,
+        arrays,
+        |lb_pair| lb_pair.parameters.function_type = spec.function_type,
+        None,
+        None,
+    );
+    let key = commons::derive_bin_array_pda(fixture.pool, spec.bin_array_index).0;
+    let replacement_data = {
+        let snapshot = fixture.view.get(&key).expect("limit-order bin array");
+        let mut bin_array: BinArray = bytemuck::pod_read_unaligned(&snapshot.data[8..]);
+        let bin = bin_array
+            .get_bin_mut(spec.bin_id)
+            .expect("limit-order bin inside array");
+        bin.open_order_amount = spec.open_order_amount;
+        bin.processed_order_remaining_amount = spec.processed_order_remaining_amount;
+        bin.limit_order_ask_side = spec.ask_side;
+        let mut data = BIN_ARRAY_DISC.to_vec();
+        data.extend_from_slice(bytemuck::bytes_of(&bin_array));
+        data
+    };
+    let mut snapshots = fixture
+        .view
+        .keys()
+        .map(|key| fixture.view.get(key).expect("snapshot exists").clone())
+        .collect::<Vec<_>>();
+    snapshots.retain(|snapshot| snapshot.pubkey != key);
+    snapshots.push(snap(&key, &fixture.adapter.program_id(), replacement_data));
+    fixture.view = view_from(snapshots);
+    fixture
+}
+
+#[test]
+fn standard_dlmm_limit_order_liquidity_is_in_depth_boundaries_and_quote_walk() {
+    // X -> Y consumes bid-side limit orders (ask_side = 0). The first bin has
+    // no MM liquidity but 100 output units in limit orders; the next array has
+    // 100 MM output units.
+    let fixture = custom_fixture_with_limit_order(
+        0,
+        &[
+            (0, vec![(0, 0, 0, Q64_64_ONE)]),
+            (-1, vec![(-1, 0, 100, Q64_64_ONE)]),
+        ],
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 40,
+            processed_order_remaining_amount: 60,
+            ask_side: 0,
+        },
+    );
+    let array_zero = commons::derive_bin_array_pda(fixture.pool, 0).0;
+    let array_minus_one = commons::derive_bin_array_pda(fixture.pool, -1).0;
+
+    let depth = fixture
+        .adapter
+        .depth_profile(&fixture.pool, &fixture.view, SwapForY::X_TO_Y)
+        .expect("limit-order depth");
+    assert_eq!(depth.first_step_depth, 100);
+    assert_eq!(depth.absorbable_input, 200);
+
+    let boundaries = fixture
+        .adapter
+        .depth_boundaries(&fixture.pool, &fixture.view, SwapForY::X_TO_Y)
+        .expect("limit-order boundaries");
+    assert_eq!(
+        boundaries
+            .iter()
+            .map(|boundary| boundary.segment_output)
+            .collect::<Vec<_>>(),
+        vec![100, 100]
+    );
+    assert_eq!(boundaries[0].cumulative_input, 100);
+    assert_eq!(boundaries[1].cumulative_input, 200);
+
+    // The first quote is fully served by the LO in array 0. The old MM-only
+    // traversal hint incorrectly loaded array -1 as well.
+    let first = fixture
+        .adapter
+        .quote_exact_in(&fixture.pool, &fixture.view, 80, SwapForY::X_TO_Y)
+        .expect("quote inside limit-order depth");
+    assert_eq!(first.amount_out, 80);
+    assert_eq!(first.traversed_aux_accounts, vec![array_zero]);
+
+    let crossing = fixture
+        .adapter
+        .quote_exact_in(&fixture.pool, &fixture.view, 150, SwapForY::X_TO_Y)
+        .expect("quote across LO and next MM bin array");
+    assert_eq!(crossing.amount_out, 150);
+    assert_eq!(
+        crossing.traversed_aux_accounts,
+        vec![array_zero, array_minus_one]
+    );
+}
+
+#[test]
+fn standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated() {
+    // Y -> X consumes ask-side orders (ask_side = 1), not bid-side orders.
+    let enabled = custom_fixture_with_limit_order(
+        0,
+        &[(0, vec![(0, 20, 0, Q64_64_ONE)])],
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 30,
+            processed_order_remaining_amount: 50,
+            ask_side: 1,
+        },
+    );
+    let y_to_x = enabled
+        .adapter
+        .depth_profile(&enabled.pool, &enabled.view, SwapForY::Y_TO_X)
+        .expect("ask-side limit-order depth");
+    assert_eq!(y_to_x.first_step_depth, 100);
+    assert_eq!(y_to_x.absorbable_input, 100);
+    assert!(
+        enabled
+            .adapter
+            .depth_profile(&enabled.pool, &enabled.view, SwapForY::X_TO_Y)
+            .is_none(),
+        "ask-side orders must not be counted for X -> Y"
+    );
+
+    let quote = enabled
+        .adapter
+        .quote_exact_in(&enabled.pool, &enabled.view, 100, SwapForY::Y_TO_X)
+        .expect("SDK quote with ask-side limit orders");
+    assert_eq!(quote.amount_out, 100);
+
+    // LiquidityMining (function_type = 1) does not support LO execution. Its
+    // open/processed fields must not be counted by the depth helper.
+    let disabled = custom_fixture_with_limit_order(
+        0,
+        &[(0, vec![(0, 20, 0, Q64_64_ONE)])],
+        LimitOrderFixtureSpec {
+            function_type: 1,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 30,
+            processed_order_remaining_amount: 50,
+            ask_side: 1,
+        },
+    );
+    let disabled_depth = disabled
+        .adapter
+        .depth_profile(&disabled.pool, &disabled.view, SwapForY::Y_TO_X)
+        .expect("MM-only depth for non-LO pair");
+    assert_eq!(disabled_depth.first_step_depth, 20);
+    assert_eq!(disabled_depth.absorbable_input, 20);
+}

@@ -35,7 +35,9 @@ $$\frac{P_{\text{sell}} \cdot (1 - f_{\text{sell}})}{P_{\text{buy}} \cdot (1 + f
 **الكود:** `crates/arb-strategy/src/evaluation.rs` — `SpreadVerdict` +
 `marginal_spread_filter(loop_def, dex, flash_fee, margin_bps, view)`.
 - `flash_fee` تأتي حية من `FlashLoanSource::flash_fee_fraction` (Kamino يقرأ
-  `flash_loan_fee_sf/2^60` من الـ Reserve الحي)؛ `None` = قرض مجاني.
+  `flash_loan_fee_sf/2^60` من الـ Reserve الحي). `Some((0, den))` تعني
+  رسماً صفرياً معروفاً؛ `None` تعني أن الرسم/حالة الـ Reserve غير متاحة،
+  وبالتالي `Unknown` — وليست قرضاً مجانياً.
 - الحساب كله 256-bit checked: `Pass` فقط إذا
   `ra_n·rb_n·ffd·10000 > (ffd+ffn)·ra_d·rb_d·(10000+margin)`.
 - أي مدخل غير متاح (اتجاه، سعر هامشي، كسر فاسد) → `Unknown`.

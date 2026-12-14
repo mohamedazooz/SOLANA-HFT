@@ -24,6 +24,13 @@ const STEP_BPS_SCALE: u128 = 10_000;
 /// Q64.64 fixed-point one.
 const Q64_ONE: u128 = 1u128 << 64;
 
+/// Convert only a known flash-fee fraction into the analytic hint model.
+/// `None` means unavailable state, never an implicit free loan.
+fn known_flash_fee_fraction(fee: Option<(u64, u64)>) -> Option<Fraction> {
+    let (num, den) = fee?;
+    Fraction::new(u128::from(num), u128::from(den))
+}
+
 /// Loan-size domain constraints for one optimization run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SizingBounds {
@@ -530,10 +537,9 @@ fn build_segment_analytic_candidates(
     {
         return Vec::new();
     }
-    let (fee_num, fee_den) = flash_source
-        .flash_fee_fraction(&loop_def.flash_reserve, view)
-        .unwrap_or((0, 1));
-    let Some(flash_fee) = Fraction::new(u128::from(fee_num), u128::from(fee_den)) else {
+    let Some(flash_fee) =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))
+    else {
         return Vec::new();
     };
     let Some((rate_a_num, rate_a_den)) = depth_a.rate() else {
@@ -826,10 +832,8 @@ fn closed_form_single_bin_estimate(
     if bin_out == 0 {
         return None;
     }
-    let (flash_fee_num, flash_fee_den) = flash_source
-        .flash_fee_fraction(&loop_def.flash_reserve, view)
-        .unwrap_or((0, 1));
-    let flash_fee = Fraction::new(u128::from(flash_fee_num), u128::from(flash_fee_den))?;
+    let flash_fee =
+        known_flash_fee_fraction(flash_source.flash_fee_fraction(&loop_def.flash_reserve, view))?;
 
     let model = SingleBinModel {
         amm: AmmLeg {
@@ -905,8 +909,15 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     let budget = budget.max(2);
     let span = u128::from(hi - lo);
-    let lo_u = u128::from(lo);
+    let cardinality = span + 1;
 
+    // Exhaustively inspect small integer domains whenever the evaluation
+    // budget covers every raw-unit amount; wider domains remain bounded.
+    if cardinality <= budget as u128 {
+        return (lo..=hi).collect();
+    }
+
+    let lo_u = u128::from(lo);
     let mut set: Vec<u64> = vec![lo, hi];
     let mut ladder = lo;
     while ladder <= hi / 2 && set.len() < budget {
@@ -971,6 +982,14 @@ mod tests {
         assert!(c.windows(2).all(|w| w[0] < w[1]));
         assert!(c.contains(&2_000));
         assert!(c.contains(&32_000));
+    }
+
+    #[test]
+    fn candidates_are_exhaustive_when_budget_covers_small_integer_domain() {
+        for (lo, hi) in [(1, 2), (10, 25), (u64::MAX - 7, u64::MAX)] {
+            let expected: Vec<u64> = (lo..=hi).collect();
+            assert_eq!(generate_candidates(lo, hi, expected.len()), expected);
+        }
     }
 
     #[test]
@@ -1159,5 +1178,12 @@ mod tests {
             est > 10_u64.pow(10) && est < 2 * 10_u64.pow(10),
             "est {est}"
         );
+    }
+
+    #[test]
+    fn unavailable_flash_fee_is_not_treated_as_zero_for_analytic_hints() {
+        assert!(known_flash_fee_fraction(None).is_none());
+        assert!(known_flash_fee_fraction(Some((0, 1))).is_some());
+        assert!(known_flash_fee_fraction(Some((1, 0))).is_none());
     }
 }
