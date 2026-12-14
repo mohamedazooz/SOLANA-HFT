@@ -80,6 +80,9 @@ impl AccountStore {
         if updates.is_empty() {
             return Err(ArbError::State(StateError::Uncertain));
         }
+        // Serialize full replacement with concurrent uncertainty notifications.
+        // A feed fault arriving during recovery must not be cleared by this snapshot.
+        let mut uncertainty_guard = self.uncertain_reason.lock().expect("uncertainty lock");
         let mut replacement: HashMap<Pubkey, AccountSnapshot> =
             HashMap::with_capacity(updates.len());
         let mut head = 0u64;
@@ -112,20 +115,20 @@ impl AccountStore {
         *head_guard = head;
         drop(head_guard);
         drop(store_guard);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        *uncertainty_guard = None;
         self.uncertain.store(false, Ordering::SeqCst);
         Ok(())
     }
 
     fn mark_uncertain(&self, reason: String) {
+        // Lock before publishing the flag so a concurrent replace_all cannot
+        // clear a newer fault after it has installed an older recovery snapshot.
+        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
         self.live_feed_active.store(false, Ordering::SeqCst);
-        self.uncertain.store(true, Ordering::SeqCst);
-        {
-            let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
-            if guard.is_none() {
-                *guard = Some(reason.clone());
-            }
+        if guard.is_none() {
+            *guard = Some(reason.clone());
         }
+        self.uncertain.store(true, Ordering::SeqCst);
         warn!(reason = %reason, "state marked uncertain");
     }
 
