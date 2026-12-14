@@ -30,7 +30,7 @@ use commons::{
     calculate_transfer_fee_excluded_amount, calculate_transfer_fee_included_amount,
     derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
     get_bin_array_pubkeys_for_swap, get_price_from_id, pod_read_unaligned_skip_disc,
-    quote_exact_in, BinArrayExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
+    quote_exact_in, BinArrayExtension, BinExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
 };
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -750,6 +750,7 @@ impl MeteoraDlmmAdapter {
         };
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
+        let support_limit_order = state.lb_pair.is_support_limit_order();
         let active_array_idx = match BinArray::bin_id_to_bin_array_index(active_id) {
             Ok(v) => i64::from(v),
             Err(_) => return state.bin_array_keys.clone(),
@@ -827,11 +828,8 @@ impl MeteoraDlmmAdapter {
                 } else {
                     bin.price
                 };
-                let out_amount = if swap_for_y.0 {
-                    bin.amount_y
-                } else {
-                    bin.amount_x
-                };
+                let out_amount =
+                    bin.get_max_amount_out_with_limit_orders(swap_for_y.0, support_limit_order);
                 if out_amount > 0 && price > 0 {
                     if let Some((_, input_for_bin)) =
                         bin_rate_and_input(swap_for_y.0, out_amount, price, total_fee_rate)
@@ -870,6 +868,7 @@ impl MeteoraDlmmAdapter {
         let total_fee_rate = current_total_fee_rate(&state.lb_pair, unix_timestamp)?;
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
+        let support_limit_order = state.lb_pair.is_support_limit_order();
         let active_array_idx = i64::from(BinArray::bin_id_to_bin_array_index(active_id).ok()?);
         if state.bin_arrays.is_empty() {
             return None;
@@ -922,11 +921,8 @@ impl MeteoraDlmmAdapter {
                 } else {
                     bin.price
                 };
-                let out_amount = if swap_for_y.0 {
-                    bin.amount_y
-                } else {
-                    bin.amount_x
-                };
+                let out_amount =
+                    bin.get_max_amount_out_with_limit_orders(swap_for_y.0, support_limit_order);
                 if out_amount > 0 && price > 0 {
                     let (marginal_rate, input_for_bin) =
                         bin_rate_and_input(swap_for_y.0, out_amount, price, total_fee_rate)?;
