@@ -1886,16 +1886,21 @@ mod tests {
         let payer = Pubkey::new_unique();
         let precompile = Instruction::new_with_bytes(ED25519_PROGRAM_ID, &[2, 0], vec![]);
         let instructions = vec![precompile];
+        let mut zero_priority_budget = budget();
+        zero_priority_budget.priority_fee_lamports = 0;
         let sealed = seal_message_v1(
             &payer,
             &instructions,
-            &budget(),
+            &zero_priority_budget,
             blockhash(),
             &constraints(),
         )
         .expect("sealed precompile transaction");
 
-        assert_eq!(sealed.num_signatures, 1, "only the payer is a message signer");
+        assert_eq!(
+            sealed.num_signatures, 1,
+            "only the payer is a message signer"
+        );
         assert_eq!(
             signature_fee(
                 &sealed,
@@ -1923,7 +1928,8 @@ mod tests {
             .validate(&sealed, &instructions)
             .expect_err("a cap below the full signature fee must fail");
         assert!(
-            err.to_string().contains("total transaction value 15000 exceeds max 14999"),
+            err.to_string()
+                .contains("total transaction value 15000 exceeds max 14999"),
             "{err}"
         );
 
