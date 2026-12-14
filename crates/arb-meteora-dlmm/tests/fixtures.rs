@@ -1946,7 +1946,6 @@ fn depth_hint_shrinks_absorbable_input_by_the_current_total_fee() {
     assert_eq!(depth.absorbable_input, 999_900);
 }
 
-
 /// Build a standard DLMM fixture whose active bin carries limit-order fields.
 /// function_type: 2 = LimitOrder, 1 = LiquidityMining.
 fn custom_fixture_with_limit_order(
@@ -2047,7 +2046,10 @@ fn standard_dlmm_limit_order_liquidity_is_in_depth_boundaries_and_quote_walk() {
         .quote_exact_in(&fixture.pool, &fixture.view, 150, SwapForY::X_TO_Y)
         .expect("quote across LO and next MM bin array");
     assert_eq!(crossing.amount_out, 150);
-    assert_eq!(crossing.traversed_aux_accounts, vec![array_zero, array_minus_one]);
+    assert_eq!(
+        crossing.traversed_aux_accounts,
+        vec![array_zero, array_minus_one]
+    );
 }
 
 #[test]
@@ -2069,10 +2071,13 @@ fn standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated() {
         .expect("ask-side limit-order depth");
     assert_eq!(y_to_x.first_step_depth, 100);
     assert_eq!(y_to_x.absorbable_input, 100);
-    assert!(enabled
-        .adapter
-        .depth_profile(&enabled.pool, &enabled.view, SwapForY::X_TO_Y)
-        .is_none(), "ask-side orders must not be counted for X -> Y");
+    assert!(
+        enabled
+            .adapter
+            .depth_profile(&enabled.pool, &enabled.view, SwapForY::X_TO_Y)
+            .is_none(),
+        "ask-side orders must not be counted for X -> Y"
+    );
 
     let quote = enabled
         .adapter
