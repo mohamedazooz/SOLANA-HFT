@@ -616,10 +616,10 @@ fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
         spacing_index += 1;
     }
 
-    assert!(
-        observed_fee_rates[0] < observed_fee_rates[1]
-            && observed_fee_rates[1] < observed_fee_rates[2],
-        "volatility fees must increase as the swap traverses spacing groups: {observed_fee_rates:?}"
+    assert_eq!(
+        observed_fee_rates,
+        vec![10_025, 10_225, 10_625],
+        "the single-swap accumulator must progress from 5k to 15k to 25k"
     );
     assert_eq!(
         outcome.trade_fee, expected_total_fee,
