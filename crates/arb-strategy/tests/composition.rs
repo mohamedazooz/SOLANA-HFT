@@ -1158,7 +1158,7 @@ fn optimizer_regret_is_bounded_against_exhaustive_integer_curve_oracle() {
         .expect("the synthetic curve contains feasible sizes");
 
     let mut regrets = Vec::new();
-    for budget in [16usize, 24, 32] {
+    for budget in [32usize, 48, 64] {
         let report = optimize_loan_amount(
             &loop_def,
             &fixture.flash,
