@@ -1,13 +1,25 @@
 //! Finalized transaction reconciliation. All monetary values remain integer raw units.
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalletTokenDelta {
+    pub mint: String,
+    pub token_program: String,
+    pub delta_raw: i128,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconciledTransaction {
     pub signature: String,
     pub slot: u64,
     pub block_time_ms: u64,
+    /// Net loan-mint movement across all wallet-owned token accounts.
     pub loan_token_delta_raw: i128,
+    /// Net wallet-owned token deltas grouped by mint and token program.
+    /// This is observed balance movement, not protocol fee attribution.
+    pub wallet_token_deltas: Vec<WalletTokenDelta>,
     pub meta_fee_lamports: u64,
     pub base_fee_lamports: Option<u64>,
     pub priority_fee_lamports: Option<u64>,
@@ -70,6 +82,102 @@ fn token_amount(
     }
     Ok(matched)
 }
+fn wallet_token_balances(
+    list: &Value,
+    wallet: &str,
+    account_key_count: usize,
+) -> Result<BTreeMap<usize, (String, String, u64)>, String> {
+    let entries = list
+        .as_array()
+        .ok_or_else(|| err("token balance metadata is not an array"))?;
+    let mut balances = BTreeMap::new();
+    for item in entries {
+        if item.get("owner").and_then(Value::as_str) != Some(wallet) {
+            continue;
+        }
+        let index = item
+            .get("accountIndex")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| err("wallet token balance accountIndex missing/invalid"))?;
+        let index = usize::try_from(index)
+            .map_err(|_| err("wallet token balance accountIndex overflow"))?;
+        if index >= account_key_count {
+            return Err(
+                "wallet token balance accountIndex exceeds transaction account keys".into(),
+            );
+        }
+        let mint = item
+            .get("mint")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| err("wallet token balance mint missing"))?
+            .to_owned();
+        let token_program = item
+            .get("programId")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| err("wallet token balance token program id missing"))?
+            .to_owned();
+        let amount = item
+            .get("uiTokenAmount")
+            .and_then(|value| value.get("amount"))
+            .ok_or_else(|| err("wallet token balance raw amount missing"))?;
+        let raw = parse_u64(amount, "wallet token raw amount")?;
+        if balances.insert(index, (mint, token_program, raw)).is_some() {
+            return Err(
+                "duplicate wallet token balance entries for one transaction account".into(),
+            );
+        }
+    }
+    Ok(balances)
+}
+
+/// Computes actual wallet-wide token changes. An account present on only one
+/// side is treated as a create/close with a zero balance on the missing side.
+/// Balances are aggregated by mint and token program, never by UI amount.
+fn reconcile_wallet_token_deltas(
+    pre_tokens: &Value,
+    post_tokens: &Value,
+    wallet: &str,
+    account_key_count: usize,
+) -> Result<Vec<WalletTokenDelta>, String> {
+    let before = wallet_token_balances(pre_tokens, wallet, account_key_count)?;
+    let after = wallet_token_balances(post_tokens, wallet, account_key_count)?;
+    let indexes: BTreeSet<usize> = before.keys().chain(after.keys()).copied().collect();
+    let mut totals = BTreeMap::<(String, String), i128>::new();
+    for index in indexes {
+        let before_entry = before.get(&index);
+        let after_entry = after.get(&index);
+        if let (Some(before_entry), Some(after_entry)) = (before_entry, after_entry) {
+            if before_entry.0 != after_entry.0 || before_entry.1 != after_entry.1 {
+                return Err(
+                    "wallet token account mint/program changed across transaction metadata".into(),
+                );
+            }
+        }
+        let (mint, token_program) = after_entry
+            .or(before_entry)
+            .map(|entry| (entry.0.clone(), entry.1.clone()))
+            .ok_or("wallet token balance union contained an empty account")?;
+        let before_raw = before_entry.map(|entry| entry.2).unwrap_or(0);
+        let after_raw = after_entry.map(|entry| entry.2).unwrap_or(0);
+        let total = totals.entry((mint, token_program)).or_insert(0);
+        *total = total
+            .checked_add(signed_delta(after_raw, before_raw))
+            .ok_or("wallet token delta aggregation overflow")?;
+    }
+    Ok(totals
+        .into_iter()
+        .filter_map(|((mint, token_program), delta_raw)| {
+            (delta_raw != 0).then_some(WalletTokenDelta {
+                mint,
+                token_program,
+                delta_raw,
+            })
+        })
+        .collect())
+}
+
 fn signed_delta(after: u64, before: u64) -> i128 {
     i128::from(after) - i128::from(before)
 }
@@ -233,6 +341,7 @@ pub fn reconcile_finalized_transaction(
             slot,
             block_time_ms,
             loan_token_delta_raw: 0,
+            wallet_token_deltas: Vec::new(),
             meta_fee_lamports: fee,
             base_fee_lamports,
             priority_fee_lamports,
@@ -263,8 +372,19 @@ pub fn reconcile_finalized_transaction(
             return Err("loan ATA token program changed during transaction".into());
         }
     }
-    let before_raw = before.map(|x| x.0).unwrap_or(0);
-    let token_delta = signed_delta(after.0, before_raw);
+    let wallet_token_deltas =
+        reconcile_wallet_token_deltas(pre_tokens, post_tokens, wallet, key_strings.len())?;
+    let loan_mint_deltas: Vec<i128> = wallet_token_deltas
+        .iter()
+        .filter(|delta| delta.mint == loan_mint)
+        .map(|delta| delta.delta_raw)
+        .collect();
+    if loan_mint_deltas.len() > 1 {
+        return Err(
+            "loan mint is associated with multiple token programs in wallet balances".into(),
+        );
+    }
+    let token_delta = loan_mint_deltas.first().copied().unwrap_or(0);
 
     // Account for every wallet-owned token account's lamport delta (e.g. ATA rent).
     let mut token_account_indexes = BTreeSet::new();
@@ -441,6 +561,7 @@ pub fn reconcile_finalized_transaction(
         slot,
         block_time_ms,
         loan_token_delta_raw: token_delta,
+        wallet_token_deltas,
         meta_fee_lamports: fee,
         base_fee_lamports,
         priority_fee_lamports,
@@ -458,6 +579,86 @@ pub fn reconcile_finalized_transaction(
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn aggregates_wallet_token_deltas_across_atas_and_account_lifecycle() {
+        let tx = json!({
+            "slot": 5,
+            "blockTime": 6,
+            "meta": {
+                "err": null,
+                "fee": 5_000,
+                "preBalances": [100_000, 2_039_280, 2_039_280, 2_039_280, 2_039_280, 0],
+                "postBalances": [95_000, 2_039_280, 2_039_280, 2_039_280, 0, 2_039_280],
+                "preTokenBalances": [
+                    {"accountIndex": 1, "mint": "loan-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "100"}},
+                    {"accountIndex": 2, "mint": "loan-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "40"}},
+                    {"accountIndex": 3, "mint": "mid-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "500"}},
+                    {"accountIndex": 4, "mint": "dust-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "30"}}
+                ],
+                "postTokenBalances": [
+                    {"accountIndex": 1, "mint": "loan-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "150"}},
+                    {"accountIndex": 2, "mint": "loan-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "60"}},
+                    {"accountIndex": 3, "mint": "mid-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "450"}},
+                    {"accountIndex": 5, "mint": "dust-mint", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "10"}}
+                ],
+                "innerInstructions": []
+            },
+            "transaction": {
+                "signatures": ["wallet-delta-sig"],
+                "message": {
+                    "accountKeys": ["wallet", "loan-ata", "loan-ata-2", "mid-ata", "closed-dust-ata", "created-dust-ata"],
+                    "instructions": []
+                }
+            }
+        });
+
+        let result = reconcile_finalized_transaction(
+            &tx,
+            "wallet-delta-sig",
+            "wallet",
+            "loan-ata",
+            "loan-mint",
+            (1, 1),
+            &[],
+        )
+        .unwrap();
+
+        // Loan mint includes both wallet ATAs (+50 +20), not only loan-ata.
+        assert_eq!(result.loan_token_delta_raw, 70);
+        assert_eq!(result.ata_rent_delta_lamports, 0);
+        assert_eq!(
+            result.wallet_token_deltas,
+            vec![
+                WalletTokenDelta {
+                    mint: "dust-mint".into(),
+                    token_program: "token".into(),
+                    delta_raw: -20
+                },
+                WalletTokenDelta {
+                    mint: "loan-mint".into(),
+                    token_program: "token".into(),
+                    delta_raw: 70
+                },
+                WalletTokenDelta {
+                    mint: "mid-mint".into(),
+                    token_program: "token".into(),
+                    delta_raw: -50
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_wallet_token_balance_for_an_account_index() {
+        let balances = json!([
+            {"accountIndex": 1, "mint": "mint-a", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "1"}},
+            {"accountIndex": 1, "mint": "mint-a", "owner": "wallet", "programId": "token", "uiTokenAmount": {"amount": "1"}}
+        ]);
+        assert!(wallet_token_balances(&balances, "wallet", 2)
+            .unwrap_err()
+            .contains("duplicate wallet token balance"));
+    }
+
     #[test]
     fn reconciles_exact_token_delta_fee_tip_and_ata_rent() {
         let sig = "sig1";

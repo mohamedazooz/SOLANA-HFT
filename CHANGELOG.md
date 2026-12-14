@@ -11,6 +11,12 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 - **Finalized actuals:** reconcile v1 transaction base/priority fee, CU limit,
   consumed CU, costUnits, configured Jito transfers, and ATA-rent movement;
   persist per-component deviations alongside realized PnL.
+- **Wallet-wide token deltas:** reconcile actual pre/post token balances across
+  every wallet-owned token account, grouped by mint and token program. Account
+  creation/closure is represented as a zero-to-balance or balance-to-zero
+  movement, and the evidence is persisted with the realized cost audit.
+  This records observed asset movements; it does not guess protocol fee shares.
+- **Validation:** the new reconciliation + persistence source harness passes 13/13 tests; `cargo fmt` and `git diff --check` pass. The full `bot` crate test is still building the vendored OpenSSL dependency locally and is not claimed as passed.
 - **Unknown stays unknown:** legacy/v0 records or RPC responses without a
   measurement retain None; the audit does not infer a zero priority fee or
   zero CU usage. simulateTransaction rejects missing unitsConsumed.
