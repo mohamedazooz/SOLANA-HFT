@@ -84,7 +84,7 @@ If a human later approves a shred read:
 | Beam, Astralane, Lil-JIT, bloXroute, Helius Sender | **future** | New trust boundary and a new bill. Vendor n=20 tables are not evidence |
 | SWQoS / staked connections | **future** | Different failure mode from bundles and priority fees. Vocabulary only until an ADR |
 | Dynamic tip as a percent of profit (50–70% in vendor text) | **rejected** as a constant | Tip floor stays 1,000 lamports when non-zero. Tip accounts come from `getTipAccounts` at runtime |
-| v0 messages and address lookup tables | **future** | New transaction version and an ADR. **rejected** on the v1 sealer |
+| Legacy/V0 messages and address lookup tables | **rejected** | This repository is V1-only. No downgrade, ALT builder, or alternate transaction-version path is supported |
 | Custom on-chain profit-assert program | **future** | See [ONCHAIN_OFFCHAIN_BOUNDARIES.md](ONCHAIN_OFFCHAIN_BOUNDARIES.md). Default remains **rejected** |
 | Three-hop routes, Jupiter sidecar, `processed` quotes | **rejected** for this engine | Changes strategy, trust, and rollback behavior together |
 | Long-tail venue (Orca, Phoenix, PumpSwap) | **future** product scope | New adapter, not an RPC change. DLMM Pro and DAMM v2 stay different programs |

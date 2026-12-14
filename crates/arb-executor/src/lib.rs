@@ -11,7 +11,7 @@ use arb_errors::{ArbError, ArbResult, SimulationError};
 pub use arb_strategy::risk::AdmittedExecution;
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::ArbPlan;
-use arb_tx::{ComposedFlashArb, SealedV1};
+use arb_tx::{ComposedFlashArb, SealedV1, TX_V1_VERSION_BYTE};
 use arb_types::SnapshotView;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde_json::json;
@@ -111,10 +111,10 @@ pub trait BundleDispatcher: Send + Sync {
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
 }
 
-/// Jito bundle dispatcher with version-aware routing:
-/// - <= 1,232 bytes: established Block Engine path (keeps small bundles unchanged).
-/// - v1 > 1,232 and <= 4,096 bytes: allowlisted BAM DBI JSON-RPC path.
-/// - legacy/v0 > 1,232 or any transaction > 4,096: reject before network I/O.
+/// Jito bundle dispatcher with V1-only routing:
+/// - V1 <= 1,232 bytes: established Block Engine path.
+/// - V1 > 1,232 and <= 4,096 bytes: allowlisted BAM DBI JSON-RPC path.
+/// - Any non-V1 envelope or V1 transaction > 4,096 bytes: reject before network I/O.
 pub struct JitoBundleDispatcher {
     block_engine_url: String,
     fallback_block_engine_urls: Vec<String>,
@@ -154,13 +154,15 @@ enum JitoBundleRoute {
 }
 
 fn classify_bundle_wire(wire: &[u8]) -> ArbResult<JitoBundleRoute> {
-    let is_v1 = wire.first() == Some(&0x81);
-    let max_size = if is_v1 { 4_096 } else { 1_232 };
-    if wire.is_empty() || wire.len() > max_size {
+    if wire.first() != Some(&TX_V1_VERSION_BYTE) {
+        return Err(ArbError::Executor(
+            "Jito dispatch accepts Solana Transaction v1 envelopes only".into(),
+        ));
+    }
+    if wire.len() > 4_096 {
         return Err(ArbError::Executor(format!(
-            "Jito transaction size/version mismatch: {} bytes; {} transaction limit is {max_size}",
-            wire.len(),
-            if is_v1 { "v1" } else { "legacy/v0" }
+            "Jito v1 transaction size {} exceeds the 4096-byte limit",
+            wire.len()
         )));
     }
     Ok(if wire.len() > 1_232 {
@@ -1290,11 +1292,8 @@ mod tests {
             classify_bundle_wire(&vec![0x81; 4_096]).unwrap(),
             JitoBundleRoute::BamDbi
         );
-        assert_eq!(
-            classify_bundle_wire(&vec![1; 1_232]).unwrap(),
-            JitoBundleRoute::BlockEngine
-        );
-        assert!(classify_bundle_wire(&vec![1; 1_233]).is_err());
+        assert!(classify_bundle_wire(&vec![1; 1_232]).is_err());
+        assert!(classify_bundle_wire(&vec![0x80; 1_232]).is_err());
         assert!(classify_bundle_wire(&vec![0x81; 4_097]).is_err());
         assert!(classify_bundle_wire(&[]).is_err());
     }

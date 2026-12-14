@@ -5,6 +5,7 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 ## [Unreleased]
 
 ### Added - 2026-12-15 (confirmed transaction cost audit)
+- **V1-only transaction path:** removed the Legacy/V0/ALT transaction builder, selector and fallback API; `arb-tx` now exposes only the V1 sealer. Jito dispatch and finalized reconciliation reject non-V1 envelopes/metadata, and the compatibility workflow tests V1 limits and rejection behavior only.
 - **Expected-cost snapshot:** persist the per-component FeeLedger, CU limit,
   and simulation CU observation with the pre-dispatch journal entry; these
   survive WAL replay/restart.
@@ -16,10 +17,10 @@ All notable changes to this project are documented here. Format: Keep a Changelo
   creation/closure is represented as a zero-to-balance or balance-to-zero
   movement, and the evidence is persisted with the realized cost audit.
   This records observed asset movements; it does not guess protocol fee shares.
-- **Validation:** the new reconciliation + persistence source harness passes 13/13 tests; `cargo fmt` and `git diff --check` pass. The full `bot` crate test is still building the vendored OpenSSL dependency locally and is not claimed as passed.
-- **Unknown stays unknown:** legacy/v0 records or RPC responses without a
+- **Validation:** the focused reconciliation + ledger source harness passes 13/13 tests; `cargo fmt` and `git diff --check` pass. The full `bot` crate suite has not yet been rerun after the latest V1 fixture corrections; CI is the integration gate.
+- **Unknown stays unknown:** V1 RPC responses without an explicit
   measurement retain None; the audit does not infer a zero priority fee or
-  zero CU usage. simulateTransaction rejects missing unitsConsumed.
+  zero CU usage. `simulateTransaction` rejects missing `unitsConsumed`.
 - **Evidence:** bot 57 tests, config 38, strategy 99, executor 41 (one manual
   benchmark ignored); targeted all-target Clippy passed with -D warnings.
   This verifies the instrumentation, not repeated live fee reconciliation.

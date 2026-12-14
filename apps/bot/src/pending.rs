@@ -889,7 +889,14 @@ mod tests {
             },
             "transaction": {
                 "signatures": [sig],
-                "message": {"accountKeys": ["wallet", "loan-ata"], "instructions": []}
+                "message": {
+                    "accountKeys": ["wallet", "loan-ata"],
+                    "transactionConfig": {
+                        "priorityFee": 0,
+                        "computeUnitLimit": 200_000
+                    },
+                    "instructions": []
+                }
             }
         });
         let frozen_rate = pending.raw_per_lamport.unwrap();

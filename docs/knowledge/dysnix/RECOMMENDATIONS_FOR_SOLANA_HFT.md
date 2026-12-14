@@ -96,7 +96,7 @@ The retrieval’s engineering conclusions, including which vendor sentences conf
 | Current | Transaction v1, 4,096-byte cap, no address lookup tables. Compute limit from simulation, priority fee from `getRecentPrioritizationFees`, capped |
 | Dysnix | Use ALTs. Do not request the default 1.4M CU. Priority fee = limit × price |
 | Verification | Fee formula matches the design already in the README. ALTs contradict v1 in `arb-tx` |
-| Status | Compute sizing **approved** (already). ALTs **rejected** for v1. A v0+ALT path would be a new transaction version and is **future-only** only if an ADR says so |
+| Status | Compute sizing **approved** (already). ALTs and Legacy/V0 are **rejected**. This repository is V1-only; routes above 64 inline addresses fail closed |
 
 ## Jito execution
 

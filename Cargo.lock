@@ -624,7 +624,6 @@ dependencies = [
  "arb-strategy",
  "arb-types",
  "base64 0.23.1",
- "bincode",
  "bytemuck",
  "commons",
  "klend-interface",

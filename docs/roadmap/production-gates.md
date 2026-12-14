@@ -37,7 +37,7 @@ Honest status per gate at the completion of the library + bot implementation.
 | 10 | Shadow soak (predicted vs realized) | Open | Tooling exists (shadow mode reports net profit and CU per cycle; measured landing EWMA, daily-loss ledger, reconciliation and Prometheus metrics are wired) but a soak campaign against live mainnet data has not been run. |
 | 11 | Independent security review | Open | Not performed. The workspace is fuzz/property-tested but no external review exists. |
 | 12 | Human approval for canary/production | Pass (code gate) / Open (sign-off) | The config validator now enforces the human opt-in mechanically: live submission requires `APP_MODE=production` (or canary) + `ENABLE_LIVE_SUBMIT=true` + an enabled signer + `I_UNDERSTAND_LIVE_TRADING=1`, and defaults are Shadow/live-off (`crates/arb-config/src/validate.rs::validate_live_execution_gate`). A recorded operator sign-off for a specific deployment still does not exist. |
-| 13 | Jito txv1 bundle ingest | Partial | Dispatcher preserves Block Engine for <=1,232 bytes and routes 1,233..4,096-byte v1 envelopes to authenticated BAM DBI; legacy/v0 and >4,096 are rejected. Official BAM docs and reference client confirm DBI v1 limits. DBI allowlisting, region selection, live landing and status reconciliation are not yet proven with this bot's credentials. |
+| 13 | Jito txv1 bundle ingest | Partial | Dispatcher preserves Block Engine for <=1,232 bytes and routes 1,233..4,096-byte v1 envelopes to authenticated BAM DBI; all non-V1 envelopes and >4,096-byte transactions are rejected. Official BAM docs and reference client confirm DBI v1 limits. DBI allowlisting, region selection, live landing and status reconciliation are not yet proven with this bot's credentials. |
 
 ### Bottom line
 
