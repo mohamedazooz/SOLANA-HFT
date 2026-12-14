@@ -478,14 +478,7 @@ mod tests {
             Err(ArbError::State(StateError::Uncertain))
         ));
         store
-            .replace_all(vec![update_with_provider(
-                a,
-                41,
-                2,
-                "http:recovery",
-                8,
-                2,
-            )])
+            .replace_all(vec![update_with_provider(a, 41, 2, "http:recovery", 8, 2)])
             .unwrap();
         assert!(!store.is_uncertain());
         assert!(store.bundle(&[a], clock(41), 0, 0).is_ok());
