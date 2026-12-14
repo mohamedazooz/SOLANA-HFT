@@ -129,12 +129,11 @@ impl AccountStore {
         warn!(reason = %reason, "state marked uncertain");
     }
 
-    /// Rebuild flag reset; the caller must repopulate from a fresh snapshot
-    /// before quoting again.
+    /// Enter recovery without making the existing snapshots quoteable.
+    /// Uncertainty is cleared only by replace_all, after a complete HTTP
+    /// snapshot has been assembled and atomically installed.
     pub fn begin_rebuild(&self) {
-        self.live_feed_active.store(false, Ordering::SeqCst);
-        self.uncertain.store(false, Ordering::SeqCst);
-        *self.uncertain_reason.lock().expect("uncertainty lock") = None;
+        self.mark_uncertain("state rebuild in progress".to_string());
     }
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
@@ -496,6 +495,42 @@ mod tests {
         // A caller may explicitly permit a bounded spread, but zero remains
         // strict even while the WebSocket feed is active.
         assert!(store.bundle(&[a, b], clock(100), 90, 0).is_ok());
+    }
+
+    #[test]
+    fn begin_rebuild_keeps_old_snapshots_unquoteable_until_replace_all() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+        store.apply(update(a, 10, 1)).unwrap();
+        store.apply(update(b, 10, 1)).unwrap();
+        store.set_live_feed_active(true);
+
+        store.mark_uncertain_external("detected fork");
+        store.begin_rebuild();
+
+        assert!(store.is_uncertain());
+        assert_eq!(
+            store.uncertainty_reason().as_deref(),
+            Some("detected fork"),
+            "the original failure reason must survive recovery entry"
+        );
+        assert!(matches!(
+            store.bundle(&[a, b], clock(10), 0, u64::MAX),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+
+        store
+            .replace_all(vec![
+                update_with_provider(a, 11, 2, "http:recovery", 8, 11),
+                update_with_provider(b, 11, 2, "http:recovery", 9, 11),
+            ])
+            .unwrap();
+        assert!(!store.is_uncertain());
+        assert!(!store.live_feed_active.load(Ordering::SeqCst));
+        let view = store.bundle(&[a, b], clock(11), 0, 0).unwrap();
+        assert_eq!(view.get(&a).unwrap().slot.0, 11);
+        assert_eq!(view.get(&b).unwrap().slot.0, 11);
     }
 
     #[test]
