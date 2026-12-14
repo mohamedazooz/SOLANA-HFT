@@ -239,7 +239,8 @@ fn resolve_jito_tip_policy(
     if !bundle_enabled {
         if fixed_tip_lamports > 0 {
             return Err(
-                "SCAN_JITO_TIP_LAMPORTS is non-zero while JITO_BUNDLE_ENABLED=false;                  enable bundles or remove the fixed tip override to match execution policy"
+                "SCAN_JITO_TIP_LAMPORTS is non-zero while JITO_BUNDLE_ENABLED=false; \
+                 enable bundles or remove the fixed tip override to match execution policy"
                     .into(),
             );
         }

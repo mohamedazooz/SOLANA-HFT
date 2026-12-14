@@ -4,6 +4,19 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-14 (Phase-Zero re-verification session)
+- **Fixed:** Garbled interior-whitespace run in the
+  `SCAN_JITO_TIP_LAMPORTS` + `JITO_BUNDLE_ENABLED=false` rejection message
+  (`apps/bot/src/scanner/scan_multi/pricing.rs`); logic unchanged, existing
+  Jito policy tests cover the path.
+- **Docs:** Regenerated the Phase-Zero deliverable set as verified evidence:
+  `ENGINEERING_BASELINE.md` (git/toolchain/test baseline: 622 tests green,
+  fmt/clippy clean), `MODULE_INVENTORY.md` (crate ownership + dependency
+  direction), `KNOWN_ISSUES.md` (fresh audit findings F-001 and verified-clean
+  list for the direct-to-main commits `9dc6ceb`/`7cc611d`),
+  `EXECUTION_PATH.md` (canonical engine + scanner pipelines),
+  `PERFORMANCE_BASELINE.md` (measured vs inherited vs unmeasured).
+
 ### Fixed — 2026-12-12 (multi-DEX opportunity coverage and sizing)
 - **Candidate selection:** Replace lexicographic-prefix exact quoting with round-robin directional DEX-pair selection and bottleneck-liquidity prioritization; reports explicitly state this is not a marginal-spread or profitability score.
 - **Loan bounds:** Apply configured MIN_LOAN_AMOUNT from the environment or CONFIG_PATH to scanner sizing and CU probes; reject values below Kamino's two-raw-unit floor or above current reserve liquidity.
