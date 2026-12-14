@@ -315,9 +315,15 @@ impl SignerPolicy {
         // Total committed lamports leaving the payer: base signature fee plus
         // priority fee plus tips. Base fee is pinned to the composition-time
         // constant; the risk layer caps it via max_tx_value_lamports.
-        let base_fee = u64::from(sealed.num_signatures)
-            .checked_mul(BASE_FEE_LAMPORTS_PER_SIGNATURE)
-            .ok_or_else(|| ArbError::from(arb_errors::MathError::MulOverflow))?;
+        // Keep the signer cap aligned with transaction fee accounting:
+        // precompile verifications are charged as signatures even though they
+        // do not appear in the message header's required signer count.
+        let base_fee = signature_fee(
+            sealed,
+            instructions,
+            BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        )?;
         tx_value = arb_math::checked_add(tx_value, base_fee).map_err(ArbError::from)?;
         if tx_value > self.max_tx_value_lamports {
             return Err(violation(&format!(
@@ -1872,6 +1878,58 @@ mod tests {
             estimate_signature_fee(&payer, &[secp256k1_ix], 5_000, 10_000).unwrap(),
             20_000,
             "payer + 3 precompile signatures"
+        );
+    }
+
+    #[test]
+    fn signer_policy_counts_precompile_signatures_in_transaction_value_cap() {
+        let payer = Pubkey::new_unique();
+        let precompile = Instruction::new_with_bytes(ED25519_PROGRAM_ID, &[2, 0], vec![]);
+        let instructions = vec![precompile];
+        let sealed = seal_message_v1(
+            &payer,
+            &instructions,
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .expect("sealed precompile transaction");
+
+        assert_eq!(sealed.num_signatures, 1, "only the payer is a message signer");
+        assert_eq!(
+            signature_fee(
+                &sealed,
+                &instructions,
+                BASE_FEE_LAMPORTS_PER_SIGNATURE,
+                BASE_FEE_LAMPORTS_PER_SIGNATURE,
+            )
+            .unwrap(),
+            15_000,
+            "one payer signature plus two precompile signatures"
+        );
+
+        let base = SignerPolicy {
+            allowed_programs: vec![ED25519_PROGRAM_ID],
+            allowed_tip_accounts: vec![],
+            max_tx_value_lamports: 15_000,
+            max_priority_fee_lamports: 0,
+            max_tip_lamports: 0,
+        };
+        let tight = SignerPolicy {
+            max_tx_value_lamports: 14_999,
+            ..base.clone()
+        };
+        let err = tight
+            .validate(&sealed, &instructions)
+            .expect_err("a cap below the full signature fee must fail");
+        assert!(
+            err.to_string().contains("total transaction value 15000 exceeds max 14999"),
+            "{err}"
+        );
+
+        assert!(
+            base.validate(&sealed, &instructions).is_ok(),
+            "the exact 15,000-lamport fee cap must pass"
         );
     }
 
