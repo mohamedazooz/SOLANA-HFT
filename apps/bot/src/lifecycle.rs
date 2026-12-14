@@ -105,11 +105,13 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
 
         bot.poll_pending();
 
-        if !feed_state.is_live()
-            && bot.feed.is_healthy()
-            && try_recover_degraded(&mut bot, &mut feed_state, &mut consecutive_failures)
-        {
-            return Ok(1);
+        if (!feed_state.is_live() || bot.store.is_uncertain()) && bot.feed.is_healthy() {
+            if feed_state.is_live() {
+                feed_state.degrade("account store became uncertain during engine cycle");
+            }
+            if try_recover_degraded(&mut bot, &mut feed_state, &mut consecutive_failures) {
+                return Ok(1);
+            }
         }
 
         let events = match bot.feed.next_events(bot.poll, max_events_per_tick) {
