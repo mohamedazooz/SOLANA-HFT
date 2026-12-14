@@ -1946,35 +1946,40 @@ fn depth_hint_shrinks_absorbable_input_by_the_current_total_fee() {
     assert_eq!(depth.absorbable_input, 999_900);
 }
 
-/// Build a standard DLMM fixture whose active bin carries limit-order fields.
-/// function_type: 2 = LimitOrder, 1 = LiquidityMining.
+/// Inputs for a standard DLMM fixture whose active bin carries limit-order fields.
+#[derive(Clone, Copy)]
+struct LimitOrderFixtureSpec {
+    /// 2 = LimitOrder, 1 = LiquidityMining.
+    function_type: u8,
+    bin_array_index: i64,
+    bin_id: i32,
+    open_order_amount: u64,
+    processed_order_remaining_amount: u64,
+    ask_side: u8,
+}
+
 fn custom_fixture_with_limit_order(
     active_id: i32,
     arrays: &[CustomArraySpec],
-    function_type: u8,
-    order_array_index: i64,
-    order_bin_id: i32,
-    open_order_amount: u64,
-    processed_order_remaining_amount: u64,
-    limit_order_ask_side: u8,
+    spec: LimitOrderFixtureSpec,
 ) -> CustomFixture {
     let mut fixture = custom_fixture(
         active_id,
         arrays,
-        |lb_pair| lb_pair.parameters.function_type = function_type,
+        |lb_pair| lb_pair.parameters.function_type = spec.function_type,
         None,
         None,
     );
-    let key = commons::derive_bin_array_pda(fixture.pool, order_array_index).0;
+    let key = commons::derive_bin_array_pda(fixture.pool, spec.bin_array_index).0;
     let replacement_data = {
         let snapshot = fixture.view.get(&key).expect("limit-order bin array");
         let mut bin_array: BinArray = bytemuck::pod_read_unaligned(&snapshot.data[8..]);
         let bin = bin_array
-            .get_bin_mut(order_bin_id)
+            .get_bin_mut(spec.bin_id)
             .expect("limit-order bin inside array");
-        bin.open_order_amount = open_order_amount;
-        bin.processed_order_remaining_amount = processed_order_remaining_amount;
-        bin.limit_order_ask_side = limit_order_ask_side;
+        bin.open_order_amount = spec.open_order_amount;
+        bin.processed_order_remaining_amount = spec.processed_order_remaining_amount;
+        bin.limit_order_ask_side = spec.ask_side;
         let mut data = BIN_ARRAY_DISC.to_vec();
         data.extend_from_slice(bytemuck::bytes_of(&bin_array));
         data
@@ -2001,12 +2006,14 @@ fn standard_dlmm_limit_order_liquidity_is_in_depth_boundaries_and_quote_walk() {
             (0, vec![(0, 0, 0, Q64_64_ONE)]),
             (-1, vec![(-1, 0, 100, Q64_64_ONE)]),
         ],
-        2,
-        0,
-        0,
-        40,
-        60,
-        0,
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 40,
+            processed_order_remaining_amount: 60,
+            ask_side: 0,
+        },
     );
     let array_zero = commons::derive_bin_array_pda(fixture.pool, 0).0;
     let array_minus_one = commons::derive_bin_array_pda(fixture.pool, -1).0;
@@ -2058,12 +2065,14 @@ fn standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated() {
     let enabled = custom_fixture_with_limit_order(
         0,
         &[(0, vec![(0, 20, 0, Q64_64_ONE)])],
-        2,
-        0,
-        0,
-        30,
-        50,
-        1,
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 30,
+            processed_order_remaining_amount: 50,
+            ask_side: 1,
+        },
     );
     let y_to_x = enabled
         .adapter
@@ -2090,12 +2099,14 @@ fn standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated() {
     let disabled = custom_fixture_with_limit_order(
         0,
         &[(0, vec![(0, 20, 0, Q64_64_ONE)])],
-        1,
-        0,
-        0,
-        30,
-        50,
-        1,
+        LimitOrderFixtureSpec {
+            function_type: 1,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 30,
+            processed_order_remaining_amount: 50,
+            ask_side: 1,
+        },
     );
     let disabled_depth = disabled
         .adapter
