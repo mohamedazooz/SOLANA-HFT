@@ -1052,8 +1052,14 @@ mod tests {
     fn discovery_round_budget_enforces_minimum_and_upper_bound() {
         assert_eq!(bounded_discovery_rounds(0), 1);
         assert_eq!(bounded_discovery_rounds(1), 1);
-        assert_eq!(bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS), MAX_DISCOVERY_ROUNDS);
-        assert_eq!(bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS + 1), MAX_DISCOVERY_ROUNDS);
+        assert_eq!(
+            bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS),
+            MAX_DISCOVERY_ROUNDS
+        );
+        assert_eq!(
+            bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS + 1),
+            MAX_DISCOVERY_ROUNDS
+        );
         assert_eq!(bounded_discovery_rounds(usize::MAX), MAX_DISCOVERY_ROUNDS);
     }
 
