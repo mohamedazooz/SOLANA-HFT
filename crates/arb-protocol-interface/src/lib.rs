@@ -90,10 +90,13 @@ pub struct ProtocolQuote {
 }
 
 impl ProtocolQuote {
-    /// Amount that reaches the pool in protocol-native units, i.e. input after
-    /// any input-side fees. For DLMM with fee-on-input this equals
-    /// `amount_out`-side semantics of the on-chain program.
-    pub fn effective_input(&self) -> u64 {
+    /// Gross input token units debited from the swapper, including fees.
+    ///
+    /// This deliberately does not claim to be the net amount credited to the
+    /// pool: protocol swap fees may be collected on either side, depending on
+    /// the adapter and pool mode. A generic net-input value requires an
+    /// explicit adapter-computed fee-side contract.
+    pub fn gross_input_debit(&self) -> u64 {
         self.consumed_input
     }
 }
@@ -495,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_input_passes_through() {
+    fn gross_input_debit_reports_consumed_input() {
         let q = ProtocolQuote {
             amount_out: 90,
             consumed_input: 100,
@@ -516,7 +519,7 @@ mod tests {
             required_accounts: vec![],
             provenance: QuoteProvenance::from_snapshots(&view().clock, UnixTimestampNs(1), []),
         };
-        assert_eq!(q.effective_input(), 100);
+        assert_eq!(q.gross_input_debit(), 100);
         assert_eq!(q.end_bin, Some(42));
     }
 
