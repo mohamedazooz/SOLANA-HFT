@@ -63,6 +63,7 @@ fn token_acct(owner: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
     data[0..32].copy_from_slice(&mint.to_bytes());
     data[32..64].copy_from_slice(&owner.to_bytes());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1;
     data
 }
 
@@ -107,7 +108,7 @@ fn build_pool(
         snap(
             &lb.reserve_x,
             &spl_token::ID,
-            token_acct(&lb.reserve_x, mint_x, 10_000_000_000),
+            token_acct(pool, mint_x, 10_000_000_000),
         ),
     );
     entries.insert(
@@ -115,7 +116,7 @@ fn build_pool(
         snap(
             &lb.reserve_y,
             &spl_token::ID,
-            token_acct(&lb.reserve_y, mint_y, 10_000_000_000),
+            token_acct(pool, mint_y, 10_000_000_000),
         ),
     );
     entries.insert(lb.oracle, snap(&lb.oracle, dex_id, oracle_data));
@@ -188,6 +189,31 @@ fn main() {
     entries.insert(
         reserve_key,
         snap(&reserve_key, &flash.program_id(), reserve_data),
+    );
+    let market_authority = klend_interface::pda::lending_market_authority(
+        &flash.program_id(),
+        &reserve.lending_market,
+    )
+    .0;
+    entries.insert(
+        reserve.liquidity.supply_vault,
+        snap(
+            &reserve.liquidity.supply_vault,
+            &spl_token::ID,
+            token_acct(
+                &market_authority,
+                &reserve.liquidity.mint_pubkey,
+                1_000_000_000,
+            ),
+        ),
+    );
+    entries.insert(
+        reserve.liquidity.fee_vault,
+        snap(
+            &reserve.liquidity.fee_vault,
+            &spl_token::ID,
+            token_acct(&market_authority, &reserve.liquidity.mint_pubkey, 0),
+        ),
     );
     entries.insert(
         reserve.lending_market,
