@@ -54,3 +54,39 @@ on a static document: latency histograms are computed from ring-buffer samples
   is test-verified, the number is not.
 - Release-profile CPU/alloc profiles (`pprof`) were not re-run in this
   sandbox; prior runs are referenced in `docs/20-phase-e-performance-engineering.md`.
+
+## Hot-path microbenchmark, 2026-12 run (`bench_pipeline`)
+
+Command: `cargo run --release --locked -p bot --example bench_pipeline`
+(200 iterations per stage, in-sandbox release build; absolute values are
+sandbox-noisy — treat ratios and regressions, not absolute µs, as the signal).
+
+| Stage | p50 of 4 runs |
+|---|---|
+| DLMM exact-in quote (single pool) | 51–54 µs |
+| Route graph cycle discovery (4 pools → 6 routes) | 1 µs |
+| 3-hop chained exact evaluation (one size) | 582–600 µs |
+| Loan sizing optimizer, 32 candidates | 8.6–8.8 ms (~270 µs/candidate) |
+| V1 compose → seal → sign → wire-roundtrip | 161–165 µs |
+
+Takeaways:
+
+- Cycle discovery over the indexed graph is effectively free (1 µs); the
+  optimizer dominates at ~270 µs/candidate because each candidate re-quotes the
+  full 3-hop chain. The Bellman memoization and candidate-budget knobs
+  (`SCAN_BELLMAN_MAX_CANDIDATES`, `SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE`) are
+  the right levers, not the quote math itself.
+- Transaction planning (compose/seal/sign, ~165 µs) is ~3.5x cheaper than a
+  single chained evaluation — re-planning without a material state change would
+  be waste, matching the single-plan-per-cycle design.
+
+Benchmark fixture repairs (the example had drifted behind adapter validation):
+
+- `apps/bot/examples/bench_pipeline.rs` reserve token accounts: authority is now
+  the pool (was the reserve PDA itself) and the SPL account state byte is set to
+  `Initialized`, matching the adapter's fail-closed decode; kLend vault
+  snapshots (liquidity supply + fee vault, authority = lending-market authority
+  PDA) added so `evaluate_multi_hop_route`/`optimize_loan_amount` resolve.
+
+Still-open measurement gaps are unchanged from the section above: production
+WS-load p99 and pprof profiles require a live feed/host.
