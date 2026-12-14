@@ -42,6 +42,13 @@ use std::sync::Arc;
 /// and the loop must not be quoted on partial state.
 const MAX_DISCOVERY_ROUNDS: usize = 8;
 
+/// Clamp operator-configured discovery convergence work to the documented
+/// safety budget. Zero is treated as one round for legacy/deserialized configs;
+/// config validation rejects zero on normal startup.
+fn bounded_discovery_rounds(configured: usize) -> usize {
+    configured.clamp(1, MAX_DISCOVERY_ROUNDS)
+}
+
 /// Fully wired engine over one flash-loan source and one DEX adapter.
 pub struct Engine {
     pub dex: Arc<dyn DexAdapter>,
@@ -255,10 +262,7 @@ impl Engine {
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
 
-        let max_rounds = self
-            .strategy
-            .max_discovery_rounds
-            .max(MAX_DISCOVERY_ROUNDS.min(1));
+        let max_rounds = bounded_discovery_rounds(self.strategy.max_discovery_rounds);
         for _ in 0..max_rounds {
             let next_keys = self.discover_keys(loop_def, &view)?;
             if next_keys == keys {
@@ -706,10 +710,7 @@ impl Engine {
         let mut keys = self.discover_route_keys(route, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
 
-        let max_rounds = self
-            .strategy
-            .max_discovery_rounds
-            .max(MAX_DISCOVERY_ROUNDS.min(1));
+        let max_rounds = bounded_discovery_rounds(self.strategy.max_discovery_rounds);
         for _ in 0..max_rounds {
             let next_keys = self.discover_route_keys(route, &view)?;
             if next_keys == keys {
@@ -1046,6 +1047,15 @@ mod tests {
     const ORACLE_DISC: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
     const Q64_64_ONE: u128 = 1u128 << 64;
     const SLOT: u64 = 200;
+
+    #[test]
+    fn discovery_round_budget_enforces_minimum_and_upper_bound() {
+        assert_eq!(bounded_discovery_rounds(0), 1);
+        assert_eq!(bounded_discovery_rounds(1), 1);
+        assert_eq!(bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS), MAX_DISCOVERY_ROUNDS);
+        assert_eq!(bounded_discovery_rounds(MAX_DISCOVERY_ROUNDS + 1), MAX_DISCOVERY_ROUNDS);
+        assert_eq!(bounded_discovery_rounds(usize::MAX), MAX_DISCOVERY_ROUNDS);
+    }
 
     fn zeroed<T>() -> T
     where
