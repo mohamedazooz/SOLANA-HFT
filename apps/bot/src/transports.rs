@@ -58,6 +58,9 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
             tip_accounts: self.tip_accounts.clone(),
             tip_accounts_captured: true,
             expected_tip_lamports: 0,
+            expected_fee_entries: Vec::new(),
+            expected_compute_unit_limit: None,
+            expected_compute_units_consumed: None,
             reconciled: false,
             realized_pnl_lamports: None,
         };
@@ -121,6 +124,7 @@ impl Simulator for RpcSimulator {
                 )));
             }
         }
+        let units_consumed = parse_simulation_units_consumed(&value)?;
         let logs = value
             .get("logs")
             .and_then(|l| l.as_array())
@@ -131,13 +135,21 @@ impl Simulator for RpcSimulator {
             })
             .unwrap_or_default();
         Ok(SimulationReport {
-            units_consumed: value
-                .get("unitsConsumed")
-                .and_then(|u| u.as_u64())
-                .unwrap_or(0),
+            units_consumed,
             logs,
         })
     }
+}
+
+fn parse_simulation_units_consumed(value: &serde_json::Value) -> ArbResult<u64> {
+    value
+        .get("unitsConsumed")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            ArbError::Simulation(arb_errors::SimulationError::Failed(
+                "simulateTransaction response is missing a valid unitsConsumed value".into(),
+            ))
+        })
 }
 
 /// RPC blockhash transport with short TTL caching (B1) to avoid redundant
@@ -264,4 +276,20 @@ pub(crate) fn derive_ata(wallet: &Pubkey, mint: &Pubkey, token_program: &Pubkey)
         &ASSOCIATED_TOKEN_PROGRAM_ID,
     )
     .0
+}
+
+#[cfg(test)]
+mod simulation_cu_tests {
+    use super::parse_simulation_units_consumed;
+    use serde_json::json;
+
+    #[test]
+    fn simulation_cu_is_required_and_never_defaults_to_zero() {
+        assert_eq!(
+            parse_simulation_units_consumed(&json!({"unitsConsumed": 123})).unwrap(),
+            123
+        );
+        assert!(parse_simulation_units_consumed(&json!({"logs": []})).is_err());
+        assert!(parse_simulation_units_consumed(&json!({"unitsConsumed": null})).is_err());
+    }
 }

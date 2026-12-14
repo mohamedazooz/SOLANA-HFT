@@ -75,6 +75,11 @@ struct Args {
     #[arg(long)]
     probe_rpc: bool,
 
+    /// Query Jito getTipAccounts from the isolated Testnet Block Engine and exit.
+    /// Testnet config forces read-only mode and disables all signing/submission.
+    #[arg(long)]
+    probe_jito: bool,
+
     /// Engage the kill switch and exit after this many consecutive cycles
     /// that failed at the process level.
     #[arg(long, default_value_t = 10)]
@@ -198,6 +203,7 @@ fn main() {
             "once": args.once,
             "max_cycles": args.max_cycles,
             "probe_rpc": args.probe_rpc,
+            "probe_jito": args.probe_jito,
         }),
     );
 

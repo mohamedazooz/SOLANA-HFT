@@ -61,6 +61,10 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     }
     let mut consecutive_failures: u32 = 0;
     let mut cycles: u64 = 1;
+    // Verify the Jito tip-account allowlist before the first execution cycle.
+    // bootstrap backdates the refresh timer so this performs an immediate getTipAccounts call;
+    // the normal poll_pending path continues the configured periodic refresh afterward.
+    bot.refresh_and_verify_jito_tip_accounts();
     let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet) {
         Ok(had_error) => had_error,
         Err(err) => {

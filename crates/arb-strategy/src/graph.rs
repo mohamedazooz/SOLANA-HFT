@@ -1529,6 +1529,34 @@ pub fn optimize_multi_hop_loan_amount(
     max_candidates: usize,
     costs: &ExternalCosts,
 ) -> ArbResult<MultiHopSizingReport> {
+    optimize_multi_hop_loan_amount_scored(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        costs,
+        |plan| (plan.net_profit_raw, plan.net_profit_raw),
+    )
+}
+
+/// Bounded multi-hop sizing with a deterministic primary objective and net-profit tie-breaker.
+/// The default API above remains max-net-profit compatible for existing callers.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_multi_hop_loan_amount_scored<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &ExternalCosts,
+    score: F,
+) -> ArbResult<MultiHopSizingReport>
+where
+    F: Fn(&MultiHopArbPlan) -> (i128, i128),
+{
     if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
         return Err(ArbError::Optimizer(format!(
             "invalid multi-hop sizing bounds [{}, {}]",
@@ -1544,7 +1572,7 @@ pub fn optimize_multi_hop_loan_amount(
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
         best_amount: Option<u64>,
-        best_net: Option<i128>,
+        best_score: Option<(bool, i128, i128)>,
         min_profitable_input: Option<u64>,
         max_safe_input: u64,
         evaluated: usize,
@@ -1554,7 +1582,7 @@ pub fn optimize_multi_hop_loan_amount(
     let mut state = SearchState {
         memo: HashMap::with_capacity(budget_total),
         best_amount: None,
-        best_net: None,
+        best_score: None,
         min_profitable_input: None,
         max_safe_input: 0,
         evaluated: 0,
@@ -1571,12 +1599,25 @@ pub fn optimize_multi_hop_loan_amount(
             Ok(plan) => {
                 st.evaluated += 1;
                 st.max_safe_input = st.max_safe_input.max(amount);
-                if plan.net_profit_raw > 0 {
+                let (expected_value, scored_net_profit) = score(&plan);
+                // The scorer's net value includes caller-modeled costs (for
+                // example, the candidate Jito tip). Require both the quoted
+                // plan and the fully scored candidate to remain profitable.
+                let is_profitable = plan.net_profit_raw > 0 && scored_net_profit > 0;
+                if is_profitable {
                     st.min_profitable_input =
                         Some(st.min_profitable_input.map_or(amount, |m| m.min(amount)));
                 }
-                if st.best_net.is_none_or(|b| plan.net_profit_raw > b) {
-                    st.best_net = Some(plan.net_profit_raw);
+                // Profitability is the first, non-overridable key. EV is the
+                // primary objective only among profitable candidates; when
+                // the whole range loses, retain the least-bad net result.
+                let candidate_score = if is_profitable {
+                    (true, expected_value, scored_net_profit)
+                } else {
+                    (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
+                };
+                if st.best_score.is_none_or(|best| candidate_score > best) {
+                    st.best_score = Some(candidate_score);
                     st.best_amount = Some(amount);
                 }
                 st.memo.insert(amount, Some(plan));
@@ -1596,14 +1637,14 @@ pub fn optimize_multi_hop_loan_amount(
         let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
         while state.budget > 0 && step >= 1 {
             let current = state.best_amount.expect("checked above");
-            let before = state.best_net;
+            let before = state.best_score;
             for cand in [
                 current.saturating_sub(step).max(bounds.min_loan_amount),
                 current.saturating_add(step).min(bounds.max_loan_amount),
             ] {
                 probe(cand, &mut state);
             }
-            if state.best_net == before {
+            if state.best_score == before {
                 step /= 2;
             }
         }
@@ -1663,8 +1704,42 @@ pub fn converge_multi_hop_tip_with_sizing(
     compute_tip: impl Fn(i128) -> ArbResult<u64>,
     max_passes: usize,
 ) -> ArbResult<MultiHopTipConvergence> {
+    converge_multi_hop_tip_with_sizing_scored(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        costs,
+        compute_tip,
+        max_passes,
+        |plan, _modeled_tip| (plan.net_profit_raw, plan.net_profit_raw),
+    )
+}
+
+/// Dynamic-tip convergence with a caller-supplied score. The current modeled
+/// tip is passed to the scorer so it can compare a candidate tip without
+/// double-subtracting the tip already included in the quote's net profit.
+#[allow(clippy::too_many_arguments)]
+pub fn converge_multi_hop_tip_with_sizing_scored<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &mut ExternalCosts,
+    compute_tip: impl Fn(i128) -> ArbResult<u64>,
+    max_passes: usize,
+    score: F,
+) -> ArbResult<MultiHopTipConvergence>
+where
+    F: Fn(&MultiHopArbPlan, u64) -> (i128, i128),
+{
     let size = |costs: &ExternalCosts| {
-        optimize_multi_hop_loan_amount(
+        let modeled_tip_lamports = costs.tip_lamports;
+        optimize_multi_hop_loan_amount_scored(
             route,
             flash_source,
             dex,
@@ -1672,6 +1747,7 @@ pub fn converge_multi_hop_tip_with_sizing(
             bounds,
             max_candidates,
             costs,
+            |plan| score(plan, modeled_tip_lamports),
         )
     };
     let mut sizing = size(costs)?;
@@ -2304,6 +2380,76 @@ mod tests {
         assert_eq!(sizing.plan.loan_amount, 200_000);
         assert!(sizing.min_profitable_input.is_some());
         assert_eq!(sizing.max_safe_input, 200_000);
+
+        // The lower bound is feasible but unprofitable after fixed network
+        // fees. Even a deliberately adversarial score must not let that loss
+        // outrank any profitable candidate.
+        let losing_probe =
+            evaluate_multi_hop_route(forward_route, &flash, &dex, &view, 10_000, &costs).unwrap();
+        assert!(losing_probe.net_profit_raw <= 0);
+
+        // Expected-value sizing may select a smaller principal when larger
+        // sizes have a materially lower landing probability. Profit remains
+        // the tie-breaker and is not replaced as the risk admission metric.
+        let ev_sizing = optimize_multi_hop_loan_amount_scored(
+            forward_route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 10_000,
+                max_loan_amount: 200_000,
+            },
+            16,
+            &costs,
+            |candidate| {
+                if candidate.net_profit_raw <= 0 {
+                    // This score intentionally rewards losing candidates. The
+                    // optimizer must still enforce positive net profit first.
+                    return (i128::MAX, candidate.net_profit_raw);
+                }
+                let probability = if candidate.loan_amount > 100_000 {
+                    (1, 100)
+                } else {
+                    (1, 1)
+                };
+                (
+                    crate::evaluation::expected_value(candidate.net_profit_raw, probability)
+                        .unwrap(),
+                    candidate.net_profit_raw,
+                )
+            },
+        )
+        .unwrap();
+        assert!(ev_sizing.plan.loan_amount <= 100_000);
+        assert!(ev_sizing.plan.net_profit_raw > 0);
+        assert!(ev_sizing.plan.net_profit_raw < sizing.plan.net_profit_raw);
+
+        // A high pre-tip profit is not enough: the candidate tip can still
+        // make the fully scored result negative. Even a maximal EV must not
+        // let that candidate outrank a smaller, post-tip-profitable size.
+        let post_tip_sizing = optimize_multi_hop_loan_amount_scored(
+            forward_route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 10_000,
+                max_loan_amount: 200_000,
+            },
+            16,
+            &costs,
+            |candidate| {
+                if candidate.loan_amount > 100_000 {
+                    (i128::MAX, -1)
+                } else {
+                    (0, candidate.net_profit_raw)
+                }
+            },
+        )
+        .unwrap();
+        assert!(post_tip_sizing.plan.loan_amount <= 100_000);
+        assert!(post_tip_sizing.plan.net_profit_raw > 0);
 
         let mut plans = vec![plan, sizing.plan];
         rank_multi_hop_plans(&mut plans);

@@ -139,14 +139,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Build bot and run Devnet simulation smoke
+      - name: Build bot and run one-cycle Devnet Shadow simulation
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
           DEVNET_WS_URL: wss://api.devnet.solana.com
           APP_MODE: shadow
+          CONFIG_PROFILE: shadow
           SIGNER_BACKEND: disabled
           ENABLE_LIVE_SUBMIT: "false"
+          JITO_BUNDLE_ENABLED: "false"
+          # Public wallet address used only to derive/read token accounts in simulation.
+          WALLET_PUBKEY: ${{ vars.DEVNET_WALLET_PUBKEY }}
         run: |
+          set -euo pipefail
+
+          # Fail closed if a protected environment variable is changed or missing.
+          [[ "$SOLANA_CLUSTER" == "devnet" ]]
+          [[ "$APP_MODE" == "shadow" && "$CONFIG_PROFILE" == "shadow" ]]
+          [[ "$SIGNER_BACKEND" == "disabled" ]]
+          [[ "$ENABLE_LIVE_SUBMIT" == "false" && "$JITO_BUNDLE_ENABLED" == "false" ]]
+          if [[ -z "${WALLET_PUBKEY//[[:space:]]/}" ]]; then
+            echo "::error::Set DEVNET_WALLET_PUBKEY in the protected devnet GitHub Environment (public address only; never a private key)."
+            exit 1
+          fi
+
           cargo build --locked -p bot --bin bot
-          cargo run --locked -p bot --bin bot -- --probe-rpc
+          cargo run --locked -p bot --bin bot -- --once

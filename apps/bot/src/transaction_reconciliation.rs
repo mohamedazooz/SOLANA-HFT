@@ -9,6 +9,11 @@ pub struct ReconciledTransaction {
     pub block_time_ms: u64,
     pub loan_token_delta_raw: i128,
     pub meta_fee_lamports: u64,
+    pub base_fee_lamports: Option<u64>,
+    pub priority_fee_lamports: Option<u64>,
+    pub compute_unit_limit: Option<u64>,
+    pub compute_units_consumed: Option<u64>,
+    pub cost_units: Option<u64>,
     pub tip_lamports: u64,
     pub ata_rent_delta_lamports: i128,
     pub realized_pnl_lamports: i64,
@@ -160,6 +165,40 @@ pub fn reconcile_finalized_transaction(
         "wallet postBalance",
     )?;
     let fee = parse_u64(meta.get("fee").ok_or("meta.fee missing")?, "meta.fee")?;
+    let transaction_config = message.get("transactionConfig");
+    // Transaction v1 reports the total priority fee in the message config;
+    // meta.fee is the charged base + priority total.
+    let priority_fee_lamports = transaction_config
+        .and_then(|config| config.get("priorityFee"))
+        .map(|value| {
+            if value.is_null() {
+                Ok(0)
+            } else {
+                parse_u64(value, "message.transactionConfig.priorityFee")
+            }
+        })
+        .transpose()?;
+    let base_fee_lamports = priority_fee_lamports
+        .map(|priority| {
+            fee.checked_sub(priority)
+                .ok_or_else(|| err("priority fee exceeds charged meta.fee"))
+        })
+        .transpose()?;
+    let compute_unit_limit = transaction_config
+        .and_then(|config| config.get("computeUnitLimit"))
+        .filter(|value| !value.is_null())
+        .map(|value| parse_u64(value, "message.transactionConfig.computeUnitLimit"))
+        .transpose()?;
+    let compute_units_consumed = meta
+        .get("computeUnitsConsumed")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_u64(value, "meta.computeUnitsConsumed"))
+        .transpose()?;
+    let cost_units = meta
+        .get("costUnits")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_u64(value, "meta.costUnits"))
+        .transpose()?;
     if !execution_succeeded {
         if pre_balances.len() != post_balances.len() {
             return Err("failed transaction balance arrays have different lengths".into());
@@ -195,6 +234,11 @@ pub fn reconcile_finalized_transaction(
             block_time_ms,
             loan_token_delta_raw: 0,
             meta_fee_lamports: fee,
+            base_fee_lamports,
+            priority_fee_lamports,
+            compute_unit_limit,
+            compute_units_consumed,
+            cost_units,
             tip_lamports: 0,
             ata_rent_delta_lamports: 0,
             realized_pnl_lamports: -fee_i64,
@@ -398,6 +442,11 @@ pub fn reconcile_finalized_transaction(
         block_time_ms,
         loan_token_delta_raw: token_delta,
         meta_fee_lamports: fee,
+        base_fee_lamports,
+        priority_fee_lamports,
+        compute_unit_limit,
+        compute_units_consumed,
+        cost_units,
         tip_lamports,
         ata_rent_delta_lamports: token_account_lamport_delta,
         realized_pnl_lamports: realized,
@@ -429,6 +478,49 @@ mod tests {
     }
 
     #[test]
+    fn parses_v1_base_priority_and_compute_metadata_when_present() {
+        let tx = json!({
+            "slot": 3,
+            "blockTime": 4,
+            "meta": {
+                "err": {"InstructionError": [0, "Custom"]},
+                "fee": 17_000,
+                "preBalances": [100_000],
+                "postBalances": [83_000],
+                "computeUnitsConsumed": 123_400,
+                "costUnits": 125_400
+            },
+            "transaction": {
+                "signatures": ["v1-fee-audit"],
+                "message": {
+                    "accountKeys": ["wallet"],
+                    "transactionConfig": {
+                        "priorityFee": 12_000,
+                        "computeUnitLimit": 450_000
+                    },
+                    "instructions": []
+                }
+            }
+        });
+        let result = reconcile_finalized_transaction(
+            &tx,
+            "v1-fee-audit",
+            "wallet",
+            "unused-ata",
+            "unused-mint",
+            (1, 1),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(result.meta_fee_lamports, 17_000);
+        assert_eq!(result.base_fee_lamports, Some(5_000));
+        assert_eq!(result.priority_fee_lamports, Some(12_000));
+        assert_eq!(result.compute_unit_limit, Some(450_000));
+        assert_eq!(result.compute_units_consumed, Some(123_400));
+        assert_eq!(result.cost_units, Some(125_400));
+    }
+
+    #[test]
     fn negative_token_pnl_rounds_away_from_zero() {
         let tx = json!({"slot":1,"blockTime":1,"meta":{"err":null,"fee":0,"preBalances":[100,0],"postBalances":[100,0],"preTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"2"}}],"postTokenBalances":[{"accountIndex":1,"mint":"m","owner":"w","programId":"p","uiTokenAmount":{"amount":"1"}}],"innerInstructions":[]},"transaction":{"signatures":["s"],"message":{"accountKeys":["w","a"],"instructions":[]}}});
         let result = reconcile_finalized_transaction(&tx, "s", "w", "a", "m", (3, 2), &[]).unwrap();
@@ -450,6 +542,10 @@ mod tests {
         assert_eq!(result.realized_pnl_lamports, -7000);
         assert!(!result.execution_succeeded);
         assert_eq!(result.tip_lamports, 0);
+        assert_eq!(result.base_fee_lamports, None);
+        assert_eq!(result.priority_fee_lamports, None);
+        assert_eq!(result.compute_unit_limit, None);
+        assert_eq!(result.compute_units_consumed, None);
     }
 
     #[test]

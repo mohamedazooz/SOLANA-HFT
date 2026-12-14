@@ -168,12 +168,15 @@ $$P(\text{land}) = \frac{\text{max\_stale} - \text{age}}{\text{max\_stale}} \tim
 | `crates/arb-state/src/reconcile.rs` | مصالحة الحالة مع finalized RPC (`Divergence` + `ReconciliationReport`) |
 | `crates/arb-strategy/src/risk.rs` | `RiskLedger` (خسارة يومية + معدل صفقات) + `RiskGate::admit_with_ledger` |
 | `apps/bot/src/main.rs` | توصيل `getRecentPrioritizationFees` / `getSignatureStatuses` / `getBundleStatuses` / finalized reconcile / `/metrics` |
-| `crates/arb-strategy/src/optimizer.rs` | مرحلة 2: بحث الحجم بالمرشحين + scored objective (EV ثم net profit) مع الحفاظ على واجهة max-net القديمة (`analytic_estimate` من docs/11 warm-start) |
+| `crates/arb-strategy/src/optimizer.rs` | مرحلة 2 للـ2-hop: بحث الحجم بالمرشحين + scored objective (EV ثم net profit) مع الحفاظ على واجهة max-net القديمة (`analytic_estimate` من docs/11 warm-start) |
+| `crates/arb-executor/src/loop_eval.rs` | تجهيز EV للـ2-hop: dynamic tip + fee-bucketed `LandingTracker` / cold prior + signed `expected_value`; الـtip المقدر لا يُخصم مرتين عند إعادة التسعير |
+| `crates/arb-strategy/src/graph.rs` | multi-hop scored sizing: `optimize_multi_hop_loan_amount_scored` و`converge_multi_hop_tip_with_sizing_scored` يختاران EV ثم net tie-breaker، مع إبقاء واجهات max-net القديمة للتوافق |
 | `crates/arb-strategy/src/single_bin.rs` | `Δ*` التحليلي للـ CPMM×Single-Bin (advisory) |
 | `crates/arb-protocol-interface/src/lib.rs` | `FlashLoanSource::flash_fee_fraction` (رسوم القرض الحية للمرحلة 1) |
 | `crates/arb-kamino-klend/src/lib.rs` | قراءة `flash_loan_fee_sf` الحية من الـ Reserve |
 | `crates/arb-config/src/lib.rs` | `StrategyConfig.jito_tip_profit_bps` + `landing_prior_bps` + Meteora bin-array bound validation |
-| `crates/arb-executor/src/engine.rs::run_once` | التوصيل: فلتر هامشي → scored optimizer (tip + measured/cold-prior EV) → exact reprice → risk gate (min_net_profit_raw يشمل الـ tip) |
+| `crates/arb-executor/src/engine.rs::run_once` | التوصيل للـ2-hop: فلتر هامشي → scored optimizer (tip + measured/cold-prior EV) → exact reprice → risk gate |
+| `crates/arb-executor/src/engine.rs::select_best_multi_hop_route` / `run_once_multi_hop` | اختيار المسار والـloan size بالـEV بعد priority fee والـdynamic tip؛ `net_profit_raw` يظل شرط الربحية والـRiskGate هو admission authority |
 
 ## 4. قواعد تنفيذ ملزمة
 

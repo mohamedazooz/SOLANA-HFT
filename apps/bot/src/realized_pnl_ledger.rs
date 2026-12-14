@@ -2,6 +2,7 @@
 //! Uses an append-only WAL (`*.wal.jsonl`) on hot-path writes with periodic
 //! atomic snapshot compaction so per-trade persistence stays O(1) (B6 / R1 / R2).
 
+use arb_types::FeeEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -21,6 +22,27 @@ pub struct PersistedDoubleEntryLine {
     pub oracle_price_num: u64,
     pub oracle_price_den: u64,
     pub slot: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransactionCostAudit {
+    pub expected_fee_entries: Vec<FeeEntry>,
+    pub expected_base_fee_lamports: Option<u64>,
+    pub expected_priority_fee_lamports: Option<u64>,
+    pub expected_tip_lamports: Option<u64>,
+    pub expected_compute_unit_limit: Option<u32>,
+    pub expected_compute_units_consumed: Option<u64>,
+    pub actual_base_fee_lamports: Option<u64>,
+    pub actual_priority_fee_lamports: Option<u64>,
+    pub actual_compute_unit_limit: Option<u64>,
+    pub actual_compute_units_consumed: Option<u64>,
+    pub actual_cost_units: Option<u64>,
+    pub actual_tip_lamports: u64,
+    pub actual_ata_rent_delta_lamports: i128,
+    pub base_fee_deviation_lamports: Option<i64>,
+    pub priority_fee_deviation_lamports: Option<i64>,
+    pub tip_deviation_lamports: Option<i64>,
+    pub compute_units_deviation: Option<i128>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,6 +66,8 @@ pub struct RealizedPnlRecord {
     pub deviation_lamports: i64,
     #[serde(default)]
     pub double_entry_lines: Vec<PersistedDoubleEntryLine>,
+    #[serde(default)]
+    pub cost_audit: Option<TransactionCostAudit>,
 }
 
 fn default_one() -> u64 {
@@ -321,6 +345,7 @@ mod tests {
                     slot: 1,
                 },
             ],
+            cost_audit: None,
         }
     }
 

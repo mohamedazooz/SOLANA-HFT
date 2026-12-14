@@ -4,6 +4,72 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Added - 2026-12-15 (confirmed transaction cost audit)
+- **Expected-cost snapshot:** persist the per-component FeeLedger, CU limit,
+  and simulation CU observation with the pre-dispatch journal entry; these
+  survive WAL replay/restart.
+- **Finalized actuals:** reconcile v1 transaction base/priority fee, CU limit,
+  consumed CU, costUnits, configured Jito transfers, and ATA-rent movement;
+  persist per-component deviations alongside realized PnL.
+- **Unknown stays unknown:** legacy/v0 records or RPC responses without a
+  measurement retain None; the audit does not infer a zero priority fee or
+  zero CU usage. simulateTransaction rejects missing unitsConsumed.
+- **Evidence:** bot 57 tests, config 38, strategy 99, executor 41 (one manual
+  benchmark ignored); targeted all-target Clippy passed with -D warnings.
+  This verifies the instrumentation, not repeated live fee reconciliation.
+- **Remaining:** protocol-specific actual pool/protocol/loan/Token-2022 fee
+  decoding, repeated confirmed-transaction samples, and Testnet Jito landing
+  probability remain open under T2.3.
+
+
+### Added — 2026-12-15 (isolated Testnet diagnostics)
+- **Cluster config:** added `Cluster::Testnet` with dedicated
+  `TESTNET_RPC_HTTP_URL` / `TESTNET_WS_URL` endpoints and separate
+  Testnet Jito Block Engine URL/fallback variables. Mainnet RPC, WS, signer,
+  and Jito environment values are ignored on Testnet.
+- **Read-only guard:** Testnet config is forced to ReadOnly with signer,
+  live-submit, Jito bundles, DBI credentials, and wallet key material
+  disabled; config validation rejects programmatic attempts to enable them.
+- **Jito probe:** added `--probe-jito`, restricted to Testnet, which calls
+  only `getTipAccounts` and exits before inventory/bootstrap. Testnet DEX
+  adapter construction fails closed until program deployments are verified.
+- **Tests:** Testnet isolation and policy tests pass (`arb-config` 38 tests;
+  `bot` 53 tests); targeted Clippy across bot/config/strategy/executor passes
+  with `-D warnings`.
+- **Connectivity:** live read-only probe confirmed Testnet `getEpochInfo`
+  health and Jito `getTipAccounts` returned 8 accounts. No bundle or
+  transaction was signed/submitted; this does not measure landing probability.
+
+### Fixed — 2026-12-15 (Devnet Shadow smoke runs the engine)
+- **Workflow:** replaced the RPC-only `--probe-rpc` command with a single
+  `--once` Shadow engine cycle in the protected `devnet` environment.
+- **Safety gates:** the job pins `SOLANA_CLUSTER=devnet`,
+  `APP_MODE=shadow` + `CONFIG_PROFILE=shadow`, disables the signer,
+  live submission, and Jito bundles, and fails closed if the public
+  `DEVNET_WALLET_PUBKEY` environment variable is missing.
+- **Evidence boundary:** this is a read-only Shadow simulation, not a
+  confirmed-transaction fee sample. T2.3 remains open for repeated
+  per-component predicted-vs-actual reconciliation and separate Jito
+  Testnet landing-probability observations.
+
+### Added — 2026-12-14 (multi-hop EV scoring and startup Jito verification)
+- **Multi-hop sizing:** added a scored sizing API that ranks candidates by
+  fee-bucketed expected value (EV), with net profit as the tie-breaker. The
+  tip-convergence wrapper passes the currently modeled tip into the scorer so
+  dynamic-tip repricing does not subtract the same tip twice. Existing max-net
+  APIs remain available for compatibility.
+- **Multi-hop route selection:** route probes now include resolved priority
+  fees and candidate dynamic Jito tips in the EV score. Positive net profit
+  and the existing RiskGate remain the admission criteria; EV is ranking only.
+- **Jito startup safety:** getTipAccounts allowlist verification now runs
+  before the first execution cycle when bundles are enabled; the existing
+  configurable periodic verification remains active.
+- **Regression coverage:** added scored 3-hop sizing tests for EV-aware loan
+  sizing, strict post-tip profitability, and single-subtraction of the modeled
+  tip during convergence. Local validation: `arb-strategy` lib 97 passed;
+  `arb-executor` lib 40 passed / 1 benchmark ignored; targeted Clippy passed
+  with `-D warnings`.
+
 ### Fixed — 2026-12-14 (multi-hop dynamic tip now re-sizes the loan, fail-closed)
 - **Engine (`run_once_multi_hop`):** the loan amount was previously sized with
   tip-free costs and only re-evaluated at the same amount after the Jito tip

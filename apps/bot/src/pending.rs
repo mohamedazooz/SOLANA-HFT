@@ -11,6 +11,7 @@ use arb_executor::metrics::Metrics;
 use arb_executor::ExecutionOutcome;
 use arb_provider::AccountFetcher;
 use arb_strategy::costs::{build_double_entry_journal, OracleQuote, WSOL_MINT};
+use arb_types::{FeeComponent, FeeEntry};
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 use std::collections::HashSet;
@@ -26,7 +27,9 @@ use crate::bot::Bot;
 pub(crate) fn jito_tip_accounts_match(remote: &[String], allowlist: &HashSet<String>) -> bool {
     !remote.is_empty() && remote.iter().all(|account| allowlist.contains(account))
 }
-use crate::realized_pnl_ledger::{PersistedDoubleEntryLine, RealizedPnlRecord};
+use crate::realized_pnl_ledger::{
+    PersistedDoubleEntryLine, RealizedPnlRecord, TransactionCostAudit,
+};
 use crate::rpc::fetch_jito_tip_accounts;
 use crate::transaction_reconciliation::reconcile_finalized_transaction;
 use crate::transports::derive_ata;
@@ -111,6 +114,19 @@ impl Bot {
                 report.oracle_quote.as_ref().map(|q| q.slot),
                 report.oracle_quote.as_ref().map(|q| q.timestamp_ms),
                 report.oracle_quote.as_ref().map(|q| q.source.as_str()),
+            )
+            .map_err(ArbError::Executor)?;
+        let expected_compute_units_consumed = match &report.outcome {
+            ExecutionOutcome::Submitted { units_consumed, .. }
+            | ExecutionOutcome::BundleSubmitted { units_consumed, .. }
+            | ExecutionOutcome::SimulatedOnly { units_consumed, .. } => Some(*units_consumed),
+        };
+        journal
+            .set_expected_cost_audit(
+                &key,
+                report.expected_fee_entries.clone(),
+                Some(report.measured_cu_limit),
+                expected_compute_units_consumed,
             )
             .map_err(ArbError::Executor)?;
         journal
@@ -339,6 +355,49 @@ impl Bot {
             .realized_pnl_lamports
             .saturating_sub(pending.expected_net_profit_lamports);
 
+        let expected_base_fee_lamports = sum_expected_fee_component(
+            &pending.expected_fee_entries,
+            FeeComponent::NetworkFeeLamports,
+        )?;
+        let expected_priority_fee_lamports = sum_expected_fee_component(
+            &pending.expected_fee_entries,
+            FeeComponent::PriorityFeeLamports,
+        )?;
+        let cost_audit = TransactionCostAudit {
+            expected_fee_entries: pending.expected_fee_entries.clone(),
+            expected_base_fee_lamports,
+            expected_priority_fee_lamports,
+            expected_tip_lamports: Some(pending.expected_tip_lamports),
+            expected_compute_unit_limit: pending.expected_compute_unit_limit,
+            expected_compute_units_consumed: pending.expected_compute_units_consumed,
+            actual_base_fee_lamports: reconciled.base_fee_lamports,
+            actual_priority_fee_lamports: reconciled.priority_fee_lamports,
+            actual_compute_unit_limit: reconciled.compute_unit_limit,
+            actual_compute_units_consumed: reconciled.compute_units_consumed,
+            actual_cost_units: reconciled.cost_units,
+            actual_tip_lamports: reconciled.tip_lamports,
+            actual_ata_rent_delta_lamports: reconciled.ata_rent_delta_lamports,
+            base_fee_deviation_lamports: signed_deviation(
+                reconciled.base_fee_lamports,
+                expected_base_fee_lamports,
+            ),
+            priority_fee_deviation_lamports: signed_deviation(
+                reconciled.priority_fee_lamports,
+                expected_priority_fee_lamports,
+            ),
+            tip_deviation_lamports: signed_deviation(
+                Some(reconciled.tip_lamports),
+                Some(pending.expected_tip_lamports),
+            ),
+            compute_units_deviation: signed_unit_deviation(
+                reconciled.compute_units_consumed,
+                pending.expected_compute_units_consumed,
+            ),
+        };
+        let base_fee_deviation_lamports = cost_audit.base_fee_deviation_lamports;
+        let priority_fee_deviation_lamports = cost_audit.priority_fee_deviation_lamports;
+        let tip_deviation_lamports = cost_audit.tip_deviation_lamports;
+        let compute_units_deviation = cost_audit.compute_units_deviation;
         let record = RealizedPnlRecord {
             signature: reconciled.signature.clone(),
             slot: reconciled.slot,
@@ -353,6 +412,7 @@ impl Bot {
             expected_net_profit_lamports: pending.expected_net_profit_lamports,
             deviation_lamports,
             double_entry_lines: double_entry,
+            cost_audit: Some(cost_audit),
         };
         let inserted = self.realized_pnl_ledger.insert(record.clone())?;
         if inserted {
@@ -390,7 +450,17 @@ impl Bot {
         info!(signature = %signature, slot = reconciled.slot,
             loan_token_delta_raw = %reconciled.loan_token_delta_raw,
             fee_lamports = reconciled.meta_fee_lamports,
+            base_fee_lamports = ?reconciled.base_fee_lamports,
+            priority_fee_lamports = ?reconciled.priority_fee_lamports,
+            compute_unit_limit = ?reconciled.compute_unit_limit,
+            compute_units_consumed = ?reconciled.compute_units_consumed,
+            cost_units = ?reconciled.cost_units,
             tip_lamports = reconciled.tip_lamports,
+            ata_rent_delta_lamports = reconciled.ata_rent_delta_lamports,
+            base_fee_deviation_lamports = ?base_fee_deviation_lamports,
+            priority_fee_deviation_lamports = ?priority_fee_deviation_lamports,
+            tip_deviation_lamports = ?tip_deviation_lamports,
+            compute_units_deviation = ?compute_units_deviation,
             realized_pnl_lamports = reconciled.realized_pnl_lamports,
             expected_net_profit_lamports = pending.expected_net_profit_lamports,
             deviation_lamports,
@@ -687,6 +757,35 @@ impl Bot {
     }
 }
 
+fn sum_expected_fee_component(
+    entries: &[FeeEntry],
+    component: FeeComponent,
+) -> Result<Option<u64>, String> {
+    let mut found = false;
+    let mut total = 0u128;
+    for entry in entries.iter().filter(|entry| entry.component == component) {
+        found = true;
+        total = total
+            .checked_add(entry.raw)
+            .ok_or_else(|| "expected fee-component sum overflow".to_string())?;
+    }
+    if !found {
+        return Ok(None);
+    }
+    u64::try_from(total)
+        .map(Some)
+        .map_err(|_| "expected fee-component sum exceeds u64".to_string())
+}
+
+fn signed_deviation(actual: Option<u64>, expected: Option<u64>) -> Option<i64> {
+    let delta = i128::from(actual?) - i128::from(expected?);
+    i64::try_from(delta).ok()
+}
+
+fn signed_unit_deviation(actual: Option<u64>, expected: Option<u64>) -> Option<i128> {
+    Some(i128::from(actual?) - i128::from(expected?))
+}
+
 fn strip_clock_slot_lag(report: &mut arb_state::reconcile::ReconciliationReport) {
     report.divergences.retain(|div| {
         !matches!(
@@ -703,7 +802,38 @@ mod tests {
         JournalOutcome, LifecycleStage, PendingRef, PendingSubmission,
     };
     use crate::transaction_reconciliation::reconcile_finalized_transaction;
+    use arb_types::{FeeComponent, FeeEntry};
     use serde_json::json;
+
+    #[test]
+    fn missing_expected_fee_component_remains_unknown_not_zero() {
+        let entries = vec![FeeEntry::new(
+            FeeComponent::DexFee,
+            17,
+            solana_pubkey::Pubkey::default(),
+        )];
+        assert_eq!(
+            super::sum_expected_fee_component(&entries, FeeComponent::NetworkFeeLamports).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::sum_expected_fee_component(&entries, FeeComponent::DexFee).unwrap(),
+            Some(17)
+        );
+    }
+
+    #[test]
+    fn explicitly_recorded_zero_fee_component_remains_zero() {
+        let entries = vec![FeeEntry::new(
+            FeeComponent::NetworkFeeLamports,
+            0,
+            solana_pubkey::Pubkey::default(),
+        )];
+        assert_eq!(
+            super::sum_expected_fee_component(&entries, FeeComponent::NetworkFeeLamports).unwrap(),
+            Some(0)
+        );
+    }
 
     #[test]
     fn historical_record_is_immutable_when_config_valuation_changes() {
@@ -739,6 +869,9 @@ mod tests {
             tip_accounts: vec![],
             tip_accounts_captured: true,
             expected_tip_lamports: 0,
+            expected_fee_entries: Vec::new(),
+            expected_compute_unit_limit: None,
+            expected_compute_units_consumed: None,
             reconciled: false,
             realized_pnl_lamports: None,
         };
@@ -784,6 +917,7 @@ mod tests {
             expected_net_profit_lamports: pending.expected_net_profit_lamports,
             deviation_lamports: rec.realized_pnl_lamports - pending.expected_net_profit_lamports,
             double_entry_lines: vec![],
+            cost_audit: None,
         };
         ledger.insert(record.clone()).unwrap();
 

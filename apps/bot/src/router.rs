@@ -3,7 +3,7 @@
 
 use arb_config::{Cluster, Config};
 use arb_damm_v2::DammV2Adapter;
-use arb_errors::ArbResult;
+use arb_errors::{ArbResult, ConfigError};
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
@@ -12,6 +12,14 @@ use std::sync::Arc;
 /// Build the production DEX registry once from `Config`, wiring all configured
 /// program IDs and adapter bounds (D12–D16, M1).
 pub(crate) fn build_dex_router_from_config(config: &Config) -> ArbResult<MultiDexRouter> {
+    if config.cluster == Cluster::Testnet {
+        return Err(ConfigError::InvalidValue {
+            field: "SOLANA_CLUSTER=testnet",
+            reason: "Testnet DEX deployments are not verified; only read-only RPC/Jito probes are supported".to_string(),
+        }
+        .into());
+    }
+
     let max_slot_skew = config.risk.max_slot_skew;
     let quote_bin_arrays_take = config.meteora.quote_bin_arrays_take;
     let max_bin_arrays_per_swap = config.risk.max_bin_arrays_per_swap;
@@ -171,5 +179,19 @@ mod dex_registry_tests {
             .adapters()
             .iter()
             .any(|adapter| adapter.program_id() == RaydiumCpmmAdapter::DEVNET_PROGRAM_ID));
+    }
+
+    #[test]
+    fn testnet_registry_rejects_unverified_dex_deployments() {
+        let cfg = Config {
+            cluster: Cluster::Testnet,
+            app_mode: arb_config::AppMode::ReadOnly,
+            ..Config::default()
+        };
+        let error = build_dex_router_from_config(&cfg)
+            .expect_err("Testnet DEX deployments must remain disabled");
+        assert!(error
+            .to_string()
+            .contains("Testnet DEX deployments are not verified"));
     }
 }
