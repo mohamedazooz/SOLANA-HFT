@@ -3,7 +3,7 @@
 //! durable-ledger recovery, and `Bot` assembly.
 
 use crate::submission_journal::SubmissionJournal;
-use arb_config::{Config, SignerBackend};
+use arb_config::{Cluster, Config, SignerBackend};
 use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
@@ -188,6 +188,39 @@ pub(crate) fn bootstrap(
         return Ok(None);
     }
 
+    let mut read_only_probe_ran = false;
+    if args.probe_rpc {
+        probe_rpc_endpoints(&rpc_pool(&config)?, probe_timeout_from_env());
+        read_only_probe_ran = true;
+    }
+    if args.probe_jito {
+        if config.cluster != Cluster::Testnet {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "--probe-jito",
+                reason: "Jito probe is restricted to SOLANA_CLUSTER=testnet; Mainnet and Devnet endpoints are never selected by this flag".into(),
+            }));
+        }
+        let dispatcher = JitoBundleDispatcher::new(config.jito.block_engine_url.clone())
+            .with_fallback_urls(config.jito.block_engine_fallback_urls.clone());
+        let tip_accounts = dispatcher.get_tip_accounts()?;
+        if tip_accounts.is_empty() {
+            return Err(ArbError::Executor(
+                "Jito Testnet getTipAccounts returned an empty account list".into(),
+            ));
+        }
+        info!(
+            cluster = ?config.cluster,
+            endpoint = %redacted_url(&config.jito.block_engine_url),
+            fallback_endpoints = config.jito.block_engine_fallback_urls.len(),
+            tip_accounts = tip_accounts.len(),
+            "read-only Jito Testnet Block Engine probe passed"
+        );
+        read_only_probe_ran = true;
+    }
+    if read_only_probe_ran {
+        return Ok(None);
+    }
+
     let inv_path = config
         .discovery
         .inventory_file
@@ -256,11 +289,6 @@ pub(crate) fn bootstrap(
         app_mode,
         enable_live_submit: config.enable_live_submit,
     };
-
-    if args.probe_rpc {
-        probe_rpc_endpoints(&rpc_pool(&config)?, probe_timeout_from_env());
-        return Ok(None);
-    }
 
     if strategy.loops.is_empty() {
         return Err(ArbError::Config(ConfigError::InvalidValue {

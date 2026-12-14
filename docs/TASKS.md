@@ -1,7 +1,7 @@
 # TASKS — Granular Task Tracker
 
 > **Status:** Phase 1 **complete & user-approved to proceed** (`"اكمل في تنفيذ كل المهام"`); build execution has started.
-> **Latest verified state (2026-12-06):** branch `main` synced to `origin/main` `@ f63c012`; merge conflicts in `apps/bot/src/bootstrap.rs` + `apps/bot/src/bot.rs` resolved by combining both sides; `cargo check -p bot` ✅; `cargo check --workspace --locked` ✅; `cargo test --workspace` ✅ **0 failures**; `cargo fmt --all -- --check` ✅; `cargo clippy --workspace --all-targets -- -D warnings` ✅.
+> **Latest verified state (2026-12-15, local only):** branch `fix/phase-zero-continuation-20261214`; `cargo fmt --all -- --check` ✅; `git diff --check` ✅; `arb-config` lib tests 38 passed; `bot` binary tests 53 passed; previous targeted `arb-strategy` lib tests 97 passed; `arb-executor` lib tests 40 passed / 1 benchmark ignored; targeted Clippy for bot/config/strategy/executor with `-D warnings` ✅. Solana Testnet RPC probe healthy; Jito Testnet `getTipAccounts` returned 8 accounts. Full workspace CI has not been rerun for this branch.
 > Rule (DoD): a task is `[x]` only when tests pass 100%, logs are sanitized, and relevant `.md` files are synced. IDs map to `docs/audit/DISCOVERY_AUDIT.md` and `docs/archive/` historical audits.
 
 ## Phase 0 — Security & Halt (gate: S1/S2/S4 closed)
@@ -26,10 +26,15 @@
 - [x] T1.7 Sync API_DOCS (error codes), ARCHITECTURE (settle), CHANGELOG. → **verified** (error-code catalog re-checked against `arb-errors` enums; ARCHITECTURE §3.3 gained implemented settlement semantics; CHANGELOG updated).
 
 ## Phase 2 — Fees & Valuation (gate: predicted≈actual; sourced valuation)
-- [ ] T2.1 Implement `EV(q)` formula in `hft-costs`.
-- [ ] T2.2 Tip from `getTipAccounts` (startup + periodic, configurable ~300s).
-- [ ] T2.3 Devnet test `C_predicted` vs `C_actual` ≈ 0 per component; `p_land` stability.
-- [ ] T2.4 Sync docs, CHANGELOG.
+- [x] T2.1 Apply `EV(q)` scoring to 2-hop and multi-hop route/size ranking; net-profit floor and RiskGate remain the admission authority. → **verified** (2-hop EV retained; multi-hop route probe + loan sizing use fee-bucketed EV; quoted and post-modeled-cost net must both be positive; `arb-strategy` lib: 97 passed, `arb-executor` lib: 40 passed / 1 benchmark ignored; targeted Clippy all-targets with `-D warnings` passed).
+- [x] T2.2 Tip from `getTipAccounts` (startup + periodic, configurable ~300s). → **implemented** (startup verification precedes the first execution cycle; periodic refresh remains in `poll_pending`).
+- [ ] T2.3 Devnet cost reconciliation + landing-probability stability.
+  - [x] Fix the protected Devnet smoke job: run one real Shadow engine cycle (`--once`), not the RPC-only `--probe-rpc`; assert Devnet + Shadow profile + signer disabled + live submit false + Jito bundles disabled; require the public `DEVNET_WALLET_PUBKEY` environment variable before bootstrapping.
+  - [x] Add isolated Testnet RPC/WS/Jito endpoint configuration and a read-only `--probe-jito` (`getTipAccounts`) command; Testnet forcibly disables signer/live submission/bundles and DEX registry use. Config isolation: 38 tests; bot: 57 tests. Live read-only connectivity probe: Testnet RPC healthy; Jito returned 8 tip accounts.
+  - [x] Persist the expected FeeLedger and simulated CU inputs with each submission; reconcile finalized v1 meta.fee against message.transactionConfig.priorityFee (derive base fee only when the v1 field exists), plus actual CU limit/consumption, costUnits, Jito tip transfers and ATA-rent deltas. Missing fee/CU fields remain unknown (None), never synthetic zero. Verified: bot 57 passed, arb-config 38 passed, arb-strategy 99 passed, arb-executor 41 passed / 1 benchmark ignored; Clippy all-targets for bot/config/strategy/executor/tx passed with -D warnings.
+  - [ ] Collect repeated live C_predicted vs C_actual samples by transaction and fee component. Pool/protocol/loan/Token-2022 fee attribution still needs protocol-specific instruction/account decoders; expected FeeLedger entries are not actual observations. ATA-rent refunds and new-account rent must be measured independently. A Shadow simulation alone is not an actual-fee sample.
+  - [ ] Measure Jito `p_land` by fee bucket on the published Jito Testnet endpoint; do not treat Testnet observations as Mainnet calibration. Devnet's published Jito endpoint is not available, so this leg is separate from the Devnet smoke.
+- [x] T2.4 Sync docs, CHANGELOG. Updated EV code map, startup Jito verification, Devnet Shadow smoke correction, isolated Testnet diagnostics, and confirmed-transaction cost-audit instrumentation with explicit evidence boundaries.
 
 ## Phase 3 — Path Unification (gate: one sim/rpc; ≤800-line files; path-match 100%)
 - [ ] T3.1 (P1) Collapse to one `simulate` (none outside tests).

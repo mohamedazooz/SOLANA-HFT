@@ -8,7 +8,7 @@
 
 use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
-use crate::loop_eval::PreparedLoop;
+use crate::loop_eval::{landing_ev_score_parts, PreparedLoop};
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
@@ -20,7 +20,8 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing, evaluate_multi_hop_route, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing_scored, evaluate_multi_hop_route, MultiHopRoute,
+    MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -32,7 +33,7 @@ use arb_tx::{
     TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE, MAX_COMPUTE_UNIT_LIMIT,
     MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
-use arb_types::{ClockContext, SnapshotView, SwapForY};
+use arb_types::{ClockContext, FeeEntry, SnapshotView, SwapForY};
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -103,6 +104,7 @@ pub struct CycleReport {
     pub sign_send_elapsed_ns: u64,
     pub expected_p_land_bps: u16,
     pub measured_cu_limit: u32,
+    pub expected_fee_entries: Vec<FeeEntry>,
     pub oracle_quote: Option<OracleQuote>,
     pub hop_count: usize,
 }
@@ -546,6 +548,7 @@ impl Engine {
                 sign_send_elapsed_ns,
                 expected_p_land_bps,
                 measured_cu_limit: budget.compute_unit_limit,
+                expected_fee_entries: plan.fee_ledger.entries().to_vec(),
                 oracle_quote,
                 hop_count: 2,
             }),
@@ -727,16 +730,16 @@ impl Engine {
         )))
     }
 
-    /// Pick the most profitable candidate route by evaluating each one at the
-    /// configured minimum loan size with zero-tip costs. Routes whose state is
-    /// not decodable or whose costs cannot be priced in the loan mint are
-    /// skipped; `Ok(None)` means no candidate is profitable at the probe size.
+    /// Pick the best candidate route by expected value at the configured
+    /// minimum loan size. Net profit remains the positive-profit prerequisite;
+    /// EV only ranks routes and never replaces the independent risk gate.
+    /// Routes whose state or fee inputs are unavailable are skipped.
     pub fn select_best_multi_hop_route(
         &self,
         routes: &[MultiHopRoute],
         clock: ClockContext,
     ) -> ArbResult<Option<MultiHopRoute>> {
-        let mut best: Option<(i128, &MultiHopRoute)> = None;
+        let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
         for route in routes {
             if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
                 continue;
@@ -745,10 +748,8 @@ impl Engine {
                 Ok(view) => view,
                 Err(_) => continue,
             };
-            // Use the same freshness-validated reserve oracle as the regular
-            // two-leg path. This permits non-WSOL flash-reserve starts without
-            // inventing a static conversion rate; unsupported/stale prices fail
-            // closed and simply remove that route from ranking.
+            // Use the same freshness-validated reserve oracle and priority-fee
+            // source as the execution path; missing non-WSOL valuation fails closed.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
                 .resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)
@@ -757,9 +758,19 @@ impl Engine {
             let Some(raw_per_lamport) = raw_per_lamport else {
                 continue;
             };
+            let mut unique_pools = Vec::with_capacity(route.hops.len());
+            for hop in &route.hops {
+                if !unique_pools.contains(&hop.pool) {
+                    unique_pools.push(hop.pool);
+                }
+            }
+            let priority_fee_lamports = match self.resolve_priority_fee_lamports(&unique_pools) {
+                Ok(fee) => fee,
+                Err(_) => continue,
+            };
             let costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
-                priority_fee_lamports: 0,
+                priority_fee_lamports,
                 tip_lamports: 0,
                 raw_per_lamport: Some(raw_per_lamport),
             };
@@ -775,16 +786,23 @@ impl Engine {
                 Ok(plan) => plan,
                 Err(_) => continue,
             };
-            if best
-                .as_ref()
-                .is_none_or(|(net, _)| plan.net_profit_raw > *net)
-            {
-                best = Some((plan.net_profit_raw, route));
+            let score = landing_ev_score_parts(
+                plan.gross_profit_raw,
+                plan.net_profit_raw,
+                &route.loan_mint,
+                priority_fee_lamports,
+                self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                Some(raw_per_lamport),
+                self.risk.max_tip_lamports,
+                self.strategy.landing_prior_bps,
+                self.landing_tracker.as_deref(),
+                0,
+            );
+            if score.1 > 0 && best.as_ref().is_none_or(|(current, _)| score > *current) {
+                best = Some((score, route));
             }
         }
-        Ok(best
-            .filter(|(net, _)| *net > 0)
-            .map(|(_, route)| route.clone()))
+        Ok(best.map(|(_, route)| route.clone()))
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
@@ -870,7 +888,10 @@ impl Engine {
             }
             Ok(tip)
         };
-        let convergence = converge_multi_hop_tip_with_sizing(
+        let landing_tracker = self.landing_tracker.as_deref();
+        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let prior_landing_bps = self.strategy.landing_prior_bps;
+        let convergence = converge_multi_hop_tip_with_sizing_scored(
             route,
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -880,6 +901,20 @@ impl Engine {
             &mut costs,
             compute_tip,
             3,
+            |candidate, modeled_tip_lamports| {
+                landing_ev_score_parts(
+                    candidate.gross_profit_raw,
+                    candidate.net_profit_raw,
+                    &candidate.route.loan_mint,
+                    priority_fee_lamports,
+                    tip_profit_bps,
+                    raw_per_lamport,
+                    tip_cap,
+                    prior_landing_bps,
+                    landing_tracker,
+                    modeled_tip_lamports,
+                )
+            },
         )?;
         let plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;
@@ -1021,6 +1056,7 @@ impl Engine {
             sign_send_elapsed_ns,
             expected_p_land_bps,
             measured_cu_limit: budget.compute_unit_limit,
+            expected_fee_entries: plan.fee_ledger.entries().to_vec(),
             oracle_quote,
             hop_count: plan.route.hops.len(),
         }))

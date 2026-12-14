@@ -38,6 +38,72 @@ pub struct LoopEvaluationOutcome {
     pub prepared: Option<PreparedLoop>,
 }
 
+/// Scores a plan under the fee-bucketed landing probability and dynamic tip
+/// policy. `modeled_tip_lamports` is the tip already included in net profit
+/// (zero during the first sizing pass); add it back before subtracting the
+/// candidate tip so convergence never charges the same tip twice.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn landing_ev_score_parts(
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+    loan_mint: &solana_pubkey::Pubkey,
+    priority_fee_lamports: u64,
+    tip_profit_bps: u16,
+    raw_per_lamport: Option<(u64, u64)>,
+    max_tip_lamports: u64,
+    prior_landing_bps: u16,
+    tracker: Option<&LandingTracker>,
+    modeled_tip_lamports: u64,
+) -> (i128, i128) {
+    let mut candidate_tip_lamports = match dynamic_tip_lamports(
+        gross_profit_raw,
+        tip_profit_bps,
+        raw_per_lamport,
+        max_tip_lamports,
+    ) {
+        Ok(tip) => tip,
+        Err(_) => return (i128::MIN, i128::MIN),
+    };
+    if candidate_tip_lamports > 0 {
+        if MIN_BUNDLE_TIP_LAMPORTS > max_tip_lamports {
+            candidate_tip_lamports = 0;
+        } else {
+            candidate_tip_lamports = candidate_tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
+        }
+    }
+
+    let modeled_tip_raw =
+        match convert_costs_conservative(modeled_tip_lamports, loan_mint, raw_per_lamport) {
+            Ok(value) => match i128::try_from(value) {
+                Ok(value) => value,
+                Err(_) => return (i128::MIN, i128::MIN),
+            },
+            Err(_) => return (i128::MIN, i128::MIN),
+        };
+    let candidate_tip_raw =
+        match convert_costs_conservative(candidate_tip_lamports, loan_mint, raw_per_lamport) {
+            Ok(value) => match i128::try_from(value) {
+                Ok(value) => value,
+                Err(_) => return (i128::MIN, i128::MIN),
+            },
+            Err(_) => return (i128::MIN, i128::MIN),
+        };
+    let Some(net_before_candidate_tip) = net_profit_raw.checked_add(modeled_tip_raw) else {
+        return (i128::MIN, i128::MIN);
+    };
+    let Some(scored_net_profit_raw) = net_before_candidate_tip.checked_sub(candidate_tip_raw)
+    else {
+        return (i128::MIN, i128::MIN);
+    };
+
+    let bid_lamports = priority_fee_lamports.saturating_add(candidate_tip_lamports);
+    let probability = tracker
+        .and_then(|source| source.probability(bid_lamports))
+        .unwrap_or((u128::from(prior_landing_bps), 10_000));
+    let ev = expected_value(scored_net_profit_raw, probability).unwrap_or(i128::MIN);
+    (ev, scored_net_profit_raw)
+}
+
 fn landing_ev_score(
     plan: &ArbPlan,
     priority_fee_lamports: u64,
@@ -47,40 +113,18 @@ fn landing_ev_score(
     prior_landing_bps: u16,
     tracker: Option<&LandingTracker>,
 ) -> (i128, i128) {
-    let tip_cap = max_tip_lamports;
-    let mut tip_lamports = match dynamic_tip_lamports(
+    landing_ev_score_parts(
         plan.gross_profit_raw,
+        plan.net_profit_raw,
+        &plan.loop_def.loan_mint,
+        priority_fee_lamports,
         tip_profit_bps,
         raw_per_lamport,
-        tip_cap,
-    ) {
-        Ok(tip) => tip,
-        Err(_) => return (i128::MIN, i128::MIN),
-    };
-    if tip_lamports > 0 {
-        if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-            tip_lamports = 0;
-        } else {
-            tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-        }
-    }
-    let tip_cost_raw =
-        match convert_costs_conservative(tip_lamports, &plan.loop_def.loan_mint, raw_per_lamport) {
-            Ok(value) => match i128::try_from(value) {
-                Ok(value) => value,
-                Err(_) => return (i128::MIN, i128::MIN),
-            },
-            Err(_) => return (i128::MIN, i128::MIN),
-        };
-    let Some(net_profit_raw) = plan.net_profit_raw.checked_sub(tip_cost_raw) else {
-        return (i128::MIN, i128::MIN);
-    };
-    let bid_lamports = priority_fee_lamports.saturating_add(tip_lamports);
-    let probability = tracker
-        .and_then(|source| source.probability(bid_lamports))
-        .unwrap_or((u128::from(prior_landing_bps), 10_000));
-    let ev = expected_value(net_profit_raw, probability).unwrap_or(i128::MIN);
-    (ev, net_profit_raw)
+        max_tip_lamports,
+        prior_landing_bps,
+        tracker,
+        0,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,5 +542,42 @@ impl Engine {
                 breakdown,
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod landing_ev_tests {
+    use super::landing_ev_score_parts;
+    use arb_strategy::costs::WSOL_MINT;
+
+    #[test]
+    fn landing_ev_score_does_not_double_charge_tip_during_convergence() {
+        let before_tip_is_modeled = landing_ev_score_parts(
+            4_000,
+            3_000,
+            &WSOL_MINT,
+            100,
+            2_500,
+            Some((1, 1)),
+            2_000,
+            5_000,
+            None,
+            0,
+        );
+        let same_plan_after_tip_is_modeled = landing_ev_score_parts(
+            4_000,
+            2_000,
+            &WSOL_MINT,
+            100,
+            2_500,
+            Some((1, 1)),
+            2_000,
+            5_000,
+            None,
+            1_000,
+        );
+
+        assert_eq!(before_tip_is_modeled, (1_000, 2_000));
+        assert_eq!(same_plan_after_tip_is_modeled, before_tip_is_modeled);
     }
 }

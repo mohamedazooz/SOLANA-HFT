@@ -19,6 +19,12 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "RPC_HTTP_FALLBACK_URLS",
     "DEVNET_RPC_HTTP_URL",
     "DEVNET_RPC_HTTP_FALLBACK_URLS",
+    "TESTNET_RPC_HTTP_URL",
+    "TESTNET_RPC_HTTP_FALLBACK_URLS",
+    "TESTNET_WS_URL",
+    "TESTNET_WS_FALLBACK_URLS",
+    "TESTNET_JITO_BLOCK_ENGINE_URL",
+    "TESTNET_JITO_BLOCK_ENGINE_FALLBACK_URLS",
     "SOLANA_DEVNET_RPC_URL",
     "SHYFT_DEVNET_RPC_URL",
     "SOLANA_RPC_PRIMARY",
@@ -36,6 +42,8 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "WS_FALLBACK_URLS",
     "DEVNET_WS_URL",
     "DEVNET_WS_FALLBACK_URLS",
+    "TESTNET_WS_URL",
+    "TESTNET_WS_FALLBACK_URLS",
     "SOLANA_WS_PRIMARY",
     "SOLANA_WS_RPC_FALLBACK_URLS",
     "SOLANA_WS_FALLBACK_1",
@@ -70,6 +78,8 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "WALLET_PUBKEY",
     "JITO_BLOCK_ENGINE_URL",
     "JITO_BLOCK_ENGINE_FALLBACK_URLS",
+    "TESTNET_JITO_BLOCK_ENGINE_URL",
+    "TESTNET_JITO_BLOCK_ENGINE_FALLBACK_URLS",
     "JITO_BUNDLE_ENABLED",
     "JITO_DBI_URL",
     "JITO_DBI_UUID",
@@ -185,6 +195,7 @@ const STRICT_NAMESPACES: &[&str] = &[
     "METRICS_",
     "KILL_SWITCH_",
     "SIGNER_",
+    "TESTNET_",
 ];
 
 pub(crate) fn check_strict_env_keys() -> ArbResult<()> {
@@ -308,6 +319,7 @@ pub(crate) fn apply_env_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.cluster = match v.as_str() {
             "mainnet-beta" => Cluster::MainnetBeta,
             "devnet" => Cluster::Devnet,
+            "testnet" => Cluster::Testnet,
             "localnet" => Cluster::Localnet,
             other => {
                 return Err(ConfigError::InvalidValue {
@@ -426,6 +438,24 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
         } else {
             ws_fallbacks.extend(devnet_ws_fallbacks);
         }
+    } else if cfg.cluster == Cluster::Testnet {
+        cfg.rpc_http_url = Some(
+            std::env::var("TESTNET_RPC_HTTP_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "https://api.testnet.solana.com".to_string()),
+        );
+        cfg.origins.insert("rpc_http_url", ConfigOrigin::Env);
+        rpc_fallbacks = env_string_list_csv("TESTNET_RPC_HTTP_FALLBACK_URLS").unwrap_or_default();
+
+        cfg.ws_url = Some(
+            std::env::var("TESTNET_WS_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "wss://api.testnet.solana.com".to_string()),
+        );
+        cfg.origins.insert("ws_url", ConfigOrigin::Env);
+        ws_fallbacks = env_string_list_csv("TESTNET_WS_FALLBACK_URLS").unwrap_or_default();
     } else {
         for key in [
             "RPC_HTTP_URL",
@@ -584,6 +614,45 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
 }
 
 fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
+    if cfg.cluster == Cluster::Testnet {
+        // Testnet is a read-only RPC/Jito diagnostics target until its DEX
+        // deployments and transaction path are independently verified.
+        // Ignore generic signer/Jito variables so a Mainnet .env cannot leak
+        // signing or Block Engine configuration into this environment.
+        cfg.app_mode = AppMode::ReadOnly;
+        cfg.enable_live_submit = false;
+        cfg.signer_backend = SignerBackend::Disabled;
+        cfg.signer_keypair_env = None;
+        cfg.signer_allowed_programs.clear();
+        cfg.keypair_path = None;
+        cfg.wallet_pubkey = None;
+
+        cfg.jito.block_engine_url = std::env::var("TESTNET_JITO_BLOCK_ENGINE_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "https://testnet.block-engine.jito.wtf/api/v1/bundles".to_string());
+        cfg.jito.block_engine_fallback_urls =
+            env_string_list_csv("TESTNET_JITO_BLOCK_ENGINE_FALLBACK_URLS").unwrap_or_else(|| {
+                vec![
+                    "https://dallas.testnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+                    "https://ny.testnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+                ]
+            });
+        cfg.jito.bundle_enabled = false;
+        cfg.jito.dbi_url = None;
+        cfg.jito.dbi_auth_uuid = None;
+        cfg.jito.tip_accounts.clear();
+        cfg.jito.tip_accounts_refresh_secs = 0;
+        cfg.origins.insert("app_mode", ConfigOrigin::Env);
+        cfg.origins.insert("enable_live_submit", ConfigOrigin::Env);
+        cfg.origins.insert("signer_backend", ConfigOrigin::Env);
+        cfg.origins
+            .insert("jito.block_engine_url", ConfigOrigin::Env);
+        cfg.origins
+            .insert("jito.block_engine_fallback_urls", ConfigOrigin::Env);
+        return Ok(());
+    }
+
     if let Ok(v) = std::env::var("SIGNER_BACKEND") {
         cfg.signer_backend = match v.as_str() {
             "disabled" => SignerBackend::Disabled,

@@ -6,6 +6,7 @@
 //! post-settlement deviation analysis (A5), and prevents duplicate (signature,
 //! blockhash) dispatch (Phase 5 §10.1 / B5).
 
+use arb_types::FeeEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -103,6 +104,12 @@ pub struct PendingSubmission {
     #[serde(default)]
     pub expected_tip_lamports: u64,
     #[serde(default)]
+    pub expected_fee_entries: Vec<FeeEntry>,
+    #[serde(default)]
+    pub expected_compute_unit_limit: Option<u32>,
+    #[serde(default)]
+    pub expected_compute_units_consumed: Option<u64>,
+    #[serde(default)]
     pub reconciled: bool,
     #[serde(default)]
     pub realized_pnl_lamports: Option<i64>,
@@ -165,6 +172,12 @@ enum WalEvent {
         oracle_slot: Option<u64>,
         oracle_timestamp_ms: Option<u64>,
         oracle_source: Option<String>,
+    },
+    SetExpectedCosts {
+        key: String,
+        fee_entries: Vec<FeeEntry>,
+        compute_unit_limit: Option<u32>,
+        compute_units_consumed: Option<u64>,
     },
     SetSignature {
         key: String,
@@ -457,6 +470,42 @@ impl SubmissionJournal {
                 item.oracle_source = oracle_source;
                 Ok(true)
             }
+            WalEvent::SetExpectedCosts {
+                key,
+                fee_entries,
+                compute_unit_limit,
+                compute_units_consumed,
+            } => {
+                let Some(item) = state
+                    .pending
+                    .iter_mut()
+                    .find(|item| item.reference.key() == key)
+                else {
+                    return Ok(false);
+                };
+                if !item.expected_fee_entries.is_empty() && item.expected_fee_entries != fee_entries
+                {
+                    return Err("expected fee ledger conflicts with pre-dispatch audit".into());
+                }
+                if item.expected_compute_unit_limit.is_some()
+                    && item.expected_compute_unit_limit != compute_unit_limit
+                {
+                    return Err(
+                        "expected compute-unit limit conflicts with pre-dispatch audit".into(),
+                    );
+                }
+                if item.expected_compute_units_consumed.is_some()
+                    && item.expected_compute_units_consumed != compute_units_consumed
+                {
+                    return Err(
+                        "expected simulated CU usage conflicts with pre-dispatch audit".into(),
+                    );
+                }
+                item.expected_fee_entries = fee_entries;
+                item.expected_compute_unit_limit = compute_unit_limit;
+                item.expected_compute_units_consumed = compute_units_consumed;
+                Ok(true)
+            }
             WalEvent::SetSignature { key, signature } => {
                 if signature.trim().is_empty() {
                     return Err("empty transaction signature".into());
@@ -612,6 +661,21 @@ impl SubmissionJournal {
         })
     }
 
+    pub fn set_expected_cost_audit(
+        &mut self,
+        key: &str,
+        fee_entries: Vec<FeeEntry>,
+        compute_unit_limit: Option<u32>,
+        compute_units_consumed: Option<u64>,
+    ) -> Result<bool, String> {
+        self.record_wal(WalEvent::SetExpectedCosts {
+            key: key.to_owned(),
+            fee_entries,
+            compute_unit_limit,
+            compute_units_consumed,
+        })
+    }
+
     pub fn set_transaction_signature(
         &mut self,
         key: &str,
@@ -747,6 +811,9 @@ mod tests {
             tip_accounts: vec!["tip".into()],
             tip_accounts_captured: true,
             expected_tip_lamports: 2,
+            expected_fee_entries: Vec::new(),
+            expected_compute_unit_limit: None,
+            expected_compute_units_consumed: None,
             reconciled: false,
             realized_pnl_lamports: None,
         }
@@ -755,6 +822,11 @@ mod tests {
     #[test]
     fn pending_submission_survives_restart() {
         let path = path();
+        let expected_fees = vec![FeeEntry::new(
+            arb_types::FeeComponent::NetworkFeeLamports,
+            5_000,
+            solana_pubkey::Pubkey::default(),
+        )];
         {
             let mut journal = SubmissionJournal::open(&path).unwrap();
             assert!(journal.insert(item()).unwrap());
@@ -762,11 +834,22 @@ mod tests {
             assert!(journal
                 .set_lifecycle_stage("sig:sig-1", LifecycleStage::Inflight)
                 .unwrap());
+            assert!(journal
+                .set_expected_cost_audit(
+                    "sig:sig-1",
+                    expected_fees.clone(),
+                    Some(400_000),
+                    Some(123_456),
+                )
+                .unwrap());
         }
         let mut journal = SubmissionJournal::open(&path).unwrap();
         let restored = journal.pending();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].lifecycle_stage, LifecycleStage::Inflight);
+        assert_eq!(restored[0].expected_fee_entries, expected_fees);
+        assert_eq!(restored[0].expected_compute_unit_limit, Some(400_000));
+        assert_eq!(restored[0].expected_compute_units_consumed, Some(123_456));
         journal.compact().unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(wal_of(&path));

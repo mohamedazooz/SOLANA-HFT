@@ -1,5 +1,5 @@
 use crate::{
-    AppMode, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
+    AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
     CANARY_MAX_NOTIONAL_RAW, CANARY_MAX_TRADES_PER_MINUTE,
 };
 use arb_errors::ArbResult;
@@ -28,6 +28,18 @@ pub(crate) fn validate_config_with_live_authorization(
     cfg: &Config,
     live_authorized: bool,
 ) -> ArbResult<()> {
+    if cfg.cluster == Cluster::Testnet
+        && (cfg.app_mode != AppMode::ReadOnly
+            || cfg.enable_live_submit
+            || cfg.signer_backend != SignerBackend::Disabled
+            || cfg.jito.bundle_enabled)
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "SOLANA_CLUSTER=testnet",
+            reason: "Testnet is restricted to read-only RPC/Jito diagnostics; require APP_MODE=read-only, ENABLE_LIVE_SUBMIT=false, SIGNER_BACKEND=disabled, and JITO_BUNDLE_ENABLED=false".to_string(),
+        }
+        .into());
+    }
     validate_live_execution_gate(cfg, live_authorized)?;
     validate_canary_exposure_limits(cfg)?;
     for (field, url) in cfg

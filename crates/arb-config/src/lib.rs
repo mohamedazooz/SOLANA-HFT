@@ -153,6 +153,7 @@ pub mod pins {
 pub enum Cluster {
     MainnetBeta,
     Devnet,
+    Testnet,
     Localnet,
 }
 
@@ -2088,6 +2089,133 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn testnet_cluster_is_read_only_and_ignores_mainnet_endpoint_and_signer_env() {
+        let _env_guard = env_test_lock();
+        let keys = [
+            "APP_MODE",
+            "CONFIG_PROFILE",
+            "ENABLE_LIVE_SUBMIT",
+            "I_UNDERSTAND_LIVE_TRADING",
+            "SIGNER_BACKEND",
+            "KEYPAIR_PATH",
+            "WALLET_PUBKEY",
+            "SOLANA_CLUSTER",
+            "RPC_HTTP_URL",
+            "RPC_HTTP_FALLBACK_URLS",
+            "WS_URL",
+            "WS_FALLBACK_URLS",
+            "JITO_BLOCK_ENGINE_URL",
+            "JITO_BLOCK_ENGINE_FALLBACK_URLS",
+            "JITO_BUNDLE_ENABLED",
+            "JITO_DBI_URL",
+            "JITO_DBI_UUID",
+            "TESTNET_RPC_HTTP_URL",
+            "TESTNET_RPC_HTTP_FALLBACK_URLS",
+            "TESTNET_WS_URL",
+            "TESTNET_WS_FALLBACK_URLS",
+            "TESTNET_JITO_BLOCK_ENGINE_URL",
+            "TESTNET_JITO_BLOCK_ENGINE_FALLBACK_URLS",
+        ];
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        unsafe {
+            for key in &keys {
+                std::env::remove_var(key);
+            }
+            // Deliberately emulate a Mainnet .env: Testnet must ignore these
+            // signing, submission, RPC, WebSocket, and Jito values.
+            std::env::set_var("APP_MODE", "production");
+            std::env::set_var("CONFIG_PROFILE", "live");
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
+            std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
+            std::env::set_var("SIGNER_BACKEND", "env");
+            std::env::set_var("KEYPAIR_PATH", "mainnet-keypair.json");
+            std::env::set_var("WALLET_PUBKEY", "not-a-testnet-wallet");
+            std::env::set_var("SOLANA_CLUSTER", "testnet");
+            std::env::set_var("RPC_HTTP_URL", "https://mainnet.example.invalid");
+            std::env::set_var(
+                "RPC_HTTP_FALLBACK_URLS",
+                "https://mainnet-fallback.example.invalid",
+            );
+            std::env::set_var("WS_URL", "wss://mainnet.example.invalid");
+            std::env::set_var("WS_FALLBACK_URLS", "wss://mainnet-fallback.example.invalid");
+            std::env::set_var(
+                "JITO_BLOCK_ENGINE_URL",
+                "https://mainnet.block-engine.jito.wtf/api/v1/bundles",
+            );
+            std::env::set_var("JITO_BUNDLE_ENABLED", "true");
+            std::env::set_var("JITO_DBI_URL", "https://mainnet-dbi.example.invalid");
+            std::env::set_var("JITO_DBI_UUID", "mainnet-dbi-secret");
+        }
+
+        let result = Config::default().with_env_overrides();
+        unsafe {
+            for (key, value) in previous {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        let cfg = result.expect("Testnet must remain read-only despite Mainnet .env values");
+        assert_eq!(cfg.cluster, Cluster::Testnet);
+        assert_eq!(cfg.app_mode, AppMode::ReadOnly);
+        assert!(!cfg.enable_live_submit);
+        assert_eq!(cfg.signer_backend, SignerBackend::Disabled);
+        assert!(cfg.keypair_path.is_none());
+        assert!(cfg.wallet_pubkey.is_none());
+        assert_eq!(
+            cfg.rpc_http_url.as_deref(),
+            Some("https://api.testnet.solana.com")
+        );
+        assert!(cfg.rpc_http_fallback_urls.is_empty());
+        assert_eq!(cfg.ws_url.as_deref(), Some("wss://api.testnet.solana.com"));
+        assert!(cfg.ws_fallback_urls.is_empty());
+        assert_eq!(
+            cfg.jito.block_engine_url,
+            "https://testnet.block-engine.jito.wtf/api/v1/bundles"
+        );
+        assert_eq!(
+            cfg.jito.block_engine_fallback_urls,
+            vec![
+                "https://dallas.testnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+                "https://ny.testnet.block-engine.jito.wtf/api/v1/bundles".to_string(),
+            ]
+        );
+        assert!(!cfg.jito.bundle_enabled);
+        assert!(cfg.jito.dbi_url.is_none());
+        assert!(cfg.jito.dbi_auth_uuid.is_none());
+        assert!(cfg.jito.tip_accounts.is_empty());
+    }
+
+    #[test]
+    fn testnet_validation_rejects_live_signer_and_bundle_config_even_programmatically() {
+        let mut cfg = Config {
+            cluster: Cluster::Testnet,
+            app_mode: AppMode::ReadOnly,
+            ..Config::default()
+        };
+
+        cfg.enable_live_submit = true;
+        let error = cfg.validate().expect_err("Testnet cannot live-submit");
+        assert!(error.to_string().contains("read-only RPC/Jito diagnostics"));
+
+        cfg.enable_live_submit = false;
+        cfg.signer_backend = SignerBackend::EnvKeypair;
+        let error = cfg.validate().expect_err("Testnet cannot use a signer");
+        assert!(error.to_string().contains("read-only RPC/Jito diagnostics"));
+
+        cfg.signer_backend = SignerBackend::Disabled;
+        cfg.jito.bundle_enabled = true;
+        let error = cfg
+            .validate()
+            .expect_err("Testnet cannot submit Jito bundles");
+        assert!(error.to_string().contains("read-only RPC/Jito diagnostics"));
     }
 
     #[test]

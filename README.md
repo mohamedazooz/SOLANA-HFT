@@ -8,10 +8,11 @@ sizing, transaction composition, ingestion/state, and bot operations.
 **Scope:** Borrow token A -> DEX pool 1 swaps A->B -> DEX pool 2 swaps B->A -> repay A, all in one Solana Transaction v1 (up to 4,096 bytes), subject to the exact current protocol instruction rules.
 
 This repository is not certified production-ready trading software and makes
-no profitability guarantee. `Config::default` is Production with
-`enable_live_submit=true`. A configured signer in that mode submits.
-`SignerBackend::Disabled` builds no submitter, and Shadow or ReadOnly stays
-simulation-only even when the submit flag is true.
+no profitability guarantee. `Config::default` is fail-closed:
+`AppMode::Shadow`, `enable_live_submit=false`, and
+`SignerBackend::Disabled`. Selecting `MainnetBeta` only selects the cluster;
+it does not authorize transaction submission. Live submission requires all
+explicit authorization gates described below.
 
 ## Documentation (start here)
 
