@@ -50,8 +50,8 @@ New regression tests prove:
 Latest local validation on Windows:
 
 ```powershell
-cargo +stable test --locked --offline -p arb-strategy -p arb-state -p arb-ingestion -p bot --all-targets --features bot/windows-openssl-vendored
-cargo +stable clippy --locked --offline -p arb-strategy -p arb-state -p arb-ingestion -p bot --all-targets --features bot/windows-openssl-vendored -- -D warnings
+cargo +stable test --locked --offline -p arb-strategy -p arb-state -p arb-ingestion -p bot --all-targets
+cargo +stable clippy --locked --offline -p arb-strategy -p arb-state -p arb-ingestion -p bot --all-targets -- -D warnings
 cargo +stable fmt --all -- --check
 git diff --check
 ```

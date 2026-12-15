@@ -412,7 +412,8 @@ const WSOL_MINT: Pubkey = Pubkey::from_str_const("So1111111111111111111111111111
 /// `market_price_sf` is a scaled fraction in one quote currency on both
 /// reserves, so the scale cancels. `10^loan_decimals / 10^9` converts SOL
 /// units into raw token units per lamport. WSOL is the identity `(1, 1)`.
-/// A zero price or a timestamp older than `max_age_secs` is rejected.
+/// A zero price, missing timestamp, zero protocol age bound, or timestamp
+/// outside the stricter local/protocol freshness limit is rejected.
 pub fn raw_units_per_lamport(
     wsol: &Reserve,
     loan: &Reserve,
@@ -455,20 +456,76 @@ fn market_price_ratio(sol_px: u128, token_px: u128, loan_decimals: u64) -> ArbRe
     fit_ratio(num, den)
 }
 
-fn fresh_price(reserve: &Reserve, now_unix: i64, max_age_secs: u64) -> ArbResult<()> {
-    let updated = i64::try_from(reserve.liquidity.market_price_last_updated_ts).unwrap_or(0);
-    if updated <= 0 {
+/// Match Kamino's saved-price age semantics, with an optional stricter local cap.
+///
+/// Kamino evaluates Clock.unix_timestamp.saturating_sub(market_price_last_updated_ts)
+/// against the reserve's own max_age_price_seconds. A future oracle timestamp
+/// therefore has age zero, not a negative age. A local cap of zero means
+/// "use the protocol limit"; otherwise the stricter of the two limits applies.
+pub fn reserve_market_price_is_fresh(
+    price: u128,
+    updated_at: u64,
+    now_unix: i64,
+    protocol_max_age_secs: u64,
+    local_max_age_secs: u64,
+) -> bool {
+    if price == 0 || updated_at == 0 || now_unix < 0 || protocol_max_age_secs == 0 {
+        return false;
+    }
+    let Ok(now) = u64::try_from(now_unix) else {
+        return false;
+    };
+    let effective_max_age_secs = if local_max_age_secs == 0 {
+        protocol_max_age_secs
+    } else {
+        protocol_max_age_secs.min(local_max_age_secs)
+    };
+    now.saturating_sub(updated_at) < effective_max_age_secs
+}
+
+fn fresh_price(reserve: &Reserve, now_unix: i64, local_max_age_secs: u64) -> ArbResult<()> {
+    let price = reserve.market_price();
+    let updated_at = reserve.liquidity.market_price_last_updated_ts;
+    let protocol_max_age_secs = reserve.config.token_info.max_age_price_seconds;
+    if price == 0 {
+        return Err(ArbError::Protocol(
+            "kamino reserve market price is zero".into(),
+        ));
+    }
+    if updated_at == 0 {
         return Err(ArbError::Protocol(
             "kamino reserve market price has no timestamp".into(),
         ));
     }
-    if max_age_secs > 0 {
-        let age = now_unix.saturating_sub(updated);
-        if age < 0 || u64::try_from(age).unwrap_or(u64::MAX) > max_age_secs {
-            return Err(ArbError::Protocol(format!(
-                "kamino reserve market price is {age}s old"
-            )));
-        }
+    if now_unix < 0 {
+        return Err(ArbError::Protocol(
+            "kamino snapshot unix timestamp is negative".into(),
+        ));
+    }
+    if protocol_max_age_secs == 0 {
+        return Err(ArbError::Protocol(
+            "kamino reserve max_age_price_seconds is zero".into(),
+        ));
+    }
+
+    let effective_max_age_secs = if local_max_age_secs == 0 {
+        protocol_max_age_secs
+    } else {
+        protocol_max_age_secs.min(local_max_age_secs)
+    };
+    if !reserve_market_price_is_fresh(
+        price,
+        updated_at,
+        now_unix,
+        protocol_max_age_secs,
+        local_max_age_secs,
+    ) {
+        let now = u64::try_from(now_unix).unwrap_or(0);
+        let age_secs = now.saturating_sub(updated_at);
+        return Err(ArbError::Protocol(format!(
+            "kamino reserve market price age {age_secs}s exceeds effective limit {effective_max_age_secs}s (protocol={}s, local_cap={}s)",
+            protocol_max_age_secs, local_max_age_secs
+        )));
     }
     Ok(())
 }
@@ -639,7 +696,71 @@ impl DexAdapter for KaminoKlendAdapter {
 
 #[cfg(test)]
 mod ratio_tests {
-    use super::{compare_positive_fractions, fit_ratio, market_price_ratio};
+    use super::{
+        compare_positive_fractions, fit_ratio, market_price_ratio, reserve_market_price_is_fresh,
+    };
+
+    #[test]
+    fn reserve_price_freshness_matches_kamino_saturating_age_and_protocol_cap() {
+        let now = 1_700_000_100i64;
+
+        assert!(reserve_market_price_is_fresh(
+            1_000,
+            (now - 29) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(!reserve_market_price_is_fresh(
+            1_000,
+            (now - 30) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(!reserve_market_price_is_fresh(
+            1_000,
+            (now - 10) as u64,
+            now,
+            10,
+            30
+        ));
+        assert!(reserve_market_price_is_fresh(
+            1_000,
+            (now + 1) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(reserve_market_price_is_fresh(
+            1_000,
+            (now - 59) as u64,
+            now,
+            60,
+            0
+        ));
+        assert!(!reserve_market_price_is_fresh(
+            1_000,
+            (now - 60) as u64,
+            now,
+            60,
+            0
+        ));
+        assert!(!reserve_market_price_is_fresh(
+            0,
+            (now - 1) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(!reserve_market_price_is_fresh(1_000, 0, now, 60, 30));
+        assert!(!reserve_market_price_is_fresh(
+            1_000, now as u64, -1, 60, 30
+        ));
+        assert!(!reserve_market_price_is_fresh(
+            1_000, now as u64, now, 0, 30
+        ));
+    }
 
     #[test]
     fn fit_ratio_preserves_small_exact_fractions() {

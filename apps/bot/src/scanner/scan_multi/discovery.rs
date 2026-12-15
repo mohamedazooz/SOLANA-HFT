@@ -619,6 +619,44 @@ pub(super) fn take_dirty_budget(
     selected
 }
 
+/// When WebSocket is unavailable, only fresh exact quotes are safe to process.
+/// Already-quoted routes remain dirty until live account monitoring recovers;
+/// this prevents outage handling from masquerading as fresh route updates.
+pub(super) fn take_pending_exact_quote_budget(
+    dirty_routes: &mut HashSet<usize>,
+    evaluations: &[Value],
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
+    if budget == 0 || dirty_routes.is_empty() {
+        return Vec::new();
+    }
+    let mut eligible = dirty_routes
+        .iter()
+        .copied()
+        .filter(|route| {
+            evaluations
+                .get(*route)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote")
+        })
+        .collect::<Vec<_>>();
+    eligible.sort_unstable();
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+    let split = eligible.partition_point(|route| *route < *next_route_cursor);
+    eligible.rotate_left(split);
+    let selected = eligible.into_iter().take(budget).collect::<Vec<_>>();
+    for route in &selected {
+        dirty_routes.remove(route);
+    }
+    if let Some(last_selected) = selected.last() {
+        *next_route_cursor = last_selected.saturating_add(1);
+    }
+    selected
+}
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
     dirty_routes: &mut HashSet<usize>,

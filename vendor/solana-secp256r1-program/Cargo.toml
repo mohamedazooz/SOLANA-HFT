@@ -1,0 +1,26 @@
+[package]
+name = "solana-secp256r1-program"
+version = "2.2.4"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "secp256r1 precompile host verification using p256 instead of OpenSSL"
+repository = "https://github.com/anza-xyz/solana-sdk"
+
+# Host builds of upstream 2.2.4 link OpenSSL. This patch keeps the precompile
+# instruction layout and verify() entry point, and performs P-256 ECDSA with
+# the pure-Rust p256 crate. See README.md.
+
+[dependencies]
+bytemuck = { version = "1.21", features = ["derive"] }
+solana-feature-set = "2.2.1"
+solana-precompile-error = "2.2.1"
+solana-sdk-ids = "2.2.1"
+p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "solana")))'.dependencies]
+solana-instruction = { version = "2.3.0", default-features = false, features = ["std"] }
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ['cfg(target_os, values("solana"))']

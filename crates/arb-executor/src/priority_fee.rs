@@ -127,6 +127,32 @@ mod tests {
     }
 
     #[test]
+    fn maximum_configured_fee_bounds_every_measured_cu_reprice() {
+        let max_compute_unit_price = 500_000u64;
+        let max_priority_fee_lamports = 100_000u64;
+        let preselection_bound = priority_fee_total_lamports(
+            max_compute_unit_price,
+            arb_tx::MAX_COMPUTE_UNIT_LIMIT,
+            max_priority_fee_lamports,
+        );
+
+        for measured_limit in [1, 127_260, 500_000, 900_000, arb_tx::MAX_COMPUTE_UNIT_LIMIT] {
+            let configured_cap = priority_fee_total_lamports(
+                max_compute_unit_price,
+                measured_limit,
+                max_priority_fee_lamports,
+            );
+            let empty_sample_fallback = configured_cap;
+            let sampled_fee =
+                estimate_priority_fee(&[u64::MAX], 7_500, measured_limit, configured_cap).unwrap();
+
+            assert!(empty_sample_fallback <= preselection_bound);
+            assert!(sampled_fee <= preselection_bound);
+        }
+        assert_eq!(preselection_bound, max_priority_fee_lamports);
+    }
+
+    #[test]
     fn a_zero_rpc_sample_is_distinct_from_an_empty_sample_set() {
         assert_eq!(
             estimate_priority_fee(&[0], 7_500, 127_260, u64::MAX).unwrap(),

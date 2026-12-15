@@ -574,8 +574,13 @@ pub fn optimize_analytical_route(
         let profile = dex
             .analytic_curve_profile(&hop.pool, view, hop.swap_for_y)
             .ok_or_else(|| {
+                let reason = dex
+                    .analytic_curve_profile_rejection_reason(&hop.pool, view, hop.swap_for_y)
+                    .unwrap_or_else(|| {
+                        "adapter returned no curve profile without a classified reason".into()
+                    });
                 ArbError::Optimizer(format!(
-                    "pool {} has no exact analytical curve profile; candidate probing is disabled",
+                    "pool {} has no exact analytical curve profile ({reason}); candidate probing is disabled",
                     hop.pool
                 ))
             })?;
@@ -830,14 +835,23 @@ pub fn optimize_analytical_route(
         ));
     }
 
-    let (loan_amount, modeled_profit) = best
-        .filter(|(_, profit)| *profit > Rat::zero())
-        .ok_or_else(|| {
-            ArbError::Optimizer(
-                "analytical route has no positive fee-adjusted profit inside the risk bounds"
-                    .into(),
-            )
-        })?;
+    let Some((loan_amount, modeled_profit)) = best else {
+        return Err(ArbError::Optimizer(format!(
+            "analytical route has no feasible stationary/boundary candidate inside the risk bounds; min_loan_amount_raw={min_loan_amount}; max_loan_amount_raw={max_loan_amount}"
+        )));
+    };
+    if modeled_profit <= Rat::zero() {
+        let best_net_profit_floor_raw = floor_integer(&modeled_profit);
+        return Err(ArbError::Optimizer(format!(
+            "analytical route has no positive fee-adjusted profit inside the risk bounds; best_loan_amount_raw={loan_amount}; best_net_profit_floor_raw={best_net_profit_floor_raw}; best_net_profit_exact={}/{}; min_loan_amount_raw={min_loan_amount}; max_loan_amount_raw={max_loan_amount}; flash_fee_fraction={}/{}; flash_fee_minimum_raw={}; fixed_external_cost_raw={}",
+            modeled_profit.numer(),
+            modeled_profit.denom(),
+            flash_fee_num,
+            flash_fee_den,
+            floor_integer(&minimum_flash_fee),
+            floor_integer(&fixed_external_cost)
+        )));
+    }
     let modeled_net_profit_raw = floor_integer(&modeled_profit)
         .to_i128()
         .ok_or_else(|| ArbError::Optimizer("modeled net profit exceeds i128".into()))?;
@@ -869,6 +883,8 @@ mod tests {
 
     fn cp_segment(reserve_in: u128, reserve_out: u128) -> AnalyticCurveSegment {
         AnalyticCurveSegment {
+            fee_rate: None,
+            volatility_fee_state: None,
             input_start: 0,
             output_start: 0,
             input_capacity: u128::MAX,
@@ -881,6 +897,8 @@ mod tests {
 
     fn linear_segment(capacity: u128, rate_num: u128, rate_den: u128) -> AnalyticCurveSegment {
         AnalyticCurveSegment {
+            fee_rate: None,
+            volatility_fee_state: None,
             input_start: 0,
             output_start: 0,
             input_capacity: capacity,
@@ -927,6 +945,8 @@ mod tests {
     fn linear_bin_input_boundary_maps_through_the_preceding_pool_curve() {
         let amm = segment_curve(&cp_segment(1_000, 2_000)).unwrap();
         let bin_a = segment_curve(&AnalyticCurveSegment {
+            fee_rate: None,
+            volatility_fee_state: None,
             input_start: 0,
             output_start: 0,
             input_capacity: 500,

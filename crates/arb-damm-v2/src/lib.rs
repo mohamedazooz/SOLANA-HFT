@@ -544,6 +544,8 @@ impl DexAdapter for DammV2Adapter {
             };
             return Some(AnalyticCurveProfile {
                 segments: vec![AnalyticCurveSegment {
+                    fee_rate: None,
+                    volatility_fee_state: None,
                     input_start: 0,
                     output_start: 0,
                     input_capacity: u128::MAX,
@@ -642,6 +644,8 @@ impl DexAdapter for DammV2Adapter {
 
         Some(AnalyticCurveProfile {
             segments: vec![AnalyticCurveSegment {
+                fee_rate: None,
+                volatility_fee_state: None,
                 input_start: 0,
                 output_start: 0,
                 input_capacity,

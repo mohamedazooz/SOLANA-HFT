@@ -1443,6 +1443,8 @@ impl Bot {
             snapshot_rejects = selection_funnel.multi_hop_view_reject,
             valuation_rejects = selection_funnel.multi_hop_oracle_reject,
             priority_fee_rejects = selection_funnel.multi_hop_priority_fee_reject,
+            priority_fee_preselection_bound_lamports =
+                selection_funnel.multi_hop_priority_fee_preselection_bound_lamports,
             sizing_rejects = selection_funnel.multi_hop_sizing_reject,
             sizing_candidates_evaluated = selection_funnel.multi_hop_sizing_candidates_evaluated,
             sizing_candidates_infeasible = selection_funnel.multi_hop_sizing_candidates_infeasible,
@@ -1638,7 +1640,16 @@ impl Bot {
                 self.note_live_submit(&report.outcome);
             }
             Ok(None) => {
-                debug!("no profitable multi-hop route this cycle");
+                let execution_funnel = self.engine.funnel_snapshot();
+                if execution_funnel.multi_hop_post_measured_profit_reject > 0 {
+                    warn!(
+                        measured_profit_floor_rejects =
+                            execution_funnel.multi_hop_post_measured_profit_reject,
+                        "multi-hop route failed final measured-CU profitability admission"
+                    );
+                } else {
+                    debug!("no profitable multi-hop route this cycle");
+                }
             }
             Err(err) => return Err(err),
         }

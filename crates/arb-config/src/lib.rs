@@ -15,6 +15,10 @@ mod validate;
 /// Never use `0` as an unlimited sentinel for risk caps (see `docs/audit/DISCOVERY_AUDIT.md`).
 pub const UNLIMITED_CAP: u64 = u64::MAX;
 
+/// Default local oracle freshness cap (30 seconds). Kamino's per-reserve
+/// max_age_price_seconds remains an additional hard bound.
+pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
+
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
 /// configuration path (env/profile clamping in `env.rs`, hard rejection in
 /// `validate.rs`), so no profile, JSON file, or override can run canary mode
@@ -411,7 +415,9 @@ pub struct StrategyConfig {
     /// Fixed valuation of one lamport in loan-mint raw units (num / den).
     /// Used as static-oracle seed when no live pool-derived oracle is selected.
     pub loan_mint_raw_per_lamport: Option<(u64, u64)>,
-    /// Maximum tolerated age (ms) for an oracle quote before rejection (`0` = disabled).
+    /// Maximum local age (ms) for an oracle quote before rejection.
+    /// A value of zero disables this local cap; Kamino reserve prices still
+    /// obey the reserve's own max_age_price_seconds.
     pub max_price_age_ms: u64,
     /// Maximum tolerated oracle confidence width (bps) (`0` = disabled).
     pub max_price_confidence_bps: u64,
@@ -461,7 +467,7 @@ impl Default for StrategyConfig {
             borrow_liquidity_utilization_bps: 5_000,
             borrow_depth_safety_bps: 10_000,
             loan_mint_raw_per_lamport: None,
-            max_price_age_ms: 5_000,
+            max_price_age_ms: DEFAULT_MAX_PRICE_AGE_MS,
             max_price_confidence_bps: 200,
             min_loan_amount: 2,
             max_discovery_rounds: 8,
@@ -1071,6 +1077,15 @@ mod tests {
             max_trades_per_minute: CANARY_MAX_TRADES_PER_MINUTE,
             ..RiskConfig::default()
         }
+    }
+
+    #[test]
+    fn default_price_age_matches_the_documented_shared_policy() {
+        assert_eq!(DEFAULT_MAX_PRICE_AGE_MS, 30_000);
+        assert_eq!(
+            StrategyConfig::default().max_price_age_ms,
+            DEFAULT_MAX_PRICE_AGE_MS
+        );
     }
 
     #[test]

@@ -255,9 +255,5 @@ $env:SCAN_MAX_EXACT_ROUTES = [string]$MaxExactRoutes
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'
 $cargoArgs = @('run', '--locked', '-p', 'bot', '--bin', 'scan_multi')
-if ($env:OS -eq 'Windows_NT') {
-    # Match the Windows vendored-OpenSSL feature used by the local validation workflow.
-    $cargoArgs += @('--features', 'windows-openssl-vendored')
-}
 & cargo @cargoArgs
 exit $LASTEXITCODE

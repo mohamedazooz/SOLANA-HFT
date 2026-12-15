@@ -13,6 +13,7 @@ pub(super) fn select_active_kamino_reserves(
     let mut inactive = 0usize;
     let mut decode_failed = 0usize;
     let mut stale_or_zero_price = 0usize;
+    let mut future_price_timestamps = 0usize;
     let mut missing = 0usize;
     let mut batch_failed = 0usize;
 
@@ -50,13 +51,21 @@ pub(super) fn select_active_kamino_reserves(
                 continue;
             }
 
-            // Kamino writes this timestamp against Solana's Clock sysvar.
-            // Compare it with the Clock captured in this same RPC snapshot,
-            // not the VPS wall clock, which may drift from cluster time.
+            // The reserve stores the oracle's Unix timestamp. Kamino validates
+            // it against Clock using saturating_sub and the reserve's own
+            // max_age_price_seconds; apply the stricter local cap as an extra guard.
+            let updated_at = state.liquidity.market_price_last_updated_ts;
+            if state.market_price() > 0
+                && updated_at > 0
+                && u64::try_from(view.clock.unix_timestamp).is_ok_and(|now| updated_at > now)
+            {
+                future_price_timestamps += 1;
+            }
             let price_fresh = reserve_price_is_fresh(
                 state.market_price(),
-                i64::try_from(state.liquidity.market_price_last_updated_ts).unwrap_or(0),
+                updated_at,
                 view.clock.unix_timestamp,
+                state.config.token_info.max_age_price_seconds,
                 max_price_age_secs,
             );
             if !price_fresh {
@@ -81,8 +90,8 @@ pub(super) fn select_active_kamino_reserves(
 
     let price_ready_mints = best.values().filter(|(_, _, fresh)| *fresh).count();
     eprintln!(
-        "Kamino on-chain filter: active_mints={}, price_ready_mints={}, stale_or_zero_price_reserves={}, inactive_or_disabled={}, decode_failed={}, missing={}, rpc_batch_failed={}, max_price_age_secs={}, freshness_clock=solana_snapshot_clock",
-        best.len(), price_ready_mints, stale_or_zero_price, inactive, decode_failed, missing, batch_failed, max_price_age_secs
+        "Kamino on-chain filter: active_mints={}, price_ready_mints={}, stale_or_zero_price_reserves={}, future_price_timestamps={}, inactive_or_disabled={}, decode_failed={}, missing={}, rpc_batch_failed={}, local_max_price_age_secs={}, freshness_clock=solana_snapshot_clock",
+        best.len(), price_ready_mints, stale_or_zero_price, future_price_timestamps, inactive, decode_failed, missing, batch_failed, max_price_age_secs
     );
     if best.is_empty() {
         return Err(format!(
@@ -123,7 +132,7 @@ pub(super) fn select_wsol_price_reserve(
     let view = fetch_snapshot_view(rpc_urls, &keys)?;
     view.coherent(0)?;
 
-    let mut selected: Option<(Pubkey, i64)> = None;
+    let mut selected: Option<(Pubkey, u64)> = None;
     let mut missing = 0usize;
     let mut decode_failed = 0usize;
     let mut stale_or_zero = 0usize;
@@ -144,11 +153,12 @@ pub(super) fn select_wsol_price_reserve(
             decode_failed += 1;
             continue;
         }
-        let updated = i64::try_from(state.liquidity.market_price_last_updated_ts).unwrap_or(0);
+        let updated = state.liquidity.market_price_last_updated_ts;
         if !reserve_price_is_fresh(
             state.market_price(),
             updated,
             view.clock.unix_timestamp,
+            state.config.token_info.max_age_price_seconds,
             max_age,
         ) {
             stale_or_zero += 1;
@@ -175,7 +185,7 @@ pub(super) fn select_wsol_price_reserve(
 fn configured_price_age_seconds() -> Result<u64, Box<dyn Error>> {
     let max_age_ms = match std::env::var("MAX_PRICE_AGE_MS") {
         Ok(value) => value.parse::<u64>()?,
-        Err(std::env::VarError::NotPresent) => 5_000,
+        Err(std::env::VarError::NotPresent) => DEFAULT_MAX_PRICE_AGE_MS,
         Err(error) => return Err(error.into()),
     };
     price_age_seconds_from_ms(max_age_ms).map_err(Into::into)
@@ -188,12 +198,20 @@ fn price_age_seconds_from_ms(max_age_ms: u64) -> Result<u64, &'static str> {
     Ok(max_age_ms / 1_000)
 }
 
-fn reserve_price_is_fresh(price: u128, updated_at: i64, now: i64, max_age_secs: u64) -> bool {
-    if price == 0 || updated_at <= 0 {
-        return false;
-    }
-    let age_secs = now.saturating_sub(updated_at);
-    age_secs >= 0 && u64::try_from(age_secs).is_ok_and(|age| age <= max_age_secs)
+fn reserve_price_is_fresh(
+    price: u128,
+    updated_at: u64,
+    now: i64,
+    protocol_max_age_secs: u64,
+    local_max_age_secs: u64,
+) -> bool {
+    arb_kamino_klend::reserve_market_price_is_fresh(
+        price,
+        updated_at,
+        now,
+        protocol_max_age_secs,
+        local_max_age_secs,
+    )
 }
 
 fn reserve_candidate_is_better(
@@ -211,13 +229,42 @@ mod tests {
     use super::{price_age_seconds_from_ms, reserve_candidate_is_better, reserve_price_is_fresh};
 
     #[test]
-    fn reserve_price_freshness_rejects_missing_zero_stale_and_future_prices() {
-        let now = 1_700_000_100;
-        assert!(reserve_price_is_fresh(1_000, now - 30, now, 30));
-        assert!(!reserve_price_is_fresh(0, now - 1, now, 30));
-        assert!(!reserve_price_is_fresh(1_000, 0, now, 30));
-        assert!(!reserve_price_is_fresh(1_000, now - 31, now, 30));
-        assert!(!reserve_price_is_fresh(1_000, now + 1, now, 30));
+    fn reserve_price_freshness_matches_kamino_saturating_age_and_reserve_limits() {
+        let now = 1_700_000_100i64;
+        assert!(reserve_price_is_fresh(
+            1_000,
+            (now - 29) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(!reserve_price_is_fresh(
+            1_000,
+            (now - 30) as u64,
+            now,
+            60,
+            30
+        ));
+        assert!(!reserve_price_is_fresh(
+            1_000,
+            (now - 10) as u64,
+            now,
+            10,
+            30
+        ));
+        assert!(reserve_price_is_fresh(1_000, (now + 1) as u64, now, 60, 30));
+        assert!(reserve_price_is_fresh(1_000, (now - 59) as u64, now, 60, 0));
+        assert!(!reserve_price_is_fresh(
+            1_000,
+            (now - 60) as u64,
+            now,
+            60,
+            0
+        ));
+        assert!(!reserve_price_is_fresh(0, (now - 1) as u64, now, 60, 30));
+        assert!(!reserve_price_is_fresh(1_000, 0, now, 60, 30));
+        assert!(!reserve_price_is_fresh(1_000, now as u64, -1, 60, 30));
+        assert!(!reserve_price_is_fresh(1_000, now as u64, now, 0, 30));
     }
 
     #[test]
