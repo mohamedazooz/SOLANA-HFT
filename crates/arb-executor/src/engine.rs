@@ -976,7 +976,7 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let (priority_fee_lamports, priority_fee_samples) =
+        let (mut priority_fee_lamports, priority_fee_samples) =
             self.resolve_priority_fee_quote(&unique_pools, self.risk.compute_unit_limit)?;
         let mut costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
