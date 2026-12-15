@@ -188,12 +188,7 @@ fn price_age_seconds_from_ms(max_age_ms: u64) -> Result<u64, &'static str> {
     Ok(max_age_ms / 1_000)
 }
 
-fn reserve_price_is_fresh(
-    price: u128,
-    updated_at: i64,
-    now: i64,
-    max_age_secs: u64,
-) -> bool {
+fn reserve_price_is_fresh(price: u128, updated_at: i64, now: i64, max_age_secs: u64) -> bool {
     if price == 0 || updated_at <= 0 {
         return false;
     }
