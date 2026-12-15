@@ -44,13 +44,13 @@ impl ClmmTickState {
         self.liquidity_gross != 0 || self.has_limit_orders()
     }
 
-    pub(super) fn has_liquidity(&self) -> bool {
+    pub(crate) fn has_liquidity(&self) -> bool {
         self.liquidity_gross != 0
     }
 
     /// `orders_amount > 0 || part_filled_orders_remaining > 0`
     /// (tick_array.rs `has_limit_orders`).
-    pub(super) fn has_limit_orders(&self) -> bool {
+    pub(crate) fn has_limit_orders(&self) -> bool {
         self.orders_amount > 0 || self.part_filled_orders_remaining > 0
     }
 }
@@ -115,7 +115,7 @@ impl ClmmTickArrayState {
 
     /// `next_initialized_tick` within this array (none when the current tick
     /// belongs to another array).
-    pub(super) fn next_initialized_tick(
+    pub(crate) fn next_initialized_tick(
         &self,
         current_tick_index: i32,
         tick_spacing: u16,
@@ -140,7 +140,7 @@ impl ClmmTickArrayState {
     }
 
     /// `first_initialized_tick`.
-    pub(super) fn first_initialized_tick(&self, zero_for_one: bool) -> Option<ClmmTickState> {
+    pub(crate) fn first_initialized_tick(&self, zero_for_one: bool) -> Option<ClmmTickState> {
         if zero_for_one {
             self.ticks
                 .iter()

@@ -263,14 +263,26 @@ impl SignerPolicy {
             if program == sys_program {
                 // Only SystemProgram transfers are acceptable, and only as
                 // allowlisted Jito tips funded by the fee payer.
-                if ix.data.len() != 12
-                    || u32::from_le_bytes(ix.data[0..4].try_into().expect("4-byte slice")) != 2
-                {
+                if ix.data.len() != 12 {
                     return Err(violation(
                         "non-transfer SystemProgram instruction rejected by signer policy",
                     ));
                 }
-                let lamports = u64::from_le_bytes(ix.data[4..12].try_into().expect("8-byte slice"));
+                let selector = u32::from_le_bytes(
+                    ix.data[0..4]
+                        .try_into()
+                        .map_err(|_| violation("system transfer selector truncated"))?,
+                );
+                if selector != 2 {
+                    return Err(violation(
+                        "non-transfer SystemProgram instruction rejected by signer policy",
+                    ));
+                }
+                let lamports = u64::from_le_bytes(
+                    ix.data[4..12]
+                        .try_into()
+                        .map_err(|_| violation("system transfer lamports truncated"))?,
+                );
                 let source = ix.accounts.first().map(|m| m.pubkey);
                 if source != Some(payer) {
                     return Err(violation(

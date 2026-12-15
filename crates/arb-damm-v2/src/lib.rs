@@ -26,8 +26,8 @@ pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput}
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
-    PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary, DexAdapter,
+    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -433,7 +433,228 @@ impl DammV2Adapter {
     }
 }
 
+fn damm_gcd(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        a
+    } else {
+        damm_gcd(b, a % b)
+    }
+}
+
+fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let divisor = damm_gcd(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+    Some((numerator, denominator))
+}
+
+fn reduce_product_ratio(mut a: u128, mut b: u128, mut denominator: u128) -> Option<(u128, u128)> {
+    if a == 0 || b == 0 || denominator == 0 {
+        return None;
+    }
+    let first = damm_gcd(a, denominator);
+    a /= first;
+    denominator /= first;
+    let second = damm_gcd(b, denominator);
+    b /= second;
+    denominator /= second;
+    reduce_ratio(a.checked_mul(b)?, denominator)
+}
+
+/// Multiply a rational by factor_num/factor_den with cross-cancellation
+/// before multiplication. This keeps the analytical profile within u128.
+fn reduce_scaled_ratio(
+    numerator: u128,
+    denominator: u128,
+    factor_num: u128,
+    factor_den: u128,
+) -> Option<(u128, u128)> {
+    if numerator == 0 || denominator == 0 || factor_num == 0 || factor_den == 0 {
+        return None;
+    }
+    let first = damm_gcd(numerator, factor_den);
+    let numerator = numerator / first;
+    let factor_den = factor_den / first;
+    let second = damm_gcd(factor_num, denominator);
+    let factor_num = factor_num / second;
+    let denominator = denominator / second;
+    reduce_ratio(
+        numerator.checked_mul(factor_num)?,
+        denominator.checked_mul(factor_den)?,
+    )
+}
+
 impl DexAdapter for DammV2Adapter {
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        let (state, mint_in, mint_out, a_to_b, current_point) =
+            self.load_quote_context(pool, view, swap_for_y).ok()?;
+        if state.fees.dynamic.initialized
+            || !matches!(
+                state.fees.base_fee_mode,
+                fees::BASE_FEE_MODE_TIME_LINEAR | fees::BASE_FEE_MODE_TIME_EXPONENTIAL
+            )
+            || mint_in.transfer_fee.is_some()
+            || mint_out.transfer_fee.is_some()
+        {
+            return None;
+        }
+
+        let fee_den = fees::FEE_DENOMINATOR;
+        let fee_num = u128::from(
+            state
+                .fees
+                .total_trading_fee_numerator(current_point, state.sqrt_price)
+                .ok()?,
+        );
+        let fee_keep = fee_den.checked_sub(fee_num)?;
+        if fee_keep == 0 {
+            return None;
+        }
+
+        let fee_on_input = Self::fees_on_input(&state, a_to_b);
+        if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING {
+            if state.layout_version != state::LAYOUT_VERSION_TRACKED_AMOUNTS {
+                return None;
+            }
+            let reserve_in = if a_to_b {
+                state.token_a_amount
+            } else {
+                state.token_b_amount
+            };
+            let reserve_out = if a_to_b {
+                state.token_b_amount
+            } else {
+                state.token_a_amount
+            };
+            if reserve_in == 0 || reserve_out == 0 {
+                return None;
+            }
+            let (virtual_num, virtual_den) = if fee_on_input {
+                reduce_scaled_ratio(u128::from(reserve_in), 1, fee_den, fee_keep)?
+            } else {
+                (u128::from(reserve_in), 1)
+            };
+            return Some(AnalyticCurveProfile {
+                segments: vec![AnalyticCurveSegment {
+                    input_start: 0,
+                    output_start: 0,
+                    input_capacity: u128::MAX,
+                    marginal_rate_num: u128::from(reserve_out).checked_mul(fee_keep)?,
+                    marginal_rate_den: u128::from(reserve_in).checked_mul(fee_den)?,
+                    virtual_input_reserve_num: virtual_num,
+                    virtual_input_reserve_den: virtual_den,
+                }],
+                monotone_concave: true,
+                complete: true,
+            });
+        }
+
+        // DAMM v2 non-compounding pools have one bounded concentrated range.
+        // Its exact curve is the same rational form as a CLMM tick interval,
+        // but the final price bound is sqrt_min/sqrt_max rather than a tick.
+        if !matches!(
+            state.collect_fee_mode,
+            state::COLLECT_FEE_MODE_BOTH_TOKEN | state::COLLECT_FEE_MODE_ONLY_B
+        ) || state.sqrt_price == 0
+            || state.liquidity == 0
+        {
+            return None;
+        }
+        let q64 = 1u128.checked_shl(64)?;
+        let (sqrt_num, sqrt_den) = reduce_ratio(state.sqrt_price, q64)?;
+        let (spot_num, spot_den) = if a_to_b {
+            (
+                sqrt_num.checked_mul(sqrt_num)?,
+                sqrt_den.checked_mul(sqrt_den)?,
+            )
+        } else {
+            (
+                sqrt_den.checked_mul(sqrt_den)?,
+                sqrt_num.checked_mul(sqrt_num)?,
+            )
+        };
+        let (marginal_rate_num, marginal_rate_den) =
+            reduce_scaled_ratio(spot_num, spot_den, fee_keep, fee_den)?;
+
+        // Virtual input reserve:
+        // A->B: L / sqrt(P) = L*Q64 / sqrt_price_x64.
+        // B->A: L * sqrt(P) = L*sqrt_price_x64 / Q64.
+        let (virtual_num, virtual_den) = if a_to_b {
+            reduce_product_ratio(state.liquidity, q64, state.sqrt_price)?
+        } else {
+            reduce_product_ratio(state.liquidity, state.sqrt_price, q64)?
+        };
+        let (virtual_input_reserve_num, virtual_input_reserve_den) = if fee_on_input {
+            reduce_scaled_ratio(virtual_num, virtual_den, fee_den, fee_keep)?
+        } else {
+            (virtual_num, virtual_den)
+        };
+
+        let net_capacity = swap_math::max_absorbable_input_concentrated(
+            state.sqrt_price,
+            state.liquidity,
+            state.sqrt_min_price,
+            state.sqrt_max_price,
+            a_to_b,
+        )?;
+        if net_capacity == 0 {
+            return None;
+        }
+        // Reuse the adapter's exact bounded-range swap math at the analytic
+        // range endpoint to capture its floor/ceil conventions.
+        let endpoint = swap_math::swap_concentrated(
+            state.sqrt_price,
+            state.liquidity,
+            state.sqrt_min_price,
+            state.sqrt_max_price,
+            net_capacity,
+            a_to_b,
+        )
+        .ok()?;
+        if endpoint.amount_out == 0 {
+            return None;
+        }
+        let input_capacity = if fee_on_input {
+            arb_math::mul_div_ceil(u128::from(net_capacity), fee_den, fee_keep).ok()?
+        } else {
+            u128::from(net_capacity)
+        };
+        let output_net = if fee_on_input {
+            u128::from(endpoint.amount_out)
+        } else {
+            u128::from(
+                fees::fee_on_amount(endpoint.amount_out, u64::try_from(fee_num).ok()?)
+                    .ok()?
+                    .0,
+            )
+        };
+        if input_capacity == 0 || output_net == 0 {
+            return None;
+        }
+
+        Some(AnalyticCurveProfile {
+            segments: vec![AnalyticCurveSegment {
+                input_start: 0,
+                output_start: 0,
+                input_capacity,
+                marginal_rate_num,
+                marginal_rate_den,
+                virtual_input_reserve_num,
+                virtual_input_reserve_den,
+            }],
+            monotone_concave: true,
+            complete: true,
+        })
+    }
+
     fn mechanism(&self, pool: &Pubkey, view: &SnapshotView) -> PoolMechanism {
         // The mechanism is a property of the decoded pool state, not a blanket
         // assumption: compounding pools run a constant-product curve on their

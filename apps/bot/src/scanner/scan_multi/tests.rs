@@ -2,6 +2,87 @@ use super::snapshot::snapshot_batches;
 use super::*;
 
 #[test]
+fn two_leg_candidates_deduplicate_reversed_pool_order_for_bellman_search() {
+    let loan_mint = Pubkey::new_unique();
+    let intermediate_mint = Pubkey::new_unique();
+    let reserve_key = Pubkey::new_unique();
+    let pools = vec![
+        pool(
+            Pubkey::new_unique(),
+            loan_mint,
+            intermediate_mint,
+            "Meteora-DLMM",
+        ),
+        pool(
+            Pubkey::new_unique(),
+            loan_mint,
+            intermediate_mint,
+            "Raydium-CLMM",
+        ),
+    ];
+    let reserves = HashMap::from([(
+        loan_mint,
+        LoanReserve {
+            key: reserve_key,
+            mint: loan_mint,
+        },
+    )]);
+
+    let candidates = build_candidates(&pools, &reserves, None);
+
+    assert_eq!(
+        candidates.len(),
+        1,
+        "Bellman searches both pool orders, so reverse two-pool candidates must not be quoted twice"
+    );
+    assert_eq!(candidates[0].route_hops.len(), 2);
+    assert_eq!(candidates[0].flash_reserve, reserve_key);
+    assert_eq!(candidates[0].loan_mint, loan_mint);
+}
+
+#[test]
+fn two_leg_dedup_keeps_distinct_loan_mints_and_flash_reserves() {
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+    let pools = vec![
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Raydium-CLMM"),
+    ];
+    let reserve_x = Pubkey::new_unique();
+    let reserve_y = Pubkey::new_unique();
+    let reserves = HashMap::from([
+        (
+            mint_x,
+            LoanReserve {
+                key: reserve_x,
+                mint: mint_x,
+            },
+        ),
+        (
+            mint_y,
+            LoanReserve {
+                key: reserve_y,
+                mint: mint_y,
+            },
+        ),
+    ]);
+
+    let candidates = build_candidates(&pools, &reserves, None);
+
+    assert_eq!(
+        candidates.len(),
+        2,
+        "reverse pool ordering is redundant, but each loan mint/reserve is a distinct economic candidate"
+    );
+    assert!(candidates.iter().any(|candidate| {
+        candidate.loan_mint == mint_x && candidate.flash_reserve == reserve_x
+    }));
+    assert!(candidates.iter().any(|candidate| {
+        candidate.loan_mint == mint_y && candidate.flash_reserve == reserve_y
+    }));
+}
+
+#[test]
 fn keeps_more_than_fifty_pools_on_every_dex() {
     let loan = Pubkey::new_from_array([9u8; 32]);
     let mid = Pubkey::new_from_array([8u8; 32]);
@@ -289,7 +370,7 @@ fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
 }
 
 #[test]
-fn builds_both_directions_for_cross_dex_pair() {
+fn cross_dex_pool_pair_is_scheduled_once_per_distinct_loan_mint() {
     let mint_x = Pubkey::new_unique();
     let mint_y = Pubkey::new_unique();
     let dlmm = pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM");
@@ -305,19 +386,24 @@ fn builds_both_directions_for_cross_dex_pair() {
     let reserves = HashMap::from([(mint_x, reserve_x), (mint_y, reserve_y)]);
     let routes = build_candidates(&[dlmm.clone(), clmm.clone()], &reserves, None);
 
-    assert_eq!(routes.len(), 4);
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_x && r.pool_a == dlmm.key && r.pool_b == clmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_x && r.pool_a == clmm.key && r.pool_b == dlmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_y && r.pool_a == dlmm.key && r.pool_b == clmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_y && r.pool_a == clmm.key && r.pool_b == dlmm.key));
+    assert_eq!(routes.len(), 2);
+    for loan_mint in [mint_x, mint_y] {
+        let matching = routes
+            .iter()
+            .filter(|route| route.loan_mint == loan_mint)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching.len(),
+            1,
+            "a reversed pool order must not create a second exact quote for the same loan mint"
+        );
+        let route = matching[0];
+        assert!(
+            (route.pool_a == dlmm.key && route.pool_b == clmm.key)
+                || (route.pool_a == clmm.key && route.pool_b == dlmm.key)
+        );
+        assert_eq!(route.route_hops.len(), 2);
+    }
 }
 
 #[test]

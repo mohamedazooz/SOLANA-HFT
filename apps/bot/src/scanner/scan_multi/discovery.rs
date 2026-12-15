@@ -9,6 +9,7 @@ pub(super) fn discover_devnet_inventory(
 ) -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
     // Devnet Meteora's indexed Data API can contain stale mainnet rows. Use
     // filtered on-chain program scans and validate owner + discriminator.
+    let stage_started_at = Instant::now();
     let dlmm_rows = fetch_program_accounts(
         rpc_urls,
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -16,6 +17,12 @@ pub(super) fn discover_devnet_inventory(
         8 + std::mem::size_of::<LbPair>(),
         "Meteora DLMM LbPair",
     )?;
+    eprintln!(
+        "Devnet inventory timing: stage=dlmm_program_accounts rows={} elapsed_us={}",
+        dlmm_rows.len(),
+        stage_started_at.elapsed().as_micros()
+    );
+    let stage_started_at = Instant::now();
     let clmm_rows = fetch_program_accounts(
         rpc_urls,
         RaydiumClmmAdapter::DEVNET_PROGRAM_ID,
@@ -23,6 +30,12 @@ pub(super) fn discover_devnet_inventory(
         CLMM_POOL_STATE_LEN,
         "Raydium devnet CLMM PoolState",
     )?;
+    eprintln!(
+        "Devnet inventory timing: stage=clmm_program_accounts rows={} elapsed_us={}",
+        clmm_rows.len(),
+        stage_started_at.elapsed().as_micros()
+    );
+    let stage_started_at = Instant::now();
     let cpmm_rows = fetch_program_accounts(
         rpc_urls,
         RaydiumCpmmAdapter::DEVNET_PROGRAM_ID,
@@ -30,6 +43,12 @@ pub(super) fn discover_devnet_inventory(
         CPMM_POOL_STATE_LEN,
         "Raydium devnet CPMM PoolState",
     )?;
+    eprintln!(
+        "Devnet inventory timing: stage=cpmm_program_accounts rows={} elapsed_us={}",
+        cpmm_rows.len(),
+        stage_started_at.elapsed().as_micros()
+    );
+    let stage_started_at = Instant::now();
     let reserve_rows = fetch_program_accounts(
         rpc_urls,
         KaminoKlendAdapter::devnet_program_id(),
@@ -37,6 +56,11 @@ pub(super) fn discover_devnet_inventory(
         8 + std::mem::size_of::<Reserve>(),
         "Kamino devnet Reserve",
     )?;
+    eprintln!(
+        "Devnet inventory timing: stage=kamino_program_accounts rows={} elapsed_us={}",
+        reserve_rows.len(),
+        stage_started_at.elapsed().as_micros()
+    );
 
     let provider = ProviderId::new("devnet-program-account-discovery");
     let mut pools = Vec::new();
@@ -110,7 +134,14 @@ pub(super) fn discover_devnet_inventory(
     // balances are fetched just for those (CLMM pools were already filtered
     // by on-chain `liquidity`, which implies funded vaults).
     let before = pools.len();
+    let liquidity_filter_started_at = Instant::now();
     let (pools, dropped_dead) = filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    eprintln!(
+        "Devnet inventory timing: stage=vault_liquidity_filter pools_before={} pools_after={} elapsed_us={}",
+        before,
+        pools.len(),
+        liquidity_filter_started_at.elapsed().as_micros()
+    );
     eprintln!(
         "Devnet on-chain inventory: DLMM={}, CLMM={}, CPMM={}, Kamino reserves={} | liquidity filter: empty CLMM={}, dead DLMM/CPMM dropped={} of {}",
         pools.iter().filter(|p| p.dex == "Meteora-DLMM").count(),
@@ -236,9 +267,9 @@ pub(super) fn fetch_token_account_amounts(
                                 .as_ref()
                                 .and_then(|acc| {
                                     let data = &acc.data;
-                                    (data.len() >= 72).then(|| {
-                                        u64::from_le_bytes(data[64..72].try_into().unwrap())
-                                    })
+                                    data.get(64..72)
+                                        .and_then(|bytes| bytes.try_into().ok())
+                                        .map(u64::from_le_bytes)
                                 })
                                 .unwrap_or(0);
                             amounts.insert(*key, amount);

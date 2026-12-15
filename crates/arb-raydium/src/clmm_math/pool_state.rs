@@ -2,6 +2,7 @@
 //! packed dynamic-fee info with its volatility accumulator semantics.
 
 use arb_errors::{ArbError, ArbResult, DecodeError};
+use arb_protocol_interface::AdapterRejection;
 use solana_pubkey::Pubkey;
 
 use super::bitmap::Bitmap1024;
@@ -80,19 +81,43 @@ impl ClmmDynamicFeeInfo {
                 got: data.len(),
             }));
         }
-        let u16_at = |o: usize| u16::from_le_bytes(data[o..o + 2].try_into().expect("2 bytes"));
-        let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().expect("4 bytes"));
-        let i32_at = |o: usize| i32::from_le_bytes(data[o..o + 4].try_into().expect("4 bytes"));
+        let too_short = |need: usize| {
+            ArbError::Decode(DecodeError::TooShort {
+                need,
+                got: data.len(),
+            })
+        };
+        let u16_at = |o: usize| -> ArbResult<u16> {
+            let bytes = data.get(o..o + 2).ok_or_else(|| too_short(o + 2))?;
+            Ok(u16::from_le_bytes(
+                bytes.try_into().map_err(|_| too_short(o + 2))?,
+            ))
+        };
+        let u32_at = |o: usize| -> ArbResult<u32> {
+            let bytes = data.get(o..o + 4).ok_or_else(|| too_short(o + 4))?;
+            Ok(u32::from_le_bytes(
+                bytes.try_into().map_err(|_| too_short(o + 4))?,
+            ))
+        };
+        let i32_at = |o: usize| -> ArbResult<i32> {
+            let bytes = data.get(o..o + 4).ok_or_else(|| too_short(o + 4))?;
+            Ok(i32::from_le_bytes(
+                bytes.try_into().map_err(|_| too_short(o + 4))?,
+            ))
+        };
         let info = Self {
-            filter_period: u16_at(0),
-            decay_period: u16_at(2),
-            reduction_factor: u16_at(4),
-            dynamic_fee_control: u32_at(6),
-            max_volatility_accumulator: u32_at(10),
-            tick_spacing_index_reference: i32_at(14),
-            volatility_reference: u32_at(18),
-            volatility_accumulator: u32_at(22),
-            last_update_timestamp: u64::from_le_bytes(data[26..34].try_into().expect("8 bytes")),
+            filter_period: u16_at(0)?,
+            decay_period: u16_at(2)?,
+            reduction_factor: u16_at(4)?,
+            dynamic_fee_control: u32_at(6)?,
+            max_volatility_accumulator: u32_at(10)?,
+            tick_spacing_index_reference: i32_at(14)?,
+            volatility_reference: u32_at(18)?,
+            volatility_accumulator: u32_at(22)?,
+            last_update_timestamp: {
+                let bytes = data.get(26..34).ok_or_else(|| too_short(34))?;
+                u64::from_le_bytes(bytes.try_into().map_err(|_| too_short(34))?)
+            },
         };
         if info.filter_period == 0
             || info.decay_period <= info.filter_period
@@ -189,9 +214,18 @@ impl ClmmPoolState {
             None
         };
         let tick_spacing = u16::from_le_bytes(
-            data[pool_layout::TICK_SPACING..pool_layout::TICK_SPACING + 2]
+            data.get(pool_layout::TICK_SPACING..pool_layout::TICK_SPACING + 2)
+                .ok_or(ArbError::Decode(DecodeError::TooShort {
+                    need: pool_layout::TICK_SPACING + 2,
+                    got: data.len(),
+                }))?
                 .try_into()
-                .expect("2 bytes"),
+                .map_err(|_| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "tick_spacing",
+                        reason: "field is not 2 bytes".into(),
+                    })
+                })?,
         );
         if tick_spacing == 0 {
             return Err(ArbError::Decode(DecodeError::Malformed {
@@ -235,12 +269,18 @@ impl ClmmPoolState {
     }
 
     /// `is_fee_on_input` (pool_fee.rs).
-    pub fn is_fee_on_input(&self, zero_for_one: bool) -> bool {
+    ///
+    /// Unknown `fee_on` values are rejected. The docs define only
+    /// FromInput (0), Token0Only (1), and Token1Only (2).
+    pub fn is_fee_on_input(&self, zero_for_one: bool) -> ArbResult<bool> {
         match self.fee_on {
-            FEE_ON_FROM_INPUT => true,
-            FEE_ON_TOKEN0_ONLY => zero_for_one,
-            FEE_ON_TOKEN1_ONLY => !zero_for_one,
-            _ => true,
+            FEE_ON_FROM_INPUT => Ok(true),
+            FEE_ON_TOKEN0_ONLY => Ok(zero_for_one),
+            FEE_ON_TOKEN1_ONLY => Ok(!zero_for_one),
+            other => Err(AdapterRejection::PoolState(format!(
+                "clmm fee_on {other} is not 0, 1, or 2"
+            ))
+            .into()),
         }
     }
 }
@@ -276,7 +316,12 @@ impl ClmmAmmConfig {
                     need: off + 4,
                     got: data.len(),
                 }))?;
-            Ok(u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+            Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
+                ArbError::Decode(DecodeError::TooShort {
+                    need: off + 4,
+                    got: data.len(),
+                })
+            })?))
         };
         Ok(Self {
             protocol_fee_rate: rate(43)?,

@@ -11,7 +11,7 @@ this file is the verified top-level map.
    Ingestion → incremental state → risk gate → plan → simulate → submit →
    reconcile.
 2. **Scanner (`scan_multi`)** — on-demand deep evaluation of candidate routes
-   with full dependency discovery, Bellman sizing over exact quotes, and
+   with full dependency discovery, analytical piecewise-curve sizing, and
    optional simulation (`SCAN_SIMULATE=1` + `SCAN_SIMULATION_PAYER`).
 
 Both surfaces share one quoting surface (`DexAdapter::quote_exact_in`), one
@@ -29,10 +29,12 @@ WebSocket account notifications (sharded, deduped, write-versioned)
         ├─ discovery (DexAdapter::discover_account_keys) → pool_bundle_cache
         │    (fingerprint-gated) → register_loop_keys → subscribe new keys → defer
         └─ coherent → FlashArbAccounts
-  → risk gate (arb-strategy::risk) on each ready loop
-  → plan (loan amount from sizing; costs from ExternalCosts)
+  → sizing + preflight cost model (base fee + tip; in Measured mode priority fee is provisional zero)
   → compose (arb-tx, Transaction V1 seal)
-  → simulate (executor; measured-CU two-pass when configured)
+  → simulate (measured-CU probe; tune the CU limit)
+  → measured priority-fee repricing (route samples × final CU limit)
+  → final net-profit + RiskGate admission; recompute min-out
+  → rebuild + re-simulate exact final-fee V1 message when fee changed
   → policy gate (Shadow default; live requires explicit authorization chain)
   → submit (standard RPC or Jito bundle; SubmissionJournal WAL before send)
   → landing tracking (processed/confirmed/finalized/expired)
@@ -46,6 +48,11 @@ Key invariants verified in code:
   quote-on-HTTP-only state).
 - Fees-only failure accounting: a failed transaction settles base fee +
   priority fee + tip with zero residual profit postings (`costs.rs` tests).
+- Measured-mode preflight is never submission eligibility: priority fee is
+  provisional zero only to avoid rejecting on the configured CU ceiling;
+  final measured fee is re-priced and must pass the full net-profit/RiskGate
+  checks before signing. If the fee changes, the rebuilt final V1 message is
+  simulated again.
 
 ## Scanner evaluation (apps/bot/src/scanner/scan_multi/evaluation.rs)
 
@@ -60,11 +67,15 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
   → external costs (base fee, priority fee from getRecentPrioritizationFees
     percentile with cache + negative cache, Jito tip policy incl. dynamic
     profit-share bps, lamport→loan-mint valuation with conservative fallbacks)
-  → Bellman sizing over the full candidate cycle
-    (memoized V(m,a), depth-boundary-aware candidates, budgeted)
-  → dynamic-tip ↔ sizing fixed-point convergence (≤ 2 iterations)
-  → status classification (never reports "optimal" unless the candidate set
-    was fully evaluated and costs complete)
+  → piecewise rational curve composition and analytical derivative roots
+  → route selection: one selected-size exact quote per route; no amount grid,
+    repeated principal probing, or local size refinement
+  → execution: re-solve the winning route analytically, quote its selected
+    amount once, then apply final fee/risk/min-out/simulation gates
+  → Measured CU: route-ranking uses a zero-priority-fee preflight only; after
+    simulation the final requested-CU priority fee is repriced and re-admitted
+  → continuous-model maximum is reported only within a certified liquidity
+    domain; exact quote validates the selected raw amount, not every rounding plateau
   → optional simulation (SCAN_SIMULATE) → JSON report + monitored account keys
 ```
 
@@ -100,3 +111,12 @@ ordering. Minimum-output constraints come from the risk gate slippage bounds.
 | `positive_candidate_requires_simulation` | Fully costed; simulation is the next required proof |
 | `positive_candidate_simulation_passed` / `_failed` | Simulation result (not a landed tx) |
 | simulation `skipped/not_configured/not_requested` | Explicit reasons, never fabricated |
+
+
+## Analytical dynamic principal sizing
+
+Two-pool and multi-hop sizing now compose adapter-supplied fee-adjusted Mobius curve segments from the coherent snapshot and solve the first-order condition for maximum modeled net profit. Kamino's available reserve liquidity and max(proportional fee, minimum fee) are part of the bound/objective. Dynamic Jito profit-share is partitioned into no-tip, minimum, proportional, and capped regimes; the proportional branch changes the derivative rather than being charged only after sizing.
+
+There is no multi-size quote search. The solver returns one principal, the route performs one selected-size quote, and the normal execution path still seals and simulates the final transaction and rechecks fee-ledger/risk/net-profit gates. Unsupported fee models or a profile that ends while marginal profit is still positive are rejected. Amount-dependent CU changes remain a post-selection final-fee gate and can reject the selected optimum; the engine does not probe another loan size.
+
+See docs/12-analytical-dynamic-loan-sizing.md for equations, adapter coverage, fail-closed cases and sources.

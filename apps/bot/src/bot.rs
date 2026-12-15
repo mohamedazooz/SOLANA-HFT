@@ -102,6 +102,14 @@ pub(crate) struct Bot {
     pub(crate) cluster: String,
     pub(crate) live_submit_enabled: bool,
     pub(crate) pool_dex_map: HashMap<Pubkey, String>,
+    /// `None` max means unbounded live submits, the historical default.
+    pub(crate) live_submit_budget: crate::live_submit::LiveSubmitBudget,
+    /// Wall-clock search limit. Does not cut short a submit already awaiting confirmation.
+    pub(crate) max_runtime: Option<Duration>,
+    /// Process start used by the search-window cap.
+    pub(crate) search_started_at: Instant,
+    /// When the live-submit budget first became exhausted. Starts the confirmation wait.
+    pub(crate) budget_exhausted_at: Option<Instant>,
 }
 
 impl Bot {

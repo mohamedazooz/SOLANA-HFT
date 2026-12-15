@@ -12,12 +12,13 @@
 //!   pool's accrued protocol+fund+creator fees on that side
 //!   (`PoolState::vault_amount_without_fee`), never the raw balances.
 //! - token-2022 transfer fees: input fee subtracted before the curve, output
-//!   fee subtracted from the delivered amount.
+//!   fee subtracted from the delivered amount. `minAmountOut` is lifted from
+//!   the caller's net receipt floor to the gross the program compares.
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, DexAdapter, DiscoveredKeys,
+    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -26,9 +27,9 @@ use spl_token_2022::extension::StateWithExtensions;
 use spl_token_2022::state::Mint;
 
 use crate::{
-    decode_mint, read_pubkey, read_u64, require_discriminator, token_account_amount, transfer_fee,
-    CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
-    CPMM_SWAP_BASE_INPUT_IX,
+    decode_mint, min_gross_out_covering_net, read_pubkey, read_u64, require_discriminator,
+    token_account_amount, transfer_fee, CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN,
+    CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
 };
 
 /// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
@@ -351,14 +352,14 @@ impl RaydiumCpmmAdapter {
         expected_owner: &Pubkey,
         view: &SnapshotView,
     ) -> ArbResult<(Vec<u8>, Mint)> {
-        let account = decode_mint(view.require(mint)?, expected_owner)?;
-        let unpacked = StateWithExtensions::<Mint>::unpack(&account.data).map_err(|e| {
+        let account_data = decode_mint(view.require(mint)?, expected_owner)?;
+        let unpacked = StateWithExtensions::<Mint>::unpack(&account_data).map_err(|e| {
             ArbError::Decode(DecodeError::Malformed {
                 field: "mint",
                 reason: format!("{mint}: {e}"),
             })
         })?;
-        Ok((account.data.clone(), unpacked.base))
+        Ok((account_data.clone(), unpacked.base))
     }
 
     fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
@@ -514,6 +515,93 @@ struct QuoteState {
 }
 
 impl DexAdapter for RaydiumCpmmAdapter {
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        let quote = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        let input_transfer_fee = transfer_fee(
+            if quote.zero_for_one {
+                &quote.token_0_mint_bytes
+            } else {
+                &quote.token_1_mint_bytes
+            },
+            view.clock.epoch,
+            u64::MAX,
+        )
+        .ok()?;
+        let output_transfer_fee = transfer_fee(
+            if quote.zero_for_one {
+                &quote.token_1_mint_bytes
+            } else {
+                &quote.token_0_mint_bytes
+            },
+            view.clock.epoch,
+            u64::MAX,
+        )
+        .ok()?;
+        if input_transfer_fee != 0 || output_transfer_fee != 0 {
+            return None;
+        }
+
+        let denominator = FEE_DENOM;
+        let creator_enabled = quote.state.enable_creator_fee;
+        let creator_on_input = self
+            .is_creator_fee_on_input(&quote.state, quote.zero_for_one)
+            .ok()?;
+        let creator_rate = if creator_enabled {
+            u128::from(quote.config.creator_fee_rate)
+        } else {
+            0
+        };
+        let input_fee_rate = u128::from(quote.config.trade_fee_rate)
+            .checked_add(if creator_on_input { creator_rate } else { 0 })?;
+        let output_fee_rate = if creator_enabled && !creator_on_input {
+            creator_rate
+        } else {
+            0
+        };
+        let input_keep = denominator.checked_sub(input_fee_rate)?;
+        let output_keep = denominator.checked_sub(output_fee_rate)?;
+        if quote.in_net == 0 || quote.out_net == 0 || input_keep == 0 || output_keep == 0 {
+            return None;
+        }
+
+        // Trade fee is charged on input. Creator fee is either folded into
+        // the same input fee or deducted from output, matching the pinned
+        // cp-swap source semantics. Protocol/fund fee splits do not alter
+        // trader net output and must not be charged a second time.
+        let marginal_rate_num = quote
+            .out_net
+            .checked_mul(input_keep)?
+            .checked_mul(output_keep)?;
+        let marginal_rate_den = quote
+            .in_net
+            .checked_mul(denominator)?
+            .checked_mul(denominator)?;
+        let (virtual_input_reserve_num, virtual_input_reserve_den) = if input_keep == denominator {
+            (quote.in_net, 1)
+        } else {
+            (quote.in_net.checked_mul(denominator)?, input_keep)
+        };
+
+        Some(AnalyticCurveProfile {
+            segments: vec![AnalyticCurveSegment {
+                input_start: 0,
+                output_start: 0,
+                input_capacity: u128::MAX,
+                marginal_rate_num,
+                marginal_rate_den,
+                virtual_input_reserve_num,
+                virtual_input_reserve_den,
+            }],
+            monotone_concave: true,
+            complete: true,
+        })
+    }
+
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
         PoolMechanism::ConstantProduct
     }
@@ -628,10 +716,8 @@ impl DexAdapter for RaydiumCpmmAdapter {
         )
         .ok_or_else(|| ArbError::Protocol(format!("pool {pool}: cpmm curve rejected the swap")))?;
 
-        if result.output_amount > u128::from(u64::MAX) {
-            return Err(AdapterRejection::PoolState("output overflows u64".into()).into());
-        }
-        let gross_out = u64::try_from(result.output_amount).expect("checked above");
+        let gross_out = u64::try_from(result.output_amount)
+            .map_err(|_| AdapterRejection::PoolState("output overflows u64".into()))?;
 
         // Output-side transfer fee: the swapper receives the net amount.
         let out_transfer_fee = transfer_fee(out_mint_bytes, epoch, gross_out)?;
@@ -811,6 +897,12 @@ impl DexAdapter for RaydiumCpmmAdapter {
             AccountMeta::new(state.observation_key, false),
         ];
 
+        let output_mint_account = view.require(&output_mint)?;
+        let min_amount_out = min_gross_out_covering_net(
+            &output_mint_account.data,
+            view.clock.epoch,
+            min_amount_out,
+        )?;
         let mut data = CPMM_SWAP_BASE_INPUT_IX.to_vec();
         data.extend_from_slice(&amount_in.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());

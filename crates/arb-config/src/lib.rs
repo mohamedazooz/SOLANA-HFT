@@ -400,6 +400,7 @@ pub struct StrategyConfig {
     /// Candidate search granularity for the optimizer. `0` selects the
     /// adaptive budget: the search terminates on convergence instead of a
     /// fixed evaluation count (bounded to keep CPU/memory finite).
+    /// Legacy bounded-search compatibility setting; ignored by production analytical principal sizing.
     pub optimizer_candidates: usize,
     /// Fraction (bps of 10_000) of the executable leg-A depth the sizing
     /// optimizer may target before exact quotes decide the winner.

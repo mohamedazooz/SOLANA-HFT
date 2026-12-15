@@ -70,9 +70,16 @@ report carries per-size net profit.
   Fixed/Measured modes with `cu_safety_margin_bps` + `cu_fixed_overhead`;
   measured CU over the limit is rejected fail-closed
   (`compute_unit_overrun_is_rejected_fail_closed`).
-- v1 sealed design note: the priority fee is a fixed lamports total embedded
-  in the message (not price×CU), so the measured-CU check is an invariant,
-  not a repricing; true repricing happens before the gate.
+- V1 embeds an absolute lamport total, not a price×CU formula. In
+  `Fixed` mode the quoted total is priced before composition.
+- In `Measured` mode a provisional zero-priority-fee plan is used only to
+  reach bounded simulation; it is not executable eligibility. After the
+  measured CU limit is known, the engine computes the final absolute fee from
+  the retained route-scoped samples (or the configured price fallback), then
+  re-prices the ledger and re-checks the net-profit floor and RiskGate. If the
+  fee changed, the transaction is rebuilt with updated closing min-out floors
+  and the exact final message is simulated again before `Executor::execute`
+  can sign or submit. The executor performs its own final admission.
 
 ## 6. Economic profit single authority — VERIFIED
 
@@ -82,3 +89,12 @@ and authoritative for lamport costs; the gate recomputes lamport totals from
 the ledger itself. Duplicate accounting is prevented by ledger rebuild on
 repricing (lib.rs:112 comment in arb-strategy/src/lib.rs) — covered by the
 repricing tests in arb-executor.
+
+
+## Analytical principal sizing (December 2026)
+
+The production amount-selection path now avoids candidate-amount probing. Each adapter provides fee-adjusted, contiguous analytical curve segments. The route composes their M?bius transforms and solves the marginal-net-profit condition on each analytically derived interval. Kamino minimum/proportional origination fees and Jito minimum/proportional/capped profit-share branches are modeled; fixed transaction costs are included but do not change the derivative while constant.
+
+Raydium CPMM and eligible DAMM v2 pools have a full rational curve. Raydium CLMM currently exposes only its active tick; Meteora DLMM exposes only hydrated fixed-fee bins (without limit-order depth). These partial profiles are accepted only if the derivative turns before their known edge; otherwise the route is rejected. Variable fee and Token-2022 transfer-fee cases do not receive a guessed curve. See docs/12-analytical-dynamic-loan-sizing.md.
+
+The actual selected amount is quoted once and remains subject to exact fee-ledger, risk, measured-CU, final-priority-fee and simulation gates. Because CU can vary as ticks/bins are crossed, final measured execution costs can still reject the analytical optimum; the engine deliberately does not try alternative principals.

@@ -129,8 +129,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .zip([&mut balance_x_raw, &mut balance_y_raw])
         {
             if let Some(Some(acc)) = reserve_raw.get(reserve) {
-                if acc.len() >= 72 {
-                    *amount = u64::from_le_bytes(acc[64..72].try_into().expect("8 bytes"));
+                if let Some(bytes) = acc.get(64..72).and_then(|b| b.try_into().ok()) {
+                    *amount = u64::from_le_bytes(bytes);
                 }
             }
         }
@@ -212,20 +212,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         };
         let need_b = if rep_b.x_mint == mid { "X->Y" } else { "Y->X" };
         let verdict = match (depth_a, depth_b) {
-            _ if depth_a.unwrap().keys.is_empty() => {
+            (Some(a), Some(_b)) if a.keys.is_empty() => {
                 format!("REJECT pool_a: no bin array with liquidity in required direction ({need_a}) within take range {take_count}")
             }
-            _ if depth_b.unwrap().keys.is_empty() => {
+            (Some(_a), Some(b)) if b.keys.is_empty() => {
                 format!("REJECT pool_b: no bin array with liquidity in required direction ({need_b}) within take range {take_count}")
             }
-            _ => {
-                let a = depth_a.unwrap();
-                let b = depth_b.unwrap();
+            (Some(a), Some(b)) => {
                 format!(
                     "OK | absorbable loan input: pool_a {} raw, pool_b {} raw",
                     a.absorbable_input, b.absorbable_input
                 )
             }
+            _ => "REJECT: missing directional depth for one of the pools".to_string(),
         };
         println!("  verdict: {verdict}");
         let over_bound = [depth_a, depth_b]

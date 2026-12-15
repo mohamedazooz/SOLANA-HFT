@@ -24,6 +24,8 @@ ignores a leading UTF-8 BOM.
 | --poll-ms <MS> | 1000 | Maximum wait for the next WebSocket event; it is not account polling |
 | --once | off | Bootstrap and run one engine cycle, then exit |
 | --max-cycles <N> | unbounded | Stop after N engine evaluation cycles |
+| --max-live-submits <N> | unbounded | Sign at most N live submissions, engage the kill switch, and exit after landing confirmation. Evaluation of remaining loops in that cycle is sequential and stops at the budget. |
+| --max-runtime-secs <SECS> | unbounded | Exit when the search window ends and no live submission was sent. A submission already in flight still waits up to 120 seconds for landing status. |
 | --max-consecutive-failures <N> | 10 | Engage the kill switch after N consecutive failing cycles/recoveries |
 
 RUST_LOG controls tracing (info default; debug adds per-event and per-cycle

@@ -7,10 +7,12 @@ use arb_executor::metrics::Metrics;
 use arb_ingestion::FeedEvent;
 use tracing::{debug, error, info, warn};
 
+use crate::bot::Bot;
 use crate::feed::{
     has_disconnect_after, process_account_updates, record_cycle_outcome, try_recover_degraded,
     FeedState,
 };
+use crate::live_submit::LIVE_SUBMIT_CONFIRM_WAIT;
 use crate::util::now_ms;
 
 pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
@@ -81,6 +83,9 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     ) {
         return Ok(1);
     }
+    if bot.bounded_run_should_exit() {
+        return Ok(0);
+    }
     if cycle_limit.is_some_and(|limit| cycles >= limit) {
         info!(cycles, "cycle limit reached; exiting");
         return Ok(0);
@@ -121,6 +126,9 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         }
 
         bot.poll_pending();
+        if bot.bounded_run_should_exit() {
+            return Ok(0);
+        }
 
         if (!feed_state.is_live() || bot.store.is_uncertain()) && bot.feed.is_healthy() {
             if feed_state.is_live() {
@@ -287,5 +295,45 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                 }
             }
         }
+    }
+}
+
+impl Bot {
+    /// Exit after the live-submit budget settles, or when the search window ends
+    /// with no submission. Confirmation wait outranks the runtime cap so a
+    /// signature already sent is polled before the process stops.
+    pub(crate) fn bounded_run_should_exit(&mut self) -> bool {
+        if self.live_submit_budget.is_exhausted() {
+            self.poll_pending();
+            if self.pending.is_empty() {
+                info!(
+                    used = self.live_submit_budget.used(),
+                    "live submit budget exhausted and pending submissions settled; exiting"
+                );
+                return true;
+            }
+            let marked = *self
+                .budget_exhausted_at
+                .get_or_insert_with(std::time::Instant::now);
+            if marked.elapsed() >= LIVE_SUBMIT_CONFIRM_WAIT {
+                warn!(
+                    pending = self.pending.len(),
+                    wait_secs = LIVE_SUBMIT_CONFIRM_WAIT.as_secs(),
+                    "live submit confirmation wait elapsed; exiting with status still pending"
+                );
+                return true;
+            }
+            return false;
+        }
+        if let Some(limit) = self.max_runtime {
+            if self.search_started_at.elapsed() >= limit {
+                info!(
+                    limit_secs = limit.as_secs(),
+                    "max runtime reached before a live submit; exiting"
+                );
+                return true;
+            }
+        }
+        false
     }
 }

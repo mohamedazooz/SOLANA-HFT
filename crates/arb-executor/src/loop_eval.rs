@@ -2,14 +2,14 @@
 
 use crate::engine::{Engine, MIN_LOAN_AMOUNT};
 use crate::landing::LandingTracker;
-use arb_errors::{ArbError, ArbResult};
+use arb_config::ComputeUnitLimitMode;
+use arb_errors::{ArbError, ArbResult, RiskRejection};
+use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{
-    optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds, SizingReport,
-};
+use arb_strategy::optimizer::{optimize_loan_amount_analytical, SizingBounds, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
@@ -22,7 +22,9 @@ pub struct PreparedLoop {
     pub view: SnapshotView,
     pub plan: ArbPlan,
     pub priority_fee_lamports: u64,
+    pub priority_fee_samples: Vec<u64>,
     pub tip_lamports: u64,
+    pub raw_per_lamport: Option<(u64, u64)>,
     pub oracle_quote: Option<OracleQuote>,
     pub sizing: SizingReport,
     pub min_out_a: u64,
@@ -38,10 +40,9 @@ pub struct LoopEvaluationOutcome {
     pub prepared: Option<PreparedLoop>,
 }
 
-/// Scores a plan under the fee-bucketed landing probability and dynamic tip
-/// policy. `modeled_tip_lamports` is the tip already included in net profit
-/// (zero during the first sizing pass); add it back before subtracting the
-/// candidate tip so convergence never charges the same tip twice.
+/// Rank a candidate route for landing probability. This is a route-selection
+/// score at the caller's fixed probe amount; it is not the principal optimizer.
+/// Production loan sizing is performed separately by the analytical derivative.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn landing_ev_score_parts(
     gross_profit_raw: i128,
@@ -104,31 +105,8 @@ pub(crate) fn landing_ev_score_parts(
     (ev, scored_net_profit_raw)
 }
 
-fn landing_ev_score(
-    plan: &ArbPlan,
-    priority_fee_lamports: u64,
-    tip_profit_bps: u16,
-    raw_per_lamport: Option<(u64, u64)>,
-    max_tip_lamports: u64,
-    prior_landing_bps: u16,
-    tracker: Option<&LandingTracker>,
-) -> (i128, i128) {
-    landing_ev_score_parts(
-        plan.gross_profit_raw,
-        plan.net_profit_raw,
-        &plan.loop_def.loan_mint,
-        priority_fee_lamports,
-        tip_profit_bps,
-        raw_per_lamport,
-        max_tip_lamports,
-        prior_landing_bps,
-        tracker,
-        0,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-fn breakdown_from_plan(
+pub(crate) fn breakdown_from_plan(
     plan: &ArbPlan,
     network_fee_lamports: u64,
     priority_fee_lamports: u64,
@@ -245,8 +223,20 @@ impl Engine {
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
+        let (quoted_priority_fee_lamports, priority_fee_samples) = self
+            .resolve_priority_fee_quote(
+                &[loop_def.pool_a, loop_def.pool_b],
+                self.risk.compute_unit_limit,
+            )?;
+        // In measured mode the configured CU ceiling is only a provisional
+        // upper bound. Use known costs to reach simulation; the actual
+        // priority fee is priced and re-admitted after CU measurement.
         let priority_fee_lamports =
-            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
+            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                0
+            } else {
+                quoted_priority_fee_lamports
+            };
         let costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -254,31 +244,33 @@ impl Engine {
             raw_per_lamport,
         };
 
-        let landing_tracker = self.landing_tracker.as_deref();
-        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let optimized = optimize_loan_amount_scored(
+        // One derivative solve chooses the amount. The adapter curve is
+        // composed from one coherent snapshot; the exact quote path is called
+        // once for that amount and remains authoritative for all fee rounding.
+        let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let tip_policy = if tip_bps == 0 || self.risk.max_tip_lamports < MIN_BUNDLE_TIP_LAMPORTS {
+            None
+        } else {
+            let raw_per_lamport = raw_per_lamport.ok_or_else(|| {
+                ArbError::Risk(RiskRejection::UnknownFeeInput(
+                    "dynamic Jito tip requires a loan-mint lamport valuation".into(),
+                ))
+            })?;
+            Some(ProfitSharePolicy {
+                profit_bps: tip_bps,
+                raw_per_lamport,
+                min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                max_tip_lamports: self.risk.max_tip_lamports,
+            })
+        };
+        let optimized = optimize_loan_amount_analytical(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
-            ScoredSizingOptions {
-                bounds,
-                max_candidates: self.strategy.optimizer_candidates,
-                depth_utilization_bps: self.strategy.borrow_liquidity_utilization_bps,
-                depth_safety_bps: self.strategy.borrow_depth_safety_bps,
-                costs: &costs,
-                score: |candidate: &ArbPlan| {
-                    landing_ev_score(
-                        candidate,
-                        priority_fee_lamports,
-                        tip_profit_bps,
-                        raw_per_lamport,
-                        self.risk.max_tip_lamports,
-                        self.strategy.landing_prior_bps,
-                        landing_tracker,
-                    )
-                },
-            },
+            bounds,
+            &costs,
+            tip_policy,
         );
         let report = match optimized {
             Ok(report) => {
@@ -516,6 +508,11 @@ impl Engine {
             });
         }
 
+        let decision = if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+            "measured_cu_preflight_pending"
+        } else {
+            "execution_ready"
+        };
         let breakdown = breakdown_from_plan(
             &plan,
             self.lamports_per_signature,
@@ -523,7 +520,7 @@ impl Engine {
             tip_lamports,
             self.risk.min_net_profit_raw,
             plan.provenance.slot.0,
-            "execution_ready",
+            decision,
             None,
         );
 
@@ -534,7 +531,9 @@ impl Engine {
                 view,
                 plan,
                 priority_fee_lamports,
+                priority_fee_samples,
                 tip_lamports,
+                raw_per_lamport,
                 oracle_quote,
                 sizing: report,
                 min_out_a,

@@ -381,7 +381,10 @@ where
             }
         }
     }
-    Err(anyhow::anyhow!("{what} failed after retries: {}", last.expect("retried")).into())
+    let Some(last) = last else {
+        return Err(anyhow::anyhow!("{what} failed after retries: no error recorded").into());
+    };
+    Err(anyhow::anyhow!("{what} failed after retries: {last}").into())
 }
 
 fn fetch_lb_pairs(rpc: &RpcClient) -> Result<Vec<PoolRow>, Box<dyn std::error::Error>> {
@@ -421,20 +424,31 @@ fn fetch_lb_pairs(rpc: &RpcClient) -> Result<Vec<PoolRow>, Box<dyn std::error::E
         if status > 1 {
             continue;
         }
-        let mint = |off: usize| Pubkey::new_from_array(data[off..off + 32].try_into().expect("32"));
-        let reserve =
-            |off: usize| Pubkey::new_from_array(data[off..off + 32].try_into().expect("32"));
+        let truncated = || -> Box<dyn std::error::Error> {
+            anyhow::anyhow!("lb_pair payload truncated for account {pubkey}").into()
+        };
+        let read_pubkey = |off: usize| -> Result<Pubkey, Box<dyn std::error::Error>> {
+            let bytes = data.get(off..off + 32).ok_or_else(truncated)?;
+            let raw = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("lb_pair field at {off} not 32 bytes"))?;
+            Ok(Pubkey::new_from_array(raw))
+        };
+        let bin_step_bytes = data
+            .get(REL_BIN_STEP..REL_BIN_STEP + 2)
+            .ok_or_else(truncated)?;
+        let bin_step_raw: [u8; 2] = bin_step_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("lb_pair bin_step not 2 bytes"))?;
         pools.push(PoolRow {
             pubkey,
-            x_mint: mint(REL_X_MINT),
-            y_mint: mint(REL_Y_MINT),
-            reserve_x: reserve(REL_RESERVE_X),
-            reserve_y: reserve(REL_RESERVE_Y),
+            x_mint: read_pubkey(REL_X_MINT)?,
+            y_mint: read_pubkey(REL_Y_MINT)?,
+            reserve_x: read_pubkey(REL_RESERVE_X)?,
+            reserve_y: read_pubkey(REL_RESERVE_Y)?,
             amount_x: 0,
             amount_y: 0,
-            bin_step: u16::from_le_bytes(
-                data[REL_BIN_STEP..REL_BIN_STEP + 2].try_into().expect("2"),
-            ),
+            bin_step: u16::from_le_bytes(bin_step_raw),
             pair_type: data[REL_PAIR_TYPE],
         });
     }
@@ -495,11 +509,8 @@ fn hydrate_top_groups(
         )?;
         for (account, key) in accounts.into_iter().zip(chunk.iter()) {
             if let Some(account) = account {
-                if account.data.len() >= 72 {
-                    amounts.insert(
-                        *key,
-                        u64::from_le_bytes(account.data[64..72].try_into().expect("72 bytes")),
-                    );
+                if let Some(bytes) = account.data.get(64..72).and_then(|b| b.try_into().ok()) {
+                    amounts.insert(*key, u64::from_le_bytes(bytes));
                 }
             }
         }

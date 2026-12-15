@@ -256,8 +256,10 @@ impl ClmmBitmapExtension {
         tick_spacing: u16,
     ) -> ArbResult<(bool, i32)> {
         let (_, tickarray_bitmap) = self.get_bitmap(tick_array_start_index, tick_spacing)?;
-        let offset_in_bitmap = tick_array_offset_in_bitmap(tick_array_start_index, tick_spacing);
-        let initialized = tickarray_bitmap.bit(offset_in_bitmap as usize);
+        let offset_in_bitmap = tick_array_offset_in_bitmap(tick_array_start_index, tick_spacing)?;
+        let bit_index = usize::try_from(offset_in_bitmap)
+            .map_err(|_| ArbError::Protocol("extension bitmap offset is negative".into()))?;
+        let initialized = tickarray_bitmap.bit(bit_index);
         Ok((initialized, tick_array_start_index))
     }
 
@@ -287,12 +289,12 @@ impl ClmmBitmapExtension {
 
         let (_, tickarray_bitmap) = self.get_bitmap(next_tick_array_start_index, tick_spacing)?;
 
-        Ok(next_initialized_tick_array_in_bitmap(
+        next_initialized_tick_array_in_bitmap(
             tickarray_bitmap,
             next_tick_array_start_index,
             tick_spacing,
             zero_for_one,
-        ))
+        )
     }
 }
 
@@ -337,21 +339,24 @@ pub(super) fn get_bitmap_offset(tick_index: i32, tick_spacing: u16) -> ArbResult
 }
 
 /// `TickArrayBitmapExtension::tick_array_offset_in_bitmap`.
-pub(super) fn tick_array_offset_in_bitmap(tick_array_start_index: i32, tick_spacing: u16) -> i32 {
+pub(super) fn tick_array_offset_in_bitmap(
+    tick_array_start_index: i32,
+    tick_spacing: u16,
+) -> ArbResult<i32> {
     let ticks_in_one_bitmap = max_tick_in_tickarray_bitmap(tick_spacing);
     let m = tick_array_start_index.unsigned_abs() % ticks_in_one_bitmap.unsigned_abs();
     let mut offset = m / ClmmTickArrayState::tick_count(tick_spacing).unsigned_abs();
     if tick_array_start_index < 0 && m != 0 {
         offset = TICK_ARRAY_BITMAP_SIZE.unsigned_abs() - offset;
     }
-    i32::try_from(offset).expect("bitmap offset fits i32")
+    i32::try_from(offset).map_err(|_| ArbError::Protocol("bitmap offset does not fit i32".into()))
 }
 
 /// `tick_array_bit_map::get_bitmap_tick_boundary`.
 pub(super) fn get_bitmap_tick_boundary(
     tick_array_start_index: i32,
     tick_spacing: u16,
-) -> (i32, i32) {
+) -> ArbResult<(i32, i32)> {
     let ticks_in_one_bitmap = max_tick_in_tickarray_bitmap(tick_spacing);
     let mut m = tick_array_start_index.unsigned_abs() / ticks_in_one_bitmap.unsigned_abs();
     if tick_array_start_index < 0
@@ -359,12 +364,12 @@ pub(super) fn get_bitmap_tick_boundary(
     {
         m += 1;
     }
-    let min_value =
-        i32::try_from(m * ticks_in_one_bitmap.unsigned_abs()).expect("bitmap boundary fits i32");
+    let min_value = i32::try_from(m * ticks_in_one_bitmap.unsigned_abs())
+        .map_err(|_| ArbError::Protocol("bitmap boundary does not fit i32".into()))?;
     if tick_array_start_index < 0 {
-        (-min_value, -min_value + ticks_in_one_bitmap)
+        Ok((-min_value, -min_value + ticks_in_one_bitmap))
     } else {
-        (min_value, min_value + ticks_in_one_bitmap)
+        Ok((min_value, min_value + ticks_in_one_bitmap))
     }
 }
 
@@ -374,33 +379,36 @@ fn next_initialized_tick_array_in_bitmap(
     next_tick_array_start_index: i32,
     tick_spacing: u16,
     zero_for_one: bool,
-) -> (bool, i32) {
+) -> ArbResult<(bool, i32)> {
     let (bitmap_min_tick_boundary, bitmap_max_tick_boundary) =
-        get_bitmap_tick_boundary(next_tick_array_start_index, tick_spacing);
-    let offset_in_bitmap = tick_array_offset_in_bitmap(next_tick_array_start_index, tick_spacing);
+        get_bitmap_tick_boundary(next_tick_array_start_index, tick_spacing)?;
+    let offset_in_bitmap = tick_array_offset_in_bitmap(next_tick_array_start_index, tick_spacing)?;
     if zero_for_one {
-        let offset_bit_map =
-            tickarray_bitmap.shift_left((TICK_ARRAY_BITMAP_SIZE - 1 - offset_in_bitmap) as usize);
+        let shift = usize::try_from(TICK_ARRAY_BITMAP_SIZE - 1 - offset_in_bitmap)
+            .map_err(|_| ArbError::Protocol("extension bitmap shift is negative".into()))?;
+        let offset_bit_map = tickarray_bitmap.shift_left(shift);
         if offset_bit_map.is_zero() {
-            (false, bitmap_min_tick_boundary)
+            Ok((false, bitmap_min_tick_boundary))
         } else {
             let next_bit = i32::from(offset_bit_map.leading_zeros() as u16);
             let next_array_start_index = next_tick_array_start_index
                 - next_bit * ClmmTickArrayState::tick_count(tick_spacing);
-            (true, next_array_start_index)
+            Ok((true, next_array_start_index))
         }
     } else {
-        let offset_bit_map = tickarray_bitmap.shift_right(offset_in_bitmap as usize);
+        let shift = usize::try_from(offset_in_bitmap)
+            .map_err(|_| ArbError::Protocol("extension bitmap offset is negative".into()))?;
+        let offset_bit_map = tickarray_bitmap.shift_right(shift);
         if offset_bit_map.is_zero() {
-            (
+            Ok((
                 false,
                 bitmap_max_tick_boundary - ClmmTickArrayState::tick_count(tick_spacing),
-            )
+            ))
         } else {
             let next_bit = i32::from(offset_bit_map.trailing_zeros() as u16);
             let next_array_start_index = next_tick_array_start_index
                 + next_bit * ClmmTickArrayState::tick_count(tick_spacing);
-            (true, next_array_start_index)
+            Ok((true, next_array_start_index))
         }
     }
 }
@@ -425,7 +433,8 @@ pub fn check_current_tick_array_is_initialized(
     if tick_current < 0 && tick_current % multiplier != 0 {
         compressed -= 1;
     }
-    let bit_pos = usize::try_from(compressed.unsigned_abs()).expect("compressed fits usize");
+    let bit_pos = usize::try_from(compressed.unsigned_abs())
+        .map_err(|_| ArbError::Protocol("compressed tick index is negative".into()))?;
     let initialized = bit_map.bit(bit_pos);
     Ok((initialized, (compressed - 512) * multiplier))
 }
@@ -457,22 +466,29 @@ pub fn next_initialized_tick_array_start_index(
     if next_tick_array_start_index < 0 && next_tick_array_start_index % multiplier != 0 {
         compressed -= 1;
     }
-    let bit_pos = usize::try_from(compressed.unsigned_abs()).expect("compressed fits usize");
+    let bit_pos = usize::try_from(compressed.unsigned_abs())
+        .map_err(|_| ArbError::Protocol("compressed tick index is negative".into()))?;
     Ok(if zero_for_one {
         let shifted = bit_map.shift_left(1024 - bit_pos - 1);
         if shifted.is_zero() {
             None
         } else {
-            let next_bit = i32::try_from(shifted.leading_zeros()).expect("fits");
-            Some((i32::try_from(bit_pos).expect("fits") - next_bit - 512) * multiplier)
+            let bit_pos_i32 = i32::try_from(bit_pos)
+                .map_err(|_| ArbError::Protocol("bitmap bit position overflows i32".into()))?;
+            let next_bit = i32::try_from(shifted.leading_zeros())
+                .map_err(|_| ArbError::Protocol("leading-zero count overflows i32".into()))?;
+            Some((bit_pos_i32 - next_bit - 512) * multiplier)
         }
     } else {
         let shifted = bit_map.shift_right(bit_pos);
         if shifted.is_zero() {
             None
         } else {
-            let next_bit = i32::try_from(shifted.trailing_zeros()).expect("fits");
-            Some((i32::try_from(bit_pos).expect("fits") + next_bit - 512) * multiplier)
+            let bit_pos_i32 = i32::try_from(bit_pos)
+                .map_err(|_| ArbError::Protocol("bitmap bit position overflows i32".into()))?;
+            let next_bit = i32::try_from(shifted.trailing_zeros())
+                .map_err(|_| ArbError::Protocol("trailing-zero count overflows i32".into()))?;
+            Some((bit_pos_i32 + next_bit - 512) * multiplier)
         }
     })
 }

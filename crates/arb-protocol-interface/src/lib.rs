@@ -235,6 +235,18 @@ pub trait FlashLoanSource: Send + Sync {
     fn flash_fee_fraction(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<(u64, u64)> {
         None
     }
+
+    /// Flat minimum origination fee, in raw loan-mint units. Returns None
+    /// when the fee schedule cannot be modeled analytically.
+    fn flash_fee_minimum_raw(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<u64> {
+        Some(0)
+    }
+
+    /// Maximum currently borrowable principal, in raw reserve units.
+    /// Returns None when the source cannot establish a coherent liquidity cap.
+    fn flash_loan_max_amount(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<u64> {
+        None
+    }
 }
 
 /// Accounts discovered for one pool: `required` keys must exist in every view
@@ -319,6 +331,40 @@ pub struct DepthBoundary {
     pub marginal_rate: (u128, u128),
 }
 
+/// One exact analytical swap-curve segment, expressed in cumulative raw-token
+/// coordinates. Trading fees must already be reflected in the curve.
+///
+/// Within a segment:
+/// y = output_start + p * (x - input_start) / (1 + (x - input_start) / R)
+/// where p is marginal_rate_num / marginal_rate_den and
+/// R is virtual_input_reserve_num / virtual_input_reserve_den.
+/// A zero virtual-reserve numerator denotes a linear segment (DLMM bin).
+///
+/// input_capacity is the gross input width, including input-side fees.
+/// Token-2022 transfer-fee curves and amount-dependent fee schedules must not
+/// be represented unless their exact piecewise behavior is segmented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyticCurveSegment {
+    pub input_start: u128,
+    pub output_start: u128,
+    pub input_capacity: u128,
+    pub marginal_rate_num: u128,
+    pub marginal_rate_den: u128,
+    pub virtual_input_reserve_num: u128,
+    pub virtual_input_reserve_den: u128,
+}
+
+/// The analytical profile may be incomplete at its final hydrated boundary.
+/// A global optimum is still valid when the derivative has crossed the
+/// repayment slope before that boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyticCurveProfile {
+    pub segments: Vec<AnalyticCurveSegment>,
+    /// True only when the adapter certifies non-increasing marginal output.
+    pub monotone_concave: bool,
+    pub complete: bool,
+}
+
 /// One DEX integration. Implemented by protocol crates (`arb-meteora-dlmm`,
 /// future `arb-raydium-cpmm`, ...); consumed by the routing/optimizer layer.
 pub trait DexAdapter: Send + Sync {
@@ -393,6 +439,18 @@ pub trait DexAdapter: Send + Sync {
         _view: &SnapshotView,
         _swap_for_y: SwapForY,
     ) -> Option<Vec<DepthBoundary>> {
+        None
+    }
+
+    /// Exact piecewise rational curve for analytical loan sizing. None means
+    /// fees, transfer fees, liquidity transitions or rounding cannot be
+    /// represented faithfully by this adapter.
+    fn analytic_curve_profile(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
         None
     }
 

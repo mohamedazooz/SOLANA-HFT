@@ -12,7 +12,10 @@
 use crate::single_bin::{
     optimal_single_bin_borrow, AmmLeg, Fraction, SingleBinLeg, SingleBinModel,
 };
-use crate::{derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan, ExternalCosts};
+use crate::{
+    convert_costs_conservative, derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan,
+    ExternalCosts,
+};
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth, PoolMechanism};
 use arb_types::SnapshotView;
@@ -110,6 +113,92 @@ impl SizingReport {
     }
 }
 
+/// Solve the route's optimal principal analytically, then request exactly one
+/// protocol quote for that selected size. No candidate ladder, binary search,
+/// grid, local refinement, or quote-at-many-sizes fallback is permitted.
+pub fn optimize_loan_amount_analytical(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+) -> ArbResult<SizingReport> {
+    let started = Instant::now();
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid analytical sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let direction_a = derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)?;
+    let direction_b = derive_leg_direction(
+        dex,
+        &loop_def.pool_b,
+        view,
+        &direction_a.output_mint,
+        Some(&loop_def.loan_mint),
+    )?;
+    let modeled_dynamic_tip = if tip_policy.is_some() {
+        costs.tip_lamports
+    } else {
+        0
+    };
+    let fixed_external_lamports = costs
+        .total_lamports()?
+        .checked_sub(modeled_dynamic_tip)
+        .ok_or_else(|| ArbError::Optimizer("dynamic tip exceeds modeled external costs".into()))?;
+    let fixed_external_cost_raw = convert_costs_conservative(
+        fixed_external_lamports,
+        &loop_def.loan_mint,
+        costs.raw_per_lamport,
+    )?;
+    let analytic_hops = [
+        crate::analytical::AnalyticalHop {
+            pool: loop_def.pool_a,
+            swap_for_y: direction_a.swap_for_y,
+        },
+        crate::analytical::AnalyticalHop {
+            pool: loop_def.pool_b,
+            swap_for_y: direction_b.swap_for_y,
+        },
+    ];
+    let analytic =
+        crate::analytical::optimize_analytical_route(crate::analytical::AnalyticalRouteRequest {
+            hops: &analytic_hops,
+            flash_reserve: &loop_def.flash_reserve,
+            flash_source,
+            dex,
+            view,
+            min_loan_amount: bounds.min_loan_amount,
+            max_loan_amount: bounds.max_loan_amount,
+            fixed_external_cost_raw,
+            tip_policy,
+        })?;
+    let plan = evaluate_loop(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        analytic.loan_amount,
+        costs,
+    )?;
+    let net_positive = plan.net_profit_raw > 0;
+    Ok(SizingReport {
+        plan,
+        evaluated: 1,
+        infeasible: 0,
+        skipped_by_budget: 0,
+        total_candidates: 1,
+        depth_capped_max: None,
+        analytic_estimate: Some(analytic.loan_amount),
+        min_profitable_input: net_positive.then_some(analytic.loan_amount),
+        max_safe_input: analytic.loan_amount,
+        elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+    })
+}
+
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SizingHint {
@@ -123,7 +212,8 @@ struct SizingHint {
     segment_analytic_candidates: Vec<u64>,
 }
 
-/// Search the loan-size domain and return the best feasible plan.
+/// Legacy bounded amount search retained for compatibility/tests. Production
+/// engine sizing uses optimize_loan_amount_analytical instead.
 ///
 /// The evaluation is memoized per loan amount: the same view is reused for the
 /// whole search, so a candidate's net profit is a pure function of its size.
@@ -152,7 +242,8 @@ pub fn optimize_loan_amount(
     )
 }
 
-/// Search the same bounded candidate set using a caller-provided deterministic
+/// Legacy scored candidate search retained for compatibility/tests. Production
+/// engine sizing uses optimize_loan_amount_analytical instead. Search the same bounded candidate set using a caller-provided deterministic
 /// score. The first tuple element is the primary objective; the second is a
 /// tie-breaker. The existing API above remains max-net-profit compatible.
 pub fn optimize_loan_amount_scored<F>(
@@ -331,7 +422,9 @@ where
             // Re-read the best point each iteration. The previous version
             // captured the initial best amount and kept probing around it
             // even after a better point had been found.
-            let current = best_amount.expect("checked above");
+            let Some(current) = best_amount else {
+                break;
+            };
             let upsides = [
                 current.saturating_sub(step).max(bounds.min_loan_amount),
                 current.saturating_add(step).min(bounds.max_loan_amount),

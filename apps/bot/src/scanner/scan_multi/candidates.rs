@@ -1,5 +1,32 @@
 use super::*;
-use std::collections::BTreeMap;
+use arb_strategy::graph::RouteGraph;
+use std::collections::{BTreeMap, HashSet};
+
+/// Identity for a two-pool cycle. The Bellman quote optimizer hydrates
+/// both directions of each pool and searches the two-pool graph itself, so
+/// reversing the candidate's pool order must not schedule a duplicate exact
+/// quote. Loan mint and flash reserve remain part of identity because they
+/// have different repayment/fee/liquidity semantics.
+pub(super) fn two_leg_candidate_identity(
+    flash_reserve: Pubkey,
+    loan_mint: Pubkey,
+    wsol_reserve: Option<Pubkey>,
+    pool_a: Pubkey,
+    pool_b: Pubkey,
+) -> (Pubkey, Pubkey, Option<Pubkey>, Pubkey, Pubkey) {
+    let (first_pool, second_pool) = if pool_a <= pool_b {
+        (pool_a, pool_b)
+    } else {
+        (pool_b, pool_a)
+    };
+    (
+        flash_reserve,
+        loan_mint,
+        wsol_reserve,
+        first_pool,
+        second_pool,
+    )
+}
 
 pub(super) fn build_candidates(
     pools: &[Pool],
@@ -31,9 +58,20 @@ pub(super) fn build_candidates(
             mint: reserve.mint,
         })
         .collect::<Vec<_>>();
+    let mut seen_cycle_identities = HashSet::new();
     crate::universe::two_leg_loops(&inventory_pools, &inventory_reserves)
         .into_iter()
         .filter_map(|loop_def| {
+            let identity = two_leg_candidate_identity(
+                loop_def.flash_reserve,
+                loop_def.loan_mint,
+                wsol_reserve,
+                loop_def.pool_a,
+                loop_def.pool_b,
+            );
+            if !seen_cycle_identities.insert(identity) {
+                return None;
+            }
             let pool_a = *pool_by_key.get(&loop_def.pool_a)?;
             let pool_b = *pool_by_key.get(&loop_def.pool_b)?;
             Some(Candidate {

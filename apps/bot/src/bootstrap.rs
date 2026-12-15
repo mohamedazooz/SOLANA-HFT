@@ -366,9 +366,15 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     }
+    let Some(primary_ws_endpoint) = ws_endpoints.first() else {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "WS_URL",
+            reason: "required: configure one primary WebSocket endpoint".into(),
+        }));
+    };
     info!(
         websocket_providers = ws_endpoints.len(),
-        websocket_primary = %redacted_url(ws_endpoints.first().expect("ws url")),
+        websocket_primary = %redacted_url(primary_ws_endpoint),
         pipeline_capacity = config.runtime.pipeline_capacity,
         "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
     );
@@ -761,6 +767,13 @@ pub(crate) fn bootstrap(
         cluster: format!("{:?}", config.cluster),
         live_submit_enabled: landing == LandingDecision::LiveSubmit,
         pool_dex_map,
+        live_submit_budget: match args.max_live_submits {
+            Some(max) => crate::live_submit::LiveSubmitBudget::limited(max),
+            None => crate::live_submit::LiveSubmitBudget::unlimited(),
+        },
+        max_runtime: args.max_runtime_secs.map(Duration::from_secs),
+        search_started_at: Instant::now(),
+        budget_exhausted_at: None,
     };
     let initial_snapshot = bot.dashboard_snapshot(0);
     if let Ok(mut tg) = bot.telegram.lock() {

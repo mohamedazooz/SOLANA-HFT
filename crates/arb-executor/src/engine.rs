@@ -1,4 +1,4 @@
-//! Engine orchestration: account store -> coherent view -> bounded sizing ->
+//! Engine orchestration: account store -> coherent view -> analytical sizing ->
 //! risk gate -> composition -> sealing -> simulation-first execution.
 //!
 //! The engine is pure orchestration: every protocol decision lives in the
@@ -8,20 +8,20 @@
 
 use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
-use crate::loop_eval::{landing_ev_score_parts, PreparedLoop};
+use crate::loop_eval::{breakdown_from_plan, landing_ev_score_parts, PreparedLoop};
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
+use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, evaluate_multi_hop_route, MultiHopRoute,
-    MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_analytical, MultiHopAnalyticalRequest, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -33,8 +33,9 @@ use arb_tx::{
     TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE, MAX_COMPUTE_UNIT_LIMIT,
     MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
-use arb_types::{ClockContext, FeeEntry, SnapshotView, SwapForY};
+use arb_types::{ClockContext, FeeEntry, OpportunityStage, SnapshotView, SwapForY};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
 /// can reveal new accounts (bitmap extensions, additional bin/tick arrays) only
@@ -43,6 +44,10 @@ use std::sync::Arc;
 /// and the loop must not be quoted on partial state.
 const MAX_DISCOVERY_ROUNDS: usize = 8;
 
+/// Route selection must explore more than the minimum loan size, but stay
+/// cheaper than the full execution sizing pass across all ready routes.
+/// Keep multi-hop preselection bounded even when the execution optimizer uses
+/// its adaptive/default budget. Zero means the default preselection budget.
 /// Clamp operator-configured discovery convergence work to the documented
 /// safety budget. Zero is treated as one round for legacy/deserialized configs;
 /// config validation rejects zero on normal startup.
@@ -365,38 +370,68 @@ impl Engine {
         )
     }
 
-    /// Resolves the v1 total priority fee. A live source is authoritative when
-    /// it returns samples; an RPC failure propagates (an unknown fee is a
-    /// rejection, docs/07). The configured price remains the fallback and the
-    /// hard cap.
-    pub(crate) fn resolve_priority_fee_lamports(
+    /// Resolves a v1 total priority fee using the CU limit that will be
+    /// requested by the transaction. RPC samples are retained with the quote
+    /// so measured-CU repricing can reuse the same route-scoped observation
+    /// without a second network request.
+    pub(crate) fn resolve_priority_fee_quote(
         &self,
         writable: &[solana_pubkey::Pubkey],
+        compute_unit_limit: u32,
+    ) -> ArbResult<(u64, Vec<u64>)> {
+        let Some(source) = &self.priority_fee_source else {
+            return Ok((
+                self.priority_fee_for_compute_unit_limit(&[], compute_unit_limit)?,
+                Vec::new(),
+            ));
+        };
+        let samples = source.recent_priority_fees(writable)?;
+        let fee = self.priority_fee_for_compute_unit_limit(&samples, compute_unit_limit)?;
+        Ok((fee, samples))
+    }
+
+    /// Resolve a priority fee from already-fetched samples for a particular
+    /// CU limit. This is pure with respect to RPC and keeps the v1 fee total
+    /// synchronized with the final measured transaction budget.
+    pub(crate) fn priority_fee_for_compute_unit_limit(
+        &self,
+        samples: &[u64],
+        compute_unit_limit: u32,
     ) -> ArbResult<u64> {
+        if compute_unit_limit == 0 || compute_unit_limit > MAX_COMPUTE_UNIT_LIMIT {
+            return Err(ArbError::Math(arb_errors::MathError::InvalidFixedOperand));
+        }
+
         let configured_total = arb_math::mul_div_ceil(
             u128::from(self.risk.max_compute_unit_price),
-            u128::from(self.risk.compute_unit_limit),
+            u128::from(compute_unit_limit),
             1_000_000,
         )?;
         let configured_total = u64::try_from(configured_total)
             .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
             .min(self.risk.max_priority_fee_lamports);
 
-        let Some(source) = &self.priority_fee_source else {
+        if samples.is_empty() {
             return Ok(configured_total);
-        };
-        let samples = source.recent_priority_fees(writable)?;
-        let estimated = estimate_priority_fee(
-            &samples,
-            self.strategy.priority_fee_percentile_bps,
-            self.risk.compute_unit_limit,
-            configured_total,
-        )?;
-        if estimated > 0 {
-            Ok(estimated)
-        } else {
-            Ok(configured_total)
         }
+
+        // A non-empty sample set is authoritative even when its selected
+        // percentile is zero. Only an empty sample set uses the configured cap.
+        estimate_priority_fee(
+            samples,
+            self.strategy.priority_fee_percentile_bps,
+            compute_unit_limit,
+            configured_total,
+        )
+    }
+
+    /// Compatibility path for consumers that have no measured CU value.
+    pub(crate) fn resolve_priority_fee_lamports(
+        &self,
+        writable: &[solana_pubkey::Pubkey],
+    ) -> ArbResult<u64> {
+        self.resolve_priority_fee_quote(writable, self.risk.compute_unit_limit)
+            .map(|(fee, _)| fee)
     }
 
     /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
@@ -425,13 +460,15 @@ impl Engine {
 
         let PreparedLoop {
             view,
-            plan,
-            priority_fee_lamports,
+            mut plan,
+            mut priority_fee_lamports,
+            priority_fee_samples,
             tip_lamports,
+            raw_per_lamport,
             oracle_quote,
             sizing: report,
-            min_out_a,
-            min_out_b,
+            mut min_out_a,
+            mut min_out_b,
             ..
         } = prepared;
 
@@ -458,7 +495,7 @@ impl Engine {
         };
 
         let compose_sim_started = std::time::Instant::now();
-        let composed = compose_flash_arb_with_options(
+        let mut composed = compose_flash_arb_with_options(
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
@@ -482,7 +519,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
+        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -490,6 +527,98 @@ impl Engine {
             &constraints,
             effective_staleness,
         )?;
+
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
+            && measured_simulation.is_some()
+        {
+            let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
+                &priority_fee_samples,
+                budget.compute_unit_limit,
+            )?;
+            let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
+            priority_fee_lamports = measured_priority_fee;
+            let measured_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&measured_costs)?;
+
+            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                evaluation.stage = OpportunityStage::ProfitCalculated;
+                evaluation.breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "below_min_profit_after_measured_cu_reprice",
+                    Some(format!(
+                        "measured-CU net profit {} below threshold {}",
+                        plan.net_profit_raw, self.risk.min_net_profit_raw
+                    )),
+                );
+                return Ok(RunOnceResult {
+                    discovery: evaluation,
+                    report: None,
+                });
+            }
+
+            if priority_fee_changed {
+                (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
+                budget.priority_fee_lamports = priority_fee_lamports;
+                composed = compose_flash_arb_with_options(
+                    self.flash.as_ref(),
+                    self.dex.as_ref(),
+                    &view,
+                    &plan,
+                    accounts,
+                    &constraints,
+                    priority_fee_lamports,
+                    tip,
+                    min_out_a,
+                    min_out_b,
+                    ComposeOptions {
+                        lamports_per_signature: self.lamports_per_signature,
+                        max_lamports_per_signature: self.max_lamports_per_signature,
+                        dont_front_account: self.dont_front_account,
+                    },
+                )?;
+                sealed = seal_message_v1(
+                    &accounts.user,
+                    &composed.instructions,
+                    &budget,
+                    blockhash.hash,
+                    &constraints,
+                )?;
+                let final_simulation = self.executor.simulator.simulate(&sealed)?;
+                if final_simulation.units_consumed > u64::from(budget.compute_unit_limit) {
+                    return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                        units: final_simulation.units_consumed,
+                        max: u64::from(budget.compute_unit_limit),
+                    }));
+                }
+                measured_simulation = Some(final_simulation);
+            }
+
+            evaluation.stage = OpportunityStage::ExecutionEligible;
+            evaluation.breakdown = breakdown_from_plan(
+                &plan,
+                self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                self.risk.min_net_profit_raw,
+                plan.provenance.slot.0,
+                if priority_fee_changed {
+                    "execution_ready_after_measured_cu_reprice"
+                } else {
+                    "execution_ready_after_measured_cu"
+                },
+                None,
+            );
+        }
 
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -730,83 +859,214 @@ impl Engine {
         )))
     }
 
-    /// Pick the best candidate route by expected value at the configured
-    /// minimum loan size. Net profit remains the positive-profit prerequisite;
-    /// EV only ranks routes and never replaces the independent risk gate.
-    /// Routes whose state or fee inputs are unavailable are skipped.
+    /// Pick the best multi-hop route using one analytical principal solve per
+    /// route and one authoritative selected-size quote. No principal grid,
+    /// repeated amount probing, or size-refinement pass is used here. The
+    /// selected route is solved again at execution time under its final CU
+    /// envelope and passes independent risk and simulation gates.
     pub fn select_best_multi_hop_route(
         &self,
         routes: &[MultiHopRoute],
         clock: ClockContext,
     ) -> ArbResult<Option<MultiHopRoute>> {
+        let selection_started = Instant::now();
+        self.funnel.multi_hop_routes_seen.fetch_add(
+            u64::try_from(routes.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
         let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
+        let bounds = SizingBounds {
+            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            max_loan_amount: self.risk.max_notional_raw,
+        };
+        if bounds.min_loan_amount > bounds.max_loan_amount {
+            self.funnel.multi_hop_sizing_reject.fetch_add(
+                u64::try_from(routes.len()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel.multi_hop_selection_elapsed_us.store(
+                u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(None);
+        }
+
         for route in routes {
             if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
+                self.funnel
+                    .multi_hop_invalid_route
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             let view = match self.build_route_view(route, clock) {
                 Ok(view) => view,
-                Err(_) => continue,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_view_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
             };
+
             // Use the same freshness-validated reserve oracle and priority-fee
-            // source as the execution path; missing non-WSOL valuation fails closed.
+            // source as the execution path; missing valuation fails closed.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
                 .resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)
                 .ok()
                 .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
+                self.funnel
+                    .multi_hop_oracle_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             };
+
             let mut unique_pools = Vec::with_capacity(route.hops.len());
             for hop in &route.hops {
                 if !unique_pools.contains(&hop.pool) {
                     unique_pools.push(hop.pool);
                 }
             }
-            let priority_fee_lamports = match self.resolve_priority_fee_lamports(&unique_pools) {
-                Ok(fee) => fee,
-                Err(_) => continue,
-            };
-            let costs = ExternalCosts {
+            let priority_fee_lamports =
+                if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                    // Measured-CU route selection is a preflight ranking stage.
+                    // Do not price the configured CU ceiling here: the final
+                    // absolute priority fee is calculated from the selected
+                    // transaction's measured/requested CU envelope in
+                    // run_once_multi_hop, before final profit/risk admission.
+                    0
+                } else {
+                    match self.resolve_priority_fee_lamports(&unique_pools) {
+                        Ok(fee) => fee,
+                        Err(_) => {
+                            self.funnel
+                                .multi_hop_priority_fee_reject
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                };
+
+            let mut costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
                 priority_fee_lamports,
                 tip_lamports: 0,
                 raw_per_lamport: Some(raw_per_lamport),
             };
-            let probe_amount = self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT);
-            let plan = match evaluate_multi_hop_route(
-                route,
-                self.flash.as_ref(),
-                self.dex.as_ref(),
-                &view,
-                probe_amount,
-                &costs,
-            ) {
-                Ok(plan) => plan,
-                Err(_) => continue,
+            let tip_cap = self.risk.max_tip_lamports;
+            let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+            let tip_policy = if tip_profit_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
+                None
+            } else {
+                if tip_profit_bps >= 10_000 {
+                    return Err(ArbError::Optimizer(
+                        "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                    ));
+                }
+                Some(ProfitSharePolicy {
+                    profit_bps: tip_profit_bps,
+                    raw_per_lamport,
+                    min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                    max_tip_lamports: tip_cap,
+                })
             };
+            let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
+                let mut tip = dynamic_tip_lamports(
+                    gross_profit_raw,
+                    tip_profit_bps,
+                    Some(raw_per_lamport),
+                    tip_cap,
+                )?;
+                if tip > 0 {
+                    if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+                        tip = 0;
+                    } else {
+                        tip = tip.max(MIN_BUNDLE_TIP_LAMPORTS);
+                    }
+                }
+                Ok(tip)
+            };
+
+            let convergence = match converge_multi_hop_tip_analytical(
+                MultiHopAnalyticalRequest {
+                    route,
+                    flash_source: self.flash.as_ref(),
+                    dex: self.dex.as_ref(),
+                    view: &view,
+                    bounds,
+                    costs: &mut costs,
+                    tip_policy,
+                },
+                compute_tip,
+            ) {
+                Ok(convergence) => convergence,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_sizing_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
+
+            self.funnel.multi_hop_sizing_candidates_evaluated.fetch_add(
+                u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel
+                .multi_hop_sizing_candidates_infeasible
+                .fetch_add(
+                    u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            self.funnel.multi_hop_tip_convergence_passes.fetch_add(
+                u64::try_from(convergence.passes).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let plan = convergence.plan;
+            let landing_tracker = self.landing_tracker.as_deref();
             let score = landing_ev_score_parts(
                 plan.gross_profit_raw,
                 plan.net_profit_raw,
                 &route.loan_mint,
                 priority_fee_lamports,
-                self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                tip_profit_bps,
                 Some(raw_per_lamport),
-                self.risk.max_tip_lamports,
+                tip_cap,
                 self.strategy.landing_prior_bps,
-                self.landing_tracker.as_deref(),
-                0,
+                landing_tracker,
+                convergence.tip_lamports,
             );
-            if score.1 > 0 && best.as_ref().is_none_or(|(current, _)| score > *current) {
-                best = Some((score, route));
+
+            // Route selection is only a ranking stage. The full execution
+            // sizing pass and independent RiskGate remain authoritative.
+            if plan.net_profit_raw > 0 && score.1 > 0 && score.1 >= self.risk.min_net_profit_raw {
+                if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                    best = Some((score, route));
+                }
+            } else {
+                self.funnel
+                    .multi_hop_profit_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Ok(best.map(|(_, route)| route.clone()))
+
+        let selected = best.map(|(_, route)| route.clone());
+        if selected.is_some() {
+            self.funnel
+                .multi_hop_selected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.funnel.multi_hop_selection_elapsed_us.store(
+            u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(selected)
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
-    /// bounded sizing -> dynamic tip repricing -> per-hop min-out floors ->
+    /// analytical sizing -> one selected-size quote -> dynamic tip repricing -> per-hop min-out floors ->
     /// exposure and multi-hop risk admission -> composition -> V1 sealing ->
     /// execution through the 2-pool shim. Returns `Ok(None)` when no
     /// profitable size exists.
@@ -858,7 +1118,14 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let priority_fee_lamports = self.resolve_priority_fee_lamports(&unique_pools)?;
+        let (quoted_priority_fee_lamports, priority_fee_samples) =
+            self.resolve_priority_fee_quote(&unique_pools, self.risk.compute_unit_limit)?;
+        let mut priority_fee_lamports =
+            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                0
+            } else {
+                quoted_priority_fee_lamports
+            };
         let mut costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -872,6 +1139,28 @@ impl Engine {
             max_loan_amount: self.risk.max_notional_raw,
         };
         let tip_cap = self.risk.max_tip_lamports;
+        let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let tip_policy = if tip_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
+            None
+        } else {
+            if tip_bps >= 10_000 {
+                return Err(ArbError::Optimizer(
+                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                ));
+            }
+            let tip_raw_per_lamport = raw_per_lamport.ok_or_else(|| {
+                ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                    "dynamic Jito profit-share requires a known loan-mint-per-lamport valuation"
+                        .into(),
+                ))
+            })?;
+            Some(ProfitSharePolicy {
+                profit_bps: tip_bps,
+                raw_per_lamport: tip_raw_per_lamport,
+                min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                max_tip_lamports: tip_cap,
+            })
+        };
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
             let mut tip = dynamic_tip_lamports(
                 gross_profit_raw,
@@ -888,41 +1177,25 @@ impl Engine {
             }
             Ok(tip)
         };
-        let landing_tracker = self.landing_tracker.as_deref();
-        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let prior_landing_bps = self.strategy.landing_prior_bps;
-        let convergence = converge_multi_hop_tip_with_sizing_scored(
-            route,
-            self.flash.as_ref(),
-            self.dex.as_ref(),
-            &view,
-            bounds,
-            self.strategy.optimizer_candidates,
-            &mut costs,
-            compute_tip,
-            3,
-            |candidate, modeled_tip_lamports| {
-                landing_ev_score_parts(
-                    candidate.gross_profit_raw,
-                    candidate.net_profit_raw,
-                    &candidate.route.loan_mint,
-                    priority_fee_lamports,
-                    tip_profit_bps,
-                    raw_per_lamport,
-                    tip_cap,
-                    prior_landing_bps,
-                    landing_tracker,
-                    modeled_tip_lamports,
-                )
+        let convergence = converge_multi_hop_tip_analytical(
+            arb_strategy::graph::MultiHopAnalyticalRequest {
+                route,
+                flash_source: self.flash.as_ref(),
+                dex: self.dex.as_ref(),
+                view: &view,
+                bounds,
+                costs: &mut costs,
+                tip_policy,
             },
+            compute_tip,
         )?;
-        let plan = convergence.plan;
+        let mut plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;
         let optimization_elapsed_ns =
             u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let limits = TxExecutionLimits::from(&self.risk);
-        let min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+        let mut min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
         for pool in &unique_pools {
             if let Some(exposure) = &self.pool_exposure {
@@ -960,7 +1233,7 @@ impl Engine {
         };
 
         let compose_sim_started = std::time::Instant::now();
-        let composed = compose_multi_hop_flash_arb(
+        let mut composed = compose_multi_hop_flash_arb(
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
@@ -990,7 +1263,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
+        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -998,6 +1271,70 @@ impl Engine {
             &constraints,
             self.effective_max_staleness_slots(),
         )?;
+
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
+            && measured_simulation.is_some()
+        {
+            let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
+                &priority_fee_samples,
+                budget.compute_unit_limit,
+            )?;
+            let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
+            priority_fee_lamports = measured_priority_fee;
+            let measured_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&measured_costs)?;
+
+            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                return Ok(None);
+            }
+
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+                &plan,
+                &view,
+                clock.slot.0,
+            )?;
+            min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+
+            if priority_fee_changed {
+                budget.priority_fee_lamports = priority_fee_lamports;
+                composed = compose_multi_hop_flash_arb(
+                    self.flash.as_ref(),
+                    self.dex.as_ref(),
+                    &view,
+                    &plan,
+                    accounts,
+                    &constraints,
+                    priority_fee_lamports,
+                    tip,
+                    &min_amounts_out,
+                    ComposeOptions {
+                        lamports_per_signature: self.lamports_per_signature,
+                        max_lamports_per_signature: self.max_lamports_per_signature,
+                        dont_front_account: self.dont_front_account,
+                    },
+                )?;
+                sealed = seal_message_v1(
+                    &accounts.user,
+                    &composed.instructions,
+                    &budget,
+                    blockhash.hash,
+                    &constraints,
+                )?;
+                let final_simulation = self.executor.simulator.simulate(&sealed)?;
+                if final_simulation.units_consumed > u64::from(budget.compute_unit_limit) {
+                    return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                        units: final_simulation.units_consumed,
+                        max: u64::from(budget.compute_unit_limit),
+                    }));
+                }
+                measured_simulation = Some(final_simulation);
+            }
+        }
 
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1474,6 +1811,51 @@ mod tests {
         // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(report.measured_cu_limit, 395_000);
+    }
+
+    #[test]
+    fn measured_cu_preflight_uses_final_fee_instead_of_ceiling_fee() {
+        struct FixedPriorityFeeSource;
+        impl PriorityFeeSource for FixedPriorityFeeSource {
+            fn recent_priority_fees(&self, _writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
+                Ok(vec![2_000_000])
+            }
+        }
+
+        let mut h = build_engine(true);
+        h.engine.risk.compute_unit_limit = 1_400_000;
+        h.engine.risk.max_compute_unit_price = 2_000_000;
+        h.engine.risk.max_priority_fee_lamports = 3_000_000;
+        h.engine.priority_fee_source = Some(Arc::new(FixedPriorityFeeSource));
+
+        assert_eq!(
+            crate::priority_fee::priority_fee_total_lamports(2_000_000, 1_400_000, 3_000_000),
+            2_800_000
+        );
+
+        let bh = MockBlockhashSource;
+        let report = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect("measured-CU preflight")
+            .report
+            .expect("profitable candidate must reach CU measurement before priority admission");
+
+        assert_eq!(report.measured_cu_limit, 395_000);
+        assert_eq!(report.priority_fee_lamports, 790_000);
+        assert!(
+            report.net_profit_raw >= h.engine.risk.min_net_profit_raw,
+            "final measured fee must pass the configured profit floor"
+        );
+        // Ceiling probe, tuned-limit probe, then the exact final-fee simulation.
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]

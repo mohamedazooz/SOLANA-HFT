@@ -4,6 +4,16 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+> Production principal selection uses the analytical curve solver described below. Older Bellman/grid-search entries further down the changelog document the former implementation and remain for historical context.
+
+- Replaced production two-pool and multi-hop loan-amount candidate searches with piecewise analytical curve composition and a direct derivative solve. Added exact rational arithmetic, explicit CLMM/DLMM segment boundaries, Kamino liquidity/fee constraints, and bounded Jito profit-share regimes. Unsupported or insufficiently hydrated pool models fail closed; the selected size is quoted once and remains subject to final fee, risk, and simulation gates. See docs/12-analytical-dynamic-loan-sizing.md.
+- **All route selection and CU diagnostics:** route ranking and the read-only cu_probe now use the same closed-form analytical solver and one exact selected-size quote per route. Production code no longer calls the bounded amount-grid optimizer; the old API remains compatibility/test-only.
+
+### Fixed — 2026-12-15 (measured-CU priority fee preflight)
+- **Two-pool and multi-hop execution:** in `Measured` CU mode, do not charge the configured 1.4M-CU ceiling fee during initial sizing and reject an otherwise viable route before measurement. The bounded preflight uses base fee + modeled tip, measures the composed route, and derives the final absolute V1 priority fee from the measured CU limit and retained route-scoped RPC samples.
+- **Final admission:** reprice the external-fee ledger, re-check the configured net-profit floor and risk gate, recompute closing min-out floors, then rebuild and simulate the exact final-fee message whenever the priority fee changes. No signer/submission path is reached on a failed final gate. `Fixed` CU mode retains its fee-before-composition behavior.
+- **Regression coverage:** 2.8M-lamport ceiling versus 790k-lamport measured fee at 395k CU; zero/empty sample distinction; multi-hop fee-ledger idempotence.
+
 ### Added - 2026-12-15 (confirmed transaction cost audit)
 - **V1-only transaction path:** removed the Legacy/V0/ALT transaction builder, selector and fallback API; `arb-tx` now exposes only the V1 sealer. Jito dispatch and finalized reconciliation reject non-V1 envelopes/metadata, and the compatibility workflow tests V1 limits and rejection behavior only.
 - **Expected-cost snapshot:** persist the per-component FeeLedger, CU limit,
