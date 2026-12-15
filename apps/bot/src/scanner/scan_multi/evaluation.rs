@@ -26,6 +26,7 @@ pub(super) fn evaluate_candidate(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
@@ -39,6 +40,22 @@ pub(super) fn evaluate_candidate(
                     .collect::<Vec<_>>();
                 keys.sort_unstable();
                 evaluation["monitored_account_keys"] = serde_json::json!(keys);
+                if let Some(timings) = evaluation
+                    .get_mut("evaluation_timings_us")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    timings.insert(
+                        "total".to_string(),
+                        serde_json::json!(u64::try_from(
+                            evaluation_started_at.elapsed().as_micros()
+                        )
+                        .unwrap_or(u64::MAX)),
+                    );
+                    timings.insert(
+                        "snapshot_drift_retries".to_string(),
+                        serde_json::json!(drift_retries),
+                    );
+                }
                 return Ok(evaluation);
             }
             Err(error) => {
@@ -66,13 +83,19 @@ pub(super) fn evaluate_candidate(
                     .map(|key| key.to_string())
                     .collect::<Vec<_>>();
                 keys.sort_unstable();
+                let total_elapsed_us =
+                    u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                 return Ok(serde_json::json!({
                     "status": "quote_rejected",
                     "loan_mint": candidate.loan_mint,
                     "pool_a": candidate.pool_a,
                     "pool_b": candidate.pool_b,
                     "reason": reason,
-                    "monitored_account_keys": keys
+                    "monitored_account_keys": keys,
+                    "evaluation_timings_us": {
+                        "total": total_elapsed_us,
+                        "snapshot_drift_retries": drift_retries
+                    }
                 }));
             }
         }
@@ -175,12 +198,16 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    let bootstrap_snapshot_started_at = Instant::now();
     let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    let bootstrap_snapshot_elapsed_us =
+        u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
 
     // Validate the complete directed cycle against decoded on-chain mints and
     // hydrate both directions of each pool. This captures both possible
     // direction-specific bin/tick dependencies before the analytical quote.
+    let initial_discovery_started_at = Instant::now();
     let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
     for (index, hop) in candidate.route_hops.iter().enumerate() {
         let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
@@ -219,12 +246,18 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    let initial_account_discovery_elapsed_us =
+        u64::try_from(initial_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_snapshot_started_at = Instant::now();
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
+    let discovery_snapshot_elapsed_us =
+        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&bootstrap, &discovery_view, &hop.pool)?;
     }
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
+    let refined_discovery_started_at = Instant::now();
     let mut refined_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
     for hop in &candidate.route_hops {
         let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
@@ -245,10 +278,24 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    let view = if final_keys == first_keys {
+    let refined_account_discovery_elapsed_us =
+        u64::try_from(refined_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let final_snapshot_reused_discovery_view = final_keys == first_keys;
+    let final_snapshot_started_at = Instant::now();
+    let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
     } else {
         fetch_snapshot_view(urls, &final_keys)?
+    };
+    let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
+        0
+    } else {
+        u64::try_from(final_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    };
+    let snapshot_fetch_calls = if final_snapshot_reused_discovery_view {
+        2usize
+    } else {
+        3usize
     };
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&bootstrap, &view, &hop.pool)?;
@@ -313,6 +360,7 @@ fn evaluate_candidate_inner(
         .iter()
         .map(|hop| hop.pool)
         .collect::<Vec<_>>();
+    let external_costs_started_at = Instant::now();
     let cost_quote = external_costs(
         urls,
         dex,
@@ -323,6 +371,8 @@ fn evaluate_candidate_inner(
         candidate.wsol_reserve,
         &route_pool_keys,
     )?;
+    let external_costs_elapsed_us =
+        u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let mut modeled_costs = cost_quote.costs;
 
     // The scanner uses the same exact piecewise analytical sizing as the live
@@ -401,6 +451,7 @@ fn evaluate_candidate_inner(
         elapsed_ns,
         continuous_model_maximum_proven: convergence.continuous_model_maximum_proven,
     };
+    let analytical_optimizer_pipeline_elapsed_us = analytical.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
     let analytical_maximum_proven = analytical.analytical_maximum_proven();
     let best_profitable_loan_amount = analytical.profitable_loan_amount();
@@ -948,6 +999,20 @@ fn evaluate_candidate_inner(
         plan.leg_b.output_transfer_fee
     );
     put!("monitored_account_keys", sorted_monitored_keys);
+    put!(
+        "evaluation_timings_us",
+        serde_json::json!({
+            "bootstrap_snapshot": bootstrap_snapshot_elapsed_us,
+            "initial_account_discovery": initial_account_discovery_elapsed_us,
+            "discovery_snapshot": discovery_snapshot_elapsed_us,
+            "refined_account_discovery": refined_account_discovery_elapsed_us,
+            "final_snapshot": final_snapshot_elapsed_us,
+            "final_snapshot_reused_discovery_view": final_snapshot_reused_discovery_view,
+            "snapshot_fetch_calls": snapshot_fetch_calls,
+            "external_costs": external_costs_elapsed_us,
+            "analytical_optimizer_pipeline": analytical_optimizer_pipeline_elapsed_us
+        })
+    );
 
     Ok(Value::Object(report))
 }

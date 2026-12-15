@@ -21,7 +21,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     str::FromStr,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex,
     },
@@ -29,7 +29,22 @@ use std::{
 };
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-const ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 32;
+
+fn configured_account_subscribe_concurrency(configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY)
+        .clamp(1, MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY)
+}
+
+fn configured_account_subscribe_pacing_ms(configured: Option<&str>) -> u64 {
+    configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(25)
+        .min(5_000)
+}
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCOUNT_SUBSCRIBE_RETRIES: usize = 1;
@@ -81,6 +96,7 @@ pub struct SolanaWebSocketProvider {
     log_programs: BTreeSet<Pubkey>,
     active_endpoint: Arc<Mutex<String>>,
     healthy: Arc<std::sync::atomic::AtomicBool>,
+    confirmed_subscriptions: Arc<AtomicUsize>,
 }
 
 impl SolanaWebSocketProvider {
@@ -114,10 +130,12 @@ impl SolanaWebSocketProvider {
         let (first_ready_tx, first_ready_rx) = mpsc::sync_channel(1);
         let active_endpoint = Arc::new(Mutex::new(String::new()));
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirmed_subscriptions = Arc::new(AtomicUsize::new(0));
         let write_version = Arc::new(AtomicU64::new(1));
         let worker_endpoint = Arc::clone(&active_endpoint);
         let worker_version = Arc::clone(&write_version);
         let worker_health = Arc::clone(&healthy);
+        let worker_confirmed_subscriptions = Arc::clone(&confirmed_subscriptions);
 
         std::thread::Builder::new()
             .name("solana-websocket-feed".to_string())
@@ -127,9 +145,12 @@ impl SolanaWebSocketProvider {
                     command_rx,
                     event_tx,
                     first_ready_tx,
-                    worker_endpoint,
-                    worker_version,
-                    worker_health,
+                    FeedWorkerState {
+                        active_endpoint: worker_endpoint,
+                        write_version: worker_version,
+                        healthy: worker_health,
+                        confirmed_subscriptions: worker_confirmed_subscriptions,
+                    },
                 );
             })
             .map_err(|err| transport_error(format!("failed to spawn WebSocket worker: {err}")))?;
@@ -142,6 +163,7 @@ impl SolanaWebSocketProvider {
                 log_programs: BTreeSet::new(),
                 active_endpoint,
                 healthy,
+                confirmed_subscriptions,
             }),
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -159,6 +181,13 @@ impl SolanaWebSocketProvider {
     /// Returns false as soon as the worker detects a socket or subscription gap.
     pub fn is_healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
+    }
+
+    /// Number of account subscriptions whose server ACK tasks are currently
+    /// active on this WebSocket session. Retained intent while disconnected
+    /// is deliberately excluded.
+    pub fn confirmed_subscription_count(&self) -> usize {
+        self.confirmed_subscriptions.load(Ordering::Acquire)
     }
 
     fn endpoint_label(&self) -> String {
@@ -325,15 +354,26 @@ impl SolanaWebSocketProvider {
     }
 }
 
+struct FeedWorkerState {
+    active_endpoint: Arc<Mutex<String>>,
+    write_version: Arc<AtomicU64>,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+    confirmed_subscriptions: Arc<AtomicUsize>,
+}
+
 fn run_worker(
     endpoints: Vec<String>,
     mut command_rx: tokio_mpsc::Receiver<FeedCommand>,
     event_tx: Sender<ArbResult<FeedEvent>>,
     first_ready_tx: SyncSender<Result<(), String>>,
-    active_endpoint: Arc<Mutex<String>>,
-    write_version: Arc<AtomicU64>,
-    healthy: Arc<std::sync::atomic::AtomicBool>,
+    state: FeedWorkerState,
 ) {
+    let FeedWorkerState {
+        active_endpoint,
+        write_version,
+        healthy,
+        confirmed_subscriptions,
+    } = state;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -341,6 +381,7 @@ fn run_worker(
         Ok(runtime) => runtime,
         Err(err) => {
             healthy.store(false, Ordering::Release);
+            confirmed_subscriptions.store(0, Ordering::Release);
             let _ = first_ready_tx.send(Err(format!("Tokio runtime initialization failed: {err}")));
             return;
         }
@@ -397,6 +438,7 @@ fn run_worker(
 
             let Some((client, endpoint)) = connected else {
                 healthy.store(false, Ordering::Release);
+                confirmed_subscriptions.store(0, Ordering::Release);
                 if let Some(ready) = first_ready_tx.take() {
                     let summary = if connection_failures.is_empty() {
                         "no endpoint attempt produced a result".to_string()
@@ -501,6 +543,7 @@ fn run_worker(
                     task.abort();
                 }
                 healthy.store(false, Ordering::Release);
+                confirmed_subscriptions.store(0, Ordering::Release);
                 if let Some(ready) = first_ready_tx.take() {
                     let _ = ready.send(Err(reason.clone()));
                     return;
@@ -518,6 +561,7 @@ fn run_worker(
                 continue;
             }
 
+            confirmed_subscriptions.store(account_tasks.len(), Ordering::Release);
             healthy.store(true, Ordering::Release);
             if let Some(ready) = first_ready_tx.take() {
                 let _ = ready.send(Ok(()));
@@ -535,6 +579,7 @@ fn run_worker(
                         match command {
                             None | Some(FeedCommand::Shutdown) => {
                                 healthy.store(false, Ordering::Release);
+                confirmed_subscriptions.store(0, Ordering::Release);
                                 for task in account_tasks.values() {
                                     task.join.abort();
                                 }
@@ -555,6 +600,8 @@ fn run_worker(
                                     &mut subscribed,
                                 ).await {
                                     Ok(()) => {
+                                        confirmed_subscriptions
+                                            .store(account_tasks.len(), Ordering::Release);
                                         let _ = ack.send(Ok(()));
                                     }
                                     Err(reason) if is_session_level_failure(&reason) => {
@@ -587,6 +634,8 @@ fn run_worker(
                                     }
                                     subscribed.remove(&key);
                                 }
+                                confirmed_subscriptions
+                                    .store(account_tasks.len(), Ordering::Release);
                                 let _ = ack.send(Ok(()));
                             }
                             Some(FeedCommand::SubscribeLogs(programs, ack)) => {
@@ -634,6 +683,7 @@ fn run_worker(
             };
 
             healthy.store(false, Ordering::Release);
+                confirmed_subscriptions.store(0, Ordering::Release);
             tracing::warn!(
                 provider = %provider_name,
                 reason = %disconnect_reason,
@@ -696,14 +746,15 @@ async fn start_account_subscriptions(
     // large accountSubscribe burst at once. Space the fan-out windows with a
     // small pacing delay (WS_SUBSCRIBE_PACING_MS, default 25ms) so the
     // subscription stream stays within provider PubSub quotas.
-    let pacing = std::env::var("WS_SUBSCRIBE_PACING_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(25)
-        .min(5_000);
+    let concurrency = configured_account_subscribe_concurrency(
+        std::env::var("WS_SUBSCRIBE_CONCURRENCY").ok().as_deref(),
+    );
+    let pacing_ms = configured_account_subscribe_pacing_ms(
+        std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
+    );
     for attempt in 0..=ACCOUNT_SUBSCRIBE_RETRIES {
         let mut retry_keys = Vec::new();
-        for window in pending_keys.chunks(ACCOUNT_SUBSCRIBE_CONCURRENCY) {
+        for window in pending_keys.chunks(concurrency) {
             let requests = window
                 .iter()
                 .copied()
@@ -738,8 +789,8 @@ async fn start_account_subscriptions(
                     Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
                 }
             }
-            if pacing > 0 {
-                tokio::time::sleep(Duration::from_millis(pacing)).await;
+            if pacing_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
             }
         }
         if retry_keys.is_empty() {
@@ -1083,6 +1134,20 @@ mod batch_tests {
             "9nNqcRJENNxY4cNCVdkB6KnQhbNfjbK59soHstX73ooR: accountSubscribe stream ended \
              (channel closed)"
         ));
+    }
+
+    #[test]
+    fn subscription_concurrency_and_pacing_are_bounded_and_configurable() {
+        assert_eq!(configured_account_subscribe_concurrency(None), 8);
+        assert_eq!(configured_account_subscribe_concurrency(Some("1")), 1);
+        assert_eq!(configured_account_subscribe_concurrency(Some("99")), 32);
+        assert_eq!(configured_account_subscribe_concurrency(Some("invalid")), 8);
+        assert_eq!(configured_account_subscribe_concurrency(Some("0")), 1);
+
+        assert_eq!(configured_account_subscribe_pacing_ms(None), 25);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("250")), 250);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("9000")), 5_000);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("invalid")), 25);
     }
 
     #[test]
