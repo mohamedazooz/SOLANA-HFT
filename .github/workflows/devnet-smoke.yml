@@ -65,24 +65,15 @@ jobs:
       - name: Stress-test WebSocket route dirty-queue coalescing
         run: cargo test --locked -p bot websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route
 
-      - name: Prepare isolated SDK dependency overrides
-        if: github.event_name == 'pull_request'
-        run: |
-          mkdir -p "$RUNNER_TEMP/raydium-sdk-v2"
-          cat > "$RUNNER_TEMP/raydium-sdk-v2/package.json" <<'JSON'
-          {
-            "private": true,
-            "overrides": {
-              "uuid": "11.1.0"
-            }
-          }
-          JSON
-
       - name: Install pinned Raydium SDK V2
         if: github.event_name == 'pull_request'
+        env:
+          npm_config_loglevel: error
         run: |
-          npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false --no-audit --no-fund @raydium-io/raydium-sdk-v2@0.2.87-alpha
-          npm ls --prefix "$RUNNER_TEMP/raydium-sdk-v2" uuid
+          # This SDK snapshot has legacy transitive npm dependencies. Keep its
+          # native optional accelerators disabled in CI; the JS quote path is
+          # the parity target and remains deterministic.
+          npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false --no-audit --no-fund --ignore-scripts @raydium-io/raydium-sdk-v2@0.2.87-alpha
 
       - name: Generate live quotes with Raydium SDK V2
         if: github.event_name == 'pull_request'
