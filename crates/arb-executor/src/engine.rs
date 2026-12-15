@@ -945,20 +945,25 @@ impl Engine {
             }
             let priority_fee_lamports =
                 if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                    // Ranking-only until the selected route receives its
-                    // route-specific measured-CU fee in the execution pass.
-                    0
+                    // No extra RPC in measured mode: rank with the configured
+                    // maximum CU-price at the provisional CU limit. The selected
+                    // route is later repriced from its actual CU measurement.
+                    self.priority_fee_for_compute_unit_limit(
+                        &[],
+                        self.risk.compute_unit_limit,
+                    )
                 } else {
-                    match self.resolve_priority_fee_lamports(&unique_pools) {
-                        Ok(fee) => fee,
-                        Err(_) => {
-                            self.funnel
-                                .multi_hop_priority_fee_reject
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            continue;
-                        }
-                    }
+                    self.resolve_priority_fee_lamports(&unique_pools)
                 };
+            let priority_fee_lamports = match priority_fee_lamports {
+                Ok(fee) => fee,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_priority_fee_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
 
             let mut costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
@@ -1020,24 +1025,18 @@ impl Engine {
                 }
             };
 
-            self.funnel
-                .multi_hop_sizing_candidates_evaluated
-                .fetch_add(
-                    u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            self.funnel
-                .multi_hop_sizing_candidates_infeasible
-                .fetch_add(
-                    u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-            self.funnel
-                .multi_hop_tip_convergence_passes
-                .fetch_add(
-                    u64::try_from(convergence.passes).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            self.funnel.multi_hop_sizing_candidates_evaluated.fetch_add(
+                u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel.multi_hop_sizing_candidates_infeasible.fetch_add(
+                u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel.multi_hop_tip_convergence_passes.fetch_add(
+                u64::try_from(convergence.passes).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
 
             let plan = convergence.plan;
             let score = landing_ev_score_parts(
