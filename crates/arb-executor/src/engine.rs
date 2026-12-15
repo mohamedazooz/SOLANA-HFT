@@ -530,38 +530,38 @@ impl Engine {
                 &priority_fee_samples,
                 budget.compute_unit_limit,
             )?;
+            let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
+            priority_fee_lamports = measured_priority_fee;
+            let measured_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&measured_costs)?;
 
-            if measured_priority_fee != priority_fee_lamports {
-                priority_fee_lamports = measured_priority_fee;
-                let measured_costs = ExternalCosts {
-                    network_fee_lamports: self.lamports_per_signature,
+            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                evaluation.stage = OpportunityStage::ProfitCalculated;
+                evaluation.breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
                     priority_fee_lamports,
                     tip_lamports,
-                    raw_per_lamport,
-                };
-                plan.reprice_external_costs(&measured_costs)?;
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "below_min_profit_after_measured_cu_reprice",
+                    Some(format!(
+                        "measured-CU net profit {} below threshold {}",
+                        plan.net_profit_raw, self.risk.min_net_profit_raw
+                    )),
+                );
+                return Ok(RunOnceResult {
+                    discovery: evaluation,
+                    report: None,
+                });
+            }
 
-                if plan.net_profit_raw < self.risk.min_net_profit_raw {
-                    evaluation.stage = OpportunityStage::ProfitCalculated;
-                    evaluation.breakdown = breakdown_from_plan(
-                        &plan,
-                        self.lamports_per_signature,
-                        priority_fee_lamports,
-                        tip_lamports,
-                        self.risk.min_net_profit_raw,
-                        plan.provenance.slot.0,
-                        "below_min_profit_after_measured_cu_reprice",
-                        Some(format!(
-                            "measured-CU net profit {} below threshold {}",
-                            plan.net_profit_raw, self.risk.min_net_profit_raw
-                        )),
-                    );
-                    return Ok(RunOnceResult {
-                        discovery: evaluation,
-                        report: None,
-                    });
-                }
-
+            if priority_fee_changed {
                 (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
                 budget.priority_fee_lamports = priority_fee_lamports;
                 composed = compose_flash_arb_with_options(
@@ -596,17 +596,23 @@ impl Engine {
                     }));
                 }
                 measured_simulation = Some(final_simulation);
-                evaluation.breakdown = breakdown_from_plan(
-                    &plan,
-                    self.lamports_per_signature,
-                    priority_fee_lamports,
-                    tip_lamports,
-                    self.risk.min_net_profit_raw,
-                    plan.provenance.slot.0,
-                    "execution_ready_after_measured_cu_reprice",
-                    None,
-                );
             }
+
+            evaluation.stage = OpportunityStage::ExecutionEligible;
+            evaluation.breakdown = breakdown_from_plan(
+                &plan,
+                self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                self.risk.min_net_profit_raw,
+                plan.provenance.slot.0,
+                if priority_fee_changed {
+                    "execution_ready_after_measured_cu_reprice"
+                } else {
+                    "execution_ready_after_measured_cu"
+                },
+                None,
+            );
         }
 
         let compose_simulate_elapsed_ns =
@@ -882,10 +888,17 @@ impl Engine {
                     unique_pools.push(hop.pool);
                 }
             }
-            let priority_fee_lamports = match self.resolve_priority_fee_lamports(&unique_pools) {
-                Ok(fee) => fee,
-                Err(_) => continue,
-            };
+            let priority_fee_lamports =
+                if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                    // This is ranking-only: the selected route gets its
+                    // route-specific fee after a measured CU preflight.
+                    0
+                } else {
+                    match self.resolve_priority_fee_lamports(&unique_pools) {
+                        Ok(fee) => fee,
+                        Err(_) => continue,
+                    }
+                };
             let costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
                 priority_fee_lamports,
@@ -976,8 +989,14 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let (mut priority_fee_lamports, priority_fee_samples) =
+        let (quoted_priority_fee_lamports, priority_fee_samples) =
             self.resolve_priority_fee_quote(&unique_pools, self.risk.compute_unit_limit)?;
+        let mut priority_fee_lamports =
+            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                0
+            } else {
+                quoted_priority_fee_lamports
+            };
         let mut costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -1125,27 +1144,28 @@ impl Engine {
                 &priority_fee_samples,
                 budget.compute_unit_limit,
             )?;
+            let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
+            priority_fee_lamports = measured_priority_fee;
+            let measured_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&measured_costs)?;
 
-            if measured_priority_fee != priority_fee_lamports {
-                priority_fee_lamports = measured_priority_fee;
-                let measured_costs = ExternalCosts {
-                    network_fee_lamports: self.lamports_per_signature,
-                    priority_fee_lamports,
-                    tip_lamports,
-                    raw_per_lamport,
-                };
-                plan.reprice_external_costs(&measured_costs)?;
+            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                return Ok(None);
+            }
 
-                if plan.net_profit_raw < self.risk.min_net_profit_raw {
-                    return Ok(None);
-                }
+            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+                &plan,
+                &view,
+                clock.slot.0,
+            )?;
+            min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
-                RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
-                    &plan,
-                    &view,
-                    clock.slot.0,
-                )?;
-                min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+            if priority_fee_changed {
                 budget.priority_fee_lamports = priority_fee_lamports;
                 composed = compose_multi_hop_flash_arb(
                     self.flash.as_ref(),
@@ -1656,6 +1676,58 @@ mod tests {
         // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(report.measured_cu_limit, 395_000);
+    }
+
+    #[test]
+    fn measured_cu_preflight_uses_final_fee_instead_of_ceiling_fee() {
+        struct FixedPriorityFeeSource;
+        impl PriorityFeeSource for FixedPriorityFeeSource {
+            fn recent_priority_fees(
+                &self,
+                _writable_accounts: &[Pubkey],
+            ) -> ArbResult<Vec<u64>> {
+                Ok(vec![2_000_000])
+            }
+        }
+
+        let mut h = build_engine(true);
+        h.engine.risk.compute_unit_limit = 1_400_000;
+        h.engine.risk.max_compute_unit_price = 2_000_000;
+        h.engine.risk.max_priority_fee_lamports = 3_000_000;
+        h.engine.priority_fee_source = Some(Arc::new(FixedPriorityFeeSource));
+
+        assert_eq!(
+            crate::priority_fee::priority_fee_total_lamports(
+                2_000_000,
+                1_400_000,
+                3_000_000
+            ),
+            2_800_000
+        );
+
+        let bh = MockBlockhashSource;
+        let report = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect("measured-CU preflight")
+            .report
+            .expect("profitable candidate must reach CU measurement before priority admission");
+
+        assert_eq!(report.measured_cu_limit, 395_000);
+        assert_eq!(report.priority_fee_lamports, 790_000);
+        assert!(
+            report.net_profit_raw >= h.engine.risk.min_net_profit_raw,
+            "final measured fee must pass the configured profit floor"
+        );
+        // Ceiling probe, tuned-limit probe, then the exact final-fee simulation.
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
