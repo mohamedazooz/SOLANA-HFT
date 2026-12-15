@@ -249,7 +249,7 @@ mod tests {
             deriver.oracle(pair),
             DerivedPda {
                 address: oracle,
-                bump: oracle_bump
+                bump: oracle_bump,
             }
         );
         let (pair_v2, pair_bump) = derive_lb_pair_pda2(mint, mint_y, 25, 100);
@@ -257,7 +257,7 @@ mod tests {
             deriver.lb_pair_v2(mint, mint_y, 25, 100),
             DerivedPda {
                 address: pair_v2,
-                bump: pair_bump
+                bump: pair_bump,
             }
         );
         let (reserve, reserve_bump) = derive_reserve_pda(mint, pair);
@@ -265,7 +265,7 @@ mod tests {
             deriver.reserve(pair, mint),
             DerivedPda {
                 address: reserve,
-                bump: reserve_bump
+                bump: reserve_bump,
             }
         );
         let (bin_array, bin_array_bump) = derive_bin_array_pda(pair, -17);
@@ -273,7 +273,7 @@ mod tests {
             deriver.bin_array(pair, -17),
             DerivedPda {
                 address: bin_array,
-                bump: bin_array_bump
+                bump: bin_array_bump,
             }
         );
         let (bitmap, bitmap_bump) = derive_bin_array_bitmap_extension(pair);
@@ -281,7 +281,7 @@ mod tests {
             deriver.bitmap_extension(pair),
             DerivedPda {
                 address: bitmap,
-                bump: bitmap_bump
+                bump: bitmap_bump,
             }
         );
         let (event_authority, event_bump) = derive_event_authority_pda();
@@ -289,7 +289,7 @@ mod tests {
             deriver.event_authority(),
             DerivedPda {
                 address: event_authority,
-                bump: event_bump
+                bump: event_bump,
             }
         );
     }
