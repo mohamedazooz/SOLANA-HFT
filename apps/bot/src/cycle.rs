@@ -1276,11 +1276,15 @@ impl Bot {
         let selection_funnel = self.engine.funnel_snapshot();
         info!(
             ready_routes = ready_routes.len(),
+            selection_routes_seen = selection_funnel.multi_hop_routes_seen,
             invalid_routes = selection_funnel.multi_hop_invalid_route,
             snapshot_rejects = selection_funnel.multi_hop_view_reject,
             valuation_rejects = selection_funnel.multi_hop_oracle_reject,
             priority_fee_rejects = selection_funnel.multi_hop_priority_fee_reject,
             sizing_rejects = selection_funnel.multi_hop_sizing_reject,
+            sizing_candidates_evaluated = selection_funnel.multi_hop_sizing_candidates_evaluated,
+            sizing_candidates_infeasible = selection_funnel.multi_hop_sizing_candidates_infeasible,
+            tip_convergence_passes = selection_funnel.multi_hop_tip_convergence_passes,
             profit_rejects = selection_funnel.multi_hop_profit_reject,
             selected = selection_funnel.multi_hop_selected,
             selection_elapsed_us = selection_funnel.multi_hop_selection_elapsed_us,
