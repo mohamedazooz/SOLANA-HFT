@@ -67,13 +67,15 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
   → external costs (base fee, priority fee from getRecentPrioritizationFees
     percentile with cache + negative cache, Jito tip policy incl. dynamic
     profit-share bps, lamport→loan-mint valuation with conservative fallbacks)
-  → piecewise rational curve composition across the full candidate cycle
-    (analytical derivative roots and cost-regime boundaries; no amount grid or repeated quote)
-  - one exact selected-size route quote; reprice the dynamic Jito tip from
-    post-flash-repayment gross profit without changing the selected principal
-  - status classification reports a continuous-model maximum only when the
-    requested/feasible liquidity domain is certified and external costs are complete;
-    the exact quote validates the selected raw amount, not every integer rounding plateau
+  → piecewise rational curve composition and analytical derivative roots
+  → route selection: one selected-size exact quote per route; no amount grid,
+    repeated principal probing, or local size refinement
+  → execution: re-solve the winning route analytically, quote its selected
+    amount once, then apply final fee/risk/min-out/simulation gates
+  → Measured CU: route-ranking uses a zero-priority-fee preflight only; after
+    simulation the final requested-CU priority fee is repriced and re-admitted
+  → continuous-model maximum is reported only within a certified liquidity
+    domain; exact quote validates the selected raw amount, not every rounding plateau
   → optional simulation (SCAN_SIMULATE) → JSON report + monitored account keys
 ```
 

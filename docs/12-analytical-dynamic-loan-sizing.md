@@ -48,7 +48,7 @@ so the stationary principal is the same as the stationary point of G(A):
 F'(A)=1+\phi
 \]
 
-when the proportional flash-fee regime is active (or F'(A)=1 in the minimum-fee regime). The proportional share scales the derivative by a positive constant; it does not change the root. Minimum-tip and maximum-cap branches subtract constants, so they also share the same stationary root. Their transition points are handled separately: the solver solves post-flash gross-profit threshold equations and compares the mathematical interval endpoints and stationary roots. This remains one analytical solve, not trial quotes. The selected amount is then valued with the exact integer tip conversion and final route quote.
+when the proportional flash-fee regime is active (or F'(A)=1 in the minimum-fee regime). The proportional share scales the derivative by a positive constant; it does not change the root. Minimum-tip and maximum-cap branches subtract constants, so they also share the same stationary root. Their transition points are handled separately: the solver solves post-flash gross-profit threshold equations and compares the mathematical interval endpoints and stationary roots. This remains one analytical solve, not trial quotes. The selected amount is then valued with the exact integer tip conversion and final route quote. The multi-hop route-ranking stage and read-only CU probe use the same analytical sizing API; they do not run a separate coarse candidate search.
 
 ## Safety and completeness rules
 

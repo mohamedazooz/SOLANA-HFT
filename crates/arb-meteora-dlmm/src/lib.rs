@@ -1711,4 +1711,34 @@ mod analytical_curve_tests {
             Some((1, 2))
         );
     }
+
+    #[test]
+    fn input_and_output_fee_modes_share_the_same_continuous_net_slope() {
+        let q64 = 1u128 << 64;
+        let precision = u128::from(commons::FEE_PRECISION);
+        let fee_rate = precision / 100; // 1%
+        let price = 2u128;
+
+        // Mirrors the pinned DLMM SDK's input-fee formula:
+        // fee = ceil(net_input * f / (1-f)).
+        let net_input = 99_000u128;
+        let input_fee = (net_input * fee_rate).div_ceil(precision - fee_rate);
+        let gross_user_input = net_input + input_fee;
+        let input_mode_output = net_input * price;
+
+        // Mirrors compute_fee_from_amount(): ceil(gross_output * f).
+        let gross_output = 200_000u128;
+        let output_fee = (gross_output * fee_rate).div_ceil(precision);
+        let output_mode_net = gross_output - output_fee;
+
+        assert_eq!(input_fee, 1_000);
+        assert_eq!(gross_user_input, 100_000);
+        assert_eq!(input_mode_output, 198_000);
+        assert_eq!(output_fee, 2_000);
+        assert_eq!(output_mode_net, 198_000);
+        assert_eq!(
+            dlmm_fee_adjusted_marginal_rate(2 * q64, true, fee_rate),
+            Some((99, 50))
+        );
+    }
 }

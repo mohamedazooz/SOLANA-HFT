@@ -20,7 +20,7 @@ use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
     derive_leg_direction,
-    optimizer::{optimize_loan_amount, SizingBounds},
+    optimizer::{optimize_loan_amount_analytical, SizingBounds},
     ArbLoop, ExternalCosts, LegDirection, RouteHop,
 };
 use arb_tx::{

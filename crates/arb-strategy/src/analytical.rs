@@ -681,10 +681,12 @@ pub fn optimize_analytical_route(
             .curve
             .derivative(&covered_upper)
             .ok_or_else(|| ArbError::Optimizer("invalid terminal derivative".into()))?;
-        let terminal_repayment_slope = match &fee_floor_threshold {
-            Some(threshold) if covered_upper < *threshold => Rat::one(),
-            _ => proportional_slope.clone(),
-        };
+        let terminal_repayment_slope =
+            if flash_fee_is_proportional(&fee_rate, &minimum_flash_fee, &covered_upper) {
+                proportional_slope.clone()
+            } else {
+                Rat::one()
+            };
         if terminal_slope > terminal_repayment_slope {
             return Err(ArbError::Optimizer(
                 "analytical curve coverage ends while marginal profit is still positive; refusing a local optimum"

@@ -1,4 +1,5 @@
 use super::*;
+use arb_strategy::analytical::ProfitSharePolicy;
 
 /// Scanner-facing diagnostics for the one-shot analytical sizing path.
 struct AnalyticalSizingReport {
@@ -322,7 +323,7 @@ fn evaluate_candidate_inner(
         candidate.wsol_reserve,
         &route_pool_keys,
     )?;
-    let mut modeled_costs = cost_quote.costs.clone();
+    let mut modeled_costs = cost_quote.costs;
 
     // The scanner uses the same exact piecewise analytical sizing as the live
     // engine. No loan-amount grid, Bellman probe, or tip-driven re-sizing pass.
