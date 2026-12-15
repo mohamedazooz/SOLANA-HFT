@@ -45,18 +45,8 @@ fn two_leg_dedup_keeps_distinct_loan_mints_and_flash_reserves() {
     let mint_x = Pubkey::new_unique();
     let mint_y = Pubkey::new_unique();
     let pools = vec![
-        pool(
-            Pubkey::new_unique(),
-            mint_x,
-            mint_y,
-            "Meteora-DLMM",
-        ),
-        pool(
-            Pubkey::new_unique(),
-            mint_x,
-            mint_y,
-            "Raydium-CLMM",
-        ),
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Raydium-CLMM"),
     ];
     let reserve_x = Pubkey::new_unique();
     let reserve_y = Pubkey::new_unique();
