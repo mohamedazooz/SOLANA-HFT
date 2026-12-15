@@ -100,11 +100,15 @@ impl DiscoveryFunnel {
             multi_hop_invalid_route: self.multi_hop_invalid_route.load(Ordering::Relaxed),
             multi_hop_view_reject: self.multi_hop_view_reject.load(Ordering::Relaxed),
             multi_hop_oracle_reject: self.multi_hop_oracle_reject.load(Ordering::Relaxed),
-            multi_hop_priority_fee_reject: self.multi_hop_priority_fee_reject.load(Ordering::Relaxed),
+            multi_hop_priority_fee_reject: self
+                .multi_hop_priority_fee_reject
+                .load(Ordering::Relaxed),
             multi_hop_sizing_reject: self.multi_hop_sizing_reject.load(Ordering::Relaxed),
             multi_hop_profit_reject: self.multi_hop_profit_reject.load(Ordering::Relaxed),
             multi_hop_selected: self.multi_hop_selected.load(Ordering::Relaxed),
-            multi_hop_selection_elapsed_us: self.multi_hop_selection_elapsed_us.load(Ordering::Relaxed),
+            multi_hop_selection_elapsed_us: self
+                .multi_hop_selection_elapsed_us
+                .load(Ordering::Relaxed),
         }
     }
 
