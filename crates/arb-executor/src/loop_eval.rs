@@ -2,6 +2,7 @@
 
 use crate::engine::{Engine, MIN_LOAN_AMOUNT};
 use crate::landing::LandingTracker;
+use arb_config::ComputeUnitLimitMode;
 use arb_errors::{ArbError, ArbResult};
 use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
@@ -247,10 +248,21 @@ impl Engine {
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
-        let (priority_fee_lamports, priority_fee_samples) = self.resolve_priority_fee_quote(
-            &[loop_def.pool_a, loop_def.pool_b],
-            self.risk.compute_unit_limit,
-        )?;
+        let (quoted_priority_fee_lamports, priority_fee_samples) =
+            self.resolve_priority_fee_quote(
+                &[loop_def.pool_a, loop_def.pool_b],
+                self.risk.compute_unit_limit,
+            )?;
+        // In measured mode the configured CU ceiling is only a provisional
+        // upper bound. Use known costs to reach simulation; the actual
+        // priority fee is priced and re-admitted after CU measurement.
+        let priority_fee_lamports = if self.risk.compute_unit_limit_mode
+            == ComputeUnitLimitMode::Measured
+        {
+            0
+        } else {
+            quoted_priority_fee_lamports
+        };
         let costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -520,6 +532,11 @@ impl Engine {
             });
         }
 
+        let decision = if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+            "measured_cu_preflight_pending"
+        } else {
+            "execution_ready"
+        };
         let breakdown = breakdown_from_plan(
             &plan,
             self.lamports_per_signature,
@@ -527,7 +544,7 @@ impl Engine {
             tip_lamports,
             self.risk.min_net_profit_raw,
             plan.provenance.slot.0,
-            "execution_ready",
+            decision,
             None,
         );
 
