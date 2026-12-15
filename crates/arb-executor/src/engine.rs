@@ -8,7 +8,7 @@
 
 use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
-use crate::loop_eval::{landing_ev_score_parts, PreparedLoop};
+use crate::loop_eval::{breakdown_from_plan, landing_ev_score_parts, PreparedLoop};
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
@@ -33,7 +33,7 @@ use arb_tx::{
     TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE, MAX_COMPUTE_UNIT_LIMIT,
     MIN_BUNDLE_TIP_LAMPORTS, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE,
 };
-use arb_types::{ClockContext, FeeEntry, SnapshotView, SwapForY};
+use arb_types::{ClockContext, FeeEntry, OpportunityStage, SnapshotView, SwapForY};
 use std::sync::Arc;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
@@ -365,39 +365,70 @@ impl Engine {
         )
     }
 
-    /// Resolves the v1 total priority fee. A live source is authoritative when
-    /// it returns samples; an RPC failure propagates (an unknown fee is a
-    /// rejection, docs/07). The configured price remains the fallback and the
-    /// hard cap.
-    pub(crate) fn resolve_priority_fee_lamports(
+    /// Resolves a v1 total priority fee using the CU limit that will be
+    /// requested by the transaction. RPC samples are retained with the quote
+    /// so measured-CU repricing can reuse the same route-scoped observation
+    /// without a second network request.
+    pub(crate) fn resolve_priority_fee_quote(
         &self,
         writable: &[solana_pubkey::Pubkey],
+        compute_unit_limit: u32,
+    ) -> ArbResult<(u64, Vec<u64>)> {
+        let Some(source) = &self.priority_fee_source else {
+            return Ok((
+                self.priority_fee_for_compute_unit_limit(&[], compute_unit_limit)?,
+                Vec::new(),
+            ));
+        };
+        let samples = source.recent_priority_fees(writable)?;
+        let fee = self.priority_fee_for_compute_unit_limit(&samples, compute_unit_limit)?;
+        Ok((fee, samples))
+    }
+
+    /// Resolve a priority fee from already-fetched samples for a particular
+    /// CU limit. This is pure with respect to RPC and keeps the v1 fee total
+    /// synchronized with the final measured transaction budget.
+    pub(crate) fn priority_fee_for_compute_unit_limit(
+        &self,
+        samples: &[u64],
+        compute_unit_limit: u32,
     ) -> ArbResult<u64> {
+        if compute_unit_limit == 0 || compute_unit_limit > MAX_COMPUTE_UNIT_LIMIT {
+            return Err(ArbError::Math(arb_errors::MathError::InvalidFixedOperand));
+        }
+
         let configured_total = arb_math::mul_div_ceil(
             u128::from(self.risk.max_compute_unit_price),
-            u128::from(self.risk.compute_unit_limit),
+            u128::from(compute_unit_limit),
             1_000_000,
         )?;
         let configured_total = u64::try_from(configured_total)
             .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
             .min(self.risk.max_priority_fee_lamports);
 
-        let Some(source) = &self.priority_fee_source else {
+        if samples.is_empty() {
             return Ok(configured_total);
-        };
-        let samples = source.recent_priority_fees(writable)?;
+        }
+
         let estimated = estimate_priority_fee(
-            &samples,
+            samples,
             self.strategy.priority_fee_percentile_bps,
-            self.risk.compute_unit_limit,
+            compute_unit_limit,
             configured_total,
         )?;
-        if estimated > 0 {
-            Ok(estimated)
-        } else {
-            Ok(configured_total)
-        }
+        Ok(if estimated > 0 { estimated } else { configured_total })
     }
+
+    /// Compatibility path for consumers that have no measured CU value.
+    pub(crate) fn resolve_priority_fee_lamports(
+        &self,
+        writable: &[solana_pubkey::Pubkey],
+    ) -> ArbResult<u64> {
+        self.resolve_priority_fee_quote(writable, self.risk.compute_unit_limit)
+            .map(|(fee, _)| fee)
+    }
+
+
 
     /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
     /// when no profitable size exists (a normal, non-error condition).
@@ -425,13 +456,15 @@ impl Engine {
 
         let PreparedLoop {
             view,
-            plan,
-            priority_fee_lamports,
+            mut plan,
+            mut priority_fee_lamports,
+            priority_fee_samples,
             tip_lamports,
+            raw_per_lamport,
             oracle_quote,
             sizing: report,
-            min_out_a,
-            min_out_b,
+            mut min_out_a,
+            mut min_out_b,
             ..
         } = prepared;
 
@@ -458,7 +491,7 @@ impl Engine {
         };
 
         let compose_sim_started = std::time::Instant::now();
-        let composed = compose_flash_arb_with_options(
+        let mut composed = compose_flash_arb_with_options(
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
@@ -482,7 +515,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
+        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -490,6 +523,92 @@ impl Engine {
             &constraints,
             effective_staleness,
         )?;
+
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
+            && measured_simulation.is_some()
+        {
+            let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
+                &priority_fee_samples,
+                budget.compute_unit_limit,
+            )?;
+
+            if measured_priority_fee != priority_fee_lamports {
+                priority_fee_lamports = measured_priority_fee;
+                let measured_costs = ExternalCosts {
+                    network_fee_lamports: self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    raw_per_lamport,
+                };
+                plan.reprice_external_costs(&measured_costs)?;
+
+                if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                    evaluation.stage = OpportunityStage::ProfitCalculated;
+                    evaluation.breakdown = breakdown_from_plan(
+                        &plan,
+                        self.lamports_per_signature,
+                        priority_fee_lamports,
+                        tip_lamports,
+                        self.risk.min_net_profit_raw,
+                        plan.provenance.slot.0,
+                        "below_min_profit_after_measured_cu_reprice",
+                        Some(format!(
+                            "measured-CU net profit {} below threshold {}",
+                            plan.net_profit_raw, self.risk.min_net_profit_raw
+                        )),
+                    );
+                    return Ok(RunOnceResult {
+                        discovery: evaluation,
+                        report: None,
+                    });
+                }
+
+                (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
+                budget.priority_fee_lamports = priority_fee_lamports;
+                composed = compose_flash_arb_with_options(
+                    self.flash.as_ref(),
+                    self.dex.as_ref(),
+                    &view,
+                    &plan,
+                    accounts,
+                    &constraints,
+                    priority_fee_lamports,
+                    tip,
+                    min_out_a,
+                    min_out_b,
+                    ComposeOptions {
+                        lamports_per_signature: self.lamports_per_signature,
+                        max_lamports_per_signature: self.max_lamports_per_signature,
+                        dont_front_account: self.dont_front_account,
+                    },
+                )?;
+                sealed = seal_message_v1(
+                    &accounts.user,
+                    &composed.instructions,
+                    &budget,
+                    blockhash.hash,
+                    &constraints,
+                )?;
+                let final_simulation = self.executor.simulator.simulate(&sealed)?;
+                if final_simulation.units_consumed > u64::from(budget.compute_unit_limit) {
+                    return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                        units: final_simulation.units_consumed,
+                        max: u64::from(budget.compute_unit_limit),
+                    }));
+                }
+                measured_simulation = Some(final_simulation);
+                evaluation.breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    self.risk.min_net_profit_raw,
+                    plan.provenance.slot.0,
+                    "execution_ready_after_measured_cu_reprice",
+                    None,
+                );
+            }
+        }
 
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
