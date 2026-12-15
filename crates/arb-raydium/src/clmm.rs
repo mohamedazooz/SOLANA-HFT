@@ -329,7 +329,10 @@ impl RaydiumClmmAdapter {
         };
         let mut starts = vec![first];
         while starts.len() < max {
-            let last = *starts.last().expect("starts is nonempty");
+            let last = match starts.last() {
+                Some(last) => *last,
+                None => break,
+            };
             match next_initialized_tick_array_start_with_ext_cap(
                 state.tick_array_bitmap,
                 spacing,

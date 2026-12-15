@@ -39,7 +39,10 @@ impl AccountStore {
 
     /// Highest slot observed across all accepted updates.
     pub fn head_slot(&self) -> u64 {
-        *self.head_slot.read().expect("head slot lock")
+        *self
+            .head_slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn is_uncertain(&self) -> bool {
@@ -49,7 +52,7 @@ impl AccountStore {
     pub fn uncertainty_reason(&self) -> Option<String> {
         self.uncertain_reason
             .lock()
-            .expect("uncertainty lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
@@ -68,7 +71,10 @@ impl AccountStore {
 
     /// Advance the observed head slot monotonically on WebSocket slot ticks.
     pub fn observe_slot(&self, slot: u64) {
-        let mut head = self.head_slot.write().expect("head slot lock");
+        let mut head = self
+            .head_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot > *head {
             *head = slot;
         }
@@ -82,7 +88,10 @@ impl AccountStore {
         }
         // Serialize full replacement with concurrent uncertainty notifications.
         // A feed fault arriving during recovery must not be cleared by this snapshot.
-        let mut uncertainty_guard = self.uncertain_reason.lock().expect("uncertainty lock");
+        let mut uncertainty_guard = self
+            .uncertain_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut replacement: HashMap<Pubkey, AccountSnapshot> =
             HashMap::with_capacity(updates.len());
         let mut head = 0u64;
@@ -109,8 +118,14 @@ impl AccountStore {
         if replacement.is_empty() {
             return Err(ArbError::State(StateError::Uncertain));
         }
-        let mut store_guard = self.snapshots.write().expect("store lock");
-        let mut head_guard = self.head_slot.write().expect("head slot lock");
+        let mut store_guard = self
+            .snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut head_guard = self
+            .head_slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *store_guard = replacement;
         *head_guard = head;
         drop(head_guard);
@@ -123,7 +138,10 @@ impl AccountStore {
     fn mark_uncertain(&self, reason: String) {
         // Lock before publishing the flag so a concurrent replace_all cannot
         // clear a newer fault after it has installed an older recovery snapshot.
-        let mut guard = self.uncertain_reason.lock().expect("uncertainty lock");
+        let mut guard = self
+            .uncertain_reason
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.live_feed_active.store(false, Ordering::SeqCst);
         if guard.is_none() {
             *guard = Some(reason.clone());
@@ -188,7 +206,10 @@ impl AccountStore {
         }
         let key = update.pubkey;
         let new_snapshot = update.clone().into_snapshot();
-        let mut store = self.snapshots.write().expect("store lock");
+        let mut store = self
+            .snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fork_info: Option<(u64, u64)> = match store.get(&key) {
             Some(existing) if update.slot < existing.slot.0 => {
                 let gap = existing.slot.0.saturating_sub(update.slot);
@@ -225,7 +246,10 @@ impl AccountStore {
                     }
                 }
                 store.insert(key, new_snapshot);
-                let mut head = self.head_slot.write().expect("head slot lock");
+                let mut head = self
+                    .head_slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if update.slot > *head {
                     *head = update.slot;
                 }
@@ -233,7 +257,10 @@ impl AccountStore {
             }
             _ => {
                 store.insert(key, new_snapshot);
-                let mut head = self.head_slot.write().expect("head slot lock");
+                let mut head = self
+                    .head_slot
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if update.slot > *head {
                     *head = update.slot;
                 }
@@ -253,13 +280,20 @@ impl AccountStore {
     }
 
     pub fn get(&self, key: &Pubkey) -> Option<AccountSnapshot> {
-        self.snapshots.read().expect("store lock").get(key).cloned()
+        self.snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
     }
 
     /// Remove snapshots only after the corresponding live subscriptions have
     /// been acknowledged as unsubscribed. The head slot remains monotonic.
     pub fn remove_many(&self, keys: &[Pubkey]) -> usize {
-        let mut snapshots = self.snapshots.write().expect("store lock");
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         keys.iter()
             .filter(|key| snapshots.remove(key).is_some())
             .count()
@@ -269,14 +303,17 @@ impl AccountStore {
     pub fn keys(&self) -> Vec<Pubkey> {
         self.snapshots
             .read()
-            .expect("store lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .copied()
             .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.snapshots.read().expect("store lock").len()
+        self.snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -297,7 +334,10 @@ impl AccountStore {
         if self.is_uncertain() {
             return Err(ArbError::State(StateError::Uncertain));
         }
-        let store = self.snapshots.read().expect("store lock");
+        let store = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
         let head = self.head_slot();
         let mut entries = HashMap::with_capacity(keys.len());

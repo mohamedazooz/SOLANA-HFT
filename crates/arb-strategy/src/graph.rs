@@ -1636,7 +1636,9 @@ where
     if state.budget > 0 && state.best_amount.is_some() {
         let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
         while state.budget > 0 && step >= 1 {
-            let current = state.best_amount.expect("checked above");
+            let Some(current) = state.best_amount else {
+                break;
+            };
             let before = state.best_score;
             for cand in [
                 current.saturating_sub(step).max(bounds.min_loan_amount),

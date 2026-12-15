@@ -84,7 +84,11 @@ pub(crate) fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
     let bytes = data
         .get(offset..offset + 8)
         .ok_or_else(|| too_short(offset + 8, data.len()))?;
-    Ok(u64::from_le_bytes(bytes.try_into().expect("8 bytes")))
+    Ok(u64::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| too_short(offset + 8, data.len()))?,
+    ))
 }
 
 /// Reads a little-endian `u128` at `offset` from packed account bytes.
@@ -92,7 +96,11 @@ pub(crate) fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
     let bytes = data
         .get(offset..offset + 16)
         .ok_or_else(|| too_short(offset + 16, data.len()))?;
-    Ok(u128::from_le_bytes(bytes.try_into().expect("16 bytes")))
+    Ok(u128::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| too_short(offset + 16, data.len()))?,
+    ))
 }
 
 /// Reads a little-endian `i128` at `offset` from packed account bytes.
@@ -100,7 +108,11 @@ pub(crate) fn read_i128(data: &[u8], offset: usize) -> ArbResult<i128> {
     let bytes = data
         .get(offset..offset + 16)
         .ok_or_else(|| too_short(offset + 16, data.len()))?;
-    Ok(i128::from_le_bytes(bytes.try_into().expect("16 bytes")))
+    Ok(i128::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| too_short(offset + 16, data.len()))?,
+    ))
 }
 
 /// Reads a little-endian `i32` at `offset` from packed account bytes.
@@ -108,7 +120,11 @@ pub(crate) fn read_i32(data: &[u8], offset: usize) -> ArbResult<i32> {
     let bytes = data
         .get(offset..offset + 4)
         .ok_or_else(|| too_short(offset + 4, data.len()))?;
-    Ok(i32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+    Ok(i32::from_le_bytes(
+        bytes
+            .try_into()
+            .map_err(|_| too_short(offset + 4, data.len()))?,
+    ))
 }
 
 /// Reads a `Pubkey` at `offset` from packed account bytes.
@@ -116,7 +132,11 @@ pub(crate) fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
     let bytes = data
         .get(offset..offset + 32)
         .ok_or_else(|| too_short(offset + 32, data.len()))?;
-    Ok(Pubkey::new_from_array(bytes.try_into().expect("32 bytes")))
+    Ok(Pubkey::new_from_array(
+        bytes
+            .try_into()
+            .map_err(|_| too_short(offset + 32, data.len()))?,
+    ))
 }
 
 fn too_short(need: usize, got: usize) -> ArbError {

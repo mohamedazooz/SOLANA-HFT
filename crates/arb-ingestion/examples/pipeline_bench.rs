@@ -35,7 +35,7 @@ fn update(sequence: u64) -> AccountUpdate {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let batches = args
         .first()
@@ -65,9 +65,7 @@ fn main() {
 
         let started = Instant::now();
         for account_update in updates {
-            pipeline
-                .publish(account_update)
-                .expect("bounded channel unexpectedly rejected a fitting batch");
+            pipeline.publish(account_update)?;
         }
         let drained = pipeline.drain();
         assert_eq!(
@@ -93,4 +91,5 @@ fn main() {
     println!("batch_latency_p50_ns={}", percentile(&batch_latency_ns, 50));
     println!("batch_latency_p95_ns={}", percentile(&batch_latency_ns, 95));
     println!("batch_latency_p99_ns={}", percentile(&batch_latency_ns, 99));
+    Ok(())
 }

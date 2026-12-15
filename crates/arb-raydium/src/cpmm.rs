@@ -628,10 +628,8 @@ impl DexAdapter for RaydiumCpmmAdapter {
         )
         .ok_or_else(|| ArbError::Protocol(format!("pool {pool}: cpmm curve rejected the swap")))?;
 
-        if result.output_amount > u128::from(u64::MAX) {
-            return Err(AdapterRejection::PoolState("output overflows u64".into()).into());
-        }
-        let gross_out = u64::try_from(result.output_amount).expect("checked above");
+        let gross_out = u64::try_from(result.output_amount)
+            .map_err(|_| AdapterRejection::PoolState("output overflows u64".into()))?;
 
         // Output-side transfer fee: the swapper receives the net amount.
         let out_transfer_fee = transfer_fee(out_mint_bytes, epoch, gross_out)?;

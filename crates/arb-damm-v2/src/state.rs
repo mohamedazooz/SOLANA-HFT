@@ -105,26 +105,45 @@ pub struct PoolState {
     pub fees: FeeParams,
 }
 
-pub(crate) fn read_pubkey(data: &[u8], at: usize) -> Pubkey {
+fn too_short(need: usize, got: usize) -> ArbError {
+    ArbError::Decode(DecodeError::TooShort { need, got })
+}
+
+pub(crate) fn read_pubkey(data: &[u8], at: usize) -> ArbResult<Pubkey> {
+    let range = data
+        .get(at..at + 32)
+        .ok_or_else(|| too_short(at + 32, data.len()))?;
     let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&data[at..at + 32]);
-    Pubkey::new_from_array(bytes)
+    bytes.copy_from_slice(range);
+    Ok(Pubkey::new_from_array(bytes))
 }
 
-pub(crate) fn read_u64(data: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(data[at..at + 8].try_into().expect("slice length checked"))
+pub(crate) fn read_u64(data: &[u8], at: usize) -> ArbResult<u64> {
+    let range = data
+        .get(at..at + 8)
+        .ok_or_else(|| too_short(at + 8, data.len()))?;
+    Ok(u64::from_le_bytes(range.try_into().unwrap_or([0u8; 8])))
 }
 
-pub(crate) fn read_u128(data: &[u8], at: usize) -> u128 {
-    u128::from_le_bytes(data[at..at + 16].try_into().expect("slice length checked"))
+pub(crate) fn read_u128(data: &[u8], at: usize) -> ArbResult<u128> {
+    let range = data
+        .get(at..at + 16)
+        .ok_or_else(|| too_short(at + 16, data.len()))?;
+    Ok(u128::from_le_bytes(range.try_into().unwrap_or([0u8; 16])))
 }
 
-fn read_u16(data: &[u8], at: usize) -> u16 {
-    u16::from_le_bytes(data[at..at + 2].try_into().expect("slice length checked"))
+fn read_u16(data: &[u8], at: usize) -> ArbResult<u16> {
+    let range = data
+        .get(at..at + 2)
+        .ok_or_else(|| too_short(at + 2, data.len()))?;
+    Ok(u16::from_le_bytes(range.try_into().unwrap_or([0u8; 2])))
 }
 
-fn read_u32(data: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(data[at..at + 4].try_into().expect("slice length checked"))
+fn read_u32(data: &[u8], at: usize) -> ArbResult<u32> {
+    let range = data
+        .get(at..at + 4)
+        .ok_or_else(|| too_short(at + 4, data.len()))?;
+    Ok(u32::from_le_bytes(range.try_into().unwrap_or([0u8; 4])))
 }
 
 /// Decode a raw `Pool` account payload (discriminator included). Rejects any
@@ -177,9 +196,9 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
         )));
     }
 
-    let sqrt_min_price = read_u128(data, off::SQRT_MIN_PRICE);
-    let sqrt_max_price = read_u128(data, off::SQRT_MAX_PRICE);
-    let sqrt_price = read_u128(data, off::SQRT_PRICE);
+    let sqrt_min_price = read_u128(data, off::SQRT_MIN_PRICE)?;
+    let sqrt_max_price = read_u128(data, off::SQRT_MAX_PRICE)?;
+    let sqrt_price = read_u128(data, off::SQRT_PRICE)?;
     if sqrt_min_price >= sqrt_max_price {
         return Err(DecodeError::Malformed {
             field: "sqrt_min_price",
@@ -199,7 +218,7 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
     // on a compounding pool, where it splits the LP fee between reserves and
     // claimable balance. It is not an extra trader fee. A value outside that
     // range, or a non-zero value on another collect-fee mode, is rejected.
-    let compounding_fee_bps = read_u16(data, off::COMPOUNDING_FEE_BPS);
+    let compounding_fee_bps = read_u16(data, off::COMPOUNDING_FEE_BPS)?;
     if compounding_fee_bps > 10_000 {
         return Err(DecodeError::Malformed {
             field: "compounding_fee_bps",
@@ -217,48 +236,48 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
 
     let fees = FeeParams {
         base_fee_mode,
-        cliff_fee_numerator: read_u64(data, off::BASE_FEE_CLIFF_NUMERATOR),
-        number_of_period: read_u16(data, off::BASE_FEE_NUMBER_OF_PERIOD),
-        period_frequency: read_u64(data, off::BASE_FEE_PERIOD_FREQUENCY),
-        sqrt_price_step_bps: read_u32(data, off::BASE_FEE_SQRT_PRICE_STEP_BPS),
-        scheduler_expiration_duration: read_u32(data, off::BASE_FEE_SCHEDULER_EXPIRATION_DURATION),
-        reduction_factor: read_u64(data, off::BASE_FEE_REDUCTION_FACTOR),
+        cliff_fee_numerator: read_u64(data, off::BASE_FEE_CLIFF_NUMERATOR)?,
+        number_of_period: read_u16(data, off::BASE_FEE_NUMBER_OF_PERIOD)?,
+        period_frequency: read_u64(data, off::BASE_FEE_PERIOD_FREQUENCY)?,
+        sqrt_price_step_bps: read_u32(data, off::BASE_FEE_SQRT_PRICE_STEP_BPS)?,
+        scheduler_expiration_duration: read_u32(data, off::BASE_FEE_SCHEDULER_EXPIRATION_DURATION)?,
+        reduction_factor: read_u64(data, off::BASE_FEE_REDUCTION_FACTOR)?,
         protocol_fee_percent: data[off::PROTOCOL_FEE_PERCENT],
         compounding_fee_bps,
         dynamic: crate::fees::DynamicFeeParams {
             initialized: data[off::DYNAMIC_FEE_INITIALIZED] != 0,
-            max_volatility_accumulator: read_u32(data, off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR),
-            variable_fee_control: read_u32(data, off::DYNAMIC_VARIABLE_FEE_CONTROL),
-            bin_step: read_u16(data, off::DYNAMIC_BIN_STEP),
-            filter_period: read_u16(data, off::DYNAMIC_FILTER_PERIOD),
-            decay_period: read_u16(data, off::DYNAMIC_DECAY_PERIOD),
-            reduction_factor: read_u16(data, off::DYNAMIC_REDUCTION_FACTOR),
-            last_update_timestamp: read_u64(data, off::DYNAMIC_LAST_UPDATE_TIMESTAMP),
-            bin_step_u128: read_u128(data, off::DYNAMIC_BIN_STEP_U128),
-            sqrt_price_reference: read_u128(data, off::DYNAMIC_SQRT_PRICE_REFERENCE),
-            volatility_accumulator: read_u128(data, off::DYNAMIC_VOLATILITY_ACCUMULATOR),
-            volatility_reference: read_u128(data, off::DYNAMIC_VOLATILITY_REFERENCE),
+            max_volatility_accumulator: read_u32(data, off::DYNAMIC_MAX_VOLATILITY_ACCUMULATOR)?,
+            variable_fee_control: read_u32(data, off::DYNAMIC_VARIABLE_FEE_CONTROL)?,
+            bin_step: read_u16(data, off::DYNAMIC_BIN_STEP)?,
+            filter_period: read_u16(data, off::DYNAMIC_FILTER_PERIOD)?,
+            decay_period: read_u16(data, off::DYNAMIC_DECAY_PERIOD)?,
+            reduction_factor: read_u16(data, off::DYNAMIC_REDUCTION_FACTOR)?,
+            last_update_timestamp: read_u64(data, off::DYNAMIC_LAST_UPDATE_TIMESTAMP)?,
+            bin_step_u128: read_u128(data, off::DYNAMIC_BIN_STEP_U128)?,
+            sqrt_price_reference: read_u128(data, off::DYNAMIC_SQRT_PRICE_REFERENCE)?,
+            volatility_accumulator: read_u128(data, off::DYNAMIC_VOLATILITY_ACCUMULATOR)?,
+            volatility_reference: read_u128(data, off::DYNAMIC_VOLATILITY_REFERENCE)?,
         },
-        init_sqrt_price: read_u128(data, off::INIT_SQRT_PRICE),
-        activation_point: read_u64(data, off::ACTIVATION_POINT),
+        init_sqrt_price: read_u128(data, off::INIT_SQRT_PRICE)?,
+        activation_point: read_u64(data, off::ACTIVATION_POINT)?,
         fee_version,
     };
 
     Ok(PoolState {
-        token_a_mint: read_pubkey(data, off::TOKEN_A_MINT),
-        token_b_mint: read_pubkey(data, off::TOKEN_B_MINT),
-        token_a_vault: read_pubkey(data, off::TOKEN_A_VAULT),
-        token_b_vault: read_pubkey(data, off::TOKEN_B_VAULT),
-        liquidity: read_u128(data, off::LIQUIDITY),
+        token_a_mint: read_pubkey(data, off::TOKEN_A_MINT)?,
+        token_b_mint: read_pubkey(data, off::TOKEN_B_MINT)?,
+        token_a_vault: read_pubkey(data, off::TOKEN_A_VAULT)?,
+        token_b_vault: read_pubkey(data, off::TOKEN_B_VAULT)?,
+        liquidity: read_u128(data, off::LIQUIDITY)?,
         sqrt_min_price,
         sqrt_max_price,
         sqrt_price,
-        activation_point: read_u64(data, off::ACTIVATION_POINT),
+        activation_point: read_u64(data, off::ACTIVATION_POINT)?,
         activation_type,
         pool_status: data[off::POOL_STATUS],
         collect_fee_mode,
-        token_a_amount: read_u64(data, off::TOKEN_A_AMOUNT),
-        token_b_amount: read_u64(data, off::TOKEN_B_AMOUNT),
+        token_a_amount: read_u64(data, off::TOKEN_A_AMOUNT)?,
+        token_b_amount: read_u64(data, off::TOKEN_B_AMOUNT)?,
         layout_version: data[off::LAYOUT_VERSION],
         fees,
     })
@@ -413,7 +432,7 @@ mod tests {
     #[test]
     fn rejects_price_outside_range() {
         let mut d = pool_bytes();
-        let above_max = read_u128(&d, off::SQRT_MAX_PRICE) + 1;
+        let above_max = read_u128(&d, off::SQRT_MAX_PRICE).unwrap() + 1;
         d[off::SQRT_PRICE..off::SQRT_PRICE + 16].copy_from_slice(&above_max.to_le_bytes());
         assert!(matches!(
             decode_pool(&d),

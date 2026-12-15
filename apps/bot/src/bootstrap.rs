@@ -366,9 +366,15 @@ pub(crate) fn bootstrap(
             reason: "required: configure one primary WebSocket endpoint".into(),
         }));
     }
+    let Some(primary_ws_endpoint) = ws_endpoints.first() else {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "WS_URL",
+            reason: "required: configure one primary WebSocket endpoint".into(),
+        }));
+    };
     info!(
         websocket_providers = ws_endpoints.len(),
-        websocket_primary = %redacted_url(ws_endpoints.first().expect("ws url")),
+        websocket_primary = %redacted_url(primary_ws_endpoint),
         pipeline_capacity = config.runtime.pipeline_capacity,
         "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
     );

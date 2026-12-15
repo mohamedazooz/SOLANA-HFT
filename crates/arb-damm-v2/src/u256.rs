@@ -331,12 +331,12 @@ pub fn isqrt_u256(n: U256) -> u128 {
     }
     let mut x: u128 = isqrt_seed(n);
     loop {
-        let Some(q) = n
-            .div_rem(U256::from_u128(x))
-            .expect("nonzero divisor")
-            .0
-            .to_u128_checked()
-        else {
+        // The seed is a power of two above the root, so the divisor is never
+        // zero for non-zero n; if it ever were, fall back to the reference.
+        let Some(div_rem) = n.div_rem(U256::from_u128(x)) else {
+            return isqrt_reference(n);
+        };
+        let Some(q) = div_rem.0.to_u128_checked() else {
             return isqrt_reference(n);
         };
         // floor((x + q) / 2) without any intermediate overflow.

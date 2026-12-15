@@ -88,18 +88,21 @@ impl RpcFetcher {
         if account.data.len() < 40 {
             return Err(anyhow::anyhow!("clock sysvar payload too short").into());
         }
-        let read_i64 = |offset: usize| -> i64 {
-            i64::from_le_bytes(
-                account.data[offset..offset + 8]
-                    .try_into()
-                    .expect("8 bytes"),
-            )
+        let read_i64 = |offset: usize| -> Result<i64, Box<dyn std::error::Error>> {
+            let bytes = account
+                .data
+                .get(offset..offset + 8)
+                .ok_or_else(|| anyhow::anyhow!("clock sysvar field {offset} out of range"))?;
+            let raw = bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("clock sysvar field {offset} not 8 bytes"))?;
+            Ok(i64::from_le_bytes(raw))
         };
-        let epoch = u64::try_from(read_i64(16)).map_err(|_| anyhow::anyhow!("negative epoch"))?;
+        let epoch = u64::try_from(read_i64(16)?).map_err(|_| anyhow::anyhow!("negative epoch"))?;
         Ok(ClockContext {
             slot,
             epoch,
-            unix_timestamp: read_i64(32),
+            unix_timestamp: read_i64(32)?,
         })
     }
 }

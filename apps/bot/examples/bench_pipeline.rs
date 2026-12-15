@@ -92,10 +92,11 @@ fn build_pool(
     let mut ba: BinArray = zeroed();
     ba.index = 0;
     ba.lb_pair = *pool;
-    let bin = ba.get_bin_mut(0).unwrap();
-    bin.amount_x = 1_000_000_000_000;
-    bin.amount_y = 1_000_000_000_000;
-    bin.price = price;
+    if let Ok(bin) = ba.get_bin_mut(0) {
+        bin.amount_x = 1_000_000_000_000;
+        bin.amount_y = 1_000_000_000_000;
+        bin.price = price;
+    }
     let mut ba_data = BIN_ARRAY_DISC.to_vec();
     ba_data.extend_from_slice(bytemuck::bytes_of(&ba));
 
@@ -123,8 +124,8 @@ fn build_pool(
     entries.insert(ba_key, snap(&ba_key, dex_id, ba_data));
 }
 
-fn main() {
-    let dex = MeteoraDlmmAdapter::mainnet(0).unwrap();
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dex = MeteoraDlmmAdapter::mainnet(0)?;
     let flash = KaminoKlendAdapter::mainnet(0);
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
@@ -232,16 +233,14 @@ fn main() {
     let iters = 200usize;
     let t0 = Instant::now();
     for _ in 0..iters {
-        let q = dex
-            .quote_exact_in(&pool_ab_1, &view, 1_000_000, SwapForY::X_TO_Y)
-            .unwrap();
+        let q = dex.quote_exact_in(&pool_ab_1, &view, 1_000_000, SwapForY::X_TO_Y)?;
         std::hint::black_box(q);
     }
     let quote_us = t0.elapsed().as_micros() / iters as u128;
 
     let mut graph = RouteGraph::new();
     for p in [pool_ab_1, pool_ab_2, pool_bc, pool_ca] {
-        graph.add_pool_from_view(p, &dex, &view).unwrap();
+        graph.add_pool_from_view(p, &dex, &view)?;
     }
     let t1 = Instant::now();
     let mut routes = Vec::new();
@@ -257,11 +256,13 @@ fn main() {
         tip_lamports: 0,
         raw_per_lamport: Some((1, 1)),
     };
-    let tri_route = routes.iter().find(|r| r.hops.len() == 3).unwrap();
+    let tri_route = routes
+        .iter()
+        .find(|r| r.hops.len() == 3)
+        .ok_or("no 3-hop route discovered by the graph")?;
     let t2 = Instant::now();
     for _ in 0..iters {
-        let p =
-            evaluate_multi_hop_route(tri_route, &flash, &dex, &view, 1_000_000, &costs).unwrap();
+        let p = evaluate_multi_hop_route(tri_route, &flash, &dex, &view, 1_000_000, &costs)?;
         std::hint::black_box(p);
     }
     let tri_us = t2.elapsed().as_micros() / iters as u128;
@@ -277,7 +278,7 @@ fn main() {
         max_loan_amount: 100_000_000,
     };
     let t3 = Instant::now();
-    let sizing = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs).unwrap();
+    let sizing = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
     let opt_us = t3.elapsed().as_micros();
 
     let plan = evaluate_loop(
@@ -287,8 +288,7 @@ fn main() {
         &view,
         sizing.plan.loan_amount,
         &costs,
-    )
-    .unwrap();
+    )?;
     let kp = KeypairV1::new_from_array([7u8; 32]);
     let user: Pubkey = kp.pubkey().to_bytes().into();
     let accts = FlashArbAccounts {
@@ -321,12 +321,10 @@ fn main() {
             None,
             plan.leg_a.amount_out,
             plan.total_repayment,
-        )
-        .unwrap();
-        let sealed =
-            seal_message_v1(&user, &composed.instructions, &budget, hash, &constraints).unwrap();
-        let wire = sealed.sign(&kp).unwrap();
-        let deser = SealedV1::from_wire(&wire).unwrap();
+        )?;
+        let sealed = seal_message_v1(&user, &composed.instructions, &budget, hash, &constraints)?;
+        let wire = sealed.sign(&kp)?;
+        let deser = SealedV1::from_wire(&wire)?;
         std::hint::black_box(deser);
     }
     let tx_us = t4.elapsed().as_micros() / iters as u128;
@@ -343,4 +341,5 @@ fn main() {
         sizing.evaluated
     );
     println!("  v1_compose_seal_sign_roundtrip_us={tx_us}");
+    Ok(())
 }
