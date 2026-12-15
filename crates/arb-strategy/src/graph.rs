@@ -1580,9 +1580,7 @@ fn collect_fixed_route_depth_candidate_groups(
                 raw_targets.push(depth.absorbable_input);
             }
         }
-        if let Some(boundaries) =
-            dex.depth_boundaries(&hop.pool, view, hop.direction.swap_for_y)
-        {
+        if let Some(boundaries) = dex.depth_boundaries(&hop.pool, view, hop.direction.swap_for_y) {
             raw_targets.extend(
                 boundaries
                     .into_iter()
@@ -1705,8 +1703,7 @@ where
     // Map only this route's hydrated pool/bin/tick/range boundaries back
     // into loan-mint inputs before sampling the coarse grid. The helper follows
     // the ordered route prefixes directly; exact quotes remain authoritative.
-    let depth_groups =
-        collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
+    let depth_groups = collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
     let boundary_center_budget = if coarse_budget >= 6 {
         coarse_budget / 4
     } else {
