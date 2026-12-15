@@ -29,11 +29,9 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Zlib",
     "BSL-1.0",
     "MPL-2.0",
-    "OpenSSL",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "BUSL-1.1",
@@ -49,9 +47,10 @@ wildcards = "allow"
 
 [sources]
 unknown-registry = "deny"
-unknown-git = "warn"
+unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/MeteoraAg/dlmm-sdk",
     "https://github.com/Kamino-Finance/klend",
+    "https://github.com/rpcpool/yellowstone-grpc",
 ]
