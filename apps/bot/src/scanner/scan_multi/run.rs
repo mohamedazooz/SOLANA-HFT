@@ -423,8 +423,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         cluster
     );
     for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
-        let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-            .map_err(|err| {
+        let mut feed =
+            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|err| {
                 std::io::Error::other(format!(
                     "could not connect WebSocket shard {}/{} (accounts={}): {err}",
                     shard_index + 1,
