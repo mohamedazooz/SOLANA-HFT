@@ -26,6 +26,9 @@ pub struct DiscoveryFunnel {
     pub multi_hop_profit_reject: AtomicU64,
     pub multi_hop_selected: AtomicU64,
     pub multi_hop_selection_elapsed_us: AtomicU64,
+    pub multi_hop_sizing_candidates_evaluated: AtomicU64,
+    pub multi_hop_sizing_candidates_infeasible: AtomicU64,
+    pub multi_hop_tip_convergence_passes: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,6 +54,9 @@ pub struct DiscoveryFunnelSnapshot {
     pub multi_hop_profit_reject: u64,
     pub multi_hop_selected: u64,
     pub multi_hop_selection_elapsed_us: u64,
+    pub multi_hop_sizing_candidates_evaluated: u64,
+    pub multi_hop_sizing_candidates_infeasible: u64,
+    pub multi_hop_tip_convergence_passes: u64,
 }
 
 impl DiscoveryFunnel {
@@ -77,6 +83,9 @@ impl DiscoveryFunnel {
             &self.multi_hop_profit_reject,
             &self.multi_hop_selected,
             &self.multi_hop_selection_elapsed_us,
+            &self.multi_hop_sizing_candidates_evaluated,
+            &self.multi_hop_sizing_candidates_infeasible,
+            &self.multi_hop_tip_convergence_passes,
         ] {
             c.store(0, Ordering::Relaxed);
         }
@@ -108,6 +117,15 @@ impl DiscoveryFunnel {
             multi_hop_selected: self.multi_hop_selected.load(Ordering::Relaxed),
             multi_hop_selection_elapsed_us: self
                 .multi_hop_selection_elapsed_us
+                .load(Ordering::Relaxed),
+            multi_hop_sizing_candidates_evaluated: self
+                .multi_hop_sizing_candidates_evaluated
+                .load(Ordering::Relaxed),
+            multi_hop_sizing_candidates_infeasible: self
+                .multi_hop_sizing_candidates_infeasible
+                .load(Ordering::Relaxed),
+            multi_hop_tip_convergence_passes: self
+                .multi_hop_tip_convergence_passes
                 .load(Ordering::Relaxed),
         }
     }
