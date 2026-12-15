@@ -20,7 +20,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, evaluate_multi_hop_route, MultiHopRoute,
+    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute,
     MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
