@@ -1583,6 +1583,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("initial_exact_route_batch_size", initial_exact_route_count);
     put!("max_exact_route_budget", max_exact_route_budget);
     put!("exact_routes_pending_queue", dirty_routes.len());
+    put!("inventory_discovery_elapsed_us", inventory_discovery_elapsed_us);
+    put!("route_build_elapsed_us", route_build_elapsed_us);
+    put!("initial_exact_quote_elapsed_us", initial_exact_quote_elapsed_us);
+    put!("initial_exact_quote_duration_sample_count", initial_exact_quote_duration_samples_us.len());
+    put!(
+        "initial_exact_quote_duration_p50_us",
+        latency_percentile_us(&initial_exact_quote_duration_samples_us, 50)
+    );
+    put!(
+        "initial_exact_quote_duration_p95_us",
+        latency_percentile_us(&initial_exact_quote_duration_samples_us, 95)
+    );
+    put!("websocket_watch_elapsed_us", websocket_watch_elapsed_us);
+    put!("scanner_elapsed_us", scanner_elapsed_us);
+    put!("simulation_enabled", scan_simulate_enabled());
     put!(
         "exact_quote_selection",
         serde_json::json!({
@@ -1610,6 +1625,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!("kamino_loanable_mints", best_reserve.len());
     put!("candidate_route_count", candidates.len());
+    put!("final_unique_route_status_counts", final_route_status_counts);
+    put!("final_unique_route_rejection_reason_counts", final_rejection_reason_counts);
+    put!("positive_route_measurements", positive_route_measurements);
     put!("ws_subscribed_account_count", ws_account_keys.len());
     put!("ws_account_notifications", ws_notifications);
     put!(
@@ -1715,6 +1733,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         positive_estimate_count
     );
     put!(
+        "measurement_semantics",
+        serde_json::json!({
+            "route_counts": "final unique candidate routes, each represented by its latest exact evaluation",
+            "positive_count": "unique routes with a positive_* final status; repeated WebSocket evaluations are not additional opportunities",
+            "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
+            "not_included": "routes outside an explicit exact quote budget are reported separately and are not counted as negative",
+            "no_live_execution": true
+        })
+    );
+    put!(
+        "initial_exact_quote_status_counts",
+        initial_status_counts
+    );
+    put!(
+        "initial_exact_quote_rejection_reason_prefix_counts",
+        rejection_reason_counts
+    );
+    put!(
         "important",
         serde_json::json!([
             "WebSocket account updates trigger re-evaluation of affected routes; the quote itself is refreshed from one coherent HTTP getMultipleAccounts context",
@@ -1725,9 +1761,46 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let report = Value::Object(report);
 
-    let report_path = std::env::temp_dir().join("solana-hft-multi-dex-scan.json");
+    let report_path = std::env::var("SCAN_REPORT_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("solana-hft-multi-dex-scan.json"));
+    if let Some(parent) = report_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     println!("Multi-DEX scan report: {}", report_path.display());
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "scanner_measurement_summary",
+            "timestamp_unix_ns": now_unix_ns(),
+            "cluster": cluster,
+            "discovered_pools": discovered_pool_count,
+            "monitored_pools": pools.len(),
+            "pools_by_dex": discovered_pool_counts,
+            "active_kamino_loan_mints": best_reserve.len(),
+            "candidate_routes": candidates.len(),
+            "exact_evaluated_unique_routes": evaluated_exact_route_count,
+            "unquoted_routes": unquoted_candidate_route_count,
+            "exact_budget_exhausted_routes": exact_budget_exhausted_route_count,
+            "final_route_status_counts": final_route_status_counts,
+            "positive_routes": positive_candidate_count,
+            "fully_costed_positive_routes_requiring_simulation": fully_costed_candidate_count,
+            "positive_estimates_with_incomplete_costs": positive_estimate_count,
+            "simulation_enabled": scan_simulate_enabled(),
+            "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
+            "route_build_elapsed_us": route_build_elapsed_us,
+            "initial_exact_quote_elapsed_us": initial_exact_quote_elapsed_us,
+            "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
+            "scanner_elapsed_us": scanner_elapsed_us,
+            "route_reevaluations": ws_route_reevaluations,
+            "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+            "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
+            "report_path": report_path
+        })
+    );
     println!(
         "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 dirty-to-refresh={}us; p95 quote duration={}us; head_slot={ws_head_slot}",
         candidates.len(),
