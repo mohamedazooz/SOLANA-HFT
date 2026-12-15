@@ -2896,6 +2896,71 @@ mod tests {
     }
 
     #[test]
+    fn fixed_route_depth_boundaries_map_to_loan_inputs_through_exact_prefix() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let first_pool = Pubkey::new_unique();
+        let closing_pool = Pubkey::new_unique();
+
+        let dex = GraphMockDex {
+            program,
+            pools: HashMap::from([
+                (first_pool, (mint_a, mint_b, 20_000, 5_000)),
+                (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
+            ]),
+            boundaries: HashMap::from([(
+                (closing_pool, false),
+                vec![arb_protocol_interface::DepthBoundary {
+                    cumulative_input: 500,
+                    segment_input: 500,
+                    segment_output: 300,
+                    marginal_rate: (6, 10),
+                }],
+            )]),
+        };
+        let view = view_for(&[first_pool, closing_pool], program);
+        let route = MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: mint_a,
+            hops: vec![
+                RouteHop {
+                    pool: first_pool,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint_a,
+                        output_mint: mint_b,
+                    },
+                },
+                RouteHop {
+                    pool: closing_pool,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mint_b,
+                        output_mint: mint_a,
+                    },
+                },
+            ],
+        };
+
+        let groups = collect_fixed_route_depth_candidate_groups(
+            &route,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+        );
+
+        assert!(
+            groups.iter().flatten().any(|amount| *amount == 250),
+            "the 500-unit downstream boundary must map through the 2x first hop to 250 loan units: {groups:?}"
+        );
+    }
+
+    #[test]
     fn multi_hop_sizing_finds_profit_above_unprofitable_minimum() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
