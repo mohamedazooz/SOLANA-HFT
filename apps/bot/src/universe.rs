@@ -285,6 +285,8 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
 /// Persist an inventory discovered from live on-chain program accounts.
 /// The schema is shared with the bot bootstrap parser; no venue API/mainnet
 /// inventory fallback is involved.
+/// Only the scanner binary calls this writer; the bot binary only parses.
+#[allow(dead_code)]
 pub fn write_inventory_snapshot(
     path: &str,
     source: &str,
@@ -338,6 +340,7 @@ pub fn write_inventory_snapshot(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn inventory_snapshot_value(
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
