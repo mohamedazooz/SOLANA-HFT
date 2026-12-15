@@ -1465,7 +1465,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
         positive_candidate_measurements.push(measurement.clone());
 
-        if let Some(existing) = positive_selected_route_groups.get_mut(&selected_route_identity_key) {
+        if let Some(existing) =
+            positive_selected_route_groups.get_mut(&selected_route_identity_key)
+        {
             let duplicate_count = existing
                 .get("duplicate_candidate_route_count")
                 .and_then(Value::as_u64)
@@ -1486,15 +1488,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         } else {
             let mut selected_measurement = measurement;
-            selected_measurement["candidate_route_indices"] =
-                serde_json::json!([route_index]);
+            selected_measurement["candidate_route_indices"] = serde_json::json!([route_index]);
             selected_measurement["candidate_route_references"] =
                 serde_json::json!([candidate_route_reference]);
             selected_measurement["duplicate_candidate_route_count"] = serde_json::json!(0);
-            positive_selected_route_groups.insert(
-                selected_route_identity_key,
-                selected_measurement,
-            );
+            positive_selected_route_groups
+                .insert(selected_route_identity_key, selected_measurement);
         }
     }
     // One row per actual route direction selected by the optimizer. The full
@@ -1509,10 +1508,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let fully_costed_selected_route_identity_count = positive_route_measurements
         .iter()
         .filter(|measurement| {
-            measurement
-                .get("costs_complete")
-                .and_then(Value::as_bool)
-                == Some(true)
+            measurement.get("costs_complete").and_then(Value::as_bool) == Some(true)
         })
         .count();
 
@@ -1792,8 +1788,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         final_rejection_reason_counts
     );
     put!("positive_route_measurements", positive_route_measurements);
-    put!("positive_candidate_measurements", positive_candidate_measurements);
-    put!("positive_selected_route_identity_count", positive_selected_route_identity_count);
+    put!(
+        "positive_candidate_measurements",
+        positive_candidate_measurements
+    );
+    put!(
+        "positive_selected_route_identity_count",
+        positive_selected_route_identity_count
+    );
     put!(
         "positive_selected_route_duplicate_candidate_count",
         positive_selected_route_duplicate_candidate_count
@@ -1868,7 +1870,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("ws_route_reevaluations", ws_route_reevaluations);
     put!("ws_progressive_exact_quotes", ws_progressive_exact_quotes);
-    put!("ws_live_route_refresh_evaluations", ws_live_route_refresh_evaluations);
+    put!(
+        "ws_live_route_refresh_evaluations",
+        ws_live_route_refresh_evaluations
+    );
     put!("ws_max_event_batch", ws_max_event_batch);
     put!("ws_loop_iterations", ws_loop_iterations);
     put!(
@@ -1903,7 +1908,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("candidate_routes", report_routes);
     put!("exact_quote_evaluations", exact_evaluations);
     put!("positive_candidate_count", positive_candidate_count);
-    put!("positive_selected_route_identity_count", positive_selected_route_identity_count);
+    put!(
+        "positive_selected_route_identity_count",
+        positive_selected_route_identity_count
+    );
     put!(
         "positive_selected_route_duplicate_candidate_count",
         positive_selected_route_duplicate_candidate_count
