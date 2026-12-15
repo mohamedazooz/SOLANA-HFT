@@ -34,6 +34,7 @@ use arb_tx::{
 };
 use arb_types::{ClockContext, FeeEntry, OpportunityStage, SnapshotView, SwapForY};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
 /// can reveal new accounts (bitmap extensions, additional bin/tick arrays) only
@@ -880,6 +881,12 @@ impl Engine {
         routes: &[MultiHopRoute],
         clock: ClockContext,
     ) -> ArbResult<Option<MultiHopRoute>> {
+        let selection_started = Instant::now();
+        self.funnel.multi_hop_routes_seen.fetch_add(
+            u64::try_from(routes.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
         let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
         let selection_budget =
             multi_hop_route_selection_candidate_budget(self.strategy.optimizer_candidates);
@@ -888,16 +895,34 @@ impl Engine {
             max_loan_amount: self.risk.max_notional_raw,
         };
         if bounds.min_loan_amount > bounds.max_loan_amount {
+            self.funnel.multi_hop_sizing_reject.fetch_add(
+                u64::try_from(routes.len()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel.multi_hop_selection_elapsed_us.store(
+                u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return Ok(None);
         }
 
         for route in routes {
             if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
+                self.funnel.multi_hop_invalid_route.fetch_add(
+                    1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 continue;
             }
             let view = match self.build_route_view(route, clock) {
                 Ok(view) => view,
-                Err(_) => continue,
+                Err(_) => {
+                    self.funnel.multi_hop_view_reject.fetch_add(
+                        1,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    continue;
+                }
             };
 
             // Use the same freshness-validated reserve oracle and priority-fee
@@ -908,6 +933,10 @@ impl Engine {
                 .ok()
                 .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
+                self.funnel.multi_hop_oracle_reject.fetch_add(
+                    1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 continue;
             };
 
@@ -925,7 +954,13 @@ impl Engine {
                 } else {
                     match self.resolve_priority_fee_lamports(&unique_pools) {
                         Ok(fee) => fee,
-                        Err(_) => continue,
+                        Err(_) => {
+                            self.funnel.multi_hop_priority_fee_reject.fetch_add(
+                                1,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            continue;
+                        }
                     }
                 };
 
@@ -981,7 +1016,13 @@ impl Engine {
                 },
             ) {
                 Ok(convergence) => convergence,
-                Err(_) => continue,
+                Err(_) => {
+                    self.funnel.multi_hop_sizing_reject.fetch_add(
+                        1,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    continue;
+                }
             };
 
             let plan = convergence.plan;
@@ -1003,12 +1044,30 @@ impl Engine {
             if plan.net_profit_raw > 0
                 && score.1 > 0
                 && score.1 >= self.risk.min_net_profit_raw
-                && best.as_ref().is_none_or(|(current, _)| score > *current)
             {
-                best = Some((score, route));
+                if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                    best = Some((score, route));
+                }
+            } else {
+                self.funnel.multi_hop_profit_reject.fetch_add(
+                    1,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         }
-        Ok(best.map(|(_, route)| route.clone()))
+
+        let selected = best.map(|(_, route)| route.clone());
+        if selected.is_some() {
+            self.funnel.multi_hop_selected.fetch_add(
+                1,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.funnel.multi_hop_selection_elapsed_us.store(
+            u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(selected)
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
