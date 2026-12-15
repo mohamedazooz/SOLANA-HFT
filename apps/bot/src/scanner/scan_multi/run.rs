@@ -410,13 +410,42 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
     let mut ws_rotation = WeightedRotation::new(endpoint_weights(&ws_urls));
+    let expected_ws_shards = ws_account_keys.len().div_ceil(ws_shard_size);
+    eprintln!(
+        "WebSocket subscription plan: accounts={}, shards={}, shard_size={}, configured_endpoints={}",
+        ws_account_keys.len(),
+        expected_ws_shards,
+        ws_shard_size,
+        ws_urls.len()
+    );
+    for (route_index, evaluation) in exact_evaluations
+        .iter()
+        .take(initial_exact_route_count)
+        .enumerate()
+    {
+        // Emit initial quote results before opening the full subscription set.
+        // A provider connection failure must not erase the already-computed
+        // quote diagnostics from the startup phase.
+        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
+    }
+
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     let mut ws_account_subscription_acks = 0usize;
-    for chunk in ws_account_keys.chunks(ws_shard_size) {
-        let mut feed =
-            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|_| {
-                std::io::Error::other("could not connect to configured WebSocket endpoints")
+    for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
+        let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
+            .map_err(|error| {
+                let mut safe_error = error.to_string();
+                for endpoint in &ws_urls {
+                    safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                }
+                std::io::Error::other(format!(
+                    "WebSocket shard {}/{} failed to connect using {} configured endpoint(s): {}",
+                    shard_index + 1,
+                    expected_ws_shards,
+                    ws_urls.len(),
+                    safe_error
+                ))
             })?;
         feed.subscribe(chunk)?;
         ws_account_subscription_acks += chunk.len();
@@ -475,13 +504,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map(|route| (*route, startup_dirty_at))
         .collect();
     let mut last_health_log = Instant::now();
-    for (route_index, evaluation) in exact_evaluations
-        .iter()
-        .take(initial_exact_route_count)
-        .enumerate()
-    {
-        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
-    }
     let provider_quotas: Vec<Value> = ws_urls
         .iter()
         .map(|url| match documented_quota(url) {
