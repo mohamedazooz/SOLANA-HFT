@@ -429,8 +429,6 @@ impl Engine {
             .map(|(fee, _)| fee)
     }
 
-
-
     /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
     /// when no profitable size exists (a normal, non-error condition).
     #[allow(clippy::too_many_arguments)]
