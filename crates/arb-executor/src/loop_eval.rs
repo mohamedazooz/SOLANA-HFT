@@ -22,7 +22,9 @@ pub struct PreparedLoop {
     pub view: SnapshotView,
     pub plan: ArbPlan,
     pub priority_fee_lamports: u64,
+    pub priority_fee_samples: Vec<u64>,
     pub tip_lamports: u64,
+    pub raw_per_lamport: Option<(u64, u64)>,
     pub oracle_quote: Option<OracleQuote>,
     pub sizing: SizingReport,
     pub min_out_a: u64,
@@ -128,7 +130,7 @@ fn landing_ev_score(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breakdown_from_plan(
+pub(crate) fn breakdown_from_plan(
     plan: &ArbPlan,
     network_fee_lamports: u64,
     priority_fee_lamports: u64,
@@ -245,8 +247,10 @@ impl Engine {
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
-        let priority_fee_lamports =
-            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
+        let (priority_fee_lamports, priority_fee_samples) = self.resolve_priority_fee_quote(
+            &[loop_def.pool_a, loop_def.pool_b],
+            self.risk.compute_unit_limit,
+        )?;
         let costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -534,7 +538,9 @@ impl Engine {
                 view,
                 plan,
                 priority_fee_lamports,
+                priority_fee_samples,
                 tip_lamports,
+                raw_per_lamport,
                 oracle_quote,
                 sizing: report,
                 min_out_a,
