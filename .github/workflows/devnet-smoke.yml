@@ -118,7 +118,9 @@ jobs:
           SCAN_DEVNET_SMOKE_ONLY: "0"
           SCAN_WATCH_SECONDS: "60"
           SCAN_RESCAN_SECONDS: "30"
-          SCAN_WS_SHARD_SIZE: "100"
+          # Keep the public Devnet endpoint below its concurrent WebSocket
+          # connection cap while still monitoring the full discovered pool set.
+          SCAN_WS_SHARD_SIZE: "1000"
           # Discover the full inventory/route graph, but bound expensive exact quotes in PR CI.
           SCAN_MAX_EXACT_ROUTES: "12"
           SCAN_SIMULATE: "0"
@@ -136,7 +138,9 @@ jobs:
           SCAN_DEVNET_SMOKE_ONLY: "0"
           SCAN_WATCH_SECONDS: "60"
           SCAN_RESCAN_SECONDS: "30"
-          SCAN_WS_SHARD_SIZE: "100"
+          # Keep the public Devnet endpoint below its concurrent WebSocket
+          # connection cap while still monitoring the full discovered pool set.
+          SCAN_WS_SHARD_SIZE: "1000"
           # Manual full-scan runs still cap exact quotes to avoid unbounded public-RPC load.
           SCAN_MAX_EXACT_ROUTES: "50"
           SCAN_SIMULATE: "0"
