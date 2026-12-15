@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   tx-compat:
-    name: Legacy, V0+ALT, V1 (4096B), CU Limit & Jito Bundles
+    name: V1 Only (4096B), 64 Inline Accounts, CU Limit & Jito Bundles
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -27,7 +27,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Run V1 4096B, V0+ALT, Legacy 1232B, and signature roundtrip tests
+      - name: Run V1-only size, address, prefix, and signature roundtrip tests
         run: cargo test --locked -p arb-tx
       - name: Run executor CU, priority fee, and Jito bundle tests
         run: cargo test --locked -p arb-executor

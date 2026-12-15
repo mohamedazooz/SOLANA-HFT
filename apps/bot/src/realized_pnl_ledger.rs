@@ -2,6 +2,7 @@
 //! Uses an append-only WAL (`*.wal.jsonl`) on hot-path writes with periodic
 //! atomic snapshot compaction so per-trade persistence stays O(1) (B6 / R1 / R2).
 
+use crate::transaction_reconciliation::WalletTokenDelta;
 use arb_types::FeeEntry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,6 +40,10 @@ pub struct TransactionCostAudit {
     pub actual_cost_units: Option<u64>,
     pub actual_tip_lamports: u64,
     pub actual_ata_rent_delta_lamports: i128,
+    /// Actual net wallet token movements grouped by mint/program. These are
+    /// observed deltas; protocol-specific fee attribution remains separate.
+    #[serde(default)]
+    pub actual_wallet_token_deltas: Vec<WalletTokenDelta>,
     pub base_fee_deviation_lamports: Option<i64>,
     pub priority_fee_deviation_lamports: Option<i64>,
     pub tip_deviation_lamports: Option<i64>,
@@ -363,6 +368,61 @@ mod tests {
         assert_eq!(l.records(), vec![record()]);
         assert_eq!(l.records()[0].recompute_from_raw().unwrap(), -3);
         l.compact().unwrap();
+        let _ = fs::remove_file(p);
+        let _ = fs::remove_file(wal);
+    }
+
+    #[test]
+    fn actual_wallet_token_deltas_survive_realized_ledger_restart() {
+        let p = path();
+        let wal = PathBuf::from(format!("{}.wal.jsonl", p.display()));
+        let expected = vec![
+            WalletTokenDelta {
+                mint: "mint-a".into(),
+                token_program: "token-2022".into(),
+                delta_raw: -7,
+            },
+            WalletTokenDelta {
+                mint: "mint-b".into(),
+                token_program: "spl-token".into(),
+                delta_raw: 11,
+            },
+        ];
+        let mut value = record();
+        value.cost_audit = Some(TransactionCostAudit {
+            expected_fee_entries: Vec::new(),
+            expected_base_fee_lamports: None,
+            expected_priority_fee_lamports: None,
+            expected_tip_lamports: None,
+            expected_compute_unit_limit: None,
+            expected_compute_units_consumed: None,
+            actual_base_fee_lamports: None,
+            actual_priority_fee_lamports: None,
+            actual_compute_unit_limit: None,
+            actual_compute_units_consumed: None,
+            actual_cost_units: None,
+            actual_tip_lamports: 0,
+            actual_ata_rent_delta_lamports: 0,
+            actual_wallet_token_deltas: expected.clone(),
+            base_fee_deviation_lamports: None,
+            priority_fee_deviation_lamports: None,
+            tip_deviation_lamports: None,
+            compute_units_deviation: None,
+        });
+
+        {
+            let mut ledger = RealizedPnlLedger::open(&p).unwrap();
+            assert!(ledger.insert(value).unwrap());
+        }
+        let reopened = RealizedPnlLedger::open(&p).unwrap();
+        assert_eq!(
+            reopened.records()[0]
+                .cost_audit
+                .as_ref()
+                .unwrap()
+                .actual_wallet_token_deltas,
+            expected
+        );
         let _ = fs::remove_file(p);
         let _ = fs::remove_file(wal);
     }

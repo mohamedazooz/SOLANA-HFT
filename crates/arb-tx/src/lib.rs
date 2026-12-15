@@ -39,12 +39,6 @@ use solana_sdk::hash::Hash;
 use solana_sdk::signature::Signature;
 use solana_system_interface::instruction as system_instruction;
 
-pub mod v0;
-pub use v0::{
-    count_unique_accounts, seal_auto, seal_message_legacy, seal_message_v0, SealedTx, SealedV0,
-    TransactionFormat, V0Budget, TX_LEGACY_MAX_ACCOUNTS, TX_LEGACY_V0_MAX_SIZE,
-};
-
 /// Highest transaction version this workspace builds (SIMD-0385). Pass this
 /// value as `maxSupportedTransactionVersion` on every RPC method that parses
 /// transactions (`getTransaction`, `getBlock`, `blockSubscribe`).
@@ -2125,95 +2119,28 @@ mod tests {
     }
 
     #[test]
-    fn v0_with_alt_handles_over_64_accounts_and_seal_auto_selects_format() {
-        use solana_sdk::address_lookup_table::AddressLookupTableAccount;
-        use solana_sdk::signature::{Keypair, Signer};
-
-        let keypair = Keypair::new();
-        let payer = keypair.pubkey();
-        let program = Pubkey::new_unique();
-        let extra_keys: Vec<Pubkey> = (0..70).map(|_| Pubkey::new_unique()).collect();
-        let metas: Vec<AccountMeta> = extra_keys
-            .iter()
-            .map(|k| AccountMeta::new_readonly(*k, false))
-            .collect();
-        let big_ix = Instruction::new_with_bytes(program, &[1, 2, 3], metas);
-
-        let v0_budget = V0Budget {
-            compute_unit_limit: 250_000,
-            compute_unit_price_micro_lamports: 4_000, // ceil(250k * 4000 / 1e6) = 1000 lamports
-        };
-        assert_eq!(v0_budget.priority_fee_lamports(), 1_000);
-
-        let alt = AddressLookupTableAccount {
-            key: Pubkey::new_unique(),
-            addresses: extra_keys.clone(),
-        };
-
-        // Without ALT, >64 accounts fails V1.
-        let err = seal_auto(
-            &payer,
-            std::slice::from_ref(&big_ix),
-            &[],
-            &budget(),
-            &v0_budget,
-            blockhash(),
-            &constraints(),
-            true,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("64 accounts"), "{err}");
-
-        // With ALT, seal_auto falls back to V0 and compresses <= 1232 bytes.
-        let sealed_tx = seal_auto(
-            &payer,
-            std::slice::from_ref(&big_ix),
-            std::slice::from_ref(&alt),
-            &budget(),
-            &v0_budget,
-            blockhash(),
-            &constraints(),
-            true,
-        )
-        .expect("v0 fallback with ALT");
-        assert_eq!(sealed_tx.format(), TransactionFormat::V0);
-        assert!(sealed_tx.size_bytes() <= TX_LEGACY_V0_MAX_SIZE);
-        if let SealedTx::V0(s) = sealed_tx {
-            let wire = s.sign(&keypair).expect("sign v0");
-            assert!(wire.len() <= TX_LEGACY_V0_MAX_SIZE);
-            let deser = SealedV0::from_wire(&wire).expect("roundtrip v0");
-            assert_eq!(deser.message.address_table_lookups().unwrap().len(), 1);
-        } else {
-            panic!("expected V0");
-        }
-
-        // Small tx with V1 supported selects V1.
-        let small_ix = system_instruction::transfer(&payer, &extra_keys[0], 1_000);
-        let small_auto = seal_auto(
-            &payer,
-            &[small_ix],
-            &[alt],
-            &budget(),
-            &v0_budget,
-            blockhash(),
-            &constraints(),
-            true,
-        )
-        .expect("v1 preferred when <= 64 accounts");
-        assert_eq!(small_auto.format(), TransactionFormat::V1);
-    }
-
-    #[test]
-    fn legacy_enforces_1232_byte_cap() {
+    fn v1_rejects_more_than_64_inline_addresses_without_alt_fallback() {
         let payer = Pubkey::new_unique();
         let program = Pubkey::new_unique();
-        let big_data = vec![9u8; 1_300];
-        let ix = Instruction::new_with_bytes(program, &big_data, vec![]);
-        let v0_budget = V0Budget {
-            compute_unit_limit: 200_000,
-            compute_unit_price_micro_lamports: 1_000,
-        };
-        let err = seal_message_legacy(&payer, &[ix], &v0_budget, blockhash(), 100_000).unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
+        let extra_keys: Vec<Pubkey> = (0..70).map(|_| Pubkey::new_unique()).collect();
+        let accounts = extra_keys
+            .iter()
+            .map(|key| solana_instruction::AccountMeta::new_readonly(*key, false))
+            .collect();
+        let instruction = Instruction::new_with_bytes(program, &[1, 2, 3], accounts);
+
+        let error = seal_message_v1(
+            &payer,
+            &[instruction],
+            &budget(),
+            blockhash(),
+            &constraints(),
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("64"),
+            "V1 must reject oversized inline account sets, not downgrade: {error}"
+        );
     }
 }
