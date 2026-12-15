@@ -86,7 +86,6 @@ SOURCE_IMPORT_RULES: dict[str, set[str]] = {
         "tokio_tungstenite",
         "yellowstone_grpc_proto",
         "arb_provider",
-        "arb_ingestion",
         # AccountUpdate is referenced only by #[cfg(test)] engine fixtures;
         # runtime dependency enforcement above still rejects it in Cargo.
     },
