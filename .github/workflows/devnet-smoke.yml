@@ -191,5 +191,5 @@ jobs:
             exit 1
           fi
 
-          cargo build --locked -p bot --bin bot
-          cargo run --locked -p bot --bin bot -- --once
+          cargo build --release --locked -p bot --bin bot
+          cargo run --release --locked -p bot --bin bot -- --once
