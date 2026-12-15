@@ -28,7 +28,6 @@ use commons::dlmm::types::{ActivationType, PairStatus, PairType, RemainingAccoun
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
     calculate_transfer_fee_excluded_amount, calculate_transfer_fee_included_amount,
-    derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
     get_bin_array_pubkeys_for_swap, get_price_from_id, pod_read_unaligned_skip_disc,
     quote_exact_in, BinArrayExtension, BinExtension, LbPairExtension, MAX_BIN_PER_ARRAY,
 };
@@ -40,6 +39,9 @@ use spl_token_2022::extension::default_account_state::DefaultAccountState;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{AccountState, Mint};
 use std::collections::HashMap;
+
+pub mod pda;
+use pda::PdaDeriver;
 
 /// Anchor discriminator for Meteora DLMM `Oracle` account.
 const ORACLE_DISCRIMINATOR: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
@@ -118,25 +120,22 @@ fn validate_collect_fee_mode(pool: &Pubkey, raw: u8) -> ArbResult<()> {
 /// devnet/localhost adapter ids validate the same relationship. A mismatch
 /// means the decoded account does not belong to the claimed pool and is never
 /// quoted.
-fn validate_pair_pdas(program_id: &Pubkey, pool: &Pubkey, lb_pair: &LbPair) -> ArbResult<()> {
-    let (expected_oracle, _) =
-        Pubkey::find_program_address(&[commons::ORACLE, pool.as_ref()], program_id);
+fn validate_pair_pdas(deriver: &PdaDeriver, pool: &Pubkey, lb_pair: &LbPair) -> ArbResult<()> {
+    let expected_oracle = deriver.oracle(*pool).address;
     if lb_pair.oracle != expected_oracle {
         return Err(ArbError::Protocol(format!(
             "pool {pool}: oracle {} is not the derived oracle PDA {expected_oracle}",
             lb_pair.oracle
         )));
     }
-    let (expected_reserve_x, _) =
-        Pubkey::find_program_address(&[pool.as_ref(), lb_pair.token_x_mint.as_ref()], program_id);
+    let expected_reserve_x = deriver.reserve(*pool, lb_pair.token_x_mint).address;
     if lb_pair.reserve_x != expected_reserve_x {
         return Err(ArbError::Protocol(format!(
             "pool {pool}: reserve_x {} is not the derived reserve PDA {expected_reserve_x}",
             lb_pair.reserve_x
         )));
     }
-    let (expected_reserve_y, _) =
-        Pubkey::find_program_address(&[pool.as_ref(), lb_pair.token_y_mint.as_ref()], program_id);
+    let expected_reserve_y = deriver.reserve(*pool, lb_pair.token_y_mint).address;
     if lb_pair.reserve_y != expected_reserve_y {
         return Err(ArbError::Protocol(format!(
             "pool {pool}: reserve_y {} is not the derived reserve PDA {expected_reserve_y}",
@@ -181,6 +180,7 @@ fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
 #[derive(Debug, Clone)]
 pub struct MeteoraDlmmAdapter {
     program_id: Pubkey,
+    pda_deriver: PdaDeriver,
     /// Directional BinArray selection count passed to the official
     /// `get_bin_array_pubkeys_for_swap` helper.
     bin_array_take_count: u8,
@@ -215,6 +215,7 @@ impl MeteoraDlmmAdapter {
         }
         Ok(Self {
             program_id,
+            pda_deriver: PdaDeriver::new(program_id),
             bin_array_take_count,
             max_bin_arrays,
             max_slot_skew,
@@ -247,6 +248,13 @@ impl MeteoraDlmmAdapter {
         )
     }
 
+    /// Snapshot PDA-cache counters for runtime diagnostics. This is an
+    /// observational API only; callers must not use cache metrics to make
+    /// quote or execution decisions.
+    pub fn pda_cache_stats(&self) -> pda::PdaCacheStats {
+        self.pda_deriver.cache_stats()
+    }
+
     /// Decode and validate a raw `LbPair` account snapshot.
     pub fn decode_lb_pair(&self, snap: &AccountSnapshot) -> ArbResult<LbPair> {
         if snap.owner != self.program_id {
@@ -260,7 +268,7 @@ impl MeteoraDlmmAdapter {
         let lb_pair = pod_read_unaligned_skip_disc::<LbPair>(&snap.data)
             .map_err(|e| protocol_err("lb_pair decode", e))?;
         validate_collect_fee_mode(&snap.pubkey, lb_pair.parameters.collect_fee_mode)?;
-        validate_pair_pdas(&self.program_id, &snap.pubkey, &lb_pair)?;
+        validate_pair_pdas(&self.pda_deriver, &snap.pubkey, &lb_pair)?;
         Ok(lb_pair)
     }
 
@@ -411,7 +419,7 @@ impl MeteoraDlmmAdapter {
                 if bitmap_ext.is_none()
                     && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
                 {
-                    let (ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+                    let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                     return Err(ArbError::Risk(RiskRejection::MissingAccount(
                         ext_key.to_string(),
                     )));
@@ -428,7 +436,7 @@ impl MeteoraDlmmAdapter {
         }
         if keys.is_empty() {
             if bitmap_ext.is_none() && active_needs_ext {
-                let (ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+                let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                 return Err(ArbError::Risk(RiskRejection::MissingAccount(
                     ext_key.to_string(),
                 )));
@@ -562,7 +570,7 @@ impl MeteoraDlmmAdapter {
             .get_token_programs()
             .map_err(|e| protocol_err("token program flags", e))?;
 
-        let (bitmap_ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+        let bitmap_ext_key = self.pda_deriver.bitmap_extension(*pool).address;
         let bitmap_ext = match view.get(&bitmap_ext_key) {
             Some(snap) => {
                 if snap.pubkey != bitmap_ext_key {
@@ -607,7 +615,7 @@ impl MeteoraDlmmAdapter {
                     decoded.lb_pair
                 )));
             }
-            let (expected_key, _) = derive_bin_array_pda(*pool, decoded.index);
+            let expected_key = self.pda_deriver.bin_array(*pool, decoded.index).address;
             if expected_key != *key {
                 return Err(ArbError::Protocol(format!(
                     "BinArray PDA/index mismatch: key {key}, decoded index {}, expected {expected_key}",
@@ -1084,7 +1092,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> ArbResult<DiscoveredKeys> {
         let lb_pair = self.decode_lb_pair(bootstrap.require(pool)?)?;
-        let (bitmap_ext_key, _) = derive_bin_array_bitmap_extension(*pool);
+        let bitmap_ext_key = self.pda_deriver.bitmap_extension(*pool).address;
         let bitmap_ext = bootstrap
             .get(&bitmap_ext_key)
             .map(|s| self.decode_bitmap_extension(s))
@@ -1363,7 +1371,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
             }));
         }
 
-        let (event_authority, _bump) = derive_event_authority_pda();
+        let event_authority = self.pda_deriver.event_authority().address;
         let uses_token_2022 = state.token_programs.iter().any(|p| *p != spl_token::ID);
 
         let bitmap_extension_account = if state.bitmap_ext_present {
