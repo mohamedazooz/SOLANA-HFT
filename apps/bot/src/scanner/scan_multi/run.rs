@@ -1301,6 +1301,79 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .len()
         .saturating_sub(unquoted_candidate_route_count)
         .saturating_sub(exact_budget_exhausted_route_count);
+
+    // These are final per-route states, not event counts: a route re-evaluated
+    // many times contributes only its latest state to the opportunity totals.
+    let mut final_route_status_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut final_rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut positive_route_measurements = Vec::<Value>::new();
+    for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
+        let status = evaluation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("missing_status");
+        *final_route_status_counts
+            .entry(status.to_string())
+            .or_default() += 1;
+
+        if status == "quote_rejected" {
+            let reason_label = evaluation
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|reason| {
+                    reason
+                        .split(':')
+                        .next()
+                        .unwrap_or("unknown")
+                        .chars()
+                        .filter(|character| {
+                            character.is_ascii_alphanumeric()
+                                || *character == '_'
+                                || *character == '-'
+                                || *character == ' '
+                        })
+                        .take(48)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| "unclassified".to_string());
+            *final_rejection_reason_counts
+                .entry(reason_label)
+                .or_default() += 1;
+        }
+
+        if status.starts_with("positive_") {
+            let route = candidates.get(route_index);
+            positive_route_measurements.push(serde_json::json!({
+                "route_index": route_index,
+                "status": status,
+                "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+                "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+                "loan_amount_raw": evaluation.get("optimal_loan_amount_raw").cloned().unwrap_or(Value::Null),
+                "loan_amount_sol": evaluation.get("optimal_loan_amount_sol").cloned().unwrap_or(Value::Null),
+                "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+                "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+                "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
+                "profit_after_modeled_costs_sol": evaluation.get("profit_after_modeled_costs_sol").cloned().unwrap_or(Value::Null),
+                "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
+                "costs_incomplete_reasons": evaluation.get("costs_incomplete_reasons").cloned().unwrap_or(Value::Null),
+                "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+                "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+                "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+                "network_cost_valuation_source": evaluation.get("network_cost_valuation_source").cloned().unwrap_or(Value::Null),
+                "cost_inputs": evaluation.get("cost_inputs").cloned().unwrap_or(Value::Null),
+                "fee_and_optimizer_diagnostics": evaluation.get("fee_and_optimizer_diagnostics").cloned().unwrap_or(Value::Null),
+                "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+                "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
+                "route_hop_count": route.map(|candidate| candidate.route_hops.len()).unwrap_or(0),
+                "route_dexes": route.map(|candidate| candidate.route_dexes.clone()).unwrap_or_default(),
+                "route_pools": route.map(|candidate| candidate.route_hops.iter().map(|hop| hop.pool.to_string()).collect::<Vec<_>>()).unwrap_or_default()
+            }));
+        }
+    }
+
     for (index, item) in exact_evaluations.iter().enumerate() {
         if item
             .get("status")
