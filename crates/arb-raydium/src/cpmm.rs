@@ -12,7 +12,8 @@
 //!   pool's accrued protocol+fund+creator fees on that side
 //!   (`PoolState::vault_amount_without_fee`), never the raw balances.
 //! - token-2022 transfer fees: input fee subtracted before the curve, output
-//!   fee subtracted from the delivered amount.
+//!   fee subtracted from the delivered amount. `minAmountOut` is lifted from
+//!   the caller's net receipt floor to the gross the program compares.
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
@@ -26,9 +27,9 @@ use spl_token_2022::extension::StateWithExtensions;
 use spl_token_2022::state::Mint;
 
 use crate::{
-    decode_mint, read_pubkey, read_u64, require_discriminator, token_account_amount, transfer_fee,
-    CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
-    CPMM_SWAP_BASE_INPUT_IX,
+    decode_mint, min_gross_out_covering_net, read_pubkey, read_u64, require_discriminator,
+    token_account_amount, transfer_fee, CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN,
+    CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
 };
 
 /// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
@@ -896,6 +897,12 @@ impl DexAdapter for RaydiumCpmmAdapter {
             AccountMeta::new(state.observation_key, false),
         ];
 
+        let output_mint_account = view.require(&output_mint)?;
+        let min_amount_out = min_gross_out_covering_net(
+            &output_mint_account.data,
+            view.clock.epoch,
+            min_amount_out,
+        )?;
         let mut data = CPMM_SWAP_BASE_INPUT_IX.to_vec();
         data.extend_from_slice(&amount_in.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());

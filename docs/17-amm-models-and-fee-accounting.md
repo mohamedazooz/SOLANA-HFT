@@ -73,8 +73,10 @@ token1 amount is proportional to `L * (sqrt_target - sqrt_current)`.
 The actual adapter must retain the program's exact fixed-point, rounding,
 fee, transfer-fee and tick-array traversal behavior. A single first-tick
 boundary is only a candidate hint, not a complete depth map. Dynamic-fee
-pools remain rejected until the adapter implements and tests the live fee
-state exactly.
+pools are quoted: the walk recalculates the volatility surcharge on each
+tick-spacing boundary. Limit-order ticks stay rejected. The analytic curve
+returns none for a dynamic-fee pool or a transfer-fee mint, so analytical
+sizing refuses that pool and the exact quote remains the execution path.
 
 ### Meteora DAMM v2
 
