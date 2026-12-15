@@ -908,19 +908,17 @@ impl Engine {
 
         for route in routes {
             if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
-                self.funnel.multi_hop_invalid_route.fetch_add(
-                    1,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                self.funnel
+                    .multi_hop_invalid_route
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             let view = match self.build_route_view(route, clock) {
                 Ok(view) => view,
                 Err(_) => {
-                    self.funnel.multi_hop_view_reject.fetch_add(
-                        1,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    self.funnel
+                        .multi_hop_view_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
             };
@@ -933,10 +931,9 @@ impl Engine {
                 .ok()
                 .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
-                self.funnel.multi_hop_oracle_reject.fetch_add(
-                    1,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                self.funnel
+                    .multi_hop_oracle_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             };
 
@@ -955,10 +952,9 @@ impl Engine {
                     match self.resolve_priority_fee_lamports(&unique_pools) {
                         Ok(fee) => fee,
                         Err(_) => {
-                            self.funnel.multi_hop_priority_fee_reject.fetch_add(
-                                1,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            self.funnel
+                                .multi_hop_priority_fee_reject
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
                     }
@@ -1017,10 +1013,9 @@ impl Engine {
             ) {
                 Ok(convergence) => convergence,
                 Err(_) => {
-                    self.funnel.multi_hop_sizing_reject.fetch_add(
-                        1,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                    self.funnel
+                        .multi_hop_sizing_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
             };
@@ -1041,27 +1036,22 @@ impl Engine {
 
             // Route selection is only a ranking stage. The full execution
             // sizing pass and independent RiskGate remain authoritative.
-            if plan.net_profit_raw > 0
-                && score.1 > 0
-                && score.1 >= self.risk.min_net_profit_raw
-            {
+            if plan.net_profit_raw > 0 && score.1 > 0 && score.1 >= self.risk.min_net_profit_raw {
                 if best.as_ref().is_none_or(|(current, _)| score > *current) {
                     best = Some((score, route));
                 }
             } else {
-                self.funnel.multi_hop_profit_reject.fetch_add(
-                    1,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+                self.funnel
+                    .multi_hop_profit_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
 
         let selected = best.map(|(_, route)| route.clone());
         if selected.is_some() {
-            self.funnel.multi_hop_selected.fetch_add(
-                1,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            self.funnel
+                .multi_hop_selected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         self.funnel.multi_hop_selection_elapsed_us.store(
             u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
