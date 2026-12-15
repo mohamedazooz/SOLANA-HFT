@@ -53,7 +53,7 @@ enum PdaKey {
     },
     TokenBadge {
         mint: Pubkey,
-    }
+    },
     Oracle {
         lb_pair: Pubkey,
     },
