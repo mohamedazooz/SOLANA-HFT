@@ -1,5 +1,13 @@
 # Changelog
 
+All notable changes to this project are documented here. Format: Keep a Changelog; versioning: SemVer.
+
+## [Unreleased]
+
+> Production principal selection uses the analytical curve solver described below. Older Bellman/grid-search entries further down the changelog document the former implementation and remain for historical context.
+
+- Replaced production two-pool and multi-hop loan-amount candidate searches with piecewise analytical curve composition and a direct derivative solve. Added exact rational arithmetic, explicit CLMM/DLMM segment boundaries, Kamino liquidity/fee constraints, and bounded Jito profit-share regimes. Unsupported or insufficiently hydrated pool models fail closed; the selected size is quoted once and remains subject to final fee, risk, and simulation gates. See docs/12-analytical-dynamic-loan-sizing.md.
+
 All notable changes to this project are documented here. Format: Keep a Changelog; versioning: SemVer. Newest first.
 
 ## [Unreleased]

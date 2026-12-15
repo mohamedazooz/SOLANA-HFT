@@ -1,4 +1,4 @@
-//! Engine orchestration: account store -> coherent view -> bounded sizing ->
+//! Engine orchestration: account store -> coherent view -> analytical sizing ->
 //! risk gate -> composition -> sealing -> simulation-first execution.
 //!
 //! The engine is pure orchestration: every protocol decision lives in the
@@ -15,12 +15,14 @@ use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
+use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_analytical, converge_multi_hop_tip_with_sizing_scored,
+    evaluate_multi_hop_route, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -1078,7 +1080,7 @@ impl Engine {
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
-    /// bounded sizing -> dynamic tip repricing -> per-hop min-out floors ->
+    /// analytical sizing -> one selected-size quote -> dynamic tip repricing -> per-hop min-out floors ->
     /// exposure and multi-hop risk admission -> composition -> V1 sealing ->
     /// execution through the 2-pool shim. Returns `Ok(None)` when no
     /// profitable size exists.
@@ -1151,6 +1153,28 @@ impl Engine {
             max_loan_amount: self.risk.max_notional_raw,
         };
         let tip_cap = self.risk.max_tip_lamports;
+        let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let tip_policy = if tip_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
+            None
+        } else {
+            if tip_bps >= 10_000 {
+                return Err(ArbError::Optimizer(
+                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                ));
+            }
+            let tip_raw_per_lamport = raw_per_lamport.ok_or_else(|| {
+                ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                    "dynamic Jito profit-share requires a known loan-mint-per-lamport valuation"
+                        .into(),
+                ))
+            })?;
+            Some(ProfitSharePolicy {
+                profit_bps: tip_bps,
+                raw_per_lamport: tip_raw_per_lamport,
+                min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                max_tip_lamports: tip_cap,
+            })
+        };
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
             let mut tip = dynamic_tip_lamports(
                 gross_profit_raw,
@@ -1167,33 +1191,17 @@ impl Engine {
             }
             Ok(tip)
         };
-        let landing_tracker = self.landing_tracker.as_deref();
-        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let prior_landing_bps = self.strategy.landing_prior_bps;
-        let convergence = converge_multi_hop_tip_with_sizing_scored(
-            route,
-            self.flash.as_ref(),
-            self.dex.as_ref(),
-            &view,
-            bounds,
-            self.strategy.optimizer_candidates,
-            &mut costs,
-            compute_tip,
-            3,
-            |candidate, modeled_tip_lamports| {
-                landing_ev_score_parts(
-                    candidate.gross_profit_raw,
-                    candidate.net_profit_raw,
-                    &candidate.route.loan_mint,
-                    priority_fee_lamports,
-                    tip_profit_bps,
-                    raw_per_lamport,
-                    tip_cap,
-                    prior_landing_bps,
-                    landing_tracker,
-                    modeled_tip_lamports,
-                )
+        let convergence = converge_multi_hop_tip_analytical(
+            arb_strategy::graph::MultiHopAnalyticalRequest {
+                route,
+                flash_source: self.flash.as_ref(),
+                dex: self.dex.as_ref(),
+                view: &view,
+                bounds,
+                costs: &mut costs,
+                tip_policy,
             },
+            compute_tip,
         )?;
         let mut plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;

@@ -15,8 +15,8 @@
 use anchor_lang::{Discriminator, InstructionData, ToAccountMetas};
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
-    PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary, DexAdapter,
+    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{
     now_unix_ns, AccountSnapshot, ClockContext, QuoteProvenance, SnapshotView, SwapForY, TokenPair,
@@ -170,6 +170,52 @@ fn check_discriminator(data: &[u8], expected: &[u8]) -> ArbResult<()> {
         .into());
     }
     Ok(())
+}
+
+fn dlmm_gcd(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        a
+    } else {
+        dlmm_gcd(b, a % b)
+    }
+}
+
+fn dlmm_reduce_scaled_ratio(
+    numerator: u128,
+    denominator: u128,
+    factor_num: u128,
+    factor_den: u128,
+) -> Option<(u128, u128)> {
+    if numerator == 0 || denominator == 0 || factor_num == 0 || factor_den == 0 {
+        return None;
+    }
+    let first = dlmm_gcd(numerator, factor_den);
+    let numerator = numerator / first;
+    let factor_den = factor_den / first;
+    let second = dlmm_gcd(factor_num, denominator);
+    let factor_num = factor_num / second;
+    let denominator = denominator / second;
+    let numerator = numerator.checked_mul(factor_num)?;
+    let denominator = denominator.checked_mul(factor_den)?;
+    let divisor = dlmm_gcd(numerator, denominator);
+    Some((numerator / divisor, denominator / divisor))
+}
+
+/// Exact fee-adjusted marginal rate for one fixed-price DLMM bin.
+/// Prices are Q64.64: X->Y is price/Q64, Y->X is Q64/price.
+fn dlmm_fee_adjusted_marginal_rate(
+    price: u128,
+    swap_for_y: bool,
+    fee_rate: u128,
+) -> Option<(u128, u128)> {
+    let q64 = 1u128.checked_shl(64)?;
+    let fee_den = u128::from(commons::FEE_PRECISION);
+    let fee_keep = fee_den.checked_sub(fee_rate)?;
+    if swap_for_y {
+        dlmm_reduce_scaled_ratio(price, q64, fee_keep, fee_den)
+    } else {
+        dlmm_reduce_scaled_ratio(q64, price, fee_keep, fee_den)
+    }
 }
 
 fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
@@ -1024,6 +1070,185 @@ fn bin_rate_and_input(
 }
 
 impl DexAdapter for MeteoraDlmmAdapter {
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        // The variable fee changes as a swap walks bins. A single constant
+        // marginal curve would then be false. Do not size analytically unless
+        // the pinned on-chain model has a path-invariant fee.
+        if state.lb_pair.parameters.variable_fee_control != 0 {
+            return None;
+        }
+        let epoch = view.clock.epoch;
+        let input_transfer_fee = calculate_transfer_fee_excluded_amount(
+            if swap_for_y.0 {
+                &state.mint_x
+            } else {
+                &state.mint_y
+            },
+            u64::MAX,
+            epoch,
+        )
+        .ok()?
+        .transfer_fee;
+        let output_transfer_fee = calculate_transfer_fee_excluded_amount(
+            if swap_for_y.0 {
+                &state.mint_y
+            } else {
+                &state.mint_x
+            },
+            u64::MAX,
+            epoch,
+        )
+        .ok()?
+        .transfer_fee;
+        if input_transfer_fee != 0 || output_transfer_fee != 0 {
+            return None;
+        }
+
+        let fee_rate = current_total_fee_rate(&state.lb_pair, view.clock.unix_timestamp)?;
+        let precision = u128::from(commons::FEE_PRECISION);
+        let kept = precision.checked_sub(fee_rate)?;
+        if kept == 0 {
+            return None;
+        }
+        let fee_on_input = state.lb_pair.fee_on_input(swap_for_y.0);
+        let active_id = state.lb_pair.active_id;
+        let bin_step = state.lb_pair.bin_step;
+        let active_array_idx = i64::from(BinArray::bin_id_to_bin_array_index(active_id).ok()?);
+        if state.bin_arrays.is_empty() {
+            return None;
+        }
+
+        let mut ordered: Vec<&BinArray> = state
+            .bin_arrays
+            .values()
+            .filter(|array| {
+                if swap_for_y.0 {
+                    array.index <= active_array_idx
+                } else {
+                    array.index >= active_array_idx
+                }
+            })
+            .collect();
+        if swap_for_y.0 {
+            ordered.sort_unstable_by_key(|array| std::cmp::Reverse(array.index));
+        } else {
+            ordered.sort_unstable_by_key(|array| array.index);
+        }
+        // Start from the active bin's own array and never jump over an
+        // unhydrated array. A missing array could contain better-priced
+        // liquidity and would invalidate a global optimum claim.
+        if ordered
+            .first()
+            .is_none_or(|array| array.index != active_array_idx)
+        {
+            return None;
+        }
+
+        let bins_per_array = i32::try_from(MAX_BIN_PER_ARRAY).ok()?;
+        let mut input_start = 0u128;
+        let mut output_start = 0u128;
+        let mut segments = Vec::new();
+        let array_direction = if swap_for_y.0 { -1i64 } else { 1i64 };
+        let mut expected_array_index = active_array_idx;
+
+        for array in ordered {
+            if array.index != expected_array_index {
+                break;
+            }
+            expected_array_index = expected_array_index.checked_add(array_direction)?;
+            let array_index = i32::try_from(array.index).ok()?;
+            let lower_bin = array_index.checked_mul(bins_per_array)?;
+            let upper_bin = lower_bin.checked_add(bins_per_array - 1)?;
+            let (mut bin_id, end_bin, step) = if swap_for_y.0 {
+                (
+                    if array.index == active_array_idx {
+                        active_id.min(upper_bin)
+                    } else {
+                        upper_bin
+                    },
+                    lower_bin,
+                    -1i32,
+                )
+            } else {
+                (
+                    if array.index == active_array_idx {
+                        active_id.max(lower_bin)
+                    } else {
+                        lower_bin
+                    },
+                    upper_bin,
+                    1i32,
+                )
+            };
+
+            loop {
+                let bin = array.get_bin(bin_id).ok()?;
+                let price = if bin.price == 0 {
+                    get_price_from_id(bin_id, bin_step).ok()?
+                } else {
+                    bin.price
+                };
+                // The ordinary-bin curve excludes limit orders. Reject a
+                // profile that contains any matching order liquidity rather
+                // than silently understate a price tier or capacity.
+                let (open_order, processed_order) =
+                    bin.get_limit_order_amounts_by_direction(swap_for_y.0);
+                if open_order > 0 || processed_order > 0 {
+                    return None;
+                }
+                let raw_output = bin.get_max_amount_out(swap_for_y.0);
+                if raw_output > 0 && price > 0 {
+                    let net_input = u128::from(bin.get_max_amount_in(price, swap_for_y.0).ok()?);
+                    let (gross_input, net_output) = if fee_on_input {
+                        let fee = u128::from(
+                            state
+                                .lb_pair
+                                .compute_fee(u64::try_from(net_input).ok()?)
+                                .ok()?,
+                        );
+                        (net_input.checked_add(fee)?, u128::from(raw_output))
+                    } else {
+                        let fee =
+                            u128::from(state.lb_pair.compute_fee_from_amount(raw_output).ok()?);
+                        (net_input, u128::from(raw_output).checked_sub(fee)?)
+                    };
+                    if gross_input == 0 || net_output == 0 {
+                        return None;
+                    }
+                    let (marginal_rate_num, marginal_rate_den) =
+                        dlmm_fee_adjusted_marginal_rate(price, swap_for_y.0, fee_rate)?;
+                    segments.push(AnalyticCurveSegment {
+                        input_start,
+                        output_start,
+                        input_capacity: gross_input,
+                        marginal_rate_num,
+                        marginal_rate_den,
+                        virtual_input_reserve_num: 0,
+                        virtual_input_reserve_den: 1,
+                    });
+                    input_start = input_start.checked_add(gross_input)?;
+                    output_start = output_start.checked_add(net_output)?;
+                }
+                if bin_id == end_bin {
+                    break;
+                }
+                bin_id = bin_id.checked_add(step)?;
+            }
+        }
+
+        (!segments.is_empty()).then_some(AnalyticCurveProfile {
+            segments,
+            monotone_concave: true,
+            complete: false,
+        })
+    }
+
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
         PoolMechanism::SingleBinLadder
     }
@@ -1457,5 +1682,33 @@ mod fee_accounting_tests {
         assert_eq!(non_protocol_fee(100, 25).expect("valid split"), 75);
         assert_eq!(non_protocol_fee(25, 25).expect("all protocol"), 0);
         assert!(non_protocol_fee(25, 26).is_err());
+    }
+}
+
+#[cfg(test)]
+mod analytical_curve_tests {
+    use super::*;
+
+    #[test]
+    fn fixed_bin_marginal_rate_uses_price_direction_and_fee_not_capacity_rounding() {
+        let q64 = 1u128 << 64;
+        // Price 2.0, fee 1%: X->Y marginal output is 1.98.
+        assert_eq!(
+            dlmm_fee_adjusted_marginal_rate(2 * q64, true, 10_000_000),
+            Some((99, 50))
+        );
+        // Reverse direction is 0.5 * 0.99 = 0.495.
+        assert_eq!(
+            dlmm_fee_adjusted_marginal_rate(2 * q64, false, 10_000_000),
+            Some((99, 200))
+        );
+        assert_eq!(
+            dlmm_fee_adjusted_marginal_rate(2 * q64, true, 0),
+            Some((2, 1))
+        );
+        assert_eq!(
+            dlmm_fee_adjusted_marginal_rate(2 * q64, false, 0),
+            Some((1, 2))
+        );
     }
 }

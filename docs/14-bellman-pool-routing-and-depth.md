@@ -1,3 +1,5 @@
+> Historical / superseded for production sizing (2026-12-15): Bellman route and candidate-budget design described below is no longer used to select principal amounts. Production uses piecewise analytical curve composition from crates/arb-strategy/src/analytical.rs, with one exact quote at the selected amount. See docs/12-analytical-dynamic-loan-sizing.md.
+
 # Bellman Pool Routing and Liquidity-Depth Optimization
 
 ## Objective
@@ -113,7 +115,7 @@ canonical evaluator before any transaction construction path can use it.
 
 ## Current scope
 
-The scanner applies Bellman sizing and route order selection to each discovered
+The scanner historically applied Bellman sizing and route order selection to each discovered
 candidate route across the configured pool inventory. The strategy graph,
 the transaction composer, the live engine's multi-hop stage, and the scanner
 simulator all support 2..=6-hop routes; the 2-pool execution shim is only the

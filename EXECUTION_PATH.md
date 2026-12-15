@@ -11,7 +11,7 @@ this file is the verified top-level map.
    Ingestion → incremental state → risk gate → plan → simulate → submit →
    reconcile.
 2. **Scanner (`scan_multi`)** — on-demand deep evaluation of candidate routes
-   with full dependency discovery, Bellman sizing over exact quotes, and
+   with full dependency discovery, analytical piecewise-curve sizing, and
    optional simulation (`SCAN_SIMULATE=1` + `SCAN_SIMULATION_PAYER`).
 
 Both surfaces share one quoting surface (`DexAdapter::quote_exact_in`), one
@@ -67,11 +67,13 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
   → external costs (base fee, priority fee from getRecentPrioritizationFees
     percentile with cache + negative cache, Jito tip policy incl. dynamic
     profit-share bps, lamport→loan-mint valuation with conservative fallbacks)
-  → Bellman sizing over the full candidate cycle
-    (memoized V(m,a), depth-boundary-aware candidates, budgeted)
-  → dynamic-tip ↔ sizing fixed-point convergence (≤ 2 iterations)
-  → status classification (never reports "optimal" unless the candidate set
-    was fully evaluated and costs complete)
+  → piecewise rational curve composition across the full candidate cycle
+    (analytical derivative roots and cost-regime boundaries; no amount grid or repeated quote)
+  - one exact selected-size route quote; reprice the dynamic Jito tip from
+    post-flash-repayment gross profit without changing the selected principal
+  - status classification reports a continuous-model maximum only when the
+    requested/feasible liquidity domain is certified and external costs are complete;
+    the exact quote validates the selected raw amount, not every integer rounding plateau
   → optional simulation (SCAN_SIMULATE) → JSON report + monitored account keys
 ```
 
@@ -107,3 +109,12 @@ ordering. Minimum-output constraints come from the risk gate slippage bounds.
 | `positive_candidate_requires_simulation` | Fully costed; simulation is the next required proof |
 | `positive_candidate_simulation_passed` / `_failed` | Simulation result (not a landed tx) |
 | simulation `skipped/not_configured/not_requested` | Explicit reasons, never fabricated |
+
+
+## Analytical dynamic principal sizing
+
+Two-pool and multi-hop sizing now compose adapter-supplied fee-adjusted Mobius curve segments from the coherent snapshot and solve the first-order condition for maximum modeled net profit. Kamino's available reserve liquidity and max(proportional fee, minimum fee) are part of the bound/objective. Dynamic Jito profit-share is partitioned into no-tip, minimum, proportional, and capped regimes; the proportional branch changes the derivative rather than being charged only after sizing.
+
+There is no multi-size quote search. The solver returns one principal, the route performs one selected-size quote, and the normal execution path still seals and simulates the final transaction and rechecks fee-ledger/risk/net-profit gates. Unsupported fee models or a profile that ends while marginal profit is still positive are rejected. Amount-dependent CU changes remain a post-selection final-fee gate and can reject the selected optimum; the engine does not probe another loan size.
+
+See docs/12-analytical-dynamic-loan-sizing.md for equations, adapter coverage, fail-closed cases and sources.

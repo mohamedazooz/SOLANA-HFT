@@ -387,6 +387,22 @@ impl FlashLoanSource for KaminoKlendAdapter {
         let decoded = self.reserve_from_view(reserve, view).ok()?;
         Self::flash_fee_fraction_for(&decoded)
     }
+
+    fn flash_fee_minimum_raw(&self, reserve: &Pubkey, view: &SnapshotView) -> Option<u64> {
+        let decoded = self.reserve_from_view(reserve, view).ok()?;
+        Self::validate_flash_loanable(&decoded).ok()?;
+        Some(if decoded.config.fees.flash_loan_fee_sf == 0 {
+            0
+        } else {
+            1
+        })
+    }
+
+    fn flash_loan_max_amount(&self, reserve: &Pubkey, view: &SnapshotView) -> Option<u64> {
+        let decoded = self.reserve_from_view(reserve, view).ok()?;
+        Self::validate_flash_loanable(&decoded).ok()?;
+        Some(decoded.available_liquidity())
+    }
 }
 
 const WSOL_MINT: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");

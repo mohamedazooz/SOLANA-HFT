@@ -19,9 +19,9 @@ use arb_raydium::{
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
-    derive_leg_direction, optimize_bellman_loan_amount,
+    derive_leg_direction,
     optimizer::{optimize_loan_amount, SizingBounds},
-    ArbLoop, ExternalCosts, LegDirection, RouteGraph, RouteHop,
+    ArbLoop, ExternalCosts, LegDirection, RouteHop,
 };
 use arb_tx::{
     compose_flash_arb, compose_multi_hop_flash_arb, seal_message_v1, FlashArbAccounts,
