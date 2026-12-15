@@ -5,7 +5,7 @@
 //! on-chain account data. Account ownership/discriminator checks remain in the
 //! adapter's decode path.
 
-use commons::{BIN_ARRAY, BIN_ARRAY_BITMAP_SEED, ORACLE};
+use commons::{BIN_ARRAY, BIN_ARRAY_BITMAP_SEED, ILM_BASE_KEY, ORACLE, PRESET_PARAMETER2, TOKEN_BADGE};
 use solana_pubkey::Pubkey;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,12 @@ enum PdaKey {
         bin_step: u16,
         base_factor: u16,
     },
+    LbPairWithPreset { preset: Pubkey, mint_a: Pubkey, mint_b: Pubkey },
+    CustomizableLbPair { mint_a: Pubkey, mint_b: Pubkey },
+    PermissionLbPair { base: Pubkey, mint_a: Pubkey, mint_b: Pubkey, bin_step: u16 },
+    PresetParameter2 { index: u16 },
+    RewardVault { lb_pair: Pubkey, index: u64 },
+    TokenBadge { mint: Pubkey },
     Oracle {
         lb_pair: Pubkey,
     },
@@ -168,6 +174,42 @@ impl PdaDeriver {
         )
     }
 
+    /// Current permissionless pool PDA using a PresetParameter2 account.
+    pub fn lb_pair_with_preset(&self, preset: Pubkey, mint_x: Pubkey, mint_y: Pubkey) -> DerivedPda {
+        let (mint_a, mint_b) = if mint_x <= mint_y { (mint_x, mint_y) } else { (mint_y, mint_x) };
+        self.get_or_derive(PdaKey::LbPairWithPreset { preset, mint_a, mint_b },
+            &[preset.as_ref(), mint_a.as_ref(), mint_b.as_ref()])
+    }
+
+    /// Customizable permissionless pool PDA.
+    pub fn customizable_lb_pair(&self, mint_x: Pubkey, mint_y: Pubkey) -> DerivedPda {
+        let (mint_a, mint_b) = if mint_x <= mint_y { (mint_x, mint_y) } else { (mint_y, mint_x) };
+        self.get_or_derive(PdaKey::CustomizableLbPair { mint_a, mint_b },
+            &[ILM_BASE_KEY.as_ref(), mint_a.as_ref(), mint_b.as_ref()])
+    }
+
+    /// Permissioned pool PDA; the base signer is part of the seed tuple.
+    pub fn permission_lb_pair(&self, base: Pubkey, mint_x: Pubkey, mint_y: Pubkey, bin_step: u16) -> DerivedPda {
+        let (mint_a, mint_b) = if mint_x <= mint_y { (mint_x, mint_y) } else { (mint_y, mint_x) };
+        let bin_step_le = bin_step.to_le_bytes();
+        self.get_or_derive(PdaKey::PermissionLbPair { base, mint_a, mint_b, bin_step },
+            &[base.as_ref(), mint_a.as_ref(), mint_b.as_ref(), &bin_step_le])
+    }
+
+    pub fn preset_parameter_v2(&self, index: u16) -> DerivedPda {
+        let index_le = index.to_le_bytes();
+        self.get_or_derive(PdaKey::PresetParameter2 { index }, &[PRESET_PARAMETER2, &index_le])
+    }
+
+    pub fn reward_vault(&self, lb_pair: Pubkey, index: u64) -> DerivedPda {
+        let index_le = index.to_le_bytes();
+        self.get_or_derive(PdaKey::RewardVault { lb_pair, index }, &[lb_pair.as_ref(), &index_le])
+    }
+
+    pub fn token_badge(&self, mint: Pubkey) -> DerivedPda {
+        self.get_or_derive(PdaKey::TokenBadge { mint }, &[TOKEN_BADGE, mint.as_ref()])
+    }
+
     pub fn oracle(&self, lb_pair: Pubkey) -> DerivedPda {
         self.get_or_derive(PdaKey::Oracle { lb_pair }, &[ORACLE, lb_pair.as_ref()])
     }
@@ -233,8 +275,10 @@ impl PdaDeriver {
 mod tests {
     use super::*;
     use commons::{
-        derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
-        derive_lb_pair_pda2, derive_oracle_pda, derive_reserve_pda,
+        derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_customizable_permissionless_lb_pair,
+        derive_event_authority_pda, derive_lb_pair_pda2, derive_lb_pair_with_preset_parameter_key,
+        derive_oracle_pda, derive_permission_lb_pair_pda, derive_reserve_pda,
+        derive_reward_vault_pda, derive_token_badge_pda, derive_preset_parameter_pda_v2,
     };
 
     #[test]
@@ -243,6 +287,21 @@ mod tests {
         let pair = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();
+
+        let preset = Pubkey::new_unique();
+        let (preset_pair, preset_pair_bump) = derive_lb_pair_with_preset_parameter_key(preset, mint, mint_y);
+        assert_eq!(deriver.lb_pair_with_preset(preset, mint, mint_y), DerivedPda { address: preset_pair, bump: preset_pair_bump });
+        let (custom_pair, custom_pair_bump) = derive_customizable_permissionless_lb_pair(mint, mint_y);
+        assert_eq!(deriver.customizable_lb_pair(mint, mint_y), DerivedPda { address: custom_pair, bump: custom_pair_bump });
+        let base = Pubkey::new_unique();
+        let (permission_pair, permission_pair_bump) = derive_permission_lb_pair_pda(base, mint, mint_y, 25);
+        assert_eq!(deriver.permission_lb_pair(base, mint, mint_y, 25), DerivedPda { address: permission_pair, bump: permission_pair_bump });
+        let (preset2, preset2_bump) = derive_preset_parameter_pda_v2(7);
+        assert_eq!(deriver.preset_parameter_v2(7), DerivedPda { address: preset2, bump: preset2_bump });
+        let (reward, reward_bump) = derive_reward_vault_pda(pair, 1);
+        assert_eq!(deriver.reward_vault(pair, 1), DerivedPda { address: reward, bump: reward_bump });
+        let (badge, badge_bump) = derive_token_badge_pda(mint);
+        assert_eq!(deriver.token_badge(mint), DerivedPda { address: badge, bump: badge_bump });
 
         let (oracle, oracle_bump) = derive_oracle_pda(pair);
         assert_eq!(
