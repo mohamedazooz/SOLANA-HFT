@@ -91,8 +91,11 @@ SOURCE_IMPORT_RULES: dict[str, set[str]] = {
 }
 
 
+ALL_SOURCE_CRATE_ROOTS = set().union(*SOURCE_IMPORT_RULES.values())
+
+
 def imported_crate_roots(source: str) -> set[str]:
-    """Return crate roots appearing in Rust use/extern-crate declarations only."""
+    """Return only known external crate roots used in Rust imports."""
     without_block_comments = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
     without_line_comments = re.sub(r"(?m)^\s*//.*$", " ", without_block_comments)
     roots: set[str] = set()
@@ -102,12 +105,21 @@ def imported_crate_roots(source: str) -> set[str]:
     for match in use_pattern.finditer(without_line_comments):
         tree = match.group(1)
         roots.update(
-            re.findall(r"(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)(?=\s*::)", tree)
+            crate_name
+            for crate_name in ALL_SOURCE_CRATE_ROOTS
+            if re.search(
+                rf"(?<![A-Za-z0-9_]){re.escape(crate_name)}(?=\s*::)",
+                tree,
+            )
         )
     extern_pattern = re.compile(
         r"(?m)^\s*extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)"
     )
-    roots.update(extern_pattern.findall(without_line_comments))
+    roots.update(
+        crate_name
+        for crate_name in extern_pattern.findall(without_line_comments)
+        if crate_name in ALL_SOURCE_CRATE_ROOTS
+    )
     return roots
 
 
