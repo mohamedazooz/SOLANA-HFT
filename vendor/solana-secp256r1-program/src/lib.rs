@@ -214,7 +214,7 @@ mod target_arch {
         signing_key: &SigningKey,
     ) -> Result<[u8; SIGNATURE_SERIALIZED_SIZE], Box<dyn std::error::Error>> {
         let signature: Signature = signing_key.sign(message);
-        let signature = signature.normalize_s().unwrap_or(signature);
+        let signature = signature.normalize_s();
         let bytes = signature.to_bytes();
         let mut out = [0u8; SIGNATURE_SERIALIZED_SIZE];
         out.copy_from_slice(bytes.as_slice());
@@ -226,7 +226,7 @@ mod target_arch {
     }
 
     fn compressed_pubkey(signing_key: &SigningKey) -> [u8; COMPRESSED_PUBKEY_SERIALIZED_SIZE] {
-        let point = signing_key.verifying_key().to_encoded_point(true);
+        let point = signing_key.verifying_key().to_sec1_point(true);
         let mut pubkey = [0u8; COMPRESSED_PUBKEY_SERIALIZED_SIZE];
         pubkey.copy_from_slice(point.as_bytes());
         pubkey

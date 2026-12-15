@@ -16,7 +16,7 @@ bytemuck = { version = "1.21", features = ["derive"] }
 solana-feature-set = "2.2.1"
 solana-precompile-error = "2.2.1"
 solana-sdk-ids = "2.2.1"
-p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdsa", "pkcs8", "std"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "solana")))'.dependencies]
 solana-instruction = { version = "2.3.0", default-features = false, features = ["std"] }
