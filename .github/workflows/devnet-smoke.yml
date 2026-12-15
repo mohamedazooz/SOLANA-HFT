@@ -37,6 +37,8 @@ jobs:
   devnet-smoke:
     name: Devnet RPC + WebSocket + Raydium SDK parity
     runs-on: ubuntu-latest
+    outputs:
+      inventory_ready: ${{ steps.validate-inventory.outputs.ready }}
     timeout-minutes: 20
     env:
       RUSTFLAGS: "-D warnings"
@@ -123,6 +125,9 @@ jobs:
           SCAN_WS_SHARD_SIZE: "1000"
           # Discover the full inventory/route graph, but bound expensive exact quotes in PR CI.
           SCAN_MAX_EXACT_ROUTES: "12"
+          SCAN_EXPORT_INVENTORY_FILE: ${{ runner.temp }}/devnet-inventory.json
+          SCAN_EXPORT_LOOPS_FILE: ${{ runner.temp }}/devnet-loops.json
+          SCAN_EXPORT_LOOP_LIMIT: "64"
           SCAN_SIMULATE: "0"
           SCAN_BASE_FEE_LAMPORTS: "5000"
           SCAN_PRIORITY_FEE_LAMPORTS: "0"
@@ -130,7 +135,7 @@ jobs:
         run: cargo run --locked -p bot --bin scan_multi
 
       - name: Run full bounded Devnet inventory and route scanner
-        if: github.event_name == 'workflow_dispatch' && inputs.full_scan == true
+        if: github.event_name == 'workflow_dispatch' && (inputs.full_scan == true || inputs.run_simulation_smoke == true)
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
@@ -143,15 +148,51 @@ jobs:
           SCAN_WS_SHARD_SIZE: "1000"
           # Manual full-scan runs still cap exact quotes to avoid unbounded public-RPC load.
           SCAN_MAX_EXACT_ROUTES: "50"
+          SCAN_EXPORT_INVENTORY_FILE: ${{ runner.temp }}/devnet-inventory.json
+          SCAN_EXPORT_LOOPS_FILE: ${{ runner.temp }}/devnet-loops.json
+          SCAN_EXPORT_LOOP_LIMIT: "64"
           SCAN_SIMULATE: "0"
           SCAN_BASE_FEE_LAMPORTS: "5000"
           SCAN_PRIORITY_FEE_LAMPORTS: "0"
           SCAN_JITO_TIP_LAMPORTS: "0"
         run: cargo run --locked -p bot --bin scan_multi
 
+      - name: Validate Devnet inventory exports
+        id: validate-inventory
+        if: always()
+        run: |
+          set -euo pipefail
+          inventory="$RUNNER_TEMP/devnet-inventory.json"
+          loops="$RUNNER_TEMP/devnet-loops.json"
+          if [[ ! -s "$inventory" || ! -s "$loops" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::On-chain Devnet inventory/loop export is unavailable; protected Shadow simulation will remain skipped."
+            exit 0
+          fi
+          pool_count="$(jq '.pools | length' "$inventory")"
+          reserve_count="$(jq '.reserves | length' "$inventory")"
+          loop_count="$(jq 'length' "$loops")"
+          if (( pool_count == 0 || reserve_count == 0 || loop_count == 0 )); then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Devnet inventory export is empty; protected Shadow simulation will remain skipped."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+          echo "Devnet export ready: pools=$pool_count reserves=$reserve_count bot_loops=$loop_count"
+      - name: Upload Devnet inventory for protected Shadow run
+        if: always() && steps.validate-inventory.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: devnet-shadow-inventory-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/devnet-inventory.json
+            ${{ runner.temp }}/devnet-loops.json
+          if-no-files-found: error
+
   devnet-simulation-gate:
     name: Devnet Read-Only Simulation Smoke (Protected Environment)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_simulation_smoke == true
+    needs: devnet-smoke
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.run_simulation_smoke == true && needs.devnet-smoke.outputs.inventory_ready == 'true'
     environment: devnet
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -170,11 +211,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+      - name: Download on-chain Devnet inventory
+        uses: actions/download-artifact@v4
+        with:
+          name: devnet-shadow-inventory-${{ github.run_id }}
+          path: ${{ runner.temp }}/devnet-inventory
       - name: Build bot and run one-cycle Devnet Shadow simulation
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
           DEVNET_WS_URL: wss://api.devnet.solana.com
+          RPC_HTTP_URL: https://api.devnet.solana.com
+          WS_URL: wss://api.devnet.solana.com
+          DISCOVERY_INVENTORY_FILE: ${{ runner.temp }}/devnet-inventory/devnet-inventory.json
+          LOOPS_FILE: ${{ runner.temp }}/devnet-inventory/devnet-loops.json
+          DISCOVERY_MAX_POOLS_PER_DEX: "50"
+          SCAN_MAX_POOLS_PER_DEX: "50"
           APP_MODE: shadow
           CONFIG_PROFILE: shadow
           SIGNER_BACKEND: disabled
@@ -194,6 +246,10 @@ jobs:
             echo "::error::Set DEVNET_WALLET_PUBKEY in the protected devnet GitHub Environment (public address only; never a private key)."
             exit 1
           fi
+          [[ -s "$DISCOVERY_INVENTORY_FILE" ]]
+          [[ -s "$LOOPS_FILE" ]]
+          jq -e '.pools | length > 0' "$DISCOVERY_INVENTORY_FILE" >/dev/null
+          jq -e 'length > 0' "$LOOPS_FILE" >/dev/null
 
           cargo build --release --locked -p bot --bin bot
           cargo run --release --locked -p bot --bin bot -- --once
