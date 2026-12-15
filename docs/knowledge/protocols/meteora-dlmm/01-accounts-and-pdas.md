@@ -34,6 +34,21 @@ and the adapter's program id (`validate_pair_pdas`). The reserve token
 accounts themselves must be owned by the pool (`authority == lb_pair`) and
 hold the pair mint (`validate_reserve_account`), matching mainnet snapshots.
 
+## PDA derivation cache
+
+`crates/arb-meteora-dlmm/src/pda.rs` centralizes adapter-side derivation in
+`PdaDeriver`. Its cache is bounded (default 16,384 entries), shared by cloned
+derivers, and keyed by the complete seed identity (including signed bin-array
+index and pair-v2 parameters). Cache entries contain only deterministic
+addresses and bumps: they do not cache account bytes, ownership, slot, or
+quote state. Every snapshot still passes the adapter's owner, discriminator,
+pair/index, and provenance checks.
+
+The hot path uses a read/write lock for concurrent cache hits and derives
+outside the write lock. FIFO eviction bounds memory. `pda_cache_stats()`
+exposes entries, capacity, hits, misses, and evictions for diagnostics only;
+these counters must never be used as a quote-validity or execution signal.
+
 ## LbPair fields the quote path uses
 
 | Field | Role |
