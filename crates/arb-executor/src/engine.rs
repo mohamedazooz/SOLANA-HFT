@@ -948,10 +948,7 @@ impl Engine {
                     // No extra RPC in measured mode: rank with the configured
                     // maximum CU-price at the provisional CU limit. The selected
                     // route is later repriced from its actual CU measurement.
-                    self.priority_fee_for_compute_unit_limit(
-                        &[],
-                        self.risk.compute_unit_limit,
-                    )
+                    self.priority_fee_for_compute_unit_limit(&[], self.risk.compute_unit_limit)
                 } else {
                     self.resolve_priority_fee_lamports(&unique_pools)
                 };
@@ -1029,10 +1026,12 @@ impl Engine {
                 u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            self.funnel.multi_hop_sizing_candidates_infeasible.fetch_add(
-                u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            self.funnel
+                .multi_hop_sizing_candidates_infeasible
+                .fetch_add(
+                    u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             self.funnel.multi_hop_tip_convergence_passes.fetch_add(
                 u64::try_from(convergence.passes).unwrap_or(u64::MAX),
                 std::sync::atomic::Ordering::Relaxed,
