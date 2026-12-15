@@ -8,7 +8,8 @@
 use commons::{BIN_ARRAY, BIN_ARRAY_BITMAP_SEED, ORACLE};
 use solana_pubkey::Pubkey;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 const DEFAULT_CACHE_CAPACITY: usize = 16_384;
 
@@ -37,9 +38,14 @@ enum PdaKey {
 struct CacheState {
     entries: HashMap<PdaKey, DerivedPda>,
     insertion_order: VecDeque<PdaKey>,
-    hits: u64,
-    misses: u64,
-    evictions: u64,
+}
+
+#[derive(Debug, Default)]
+struct CacheInner {
+    state: RwLock<CacheState>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
 }
 
 /// Lightweight cache counters, useful for benchmarks and operational metrics.
@@ -59,7 +65,7 @@ pub struct PdaCacheStats {
 pub struct PdaDeriver {
     program_id: Pubkey,
     capacity: usize,
-    cache: Arc<Mutex<CacheState>>,
+    cache: Arc<CacheInner>,
 }
 
 impl PdaDeriver {
@@ -71,7 +77,7 @@ impl PdaDeriver {
         Self {
             program_id,
             capacity: capacity.max(1),
-            cache: Arc::new(Mutex::new(CacheState::default())),
+            cache: Arc::new(CacheInner::default()),
         }
     }
 
@@ -80,25 +86,44 @@ impl PdaDeriver {
     }
 
     fn get_or_derive(&self, key: PdaKey, seeds: &[&[u8]]) -> DerivedPda {
-        let mut cache = self.cache.lock().expect("DLMM PDA cache lock poisoned");
-        if let Some(value) = cache.entries.get(&key).copied() {
-            cache.hits = cache.hits.saturating_add(1);
+        // Hot path: concurrent readers do not serialize with one another.
+        if let Some(value) = self
+            .cache
+            .state
+            .read()
+            .expect("DLMM PDA cache lock poisoned")
+            .entries
+            .get(&key)
+            .copied()
+        {
+            self.cache.hits.fetch_add(1, Ordering::Relaxed);
             return value;
         }
 
-        cache.misses = cache.misses.saturating_add(1);
+        self.cache.misses.fetch_add(1, Ordering::Relaxed);
+        // Do the curve/PDA search outside the write lock. A racing thread may
+        // derive the same value; the write-side recheck below deduplicates it.
         let (address, bump) = Pubkey::find_program_address(seeds, &self.program_id);
-        let value = DerivedPda { address, bump };
+        let derived = DerivedPda { address, bump };
 
-        if cache.entries.len() >= self.capacity {
-            if let Some(oldest) = cache.insertion_order.pop_front() {
-                cache.entries.remove(&oldest);
-                cache.evictions = cache.evictions.saturating_add(1);
+        let mut state = self
+            .cache
+            .state
+            .write()
+            .expect("DLMM PDA cache lock poisoned");
+        if let Some(existing) = state.entries.get(&key).copied() {
+            return existing;
+        }
+
+        if state.entries.len() >= self.capacity {
+            if let Some(oldest) = state.insertion_order.pop_front() {
+                state.entries.remove(&oldest);
+                self.cache.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
-        cache.entries.insert(key, value);
-        cache.insertion_order.push_back(key);
-        value
+        state.entries.insert(key, derived);
+        state.insertion_order.push_back(key);
+        derived
     }
 
     /// Permissionless pair v2: sorted mint bytes followed by LE bin_step and
@@ -167,20 +192,33 @@ impl PdaDeriver {
     }
 
     pub fn cache_stats(&self) -> PdaCacheStats {
-        let cache = self.cache.lock().expect("DLMM PDA cache lock poisoned");
+        let entries = self
+            .cache
+            .state
+            .read()
+            .expect("DLMM PDA cache lock poisoned")
+            .entries
+            .len();
         PdaCacheStats {
-            entries: cache.entries.len(),
+            entries,
             capacity: self.capacity,
-            hits: cache.hits,
-            misses: cache.misses,
-            evictions: cache.evictions,
+            hits: self.cache.hits.load(Ordering::Relaxed),
+            misses: self.cache.misses.load(Ordering::Relaxed),
+            evictions: self.cache.evictions.load(Ordering::Relaxed),
         }
     }
 
     /// Clear cached addresses and reset counters. Safe because derivation is
     /// deterministic and cache entries contain no account-state assumptions.
     pub fn clear_cache(&self) {
-        *self.cache.lock().expect("DLMM PDA cache lock poisoned") = CacheState::default();
+        *self
+            .cache
+            .state
+            .write()
+            .expect("DLMM PDA cache lock poisoned") = CacheState::default();
+        self.cache.hits.store(0, Ordering::Relaxed);
+        self.cache.misses.store(0, Ordering::Relaxed);
+        self.cache.evictions.store(0, Ordering::Relaxed);
     }
 }
 
