@@ -244,26 +244,53 @@ mod tests {
         let mint = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();
 
-        assert_eq!(deriver.oracle(pair).address, derive_oracle_pda(pair).0);
+        let (oracle, oracle_bump) = derive_oracle_pda(pair);
         assert_eq!(
-            deriver.lb_pair_v2(mint, mint_y, 25, 100).address,
-            derive_lb_pair_pda2(mint, mint_y, 25, 100).0
+            deriver.oracle(pair),
+            DerivedPda {
+                address: oracle,
+                bump: oracle_bump
+            }
         );
+        let (pair_v2, pair_bump) = derive_lb_pair_pda2(mint, mint_y, 25, 100);
         assert_eq!(
-            deriver.reserve(pair, mint).address,
-            derive_reserve_pda(mint, pair).0
+            deriver.lb_pair_v2(mint, mint_y, 25, 100),
+            DerivedPda {
+                address: pair_v2,
+                bump: pair_bump
+            }
         );
+        let (reserve, reserve_bump) = derive_reserve_pda(mint, pair);
         assert_eq!(
-            deriver.bin_array(pair, -17).address,
-            derive_bin_array_pda(pair, -17).0
+            deriver.reserve(pair, mint),
+            DerivedPda {
+                address: reserve,
+                bump: reserve_bump
+            }
         );
+        let (bin_array, bin_array_bump) = derive_bin_array_pda(pair, -17);
         assert_eq!(
-            deriver.bitmap_extension(pair).address,
-            derive_bin_array_bitmap_extension(pair).0
+            deriver.bin_array(pair, -17),
+            DerivedPda {
+                address: bin_array,
+                bump: bin_array_bump
+            }
         );
+        let (bitmap, bitmap_bump) = derive_bin_array_bitmap_extension(pair);
         assert_eq!(
-            deriver.event_authority().address,
-            derive_event_authority_pda().0
+            deriver.bitmap_extension(pair),
+            DerivedPda {
+                address: bitmap,
+                bump: bitmap_bump
+            }
+        );
+        let (event_authority, event_bump) = derive_event_authority_pda();
+        assert_eq!(
+            deriver.event_authority(),
+            DerivedPda {
+                address: event_authority,
+                bump: event_bump
+            }
         );
     }
 
@@ -293,6 +320,25 @@ mod tests {
         let a = PdaDeriver::new(commons::dlmm::ID).oracle(pair);
         let b = PdaDeriver::new(Pubkey::new_unique()).oracle(pair);
         assert_ne!(a.address, b.address);
+    }
+
+    #[test]
+    fn cloned_derivers_share_cache_and_clear_resets_all_counters() {
+        let deriver = PdaDeriver::with_capacity(commons::dlmm::ID, 4);
+        let clone = deriver.clone();
+        let pair = Pubkey::new_unique();
+
+        let first = deriver.oracle(pair);
+        assert_eq!(clone.oracle(pair), first);
+        assert_eq!(deriver.cache_stats().entries, 1);
+        assert_eq!(deriver.cache_stats().hits, 1);
+
+        clone.clear_cache();
+        let stats = deriver.cache_stats();
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.hits, 0);
+        assert_eq!(stats.misses, 0);
+        assert_eq!(stats.evictions, 0);
     }
 
     #[test]
