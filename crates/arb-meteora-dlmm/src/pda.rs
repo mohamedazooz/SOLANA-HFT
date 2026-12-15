@@ -20,7 +20,12 @@ pub struct DerivedPda {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PdaKey {
-    LbPairV2 { mint_a: Pubkey, mint_b: Pubkey, bin_step: u16, base_factor: u16 },
+    LbPairV2 {
+        mint_a: Pubkey,
+        mint_b: Pubkey,
+        bin_step: u16,
+        base_factor: u16,
+    },
     Oracle { lb_pair: Pubkey },
     Reserve { lb_pair: Pubkey, mint: Pubkey },
     BinArray { lb_pair: Pubkey, index: i64 },
@@ -74,11 +79,7 @@ impl PdaDeriver {
         self.program_id
     }
 
-    fn get_or_derive(
-        &self,
-        key: PdaKey,
-        seeds: &[&[u8]],
-    ) -> DerivedPda {
+    fn get_or_derive(&self, key: PdaKey, seeds: &[&[u8]]) -> DerivedPda {
         let mut cache = self.cache.lock().expect("DLMM PDA cache lock poisoned");
         if let Some(value) = cache.entries.get(&key).copied() {
             cache.hits = cache.hits.saturating_add(1);
@@ -117,8 +118,18 @@ impl PdaDeriver {
         let bin_step_le = bin_step.to_le_bytes();
         let base_factor_le = base_factor.to_le_bytes();
         self.get_or_derive(
-            PdaKey::LbPairV2 { mint_a, mint_b, bin_step, base_factor },
-            &[mint_a.as_ref(), mint_b.as_ref(), &bin_step_le, &base_factor_le],
+            PdaKey::LbPairV2 {
+                mint_a,
+                mint_b,
+                bin_step,
+                base_factor,
+            },
+            &[
+                mint_a.as_ref(),
+                mint_b.as_ref(),
+                &bin_step_le,
+                &base_factor_le,
+            ],
         )
     }
 
@@ -178,7 +189,7 @@ mod tests {
     use super::*;
     use commons::{
         derive_bin_array_bitmap_extension, derive_bin_array_pda, derive_event_authority_pda,
-        derive_oracle_pda, derive_reserve_pda,
+        derive_lb_pair_pda2, derive_oracle_pda, derive_reserve_pda,
     };
 
     #[test]
@@ -189,13 +200,26 @@ mod tests {
         let mint_y = Pubkey::new_unique();
 
         assert_eq!(deriver.oracle(pair).address, derive_oracle_pda(pair).0);
-        assert_eq!(deriver.reserve(pair, mint).address, derive_reserve_pda(mint, pair).0);
-        assert_eq!(deriver.bin_array(pair, -17).address, derive_bin_array_pda(pair, -17).0);
+        assert_eq!(
+            deriver.lb_pair_v2(mint, mint_y, 25, 100).address,
+            derive_lb_pair_pda2(mint, mint_y, 25, 100).0
+        );
+        assert_eq!(
+            deriver.reserve(pair, mint).address,
+            derive_reserve_pda(mint, pair).0
+        );
+        assert_eq!(
+            deriver.bin_array(pair, -17).address,
+            derive_bin_array_pda(pair, -17).0
+        );
         assert_eq!(
             deriver.bitmap_extension(pair).address,
             derive_bin_array_bitmap_extension(pair).0
         );
-        assert_eq!(deriver.event_authority().address, derive_event_authority_pda().0);
+        assert_eq!(
+            deriver.event_authority().address,
+            derive_event_authority_pda().0
+        );
     }
 
     #[test]
