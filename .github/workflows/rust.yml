@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -15,14 +14,15 @@ concurrency:
 
 jobs:
   test:
-    name: Format, locked workspace check, tests, and Clippy
+    name: Format, locked workspace check, release build, tests, and Clippy
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned stable Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -32,9 +32,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check workspace with locked dependencies
         run: cargo check --workspace --locked
+      - name: Build all workspace packages in release mode
+        run: cargo build --workspace --release --locked
       - name: Run workspace tests with locked dependencies
         run: cargo test --workspace --locked
-      - name: Run Clippy
+      - name: Run Clippy with warnings denied
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   secrets-scan:
