@@ -17,6 +17,7 @@ use arb_ingestion::{DedupTracker, IngestionPipeline};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_provider::AccountFetcher;
 use arb_state::AccountStore;
+use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::risk::{KillSwitch, PoolExposureLedger, RiskLedger, TRADE_WINDOW_MS};
 use arb_strategy::ArbLoop;
 use arb_tx::{KeypairSignerTrait, SignerPolicy};
@@ -607,15 +608,22 @@ pub(crate) fn bootstrap(
             }
         }
     }
-    // Keep one deterministic primary oracle reserve per supported mint hot.
-    // Alternative reserves remain route candidates, but hydrate lazily only
-    // when that specific reserve is considered, preserving WebSocket capacity
-    // for the BinArray/TickArray and token dependencies of real candidates.
+    // All WSOL reserve-price candidates stay hot so the oracle can select the
+    // freshest consensus-time price. For other mints retain one primary
+    // reserve; the actual route loan reserve is already a required dependency.
     let mut primary_reserves_by_mint = std::collections::BTreeMap::new();
+    let mut wsol_price_reserves = 0usize;
     for reserve in &flash_reserves {
-        primary_reserves_by_mint
-            .entry(reserve.mint)
-            .or_insert(reserve.key);
+        if reserve.mint == WSOL_MINT {
+            wsol_price_reserves += 1;
+            if !tracked_keys.contains(&reserve.key) {
+                tracked_keys.push(reserve.key);
+            }
+        } else {
+            primary_reserves_by_mint
+                .entry(reserve.mint)
+                .or_insert(reserve.key);
+        }
     }
     for reserve_key in primary_reserves_by_mint.values() {
         if !tracked_keys.contains(reserve_key) {
@@ -625,9 +633,10 @@ pub(crate) fn bootstrap(
     info!(
         initial_tracked_accounts = tracked_keys.len(),
         primary_kamino_reserves = primary_reserves_by_mint.len(),
+        wsol_price_reserves,
         all_kamino_route_starts = flash_reserves.len(),
         inventory_pools = pool_universe.len(),
-        "initial WebSocket working set prepared; alternate reserves and route dependencies hydrate on demand"
+        "initial WebSocket working set prepared; all WSOL oracle candidates and route dependencies are tracked"
     );
 
     let pnl_path = std::env::var("HFT_REALIZED_PNL_LEDGER")
@@ -751,6 +760,7 @@ pub(crate) fn bootstrap(
         jito_tip_accounts,
         jito_tip_allowlist,
         telegram: std::sync::Mutex::new(crate::telegram::TelegramReporter::from_env()),
+        live_prices: std::sync::Mutex::new(Vec::new()),
         jito_tip_refresh_secs: config.jito.tip_accounts_refresh_secs,
         last_jito_tip_refresh: Instant::now()
             .checked_sub(Duration::from_secs(config.jito.tip_accounts_refresh_secs))

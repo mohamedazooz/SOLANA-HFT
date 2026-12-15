@@ -22,6 +22,12 @@ use arb_types::SnapshotView;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+fn is_size_invariant_token_extension_error(error: &ArbError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("transfer-hook extension")
+        || message.contains("unsupported token-2022 extension")
+}
+
 /// BPS granularity of a discrete price step (`step multiplier = 1 + bps/10_000`).
 const STEP_BPS_SCALE: u128 = 10_000;
 /// Q64.64 fixed-point one.
@@ -87,7 +93,7 @@ pub struct SizingReport {
     /// Linearized price-equalization estimate probed as a warm-start
     /// candidate (exact-integer Q64.64 computation; advisory only).
     pub analytic_estimate: Option<u64>,
-    /// Smallest evaluated feasible loan amount with `net_profit_raw > 0`.
+    /// Smallest evaluated feasible loan amount with a positive primary score after any dynamic tip.
     pub min_profitable_input: Option<u64>,
     /// Largest safe evaluated loan amount (bounded by `max_loan_amount` and
     /// depth cap when narrower).
@@ -212,8 +218,9 @@ struct SizingHint {
     segment_analytic_candidates: Vec<u64>,
 }
 
-/// Legacy bounded amount search retained for compatibility/tests. Production
-/// engine sizing uses optimize_loan_amount_analytical instead.
+/// Public max-net-profit wrapper over the bounded exact-quote candidate search.
+/// Production callers that enable dynamic Jito tips use
+/// optimize_loan_amount_with_tip so tip cost participates in candidate ranking.
 ///
 /// The evaluation is memoized per loan amount: the same view is reused for the
 /// whole search, so a candidate's net profit is a pure function of its size.
@@ -237,15 +244,83 @@ pub fn optimize_loan_amount(
             depth_utilization_bps: 10_000,
             depth_safety_bps: 10_000,
             costs,
-            score: |plan: &ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
+            score: |plan: &ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
         },
     )
 }
 
-/// Legacy scored candidate search retained for compatibility/tests. Production
-/// engine sizing uses optimize_loan_amount_analytical instead. Search the same bounded candidate set using a caller-provided deterministic
-/// score. The first tuple element is the primary objective; the second is a
-/// tie-breaker. The existing API above remains max-net-profit compatible.
+/// Production sizing: exact protocol quotes over a bounded, depth-aware
+/// candidate set, ranked by net profit after the same dynamic Jito-tip floor
+/// and cap that are applied to the selected plan before admission.
+///
+/// The analytical model remains a candidate generator/warm start; it no
+/// longer decides the executable principal with a single quote.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_loan_amount_with_tip(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    depth_utilization_bps: u64,
+    depth_safety_bps: u64,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+) -> ArbResult<SizingReport> {
+    optimize_loan_amount_scored(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        ScoredSizingOptions {
+            bounds,
+            max_candidates,
+            depth_utilization_bps,
+            depth_safety_bps,
+            costs,
+            score: |plan: &ArbPlan| {
+                let Some(policy) = tip_policy else {
+                    return Ok((plan.net_profit_raw, plan.net_profit_raw));
+                };
+                if policy.max_tip_lamports < policy.min_tip_lamports {
+                    return Err(ArbError::Optimizer(
+                        "dynamic tip cap is below the configured minimum".into(),
+                    ));
+                }
+                let tip = crate::evaluation::dynamic_tip_lamports(
+                    plan.gross_profit_raw,
+                    policy.profit_bps,
+                    Some(policy.raw_per_lamport),
+                    policy.max_tip_lamports,
+                )?;
+                let tip = if tip == 0 {
+                    0
+                } else {
+                    tip.max(policy.min_tip_lamports)
+                        .min(policy.max_tip_lamports)
+                };
+                let tip_raw = convert_costs_conservative(
+                    tip,
+                    &plan.loop_def.loan_mint,
+                    Some(policy.raw_per_lamport),
+                )?;
+                let tip_raw = i128::try_from(tip_raw).map_err(|_| {
+                    ArbError::Optimizer("dynamic tip cost exceeds the signed profit domain".into())
+                })?;
+                let net_after_tip = plan.net_profit_raw.checked_sub(tip_raw).ok_or_else(|| {
+                    ArbError::Optimizer("net profit underflow while scoring dynamic tip".into())
+                })?;
+                Ok((net_after_tip, net_after_tip))
+            },
+        },
+    )
+}
+
+/// Scored candidate search over the same bounded, depth-aware candidate set.
+/// The callback returns a checked primary objective and tie-breaker. Production
+/// sizing uses this path so integer quotes, fee rounding and dynamic tips decide
+/// the winner rather than one continuous-model point.
 pub fn optimize_loan_amount_scored<F>(
     loop_def: &ArbLoop,
     flash_source: &dyn FlashLoanSource,
@@ -254,7 +329,7 @@ pub fn optimize_loan_amount_scored<F>(
     options: ScoredSizingOptions<'_, F>,
 ) -> ArbResult<SizingReport>
 where
-    F: Fn(&ArbPlan) -> (i128, i128),
+    F: Fn(&ArbPlan) -> ArbResult<(i128, i128)>,
 {
     let ScoredSizingOptions {
         bounds,
@@ -376,11 +451,13 @@ where
             Ok(plan) => {
                 *evaluated += 1;
                 *max_safe_input = (*max_safe_input).max(amount);
-                if plan.net_profit_raw > 0 {
+                let candidate_score = score(&plan)?;
+                // Profitability metadata follows the same primary objective
+                // as ranking (including the size-dependent Jito share).
+                if candidate_score.0 > 0 {
                     *min_profitable_input =
                         Some(min_profitable_input.map_or(amount, |m| m.min(amount)));
                 }
-                let candidate_score = score(&plan);
                 memo.insert(amount, Some(plan));
                 if is_better_score(candidate_score, *best_score) {
                     *best_score = Some(candidate_score);
@@ -389,6 +466,12 @@ where
             }
             Err(error) => {
                 let reason = error.to_string();
+                // Token-extension capability is independent of principal
+                // size. Re-quoting hundreds of amounts cannot make an
+                // unsupported hook or extension executable.
+                if is_size_invariant_token_extension_error(&error) {
+                    *budget = 0;
+                }
                 if first_infeasible_reason.is_none() {
                     first_infeasible_reason = Some((amount, reason.clone()));
                 }
@@ -1278,5 +1361,25 @@ mod tests {
         assert!(known_flash_fee_fraction(None).is_none());
         assert!(known_flash_fee_fraction(Some((0, 1))).is_some());
         assert!(known_flash_fee_fraction(Some((1, 0))).is_none());
+    }
+}
+
+#[cfg(test)]
+mod token_extension_rejection_tests {
+    use super::is_size_invariant_token_extension_error;
+    use arb_errors::{ArbError, RiskRejection};
+
+    #[test]
+    fn token_extension_errors_are_not_retried_for_more_loan_sizes() {
+        let active_hook = ArbError::Risk(RiskRejection::PoolState(
+            "mint has a transfer-hook extension; hooks are not supported".into(),
+        ));
+        let unknown_extension = ArbError::Risk(RiskRejection::PoolState(
+            "mint has unsupported Token-2022 extension ConfidentialTransferMint".into(),
+        ));
+        let amount_failure = ArbError::Protocol("amount exceeds available liquidity".into());
+        assert!(is_size_invariant_token_extension_error(&active_hook));
+        assert!(is_size_invariant_token_extension_error(&unknown_extension));
+        assert!(!is_size_invariant_token_extension_error(&amount_failure));
     }
 }

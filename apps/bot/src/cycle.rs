@@ -121,11 +121,204 @@ fn outcome_execution_details(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct LiveLoopMarketContext {
+    other_mint: Option<String>,
+    loan_decimals: Option<u8>,
+    other_decimals: Option<u8>,
+    pool_a_price: Option<f64>,
+    pool_b_price: Option<f64>,
+    price_unit: Option<String>,
+    spread_bps: Option<f64>,
+    probe_amount_in: Option<u64>,
+    probe_swap1_out: Option<u64>,
+    probe_swap2_out: Option<u64>,
+}
+
+fn known_mint_decimals_fallback(mint: &Pubkey) -> Option<u8> {
+    match mint.to_string().as_str() {
+        "So11111111111111111111111111111111111111112" => Some(9),
+        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+        | "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" => Some(6),
+        _ => None,
+    }
+}
+
+impl Bot {
+    fn live_loop_market_context(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+        with_probe: bool,
+    ) -> LiveLoopMarketContext {
+        let Ok(view) = self.engine.build_view(loop_def, clock) else {
+            return LiveLoopMarketContext::default();
+        };
+        let (Ok(pair_a), Ok(pair_b)) = (
+            self.engine.dex.pool_mints(&loop_def.pool_a, &view),
+            self.engine.dex.pool_mints(&loop_def.pool_b, &view),
+        ) else {
+            return LiveLoopMarketContext::default();
+        };
+        let swap_for_y_a = arb_types::SwapForY(pair_a.x == loop_def.loan_mint);
+        let swap_for_y_b = arb_types::SwapForY(pair_b.y == loop_def.loan_mint);
+        let other_mint_pk = if pair_a.x == loop_def.loan_mint {
+            Some(pair_a.y)
+        } else if pair_a.y == loop_def.loan_mint {
+            Some(pair_a.x)
+        } else {
+            None
+        };
+        let loan_decimals = self
+            .engine
+            .dex
+            .mint_identity(&loop_def.pool_a, &view, &loop_def.loan_mint)
+            .ok()
+            .map(|id| id.decimals)
+            .or_else(|| known_mint_decimals_fallback(&loop_def.loan_mint));
+        let other_decimals = other_mint_pk.and_then(|om| {
+            self.engine
+                .dex
+                .mint_identity(&loop_def.pool_a, &view, &om)
+                .ok()
+                .map(|id| id.decimals)
+                .or_else(|| known_mint_decimals_fallback(&om))
+        });
+
+        let depth_a = self
+            .engine
+            .dex
+            .depth_profile(&loop_def.pool_a, &view, swap_for_y_a);
+        let depth_b = self
+            .engine
+            .dex
+            .depth_profile(&loop_def.pool_b, &view, swap_for_y_b);
+
+        let (pool_a_price, pool_b_price, spread_bps) = match (
+            depth_a.and_then(|d| d.rate()),
+            depth_b.and_then(|d| d.rate()),
+        ) {
+            (Some((na, da)), Some((nb, db))) => {
+                let rate_a = (na as f64) / (da as f64);
+                let rate_b = (nb as f64) / (db as f64);
+                let inv_rate_b = (db as f64) / (nb as f64);
+                let spread = ((rate_a * rate_b) - 1.0) * 10_000.0;
+                let (pa, pb) = match (loan_decimals, other_decimals) {
+                    (Some(ld), Some(od)) => {
+                        let scale = 10f64.powi(i32::from(ld) - i32::from(od));
+                        (Some(rate_a * scale), Some(inv_rate_b * scale))
+                    }
+                    _ => (Some(rate_a), Some(inv_rate_b)),
+                };
+                (pa, pb, Some(spread))
+            }
+            _ => (None, None, None),
+        };
+
+        let price_unit = other_mint_pk.map(|om| {
+            format!(
+                "{}/{}",
+                crate::telegram_format::mint_label(&om.to_string()),
+                crate::telegram_format::mint_label(&loop_def.loan_mint.to_string()),
+            )
+        });
+
+        let (probe_amount_in, probe_swap1_out, probe_swap2_out) = if with_probe {
+            let default_probe = 10u64
+                .pow(u32::from(loan_decimals.unwrap_or(6).min(9)))
+                .min(self.risk.max_notional_raw.max(2))
+                .max(2);
+            let probe_in = match depth_a.map(|d| d.absorbable_input) {
+                Some(abs) if abs >= 2 => {
+                    let cap = u64::try_from(abs).unwrap_or(u64::MAX);
+                    default_probe.min(cap).max(2)
+                }
+                _ => default_probe,
+            };
+            if let Ok(q1) =
+                self.engine
+                    .dex
+                    .quote_exact_in(&loop_def.pool_a, &view, probe_in, swap_for_y_a)
+            {
+                if q1.amount_out > 0 {
+                    if let Ok(q2) = self.engine.dex.quote_exact_in(
+                        &loop_def.pool_b,
+                        &view,
+                        q1.amount_out,
+                        swap_for_y_b,
+                    ) {
+                        (Some(probe_in), Some(q1.amount_out), Some(q2.amount_out))
+                    } else {
+                        (Some(probe_in), Some(q1.amount_out), None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+
+        LiveLoopMarketContext {
+            other_mint: other_mint_pk.map(|pk| pk.to_string()),
+            loan_decimals,
+            other_decimals,
+            pool_a_price,
+            pool_b_price,
+            price_unit,
+            spread_bps,
+            probe_amount_in,
+            probe_swap1_out,
+            probe_swap2_out,
+        }
+    }
+
+    fn refresh_live_prices(&self, loops: &[ArbLoop], clock: ClockContext) {
+        let mut updated = Vec::with_capacity(loops.len().min(12));
+        for loop_def in loops.iter().take(12) {
+            let ctx = self.live_loop_market_context(loop_def, clock, false);
+            if let (Some(pa), Some(pb), Some(spread)) =
+                (ctx.pool_a_price, ctx.pool_b_price, ctx.spread_bps)
+            {
+                let loan_label =
+                    crate::telegram_format::mint_label(&loop_def.loan_mint.to_string());
+                let other_label = ctx
+                    .other_mint
+                    .as_deref()
+                    .map(crate::telegram_format::mint_label)
+                    .unwrap_or_else(|| "TOKEN".to_string());
+                updated.push(crate::telegram_format::LiveLoopPrice {
+                    dex_a: self.pool_dex_name(&loop_def.pool_a),
+                    dex_b: self.pool_dex_name(&loop_def.pool_b),
+                    pool_a: loop_def.pool_a.to_string(),
+                    pool_b: loop_def.pool_b.to_string(),
+                    pair_label: format!("{loan_label}/{other_label}"),
+                    price_unit: ctx
+                        .price_unit
+                        .unwrap_or_else(|| format!("{other_label}/{loan_label}")),
+                    price_a: pa,
+                    price_b: pb,
+                    spread_bps: spread,
+                    slot: clock.slot.0,
+                });
+            }
+        }
+        if !updated.is_empty() {
+            if let Ok(mut guard) = self.live_prices.lock() {
+                *guard = updated;
+            }
+        }
+    }
+}
+
 fn discovery_telegram_summary(
     loop_def: &ArbLoop,
     run: &RunOnceResult,
     dex_a: &str,
     dex_b: &str,
+    market: LiveLoopMarketContext,
 ) -> crate::telegram::OpportunitySummary {
     let breakdown = &run.discovery.breakdown;
     let failure_reason = breakdown
@@ -156,6 +349,16 @@ fn discovery_telegram_summary(
         pool_b: loop_def.pool_b.to_string(),
         hops_summary: None,
         loan_mint: loop_def.loan_mint.to_string(),
+        other_mint: market.other_mint,
+        loan_decimals: market.loan_decimals,
+        other_decimals: market.other_decimals,
+        pool_a_price: market.pool_a_price,
+        pool_b_price: market.pool_b_price,
+        price_unit: market.price_unit,
+        spread_bps: market.spread_bps,
+        probe_amount_in: market.probe_amount_in,
+        probe_swap1_out: market.probe_swap1_out,
+        probe_swap2_out: market.probe_swap2_out,
         borrow_amount: breakdown.flash_principal.max(breakdown.input_amount),
         flash_fee: breakdown.flash_fee,
         swap1_output: breakdown.swap1_output,
@@ -259,6 +462,7 @@ impl Bot {
         };
         Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
 
+        self.refresh_live_prices(&self.loops, clock);
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
         }
@@ -511,6 +715,7 @@ impl Bot {
             }
         }
 
+        self.refresh_live_prices(&self.loops, clock);
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
         }
@@ -599,9 +804,28 @@ impl Bot {
                 Ok(run) => {
                     let dex_a = self.pool_dex_name(&loop_def.pool_a);
                     let dex_b = self.pool_dex_name(&loop_def.pool_b);
+                    let bd = &run.discovery.breakdown;
+                    if bd.priority_fee_lamports > 0 {
+                        Metrics::set(
+                            &self.metrics.priority_fee_lamports,
+                            bd.priority_fee_lamports.saturating_add(bd.tip_lamports),
+                        );
+                    }
+                    if bd.net_profit_raw != 0 {
+                        Metrics::set_i64(
+                            &self.metrics.net_profit_raw,
+                            i64::try_from(bd.net_profit_raw).unwrap_or(if bd.net_profit_raw < 0 {
+                                i64::MIN
+                            } else {
+                                i64::MAX
+                            }),
+                        );
+                    }
+                    let need_probe =
+                        run.report.is_none() && bd.flash_principal == 0 && bd.input_amount == 0;
+                    let market = self.live_loop_market_context(&loop_def, clock, need_probe);
                     if let Ok(mut tg) = self.telegram.lock() {
                         if let Some(report) = &run.report {
-                            let bd = &run.discovery.breakdown;
                             let (signature, bundle_id, units_consumed, failure_reason, outcome_str) =
                                 outcome_execution_details(&report.outcome);
                             tg.record(crate::telegram::OpportunitySummary {
@@ -612,6 +836,16 @@ impl Bot {
                                 pool_b: loop_def.pool_b.to_string(),
                                 hops_summary: None,
                                 loan_mint: loop_def.loan_mint.to_string(),
+                                other_mint: market.other_mint,
+                                loan_decimals: market.loan_decimals,
+                                other_decimals: market.other_decimals,
+                                pool_a_price: market.pool_a_price,
+                                pool_b_price: market.pool_b_price,
+                                price_unit: market.price_unit,
+                                spread_bps: market.spread_bps,
+                                probe_amount_in: market.probe_amount_in,
+                                probe_swap1_out: market.probe_swap1_out,
+                                probe_swap2_out: market.probe_swap2_out,
                                 borrow_amount: report.loan_amount,
                                 flash_fee: bd.flash_fee,
                                 swap1_output: bd.swap1_output,
@@ -636,7 +870,9 @@ impl Bot {
                                 failure_reason,
                             });
                         } else {
-                            tg.record(discovery_telegram_summary(&loop_def, &run, &dex_a, &dex_b));
+                            tg.record(discovery_telegram_summary(
+                                &loop_def, &run, &dex_a, &dex_b, market,
+                            ));
                         }
                     }
                     let Some(report) = run.report else {
@@ -699,6 +935,7 @@ impl Bot {
                     }
                     let dex_a = self.pool_dex_name(&loop_def.pool_a);
                     let dex_b = self.pool_dex_name(&loop_def.pool_b);
+                    let market = self.live_loop_market_context(&loop_def, clock, true);
                     if let Ok(mut tg) = self.telegram.lock() {
                         tg.record(crate::telegram::OpportunitySummary {
                             route_kind: "2-Leg".to_string(),
@@ -708,6 +945,16 @@ impl Bot {
                             pool_b: loop_def.pool_b.to_string(),
                             hops_summary: None,
                             loan_mint: loop_def.loan_mint.to_string(),
+                            other_mint: market.other_mint,
+                            loan_decimals: market.loan_decimals,
+                            other_decimals: market.other_decimals,
+                            pool_a_price: market.pool_a_price,
+                            pool_b_price: market.pool_b_price,
+                            price_unit: market.price_unit,
+                            spread_bps: market.spread_bps,
+                            probe_amount_in: market.probe_amount_in,
+                            probe_swap1_out: market.probe_swap1_out,
+                            probe_swap2_out: market.probe_swap2_out,
                             borrow_amount: 0,
                             flash_fee: 0,
                             swap1_output: 0,
@@ -758,6 +1005,7 @@ impl Bot {
             "discovery funnel"
         );
 
+        self.refresh_live_prices(&self.loops, clock);
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
         }
@@ -794,6 +1042,16 @@ impl Bot {
                             pool_b: "multi-hop".to_string(),
                             hops_summary: None,
                             loan_mint: String::new(),
+                            other_mint: None,
+                            loan_decimals: None,
+                            other_decimals: None,
+                            pool_a_price: None,
+                            pool_b_price: None,
+                            price_unit: None,
+                            spread_bps: None,
+                            probe_amount_in: None,
+                            probe_swap1_out: None,
+                            probe_swap2_out: None,
                             borrow_amount: 0,
                             flash_fee: 0,
                             swap1_output: 0,
@@ -856,6 +1114,7 @@ impl Bot {
             }
         }
 
+        self.refresh_live_prices(&self.loops, clock);
         if let Ok(mut tg) = self.telegram.lock() {
             tg.maybe_flush();
         }
@@ -1576,6 +1835,16 @@ impl Bot {
                         pool_b: report.loop_def.pool_b.to_string(),
                         hops_summary: Some(hops_summary),
                         loan_mint: report.loop_def.loan_mint.to_string(),
+                        other_mint: None,
+                        loan_decimals: known_mint_decimals_fallback(&report.loop_def.loan_mint),
+                        other_decimals: None,
+                        pool_a_price: None,
+                        pool_b_price: None,
+                        price_unit: None,
+                        spread_bps: None,
+                        probe_amount_in: None,
+                        probe_swap1_out: None,
+                        probe_swap2_out: None,
                         borrow_amount: report.loan_amount,
                         flash_fee: 0,
                         swap1_output: 0,

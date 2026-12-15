@@ -47,7 +47,11 @@ fn configured_account_subscribe_pacing_ms(configured: Option<&str>) -> u64 {
 }
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
-const ACCOUNT_SUBSCRIBE_RETRIES: usize = 1;
+// A timed-out accountSubscribe future must not be retried on the same
+// PubSubClient session: Solana's multiplexer retains the request ID, and
+// cancelling its response receiver can make a late ACK terminate the socket.
+// Treat the timeout as a session-level failure and reconnect/resubscribe all
+// retained keys on a fresh client instead.
 
 /// Normalized events from the live feed.
 #[derive(Debug, Clone)]
@@ -537,30 +541,51 @@ fn run_worker(
             .await;
 
             if let Err(reason) = startup_result {
-                for task in account_tasks.values() {
+                for (_, task) in account_tasks.drain() {
                     task.join.abort();
+                    let _ = task.join.await;
                 }
                 for task in subscription_tasks.drain(..) {
                     task.abort();
+                    let _ = task.await;
                 }
                 healthy.store(false, Ordering::Release);
                 confirmed_subscriptions.store(0, Ordering::Release);
-                if let Some(ready) = first_ready_tx.take() {
-                    let _ = ready.send(Err(reason.clone()));
+
+                // Before the first healthy connection, fail over across the
+                // configured providers for session-level failures (including
+                // accountSubscribe ACK timeouts). Non-session account errors
+                // remain visible as an immediate startup failure.
+                let initial_startup = first_ready_tx.is_some();
+                if initial_startup && !is_session_level_failure(&reason) {
+                    if let Some(ready) = first_ready_tx.take() {
+                        let _ = ready.send(Err(reason));
+                    }
                     return;
                 }
-                let _ = send_control_event(
-                    &event_tx,
-                    FeedEvent::Disconnected {
-                        provider: provider_name,
-                        reason,
-                    },
-                );
+                if !initial_startup {
+                    let _ = send_control_event(
+                        &event_tx,
+                        FeedEvent::Disconnected {
+                            provider: provider_name,
+                            reason: reason.clone(),
+                        },
+                    );
+                }
+
+                drop(client);
                 endpoint_index = (endpoint_index + 1) % endpoints.len();
                 consecutive_ws_failures = consecutive_ws_failures.saturating_add(1);
-                // Fail over immediately across remaining providers without sleeping;
-                // only back off after a full pass where every endpoint failed.
+                // Fail over immediately across remaining providers without sleeping.
+                // After a full provider pass, fail initial startup closed or back off
+                // before the next reconnect pass.
                 if consecutive_ws_failures >= endpoints.len() {
+                    if let Some(ready) = first_ready_tx.take() {
+                        let _ = ready.send(Err(format!(
+                            "all configured WebSocket endpoints failed during initial subscription restore; last_error={reason}"
+                        )));
+                        return;
+                    }
                     consecutive_ws_failures = 0;
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(15));
@@ -624,7 +649,7 @@ fn run_worker(
                                             reason = %reason,
                                             "accountSubscribe burst failed at session level; retaining intent and rebuilding the WebSocket session"
                                         );
-                                        subscribed.extend(fresh.iter().copied());
+                                        retain_subscription_intent(&fresh, &mut subscribed);
                                         let _ = ack.send(Ok(()));
                                         break reason;
                                     }
@@ -742,76 +767,71 @@ struct AccountSubscriptionTask {
     join: tokio::task::JoinHandle<()>,
 }
 
+fn retain_subscription_intent(keys: &[Pubkey], subscribed: &mut BTreeSet<Pubkey>) {
+    subscribed.extend(keys.iter().copied());
+}
+
 async fn start_account_subscriptions(
     context: AccountSubscriptionContext,
     keys: Vec<Pubkey>,
     tasks: &mut HashMap<Pubkey, AccountSubscriptionTask>,
     subscribed: &mut BTreeSet<Pubkey>,
 ) -> Result<(), String> {
-    // A bounded fan-out avoids serial round-trips for large account sets while
-    // preventing an unbounded burst against providers with PubSub quotas.
-    // A timed-out ACK is retried once for that key only; successful streams are
-    // retained and are never resubscribed during the retry.
+    // Bound fan-out and pace each window. A session-level failure stops this
+    // batch immediately; retrying individual requests on the same multiplexed
+    // PubSubClient can leave cancelled request IDs behind.
     let provider_name = context.provider.clone();
     let mut seen = BTreeSet::new();
-    let mut pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
+    let pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
     let mut terminal_failures = Vec::new();
-    // Public RPC nodes close the WebSocket session when a client fires a
-    // large accountSubscribe burst at once. Space the fan-out windows with a
-    // small pacing delay (WS_SUBSCRIBE_PACING_MS, default 25ms) so the
-    // subscription stream stays within provider PubSub quotas.
     let concurrency = configured_account_subscribe_concurrency(
         std::env::var("WS_SUBSCRIBE_CONCURRENCY").ok().as_deref(),
     );
     let pacing_ms = configured_account_subscribe_pacing_ms(
         std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
     );
-    for attempt in 0..=ACCOUNT_SUBSCRIBE_RETRIES {
-        let mut retry_keys = Vec::new();
-        for window in pending_keys.chunks(concurrency) {
-            let requests = window
-                .iter()
-                .copied()
-                .map(|key| {
-                    let context = context.clone();
-                    async move {
-                        let result = start_account_subscription(context, key).await;
-                        (key, result)
-                    }
-                })
-                .collect::<Vec<_>>();
-            for (key, result) in futures_util::future::join_all(requests).await {
-                match result {
-                    Ok(task) => {
-                        // Subscription intent becomes durable only after the server
-                        // acknowledges accountSubscribe.
-                        subscribed.insert(key);
-                        tasks.insert(key, task);
-                    }
-                    Err(reason)
-                        if attempt < ACCOUNT_SUBSCRIBE_RETRIES
-                            && reason.contains("acknowledgement timed out") =>
-                    {
-                        tracing::warn!(
-                            provider = %provider_name,
-                            account = %key,
-                            retry = attempt + 1,
-                            "accountSubscribe acknowledgement timed out; retrying this account only"
-                        );
-                        retry_keys.push(key);
-                    }
-                    Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
+
+    for window in pending_keys.chunks(concurrency) {
+        let requests = window
+            .iter()
+            .copied()
+            .map(|key| {
+                let context = context.clone();
+                async move {
+                    let result = start_account_subscription(context, key).await;
+                    (key, result)
                 }
-            }
-            if pacing_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+            })
+            .collect::<Vec<_>>();
+
+        for (key, result) in futures_util::future::join_all(requests).await {
+            match result {
+                Ok(task) => {
+                    // Subscription intent becomes durable only after the server
+                    // acknowledges accountSubscribe.
+                    subscribed.insert(key);
+                    tasks.insert(key, task);
+                }
+                Err(reason) if is_session_level_failure(&reason) => {
+                    tracing::warn!(
+                        provider = %provider_name,
+                        account = %key,
+                        reason = %reason,
+                        "accountSubscribe failure requires rebuilding the WebSocket session"
+                    );
+                    // Preserve the complete requested set, including accounts
+                    // whose ACK was pending when the session failed. The next
+                    // endpoint must restore all keys, not only earlier ACKs.
+                    retain_subscription_intent(&pending_keys, subscribed);
+                    return Err(format!("{key}: {reason}"));
+                }
+                Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
             }
         }
-        if retry_keys.is_empty() {
-            break;
+
+        if pacing_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
         }
-        pending_keys = retry_keys;
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     if terminal_failures.is_empty() {
@@ -826,7 +846,12 @@ async fn start_account_subscriptions(
 /// per-account rejection. In that case the reconnect path must resubscribe
 /// every retained key instead of reporting each account as permanently failed.
 fn is_session_level_failure(reason: &str) -> bool {
-    reason.contains("connection closed") || reason.contains("channel closed")
+    reason.contains("connection closed")
+        || reason.contains("channel closed")
+        || reason.contains("acknowledgement timed out")
+        || reason.contains("accountSubscribe stream ended")
+        || reason.contains("slotSubscribe failed")
+        || reason.contains("WebSocket session must be rebuilt")
 }
 
 async fn start_account_subscription(
@@ -1148,6 +1173,28 @@ mod batch_tests {
             "9nNqcRJENNxY4cNCVdkB6KnQhbNfjbK59soHstX73ooR: accountSubscribe stream ended \
              (channel closed)"
         ));
+        assert!(is_session_level_failure(
+            "accountSubscribe acknowledgement timed out for 9nNqcRJENNxY4cNCVdkB6KnQhbNfjbK59soHstX73ooR after 15 seconds"
+        ));
+        assert!(is_session_level_failure(
+            "slotSubscribe failed: connection closed"
+        ));
+    }
+
+
+
+    #[test]
+    fn session_reconnect_retains_every_requested_subscription_intent() {
+        let first_acknowledged = Pubkey::new_unique();
+        let timed_out = Pubkey::new_unique();
+        let not_yet_sent = Pubkey::new_unique();
+        let requested = [first_acknowledged, timed_out, not_yet_sent];
+        let mut subscribed = BTreeSet::from([Pubkey::new_unique()]);
+
+        retain_subscription_intent(&requested, &mut subscribed);
+
+        assert!(requested.iter().all(|key| subscribed.contains(key)));
+        assert_eq!(subscribed.len(), 4);
     }
 
     #[test]

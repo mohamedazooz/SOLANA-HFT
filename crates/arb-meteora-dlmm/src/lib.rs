@@ -7,7 +7,7 @@
 //!   never opens an RPC/WebSocket connection.
 //! - Missing, stale, or unsupported state is rejected explicitly.
 //! - Token-2022 transfer fees are supported (handled inside `commons` from mint
-//!   bytes); transfer hooks are rejected — the adapter never emits a swap2
+//!   bytes); only fully revoked hooks are accepted; active hooks reject because swap2
 //!   instruction with hook remaining-accounts it cannot quote for.
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
@@ -36,9 +36,15 @@ use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use solana_sdk::clock::Clock;
 use spl_token_2022::extension::default_account_state::DefaultAccountState;
+use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{AccountState, Mint};
 use std::collections::HashMap;
+
+fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
+    Option::<Pubkey>::from(hook.authority).is_none()
+        && Option::<Pubkey>::from(hook.program_id).is_none()
+}
 
 pub mod pda;
 use pda::PdaDeriver;
@@ -560,10 +566,18 @@ impl MeteoraDlmmAdapter {
                     }
                 }
                 ExtensionType::TransferHook => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "mint {} has a transfer-hook extension; hooks are not supported",
-                        snap.pubkey
-                    ))));
+                    let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+                        ArbError::Decode(DecodeError::Malformed {
+                            field: "mint_transfer_hook",
+                            reason: format!("{}: {error}", snap.pubkey),
+                        })
+                    })?;
+                    if !transfer_hook_is_fully_revoked(hook) {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                            snap.pubkey
+                        ))));
+                    }
                 }
                 other => {
                     return Err(ArbError::Risk(RiskRejection::PoolState(format!(
@@ -1740,5 +1754,30 @@ mod analytical_curve_tests {
             dlmm_fee_adjusted_marginal_rate(2 * q64, true, fee_rate),
             Some((99, 50))
         );
+    }
+}
+
+#[cfg(test)]
+mod transfer_hook_revocation_tests {
+    use super::{transfer_hook_is_fully_revoked, TransferHook};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn only_fully_revoked_transfer_hooks_are_inert() {
+        assert!(transfer_hook_is_fully_revoked(&TransferHook::default()));
+        let active_program = TransferHook {
+            program_id: Some(Pubkey::new_from_array([7; 32]))
+                .try_into()
+                .expect("valid nonzero hook program"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_program));
+        let active_authority = TransferHook {
+            authority: Some(Pubkey::new_from_array([9; 32]))
+                .try_into()
+                .expect("valid nonzero hook authority"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_authority));
     }
 }

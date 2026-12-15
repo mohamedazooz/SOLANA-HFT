@@ -13,7 +13,7 @@
 //!   included). No floats anywhere; every intermediate is checked.
 //! - Missing, stale, or unsupported state is rejected explicitly as typed
 //!   [`AdapterRejection`]s: limit-order ticks, pools whose tick walk needs an
-//!   absent bitmap extension, disabled pools, and transfer hooks. Dynamic-fee
+//!   absent bitmap extension, disabled pools, and active transfer hooks. Dynamic-fee
 //!   pools use Raydium's volatility accumulator, time decay, and per-spacing
 //!   fee recalculation.
 //! - Token-2022 transfer fees are supported via the mint's `TransferFeeConfig`
@@ -31,6 +31,7 @@ pub use cpmm::RaydiumCpmmAdapter;
 
 use arb_errors::{ArbError, ArbResult, DecodeError, MathError};
 use solana_pubkey::Pubkey;
+use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{Account as TokenAccountState, Mint};
 
@@ -154,7 +155,12 @@ pub(crate) fn require_discriminator(data: &[u8], expected: [u8; 8]) -> ArbResult
     Ok(())
 }
 
-/// Decodes a mint snapshot (SPL Token or Token-2022), rejecting transfer
+fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
+    Option::<Pubkey>::from(hook.authority).is_none()
+        && Option::<Pubkey>::from(hook.program_id).is_none()
+}
+
+/// Decodes a mint snapshot (SPL Token or Token-2022), rejecting active transfer
 /// hooks. Returns the decoded mint plus the account shape `solana_sdk`
 /// quote helpers consume.
 pub(crate) fn decode_mint(
@@ -173,12 +179,25 @@ pub(crate) fn decode_mint(
             reason: format!("{}: {e}", snap.pubkey),
         })
     })?;
-    let extension_types = unpacked.get_extension_types().unwrap_or_default();
+    let extension_types = unpacked.get_extension_types().map_err(|error| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_extensions",
+            reason: format!("{}: {error}", snap.pubkey),
+        })
+    })?;
     if extension_types.contains(&ExtensionType::TransferHook) {
-        return Err(ArbError::Protocol(format!(
-            "mint {} has a transfer-hook extension; hooks are not supported",
-            snap.pubkey
-        )));
+        let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "mint_transfer_hook",
+                reason: format!("{}: {error}", snap.pubkey),
+            })
+        })?;
+        if !transfer_hook_is_fully_revoked(hook) {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                snap.pubkey
+            )));
+        }
     }
     Ok(snap.data.to_vec())
 }
@@ -342,5 +361,32 @@ mod tests {
     fn min_gross_rejects_a_fee_that_can_never_leave_the_requested_receipt() {
         let mint = transfer_fee_mint(10_000, u64::MAX);
         assert!(min_gross_out_covering_net(&mint, 0, 1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod transfer_hook_revocation_tests {
+    use super::{transfer_hook_is_fully_revoked, TransferHook};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn only_fully_revoked_transfer_hooks_are_inert() {
+        assert!(transfer_hook_is_fully_revoked(&TransferHook::default()));
+
+        let active_program = TransferHook {
+            program_id: Some(Pubkey::new_from_array([7; 32]))
+                .try_into()
+                .expect("valid nonzero hook program"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_program));
+
+        let active_authority = TransferHook {
+            authority: Some(Pubkey::new_from_array([9; 32]))
+                .try_into()
+                .expect("valid nonzero hook authority"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_authority));
     }
 }

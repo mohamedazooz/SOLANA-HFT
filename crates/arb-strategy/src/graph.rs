@@ -1843,7 +1843,7 @@ pub struct MultiHopTipConvergence {
     pub continuous_model_maximum_proven: bool,
 }
 
-/// State and policy inputs for one analytical multi-hop sizing pass.
+/// State and policy inputs for one bounded exact-quote multi-hop sizing pass.
 pub struct MultiHopAnalyticalRequest<'a> {
     pub route: &'a MultiHopRoute,
     pub flash_source: &'a dyn FlashLoanSource,

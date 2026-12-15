@@ -77,8 +77,10 @@ pub trait PriceOracle: Send + Sync {
     fn quote_lamports_to_loan(
         &self,
         loan_mint: &Pubkey,
+        loan_reserve: &Pubkey,
         slot: u64,
         now_ms: u64,
+        cluster_unix_timestamp: i64,
     ) -> ArbResult<OracleQuote>;
 }
 
@@ -110,8 +112,10 @@ impl PriceOracle for StaticConfigOracle {
     fn quote_lamports_to_loan(
         &self,
         loan_mint: &Pubkey,
+        _loan_reserve: &Pubkey,
         slot: u64,
         now_ms: u64,
+        _cluster_unix_timestamp: i64,
     ) -> ArbResult<OracleQuote> {
         if *loan_mint == WSOL_MINT {
             return Ok(OracleQuote::wsol_identity(slot, now_ms));
@@ -407,7 +411,7 @@ mod tests {
     fn wsol_identity_oracle_does_not_require_static_config() {
         let oracle = StaticConfigOracle::new(None, 42, 10_000);
         let q = oracle
-            .quote_lamports_to_loan(&WSOL_MINT, 42, 10_000)
+            .quote_lamports_to_loan(&WSOL_MINT, &WSOL_MINT, 42, 10_000, 1_700_000_000)
             .unwrap();
         assert_eq!(q.price_num, 1);
         assert_eq!(q.price_den, 1);

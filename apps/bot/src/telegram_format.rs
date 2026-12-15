@@ -13,6 +13,20 @@ const USDC_MINT_STR: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 const USDT_MINT_STR: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 
 #[derive(Debug, Clone)]
+pub struct LiveLoopPrice {
+    pub dex_a: String,
+    pub dex_b: String,
+    pub pool_a: String,
+    pub pool_b: String,
+    pub pair_label: String,
+    pub price_unit: String,
+    pub price_a: f64,
+    pub price_b: f64,
+    pub spread_bps: f64,
+    pub slot: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct OpportunitySummary {
     pub route_kind: String,
     pub dex_a: String,
@@ -21,6 +35,16 @@ pub struct OpportunitySummary {
     pub pool_b: String,
     pub hops_summary: Option<String>,
     pub loan_mint: String,
+    pub other_mint: Option<String>,
+    pub loan_decimals: Option<u8>,
+    pub other_decimals: Option<u8>,
+    pub pool_a_price: Option<f64>,
+    pub pool_b_price: Option<f64>,
+    pub price_unit: Option<String>,
+    pub spread_bps: Option<f64>,
+    pub probe_amount_in: Option<u64>,
+    pub probe_swap1_out: Option<u64>,
+    pub probe_swap2_out: Option<u64>,
     pub borrow_amount: u64,
     pub flash_fee: u64,
     pub swap1_output: u64,
@@ -96,6 +120,7 @@ pub struct DashboardSnapshot {
     pub max_trades_per_minute: u32,
     pub max_priority_fee_lamports: u64,
     pub max_tip_lamports: u64,
+    pub live_prices: Vec<LiveLoopPrice>,
 }
 
 pub fn truncate_telegram_message(text: &str) -> String {
@@ -139,18 +164,59 @@ pub fn mint_label(mint: &str) -> String {
     }
 }
 
-pub fn format_token_amount(raw: i128, mint: &str) -> String {
+fn format_raw_decimal(raw: i128, decimals: u8, minimum_fraction_digits: usize) -> Option<String> {
+    let scale = 10u128.checked_pow(u32::from(decimals))?;
+    let magnitude = raw.unsigned_abs();
+    let whole = magnitude / scale;
+    let fraction = magnitude % scale;
+    let sign = if raw.is_negative() { "-" } else { "" };
+    if decimals == 0 {
+        return Some(format!("{sign}{whole}"));
+    }
+
+    let padded_fraction = format!("{fraction:0width$}", width = usize::from(decimals));
+    let significant_fraction = padded_fraction.trim_end_matches('0');
+    let precision = significant_fraction
+        .len()
+        .max(minimum_fraction_digits.min(usize::from(decimals)));
+    let displayed_fraction = &padded_fraction[..precision];
+    Some(format!("{sign}{whole}.{displayed_fraction}"))
+}
+
+pub fn format_token_amount_with_decimals(raw: i128, mint: &str, decimals: Option<u8>) -> String {
     let label = mint_label(mint);
-    match mint {
-        WSOL_MINT_STR => {
-            let sol = (raw as f64) / LAMPORTS_PER_SOL_F64;
-            format!("{sol:.6} SOL ({raw} raw)")
-        }
-        USDC_MINT_STR | USDT_MINT_STR => {
-            let usd = (raw as f64) / 1_000_000.0;
-            format!("{usd:.4} {label} ({raw} raw)")
+    let resolved_decimals = decimals.or(match mint {
+        WSOL_MINT_STR => Some(9),
+        USDC_MINT_STR | USDT_MINT_STR => Some(6),
+        _ => None,
+    });
+    match (mint, resolved_decimals) {
+        (WSOL_MINT_STR, Some(9)) => format_raw_decimal(raw, 9, 6)
+            .map(|value| format!("{value} SOL ({raw} raw)"))
+            .unwrap_or_else(|| format!("{raw} SOL ({raw} raw)")),
+        (_, Some(0)) => format!("{raw} {label}"),
+        (_, Some(d)) => {
+            let minimum_fraction_digits = if d >= 8 { 6 } else { 4 };
+            format_raw_decimal(raw, d, minimum_fraction_digits)
+                .map(|value| format!("{value} {label} ({raw} raw)"))
+                .unwrap_or_else(|| format!("{raw} {label} ({raw} raw)"))
         }
         _ => format!("{raw} {label}"),
+    }
+}
+
+pub fn format_price_value(price: f64) -> String {
+    if !price.is_finite() || price <= 0.0 {
+        return "0".to_string();
+    }
+    if price >= 1000.0 {
+        format!("{price:.2}")
+    } else if price >= 1.0 {
+        format!("{price:.4}")
+    } else if price >= 0.0001 {
+        format!("{price:.6}")
+    } else {
+        format!("{price:.9}")
     }
 }
 
@@ -257,10 +323,31 @@ pub fn format_opportunity_alert(d: &OpportunitySummary) -> String {
     };
 
     let mint_name = mint_label(&d.loan_mint);
-    let borrow_str = format_token_amount(i128::from(d.borrow_amount), &d.loan_mint);
-    let gross_str = format_token_amount(d.gross_profit_raw, &d.loan_mint);
-    let net_str = format_token_amount(d.net_profit_raw, &d.loan_mint);
-    let min_req_str = format_token_amount(d.min_required_profit_raw, &d.loan_mint);
+    let borrow_str = if d.borrow_amount > 0 {
+        format_token_amount_with_decimals(
+            i128::from(d.borrow_amount),
+            &d.loan_mint,
+            d.loan_decimals,
+        )
+    } else {
+        "غير محدد (لا يوجد حجم مربح)".to_string()
+    };
+    let (gross_str, net_str) = if d.borrow_amount == 0
+        && d.gross_profit_raw == 0
+        && d.net_profit_raw == 0
+    {
+        (
+            "غير محسوب (رُفض قبل التحجيم)".to_string(),
+            "غير محسوب (رُفض قبل التحجيم)".to_string(),
+        )
+    } else {
+        (
+            format_token_amount_with_decimals(d.gross_profit_raw, &d.loan_mint, d.loan_decimals),
+            format_token_amount_with_decimals(d.net_profit_raw, &d.loan_mint, d.loan_decimals),
+        )
+    };
+    let min_req_str =
+        format_token_amount_with_decimals(d.min_required_profit_raw, &d.loan_mint, d.loan_decimals);
     let total_fees_lamports = d
         .network_fee_lamports
         .saturating_add(d.priority_fee_lamports)
@@ -284,6 +371,30 @@ pub fn format_opportunity_alert(d: &OpportunitySummary) -> String {
         db = escape_html(&d.dex_b),
     );
 
+    if let (Some(pa_px), Some(pb_px)) = (d.pool_a_price, d.pool_b_price) {
+        let unit = d.price_unit.as_deref().unwrap_or("");
+        let unit_suffix = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(" {unit}")
+        };
+        let spread_line = d
+            .spread_bps
+            .map(|s| format!("• السبريد الحي: <code>{s:+.2} bps</code>\n"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "💹 <b>الأسعار الحية والسبريد:</b>\n\
+            • Pool A ({da}): <code>{pa_px}{u}</code>\n\
+            • Pool B ({db}): <code>{pb_px}{u}</code>\n\
+            {spread_line}",
+            da = escape_html(&d.dex_a),
+            db = escape_html(&d.dex_b),
+            pa_px = escape_html(&format_price_value(pa_px)),
+            pb_px = escape_html(&format_price_value(pb_px)),
+            u = escape_html(&unit_suffix),
+        ));
+    }
+
     if let Some(hops) = &d.hops_summary {
         out.push_str(&format!(
             "🧭 <b>تفاصيل القفزات:</b> <code>{}</code>\n",
@@ -302,11 +413,45 @@ pub fn format_opportunity_alert(d: &OpportunitySummary) -> String {
     ));
 
     if d.swap1_output > 0 || d.swap2_output > 0 {
+        let s1_str = match d.other_mint.as_deref() {
+            Some(om) => {
+                format_token_amount_with_decimals(i128::from(d.swap1_output), om, d.other_decimals)
+            }
+            None => d.swap1_output.to_string(),
+        };
+        let s2_str = format_token_amount_with_decimals(
+            i128::from(d.swap2_output),
+            &d.loan_mint,
+            d.loan_decimals,
+        );
         out.push_str(&format!(
             "🔁 <b>نتائج المبادلة:</b>\n\
             • Swap 1 Out: <code>{}</code> (Fee: <code>{}</code>)\n\
             • Swap 2 Out: <code>{}</code> (Fee: <code>{}</code>)\n",
-            d.swap1_output, d.swap1_fee, d.swap2_output, d.swap2_fee,
+            escape_html(&s1_str),
+            d.swap1_fee,
+            escape_html(&s2_str),
+            d.swap2_fee,
+        ));
+    } else if let (Some(p_in), Some(p_s1), Some(p_s2)) =
+        (d.probe_amount_in, d.probe_swap1_out, d.probe_swap2_out)
+    {
+        let in_str =
+            format_token_amount_with_decimals(i128::from(p_in), &d.loan_mint, d.loan_decimals);
+        let s1_str = match d.other_mint.as_deref() {
+            Some(om) => format_token_amount_with_decimals(i128::from(p_s1), om, d.other_decimals),
+            None => p_s1.to_string(),
+        };
+        let s2_str =
+            format_token_amount_with_decimals(i128::from(p_s2), &d.loan_mint, d.loan_decimals);
+        out.push_str(&format!(
+            "🧪 <b>محاكاة قياس حي (Live Probe):</b>\n\
+            • إدخال: <code>{in_str}</code>\n\
+            • Swap 1 Out: <code>{s1_str}</code>\n\
+            • Swap 2 Out: <code>{s2_str}</code>\n",
+            in_str = escape_html(&in_str),
+            s1_str = escape_html(&s1_str),
+            s2_str = escape_html(&s2_str),
         ));
     }
 
@@ -432,6 +577,22 @@ pub fn format_dashboard_overview(snap: &DashboardSnapshot) -> String {
         "🟢 جاهز (غير مفعل)".to_string()
     };
     let pnl_sol = format_lamports_sol(snap.realized_pnl_lamports_total);
+    let mut prices_block = String::new();
+    if !snap.live_prices.is_empty() {
+        prices_block.push_str("\n💹 <b>الأسعار الحية للأحواض:</b>\n");
+        for lp in snap.live_prices.iter().take(5) {
+            prices_block.push_str(&format!(
+                "• <b>{}</b> ({} ⇄ {}): <code>{}</code> / <code>{}</code> {} (<code>{:+.2} bps</code>)\n",
+                escape_html(&lp.pair_label),
+                escape_html(&lp.dex_a),
+                escape_html(&lp.dex_b),
+                escape_html(&format_price_value(lp.price_a)),
+                escape_html(&format_price_value(lp.price_b)),
+                escape_html(&lp.price_unit),
+                lp.spread_bps,
+            ));
+        }
+    }
     let msg = format!(
         "🎛 <b>SOLANA-HFT — لوحة التحكم المباشرة</b>\n\
         ━━━━━━━━━━━━━━━━━━━━\n\
@@ -441,6 +602,7 @@ pub fn format_dashboard_overview(snap: &DashboardSnapshot) -> String {
         📡 <b>البث الحي (WS):</b> {feed_badge} (<code>{tracked}</code> حساب)\n\
         🔄 <b>المسارات:</b> <code>{loops}</code> ثنائي | <code>{pools}</code> حوض بالكون\n\
         🛡 <b>Kill Switch:</b> {ks_badge}\n\
+        {prices_block}\
         \n\
         📊 <b>ملخص الأداء التراكمي:</b>\n\
         • فرص مكتشفة: <code>{opps}</code> | محاكاة ناجحة: <code>{sim_ok}</code> | فاشلة: <code>{sim_fail}</code>\n\
@@ -470,6 +632,34 @@ pub fn format_dashboard_overview(snap: &DashboardSnapshot) -> String {
         trades = snap.realized_trades_count,
     );
     truncate_telegram_message(&msg)
+}
+
+pub fn format_dashboard_prices(snap: &DashboardSnapshot) -> String {
+    if snap.live_prices.is_empty() {
+        return "💹 <b>الأسعار الحية للأحواض</b>\n\nجاري تجميع الأسعار الحية من البث المباشر (WebSocket)...".to_string();
+    }
+    let mut out =
+        String::from("💹 <b>الأسعار الحية للأحواض (Live Market)</b>\n━━━━━━━━━━━━━━━━━━━━\n");
+    for (idx, lp) in snap.live_prices.iter().enumerate() {
+        out.push_str(&format!(
+            "{n}. <b>{pair}</b> | <code>{da}</code> ⇄ <code>{db}</code>\n\
+            • Pool A (<code>{pa}</code>): <code>{px_a} {unit}</code>\n\
+            • Pool B (<code>{pb}</code>): <code>{px_b} {unit}</code>\n\
+            • السبريد: <code>{spread:+.2} bps</code> | Slot: <code>{slot}</code>\n",
+            n = idx + 1,
+            pair = escape_html(&lp.pair_label),
+            da = escape_html(&lp.dex_a),
+            db = escape_html(&lp.dex_b),
+            pa = escape_html(&short_key(&lp.pool_a)),
+            pb = escape_html(&short_key(&lp.pool_b)),
+            px_a = escape_html(&format_price_value(lp.price_a)),
+            px_b = escape_html(&format_price_value(lp.price_b)),
+            unit = escape_html(&lp.price_unit),
+            spread = lp.spread_bps,
+            slot = lp.slot,
+        ));
+    }
+    truncate_telegram_message(&out)
 }
 
 pub fn format_dashboard_funnel(snap: &DashboardSnapshot) -> String {
@@ -576,9 +766,40 @@ pub fn format_recent_opps_view(recent: &[OpportunitySummary]) -> String {
         } else {
             d.outcome.clone()
         };
+        let price_line = match (d.pool_a_price, d.pool_b_price) {
+            (Some(pa_px), Some(pb_px)) => {
+                let unit = d.price_unit.as_deref().unwrap_or("");
+                let sp = d
+                    .spread_bps
+                    .map(|s| format!(" | <code>{s:+.2} bps</code>"))
+                    .unwrap_or_default();
+                format!(
+                    "\n• أسعار: <code>{}</code> / <code>{}</code> {}{}",
+                    escape_html(&format_price_value(pa_px)),
+                    escape_html(&format_price_value(pb_px)),
+                    escape_html(unit),
+                    sp,
+                )
+            }
+            _ => String::new(),
+        };
+        let borrow_str = if d.borrow_amount > 0 {
+            format_token_amount_with_decimals(
+                i128::from(d.borrow_amount),
+                &d.loan_mint,
+                d.loan_decimals,
+            )
+        } else {
+            "غير محدد".to_string()
+        };
+        let net_str = if d.borrow_amount == 0 && d.net_profit_raw == 0 {
+            "غير محسوب".to_string()
+        } else {
+            format_token_amount_with_decimals(d.net_profit_raw, &d.loan_mint, d.loan_decimals)
+        };
         out.push_str(&format!(
             "{n}. {icon} <b>{da} ⇄ {db}</b>\n\
-            • أحواض: <code>{pa}</code> / <code>{pb}</code>\n\
+            • أحواض: <code>{pa}</code> / <code>{pb}</code>{price_line}\n\
             • اقتراض: <code>{borrow}</code> | صافي: <code>{net}</code>\n\
             • النتيجة: {res}\n",
             n = idx + 1,
@@ -586,11 +807,8 @@ pub fn format_recent_opps_view(recent: &[OpportunitySummary]) -> String {
             db = escape_html(&d.dex_b),
             pa = escape_html(&short_key(&d.pool_a)),
             pb = escape_html(&short_key(&d.pool_b)),
-            borrow = escape_html(&format_token_amount(
-                i128::from(d.borrow_amount),
-                &d.loan_mint
-            )),
-            net = escape_html(&format_token_amount(d.net_profit_raw, &d.loan_mint)),
+            borrow = escape_html(&borrow_str),
+            net = escape_html(&net_str),
             res = escape_html(&reason_line),
         ));
     }
@@ -641,6 +859,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formats_sub_micro_sol_and_small_token_amounts_without_rounding_to_zero() {
+        assert_eq!(
+            format_token_amount_with_decimals(128, WSOL_MINT_STR, Some(9)),
+            "0.000000128 SOL (128 raw)"
+        );
+        assert_eq!(
+            format_token_amount_with_decimals(1, WSOL_MINT_STR, Some(9)),
+            "0.000000001 SOL (1 raw)"
+        );
+        assert_eq!(
+            format_token_amount_with_decimals(1, USDC_MINT_STR, Some(6)),
+            "0.000001 USDC (1 raw)"
+        );
+        assert_eq!(
+            format_token_amount_with_decimals(250_000_000, WSOL_MINT_STR, Some(9)),
+            "0.250000 SOL (250000000 raw)"
+        );
+    }
+
+    #[test]
     fn formats_rejected_opportunity_with_arabic_explanation() {
         let summary = OpportunitySummary {
             route_kind: "2-Leg".into(),
@@ -650,6 +888,16 @@ mod tests {
             pool_b: "PoolB22222222222222222222222222222222222222".into(),
             hops_summary: None,
             loan_mint: WSOL_MINT_STR.into(),
+            other_mint: Some(USDC_MINT_STR.into()),
+            loan_decimals: Some(9),
+            other_decimals: Some(6),
+            pool_a_price: Some(142.5),
+            pool_b_price: Some(142.3),
+            price_unit: Some("USDC/WSOL".into()),
+            spread_bps: Some(-14.05),
+            probe_amount_in: None,
+            probe_swap1_out: None,
+            probe_swap2_out: None,
             borrow_amount: 250_000_000,
             flash_fee: 250,
             swap1_output: 100_000,
@@ -679,6 +927,59 @@ mod tests {
         assert!(msg.contains("0.250000 SOL"));
         assert!(msg.contains("سبب عدم التنفيذ"));
         assert!(msg.contains("الربح الصافي"));
+        assert!(msg.contains("142.5000"));
+        assert!(msg.contains("-14.05 bps"));
+    }
+
+    #[test]
+    fn zero_borrow_rejection_displays_live_prices_instead_of_zeros() {
+        let summary = OpportunitySummary {
+            route_kind: "2-Leg".into(),
+            dex_a: "Meteora DLMM".into(),
+            dex_b: "Raydium CPMM".into(),
+            pool_a: "PoolA11111111111111111111111111111111111111".into(),
+            pool_b: "PoolB22222222222222222222222222222222222222".into(),
+            hops_summary: None,
+            loan_mint: WSOL_MINT_STR.into(),
+            other_mint: Some(USDC_MINT_STR.into()),
+            loan_decimals: Some(9),
+            other_decimals: Some(6),
+            pool_a_price: Some(150.125),
+            pool_b_price: Some(150.25),
+            price_unit: Some("USDC/WSOL".into()),
+            spread_bps: Some(-8.32),
+            probe_amount_in: Some(1_000_000_000),
+            probe_swap1_out: Some(150_125_000),
+            probe_swap2_out: Some(999_168_000),
+            borrow_amount: 0,
+            flash_fee: 0,
+            swap1_output: 0,
+            swap1_fee: 0,
+            swap2_output: 0,
+            swap2_fee: 0,
+            gross_profit_raw: 0,
+            net_profit_raw: 0,
+            min_required_profit_raw: 10_000,
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            expected_p_land_bps: None,
+            measured_cu_limit: None,
+            units_consumed: None,
+            quote_slot: Some(300_000_123),
+            signature: None,
+            bundle_id: None,
+            stage: "MarginalRejected".into(),
+            decision: "marginal_reject".into(),
+            outcome: "MarginalRejected".into(),
+            failure_reason: Some("marginal spread filter rejected".into()),
+        };
+        let msg = format_opportunity_alert(&summary);
+        assert!(msg.contains("150.1250"));
+        assert!(msg.contains("150.2500"));
+        assert!(msg.contains("محاكاة قياس حي"));
+        assert!(msg.contains("غير محدد (لا يوجد حجم مربح)"));
+        assert!(!msg.contains("0.000000 SOL (0 raw)"));
     }
 
     #[test]

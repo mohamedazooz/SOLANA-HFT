@@ -144,3 +144,49 @@ unimodal ولا smooth (حدود البن + الرسوم الديناميكية)
   المحملة في الـ view (working set) — قد تقل عن السيولة الكلية للحوض.
 - Token-2022 transfer fees و pool mode و collect-fee mode تُحسب فقط في
   مسار الاقتباس الفعلي، لا في هذا النموذج.
+
+
+## Production principal selection (bounded exact-quote search)
+
+The continuous/single-bin result is a candidate hint, never an execution quote.
+Production two-leg sizing uses optimize_loan_amount_with_tip and the same
+coherent SnapshotView for a bounded set of integer principals. Candidate
+generation combines depth-aware bounds, the analytical estimate, segment and
+pool-boundary candidates, a geometric/linear coverage ladder, and local
+refinement. Every evaluated principal is passed through the normal exact
+evaluate_loop path; the winner is the highest checked net objective after
+flash-loan, swap/Token-2022 effects, base network costs, and the size-dependent
+Jito profit share.
+
+The search deliberately does not assume the DLMM curve is unimodal: bin
+boundaries, variable fees, and integer rounding can create discontinuities.
+OPTIMIZER_CANDIDATES=0 selects a bounded adaptive evaluation budget (clamped
+by the optimizer); a positive value is an explicit exact-quote budget. Reports
+include evaluated, infeasible, total-candidate, and skipped-by-budget counts.
+A result is only proven best within the generated candidate set when
+candidate_set_fully_evaluated() is true; this is not a proof over every
+integer in a very large raw-unit domain.
+
+Measured-CU priority fees are still re-priced from the selected transaction's
+actual simulation before admission. Because the CU consumption of alternate
+principal candidates is not simulated individually, a different candidate
+could have a different measured CU envelope. The post-simulation fee gate
+therefore remains authoritative; future CU-aware re-optimization must
+simulate alternate candidate instruction sets before claiming a global
+maximum after candidate-specific compute costs.
+
+
+### Multi-hop execution and scanner
+
+The same exact-quote candidate search is used by the multi-hop executor:
+route preselection uses a small, fixed budget per route, while the selected
+route gets the configured full optimizer budget. Both passes use the
+tip-aware dynamic-convergence scorer and the landing-EV score. The multi-hop
+scanner uses the bounded exact route search as well, and reports the selected
+candidate separately from optimal_loan_amount; the latter remains null
+because a finite candidate set does not prove a global maximum over the full
+integer interval.
+
+A positive scanner candidate is eligible for simulation only when all cost
+inputs can be valued. This is a candidate-level simulation gate, not a live
+submission authorization.

@@ -7,6 +7,7 @@ use arb_config::ArbLoopSpec;
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
+use arb_strategy::costs::WSOL_MINT;
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
 use std::collections::{HashMap, HashSet};
@@ -161,9 +162,11 @@ pub fn select_route_universe(
     selected
 }
 
-/// Every Kamino reserve whose mint is represented in the selected pool graph.
-/// Multiple reserves for one mint remain distinct candidates because their
-/// fees and available liquidity can differ on-chain.
+/// Every Kamino reserve whose mint is represented in the selected pool graph,
+/// plus WSOL price anchors required to value lamport-denominated transaction
+/// costs even when WSOL is not a swap mint in the selected graph. Multiple
+/// reserves for a mint remain distinct candidates because their fees and
+/// available liquidity can differ on-chain.
 pub fn select_route_starts(
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
@@ -175,7 +178,10 @@ pub fn select_route_starts(
     let mut seen = HashSet::new();
     let mut selected: Vec<_> = reserves
         .iter()
-        .filter(|reserve| pool_mints.contains(&reserve.mint) && seen.insert(reserve.key))
+        .filter(|reserve| {
+            (pool_mints.contains(&reserve.mint) || reserve.mint == WSOL_MINT)
+                && seen.insert(reserve.key)
+        })
         .cloned()
         .collect();
     selected.sort_by_key(|reserve| (reserve.mint, reserve.key));
@@ -896,5 +902,39 @@ mod tests {
         let starts = select_route_starts(&pools, &reserves);
         assert_eq!(starts.len(), 2);
         assert!(starts.iter().all(|reserve| reserve.mint == mint_x));
+    }
+
+    #[test]
+    fn route_starts_keep_wsol_price_anchors_without_a_wsol_pool() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pools = vec![pool(Pubkey::new_unique(), mint_x, mint_y, "Raydium-CLMM")];
+        let wsol_a = Pubkey::new_unique();
+        let wsol_b = Pubkey::new_unique();
+        let outside = Pubkey::new_unique();
+        let reserves = vec![
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: mint_x,
+            },
+            InventoryReserve {
+                key: wsol_a,
+                mint: WSOL_MINT,
+            },
+            InventoryReserve {
+                key: wsol_b,
+                mint: WSOL_MINT,
+            },
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: outside,
+            },
+        ];
+
+        let starts = select_route_starts(&pools, &reserves);
+        assert_eq!(starts.len(), 3);
+        assert!(starts.iter().any(|reserve| reserve.key == wsol_a));
+        assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
+        assert!(!starts.iter().any(|reserve| reserve.mint == outside));
     }
 }

@@ -18,9 +18,9 @@ use tracing::{debug, info, warn};
 
 use crate::telegram_format::{
     escape_html, explain_rejection_ar, format_dashboard_funnel, format_dashboard_health,
-    format_dashboard_overview, format_opportunity_alert, format_recent_opps_view,
-    format_rejections_view, format_settlement_alert, format_token_amount, short_key,
-    truncate_telegram_message,
+    format_dashboard_overview, format_dashboard_prices, format_opportunity_alert,
+    format_price_value, format_recent_opps_view, format_rejections_view, format_settlement_alert,
+    format_token_amount_with_decimals, short_key, truncate_telegram_message,
 };
 pub use crate::telegram_format::{DashboardSnapshot, OpportunitySummary, SettlementSummary};
 
@@ -315,31 +315,92 @@ impl TelegramReporter {
     }
 
     pub fn format_message(&self) -> String {
+        let best_str = match self.best_net_profit_raw {
+            Some(v) => {
+                if let Some(d) = self.recent_details.first() {
+                    format_token_amount_with_decimals(v, &d.loan_mint, d.loan_decimals)
+                } else {
+                    v.to_string()
+                }
+            }
+            None => "none".to_string(),
+        };
         let mut out = format!(
             "📊 <b>SOLANA-HFT — التقرير الدوري</b>\n\
             ━━━━━━━━━━━━━━━━━━━━\n\
             • تقييمات: <code>{}</code> | إرسال: <code>{}</code> | مرفوض/فاشل: <code>{}</code>\n\
-            • أفضل ربح صافي (raw): <code>{}</code>\n",
+            • أفضل ربح صافي: <code>{}</code>\n",
             self.evaluated_count,
             self.submitted_count,
             self.failed_count,
-            self.best_net_profit_raw
-                .map_or_else(|| "none".to_string(), |v| v.to_string()),
+            escape_html(&best_str),
         );
+        if let Ok(guard) = self.shared.lock() {
+            if !guard.snapshot.live_prices.is_empty() {
+                out.push_str("\n💹 <b>الأسعار الحية للأحواض:</b>\n");
+                for lp in guard.snapshot.live_prices.iter().take(4) {
+                    out.push_str(&format!(
+                        "• <b>{}</b> ({} ⇄ {}): <code>{}</code> / <code>{}</code> {} (<code>{:+.2} bps</code>)\n",
+                        escape_html(&lp.pair_label),
+                        escape_html(&lp.dex_a),
+                        escape_html(&lp.dex_b),
+                        escape_html(&format_price_value(lp.price_a)),
+                        escape_html(&format_price_value(lp.price_b)),
+                        escape_html(&lp.price_unit),
+                        lp.spread_bps,
+                    ));
+                }
+            }
+        }
         if !self.recent_details.is_empty() {
             out.push_str("\n<b>أمثلة من الفرص:</b>\n");
             for (i, d) in self.recent_details.iter().enumerate() {
-                let borrow_fmt = format_token_amount(i128::from(d.borrow_amount), &d.loan_mint);
+                let borrow_fmt = if d.borrow_amount > 0 {
+                    format_token_amount_with_decimals(
+                        i128::from(d.borrow_amount),
+                        &d.loan_mint,
+                        d.loan_decimals,
+                    )
+                } else {
+                    "غير محدد".to_string()
+                };
+                let net_fmt = if d.borrow_amount == 0 && d.net_profit_raw == 0 {
+                    "غير محسوب".to_string()
+                } else {
+                    format_token_amount_with_decimals(
+                        d.net_profit_raw,
+                        &d.loan_mint,
+                        d.loan_decimals,
+                    )
+                };
+                let price_info = match (d.pool_a_price, d.pool_b_price) {
+                    (Some(pa), Some(pb)) => {
+                        let unit = d.price_unit.as_deref().unwrap_or("");
+                        let sp = d
+                            .spread_bps
+                            .map(|s| format!(" ({s:+.2} bps)"))
+                            .unwrap_or_default();
+                        format!(
+                            " | أسعار: <code>{}</code>/<code>{}</code> {}{}",
+                            escape_html(&format_price_value(pa)),
+                            escape_html(&format_price_value(pb)),
+                            escape_html(unit),
+                            escape_html(&sp),
+                        )
+                    }
+                    _ => String::new(),
+                };
                 let outcome_txt = d.failure_reason.as_deref().unwrap_or(&d.outcome);
                 out.push_str(&format!(
-                    "{}. <code>{}</code> ⇄ <code>{}</code> | <code>{}</code>/<code>{}</code> | اقتراض: <code>{}</code> | صافي: <code>{}</code> | {}\n",
+                    "{}. <code>{}</code> ⇄ <code>{}</code> | <code>{}</code>/<code>{}</code>{} | اقتراض: <code>{}</code> | صافي: <code>{}</code> | {}\n",
                     i + 1,
                     escape_html(&d.dex_a),
                     escape_html(&d.dex_b),
                     escape_html(&short_key(&d.pool_a)),
                     escape_html(&short_key(&d.pool_b)),
+                    price_info,
                     escape_html(&borrow_fmt),
-                    d.net_profit_raw,
+                    escape_html(&net_fmt),
                     escape_html(outcome_txt),
                 ));
             }
@@ -422,14 +483,17 @@ fn dashboard_inline_keyboard(kill_engaged: bool) -> Value {
         "inline_keyboard": [
             [
                 { "text": "🔄 تحديث الداش بورد", "callback_data": "dash:overview" },
-                { "text": "📊 قمع الفرص", "callback_data": "dash:funnel" }
+                { "text": "💹 الأسعار الحية", "callback_data": "dash:prices" }
             ],
             [
-                { "text": "💎 آخر الفرص", "callback_data": "dash:opps" },
-                { "text": "🚫 أسباب الرفض", "callback_data": "dash:rejections" }
+                { "text": "📊 قمع الفرص", "callback_data": "dash:funnel" },
+                { "text": "💎 آخر الفرص", "callback_data": "dash:opps" }
             ],
             [
-                { "text": "⚙️ الصحة والحدود", "callback_data": "dash:health" },
+                { "text": "🚫 أسباب الرفض", "callback_data": "dash:rejections" },
+                { "text": "⚙️ الصحة والحدود", "callback_data": "dash:health" }
+            ],
+            [
                 kill_btn
             ]
         ]
@@ -624,6 +688,7 @@ fn register_bot_commands(agent: &ureq::Agent, token: &str) {
     let body = json!({
         "commands": [
             { "command": "dashboard", "description": "لوحة التحكم الحية" },
+            { "command": "prices", "description": "الأسعار الحية للأحواض" },
             { "command": "status", "description": "حالة البوت والأداء" },
             { "command": "funnel", "description": "قمع اكتشاف الفرص" },
             { "command": "opps", "description": "آخر الفرص المسجلة" },
@@ -703,6 +768,7 @@ fn handle_telegram_update(
         let cmd_base = cmd.split('@').next().unwrap_or(cmd);
         let view_key = match cmd_base {
             "/start" | "/dashboard" | "/status" | "/help" => "dash:overview",
+            "/prices" => "dash:prices",
             "/funnel" => "dash:funnel",
             "/opps" => "dash:opps",
             "/rejections" => "dash:rejections",
@@ -766,6 +832,7 @@ fn render_view(
     let guard = shared.lock().ok()?;
     let kill_engaged = guard.snapshot.kill_switch_engaged;
     let text = match view_key {
+        "dash:prices" => format_dashboard_prices(&guard.snapshot),
         "dash:funnel" => format_dashboard_funnel(&guard.snapshot),
         "dash:health" => format_dashboard_health(&guard.snapshot),
         "dash:opps" => {
@@ -798,6 +865,16 @@ mod tests {
             pool_b: "PoolB222".into(),
             hops_summary: None,
             loan_mint: "So11111111111111111111111111111111111111112".into(),
+            other_mint: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into()),
+            loan_decimals: Some(9),
+            other_decimals: Some(6),
+            pool_a_price: Some(140.5),
+            pool_b_price: Some(140.2),
+            price_unit: Some("USDC/WSOL".into()),
+            spread_bps: Some(-21.35),
+            probe_amount_in: None,
+            probe_swap1_out: None,
+            probe_swap2_out: None,
             borrow_amount: 1_000_000,
             flash_fee: 1,
             swap1_output: 500_000,

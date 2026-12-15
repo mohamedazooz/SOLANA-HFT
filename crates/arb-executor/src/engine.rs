@@ -15,13 +15,12 @@ use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
-use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_analytical, MultiHopAnalyticalRequest, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -43,6 +42,13 @@ use std::time::Instant;
 /// fixpoint; a non-converging set means the working set cannot be made coherent
 /// and the loop must not be quoted on partial state.
 const MAX_DISCOVERY_ROUNDS: usize = 8;
+
+/// Exact-quote budget for ranking every ready multi-hop route before selecting
+/// one for the full execution sizing pass.
+const MULTI_HOP_PRESELECT_CANDIDATES: usize = 12;
+/// Dynamic-tip convergence is deterministic and normally settles in 1-2
+/// passes; bound pathological integer-rounding oscillations.
+const MAX_DYNAMIC_TIP_SIZING_PASSES: usize = 4;
 
 /// Route selection must explore more than the minimum loan size, but stay
 /// cheaper than the full execution sizing pass across all ready routes.
@@ -690,11 +696,19 @@ impl Engine {
     pub(crate) fn resolve_oracle_quote(
         &self,
         loan_mint: &solana_pubkey::Pubkey,
+        loan_reserve: &solana_pubkey::Pubkey,
         slot: u64,
         now_ms: u64,
+        cluster_unix_timestamp: i64,
     ) -> ArbResult<ResolvedOracleQuote> {
         let oracle_quote = if let Some(oracle) = &self.price_oracle {
-            let quote = oracle.quote_lamports_to_loan(loan_mint, slot, now_ms)?;
+            let quote = oracle.quote_lamports_to_loan(
+                loan_mint,
+                loan_reserve,
+                slot,
+                now_ms,
+                cluster_unix_timestamp,
+            )?;
             validate_oracle_quote(
                 &quote,
                 now_ms,
@@ -707,7 +721,13 @@ impl Engine {
         } else if self.strategy.loan_mint_raw_per_lamport.is_some() {
             let static_oracle =
                 StaticConfigOracle::new(self.strategy.loan_mint_raw_per_lamport, slot, now_ms);
-            let quote = static_oracle.quote_lamports_to_loan(loan_mint, slot, now_ms)?;
+            let quote = static_oracle.quote_lamports_to_loan(
+                loan_mint,
+                loan_reserve,
+                slot,
+                now_ms,
+                cluster_unix_timestamp,
+            )?;
             validate_oracle_quote(
                 &quote,
                 now_ms,
@@ -859,11 +879,11 @@ impl Engine {
         )))
     }
 
-    /// Pick the best multi-hop route using one analytical principal solve per
-    /// route and one authoritative selected-size quote. No principal grid,
-    /// repeated amount probing, or size-refinement pass is used here. The
-    /// selected route is solved again at execution time under its final CU
-    /// envelope and passes independent risk and simulation gates.
+    /// Rank ready multi-hop routes using a bounded exact-quote principal
+    /// search per route, including candidate-specific dynamic tips and the
+    /// landing-EV score. The preselection budget is deliberately smaller than
+    /// the full execution budget. The winning route is re-sized from the same
+    /// coherent snapshot before transaction simulation and final risk gates.
     pub fn select_best_multi_hop_route(
         &self,
         routes: &[MultiHopRoute],
@@ -913,7 +933,13 @@ impl Engine {
             // source as the execution path; missing valuation fails closed.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
-                .resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)
+                .resolve_oracle_quote(
+                    &route.loan_mint,
+                    &route.flash_reserve,
+                    clock.slot.0,
+                    now_ms,
+                    view.clock.unix_timestamp,
+                )
                 .ok()
                 .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
@@ -957,21 +983,6 @@ impl Engine {
             };
             let tip_cap = self.risk.max_tip_lamports;
             let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-            let tip_policy = if tip_profit_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
-                None
-            } else {
-                if tip_profit_bps >= 10_000 {
-                    return Err(ArbError::Optimizer(
-                        "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
-                    ));
-                }
-                Some(ProfitSharePolicy {
-                    profit_bps: tip_profit_bps,
-                    raw_per_lamport,
-                    min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
-                    max_tip_lamports: tip_cap,
-                })
-            };
             let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
                 let mut tip = dynamic_tip_lamports(
                     gross_profit_raw,
@@ -989,17 +1000,30 @@ impl Engine {
                 Ok(tip)
             };
 
-            let convergence = match converge_multi_hop_tip_analytical(
-                MultiHopAnalyticalRequest {
-                    route,
-                    flash_source: self.flash.as_ref(),
-                    dex: self.dex.as_ref(),
-                    view: &view,
-                    bounds,
-                    costs: &mut costs,
-                    tip_policy,
-                },
+            let convergence = match converge_multi_hop_tip_with_sizing_scored(
+                route,
+                self.flash.as_ref(),
+                self.dex.as_ref(),
+                &view,
+                bounds,
+                MULTI_HOP_PRESELECT_CANDIDATES,
+                &mut costs,
                 compute_tip,
+                MAX_DYNAMIC_TIP_SIZING_PASSES,
+                |candidate, modeled_tip_lamports| {
+                    landing_ev_score_parts(
+                        candidate.gross_profit_raw,
+                        candidate.net_profit_raw,
+                        &route.loan_mint,
+                        priority_fee_lamports,
+                        tip_profit_bps,
+                        Some(raw_per_lamport),
+                        tip_cap,
+                        self.strategy.landing_prior_bps,
+                        self.landing_tracker.as_deref(),
+                        modeled_tip_lamports,
+                    )
+                },
             ) {
                 Ok(convergence) => convergence,
                 Err(_) => {
@@ -1066,7 +1090,7 @@ impl Engine {
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
-    /// analytical sizing -> one selected-size quote -> dynamic tip repricing -> per-hop min-out floors ->
+    /// bounded exact-quote sizing -> dynamic tip repricing -> per-hop min-out floors ->
     /// exposure and multi-hop risk admission -> composition -> V1 sealing ->
     /// execution through the 2-pool shim. Returns `Ok(None)` when no
     /// profitable size exists.
@@ -1092,7 +1116,13 @@ impl Engine {
 
         let view = self.build_route_view(route, clock)?;
         let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-        let resolved = self.resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)?;
+        let resolved = self.resolve_oracle_quote(
+            &route.loan_mint,
+            &route.flash_reserve,
+            clock.slot.0,
+            now_ms,
+            view.clock.unix_timestamp,
+        )?;
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
@@ -1140,27 +1170,6 @@ impl Engine {
         };
         let tip_cap = self.risk.max_tip_lamports;
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let tip_policy = if tip_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
-            None
-        } else {
-            if tip_bps >= 10_000 {
-                return Err(ArbError::Optimizer(
-                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
-                ));
-            }
-            let tip_raw_per_lamport = raw_per_lamport.ok_or_else(|| {
-                ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
-                    "dynamic Jito profit-share requires a known loan-mint-per-lamport valuation"
-                        .into(),
-                ))
-            })?;
-            Some(ProfitSharePolicy {
-                profit_bps: tip_bps,
-                raw_per_lamport: tip_raw_per_lamport,
-                min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
-                max_tip_lamports: tip_cap,
-            })
-        };
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
             let mut tip = dynamic_tip_lamports(
                 gross_profit_raw,
@@ -1177,17 +1186,30 @@ impl Engine {
             }
             Ok(tip)
         };
-        let convergence = converge_multi_hop_tip_analytical(
-            arb_strategy::graph::MultiHopAnalyticalRequest {
-                route,
-                flash_source: self.flash.as_ref(),
-                dex: self.dex.as_ref(),
-                view: &view,
-                bounds,
-                costs: &mut costs,
-                tip_policy,
-            },
+        let convergence = converge_multi_hop_tip_with_sizing_scored(
+            route,
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            bounds,
+            self.strategy.optimizer_candidates,
+            &mut costs,
             compute_tip,
+            MAX_DYNAMIC_TIP_SIZING_PASSES,
+            |candidate, modeled_tip_lamports| {
+                landing_ev_score_parts(
+                    candidate.gross_profit_raw,
+                    candidate.net_profit_raw,
+                    &route.loan_mint,
+                    priority_fee_lamports,
+                    tip_bps,
+                    raw_per_lamport,
+                    tip_cap,
+                    self.strategy.landing_prior_bps,
+                    self.landing_tracker.as_deref(),
+                    modeled_tip_lamports,
+                )
+            },
         )?;
         let mut plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;
@@ -1883,8 +1905,10 @@ mod tests {
             fn quote_lamports_to_loan(
                 &self,
                 _loan_mint: &solana_pubkey::Pubkey,
+                _loan_reserve: &solana_pubkey::Pubkey,
                 slot: u64,
                 _now_ms: u64,
+                _cluster_unix_timestamp: i64,
             ) -> ArbResult<OracleQuote> {
                 Ok(OracleQuote {
                     price_num: 1,

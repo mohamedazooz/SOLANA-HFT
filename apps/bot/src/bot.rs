@@ -88,6 +88,7 @@ pub(crate) struct Bot {
     pub(crate) jito_tip_accounts: Vec<String>,
     pub(crate) jito_tip_allowlist: HashSet<String>,
     pub(crate) telegram: std::sync::Mutex<crate::telegram::TelegramReporter>,
+    pub(crate) live_prices: std::sync::Mutex<Vec<crate::telegram_format::LiveLoopPrice>>,
     pub(crate) jito_tip_refresh_secs: u64,
     pub(crate) last_jito_tip_refresh: Instant,
     pub(crate) last_pending_poll_ms: u64,
@@ -174,6 +175,11 @@ impl Bot {
             .iter()
             .map(|r| i128::from(r.realized_pnl_lamports))
             .sum();
+        let live_prices = self
+            .live_prices
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         crate::telegram::DashboardSnapshot {
             app_mode: self.app_mode.clone(),
             cluster: self.cluster.clone(),
@@ -210,6 +216,7 @@ impl Bot {
             max_trades_per_minute: self.risk.max_trades_per_minute,
             max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
             max_tip_lamports: self.risk.max_tip_lamports,
+            live_prices,
         }
     }
 }

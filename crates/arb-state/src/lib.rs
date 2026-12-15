@@ -143,11 +143,17 @@ impl AccountStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.live_feed_active.store(false, Ordering::SeqCst);
-        if guard.is_none() {
+        let newly_uncertain = guard.is_none();
+        if newly_uncertain {
             *guard = Some(reason.clone());
         }
         self.uncertain.store(true, Ordering::SeqCst);
-        warn!(reason = %reason, "state marked uncertain");
+        // Emit one warning per uncertain epoch. During a prolonged WebSocket
+        // outage many queued batches can arrive while unhealthy; repeating the
+        // same warning for every batch creates avoidable disk and CPU pressure.
+        if newly_uncertain {
+            warn!(reason = %reason, "state marked uncertain");
+        }
     }
 
     /// Enter recovery without making the existing snapshots quoteable.
@@ -711,5 +717,17 @@ mod tests {
         assert_eq!(store.head_slot(), 100);
         store.observe_slot(105);
         assert_eq!(store.head_slot(), 105);
+    }
+
+    #[test]
+    fn repeated_external_faults_preserve_the_first_uncertainty_reason() {
+        let store = AccountStore::new();
+        store.mark_uncertain_external("first WebSocket disconnect");
+        store.mark_uncertain_external("repeated unhealthy batch");
+        assert!(store.is_uncertain());
+        assert_eq!(
+            store.uncertainty_reason().as_deref(),
+            Some("first WebSocket disconnect")
+        );
     }
 }

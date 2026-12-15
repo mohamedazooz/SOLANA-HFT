@@ -44,7 +44,7 @@ be Meteora DLMM while pool B is Raydium CPMM, in either direction.
 - DLMM quoting uses pinned `commons::quote::quote_exact_in` with the snapshot's
   current Clock, active pair, BinArrays, bitmap extension and mint accounts.
   This covers base/variable fees, bin traversal, limit-order liquidity and
-  supported Token-2022 transfer fees. Transfer hooks remain a hard rejection
+  supported Token-2022 transfer fees. Active transfer hooks remain a hard rejection; a fully revoked hook is inert
   until their account metas are implemented end-to-end.
 - Raydium CPMM decodes current pool and AMM config and applies the complete fee
   model: trade fee, protocol/fund shares, optional creator fee, and the pool's
