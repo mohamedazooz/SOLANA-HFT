@@ -27,10 +27,20 @@ enum PdaKey {
         bin_step: u16,
         base_factor: u16,
     },
-    Oracle { lb_pair: Pubkey },
-    Reserve { lb_pair: Pubkey, mint: Pubkey },
-    BinArray { lb_pair: Pubkey, index: i64 },
-    BitmapExtension { lb_pair: Pubkey },
+    Oracle {
+        lb_pair: Pubkey,
+    },
+    Reserve {
+        lb_pair: Pubkey,
+        mint: Pubkey,
+    },
+    BinArray {
+        lb_pair: Pubkey,
+        index: i64,
+    },
+    BitmapExtension {
+        lb_pair: Pubkey,
+    },
     EventAuthority,
 }
 
@@ -159,10 +169,7 @@ impl PdaDeriver {
     }
 
     pub fn oracle(&self, lb_pair: Pubkey) -> DerivedPda {
-        self.get_or_derive(
-            PdaKey::Oracle { lb_pair },
-            &[ORACLE, lb_pair.as_ref()],
-        )
+        self.get_or_derive(PdaKey::Oracle { lb_pair }, &[ORACLE, lb_pair.as_ref()])
     }
 
     pub fn reserve(&self, lb_pair: Pubkey, mint: Pubkey) -> DerivedPda {
