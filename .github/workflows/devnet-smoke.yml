@@ -38,6 +38,13 @@ jobs:
     name: Devnet RPC + WebSocket + Raydium SDK parity
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: never
+      CARGO_TERM_PROGRESS_WHEN: never
+      npm_config_engine_strict: "true"
+      npm_config_audit: "false"
+      npm_config_fund: "false"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@stable
@@ -106,9 +113,8 @@ jobs:
           SCAN_SIMULATE: "0"
         run: cargo run --locked -p bot --bin scan_multi
 
-      - name: Probe full Devnet inventory and live quote pipeline (diagnostic)
+      - name: Probe full Devnet inventory and live quote pipeline
         if: github.event_name == 'pull_request'
-        continue-on-error: true
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
