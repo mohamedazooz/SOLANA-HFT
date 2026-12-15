@@ -470,8 +470,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
-    let initial_exact_quote_elapsed_us =
+    let initial_candidate_materialization_elapsed_us =
         u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let initial_exact_quote_duration_total_us = initial_exact_quote_duration_samples_us
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
 
     // Persist the useful economic signal even when the subsequent WS connection
     // fails. Do not print raw RPC/provider error strings: endpoints can contain
@@ -1535,7 +1539,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     );
     put!("discovered_pool_count", discovered_pool_count);
-    put!("discovered_pool_counts_by_dex", discovered_pool_counts);
+    put!("discovered_pool_counts_by_dex", discovered_pool_counts.clone());
     put!(
         "supported_pool_count",
         pools.iter().filter(|pool| pool.dex != "Unknown").count()
@@ -1585,7 +1589,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("exact_routes_pending_queue", dirty_routes.len());
     put!("inventory_discovery_elapsed_us", inventory_discovery_elapsed_us);
     put!("route_build_elapsed_us", route_build_elapsed_us);
-    put!("initial_exact_quote_elapsed_us", initial_exact_quote_elapsed_us);
+    put!(
+        "initial_candidate_materialization_elapsed_us",
+        initial_candidate_materialization_elapsed_us
+    );
+    put!(
+        "initial_exact_quote_duration_total_us",
+        initial_exact_quote_duration_total_us
+    );
     put!("initial_exact_quote_duration_sample_count", initial_exact_quote_duration_samples_us.len());
     put!(
         "initial_exact_quote_duration_p50_us",
@@ -1625,7 +1636,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!("kamino_loanable_mints", best_reserve.len());
     put!("candidate_route_count", candidates.len());
-    put!("final_unique_route_status_counts", final_route_status_counts);
+    put!(
+        "final_unique_route_status_counts",
+        final_route_status_counts.clone()
+    );
     put!("final_unique_route_rejection_reason_counts", final_rejection_reason_counts);
     put!("positive_route_measurements", positive_route_measurements);
     put!("ws_subscribed_account_count", ws_account_keys.len());
@@ -1779,20 +1793,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "cluster": cluster,
             "discovered_pools": discovered_pool_count,
             "monitored_pools": pools.len(),
-            "pools_by_dex": discovered_pool_counts,
+            "pools_by_dex": discovered_pool_counts.clone(),
             "active_kamino_loan_mints": best_reserve.len(),
             "candidate_routes": candidates.len(),
             "exact_evaluated_unique_routes": evaluated_exact_route_count,
             "unquoted_routes": unquoted_candidate_route_count,
             "exact_budget_exhausted_routes": exact_budget_exhausted_route_count,
-            "final_route_status_counts": final_route_status_counts,
+            "final_route_status_counts": final_route_status_counts.clone(),
             "positive_routes": positive_candidate_count,
             "fully_costed_positive_routes_requiring_simulation": fully_costed_candidate_count,
             "positive_estimates_with_incomplete_costs": positive_estimate_count,
             "simulation_enabled": scan_simulate_enabled(),
             "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
             "route_build_elapsed_us": route_build_elapsed_us,
-            "initial_exact_quote_elapsed_us": initial_exact_quote_elapsed_us,
+            "initial_candidate_materialization_elapsed_us": initial_candidate_materialization_elapsed_us,
+            "initial_exact_quote_duration_total_us": initial_exact_quote_duration_total_us,
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
             "scanner_elapsed_us": scanner_elapsed_us,
             "route_reevaluations": ws_route_reevaluations,
