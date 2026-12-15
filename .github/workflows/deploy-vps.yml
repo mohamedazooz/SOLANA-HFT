@@ -37,7 +37,7 @@ jobs:
       - name: Build Release Bot Binary
         run: cargo build --release --locked -p bot --bin bot
       - name: Upload Release Binary Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0, Node 24
         with:
           name: solana-hft-bot-linux-x86_64
           path: target/release/bot
@@ -53,7 +53,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download Release Binary Artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0, Node 24
         with:
           name: solana-hft-bot-linux-x86_64
           path: dist
