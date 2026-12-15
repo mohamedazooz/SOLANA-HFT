@@ -976,7 +976,8 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let priority_fee_lamports = self.resolve_priority_fee_lamports(&unique_pools)?;
+        let (priority_fee_lamports, priority_fee_samples) =
+            self.resolve_priority_fee_quote(&unique_pools, self.risk.compute_unit_limit)?;
         let mut costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -1034,13 +1035,13 @@ impl Engine {
                 )
             },
         )?;
-        let plan = convergence.plan;
+        let mut plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;
         let optimization_elapsed_ns =
             u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let limits = TxExecutionLimits::from(&self.risk);
-        let min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+        let mut min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
         for pool in &unique_pools {
             if let Some(exposure) = &self.pool_exposure {
@@ -1078,7 +1079,7 @@ impl Engine {
         };
 
         let compose_sim_started = std::time::Instant::now();
-        let composed = compose_multi_hop_flash_arb(
+        let mut composed = compose_multi_hop_flash_arb(
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
@@ -1108,7 +1109,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (sealed, execution_risk, measured_simulation) = self.seal_for_execution(
+        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -1116,6 +1117,69 @@ impl Engine {
             &constraints,
             self.effective_max_staleness_slots(),
         )?;
+
+        if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
+            && measured_simulation.is_some()
+        {
+            let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
+                &priority_fee_samples,
+                budget.compute_unit_limit,
+            )?;
+
+            if measured_priority_fee != priority_fee_lamports {
+                priority_fee_lamports = measured_priority_fee;
+                let measured_costs = ExternalCosts {
+                    network_fee_lamports: self.lamports_per_signature,
+                    priority_fee_lamports,
+                    tip_lamports,
+                    raw_per_lamport,
+                };
+                plan.reprice_external_costs(&measured_costs)?;
+
+                if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                    return Ok(None);
+                }
+
+                RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+                    &plan,
+                    &view,
+                    clock.slot.0,
+                )?;
+                min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+                budget.priority_fee_lamports = priority_fee_lamports;
+                composed = compose_multi_hop_flash_arb(
+                    self.flash.as_ref(),
+                    self.dex.as_ref(),
+                    &view,
+                    &plan,
+                    accounts,
+                    &constraints,
+                    priority_fee_lamports,
+                    tip,
+                    &min_amounts_out,
+                    ComposeOptions {
+                        lamports_per_signature: self.lamports_per_signature,
+                        max_lamports_per_signature: self.max_lamports_per_signature,
+                        dont_front_account: self.dont_front_account,
+                    },
+                )?;
+                sealed = seal_message_v1(
+                    &accounts.user,
+                    &composed.instructions,
+                    &budget,
+                    blockhash.hash,
+                    &constraints,
+                )?;
+                let final_simulation = self.executor.simulator.simulate(&sealed)?;
+                if final_simulation.units_consumed > u64::from(budget.compute_unit_limit) {
+                    return Err(ArbError::Simulation(SimulationError::ComputeUnits {
+                        units: final_simulation.units_consumed,
+                        max: u64::from(budget.compute_unit_limit),
+                    }));
+                }
+                measured_simulation = Some(final_simulation);
+            }
+        }
 
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
