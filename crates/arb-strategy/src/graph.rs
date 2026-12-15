@@ -2794,6 +2794,82 @@ mod tests {
     }
 
     #[test]
+    fn multi_hop_sizing_finds_profit_above_unprofitable_minimum() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let pool_ab = Pubkey::new_unique();
+        let pool_bc = Pubkey::new_unique();
+        let pool_ca = Pubkey::new_unique();
+
+        let dex = GraphMockDex {
+            program,
+            pools: HashMap::from([
+                (pool_ab, (mint_a, mint_b, 11_000, 9_000)),
+                (pool_bc, (mint_b, mint_c, 11_000, 9_000)),
+                (pool_ca, (mint_c, mint_a, 9_000, 11_000)),
+            ]),
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[pool_ab, pool_bc, pool_ca], program);
+        let hop = |pool, input_mint, output_mint| RouteHop {
+            pool,
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint,
+                output_mint,
+            },
+        };
+        let route = MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: mint_a,
+            hops: vec![
+                hop(pool_ab, mint_a, mint_b),
+                hop(pool_bc, mint_b, mint_c),
+                hop(pool_ca, mint_c, mint_a),
+            ],
+        };
+        let costs = ExternalCosts {
+            network_fee_lamports: 100,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+
+        let minimum_plan =
+            evaluate_multi_hop_route(&route, &flash, &dex, &view, 100, &costs).unwrap();
+        assert!(
+            minimum_plan.net_profit_raw < 0,
+            "the minimum-size probe must be unprofitable, got {}",
+            minimum_plan.net_profit_raw
+        );
+
+        let sized = optimize_multi_hop_loan_amount(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 10_000,
+            },
+            16,
+            &costs,
+        )
+        .unwrap();
+
+        assert!(sized.plan.loan_amount > 100);
+        assert!(sized.plan.net_profit_raw > 0);
+        assert!(sized.evaluated >= 2);
+    }
+
+    #[test]
     fn multi_hop_rejects_repeated_pool() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
