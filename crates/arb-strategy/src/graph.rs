@@ -1449,6 +1449,50 @@ pub struct RouteRankingScore {
 }
 
 impl MultiHopArbPlan {
+    /// Reprice transaction-level lamport costs without changing the exact
+    /// protocol quotes, flash-loan terms, or route provenance. External fee
+    /// entries are rebuilt so repeated repricing never double-counts them.
+    pub fn reprice_external_costs(&mut self, costs: &ExternalCosts) -> ArbResult<()> {
+        let cost_lamports = costs.total_lamports()?;
+        let cost_in_loan_units = convert_costs_conservative(
+            cost_lamports,
+            &self.route.loan_mint,
+            costs.raw_per_lamport,
+        )?;
+        let cost_in_loan_i128 =
+            i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
+        let net_profit_raw = self
+            .gross_profit_raw
+            .checked_sub(cost_in_loan_i128)
+            .ok_or(MathError::SubUnderflow)?;
+
+        self.fee_ledger.retain_non_lamport_denominated();
+        if costs.network_fee_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::NetworkFeeLamports,
+                costs.network_fee_lamports,
+                Pubkey::default(),
+            );
+        }
+        if costs.priority_fee_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::PriorityFeeLamports,
+                costs.priority_fee_lamports,
+                Pubkey::default(),
+            );
+        }
+        if costs.tip_lamports > 0 {
+            self.fee_ledger.add(
+                FeeComponent::JitoTipLamports,
+                costs.tip_lamports,
+                Pubkey::default(),
+            );
+        }
+        self.cost_lamports = cost_lamports;
+        self.net_profit_raw = net_profit_raw;
+        Ok(())
+    }
+
     /// 2-pool projection of this multi-hop plan for the V1-only executor
     /// surface (`Executor::execute` admission, observability, pending
     /// tracking). `pool_a`/`leg_a` are the first hop and `pool_b`/`leg_b` the
@@ -2206,6 +2250,31 @@ mod tests {
             report.plan.gross_profit_raw
                 - i128::from(costs.network_fee_lamports)
                 - i128::from(report.tip_lamports)
+        );
+
+        let mut repriced = report.plan.clone();
+        let repriced_costs = ExternalCosts {
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 254_520,
+            tip_lamports: report.tip_lamports,
+            raw_per_lamport: Some((1, 1)),
+        };
+        repriced.reprice_external_costs(&repriced_costs).unwrap();
+        assert_eq!(
+            repriced.net_profit_raw,
+            repriced.gross_profit_raw
+                - i128::from(
+                    repriced_costs.network_fee_lamports
+                        + repriced_costs.priority_fee_lamports
+                        + repriced_costs.tip_lamports
+                )
+        );
+        let repriced_fee_entry_count = repriced.fee_ledger.entries().len();
+        repriced.reprice_external_costs(&repriced_costs).unwrap();
+        assert_eq!(
+            repriced.fee_ledger.entries().len(),
+            repriced_fee_entry_count,
+            "repeated repricing must not duplicate external fee ledger entries"
         );
 
         // The plan was sized under tip-inclusive costs: its net profit must be
