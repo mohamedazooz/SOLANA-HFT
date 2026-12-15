@@ -41,6 +41,53 @@ const NOTE: &str = "use tokio_tungstenite::connect";
         source = "use crate::{state::Snapshot, arb_provider::RpcFetcher};"
         self.assertIn("arb_provider", imported_crate_roots(source))
 
+    def test_nested_block_comments_do_not_expose_imports(self):
+        source = """
+/*
+    outer comment
+    /*
+        use reqwest::Client;
+    */
+    still commented
+*/
+use solana_client::rpc_client::RpcClient;
+"""
+        self.assertEqual(imported_crate_roots(source), {"solana_client"})
+
+    def test_comment_markers_inside_regular_and_raw_strings_are_not_comments(self):
+        source = r'''
+const REGULAR: &str = "/* use reqwest::Client; */";
+const RAW: &str = r###"
+    // use solana_client::RpcClient;
+    /* use reqwest::Client; */
+"###;
+use arb_provider::RpcFetcher;
+'''
+        self.assertEqual(imported_crate_roots(source), {"arb_provider"})
+
+    def test_test_only_inline_module_is_not_scanned_as_production(self):
+        source = """
+#[cfg(test)]
+mod tests {
+    use reqwest::Client;
+    fn nested() {
+        let _ = "}";
+    }
+}
+use arb_provider::RpcFetcher;
+"""
+        self.assertEqual(imported_crate_roots(source), {"arb_provider"})
+
+    def test_production_import_after_test_module_is_still_detected(self):
+        source = """
+#[cfg(test)]
+mod tests {
+    use reqwest::Client;
+}
+pub use solana_client::rpc_client::RpcClient;
+"""
+        self.assertEqual(imported_crate_roots(source), {"solana_client"})
+
 
 if __name__ == "__main__":
     unittest.main()

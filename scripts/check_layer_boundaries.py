@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Enforce dependency and source-import boundaries between SOLANA-HFT layers."""
+"""Enforce Cargo runtime and production-source dependency boundaries in SOLANA-HFT.
+
+The source pass is intentionally a narrow Rust lexer for import statements:
+it masks nested comments and string/char literals, then excludes cfg(test)
+inline modules. Cargo metadata remains authoritative for runtime dependency
+edges, while source imports catch accidental forbidden crate usage.
+"""
 from __future__ import annotations
 
 import argparse
@@ -38,8 +44,7 @@ RULES: dict[str, set[str]] = {
     "arb-tx": NETWORK_DEPENDENCIES,
     # ureq is intentionally allowed here: arb-executor owns Jito Block Engine
     # HTTP dispatch. Account ingestion and RPC transports remain outside it.
-    "arb-executor": NETWORK_DEPENDENCIES
-    - {"ureq"},
+    "arb-executor": NETWORK_DEPENDENCIES - {"ureq"},
 }
 SOURCE_IMPORT_RULES: dict[str, set[str]] = {
     **{
@@ -86,24 +91,168 @@ SOURCE_IMPORT_RULES: dict[str, set[str]] = {
         "tokio_tungstenite",
         "yellowstone_grpc_proto",
         "arb_provider",
-        # AccountUpdate is referenced only by #[cfg(test)] engine fixtures;
-        # runtime dependency enforcement above still rejects it in Cargo.
     },
 }
-
 
 ALL_SOURCE_CRATE_ROOTS = set().union(*SOURCE_IMPORT_RULES.values())
 
 
+def _blank(chars: list[str], start: int, end: int) -> None:
+    """Replace a source span with spaces while preserving line boundaries."""
+    for index in range(start, min(end, len(chars))):
+        if chars[index] not in "\r\n":
+            chars[index] = " "
+
+
+def _raw_string_end(source: str, start: int) -> int | None:
+    """Return the end of an r/br/cr raw string starting at start, if present."""
+    if source.startswith(("br", "cr"), start):
+        prefix_len = 2
+    elif source.startswith("r", start):
+        prefix_len = 1
+    else:
+        return None
+
+    cursor = start + prefix_len
+    while cursor < len(source) and source[cursor] == "#":
+        cursor += 1
+    if cursor >= len(source) or source[cursor] != '"':
+        return None
+
+    hashes = source[start + prefix_len:cursor]
+    closing = '"' + hashes
+    end = source.find(closing, cursor + 1)
+    return len(source) if end < 0 else end + len(closing)
+
+
+def _quoted_end(source: str, start: int, quote: str) -> int:
+    """Return the end of a regular escaped string literal."""
+    cursor = start + 1
+    while cursor < len(source):
+        char = source[cursor]
+        if char == "\\":
+            cursor += 2
+            continue
+        if char == quote:
+            return cursor + 1
+        if char in "\r\n" and quote == "'":
+            break
+        cursor += 1
+    return min(cursor, len(source))
+
+
+def _char_literal_end(source: str, start: int) -> int | None:
+    """Recognize short char literals without mistaking Rust lifetimes for chars."""
+    cursor = start + 1
+    limit = min(len(source), start + 24)
+    while cursor < limit and source[cursor] not in "\r\n":
+        if source[cursor] == "\\":
+            cursor += 2
+            continue
+        if source[cursor] == "'":
+            return cursor + 1
+        cursor += 1
+    return None
+
+
+def mask_comments_and_literals(source: str) -> str:
+    """Mask Rust nested comments, raw strings, strings, and char literals."""
+    chars = list(source)
+    cursor = 0
+    length = len(source)
+
+    while cursor < length:
+        if source.startswith("//", cursor):
+            end = source.find("\n", cursor)
+            end = length if end < 0 else end
+            _blank(chars, cursor, end)
+            cursor = end
+            continue
+
+        if source.startswith("/*", cursor):
+            start = cursor
+            depth = 1
+            cursor += 2
+            while cursor < length and depth:
+                if source.startswith("/*", cursor):
+                    depth += 1
+                    cursor += 2
+                elif source.startswith("*/", cursor):
+                    depth -= 1
+                    cursor += 2
+                else:
+                    cursor += 1
+            _blank(chars, start, cursor)
+            continue
+
+        raw_end = _raw_string_end(source, cursor)
+        if raw_end is not None:
+            _blank(chars, cursor, raw_end)
+            cursor = raw_end
+            continue
+
+        if source[cursor] == '"':
+            end = _quoted_end(source, cursor, '"')
+            _blank(chars, cursor, end)
+            cursor = end
+            continue
+
+        if source[cursor] == "'":
+            end = _char_literal_end(source, cursor)
+            if end is not None:
+                _blank(chars, cursor, end)
+                cursor = end
+                continue
+
+        cursor += 1
+
+    return "".join(chars)
+
+
+_CFG_TEST_MODULE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]"
+    r"\s*(?:#\s*\[[^\]]*\]\s*)*"
+    r"(?:(?:pub)(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*\{"
+)
+
+
+def mask_cfg_test_modules(source: str) -> str:
+    """Exclude inline #[cfg(test)] modules from the production import scan."""
+    chars = list(source)
+    cursor = 0
+
+    while True:
+        match = _CFG_TEST_MODULE.search(source, cursor)
+        if match is None:
+            break
+        opening = source.find("{", match.start(), match.end())
+        depth = 0
+        end = None
+        for index in range(opening, len(source)):
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = index + 1
+                    break
+        if end is None:
+            cursor = match.end()
+            continue
+        _blank(chars, match.start(), end)
+        cursor = end
+
+    return "".join(chars)
+
+
 def imported_crate_roots(source: str) -> set[str]:
-    """Return only known external crate roots used in Rust imports."""
-    without_block_comments = re.sub(r"/\*.*?\*/", " ", source, flags=re.DOTALL)
-    without_line_comments = re.sub(r"(?m)^\s*//.*$", " ", without_block_comments)
+    """Return known external crate roots used in Rust imports, excluding test modules."""
+    production_source = mask_cfg_test_modules(mask_comments_and_literals(source))
     roots: set[str] = set()
     use_pattern = re.compile(
         r"(?ms)^\s*(?:(?:pub)(?:\([^)]*\))?\s+)?use\s+(.*?);"
     )
-    for match in use_pattern.finditer(without_line_comments):
+    for match in use_pattern.finditer(production_source):
         tree = match.group(1)
         roots.update(
             crate_name
@@ -113,12 +262,13 @@ def imported_crate_roots(source: str) -> set[str]:
                 tree,
             )
         )
+
     extern_pattern = re.compile(
         r"(?m)^\s*extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)"
     )
     roots.update(
         crate_name
-        for crate_name in extern_pattern.findall(without_line_comments)
+        for crate_name in extern_pattern.findall(production_source)
         if crate_name in ALL_SOURCE_CRATE_ROOTS
     )
     return roots
@@ -139,7 +289,7 @@ def check_metadata(metadata: dict[str, Any]) -> list[str]:
             continue
         for dependency in package.get("dependencies", []):
             # kind=None is a normal runtime dependency. Dev/build edges are
-            # deliberately excluded so fixtures can compare against venue SDKs.
+            # deliberately excluded; production source scanning excludes cfg(test).
             if dependency.get("kind") is None and dependency.get("name") in forbidden:
                 alias = dependency.get("rename") or dependency["name"]
                 errors.append(
