@@ -1552,6 +1552,85 @@ pub fn rank_multi_hop_plans(plans: &mut [MultiHopArbPlan]) {
     });
 }
 
+/// Collect liquidity transition inputs only along the fixed route being
+/// sized. This avoids exploring permutations of the route's pools and keeps
+/// preselection bounded by hop count rather than the full graph search budget.
+fn collect_fixed_route_depth_candidate_groups(
+    route: &MultiHopRoute,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+) -> Vec<Vec<u64>> {
+    const MAX_BOUNDARIES_PER_HOP: usize = 8;
+
+    let mut groups = Vec::with_capacity(route.hops.len());
+    let mut prefix = Vec::with_capacity(route.hops.len());
+
+    for hop in &route.hops {
+        let depth = dex.depth_profile(&hop.pool, view, hop.direction.swap_for_y);
+        let mut raw_targets = Vec::new();
+
+        if let Some(depth) = depth {
+            if depth.first_step_depth > 0 {
+                raw_targets.push(u128::from(depth.first_step_depth));
+            }
+            // For constant-product pools this is a reserve reference scale,
+            // not a hard input cap. It remains only an advisory sample point.
+            if depth.absorbable_input > 0 {
+                raw_targets.push(depth.absorbable_input);
+            }
+        }
+        if let Some(boundaries) = dex.depth_boundaries(&hop.pool, view, hop.direction.swap_for_y) {
+            raw_targets.extend(
+                boundaries
+                    .into_iter()
+                    .map(|boundary| boundary.cumulative_input),
+            );
+        }
+
+        let targets = raw_targets
+            .into_iter()
+            .filter_map(|target| u64::try_from(target).ok())
+            .collect::<Vec<_>>();
+        let sampled = sample_evenly(&targets, MAX_BOUNDARIES_PER_HOP);
+
+        // The prefix changes at every hop. Its cache must not be shared with
+        // another prefix, otherwise the same loan amount could reuse an
+        // intermediate output computed from a different set of swaps.
+        let mut prefix_cache = HashMap::new();
+        let mut mapped = sampled
+            .into_iter()
+            .filter_map(|target| {
+                map_depth_boundary_to_loan(
+                    dex,
+                    view,
+                    route.loan_mint,
+                    &prefix,
+                    u128::from(target),
+                    bounds,
+                    &mut prefix_cache,
+                )
+            })
+            .collect::<Vec<_>>();
+        mapped.sort_unstable();
+        mapped.dedup();
+        if !mapped.is_empty() {
+            groups.push(mapped);
+        }
+
+        prefix.push(PoolEdge {
+            pool: hop.pool,
+            input_mint: hop.direction.input_mint,
+            output_mint: hop.direction.output_mint,
+            swap_for_y: hop.direction.swap_for_y,
+            mechanism: dex.mechanism(&hop.pool, view),
+            marginal_rate: depth.and_then(|profile| profile.rate()),
+        });
+    }
+
+    groups
+}
+
 /// Sizing result for a multi-hop route.
 #[derive(Debug, Clone)]
 pub struct MultiHopSizingReport {
@@ -1612,7 +1691,35 @@ where
     } else {
         max_candidates
     };
-    let grid = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, budget_total);
+    // Reserve a bounded portion for refinement around the best globally
+    // sampled amount. Small budgets stay focused on broad coverage.
+    let refinement_budget = if budget_total >= 8 {
+        (budget_total / 4).max(1)
+    } else {
+        0
+    };
+    let coarse_budget = budget_total.saturating_sub(refinement_budget).max(1);
+
+    // Map only this route's hydrated pool/bin/tick/range boundaries back
+    // into loan-mint inputs before sampling the coarse grid. The helper follows
+    // the ordered route prefixes directly; exact quotes remain authoritative.
+    let depth_groups = collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
+    let boundary_center_budget = if coarse_budget >= 6 {
+        coarse_budget / 4
+    } else {
+        0
+    };
+    let boundary_centers =
+        select_stratified_boundary_centers(&depth_groups, boundary_center_budget);
+    let all_candidate_inputs = build_depth_aware_candidate_inputs(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &boundary_centers,
+        coarse_budget,
+    );
+    let grid =
+        select_budgeted_candidate_inputs(&all_candidate_inputs, &boundary_centers, coarse_budget);
+
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
         best_amount: Option<u64>,
@@ -1631,6 +1738,8 @@ where
         max_safe_input: 0,
         evaluated: 0,
         infeasible: 0,
+        // The coarse grid is capped at coarse_budget, leaving the remainder
+        // of the total evaluation budget available for local refinement.
         budget: budget_total,
     };
 
@@ -2791,6 +2900,147 @@ mod tests {
         assert!(sized.plan.net_profit_raw > 0);
         assert!(sized.candidate_set_fully_evaluated());
         assert_eq!(sized.infeasible_inputs, 0);
+    }
+
+    #[test]
+    fn fixed_route_depth_boundaries_map_to_loan_inputs_through_exact_prefix() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let first_pool = Pubkey::new_unique();
+        let closing_pool = Pubkey::new_unique();
+
+        let dex = GraphMockDex {
+            program,
+            pools: HashMap::from([
+                (first_pool, (mint_a, mint_b, 20_000, 5_000)),
+                (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
+            ]),
+            boundaries: HashMap::from([(
+                (closing_pool, false),
+                vec![arb_protocol_interface::DepthBoundary {
+                    cumulative_input: 500,
+                    segment_input: 500,
+                    segment_output: 300,
+                    marginal_rate: (6, 10),
+                }],
+            )]),
+        };
+        let view = view_for(&[first_pool, closing_pool], program);
+        let route = MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: mint_a,
+            hops: vec![
+                RouteHop {
+                    pool: first_pool,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint_a,
+                        output_mint: mint_b,
+                    },
+                },
+                RouteHop {
+                    pool: closing_pool,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mint_b,
+                        output_mint: mint_a,
+                    },
+                },
+            ],
+        };
+
+        let groups = collect_fixed_route_depth_candidate_groups(
+            &route,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 1_000,
+            },
+        );
+
+        assert!(
+            groups.iter().flatten().any(|amount| *amount == 250),
+            "the 500-unit downstream boundary must map through the 2x first hop to 250 loan units: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn multi_hop_sizing_finds_profit_above_unprofitable_minimum() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let pool_ab = Pubkey::new_unique();
+        let pool_bc = Pubkey::new_unique();
+        let pool_ca = Pubkey::new_unique();
+
+        let dex = GraphMockDex {
+            program,
+            pools: HashMap::from([
+                (pool_ab, (mint_a, mint_b, 11_000, 9_000)),
+                (pool_bc, (mint_b, mint_c, 11_000, 9_000)),
+                (pool_ca, (mint_c, mint_a, 9_000, 11_000)),
+            ]),
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[pool_ab, pool_bc, pool_ca], program);
+        let hop = |pool, input_mint, output_mint| RouteHop {
+            pool,
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint,
+                output_mint,
+            },
+        };
+        let route = MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: mint_a,
+            hops: vec![
+                hop(pool_ab, mint_a, mint_b),
+                hop(pool_bc, mint_b, mint_c),
+                hop(pool_ca, mint_c, mint_a),
+            ],
+        };
+        let costs = ExternalCosts {
+            network_fee_lamports: 100,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+
+        let minimum_plan =
+            evaluate_multi_hop_route(&route, &flash, &dex, &view, 100, &costs).unwrap();
+        assert!(
+            minimum_plan.net_profit_raw < 0,
+            "the minimum-size probe must be unprofitable, got {}",
+            minimum_plan.net_profit_raw
+        );
+
+        let sized = optimize_multi_hop_loan_amount(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 10_000,
+            },
+            16,
+            &costs,
+        )
+        .unwrap();
+
+        assert!(sized.plan.loan_amount > 100);
+        assert!(sized.plan.net_profit_raw > 0);
+        assert!(sized.evaluated >= 2);
     }
 
     #[test]

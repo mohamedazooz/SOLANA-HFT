@@ -28,6 +28,15 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
+fn scanner_simulation_enabled() -> bool {
+    std::env::var("SCAN_SIMULATE").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 fn strategy_pools_for_base_currency(pools: Vec<Pool>, _sol_base_only: bool) -> (Vec<Pool>, usize) {
     // The base currency constrains the flash-loan mint and route closure, not
     // the intermediate token universe. Keep non-WSOL pools for multi-hop paths.
@@ -50,6 +59,7 @@ fn strategy_reserves_for_base_currency(
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
+    let scanner_started_at = Instant::now();
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
     if cluster != "mainnet-beta" && cluster != "devnet" {
         return Err(
@@ -173,6 +183,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         )?)
     };
 
+    let inventory_discovery_started_at = Instant::now();
     let (mut pools, reserves) = if cluster == "devnet" {
         discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
     } else {
@@ -193,6 +204,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         discovery::inventory_coverage()
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let inventory_discovery_elapsed_us =
+        u64::try_from(inventory_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
         .ok()
@@ -243,6 +256,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "{} flash-loanable Kamino reserve mints discovered",
         best_reserve.len()
     );
+    let route_build_started_at = Instant::now();
     let per_dex_limit = monitored_pools_per_dex();
     let (strategy_pools, base_currency_pool_dropped) =
         strategy_pools_for_base_currency(pools, sol_base_only);
@@ -288,6 +302,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         build_candidates(&pools, &strategy_reserves, wsol_reserve)
     };
     let route_candidate_limit_reached = sol_base_only && candidates.len() >= max_route_candidates;
+    let route_build_elapsed_us =
+        u64::try_from(route_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     eprintln!(
         "built {} routes with base currency {} from {} pools (max hops {}, route budget {}, limit reached: {})",
@@ -411,7 +427,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect::<HashMap<_, _>>();
     let mut exact_evaluations = Vec::with_capacity(candidates.len());
     let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
+    let mut initial_exact_quote_duration_samples_us = Vec::with_capacity(initial_exact_route_count);
+    let initial_exact_quote_started_at = Instant::now();
     for (route_index, candidate) in candidates.iter().enumerate() {
+        let evaluation_started_at = Instant::now();
         let evaluation = if route_index < initial_exact_route_count {
             evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source).unwrap_or_else(
                 |err| {
@@ -441,6 +460,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_b": candidate.pool_b
             })
         };
+        if route_index < initial_exact_route_count {
+            initial_exact_quote_duration_samples_us.push(
+                u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
+        }
         let mut monitored = route_monitor_keys(candidate, &evaluation);
         for hop in &candidate.route_hops {
             if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
@@ -454,6 +478,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
+    let initial_candidate_materialization_elapsed_us =
+        u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let initial_exact_quote_duration_total_us = initial_exact_quote_duration_samples_us
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
 
     // Persist the useful economic signal even when the subsequent WS connection
     // fails. Do not print raw RPC/provider error strings: endpoints can contain
@@ -672,6 +702,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
     let mut ws_route_reevaluations = 0usize;
+    let mut ws_progressive_exact_quotes = 0usize;
+    let mut ws_live_route_refresh_evaluations = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
     let mut ws_coalesced_dirty_marks = 0usize;
@@ -734,6 +766,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+    let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
@@ -821,10 +854,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let mut added = 0usize;
             for candidate in fresh_candidates {
                 if candidates.iter().any(|existing| {
+                    let same_route_identity =
+                        if existing.route_hops.len() == 2 && candidate.route_hops.len() == 2 {
+                            two_leg_candidate_identity(
+                                existing.flash_reserve,
+                                existing.loan_mint,
+                                existing.wsol_reserve,
+                                existing.route_hops[0].pool,
+                                existing.route_hops[1].pool,
+                            ) == two_leg_candidate_identity(
+                                candidate.flash_reserve,
+                                candidate.loan_mint,
+                                candidate.wsol_reserve,
+                                candidate.route_hops[0].pool,
+                                candidate.route_hops[1].pool,
+                            )
+                        } else {
+                            existing.route_hops == candidate.route_hops
+                        };
                     existing.flash_reserve == candidate.flash_reserve
                         && existing.loan_mint == candidate.loan_mint
                         && existing.wsol_reserve == candidate.wsol_reserve
-                        && existing.route_hops == candidate.route_hops
+                        && same_route_identity
                 }) {
                     continue;
                 }
@@ -1067,8 +1118,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // subscriptions were established. Re-quote everything
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
+                        let quoteable_route_count =
+                            exact_evaluations.len().min(max_exact_route_budget);
                         let (marked, coalesced) = mark_routes_dirty(
-                            0..exact_evaluations.len(),
+                            0..quoteable_route_count,
                             &mut dirty_routes,
                             &mut dirty_since,
                             Instant::now(),
@@ -1088,8 +1141,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
         let all_feeds_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
         if all_feeds_healthy && !feed_healthy {
+            let quoteable_route_count = exact_evaluations.len().min(max_exact_route_budget);
             let (marked, coalesced) = mark_routes_dirty(
-                0..exact_evaluations.len(),
+                0..quoteable_route_count,
                 &mut dirty_routes,
                 &mut dirty_since,
                 Instant::now(),
@@ -1130,6 +1184,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "dirty_routes": dirty_routes.len(),
                     "reevals_deferred": ws_reevals_deferred,
                     "route_reevaluations": ws_route_reevaluations,
+                    "progressive_exact_quotes": ws_progressive_exact_quotes,
+                    "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
                     "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
@@ -1153,8 +1209,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             max_reevals_per_tick,
             &mut next_dirty_route_cursor,
         );
-        ws_reevals_deferred += dirty_routes.len();
+        ws_reevals_deferred = ws_reevals_deferred.saturating_add(dirty_routes.len());
         for route_index in dirty {
+            let was_awaiting_exact_quote = exact_evaluations
+                .get(route_index)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote");
+            if was_awaiting_exact_quote {
+                ws_progressive_exact_quotes += 1;
+            } else {
+                ws_live_route_refresh_evaluations += 1;
+            }
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
             };
@@ -1242,6 +1308,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let websocket_watch_elapsed_us =
+        u64::try_from(websocket_watch_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let scanner_elapsed_us =
+        u64::try_from(scanner_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+
     let positive_candidate_count = exact_evaluations
         .iter()
         .filter(|item| {
@@ -1277,6 +1348,169 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .len()
         .saturating_sub(unquoted_candidate_route_count)
         .saturating_sub(exact_budget_exhausted_route_count);
+
+    // These are final per-route states, not event counts: a route re-evaluated
+    // many times contributes only its latest state to the opportunity totals.
+    let mut final_route_status_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut final_rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut positive_candidate_measurements = Vec::<Value>::new();
+    let mut positive_selected_route_groups = std::collections::BTreeMap::<String, Value>::new();
+    for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
+        let status = evaluation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("missing_status");
+        *final_route_status_counts
+            .entry(status.to_string())
+            .or_default() += 1;
+
+        if status == "quote_rejected" {
+            let reason_label = evaluation
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|reason| {
+                    reason
+                        .split(':')
+                        .next()
+                        .unwrap_or("unknown")
+                        .chars()
+                        .filter(|character| {
+                            character.is_ascii_alphanumeric()
+                                || *character == '_'
+                                || *character == '-'
+                                || *character == ' '
+                        })
+                        .take(48)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| "unclassified".to_string());
+            *final_rejection_reason_counts
+                .entry(reason_label)
+                .or_default() += 1;
+        }
+
+        if !status.starts_with("positive_") {
+            continue;
+        }
+
+        let route = candidates.get(route_index);
+        let selected_hops = evaluation
+            .get("route_hops")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let selected_route_dexes = evaluation
+            .get("route_dexes")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let selected_route_pools = selected_hops
+            .iter()
+            .filter_map(|hop| hop.get("pool").cloned())
+            .collect::<Vec<_>>();
+
+        // The candidate is the two-pool search set. Bellman is allowed to
+        // choose either direction/order inside that set; opportunity identity
+        // must follow the exact optimizer-selected route, not the input order.
+        let selected_route_identity = serde_json::json!({
+            "flash_reserve": evaluation.get("flash_reserve").cloned().unwrap_or(Value::Null),
+            "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+            "route_hops": selected_hops.iter().map(|hop| {
+                serde_json::json!({
+                    "pool": hop.get("pool").cloned().unwrap_or(Value::Null),
+                    "input_mint": hop.get("input_mint").cloned().unwrap_or(Value::Null),
+                    "output_mint": hop.get("output_mint").cloned().unwrap_or(Value::Null),
+                    "swap_for_y": hop.get("swap_for_y").cloned().unwrap_or(Value::Null)
+                })
+            }).collect::<Vec<_>>()
+        });
+        let selected_route_identity_key = serde_json::to_string(&selected_route_identity)?;
+        let candidate_route_reference = serde_json::json!({
+            "route_index": route_index,
+            "route_dexes": route.map(|candidate| candidate.route_dexes.clone()).unwrap_or_default(),
+            "route_pools": route.map(|candidate| {
+                candidate.route_hops.iter().map(|hop| hop.pool.to_string()).collect::<Vec<_>>()
+            }).unwrap_or_default()
+        });
+
+        let measurement = serde_json::json!({
+            "route_index": route_index,
+            "status": status,
+            "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+            "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+            "loan_amount_raw": evaluation.get("optimal_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "loan_amount_sol": evaluation.get("optimal_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_sol": evaluation.get("profit_after_modeled_costs_sol").cloned().unwrap_or(Value::Null),
+            "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
+            "costs_incomplete_reasons": evaluation.get("costs_incomplete_reasons").cloned().unwrap_or(Value::Null),
+            "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+            "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+            "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+            "network_cost_valuation_source": evaluation.get("network_cost_valuation_source").cloned().unwrap_or(Value::Null),
+            "cost_inputs": evaluation.get("cost_inputs").cloned().unwrap_or(Value::Null),
+            "fee_and_optimizer_diagnostics": evaluation.get("fee_and_optimizer_diagnostics").cloned().unwrap_or(Value::Null),
+            "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+            "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
+            "candidate_route": candidate_route_reference,
+            "optimizer_selected_route_identity": selected_route_identity,
+            "optimizer_selected_route_hop_count": selected_hops.len(),
+            "optimizer_selected_route_dexes": selected_route_dexes,
+            "optimizer_selected_route_pools": selected_route_pools,
+            "optimizer_selected_route_hops": selected_hops
+        });
+        positive_candidate_measurements.push(measurement.clone());
+
+        if let Some(existing) = positive_selected_route_groups.get_mut(&selected_route_identity_key)
+        {
+            let duplicate_count = existing
+                .get("duplicate_candidate_route_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(1);
+            existing["duplicate_candidate_route_count"] = serde_json::json!(duplicate_count);
+            if let Some(indices) = existing
+                .get_mut("candidate_route_indices")
+                .and_then(Value::as_array_mut)
+            {
+                indices.push(serde_json::json!(route_index));
+            }
+            if let Some(references) = existing
+                .get_mut("candidate_route_references")
+                .and_then(Value::as_array_mut)
+            {
+                references.push(candidate_route_reference);
+            }
+        } else {
+            let mut selected_measurement = measurement;
+            selected_measurement["candidate_route_indices"] = serde_json::json!([route_index]);
+            selected_measurement["candidate_route_references"] =
+                serde_json::json!([candidate_route_reference]);
+            selected_measurement["duplicate_candidate_route_count"] = serde_json::json!(0);
+            positive_selected_route_groups
+                .insert(selected_route_identity_key, selected_measurement);
+        }
+    }
+    // One row per actual route direction selected by the optimizer. The full
+    // candidate-level array is retained separately for provenance/auditing.
+    let positive_route_measurements = positive_selected_route_groups
+        .into_values()
+        .collect::<Vec<_>>();
+    let positive_selected_route_identity_count = positive_route_measurements.len();
+    let positive_selected_route_duplicate_candidate_count = positive_candidate_measurements
+        .len()
+        .saturating_sub(positive_selected_route_identity_count);
+    let fully_costed_selected_route_identity_count = positive_route_measurements
+        .iter()
+        .filter(|measurement| {
+            measurement.get("costs_complete").and_then(Value::as_bool) == Some(true)
+        })
+        .count();
+
     for (index, item) in exact_evaluations.iter().enumerate() {
         if item
             .get("status")
@@ -1438,7 +1672,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     );
     put!("discovered_pool_count", discovered_pool_count);
-    put!("discovered_pool_counts_by_dex", discovered_pool_counts);
+    put!(
+        "discovered_pool_counts_by_dex",
+        discovered_pool_counts.clone()
+    );
     put!(
         "supported_pool_count",
         pools.iter().filter(|pool| pool.dex != "Unknown").count()
@@ -1487,6 +1724,34 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("max_exact_route_budget", max_exact_route_budget);
     put!("exact_routes_pending_queue", dirty_routes.len());
     put!(
+        "inventory_discovery_elapsed_us",
+        inventory_discovery_elapsed_us
+    );
+    put!("route_build_elapsed_us", route_build_elapsed_us);
+    put!(
+        "initial_candidate_materialization_elapsed_us",
+        initial_candidate_materialization_elapsed_us
+    );
+    put!(
+        "initial_exact_quote_duration_total_us",
+        initial_exact_quote_duration_total_us
+    );
+    put!(
+        "initial_exact_quote_duration_sample_count",
+        initial_exact_quote_duration_samples_us.len()
+    );
+    put!(
+        "initial_exact_quote_duration_p50_us",
+        latency_percentile_us(&initial_exact_quote_duration_samples_us, 50)
+    );
+    put!(
+        "initial_exact_quote_duration_p95_us",
+        latency_percentile_us(&initial_exact_quote_duration_samples_us, 95)
+    );
+    put!("websocket_watch_elapsed_us", websocket_watch_elapsed_us);
+    put!("scanner_elapsed_us", scanner_elapsed_us);
+    put!("simulation_enabled", scanner_simulation_enabled());
+    put!(
         "exact_quote_selection",
         serde_json::json!({
             "total_limit": exact_limit,
@@ -1513,6 +1778,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!("kamino_loanable_mints", best_reserve.len());
     put!("candidate_route_count", candidates.len());
+    put!(
+        "final_unique_route_status_counts",
+        final_route_status_counts.clone()
+    );
+    put!(
+        "final_unique_route_rejection_reason_counts",
+        final_rejection_reason_counts
+    );
+    put!("positive_route_measurements", positive_route_measurements);
+    put!(
+        "positive_candidate_measurements",
+        positive_candidate_measurements
+    );
+    put!(
+        "positive_selected_route_identity_count",
+        positive_selected_route_identity_count
+    );
+    put!(
+        "positive_selected_route_duplicate_candidate_count",
+        positive_selected_route_duplicate_candidate_count
+    );
+    put!(
+        "fully_costed_selected_route_identity_count",
+        fully_costed_selected_route_identity_count
+    );
     put!("ws_subscribed_account_count", ws_account_keys.len());
     put!("ws_account_notifications", ws_notifications);
     put!(
@@ -1578,6 +1868,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("ws_route_reevaluations", ws_route_reevaluations);
+    put!("ws_progressive_exact_quotes", ws_progressive_exact_quotes);
+    put!(
+        "ws_live_route_refresh_evaluations",
+        ws_live_route_refresh_evaluations
+    );
     put!("ws_max_event_batch", ws_max_event_batch);
     put!("ws_loop_iterations", ws_loop_iterations);
     put!(
@@ -1612,10 +1907,40 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("candidate_routes", report_routes);
     put!("exact_quote_evaluations", exact_evaluations);
     put!("positive_candidate_count", positive_candidate_count);
+    put!(
+        "positive_selected_route_identity_count",
+        positive_selected_route_identity_count
+    );
+    put!(
+        "positive_selected_route_duplicate_candidate_count",
+        positive_selected_route_duplicate_candidate_count
+    );
     put!("fully_costed_candidate_count", fully_costed_candidate_count);
+    put!(
+        "fully_costed_selected_route_identity_count",
+        fully_costed_selected_route_identity_count
+    );
     put!(
         "positive_estimate_costs_incomplete_count",
         positive_estimate_count
+    );
+    put!(
+        "measurement_semantics",
+        serde_json::json!({
+            "route_counts": "final candidate route identities, each represented by its latest exact evaluation; reversed two-pool search candidates are deduplicated because Bellman evaluates both orders",
+            "positive_candidate_count": "candidate evaluations with a positive_* status; may include multiple candidate paths that Bellman maps to the same selected route",
+            "positive_selected_route_identity_count": "unique ordered optimizer-selected routes after grouping by flash reserve, loan mint, ordered pools, and directions",
+            "positive_selected_route_duplicate_candidate_count": "extra positive candidate evaluations that map to an already-counted optimizer-selected route",
+            "positive_route_measurements": "one row per unique optimizer-selected route; candidate provenance is retained in candidate_route_indices and candidate_route_references",
+            "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
+            "not_included": "routes outside an explicit exact quote budget are reported separately and are not counted as negative",
+            "no_live_execution": true
+        })
+    );
+    put!("initial_exact_quote_status_counts", initial_status_counts);
+    put!(
+        "initial_exact_quote_rejection_reason_prefix_counts",
+        rejection_reason_counts
     );
     put!(
         "important",
@@ -1628,9 +1953,54 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let report = Value::Object(report);
 
-    let report_path = std::env::temp_dir().join("solana-hft-multi-dex-scan.json");
+    let report_path = std::env::var("SCAN_REPORT_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("solana-hft-multi-dex-scan.json"));
+    if let Some(parent) = report_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     println!("Multi-DEX scan report: {}", report_path.display());
+    println!(
+        "{}",
+        serde_json::json!({
+            "event": "scanner_measurement_summary",
+            "timestamp_unix_ns": now_unix_ns(),
+            "cluster": cluster,
+            "discovered_pools": discovered_pool_count,
+            "monitored_pools": pools.len(),
+            "pools_by_dex": discovered_pool_counts.clone(),
+            "active_kamino_loan_mints": best_reserve.len(),
+            "candidate_routes": candidates.len(),
+            "exact_evaluated_unique_routes": evaluated_exact_route_count,
+            "unquoted_routes": unquoted_candidate_route_count,
+            "exact_budget_exhausted_routes": exact_budget_exhausted_route_count,
+            "final_route_status_counts": final_route_status_counts.clone(),
+            "positive_candidate_evaluations": positive_candidate_count,
+            "positive_routes": positive_selected_route_identity_count,
+            "positive_selected_route_duplicates": positive_selected_route_duplicate_candidate_count,
+            "fully_costed_positive_routes_requiring_simulation": fully_costed_selected_route_identity_count,
+            "positive_estimates_with_incomplete_costs": positive_estimate_count,
+            "simulation_enabled": scanner_simulation_enabled(),
+            "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
+            "route_build_elapsed_us": route_build_elapsed_us,
+            "initial_candidate_materialization_elapsed_us": initial_candidate_materialization_elapsed_us,
+            "initial_exact_quote_duration_total_us": initial_exact_quote_duration_total_us,
+            "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
+            "scanner_elapsed_us": scanner_elapsed_us,
+            "route_reevaluations": ws_route_reevaluations,
+            "progressive_exact_quotes": ws_progressive_exact_quotes,
+            "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
+            "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+            "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
+            "report_path": report_path
+        })
+    );
     println!(
         "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 dirty-to-refresh={}us; p95 quote duration={}us; head_slot={ws_head_slot}",
         candidates.len(),

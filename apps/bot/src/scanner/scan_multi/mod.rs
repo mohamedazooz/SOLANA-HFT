@@ -225,7 +225,7 @@ pub use run::run;
 use candidates::route_kind;
 use candidates::{
     build_candidates, build_global_candidates, count_multi_pool_pairs, prioritize_candidates,
-    route_bottleneck_liquidity_rank, route_kind_for_dexes,
+    route_bottleneck_liquidity_rank, route_kind_for_dexes, two_leg_candidate_identity,
 };
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,

@@ -20,8 +20,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, evaluate_multi_hop_route, MultiHopRoute,
-    MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -35,6 +34,7 @@ use arb_tx::{
 };
 use arb_types::{ClockContext, FeeEntry, OpportunityStage, SnapshotView, SwapForY};
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Upper bound on discovery->fetch rounds before a view is rejected. Discovery
 /// can reveal new accounts (bitmap extensions, additional bin/tick arrays) only
@@ -42,6 +42,20 @@ use std::sync::Arc;
 /// fixpoint; a non-converging set means the working set cannot be made coherent
 /// and the loop must not be quoted on partial state.
 const MAX_DISCOVERY_ROUNDS: usize = 8;
+
+/// Route selection must explore more than the minimum loan size, but stay
+/// cheaper than the full execution sizing pass across all ready routes.
+const MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES: usize = 16;
+
+/// Keep multi-hop preselection bounded even when the execution optimizer uses
+/// its adaptive/default budget. Zero means the default preselection budget.
+fn multi_hop_route_selection_candidate_budget(configured: usize) -> usize {
+    if configured == 0 {
+        MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES
+    } else {
+        configured.clamp(2, MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES)
+    }
+}
 
 /// Clamp operator-configured discovery convergence work to the documented
 /// safety budget. Zero is treated as one round for legacy/deserialized configs;
@@ -854,34 +868,75 @@ impl Engine {
         )))
     }
 
-    /// Pick the best candidate route by expected value at the configured
-    /// minimum loan size. Net profit remains the positive-profit prerequisite;
-    /// EV only ranks routes and never replaces the independent risk gate.
-    /// Routes whose state or fee inputs are unavailable are skipped.
+    /// Pick the best multi-hop route using a bounded dynamic loan-size search.
+    ///
+    /// Do not require the configured minimum loan size itself to be profitable:
+    /// fixed transaction costs, flash-loan minimum fees, price impact and
+    /// liquidity steps can make small inputs lose while larger inputs win.
+    /// Each ready route is therefore screened with a smaller bounded sizing
+    /// pass; the selected route is sized again with the full execution budget
+    /// in `run_once_multi_hop` before risk admission and transaction building.
     pub fn select_best_multi_hop_route(
         &self,
         routes: &[MultiHopRoute],
         clock: ClockContext,
     ) -> ArbResult<Option<MultiHopRoute>> {
+        let selection_started = Instant::now();
+        self.funnel.multi_hop_routes_seen.fetch_add(
+            u64::try_from(routes.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
         let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
+        let selection_budget =
+            multi_hop_route_selection_candidate_budget(self.strategy.optimizer_candidates);
+        let bounds = SizingBounds {
+            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            max_loan_amount: self.risk.max_notional_raw,
+        };
+        if bounds.min_loan_amount > bounds.max_loan_amount {
+            self.funnel.multi_hop_sizing_reject.fetch_add(
+                u64::try_from(routes.len()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel.multi_hop_selection_elapsed_us.store(
+                u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return Ok(None);
+        }
+
         for route in routes {
             if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
+                self.funnel
+                    .multi_hop_invalid_route
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
             let view = match self.build_route_view(route, clock) {
                 Ok(view) => view,
-                Err(_) => continue,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_view_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
             };
+
             // Use the same freshness-validated reserve oracle and priority-fee
-            // source as the execution path; missing non-WSOL valuation fails closed.
+            // source as the execution path; missing valuation fails closed.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
                 .resolve_oracle_quote(&route.loan_mint, clock.slot.0, now_ms)
                 .ok()
                 .and_then(|resolved| resolved.raw_per_lamport);
             let Some(raw_per_lamport) = raw_per_lamport else {
+                self.funnel
+                    .multi_hop_oracle_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             };
+
             let mut unique_pools = Vec::with_capacity(route.hops.len());
             for hop in &route.hops {
                 if !unique_pools.contains(&hop.pool) {
@@ -890,50 +945,136 @@ impl Engine {
             }
             let priority_fee_lamports =
                 if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                    // This is ranking-only: the selected route gets its
-                    // route-specific fee after a measured CU preflight.
-                    0
+                    // No extra RPC in measured mode: rank with the configured
+                    // maximum CU-price at the provisional CU limit. The selected
+                    // route is later repriced from its actual CU measurement.
+                    self.priority_fee_for_compute_unit_limit(&[], self.risk.compute_unit_limit)
                 } else {
-                    match self.resolve_priority_fee_lamports(&unique_pools) {
-                        Ok(fee) => fee,
-                        Err(_) => continue,
-                    }
+                    self.resolve_priority_fee_lamports(&unique_pools)
                 };
-            let costs = ExternalCosts {
+            let priority_fee_lamports = match priority_fee_lamports {
+                Ok(fee) => fee,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_priority_fee_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
+
+            let mut costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
                 priority_fee_lamports,
                 tip_lamports: 0,
                 raw_per_lamport: Some(raw_per_lamport),
             };
-            let probe_amount = self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT);
-            let plan = match evaluate_multi_hop_route(
+            let tip_cap = self.risk.max_tip_lamports;
+            let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
+                let mut tip = dynamic_tip_lamports(
+                    gross_profit_raw,
+                    self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                    Some(raw_per_lamport),
+                    tip_cap,
+                )?;
+                if tip > 0 {
+                    if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
+                        tip = 0;
+                    } else {
+                        tip = tip.max(MIN_BUNDLE_TIP_LAMPORTS);
+                    }
+                }
+                Ok(tip)
+            };
+
+            let landing_tracker = self.landing_tracker.as_deref();
+            let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+            let convergence = match converge_multi_hop_tip_with_sizing_scored(
                 route,
                 self.flash.as_ref(),
                 self.dex.as_ref(),
                 &view,
-                probe_amount,
-                &costs,
+                bounds,
+                selection_budget,
+                &mut costs,
+                compute_tip,
+                3,
+                |candidate, modeled_tip_lamports| {
+                    landing_ev_score_parts(
+                        candidate.gross_profit_raw,
+                        candidate.net_profit_raw,
+                        &route.loan_mint,
+                        priority_fee_lamports,
+                        tip_profit_bps,
+                        Some(raw_per_lamport),
+                        tip_cap,
+                        self.strategy.landing_prior_bps,
+                        landing_tracker,
+                        modeled_tip_lamports,
+                    )
+                },
             ) {
-                Ok(plan) => plan,
-                Err(_) => continue,
+                Ok(convergence) => convergence,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_sizing_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
             };
+
+            self.funnel.multi_hop_sizing_candidates_evaluated.fetch_add(
+                u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.funnel
+                .multi_hop_sizing_candidates_infeasible
+                .fetch_add(
+                    u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            self.funnel.multi_hop_tip_convergence_passes.fetch_add(
+                u64::try_from(convergence.passes).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+
+            let plan = convergence.plan;
             let score = landing_ev_score_parts(
                 plan.gross_profit_raw,
                 plan.net_profit_raw,
                 &route.loan_mint,
                 priority_fee_lamports,
-                self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                tip_profit_bps,
                 Some(raw_per_lamport),
-                self.risk.max_tip_lamports,
+                tip_cap,
                 self.strategy.landing_prior_bps,
-                self.landing_tracker.as_deref(),
-                0,
+                landing_tracker,
+                convergence.tip_lamports,
             );
-            if score.1 > 0 && best.as_ref().is_none_or(|(current, _)| score > *current) {
-                best = Some((score, route));
+
+            // Route selection is only a ranking stage. The full execution
+            // sizing pass and independent RiskGate remain authoritative.
+            if plan.net_profit_raw > 0 && score.1 > 0 && score.1 >= self.risk.min_net_profit_raw {
+                if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                    best = Some((score, route));
+                }
+            } else {
+                self.funnel
+                    .multi_hop_profit_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        Ok(best.map(|(_, route)| route.clone()))
+
+        let selected = best.map(|(_, route)| route.clone());
+        if selected.is_some() {
+            self.funnel
+                .multi_hop_selected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.funnel.multi_hop_selection_elapsed_us.store(
+            u64::try_from(selection_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Ok(selected)
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->

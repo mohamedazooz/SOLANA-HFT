@@ -119,13 +119,17 @@ jobs:
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
           DEVNET_WS_URL: wss://api.devnet.solana.com
           SCAN_DEVNET_SMOKE_ONLY: "0"
-          SCAN_WATCH_SECONDS: "60"
-          SCAN_RESCAN_SECONDS: "30"
+          SCAN_WATCH_SECONDS: "90"
+          # Avoid a second blocking inventory sweep inside this bounded measurement window.
+          SCAN_RESCAN_SECONDS: "300"
           # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
-          # Discover the full inventory/route graph, but bound expensive exact quotes in PR CI.
-          SCAN_MAX_EXACT_ROUTES: "12"
+          # Measure the full bounded 50-route sample before opening the WebSocket watch window.
+          SCAN_INITIAL_EXACT_ROUTES: "50"
+          SCAN_MAX_EXACT_ROUTES: "50"
+          SCAN_MAX_REEVALS_PER_TICK: "1"
+          SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
           SCAN_EXPORT_INVENTORY_FILE: ${{ runner.temp }}/devnet-inventory.json
           SCAN_EXPORT_LOOPS_FILE: ${{ runner.temp }}/devnet-loops.json
           SCAN_EXPORT_LOOP_LIMIT: "64"
@@ -142,13 +146,15 @@ jobs:
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
           DEVNET_WS_URL: wss://api.devnet.solana.com
           SCAN_DEVNET_SMOKE_ONLY: "0"
-          SCAN_WATCH_SECONDS: "60"
-          SCAN_RESCAN_SECONDS: "30"
+          SCAN_WATCH_SECONDS: "90"
+          SCAN_RESCAN_SECONDS: "300"
           # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
-          # Manual full-scan runs still cap exact quotes to avoid unbounded public-RPC load.
+          SCAN_INITIAL_EXACT_ROUTES: "50"
           SCAN_MAX_EXACT_ROUTES: "50"
+          SCAN_MAX_REEVALS_PER_TICK: "1"
+          SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
           SCAN_EXPORT_INVENTORY_FILE: ${{ runner.temp }}/devnet-inventory.json
           SCAN_EXPORT_LOOPS_FILE: ${{ runner.temp }}/devnet-loops.json
           SCAN_EXPORT_LOOP_LIMIT: "64"
@@ -157,6 +163,15 @@ jobs:
           SCAN_PRIORITY_FEE_LAMPORTS: "0"
           SCAN_JITO_TIP_LAMPORTS: "0"
         run: cargo run --locked -p bot --bin scan_multi
+
+      - name: Upload Devnet opportunity measurement
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devnet-opportunity-measurement-${{ github.run_id }}
+          path: ${{ runner.temp }}/devnet-multi-dex-measurement.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Validate Devnet inventory exports
         id: validate-inventory
