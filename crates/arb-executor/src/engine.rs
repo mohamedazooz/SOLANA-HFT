@@ -1020,6 +1020,25 @@ impl Engine {
                 }
             };
 
+            self.funnel
+                .multi_hop_sizing_candidates_evaluated
+                .fetch_add(
+                    u64::try_from(convergence.candidates_evaluated).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            self.funnel
+                .multi_hop_sizing_candidates_infeasible
+                .fetch_add(
+                    u64::try_from(convergence.candidates_infeasible).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            self.funnel
+                .multi_hop_tip_convergence_passes
+                .fetch_add(
+                    u64::try_from(convergence.passes).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+
             let plan = convergence.plan;
             let score = landing_ev_score_parts(
                 plan.gross_profit_raw,
