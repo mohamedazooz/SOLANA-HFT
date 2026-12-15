@@ -39,6 +39,22 @@ fn bounded_initial_quote_worker_count(configured: Option<&str>, route_count: usi
         .min(route_count)
 }
 
+fn confirmed_ws_subscription_keys(
+    account_keys: &[Pubkey],
+    shard_confirmation: &[(bool, usize)],
+) -> HashSet<Pubkey> {
+    let mut confirmed = HashSet::new();
+    let mut offset = 0usize;
+    for (is_confirmed, shard_size) in shard_confirmation {
+        if *is_confirmed {
+            confirmed.extend(account_keys.iter().skip(offset).take(*shard_size).copied());
+        }
+        offset = offset.saturating_add(*shard_size);
+    }
+    debug_assert_eq!(offset, account_keys.len());
+    confirmed
+}
+
 fn configured_ws_subscription_limit(
     configured: Option<&str>,
 ) -> Result<usize, std::num::ParseIntError> {
@@ -702,7 +718,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     let mut route_monitor_complete = vec![true; route_monitor_accounts.len()];
     for (route_index, keys) in route_monitor_accounts.iter().enumerate() {
-        for key in keys {
+        let mut ordered_route_keys = keys.iter().copied().collect::<Vec<_>>();
+        ordered_route_keys.sort_unstable();
+        for key in &ordered_route_keys {
             if !subscribed_keys.contains(key)
                 && !try_queue_ws_account_key(
                     *key,
@@ -736,7 +754,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             pool_universe_watch_keys.insert(pool.vault_y);
         }
     }
-    for key in pool_universe_watch_keys.iter().copied() {
+    let mut ordered_pool_universe_keys =
+        pool_universe_watch_keys.iter().copied().collect::<Vec<_>>();
+    ordered_pool_universe_keys.sort_unstable();
+    for key in ordered_pool_universe_keys {
         if !subscribed_keys.contains(&key)
             && !try_queue_ws_account_key(
                 key,
@@ -1070,7 +1091,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 let mut candidate_monitor_complete = true;
-                for key in &monitored {
+                let mut ordered_monitored_keys = monitored.iter().copied().collect::<Vec<_>>();
+                ordered_monitored_keys.sort_unstable();
+                for key in &ordered_monitored_keys {
                     if !subscribed_keys.contains(key) {
                         if !try_queue_ws_account_key(
                             *key,
@@ -1327,57 +1350,56 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             println!(
                 "{}",
                 serde_json::json!({
-                        "event": "scanner_heartbeat",
-                        "timestamp_unix_ns": now_unix_ns(),
-                        "healthy_ws_shards": feeds.iter().filter(|feed| feed.is_healthy()).count(),
-                        "ws_shards": feeds.len(),
-                        "ws_accounts": ws_account_keys.len(),
-                        "ws_notifications": ws_notifications,
-                        "ws_clock_account_notifications": ws_clock_account_notifications,
-                        "ws_pool_account_notifications": ws_pool_account_notifications,
-                        "ws_pool_accounts_with_update": ws_pool_accounts_with_update.len(),
-                        "ws_vault_account_notifications": ws_vault_account_notifications,
-                        "ws_vault_accounts_with_update": ws_vault_accounts_with_update.len(),
-                        "ws_bin_array_account_notifications": ws_bin_array_account_notifications,
-                        "ws_bin_array_accounts_with_update": ws_bin_array_accounts_with_update.len(),
-                        "ws_tick_array_account_notifications": ws_tick_array_account_notifications,
-                        "ws_tick_array_accounts_with_update": ws_tick_array_accounts_with_update.len(),
-                        "ws_other_dependency_account_notifications": ws_other_dependency_account_notifications,
-                        "ws_dependency_account_notifications": ws_dependency_account_notifications,
-                        "ws_slot_notifications": ws_slot_notifications,
-                        "ws_connected_events": ws_connected_events,
-                        "ws_disconnect_events": ws_disconnect_events,
-                        "ws_account_subscription_requests_accepted": ws_account_keys.len(),
-                        "ws_account_subscriptions_confirmed": feeds
-                            .iter()
-                            .map(SolanaWebSocketProvider::confirmed_subscription_count)
-                            .sum::<usize>(),
-                        "ws_account_subscription_acks": feeds
-                            .iter()
-                            .map(SolanaWebSocketProvider::confirmed_subscription_count)
-                            .sum::<usize>(),
-                        "ws_route_trigger_events": ws_route_trigger_events,
-                        "routes_marked_dirty": ws_routes_marked_dirty,
-                        "coalesced_dirty_marks": ws_coalesced_dirty_marks,
-                        "dirty_routes": dirty_routes.len(),
-                        "reevals_deferred": ws_reevals_deferred,
-                        "route_reevaluations": ws_route_reevaluations,
-                        "progressive_exact_quotes": ws_progressive_exact_quotes,
-                        "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
-                "incomplete_monitor_route_skips": ws_incomplete_monitor_route_skips,
-                "incomplete_route_monitor_count": route_monitor_complete.iter().filter(|complete| !**complete).count(),
-                        "incomplete_monitor_route_skips": ws_incomplete_monitor_route_skips,
-                        "max_event_batch": ws_max_event_batch,
-                        "loop_iterations": ws_loop_iterations,
-                        "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
-                        "reevaluation_latency_sample_window": "last_up_to_4096_route_evaluations",
-                        "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
-                        "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
-                        "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
-                        "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
-                        "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
-                        "head_slot": ws_head_slot
-                    })
+                    "event": "scanner_heartbeat",
+                    "timestamp_unix_ns": now_unix_ns(),
+                    "healthy_ws_shards": feeds.iter().filter(|feed| feed.is_healthy()).count(),
+                    "ws_shards": feeds.len(),
+                    "ws_accounts": ws_account_keys.len(),
+                    "ws_notifications": ws_notifications,
+                    "ws_clock_account_notifications": ws_clock_account_notifications,
+                    "ws_pool_account_notifications": ws_pool_account_notifications,
+                    "ws_pool_accounts_with_update": ws_pool_accounts_with_update.len(),
+                    "ws_vault_account_notifications": ws_vault_account_notifications,
+                    "ws_vault_accounts_with_update": ws_vault_accounts_with_update.len(),
+                    "ws_bin_array_account_notifications": ws_bin_array_account_notifications,
+                    "ws_bin_array_accounts_with_update": ws_bin_array_accounts_with_update.len(),
+                    "ws_tick_array_account_notifications": ws_tick_array_account_notifications,
+                    "ws_tick_array_accounts_with_update": ws_tick_array_accounts_with_update.len(),
+                    "ws_other_dependency_account_notifications": ws_other_dependency_account_notifications,
+                    "ws_dependency_account_notifications": ws_dependency_account_notifications,
+                    "ws_slot_notifications": ws_slot_notifications,
+                    "ws_connected_events": ws_connected_events,
+                    "ws_disconnect_events": ws_disconnect_events,
+                    "ws_account_subscription_requests_accepted": ws_account_keys.len(),
+                    "ws_account_subscriptions_confirmed": feeds
+                        .iter()
+                        .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                        .sum::<usize>(),
+                    "ws_account_subscription_acks": feeds
+                        .iter()
+                        .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                        .sum::<usize>(),
+                    "ws_route_trigger_events": ws_route_trigger_events,
+                    "routes_marked_dirty": ws_routes_marked_dirty,
+                    "coalesced_dirty_marks": ws_coalesced_dirty_marks,
+                    "dirty_routes": dirty_routes.len(),
+                    "reevals_deferred": ws_reevals_deferred,
+                    "route_reevaluations": ws_route_reevaluations,
+                    "progressive_exact_quotes": ws_progressive_exact_quotes,
+                    "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
+                    "incomplete_monitor_route_skips": ws_incomplete_monitor_route_skips,
+                    "incomplete_route_monitor_count": route_monitor_complete.iter().filter(|complete| !**complete).count(),
+                    "max_event_batch": ws_max_event_batch,
+                    "loop_iterations": ws_loop_iterations,
+                    "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
+                    "reevaluation_latency_sample_window": "last_up_to_4096_route_evaluations",
+                    "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+                    "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+                    "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
+                    "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
+                    "head_slot": ws_head_slot
+                })
             );
             last_health_log = Instant::now();
         }
@@ -1466,7 +1488,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             let mut newly_discovered = Vec::new();
-            for key in &monitored {
+            let mut ordered_monitored_keys = monitored.iter().copied().collect::<Vec<_>>();
+            ordered_monitored_keys.sort_unstable();
+            for key in &ordered_monitored_keys {
                 if !subscribed_keys.contains(key) {
                     newly_discovered.push(*key);
                     continue;
@@ -1746,6 +1770,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // The feed worker marks a shard healthy only after restoring every retained
+    // account subscription. Map that confirmed shard state back to the exact
+    // contiguous account ranges used when the shards were built.
+    let shard_confirmation = feeds
+        .iter()
+        .zip(feed_shard_sizes.iter())
+        .map(|(feed, shard_size)| {
+            (
+                feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
+                *shard_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    let healthy_subscribed_keys =
+        confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+
     let report_routes: Vec<serde_json::Value> = candidates
         .iter()
         .take(MAX_REPORT_ROUTES)
@@ -1783,9 +1823,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             let route_keys = route_monitor_accounts.get(route_index);
             let required_account_count = route_keys.map_or(0, HashSet::len);
-            let subscribed_account_count = route_keys.map_or(0, |keys| {
+            let accepted_account_count = route_keys.map_or(0, |keys| {
                 keys.iter()
                     .filter(|key| subscribed_keys.contains(key))
+                    .count()
+            });
+            let confirmed_account_count = route_keys.map_or(0, |keys| {
+                keys.iter()
+                    .filter(|key| healthy_subscribed_keys.contains(key))
                     .count()
             });
             let subscription_coverage_complete = route_monitor_complete
@@ -1793,7 +1838,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .copied()
                 .unwrap_or(false)
                 && required_account_count > 0
-                && subscribed_account_count == required_account_count;
+                && confirmed_account_count == required_account_count;
 
             serde_json::json!({
                 "flash_reserve": candidate.flash_reserve,
@@ -1835,9 +1880,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_b_quote_snapshot_slot": quote_snapshot_slot,
                 "quote_snapshot_accounts_same_slot": quote_accounts_same_slot,
 
-                // This measures acknowledged dependency subscriptions, not updates.
+                // Accepted local subscription intents and healthy-server-confirmed
+                // subscriptions are separate; neither is an account notification.
                 "ws_required_account_count": required_account_count,
-                "ws_subscribed_account_count": subscribed_account_count,
+                "ws_subscription_requests_accepted_account_count": accepted_account_count,
+                "ws_subscribed_account_count": confirmed_account_count,
                 "ws_subscription_coverage_complete": subscription_coverage_complete,
                 // Backward-compatible alias; prefer ws_subscription_coverage_complete.
                 "ws_monitor_coverage_complete": subscription_coverage_complete,
@@ -2113,6 +2160,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "ws_account_subscriptions_confirmed",
         ws_account_subscriptions_confirmed
     );
+    put!(
+        "ws_account_subscriptions_server_confirmed",
+        healthy_subscribed_keys.len()
+    );
     // This count is backed by active per-account tasks created only after a
     // successful server ACK; retained reconnect intent is excluded.
     put!(
@@ -2294,7 +2345,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 mod initial_quote_concurrency_tests {
     use super::{
         bounded_initial_quote_worker_count, configured_ws_subscription_limit,
-        try_queue_ws_account_key,
+        confirmed_ws_subscription_keys, try_queue_ws_account_key,
     };
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
@@ -2334,5 +2385,18 @@ mod initial_quote_concurrency_tests {
         assert!(!try_queue_ws_account_key(second, &mut queue, &mut seen, 1));
         assert_eq!(queue, vec![first]);
         assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn websocket_confirmed_keys_only_include_healthy_confirmed_shard_ranges() {
+        let keys = (0..5).map(|_| Pubkey::new_unique()).collect::<Vec<_>>();
+        let confirmed = confirmed_ws_subscription_keys(&keys, &[(true, 2), (false, 2), (true, 1)]);
+
+        assert_eq!(confirmed.len(), 3);
+        assert!(confirmed.contains(&keys[0]));
+        assert!(confirmed.contains(&keys[1]));
+        assert!(!confirmed.contains(&keys[2]));
+        assert!(!confirmed.contains(&keys[3]));
+        assert!(confirmed.contains(&keys[4]));
     }
 }
