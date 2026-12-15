@@ -1438,12 +1438,16 @@ mod tests {
             "APP_MODE",
             "CONFIG_PROFILE",
             "MAX_NOTIONAL_RAW",
+            "ENABLE_LIVE_SUBMIT",
             "MIN_NET_PROFIT_RAW",
+            "I_UNDERSTAND_LIVE_TRADING",
         ]);
         unsafe {
+            std::env::remove_var("MIN_NET_PROFIT_RAW");
+            std::env::remove_var("I_UNDERSTAND_LIVE_TRADING");
+            std::env::set_var("ENABLE_LIVE_SUBMIT", "false");
             std::env::set_var("APP_MODE", "canary");
             std::env::set_var("MAX_NOTIONAL_RAW", "UNLIMITED");
-            std::env::set_var("MIN_NET_PROFIT_RAW", "1");
         }
         let cfg = Config::default()
             .with_env_overrides()
