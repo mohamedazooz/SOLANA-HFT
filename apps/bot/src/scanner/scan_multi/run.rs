@@ -360,7 +360,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             })
             .collect::<Vec<_>>();
         if loop_rows.is_empty() {
-            return Err("no two-leg Devnet candidate routes available for bot Shadow bootstrap".into());
+            return Err(
+                "no two-leg Devnet candidate routes available for bot Shadow bootstrap".into(),
+            );
         }
         if let Some(parent) = std::path::Path::new(path.trim())
             .parent()
@@ -368,10 +370,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(
-            path.trim(),
-            serde_json::to_vec_pretty(&loop_rows)?,
-        )?;
+        std::fs::write(path.trim(), serde_json::to_vec_pretty(&loop_rows)?)?;
         eprintln!(
             "Bot Shadow loop export complete: loops={}, path={}",
             loop_rows.len(),
