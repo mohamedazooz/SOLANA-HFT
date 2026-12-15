@@ -365,6 +365,53 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         exact_evaluations.push(evaluation);
     }
 
+    // Persist the useful economic signal even when the subsequent WS connection
+    // fails. Do not print raw RPC/provider error strings: endpoints can contain
+    // credentials. Reason labels are reduced to a bounded safe prefix.
+    let mut initial_status_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
+    for evaluation in exact_evaluations.iter().take(initial_exact_route_count) {
+        let status = evaluation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("missing_status")
+            .to_string();
+        *initial_status_counts.entry(status.clone()).or_default() += 1;
+        if status == "quote_rejected" {
+            if let Some(reason) = evaluation.get("reason").and_then(Value::as_str) {
+                let prefix = reason
+                    .split(':')
+                    .next()
+                    .unwrap_or("unknown")
+                    .chars()
+                    .filter(|character| {
+                        character.is_ascii_alphanumeric()
+                            || *character == '_'
+                            || *character == '-'
+                            || *character == ' '
+                    })
+                    .take(48)
+                    .collect::<String>();
+                let label = if prefix.trim().is_empty() {
+                    "unclassified".to_string()
+                } else {
+                    prefix.trim().to_string()
+                };
+                *rejection_reason_counts.entry(label).or_default() += 1;
+            } else {
+                *rejection_reason_counts
+                    .entry("missing_reason".to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+    eprintln!(
+        "Initial exact quote summary: routes={}, outcomes={:?}, rejection_reason_prefixes={:?}",
+        initial_exact_route_count,
+        initial_status_counts,
+        rejection_reason_counts
+    );
+
     // Index every quote dependency back to the routes it can dirty. There is
     // no global account cap: subscriptions are sharded across independent WS
     // connections to respect provider per-connection limits.
