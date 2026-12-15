@@ -1227,7 +1227,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .collect::<HashSet<_>>()
         };
         if eligible_dirty_routes.is_empty() {
-            ws_reevals_deferred = ws_reevals_deferred.saturating_add(dirty_routes.len());
             continue;
         }
 
@@ -1240,10 +1239,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         for route_index in &dirty {
             dirty_routes.remove(route_index);
         }
-        if !feed_healthy {
-            ws_reevals_deferred =
-                ws_reevals_deferred.saturating_add(dirty_routes.len());
-        }
+        ws_reevals_deferred =
+            ws_reevals_deferred.saturating_add(dirty_routes.len());
         for route_index in dirty {
             let was_awaiting_exact_quote = exact_evaluations
                 .get(route_index)
