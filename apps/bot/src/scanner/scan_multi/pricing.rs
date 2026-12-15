@@ -422,11 +422,13 @@ fn kamino_snapshot_ratio(
             "MAX_PRICE_AGE_MS={max_price_age_ms} is below 1000ms; Kamino timestamps have second precision"
         )
     })?;
-    let now_unix_secs = i64::try_from(now_unix_ns().0 / 1_000_000_000)?;
+    // Use the Clock timestamp captured with these reserve account bytes.
+    // The reserve's price timestamp is network-time state, not VPS wall time.
+    let snapshot_unix_secs = view.clock.unix_timestamp;
     raw_units_per_lamport(
         &wsol_state,
         &loan_state,
-        now_unix_secs,
+        snapshot_unix_secs,
         max_price_age_secs,
     )
     .map_err(|error| {
