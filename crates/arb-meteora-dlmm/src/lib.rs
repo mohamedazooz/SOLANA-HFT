@@ -248,6 +248,13 @@ impl MeteoraDlmmAdapter {
         )
     }
 
+    /// Snapshot PDA-cache counters for runtime diagnostics. This is an
+    /// observational API only; callers must not use cache metrics to make
+    /// quote or execution decisions.
+    pub fn pda_cache_stats(&self) -> pda::PdaCacheStats {
+        self.pda_deriver.cache_stats()
+    }
+
     /// Decode and validate a raw `LbPair` account snapshot.
     pub fn decode_lb_pair(&self, snap: &AccountSnapshot) -> ArbResult<LbPair> {
         if snap.owner != self.program_id {
