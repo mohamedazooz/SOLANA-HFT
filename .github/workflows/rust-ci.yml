@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "fix/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -23,9 +23,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned
-        with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy
