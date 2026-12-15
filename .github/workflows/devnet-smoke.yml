@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - "apps/bot/src/scanner/scan_multi.rs"
+      - "apps/bot/src/scanner/scan_multi/**"
       - "apps/bot/examples/scan_multi.rs"
       - "apps/bot/examples/devnet_ws_smoke.rs"
       - "apps/bot/examples/raydium_sdk_parity.rs"
