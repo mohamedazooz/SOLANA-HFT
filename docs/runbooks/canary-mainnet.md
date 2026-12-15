@@ -42,6 +42,33 @@ off until both config and operator checkbox allow it.
 5. Human review: ADR 0004 dual-feed behavior, Kamino/Meteora validation paths,
    and pending reconciliation (`apps/bot/src/pending.rs`).
 
+## Single-submit mainnet canary
+
+One process may sign at most one transaction. The flags are process environment
+and CLI arguments. Do not persist `ENABLE_LIVE_SUBMIT=true` or
+`I_UNDERSTAND_LIVE_TRADING=1` into a committed config or `.env`.
+
+```text
+SOLANA_CLUSTER=mainnet-beta
+APP_MODE=canary
+ENABLE_LIVE_SUBMIT=true
+MAX_TRADES_PER_MINUTE=1
+I_UNDERSTAND_LIVE_TRADING=1
+bot --max-live-submits 1 --max-runtime-secs 1200
+```
+
+`APP_MODE=canary` keeps the notional ceiling at `100_000_000` raw units, the
+daily-loss ceiling at `0.1` SOL, and does not by itself enable Jito bundles.
+The engine simulates the sealed transaction before any signature.
+`SimulatedOnly` does not consume the budget. The first `Submitted` or
+`BundleSubmitted` engages the kill switch, skips every later `run_once` in
+that cycle and later cycles, polls landing status, then exits. If 1200 seconds
+pass with no positive simulated opportunity, the process exits without signing.
+
+The 2026-12-15 run did not sign. The full inventory did not stay subscribed on
+the public WebSocket; the search that completed used eight pools per DEX.
+See [the report](../reports/MAINNET-CANARY-2026-12-15.md).
+
 ## Live mainnet-beta (explicit human approval)
 
 All must be true:
