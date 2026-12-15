@@ -8,11 +8,11 @@ pub(super) fn select_active_kamino_reserves(
     // When multiple active Kamino reserves exist for one mint, prefer one
     // whose oracle price is usable at the configured age bound. Liquidity is
     // the tie-breaker, not a reason to select an unusable price snapshot.
-    let max_price_age_secs = configured_price_age_seconds();
-    let now_unix_secs = i64::try_from(now_unix_ns().0 / 1_000_000_000)?;
+    let max_price_age_secs = configured_price_age_seconds()?;
     let mut best: HashMap<Pubkey, (LoanReserve, u64, bool)> = HashMap::new();
     let mut inactive = 0usize;
     let mut decode_failed = 0usize;
+    let mut stale_or_zero_price = 0usize;
     let mut missing = 0usize;
     let mut batch_failed = 0usize;
 
@@ -50,12 +50,18 @@ pub(super) fn select_active_kamino_reserves(
                 continue;
             }
 
+            // Kamino writes this timestamp against Solana's Clock sysvar.
+            // Compare it with the Clock captured in this same RPC snapshot,
+            // not the VPS wall clock, which may drift from cluster time.
             let price_fresh = reserve_price_is_fresh(
                 state.market_price(),
                 i64::try_from(state.liquidity.market_price_last_updated_ts).unwrap_or(0),
-                now_unix_secs,
+                view.clock.unix_timestamp,
                 max_price_age_secs,
             );
+            if !price_fresh {
+                stale_or_zero_price += 1;
+            }
             let replace = best
                 .get(&reserve.mint)
                 .map(|(_, current_available, current_price_fresh)| {
@@ -75,8 +81,8 @@ pub(super) fn select_active_kamino_reserves(
 
     let price_ready_mints = best.values().filter(|(_, _, fresh)| *fresh).count();
     eprintln!(
-        "Kamino on-chain filter: active_mints={}, price_ready_mints={}, inactive_or_disabled={}, decode_failed={}, missing={}, rpc_batch_failed={}",
-        best.len(), price_ready_mints, inactive, decode_failed, missing, batch_failed
+        "Kamino on-chain filter: active_mints={}, price_ready_mints={}, stale_or_zero_price_reserves={}, inactive_or_disabled={}, decode_failed={}, missing={}, rpc_batch_failed={}, max_price_age_secs={}, freshness_clock=solana_snapshot_clock",
+        best.len(), price_ready_mints, stale_or_zero_price, inactive, decode_failed, missing, batch_failed, max_price_age_secs
     );
     if best.is_empty() {
         return Err(format!(
@@ -109,12 +115,7 @@ pub(super) fn select_wsol_price_reserve(
         return Ok(None);
     }
 
-    let max_price_age_secs = configured_price_age_seconds();
-    let Some(max_age) = max_price_age_secs else {
-        eprintln!("Kamino WSOL price oracle: MAX_PRICE_AGE_MS must be at least 1000ms");
-        return Ok(None);
-    };
-    let now_unix_secs = i64::try_from(now_unix_ns().0 / 1_000_000_000)?;
+    let max_age = configured_price_age_seconds()?;
     let keys = candidates
         .iter()
         .map(|reserve| reserve.key)
@@ -144,7 +145,12 @@ pub(super) fn select_wsol_price_reserve(
             continue;
         }
         let updated = i64::try_from(state.liquidity.market_price_last_updated_ts).unwrap_or(0);
-        if !reserve_price_is_fresh(state.market_price(), updated, now_unix_secs, Some(max_age)) {
+        if !reserve_price_is_fresh(
+            state.market_price(),
+            updated,
+            view.clock.unix_timestamp,
+            max_age,
+        ) {
             stale_or_zero += 1;
             continue;
         }
@@ -166,24 +172,28 @@ pub(super) fn select_wsol_price_reserve(
     Ok(selected_key)
 }
 
-fn configured_price_age_seconds() -> Option<u64> {
+fn configured_price_age_seconds() -> Result<u64, Box<dyn Error>> {
     let max_age_ms = match std::env::var("MAX_PRICE_AGE_MS") {
-        Ok(value) => value.parse::<u64>().ok()?,
+        Ok(value) => value.parse::<u64>()?,
         Err(std::env::VarError::NotPresent) => 5_000,
-        Err(_) => return None,
+        Err(error) => return Err(error.into()),
     };
-    (max_age_ms >= 1_000).then_some(max_age_ms / 1_000)
+    price_age_seconds_from_ms(max_age_ms).map_err(Into::into)
+}
+
+fn price_age_seconds_from_ms(max_age_ms: u64) -> Result<u64, &'static str> {
+    if max_age_ms < 1_000 {
+        return Err("MAX_PRICE_AGE_MS must be at least 1000ms because Kamino timestamps have second precision");
+    }
+    Ok(max_age_ms / 1_000)
 }
 
 fn reserve_price_is_fresh(
     price: u128,
     updated_at: i64,
     now: i64,
-    max_age_secs: Option<u64>,
+    max_age_secs: u64,
 ) -> bool {
-    let Some(max_age_secs) = max_age_secs else {
-        return false;
-    };
     if price == 0 || updated_at <= 0 {
         return false;
     }
@@ -203,17 +213,25 @@ fn reserve_candidate_is_better(
 
 #[cfg(test)]
 mod tests {
-    use super::{reserve_candidate_is_better, reserve_price_is_fresh};
+    use super::{price_age_seconds_from_ms, reserve_candidate_is_better, reserve_price_is_fresh};
 
     #[test]
     fn reserve_price_freshness_rejects_missing_zero_stale_and_future_prices() {
         let now = 1_700_000_100;
-        assert!(reserve_price_is_fresh(1_000, now - 30, now, Some(30)));
-        assert!(!reserve_price_is_fresh(0, now - 1, now, Some(30)));
-        assert!(!reserve_price_is_fresh(1_000, 0, now, Some(30)));
-        assert!(!reserve_price_is_fresh(1_000, now - 31, now, Some(30)));
-        assert!(!reserve_price_is_fresh(1_000, now + 1, now, Some(30)));
-        assert!(!reserve_price_is_fresh(1_000, now, now, None));
+        assert!(reserve_price_is_fresh(1_000, now - 30, now, 30));
+        assert!(!reserve_price_is_fresh(0, now - 1, now, 30));
+        assert!(!reserve_price_is_fresh(1_000, 0, now, 30));
+        assert!(!reserve_price_is_fresh(1_000, now - 31, now, 30));
+        assert!(!reserve_price_is_fresh(1_000, now + 1, now, 30));
+    }
+
+    #[test]
+    fn price_age_configuration_rejects_unusable_second_precision_bounds() {
+        assert!(price_age_seconds_from_ms(0).is_err());
+        assert!(price_age_seconds_from_ms(999).is_err());
+        assert_eq!(price_age_seconds_from_ms(1_000), Ok(1));
+        assert_eq!(price_age_seconds_from_ms(5_999), Ok(5));
+        assert_eq!(price_age_seconds_from_ms(30_000), Ok(30));
     }
 
     #[test]
