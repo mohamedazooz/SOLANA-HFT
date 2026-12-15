@@ -19,9 +19,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
       - name: Export workspace dependency graph
         run: cargo metadata --no-deps --format-version 1 --locked > /tmp/cargo-metadata.json
+      - name: Test boundary import parser
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - name: Check architecture boundaries
         run: python3 scripts/check_layer_boundaries.py /tmp/cargo-metadata.json
