@@ -9,6 +9,8 @@
 //! rejection, never an omission. All arithmetic is integer with checked
 //! intermediates; no floating point in decisions.
 
+pub mod analytical;
+
 use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
 use arb_types::{

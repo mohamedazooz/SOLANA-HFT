@@ -1,3 +1,5 @@
+> **Superseded for production principal selection (2026-12-15):** the candidate-grid/BAMOS workflow below is retained as historical design and compatibility API context only. Production two-pool, scanner, and multi-hop execution now use the analytical solver and one selected-size exact quote. Do not re-enable grid, binary-search, or local-refinement sizing in production. See docs/12-analytical-dynamic-loan-sizing.md.
+
 # Boundary-Aware Sizing (BAMOS)
 
 Status: implementation in progress; advisory candidate generation only.
@@ -7,7 +9,7 @@ passes the exact integer quote path on the same coherent snapshot.
 
 ## Motivation
 
-DLMM and CLMM liquidity is piecewise. A global geometric/linear grid can miss
+Historical motivation: DLMM and CLMM liquidity is piecewise. A global geometric/linear grid can miss
 narrow profitable regions around a bin or tick transition. The optimizer now
 combines:
 1. Domain endpoints.
@@ -105,11 +107,18 @@ Before enabling any live path, run:
 
 This change does not establish profitability or mainnet landing performance.
 
+## Production status (2026-12-15)
 
-## Implementation status clarification (2026-12-06)
+The BAMOS candidate-grid design below is now historical/compatibility context.
+Production two-pool, scanner, and multi-hop principal selection call
+crates/arb-strategy/src/analytical.rs through the engine and graph entry points.
+The current path composes exact adapter-provided rational segments, solves the
+derivative and cost-regime boundaries, and obtains one selected-size quote.
+The older bounded candidate APIs and BAMOS helpers remain for tests and
+backward compatibility only; they must not be reintroduced into production
+principal selection.
 
-The production sizing path is implemented in `crates/arb-strategy/src/optimizer.rs` and is called by `arb-executor/src/engine.rs` through `optimize_loan_amount_scored`. It performs bounded candidate generation, analytical/segment hints, protocol-provided boundary candidates, exact `evaluate_loop` evaluation, and scored selection.
-
-`crates/arb-strategy/src/bamos.rs` is exported as `pub mod bamos` in `crates/arb-strategy/src/lib.rs` and provides the shared boundary-candidate helpers (`dlmm_boundary_candidates` and `clmm_boundary_candidates`) consumed by `optimizer.rs`. There is no separate `optimize_bamos` entry point or competing search engine.
-
-The production optimizer reports the best candidate observed within its finite evaluation budget. It does not prove a global optimum for every discontinuous DLMM/CLMM profit surface.
+A route is not declared globally optimized outside the hydrated curve domain.
+Missing or unsupported fee/liquidity state fails closed. Final selected-size
+quotes, measured transaction costs, risk admission, sealing, and simulation
+remain authoritative.

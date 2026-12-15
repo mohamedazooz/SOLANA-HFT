@@ -13,6 +13,10 @@ arb-math = { workspace = true }
 arb-config = { workspace = true }
 arb-protocol-interface = { workspace = true }
 solana-pubkey = { workspace = true }
+num-bigint = "0.2.6"
+num-integer = "0.1.47"
+num-rational = "0.2.4"
+num-traits = "0.2.19"
 
 [dev-dependencies]
 proptest = "1"

@@ -14,7 +14,10 @@ use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
 use std::sync::Arc;
 
-use crate::{DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism, ProtocolQuote};
+use crate::{
+    AnalyticCurveProfile, DepthBoundary, DexAdapter, DiscoveredKeys, PoolDepth, PoolMechanism,
+    ProtocolQuote,
+};
 
 /// Routes [`DexAdapter`] calls to the child adapter whose program owns the
 /// pool account. Child order is preserved for iteration; selection never
@@ -148,6 +151,17 @@ impl DexAdapter for MultiDexRouter {
         self.select(pool, view)
             .ok()
             .and_then(|a| a.depth_boundaries(pool, view, swap_for_y))
+    }
+
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        self.select(pool, view)
+            .ok()
+            .and_then(|adapter| adapter.analytic_curve_profile(pool, view, swap_for_y))
     }
 
     fn build_swap_instruction(

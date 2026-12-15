@@ -573,7 +573,6 @@ dependencies = [
  "arb-types",
  "solana-instruction 2.3.3",
  "solana-pubkey 2.4.0",
- "solana-sdk",
  "spl-token 7.0.0",
  "spl-token-2022 6.0.0",
 ]
@@ -603,6 +602,10 @@ dependencies = [
  "bytemuck",
  "commons",
  "klend-interface",
+ "num-bigint 0.2.6",
+ "num-integer",
+ "num-rational",
+ "num-traits",
  "openssl",
  "proptest",
  "solana-instruction 2.3.3",

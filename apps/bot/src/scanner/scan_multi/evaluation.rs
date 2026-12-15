@@ -1,4 +1,24 @@
 use super::*;
+use arb_strategy::analytical::ProfitSharePolicy;
+
+/// Scanner-facing diagnostics for the one-shot analytical sizing path.
+struct AnalyticalSizingReport {
+    plan: arb_strategy::graph::MultiHopArbPlan,
+    curve_segments: usize,
+    exact_selected_route_quotes: usize,
+    elapsed_ns: u64,
+    continuous_model_maximum_proven: bool,
+}
+
+impl AnalyticalSizingReport {
+    fn analytical_maximum_proven(&self) -> bool {
+        self.continuous_model_maximum_proven
+    }
+
+    fn profitable_loan_amount(&self) -> Option<u64> {
+        (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
+    }
+}
 
 pub(super) fn evaluate_candidate(
     urls: &[String],
@@ -159,8 +179,8 @@ fn evaluate_candidate_inner(
     bootstrap.coherent(0)?;
 
     // Validate the complete directed cycle against decoded on-chain mints and
-    // hydrate both directions of each pool, so Bellman can compare alternative
-    // orderings without silently missing the reverse bin/tick account set.
+    // hydrate both directions of each pool. This captures both possible
+    // direction-specific bin/tick dependencies before the analytical quote.
     let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
     for (index, hop) in candidate.route_hops.iter().enumerate() {
         let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
@@ -305,117 +325,105 @@ fn evaluate_candidate_inner(
     )?;
     let mut modeled_costs = cost_quote.costs;
 
-    // Expose the graph search budget instead of hard-coding it. A zero
-    // candidate value preserves the strategy crate's adaptive default.
-    let max_candidates = std::env::var("SCAN_BELLMAN_MAX_CANDIDATES")
-        .ok()
-        .map(|value| value.parse::<usize>())
-        .transpose()?
-        .unwrap_or(128);
-    let max_candidates = if max_candidates == 0 {
-        0
-    } else {
-        max_candidates.clamp(2, 512)
-    };
-    let max_states_per_candidate = std::env::var("SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE")
-        .ok()
-        .map(|value| value.parse::<usize>())
-        .transpose()?
-        .unwrap_or(128)
-        .clamp(1, 4_096);
-
-    // Build Bellman over every pool in the candidate cycle, using the same
-    // coherent and dependency-complete snapshot for all exact quotes.
-    let mut route_graph = RouteGraph::new();
-    for pool in &route_pool_keys {
-        route_graph.add_pool_from_view(*pool, dex, &view)?;
-    }
+    // The scanner uses the same exact piecewise analytical sizing as the live
+    // engine. No loan-amount grid, Bellman probe, or tip-driven re-sizing pass.
+    let optimizer_started = Instant::now();
     let max_route_hops = candidate
         .route_hops
         .len()
         .clamp(2, arb_strategy::graph::MAX_ROUTE_HOPS);
-
-    let run_bellman = |costs: &ExternalCosts| -> Result<_, Box<dyn Error>> {
-        optimize_bellman_loan_amount(
-            &route_graph,
-            candidate.flash_reserve,
-            candidate.loan_mint,
-            flash,
+    let tip_bps = cost_quote.jito_tip_profit_bps;
+    let fixed_tip_lamports = modeled_costs.tip_lamports;
+    let tip_policy = match tip_bps {
+        Some(bps) if bps > 0 && cost_quote.max_tip_lamports >= cost_quote.min_jito_tip_lamports => {
+            if bps >= 10_000 {
+                return Err(
+                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                );
+            }
+            let raw_per_lamport = cost_quote.costs.raw_per_lamport.ok_or_else(|| {
+                "dynamic Jito tip requires a loan-mint lamport valuation".to_string()
+            })?;
+            Some(ProfitSharePolicy {
+                profit_bps: bps,
+                raw_per_lamport,
+                min_tip_lamports: cost_quote.min_jito_tip_lamports,
+                max_tip_lamports: cost_quote.max_tip_lamports,
+            })
+        }
+        _ => None,
+    };
+    let route = arb_strategy::graph::MultiHopRoute {
+        flash_reserve: candidate.flash_reserve,
+        loan_mint: candidate.loan_mint,
+        hops: candidate.route_hops.clone(),
+    };
+    let convergence = arb_strategy::graph::converge_multi_hop_tip_analytical(
+        arb_strategy::graph::MultiHopAnalyticalRequest {
+            route: &route,
+            flash_source: flash,
             dex,
-            &view,
-            SizingBounds {
+            view: &view,
+            bounds: SizingBounds {
                 min_loan_amount,
                 max_loan_amount: reserve_available,
             },
-            max_route_hops,
-            max_candidates,
-            max_states_per_candidate,
-            64,
-            costs,
+            costs: &mut modeled_costs,
+            tip_policy,
+        },
+        |gross_profit_raw| match tip_bps {
+            Some(bps) => resolve_dynamic_tip(gross_profit_raw, bps, &cost_quote)
+                .map_err(|error| arb_errors::ArbError::Optimizer(error.to_string())),
+            None => Ok(fixed_tip_lamports),
+        },
+    )
+    .map_err(|error| -> Box<dyn Error> {
+        format!(
+            "{error}; analytical sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?}",
+            cost_quote.priority_fee_source,
+            cost_quote.priority_fee_sample_count,
+            cost_quote.priority_fee_percentile_bps,
+            cost_quote.jito_tip_source,
+            cost_quote.jito_tip_profit_bps,
+            cost_quote.valuation_source,
+            cost_quote.valuation_fallback_reason,
+            cost_quote.incomplete_reasons()
         )
-        .map_err(|error| -> Box<dyn Error> {
-            format!(
-                "{error}; Bellman candidate set was depth-aware; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?}",
-                cost_quote.priority_fee_source,
-                cost_quote.priority_fee_sample_count,
-                cost_quote.priority_fee_percentile_bps,
-                cost_quote.jito_tip_source,
-                cost_quote.jito_tip_profit_bps,
-                cost_quote.valuation_source,
-                cost_quote.valuation_fallback_reason,
-                cost_quote.incomplete_reasons()
-            )
-            .into()
-        })
+        .into()
+    })?;
+    let analytical_curve_segments = convergence.analytical_curve_segments;
+    let route_quote_count = convergence.plan.legs.len();
+    let elapsed_ns = u64::try_from(optimizer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let analytical = AnalyticalSizingReport {
+        plan: convergence.plan,
+        curve_segments: analytical_curve_segments,
+        exact_selected_route_quotes: route_quote_count,
+        elapsed_ns,
+        continuous_model_maximum_proven: convergence.continuous_model_maximum_proven,
     };
-
-    let mut bellman = run_bellman(&modeled_costs)?;
-    let mut dynamic_tip_converged = cost_quote.jito_tip_profit_bps.is_none();
-    if let Some(tip_bps) = cost_quote.jito_tip_profit_bps {
-        dynamic_tip_converged = false;
-        if modeled_costs.raw_per_lamport.is_some() {
-            for _ in 0..2 {
-                let calculated_tip =
-                    resolve_dynamic_tip(bellman.plan.gross_profit_raw, tip_bps, &cost_quote)?;
-                if calculated_tip == modeled_costs.tip_lamports {
-                    dynamic_tip_converged = true;
-                    break;
-                }
-                modeled_costs.tip_lamports = calculated_tip;
-                bellman = run_bellman(&modeled_costs)?;
-            }
-
-            if !dynamic_tip_converged {
-                let expected_tip =
-                    resolve_dynamic_tip(bellman.plan.gross_profit_raw, tip_bps, &cost_quote)?;
-                dynamic_tip_converged = expected_tip == modeled_costs.tip_lamports;
-            }
-        }
-    }
-    let costs = &modeled_costs;
-    let costs_complete = cost_quote.costs_complete && dynamic_tip_converged;
-
-    let candidate_set_fully_evaluated =
-        bellman.candidate_set_fully_evaluated() && dynamic_tip_converged;
-    let best_profitable_loan_amount = bellman.profitable_loan_amount();
-    let optimal_loan_amount = if costs_complete && candidate_set_fully_evaluated {
+    let costs_complete = cost_quote.costs_complete;
+    let analytical_maximum_proven = analytical.analytical_maximum_proven();
+    let best_profitable_loan_amount = analytical.profitable_loan_amount();
+    let optimal_loan_amount = if costs_complete && analytical_maximum_proven {
         best_profitable_loan_amount
     } else {
         None
     };
 
-    let selected_hop_a = bellman
+    let costs = &modeled_costs;
+
+    let selected_hop_a = analytical
         .plan
         .route
         .hops
         .first()
-        .ok_or("Bellman returned an empty route")?;
-    let selected_hop_b = bellman
+        .ok_or("analytical solver returned an empty route")?;
+    let selected_hop_b = analytical
         .plan
         .route
         .hops
         .last()
-        .ok_or("Bellman returned an empty route")?;
+        .ok_or("analytical solver returned an empty route")?;
     let selected_pool_a = selected_hop_a.pool;
     let selected_pool_b = selected_hop_b.pool;
     let selected_mid_mint = selected_hop_a.direction.output_mint;
@@ -435,14 +443,14 @@ fn evaluate_candidate_inner(
     };
     let selected_pool_a_dex = route_dex_for_pool(selected_pool_a);
     let selected_pool_b_dex = route_dex_for_pool(selected_pool_b);
-    let selected_route_dexes = bellman
+    let selected_route_dexes = analytical
         .plan
         .route
         .hops
         .iter()
         .map(|hop| route_dex_for_pool(hop.pool))
         .collect::<Vec<_>>();
-    let selected_route_hop_count = bellman.plan.route.hops.len();
+    let selected_route_hop_count = analytical.plan.route.hops.len();
     let selected_loop = ArbLoop {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
@@ -456,12 +464,12 @@ fn evaluate_candidate_inner(
     } else {
         SpreadVerdict::Unknown
     };
-    let selected_route_steps = bellman
+    let selected_route_steps = analytical
         .plan
         .route
         .hops
         .iter()
-        .zip(bellman.plan.legs.iter())
+        .zip(analytical.plan.legs.iter())
         .enumerate()
         .map(|(index, (hop, quote))| {
             serde_json::json!({
@@ -485,7 +493,7 @@ fn evaluate_candidate_inner(
             })
         })
         .collect::<Vec<_>>();
-    let selected_route_pool_depths = bellman
+    let selected_route_pool_depths = analytical
         .plan
         .route
         .hops
@@ -519,8 +527,7 @@ fn evaluate_candidate_inner(
     // values. Real N-hop composition happens in arb-tx
     // (`compose_multi_hop_flash_arb`) and is exercised end-to-end by
     // `simulate_multi_hop_plan` before any submission decision.
-    let plan = bellman.plan.execution_shim();
-    let optimizer_infeasible = bellman.infeasible_inputs;
+    let plan = analytical.plan.execution_shim();
 
     let gross_edge_bps = edge_bps(plan.gross_profit_raw, plan.loan_amount);
     let after_modeled_costs_edge_bps = edge_bps(plan.net_profit_raw, plan.loan_amount);
@@ -533,8 +540,8 @@ fn evaluate_candidate_inner(
         u128::from(plan.leg_b.consumed_input),
     );
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
-    if plan.net_profit_raw > 0 && costs_complete && !candidate_set_fully_evaluated {
-        status = "positive_estimate_optimizer_budget_incomplete";
+    if plan.net_profit_raw > 0 && costs_complete && !analytical_maximum_proven {
+        status = "positive_estimate_analytical_model_incomplete";
     }
     let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
@@ -551,7 +558,7 @@ fn evaluate_candidate_inner(
                         match ensure_multi_hop_simulation_prerequisites(
                             urls,
                             &payer,
-                            &bellman.plan.route,
+                            &analytical.plan.route,
                             &view,
                         ) {
                             Err(error) => {
@@ -565,7 +572,7 @@ fn evaluate_candidate_inner(
                                     flash,
                                     dex,
                                     &view,
-                                    &bellman.plan,
+                                    &analytical.plan,
                                     costs,
                                 ) {
                                     Ok(result) => {
@@ -618,22 +625,17 @@ fn evaluate_candidate_inner(
             "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
         } else if !cost_quote.costs_complete {
             "external_cost_inputs_are_incomplete"
-        } else if !dynamic_tip_converged {
-            "dynamic_jito_tip_did_not_converge_with_bellman_sizing"
         } else {
-            "optimizer_candidate_budget_was_exhausted"
+            "analytical_curve_coverage_or_model_incomplete"
         };
         serde_json::json!({"status":"skipped","reason":reason})
     };
 
-    let depth_search_diagnostics = serde_json::json!({
-        "boundaries_seen": bellman.depth_boundaries_seen,
-        "boundaries_sampled": bellman.depth_boundaries_sampled,
-        "boundaries_mapped_to_loan_input": bellman.depth_boundaries_mapped,
-        "boundary_mapping_rejections": bellman.depth_boundary_mapping_rejections,
-        "path_states_visited": bellman.depth_path_states_visited,
-        "search_truncated": bellman.depth_search_truncated,
-        "selected_boundary_inputs_raw": bellman.depth_boundary_inputs
+    let analytical_coverage_diagnostics = serde_json::json!({
+        "curve_segments_composed": analytical.curve_segments,
+        "exact_selected_route_quotes": analytical.exact_selected_route_quotes,
+        "loan_amount_grid_or_probe_count": 0,
+        "continuous_model_maximum_proven_within_certified_feasible_domain": analytical_maximum_proven
     });
 
     let fee_and_optimizer_diagnostics = serde_json::json!({
@@ -642,13 +644,12 @@ fn evaluate_candidate_inner(
         "priority_fee_percentile_bps": cost_quote.priority_fee_percentile_bps,
         "jito_tip_source": cost_quote.jito_tip_source,
         "jito_tip_profit_bps": cost_quote.jito_tip_profit_bps,
-        "jito_tip_converged_with_bellman": dynamic_tip_converged,
+        "jito_tip_repriced_from_selected_quote": true,
         "jito_tip_cap_lamports": cost_quote.max_tip_lamports,
         "jito_tip_minimum_lamports": cost_quote.min_jito_tip_lamports,
         "valuation_fallback_reason": cost_quote.valuation_fallback_reason,
         "min_loan_amount_raw": min_loan_amount,
-        "bellman_max_candidates_configured": max_candidates,
-        "bellman_max_states_per_candidate_configured": max_states_per_candidate
+        "amount_candidate_search_enabled": false
     });
 
     let mut sorted_monitored_keys = monitored_keys
@@ -673,6 +674,8 @@ fn evaluate_candidate_inner(
         "profit_currency",
         if is_sol_loan { "SOL" } else { "loan_mint" }
     );
+    put!("profit_currency_mint", candidate.loan_mint);
+    put!("profit_currency_decimals", loan_mint_decimals);
     put!(
         "optimal_loan_amount_sol",
         if is_sol_loan {
@@ -683,20 +686,55 @@ fn evaluate_candidate_inner(
     );
     put!(
         "best_evaluated_loan_amount_sol",
-        sol_amount(i128::from(plan.loan_amount))
+        if is_sol_loan {
+            sol_amount(i128::from(plan.loan_amount))
+        } else {
+            None
+        }
+    );
+    put!(
+        "best_evaluated_loan_amount_in_loan_mint_raw",
+        plan.loan_amount.to_string()
     );
     put!(
         "total_repayment_sol",
-        sol_amount(i128::from(plan.total_repayment))
+        if is_sol_loan {
+            sol_amount(i128::from(plan.total_repayment))
+        } else {
+            None
+        }
     );
-    put!("gross_profit_sol", sol_amount(plan.gross_profit_raw));
+    put!(
+        "total_repayment_in_loan_mint_raw",
+        plan.total_repayment.to_string()
+    );
+    put!(
+        "gross_profit_sol",
+        if is_sol_loan {
+            sol_amount(plan.gross_profit_raw)
+        } else {
+            None
+        }
+    );
+    put!(
+        "gross_profit_in_loan_mint_raw",
+        plan.gross_profit_raw.to_string()
+    );
     put!(
         "profit_after_modeled_costs_sol",
-        sol_amount(plan.net_profit_raw)
+        if is_sol_loan {
+            sol_amount(plan.net_profit_raw)
+        } else {
+            None
+        }
+    );
+    put!(
+        "profit_after_modeled_costs_in_loan_mint_raw",
+        plan.net_profit_raw.to_string()
     );
     put!(
         "net_profit_sol",
-        if costs_complete {
+        if is_sol_loan && costs_complete {
             sol_amount(plan.net_profit_raw)
         } else {
             None
@@ -704,7 +742,15 @@ fn evaluate_candidate_inner(
     );
     put!(
         "flash_loan_fee_sol",
-        sol_amount(i128::from(plan.flash_terms.origination_fee))
+        if is_sol_loan {
+            sol_amount(i128::from(plan.flash_terms.origination_fee))
+        } else {
+            None
+        }
+    );
+    put!(
+        "flash_loan_fee_in_loan_mint_raw",
+        plan.flash_terms.origination_fee.to_string()
     );
     put!(
         "network_fee_sol",
@@ -781,42 +827,37 @@ fn evaluate_candidate_inner(
     put!("after_modeled_costs_edge_bps", after_modeled_costs_edge_bps);
     put!(
         "optimizer_objective",
-        "maximize_net_profit_sol_over_the_evaluated_loan_amounts_for_this_closed_route_after_exact_dex_flash_priority_and_jito_costs"
+        "maximize_modeled_net_profit_within_certified_piecewise_curve_domain_then_exact_quote_selected_size"
     );
     put!(
         "optimizer_search_scope",
-        "bounded_memoized_bellman_exact_quotes_over_global_pool_graph_and_depth_boundary_aware_amount_candidates; not every integer amount or an unbounded proof of global optimum"
+        "piecewise_rational_amm_curve_composition_and_analytic_derivative_root; one selected-size exact quote; no loan-amount grid or probing"
     );
     put!("optimizer_route_hop_limit", max_route_hops);
     put!("optimizer_route_pool_count", route_pool_keys.len());
     put!("optimizer_route_graph_pool_count", route_pool_keys.len());
     put!(
-        "optimizer_candidate_set_fully_evaluated",
-        candidate_set_fully_evaluated
+        "continuous_model_maximum_proven_within_certified_feasible_domain",
+        analytical_maximum_proven
     );
-    put!("optimizer_algorithm", "memoized_bellman_exact_quote_search");
     put!(
-        "bellman_value_function",
-        "V(m,a)=max(final_net(a), V(next_mint, exact_quote(pool,a)))"
+        "optimizer_algorithm",
+        "piecewise_rational_analytic_derivative"
     );
-    put!("bellman_states_visited", bellman.states_visited);
-    put!("bellman_quotes_attempted", bellman.quotes_attempted);
-    put!("bellman_quote_rejections", bellman.quote_rejections);
-    put!("bellman_depth_rejections", bellman.depth_rejections);
-    put!("bellman_memoized_state_hits", bellman.memoized_hits);
-    put!("bellman_truncated_searches", bellman.truncated_searches);
     put!(
-        "bellman_depth_boundary_candidates",
-        bellman.depth_boundary_candidates
+        "analytical_objective",
+        "piecewise Mobius route composition; analytical stationary roots and cost-regime boundaries"
     );
-    put!("bellman_depth_search", depth_search_diagnostics);
+    put!("analytical_curve_segments", analytical.curve_segments);
+    put!(
+        "exact_selected_route_quotes",
+        analytical.exact_selected_route_quotes
+    );
+    put!("optimizer_exact_amount_evaluations", 1usize);
+    put!("optimizer_amount_grid_enabled", false);
+    put!("analytical_curve_coverage", analytical_coverage_diagnostics);
     put!("pool_depths", selected_route_pool_depths);
-    put!(
-        "optimizer_min_positive_input_raw",
-        bellman.min_profitable_input
-    );
-    put!("optimizer_max_safe_input_raw", bellman.max_safe_input);
-    put!("optimizer_elapsed_ns", bellman.elapsed_ns);
+    put!("optimizer_elapsed_ns", analytical.elapsed_ns);
     put!("flash_reserve_available_raw", reserve_available);
     put!(
         "flash_loan_fee_sf",
@@ -834,15 +875,15 @@ fn evaluate_candidate_inner(
     );
     put!("leg_a_amount_out_raw", plan.leg_a.amount_out);
     put!("leg_b_amount_out_raw", plan.leg_b.amount_out);
-    put!("multi_hop_total_legs", bellman.plan.legs.len());
+    put!("multi_hop_total_legs", analytical.plan.legs.len());
     put!(
         "multi_hop_aggregate_fee_components",
         serde_json::json!({
-            "dex_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.fee).collect::<Vec<_>>(),
-            "protocol_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.protocol_fee).collect::<Vec<_>>(),
-            "creator_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.creator_fee).collect::<Vec<_>>(),
-            "input_transfer_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.input_transfer_fee).collect::<Vec<_>>(),
-            "output_transfer_fee_raw_by_hop": bellman.plan.legs.iter().map(|leg| leg.output_transfer_fee).collect::<Vec<_>>()
+            "dex_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.fee).collect::<Vec<_>>(),
+            "protocol_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.protocol_fee).collect::<Vec<_>>(),
+            "creator_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.creator_fee).collect::<Vec<_>>(),
+            "input_transfer_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.input_transfer_fee).collect::<Vec<_>>(),
+            "output_transfer_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.output_transfer_fee).collect::<Vec<_>>()
         })
     );
     put!("total_repayment_raw", plan.total_repayment);
@@ -906,12 +947,6 @@ fn evaluate_candidate_inner(
         "leg_b_output_transfer_fee_raw",
         plan.leg_b.output_transfer_fee
     );
-    put!("optimizer_evaluated", bellman.candidates_evaluated);
-    put!("optimizer_infeasible", optimizer_infeasible);
-    put!("optimizer_skipped_by_budget", bellman.skipped_by_budget);
-    put!("optimizer_total_candidates", bellman.total_candidate_inputs);
-    put!("depth_capped_max_raw", Value::Null);
-    put!("analytic_estimate_raw", Value::Null);
     put!("monitored_account_keys", sorted_monitored_keys);
 
     Ok(Value::Object(report))

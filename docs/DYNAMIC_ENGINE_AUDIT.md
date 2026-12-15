@@ -89,3 +89,12 @@ and authoritative for lamport costs; the gate recomputes lamport totals from
 the ledger itself. Duplicate accounting is prevented by ledger rebuild on
 repricing (lib.rs:112 comment in arb-strategy/src/lib.rs) — covered by the
 repricing tests in arb-executor.
+
+
+## Analytical principal sizing (December 2026)
+
+The production amount-selection path now avoids candidate-amount probing. Each adapter provides fee-adjusted, contiguous analytical curve segments. The route composes their M?bius transforms and solves the marginal-net-profit condition on each analytically derived interval. Kamino minimum/proportional origination fees and Jito minimum/proportional/capped profit-share branches are modeled; fixed transaction costs are included but do not change the derivative while constant.
+
+Raydium CPMM and eligible DAMM v2 pools have a full rational curve. Raydium CLMM currently exposes only its active tick; Meteora DLMM exposes only hydrated fixed-fee bins (without limit-order depth). These partial profiles are accepted only if the derivative turns before their known edge; otherwise the route is rejected. Variable fee and Token-2022 transfer-fee cases do not receive a guessed curve. See docs/12-analytical-dynamic-loan-sizing.md.
+
+The actual selected amount is quoted once and remains subject to exact fee-ledger, risk, measured-CU, final-priority-fee and simulation gates. Because CU can vary as ticks/bins are crossed, final measured execution costs can still reject the analytical optimum; the engine deliberately does not try alternative principals.

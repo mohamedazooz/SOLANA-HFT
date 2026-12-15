@@ -17,8 +17,8 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AdapterRejection, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity,
-    PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary,
+    DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -199,8 +199,8 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        let account = decode_mint(snap, &snap.owner)?;
-        Ok((account.data, account.owner))
+        let account_data = decode_mint(snap, &snap.owner)?;
+        Ok((account_data, snap.owner))
     }
 
     fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
@@ -379,6 +379,228 @@ fn digest_keys(pool: &Pubkey, state: &ClmmPoolState) -> Vec<Pubkey> {
 }
 
 impl DexAdapter for RaydiumClmmAdapter {
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        let loaded = self.load_quote_state(pool, view).ok()?;
+        let state = &loaded.pool;
+        let zero_for_one = swap_for_y.0;
+        if state.liquidity == 0 || state.dynamic_fee_enabled {
+            return None;
+        }
+        let fee_rate = loaded.config.trade_fee_rate;
+        if fee_rate >= 1_000_000 {
+            return None;
+        }
+        let fee_keep = 1_000_000u128.checked_sub(u128::from(fee_rate))?;
+        if fee_keep == 0 {
+            return None;
+        }
+
+        // Amount-dependent Token-2022 transfer fees cannot be collapsed into
+        // one rational segment. Reject until the exact epoch fee curve is
+        // exposed as additional analytic segments.
+        let epoch = view.clock.epoch;
+        let (input_mint_bytes, output_mint_bytes) = if zero_for_one {
+            (&loaded.mint_0_bytes, &loaded.mint_1_bytes)
+        } else {
+            (&loaded.mint_1_bytes, &loaded.mint_0_bytes)
+        };
+        if transfer_fee(input_mint_bytes, epoch, u64::MAX).ok()? != 0
+            || transfer_fee(output_mint_bytes, epoch, u64::MAX).ok()? != 0
+        {
+            return None;
+        }
+
+        let extension = self.bitmap_extension(pool, view).ok()?;
+        let starts = self
+            .tick_array_starts_in_direction(
+                pool,
+                state,
+                extension.as_ref().map(|(_, value)| value),
+                zero_for_one,
+                self.max_tick_arrays,
+            )
+            .ok()?;
+        if starts.is_empty() {
+            return None;
+        }
+        let arrays = starts
+            .iter()
+            .map(|start| {
+                let key = derive_tick_array_pda(pool, *start, &self.program_id);
+                self.decode_tick_array(view.require(&key)?)
+            })
+            .collect::<ArbResult<Vec<_>>>()
+            .ok()?;
+
+        let fee_on_input = state.is_fee_on_input(zero_for_one);
+        let q64 = 1u128.checked_shl(64)?;
+        let mut current_sqrt = state.sqrt_price_x64;
+        let mut current_liquidity = state.liquidity;
+        // On an exact tick boundary the on-chain walker has already crossed
+        // that tick for zero_for_one and begins at the preceding tick.
+        let mut current_tick = if zero_for_one
+            && get_sqrt_price_at_tick(state.tick_current).ok()? == state.sqrt_price_x64
+        {
+            state.tick_current.checked_sub(1)?
+        } else {
+            state.tick_current
+        };
+        let mut input_start = 0u128;
+        let mut output_start = 0u128;
+        let mut segments = Vec::new();
+        let mut walked_ticks = 0usize;
+
+        for array in &arrays {
+            let is_current_array =
+                ClmmTickArrayState::get_array_start_index(current_tick, state.tick_spacing)
+                    == array.start_tick_index;
+            let mut next_tick = if is_current_array {
+                array.next_initialized_tick(current_tick, state.tick_spacing, zero_for_one)
+            } else {
+                array.first_initialized_tick(zero_for_one)
+            };
+
+            while let Some(tick_state) = next_tick {
+                walked_ticks = walked_ticks.checked_add(1)?;
+                if walked_ticks > self.max_walk_steps {
+                    break;
+                }
+                // The transaction quote walker rejects limit-order ticks when
+                // crossed. They are not representable by the MM curve model.
+                // Also guard direction explicitly: at an array boundary the
+                // first initialized tick in the current array can sit behind
+                // the current sqrt price for a zero-for-one walk.
+                if (zero_for_one && tick_state.tick >= current_tick)
+                    || (!zero_for_one && tick_state.tick <= current_tick)
+                {
+                    break;
+                }
+                if tick_state.has_limit_orders() || !tick_state.has_liquidity() {
+                    return None;
+                }
+                let target_sqrt = get_sqrt_price_at_tick(tick_state.tick).ok()?;
+                let (input_net, output_gross) = if current_liquidity == 0 {
+                    (0, 0)
+                } else {
+                    get_delta_amounts_for_swap(
+                        current_sqrt,
+                        target_sqrt,
+                        current_liquidity,
+                        zero_for_one,
+                    )
+                    .ok()?
+                };
+
+                if input_net > 0 && output_gross > 0 {
+                    let input_capacity = if fee_on_input {
+                        crate::u256::mul_div_ceil_256(
+                            U256::from_u128(u128::from(input_net)),
+                            1_000_000,
+                            U256::from_u128(fee_keep),
+                        )?
+                    } else {
+                        u128::from(input_net)
+                    };
+                    let output_net = if fee_on_input {
+                        u128::from(output_gross)
+                    } else {
+                        let fee = crate::u256::mul_div_ceil_256(
+                            U256::from_u128(u128::from(output_gross)),
+                            u128::from(fee_rate),
+                            U256::from_u128(1_000_000),
+                        )?;
+                        u128::from(output_gross).checked_sub(fee)?
+                    };
+                    if input_capacity == 0 || output_net == 0 {
+                        return None;
+                    }
+
+                    let sqrt = U256::from_u128(current_sqrt);
+                    let square = sqrt.checked_mul_u128(current_sqrt)?;
+                    let price_q64 = if zero_for_one {
+                        square.checked_shr(64)?
+                    } else {
+                        U256::from_u128(1).checked_shl(192)?.checked_div(square)?
+                    };
+                    if price_q64.hi != 0 || price_q64.lo == 0 {
+                        return None;
+                    }
+                    let (marginal_rate_num, marginal_rate_den) = reduce_ratio(
+                        price_q64.lo.checked_mul(fee_keep)?,
+                        q64.checked_mul(1_000_000)?,
+                    )?;
+
+                    // Keep the virtual reserve exact as a rational. R = L/sqrt(P)
+                    // for token0 input and L*sqrt(P) for token1 input.
+                    let (virtual_num, virtual_den) = if zero_for_one {
+                        reduce_product_ratio(current_liquidity, q64, current_sqrt)?
+                    } else {
+                        reduce_product_ratio(current_liquidity, current_sqrt, q64)?
+                    };
+                    let (virtual_input_reserve_num, virtual_input_reserve_den) = if fee_on_input {
+                        reduce_product_ratio(
+                            virtual_num,
+                            1_000_000,
+                            virtual_den.checked_mul(fee_keep)?,
+                        )?
+                    } else {
+                        (virtual_num, virtual_den)
+                    };
+
+                    segments.push(AnalyticCurveSegment {
+                        input_start,
+                        output_start,
+                        input_capacity,
+                        marginal_rate_num,
+                        marginal_rate_den,
+                        virtual_input_reserve_num,
+                        virtual_input_reserve_den,
+                    });
+                    input_start = input_start.checked_add(input_capacity)?;
+                    output_start = output_start.checked_add(output_net)?;
+                }
+
+                // Match swap.rs: liquidity_net is negated on zero_for_one.
+                let liquidity_delta = if zero_for_one {
+                    tick_state.liquidity_net.checked_neg()?
+                } else {
+                    tick_state.liquidity_net
+                };
+                current_liquidity = if liquidity_delta < 0 {
+                    current_liquidity.checked_sub(liquidity_delta.unsigned_abs())?
+                } else {
+                    current_liquidity.checked_add(liquidity_delta.unsigned_abs())?
+                };
+                current_sqrt = target_sqrt;
+                current_tick = if zero_for_one {
+                    tick_state.tick.checked_sub(1)?
+                } else {
+                    tick_state.tick
+                };
+                next_tick =
+                    array.next_initialized_tick(current_tick, state.tick_spacing, zero_for_one);
+            }
+
+            if walked_ticks > self.max_walk_steps {
+                break;
+            }
+        }
+
+        (!segments.is_empty()).then_some(AnalyticCurveProfile {
+            segments,
+            monotone_concave: true,
+            // Account arrays can be capped by max_tick_arrays or omitted from
+            // the coherent view. The optimizer only accepts this partial curve
+            // if marginal profit has already turned non-positive at its edge.
+            complete: false,
+        })
+    }
+
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
         PoolMechanism::ConcentratedTick
     }
@@ -867,6 +1089,29 @@ impl DexAdapter for RaydiumClmmAdapter {
             data,
         })
     }
+}
+
+fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
+    if numerator == 0 || denominator == 0 {
+        return None;
+    }
+    let divisor = gcd(numerator, denominator);
+    numerator /= divisor;
+    denominator /= divisor;
+    Some((numerator, denominator))
+}
+
+fn reduce_product_ratio(mut a: u128, mut b: u128, mut denominator: u128) -> Option<(u128, u128)> {
+    if a == 0 || b == 0 || denominator == 0 {
+        return None;
+    }
+    let first = gcd(a, denominator);
+    a /= first;
+    denominator /= first;
+    let second = gcd(b, denominator);
+    b /= second;
+    denominator /= second;
+    reduce_ratio(a.checked_mul(b)?, denominator)
 }
 
 fn gcd(a: u128, b: u128) -> u128 {
