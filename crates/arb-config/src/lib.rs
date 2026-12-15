@@ -1064,6 +1064,7 @@ mod tests {
 
     fn canary_risk_caps() -> RiskConfig {
         RiskConfig {
+            min_net_profit_raw: 1,
             max_notional_raw: CANARY_MAX_NOTIONAL_RAW,
             max_daily_loss_lamports: CANARY_MAX_DAILY_LOSS_LAMPORTS,
             max_trades_per_minute: CANARY_MAX_TRADES_PER_MINUTE,
@@ -1433,10 +1434,16 @@ mod tests {
     #[test]
     fn risk_env_overrides_cannot_widen_a_canary_run() {
         let _env_guard = env_test_lock();
-        let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE", "MAX_NOTIONAL_RAW"]);
+        let _env = EnvSnapshot::take(&[
+            "APP_MODE",
+            "CONFIG_PROFILE",
+            "MAX_NOTIONAL_RAW",
+            "MIN_NET_PROFIT_RAW",
+        ]);
         unsafe {
             std::env::set_var("APP_MODE", "canary");
             std::env::set_var("MAX_NOTIONAL_RAW", "UNLIMITED");
+            std::env::set_var("MIN_NET_PROFIT_RAW", "1");
         }
         let cfg = Config::default()
             .with_env_overrides()
@@ -1881,7 +1888,21 @@ mod tests {
         };
         assert!(mainnet_zero_profit
             .validate_with_live_authorization(true)
-            .is_ok());
+            .is_err());
+    }
+
+    #[test]
+    fn negative_min_net_profit_is_rejected_in_all_modes() {
+        let mut cfg = Config::default();
+        cfg.risk.min_net_profit_raw = -1;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn min_net_profit_must_fit_the_onchain_u64_output_floor() {
+        let mut cfg = Config::default();
+        cfg.risk.min_net_profit_raw = i128::from(u64::MAX) + 1;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
@@ -2372,6 +2393,7 @@ mod tests {
             "RPC_HTTP_URL",
             "SIGNER_BACKEND",
             "I_UNDERSTAND_LIVE_TRADING",
+            "MIN_NET_PROFIT_RAW",
         ];
         let previous: Vec<_> = keys
             .iter()
@@ -2385,6 +2407,7 @@ mod tests {
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
             std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
             std::env::set_var("SIGNER_BACKEND", "env");
+            std::env::set_var("MIN_NET_PROFIT_RAW", "1");
         }
         let without_ack = Config::default().with_env_overrides();
         assert!(
@@ -2428,6 +2451,10 @@ mod tests {
             enable_live_submit,
             signer_backend: SignerBackend::EnvKeypair,
             rpc_http_url: Some("https://rpc.example".into()),
+            risk: RiskConfig {
+                min_net_profit_raw: 1,
+                ..RiskConfig::default()
+            },
             ..Config::default()
         };
         // shadow + live flag: rejected even with the acknowledgment.
