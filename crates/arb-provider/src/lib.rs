@@ -97,15 +97,22 @@ impl ProviderRegistry {
         self.health[idx] = HealthState::new();
     }
 
-    fn mark_failure(&mut self, idx: usize) {
+    fn mark_failure(&mut self, idx: usize, err: &ArbError) {
+        let rate_limited = rpc_transport::is_rate_limit_error(err);
         let state = &mut self.health[idx];
         state.consecutive_failures += 1;
-        if state.consecutive_failures >= self.max_failures_before_cooldown {
-            state.unavailable_until_ms = Self::now_ms() + self.cooldown_ms;
+        if rate_limited || state.consecutive_failures >= self.max_failures_before_cooldown {
+            let cooldown = if rate_limited {
+                self.cooldown_ms.max(5_000)
+            } else {
+                self.cooldown_ms
+            };
+            state.unavailable_until_ms = Self::now_ms() + cooldown;
             warn!(
                 provider = %self.providers[idx].provider_id(),
                 failures = state.consecutive_failures,
-                "provider cooled down"
+                rate_limited,
+                "provider cooled down immediately"
             );
         }
     }
@@ -132,7 +139,7 @@ impl ProviderRegistry {
                         error = %e,
                         "provider fetch failed; failing over"
                     );
-                    self.mark_failure(idx);
+                    self.mark_failure(idx, &e);
                 }
             }
         }
@@ -161,7 +168,7 @@ impl ProviderRegistry {
                         error = %e,
                         "provider snapshot bundle failed; failing over without mixing providers"
                     );
-                    self.mark_failure(idx);
+                    self.mark_failure(idx, &e);
                 }
             }
         }
@@ -184,7 +191,7 @@ impl ProviderRegistry {
                         error = %e,
                         "provider clock fetch failed; failing over"
                     );
-                    self.mark_failure(idx);
+                    self.mark_failure(idx, &e);
                 }
             }
         }

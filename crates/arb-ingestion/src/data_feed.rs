@@ -392,6 +392,7 @@ fn run_worker(
         let mut log_programs = BTreeSet::<Pubkey>::new();
         let mut endpoint_index = 0usize;
         let mut backoff = Duration::from_millis(500);
+        let mut consecutive_ws_failures = 0usize;
         let mut first_ready_tx = Some(first_ready_tx);
 
         loop {
@@ -556,11 +557,18 @@ fn run_worker(
                     },
                 );
                 endpoint_index = (endpoint_index + 1) % endpoints.len();
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(15));
+                consecutive_ws_failures = consecutive_ws_failures.saturating_add(1);
+                // Fail over immediately across remaining providers without sleeping;
+                // only back off after a full pass where every endpoint failed.
+                if consecutive_ws_failures >= endpoints.len() {
+                    consecutive_ws_failures = 0;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                }
                 continue;
             }
 
+            consecutive_ws_failures = 0;
             confirmed_subscriptions.store(account_tasks.len(), Ordering::Release);
             healthy.store(true, Ordering::Release);
             if let Some(ready) = first_ready_tx.take() {
@@ -708,8 +716,14 @@ fn run_worker(
             }
             drop(client);
             endpoint_index = (endpoint_index + 1) % endpoints.len();
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(15));
+            consecutive_ws_failures = consecutive_ws_failures.saturating_add(1);
+            // Rotate to the next WebSocket provider immediately on failure;
+            // back off only after cycling through all configured endpoints.
+            if consecutive_ws_failures >= endpoints.len() {
+                consecutive_ws_failures = 0;
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(15));
+            }
         }
     });
 }

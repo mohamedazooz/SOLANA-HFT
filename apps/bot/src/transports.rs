@@ -12,14 +12,13 @@ use arb_provider::PooledRpcTransport;
 use arb_strategy::risk::RiskLedger;
 use arb_tx::{KeypairV1, SealedV1};
 use serde_json::json;
-use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
-use solana_sdk::commitment_config::CommitmentConfig;
+use solana_sdk::hash::Hash;
 use solana_sdk::signature::Signature;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::rpc::provider_transport_error;
 use crate::util::now_ms;
 
 /// Persists the transaction signature synchronously before the signed bytes
@@ -152,18 +151,18 @@ fn parse_simulation_units_consumed(value: &serde_json::Value) -> ArbResult<u64> 
         })
 }
 
-/// RPC blockhash transport with short TTL caching (B1) to avoid redundant
-/// blocking RPC calls across rapid WebSocket batches.
+/// RPC blockhash transport with short TTL caching (B1) and immediate
+/// pooled failover across all configured RPC endpoints on 429 or transport error.
 pub(crate) struct RpcBlockhashSource {
-    pub(crate) rpc: RpcClient,
+    pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) cache: Mutex<Option<(Instant, BlockhashContext, u64)>>,
     pub(crate) ttl: Duration,
 }
 
 impl RpcBlockhashSource {
-    pub(crate) fn new(rpc: RpcClient) -> Self {
+    pub(crate) fn new(transport: Arc<PooledRpcTransport>) -> Self {
         Self {
-            rpc,
+            transport,
             cache: Mutex::new(None),
             ttl: Duration::from_millis(400),
         }
@@ -179,17 +178,47 @@ impl BlockhashSource for RpcBlockhashSource {
                 }
             }
         }
-        let (hash, last_valid_block_height) = self
-            .rpc
-            .get_latest_blockhash_with_commitment(CommitmentConfig::confirmed())
-            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
+        let result = self
+            .transport
+            .call_with_failover("getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
+        let value = result.get("value").ok_or_else(|| {
+            ArbError::Provider(arb_errors::ProviderError::Transport(
+                "getLatestBlockhash: response missing value".into(),
+            ))
+        })?;
+        let hash_str = value
+            .get("blockhash")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                ArbError::Provider(arb_errors::ProviderError::Transport(
+                    "getLatestBlockhash: response missing blockhash".into(),
+                ))
+            })?;
+        let hash = Hash::from_str(hash_str).map_err(|e| {
+            ArbError::Provider(arb_errors::ProviderError::Transport(format!(
+                "getLatestBlockhash: invalid blockhash {hash_str}: {e}"
+            )))
+        })?;
+        let last_valid_block_height = value
+            .get("lastValidBlockHeight")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                ArbError::Provider(arb_errors::ProviderError::Transport(
+                    "getLatestBlockhash: response missing lastValidBlockHeight".into(),
+                ))
+            })?;
         let ctx = BlockhashContext {
             hash,
             last_valid_block_height,
         };
-        if let Ok(height) = self.rpc.get_block_height() {
-            if let Ok(mut guard) = self.cache.lock() {
-                *guard = Some((Instant::now(), ctx, height));
+        if let Ok(height_val) = self
+            .transport
+            .call_with_failover("getBlockHeight", json!([{"commitment": "confirmed"}]))
+        {
+            if let Some(height) = height_val.as_u64() {
+                if let Ok(mut guard) = self.cache.lock() {
+                    *guard = Some((Instant::now(), ctx, height));
+                }
             }
         }
         Ok(ctx)
@@ -203,9 +232,14 @@ impl BlockhashSource for RpcBlockhashSource {
                 }
             }
         }
-        self.rpc
-            .get_block_height()
-            .map_err(|e| provider_transport_error(&self.rpc.url(), e))
+        let val = self
+            .transport
+            .call_with_failover("getBlockHeight", json!([{"commitment": "confirmed"}]))?;
+        val.as_u64().ok_or_else(|| {
+            ArbError::Provider(arb_errors::ProviderError::Transport(
+                "getBlockHeight: response is not u64".into(),
+            ))
+        })
     }
 }
 

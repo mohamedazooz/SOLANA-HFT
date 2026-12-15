@@ -37,6 +37,14 @@ pub struct PooledRpcTransport {
     policy: RpcTransportPolicy,
 }
 
+pub(crate) fn is_rate_limit_error(err: &ArbError) -> bool {
+    let msg = err.to_string();
+    msg.contains("429")
+        || msg.contains("Too Many Requests")
+        || msg.contains("too many requests")
+        || msg.contains("-32429")
+}
+
 impl PooledRpcTransport {
     pub fn new(endpoints: Vec<String>, policy: RpcTransportPolicy) -> ArbResult<Self> {
         let cleaned: Vec<String> = endpoints
@@ -94,20 +102,28 @@ impl PooledRpcTransport {
         }
     }
 
-    fn mark_failure(&self, idx: usize) {
+    fn mark_failure(&self, idx: usize, err: &ArbError) {
+        let rate_limited = is_rate_limit_error(err);
         let mut guard = self
             .health
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(h) = guard.get_mut(idx) {
             h.consecutive_failures = h.consecutive_failures.saturating_add(1);
-            if h.consecutive_failures >= self.policy.max_failures_before_cooldown.max(1) {
-                h.unavailable_until_ms =
-                    Self::now_ms().saturating_add(self.policy.cooldown.as_millis() as u64);
+            if rate_limited
+                || h.consecutive_failures >= self.policy.max_failures_before_cooldown.max(1)
+            {
+                let cooldown = if rate_limited {
+                    self.policy.cooldown.max(Duration::from_secs(5))
+                } else {
+                    self.policy.cooldown
+                };
+                h.unavailable_until_ms = Self::now_ms().saturating_add(cooldown.as_millis() as u64);
                 warn!(
                     endpoint = %redact_url(&self.endpoints[idx]),
                     failures = h.consecutive_failures,
-                    "pooled rpc endpoint entered cooldown"
+                    rate_limited,
+                    "pooled rpc endpoint entered cooldown; failing over immediately"
                 );
             }
         }
@@ -169,7 +185,7 @@ impl PooledRpcTransport {
                     return Ok(val);
                 }
                 Err(err) => {
-                    self.mark_failure(idx);
+                    self.mark_failure(idx, &err);
                     last_err = Some(err);
                 }
             }
@@ -182,7 +198,7 @@ impl PooledRpcTransport {
                         return Ok(val);
                     }
                     Err(err) => {
-                        self.mark_failure(idx);
+                        self.mark_failure(idx, &err);
                         last_err = Some(err);
                     }
                 }
@@ -295,5 +311,61 @@ mod tests {
             Some(12345)
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn first_429_immediately_cools_down_and_fails_over_without_wait() {
+        let rl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rl_addr = rl_listener.local_addr().unwrap();
+        let rl_handle = std::thread::spawn(move || {
+            let (mut stream, _) = rl_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp =
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).unwrap();
+            let _ = stream.flush();
+        });
+
+        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = ok_listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"jsonrpc":"2.0","id":1,"result":42}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                let _ = stream.flush();
+            }
+        });
+
+        let transport = PooledRpcTransport::new(
+            vec![format!("http://{rl_addr}"), format!("http://{ok_addr}")],
+            RpcTransportPolicy {
+                request_timeout: Duration::from_secs(2),
+                // Even with threshold=3, a 429 must immediately cool down on hit #1.
+                max_failures_before_cooldown: 3,
+                cooldown: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+
+        let v1 = transport
+            .call_with_failover("getBlockHeight", Value::Array(vec![]))
+            .unwrap();
+        assert_eq!(v1.as_u64(), Some(42));
+        // Second call must skip rl_addr immediately (already in cooldown) and hit ok_addr.
+        let v2 = transport
+            .call_with_failover("getBlockHeight", Value::Array(vec![]))
+            .unwrap();
+        assert_eq!(v2.as_u64(), Some(42));
+        rl_handle.join().unwrap();
+        ok_handle.join().unwrap();
     }
 }

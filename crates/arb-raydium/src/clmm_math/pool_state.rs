@@ -182,7 +182,13 @@ impl ClmmDynamicFeeInfo {
             .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rounding overflow".into()))?
             / denominator;
         let surcharge = u32::try_from(surcharge.min(100_000)).unwrap_or(100_000);
-        Ok(base_fee_rate.saturating_add(surcharge).min(100_000))
+        // Checked addition: a corrupt `base_fee_rate` above the cap must be
+        // rejected explicitly, not silently clamped by saturation. The
+        // on-chain cap of 100_000 still applies to the summed rate.
+        let total = base_fee_rate
+            .checked_add(surcharge)
+            .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rate overflow".into()))?;
+        Ok(total.min(100_000))
     }
 }
 

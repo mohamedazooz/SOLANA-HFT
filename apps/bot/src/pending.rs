@@ -435,6 +435,20 @@ impl Bot {
             self.metrics
                 .deviation_cumulative_lamports
                 .fetch_add(deviation_lamports, Ordering::Relaxed);
+            if let Ok(tg) = self.telegram.lock() {
+                tg.record_settlement(&crate::telegram::SettlementSummary {
+                    signature: reconciled.signature.clone(),
+                    slot: reconciled.slot,
+                    execution_succeeded: reconciled.execution_succeeded,
+                    realized_pnl_lamports: reconciled.realized_pnl_lamports,
+                    expected_net_profit_lamports: pending.expected_net_profit_lamports,
+                    fee_lamports: reconciled.meta_fee_lamports,
+                    tip_lamports: reconciled.tip_lamports,
+                    ata_rent_delta_lamports: reconciled.ata_rent_delta_lamports,
+                    compute_units_consumed: reconciled.compute_units_consumed,
+                    loan_token_delta_raw: reconciled.loan_token_delta_raw,
+                });
+            }
         }
         if let Some((pool_a, pool_b, loan_amount)) = self.pending_exposures.remove(signature) {
             if let Some(exposure) = &self.engine.pool_exposure {

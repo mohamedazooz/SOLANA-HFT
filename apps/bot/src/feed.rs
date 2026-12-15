@@ -275,12 +275,17 @@ pub(crate) fn process_account_updates(
 }
 
 pub(crate) fn record_cycle_outcome(
-    _bot: &Bot,
+    bot: &Bot,
     cycle: u64,
     had_error: bool,
     consecutive_failures: &mut u32,
     max_consecutive_failures: u32,
 ) -> bool {
+    let snapshot = bot.dashboard_snapshot(cycle);
+    if let Ok(mut tg) = bot.telegram.lock() {
+        tg.update_dashboard_snapshot(snapshot);
+        tg.maybe_flush();
+    }
     if had_error {
         *consecutive_failures += 1;
         warn!(
