@@ -1829,6 +1829,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         final_rejection_reason_counts
     );
     put!("positive_route_measurements", positive_route_measurements);
+    put!("positive_candidate_measurements", positive_candidate_measurements);
+    put!("positive_selected_route_identity_count", positive_selected_route_identity_count);
+    put!(
+        "positive_selected_route_duplicate_candidate_count",
+        positive_selected_route_duplicate_candidate_count
+    );
+    put!(
+        "fully_costed_selected_route_identity_count",
+        fully_costed_selected_route_identity_count
+    );
     put!("ws_subscribed_account_count", ws_account_keys.len());
     put!("ws_account_notifications", ws_notifications);
     put!(
@@ -1931,7 +1941,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("candidate_routes", report_routes);
     put!("exact_quote_evaluations", exact_evaluations);
     put!("positive_candidate_count", positive_candidate_count);
+    put!("positive_selected_route_identity_count", positive_selected_route_identity_count);
+    put!(
+        "positive_selected_route_duplicate_candidate_count",
+        positive_selected_route_duplicate_candidate_count
+    );
     put!("fully_costed_candidate_count", fully_costed_candidate_count);
+    put!(
+        "fully_costed_selected_route_identity_count",
+        fully_costed_selected_route_identity_count
+    );
     put!(
         "positive_estimate_costs_incomplete_count",
         positive_estimate_count
@@ -1939,8 +1958,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "measurement_semantics",
         serde_json::json!({
-            "route_counts": "final unique candidate routes, each represented by its latest exact evaluation",
-            "positive_count": "unique routes with a positive_* final status; repeated WebSocket evaluations are not additional opportunities",
+            "route_counts": "final candidate route identities, each represented by its latest exact evaluation; reversed two-pool search candidates are deduplicated because Bellman evaluates both orders",
+            "positive_candidate_count": "candidate evaluations with a positive_* status; may include multiple candidate paths that Bellman maps to the same selected route",
+            "positive_selected_route_identity_count": "unique ordered optimizer-selected routes after grouping by flash reserve, loan mint, ordered pools, and directions",
+            "positive_selected_route_duplicate_candidate_count": "extra positive candidate evaluations that map to an already-counted optimizer-selected route",
+            "positive_route_measurements": "one row per unique optimizer-selected route; candidate provenance is retained in candidate_route_indices and candidate_route_references",
             "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
             "not_included": "routes outside an explicit exact quote budget are reported separately and are not counted as negative",
             "no_live_execution": true
@@ -1990,8 +2012,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "unquoted_routes": unquoted_candidate_route_count,
             "exact_budget_exhausted_routes": exact_budget_exhausted_route_count,
             "final_route_status_counts": final_route_status_counts.clone(),
-            "positive_routes": positive_candidate_count,
-            "fully_costed_positive_routes_requiring_simulation": fully_costed_candidate_count,
+            "positive_candidate_evaluations": positive_candidate_count,
+            "positive_routes": positive_selected_route_identity_count,
+            "positive_selected_route_duplicates": positive_selected_route_duplicate_candidate_count,
+            "fully_costed_positive_routes_requiring_simulation": fully_costed_selected_route_identity_count,
             "positive_estimates_with_incomplete_costs": positive_estimate_count,
             "simulation_enabled": scanner_simulation_enabled(),
             "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
