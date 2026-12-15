@@ -370,7 +370,7 @@ fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
 }
 
 #[test]
-fn builds_both_directions_for_cross_dex_pair() {
+fn cross_dex_pool_pair_is_scheduled_once_per_distinct_loan_mint() {
     let mint_x = Pubkey::new_unique();
     let mint_y = Pubkey::new_unique();
     let dlmm = pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM");
@@ -386,19 +386,24 @@ fn builds_both_directions_for_cross_dex_pair() {
     let reserves = HashMap::from([(mint_x, reserve_x), (mint_y, reserve_y)]);
     let routes = build_candidates(&[dlmm.clone(), clmm.clone()], &reserves, None);
 
-    assert_eq!(routes.len(), 4);
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_x && r.pool_a == dlmm.key && r.pool_b == clmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_x && r.pool_a == clmm.key && r.pool_b == dlmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_y && r.pool_a == dlmm.key && r.pool_b == clmm.key));
-    assert!(routes
-        .iter()
-        .any(|r| r.loan_mint == mint_y && r.pool_a == clmm.key && r.pool_b == dlmm.key));
+    assert_eq!(routes.len(), 2);
+    for loan_mint in [mint_x, mint_y] {
+        let matching = routes
+            .iter()
+            .filter(|route| route.loan_mint == loan_mint)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            matching.len(),
+            1,
+            "a reversed pool order must not create a second exact quote for the same loan mint"
+        );
+        let route = matching[0];
+        assert!(
+            (route.pool_a == dlmm.key && route.pool_b == clmm.key)
+                || (route.pool_a == clmm.key && route.pool_b == dlmm.key)
+        );
+        assert_eq!(route.route_hops.len(), 2);
+    }
 }
 
 #[test]
