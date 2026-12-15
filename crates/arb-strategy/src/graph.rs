@@ -1693,14 +1693,22 @@ where
     } else {
         max_candidates
     };
+    // Reserve a bounded portion for refinement around the best globally
+    // sampled amount. Small budgets stay focused on broad coverage.
+    let refinement_budget = if budget_total >= 8 {
+        (budget_total / 4).max(1)
+    } else {
+        0
+    };
+    let coarse_budget = budget_total.saturating_sub(refinement_budget).max(1);
 
     // Map only this route's hydrated pool/bin/tick/range boundaries back
     // into loan-mint inputs before sampling the coarse grid. The helper follows
     // the ordered route prefixes directly; exact quotes remain authoritative.
     let depth_groups =
         collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
-    let boundary_center_budget = if budget_total >= 6 {
-        budget_total / 4
+    let boundary_center_budget = if coarse_budget >= 6 {
+        coarse_budget / 4
     } else {
         0
     };
@@ -1710,10 +1718,10 @@ where
         bounds.min_loan_amount,
         bounds.max_loan_amount,
         &boundary_centers,
-        budget_total,
+        coarse_budget,
     );
     let grid =
-        select_budgeted_candidate_inputs(&all_candidate_inputs, &boundary_centers, budget_total);
+        select_budgeted_candidate_inputs(&all_candidate_inputs, &boundary_centers, coarse_budget);
 
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
@@ -1733,7 +1741,9 @@ where
         max_safe_input: 0,
         evaluated: 0,
         infeasible: 0,
-        budget: budget_total,
+        // The coarse grid is fully evaluated above; reserve only the remainder
+        // for the local refinement phase.
+        budget: budget_total.saturating_sub(grid.len()),
     };
 
     let probe = |amount: u64, st: &mut SearchState| {
