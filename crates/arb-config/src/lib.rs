@@ -606,7 +606,7 @@ impl Default for RuntimeConfig {
             max_landing_polls_per_tick: 4,
             startup_probe_timeout_ms: 5_000,
             rpc_request_timeout_ms: 10_000,
-            rpc_max_failures_before_cooldown: 3,
+            rpc_max_failures_before_cooldown: 1,
             rpc_cooldown_ms: 1_000,
             metrics_read_timeout_ms: 500,
             metrics_write_timeout_ms: 2_000,

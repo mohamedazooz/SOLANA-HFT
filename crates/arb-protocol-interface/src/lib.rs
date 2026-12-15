@@ -99,6 +99,46 @@ impl ProtocolQuote {
     pub fn gross_input_debit(&self) -> u64 {
         self.consumed_input
     }
+
+    /// Output before the output-side Token-2022 transfer fee is withheld:
+    /// `amount_out + output_transfer_fee` (checked).
+    ///
+    /// This is the normalized `output_before_transfer_fee_raw` of
+    /// `Solana-DeFi-Knowledge/03-ARBITRAGE-HFT/PROTOCOL-QUOTE-MATH.md`.
+    /// It is *not* before protocol-native fees: a creator fee charged on the
+    /// output (see [`Self::creator_fee_on_output`]) is already deducted by
+    /// the adapter before the transfer fee is applied.
+    pub fn output_before_output_transfer_fee(&self) -> Result<u64, arb_errors::MathError> {
+        self.amount_out
+            .checked_add(self.output_transfer_fee)
+            .ok_or(arb_errors::MathError::AddOverflow)
+    }
+
+    /// Gross trade fee in `fee_mint`: non-protocol share plus its protocol
+    /// subset, `fee + protocol_fee` (checked).
+    ///
+    /// `creator_fee` is deliberately excluded: it is disjoint from the
+    /// trade-fee split and may be denominated in the input or the output
+    /// mint (`creator_fee_mint`), so adding it here could mix mints. The
+    /// result is an allocation total for reporting, never an extra debit on
+    /// top of `consumed_input` / `amount_out`.
+    pub fn gross_trade_fee(&self) -> Result<u64, arb_errors::MathError> {
+        self.fee
+            .checked_add(self.protocol_fee)
+            .ok_or(arb_errors::MathError::AddOverflow)
+    }
+
+    /// Whether the trade fee is denominated in the input mint, i.e. charged
+    /// on the input side, for a quote whose input mint is `input_mint`.
+    ///
+    /// Derived solely from `fee_mint` equality: adapters set `fee_mint` to
+    /// the mint the fee is actually collected in (input mint for
+    /// fee-on-input pools, output mint for fee-on-output pools). When the
+    /// gross trade fee is zero this reports the denomination side only and
+    /// carries no economic weight.
+    pub fn fee_on_input(&self, input_mint: &Pubkey) -> bool {
+        &self.fee_mint == input_mint
+    }
 }
 
 /// Fail reasons that are intrinsic to adapter/pool compatibility, surfaced as
@@ -521,6 +561,45 @@ mod tests {
         };
         assert_eq!(q.gross_input_debit(), 100);
         assert_eq!(q.end_bin, Some(42));
+    }
+
+    #[test]
+    fn normalized_quote_derivations_are_checked_and_mint_scoped() {
+        let fee_mint = Pubkey::new_unique();
+        let mut q = ProtocolQuote {
+            amount_out: 90,
+            consumed_input: 100,
+            fee: 10,
+            fee_mint,
+            protocol_fee: 1,
+            creator_fee: 7,
+            creator_fee_mint: Pubkey::new_unique(),
+            creator_fee_on_output: true,
+            input_transfer_fee: 0,
+            output_transfer_fee: 10,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: vec![],
+            required_accounts: vec![],
+            provenance: QuoteProvenance::from_snapshots(&view().clock, UnixTimestampNs(1), []),
+        };
+        // output_before = 90 + 10; gross trade fee = 10 + 1 (creator excluded).
+        assert_eq!(q.output_before_output_transfer_fee().unwrap(), 100);
+        assert_eq!(q.gross_trade_fee().unwrap(), 11);
+        assert!(q.fee_on_input(&fee_mint));
+        assert!(!q.fee_on_input(&Pubkey::new_unique()));
+
+        q.amount_out = u64::MAX;
+        assert_eq!(
+            q.output_before_output_transfer_fee(),
+            Err(arb_errors::MathError::AddOverflow)
+        );
+        q.amount_out = 90;
+        q.fee = u64::MAX;
+        assert_eq!(q.gross_trade_fee(), Err(arb_errors::MathError::AddOverflow));
     }
 
     #[test]

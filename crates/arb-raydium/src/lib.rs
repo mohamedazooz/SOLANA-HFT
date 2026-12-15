@@ -29,7 +29,7 @@ pub mod u256;
 pub use clmm::RaydiumClmmAdapter;
 pub use cpmm::RaydiumCpmmAdapter;
 
-use arb_errors::{ArbError, ArbResult, DecodeError};
+use arb_errors::{ArbError, ArbResult, DecodeError, MathError};
 use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
@@ -198,10 +198,14 @@ pub(crate) fn transfer_fee(mint_data: &[u8], epoch: u64, amount: u64) -> ArbResu
         Ok(c) => c,
         Err(_) => return Ok(0),
     };
-    Ok(config
+    // `calculate_fee` returns `None` only when the fee computation itself
+    // overflows (amount * bps exceeds u64). Reject explicitly with a typed
+    // math error instead of substituting u64::MAX and relying on a
+    // downstream saturating subtraction to fail closed implicitly.
+    config
         .get_epoch_fee(epoch)
         .calculate_fee(amount)
-        .unwrap_or(u64::MAX))
+        .ok_or(ArbError::Math(MathError::MulOverflow))
 }
 
 #[cfg(test)]

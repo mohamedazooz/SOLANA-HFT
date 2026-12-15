@@ -26,6 +26,7 @@ mod router;
 mod rpc;
 mod submission_journal;
 mod telegram;
+mod telegram_format;
 mod transaction_reconciliation;
 mod transports;
 mod universe;

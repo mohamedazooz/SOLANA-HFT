@@ -77,6 +77,50 @@ fn expired_multi_hop_subscription_candidates(
     candidates
 }
 
+fn outcome_execution_details(
+    outcome: &arb_executor::ExecutionOutcome,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+    String,
+) {
+    match outcome {
+        arb_executor::ExecutionOutcome::Submitted {
+            signature,
+            units_consumed,
+        } => (
+            Some(signature.clone()),
+            None,
+            Some(*units_consumed),
+            None,
+            "Submitted".to_string(),
+        ),
+        arb_executor::ExecutionOutcome::BundleSubmitted {
+            bundle_id,
+            signature,
+            units_consumed,
+        } => (
+            Some(signature.clone()),
+            Some(bundle_id.clone()),
+            Some(*units_consumed),
+            None,
+            "BundleSubmitted".to_string(),
+        ),
+        arb_executor::ExecutionOutcome::SimulatedOnly {
+            units_consumed,
+            reason,
+        } => (
+            None,
+            None,
+            Some(*units_consumed),
+            Some(reason.clone()),
+            "SimulatedOnly".to_string(),
+        ),
+    }
+}
+
 fn discovery_telegram_summary(
     loop_def: &ArbLoop,
     run: &RunOnceResult,
@@ -105,13 +149,33 @@ fn discovery_telegram_summary(
             }
         });
     crate::telegram::OpportunitySummary {
+        route_kind: "2-Leg".to_string(),
         dex_a: dex_a.to_string(),
         dex_b: dex_b.to_string(),
         pool_a: loop_def.pool_a.to_string(),
         pool_b: loop_def.pool_b.to_string(),
+        hops_summary: None,
         loan_mint: loop_def.loan_mint.to_string(),
         borrow_amount: breakdown.flash_principal.max(breakdown.input_amount),
+        flash_fee: breakdown.flash_fee,
+        swap1_output: breakdown.swap1_output,
+        swap1_fee: breakdown.swap1_fee,
+        swap2_output: breakdown.swap2_output,
+        swap2_fee: breakdown.swap2_fee,
+        gross_profit_raw: breakdown.gross_profit_raw,
         net_profit_raw: breakdown.net_profit_raw,
+        min_required_profit_raw: breakdown.min_required_profit_raw,
+        network_fee_lamports: breakdown.network_fee_lamports,
+        priority_fee_lamports: breakdown.priority_fee_lamports,
+        tip_lamports: breakdown.tip_lamports,
+        expected_p_land_bps: None,
+        measured_cu_limit: None,
+        units_consumed: None,
+        quote_slot: Some(breakdown.quote_slot),
+        signature: None,
+        bundle_id: None,
+        stage: format!("{:?}", run.discovery.stage),
+        decision: breakdown.decision.clone(),
         outcome: format!("{:?}", run.discovery.stage),
         failure_reason,
     }
@@ -517,23 +581,46 @@ impl Bot {
             }
             match evaluation_result {
                 Ok(run) => {
+                    let dex_a = self.pool_dex_name(&loop_def.pool_a);
+                    let dex_b = self.pool_dex_name(&loop_def.pool_b);
                     if let Ok(mut tg) = self.telegram.lock() {
                         if let Some(report) = &run.report {
+                            let bd = &run.discovery.breakdown;
+                            let (signature, bundle_id, units_consumed, failure_reason, outcome_str) =
+                                outcome_execution_details(&report.outcome);
                             tg.record(crate::telegram::OpportunitySummary {
-                                dex_a: "DEX-A".to_string(),
-                                dex_b: "DEX-B".to_string(),
+                                route_kind: "2-Leg".to_string(),
+                                dex_a,
+                                dex_b,
                                 pool_a: loop_def.pool_a.to_string(),
                                 pool_b: loop_def.pool_b.to_string(),
+                                hops_summary: None,
                                 loan_mint: loop_def.loan_mint.to_string(),
                                 borrow_amount: report.loan_amount,
+                                flash_fee: bd.flash_fee,
+                                swap1_output: bd.swap1_output,
+                                swap1_fee: bd.swap1_fee,
+                                swap2_output: bd.swap2_output,
+                                swap2_fee: bd.swap2_fee,
+                                gross_profit_raw: report.gross_profit_raw,
                                 net_profit_raw: report.net_profit_raw,
-                                outcome: format!("{:?}", report.outcome),
-                                failure_reason: None,
+                                min_required_profit_raw: self.risk.min_net_profit_raw,
+                                network_fee_lamports: bd.network_fee_lamports,
+                                priority_fee_lamports: report.priority_fee_lamports,
+                                tip_lamports: report.tip_lamports,
+                                expected_p_land_bps: Some(report.expected_p_land_bps),
+                                measured_cu_limit: Some(report.measured_cu_limit),
+                                units_consumed,
+                                quote_slot: Some(bd.quote_slot),
+                                signature,
+                                bundle_id,
+                                stage: format!("{:?}", run.discovery.stage),
+                                decision: bd.decision.clone(),
+                                outcome: outcome_str,
+                                failure_reason,
                             });
                         } else {
-                            tg.record(discovery_telegram_summary(
-                                &loop_def, &run, "DEX-A", "DEX-B",
-                            ));
+                            tg.record(discovery_telegram_summary(&loop_def, &run, &dex_a, &dex_b));
                         }
                     }
                     let Some(report) = run.report else {
@@ -594,15 +681,37 @@ impl Bot {
                         ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
                         _ => Metrics::inc(&self.metrics.plans_rejected),
                     }
+                    let dex_a = self.pool_dex_name(&loop_def.pool_a);
+                    let dex_b = self.pool_dex_name(&loop_def.pool_b);
                     if let Ok(mut tg) = self.telegram.lock() {
                         tg.record(crate::telegram::OpportunitySummary {
-                            dex_a: "DEX-A".to_string(),
-                            dex_b: "DEX-B".to_string(),
+                            route_kind: "2-Leg".to_string(),
+                            dex_a,
+                            dex_b,
                             pool_a: loop_def.pool_a.to_string(),
                             pool_b: loop_def.pool_b.to_string(),
+                            hops_summary: None,
                             loan_mint: loop_def.loan_mint.to_string(),
                             borrow_amount: 0,
+                            flash_fee: 0,
+                            swap1_output: 0,
+                            swap1_fee: 0,
+                            swap2_output: 0,
+                            swap2_fee: 0,
+                            gross_profit_raw: 0,
                             net_profit_raw: 0,
+                            min_required_profit_raw: self.risk.min_net_profit_raw,
+                            network_fee_lamports: 0,
+                            priority_fee_lamports: 0,
+                            tip_lamports: 0,
+                            expected_p_land_bps: None,
+                            measured_cu_limit: None,
+                            units_consumed: None,
+                            quote_slot: Some(clock.slot.0),
+                            signature: None,
+                            bundle_id: None,
+                            stage: "ExecutionRejected".to_string(),
+                            decision: "error".to_string(),
                             outcome: "Rejected".to_string(),
                             failure_reason: Some(err.to_string()),
                         });
@@ -656,6 +765,39 @@ impl Bot {
                     ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
                     ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
                     _ => Metrics::inc(&self.metrics.plans_rejected),
+                }
+                if let Ok(mut tg) = self.telegram.lock() {
+                    tg.record(crate::telegram::OpportunitySummary {
+                        route_kind: "Multi-Hop".to_string(),
+                        dex_a: "Multi-Hop".to_string(),
+                        dex_b: "Route".to_string(),
+                        pool_a: "multi-hop".to_string(),
+                        pool_b: "multi-hop".to_string(),
+                        hops_summary: None,
+                        loan_mint: String::new(),
+                        borrow_amount: 0,
+                        flash_fee: 0,
+                        swap1_output: 0,
+                        swap1_fee: 0,
+                        swap2_output: 0,
+                        swap2_fee: 0,
+                        gross_profit_raw: 0,
+                        net_profit_raw: 0,
+                        min_required_profit_raw: self.risk.min_net_profit_raw,
+                        network_fee_lamports: 0,
+                        priority_fee_lamports: 0,
+                        tip_lamports: 0,
+                        expected_p_land_bps: None,
+                        measured_cu_limit: None,
+                        units_consumed: None,
+                        quote_slot: Some(clock.slot.0),
+                        signature: None,
+                        bundle_id: None,
+                        stage: "MultiHopRejected".to_string(),
+                        decision: "error".to_string(),
+                        outcome: "Rejected".to_string(),
+                        failure_reason: Some(err.to_string()),
+                    });
                 }
                 warn!(error = %err, "multi-hop cycle rejected");
                 cycle_had_error = true;
@@ -1368,17 +1510,59 @@ impl Bot {
         );
         match result {
             Ok(Some(report)) => {
+                let dex_a = self.pool_dex_name(&report.loop_def.pool_a);
+                let dex_b = self.pool_dex_name(&report.loop_def.pool_b);
+                let hops_summary = selected
+                    .hops
+                    .iter()
+                    .map(|h| {
+                        let d = self.pool_dex_name(&h.pool);
+                        let p = h.pool.to_string();
+                        let short_p = if p.len() > 8 {
+                            format!("{}..{}", &p[..4], &p[p.len() - 4..])
+                        } else {
+                            p
+                        };
+                        format!("{d}({short_p})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let (signature, bundle_id, units_consumed, failure_reason, outcome_str) =
+                    outcome_execution_details(&report.outcome);
                 if let Ok(mut tg) = self.telegram.lock() {
                     tg.record(crate::telegram::OpportunitySummary {
-                        dex_a: "MULTI-HOP".to_string(),
-                        dex_b: format!("{} hops", report.hop_count),
+                        route_kind: format!("Multi-Hop ({} hops)", report.hop_count),
+                        dex_a,
+                        dex_b,
                         pool_a: report.loop_def.pool_a.to_string(),
                         pool_b: report.loop_def.pool_b.to_string(),
+                        hops_summary: Some(hops_summary),
                         loan_mint: report.loop_def.loan_mint.to_string(),
                         borrow_amount: report.loan_amount,
+                        flash_fee: 0,
+                        swap1_output: 0,
+                        swap1_fee: 0,
+                        swap2_output: 0,
+                        swap2_fee: 0,
+                        gross_profit_raw: report.gross_profit_raw,
                         net_profit_raw: report.net_profit_raw,
-                        outcome: format!("{:?}", report.outcome),
-                        failure_reason: None,
+                        min_required_profit_raw: self.risk.min_net_profit_raw,
+                        network_fee_lamports: report
+                            .cost_lamports
+                            .saturating_sub(report.priority_fee_lamports)
+                            .saturating_sub(report.tip_lamports),
+                        priority_fee_lamports: report.priority_fee_lamports,
+                        tip_lamports: report.tip_lamports,
+                        expected_p_land_bps: Some(report.expected_p_land_bps),
+                        measured_cu_limit: Some(report.measured_cu_limit),
+                        units_consumed,
+                        quote_slot: Some(clock.slot.0),
+                        signature,
+                        bundle_id,
+                        stage: "MultiHop".to_string(),
+                        decision: "executed".to_string(),
+                        outcome: outcome_str,
+                        failure_reason,
                     });
                 }
                 log_cycle_report(&report, &self.audit);

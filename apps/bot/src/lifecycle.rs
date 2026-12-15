@@ -96,7 +96,20 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             }
         }
         if let Some(marker_path) = &bot.kill_switch_file {
+            let was_engaged = bot.kill_switch.is_engaged();
             if bot.kill_switch.check_marker_file(marker_path) {
+                if !was_engaged {
+                    if let Ok(tg) = bot.telegram.lock() {
+                        tg.notify_system_event(
+                            "تفعيل Kill Switch",
+                            &format!(
+                                "تم رصد ملف الإيقاف: {} ({:?})",
+                                marker_path.display(),
+                                bot.kill_switch.reason()
+                            ),
+                        );
+                    }
+                }
                 error!(path = %marker_path.display(), reason = ?bot.kill_switch.reason(), "external kill switch marker detected; manual stop latched until the marker file is cleared");
             }
         }
@@ -129,6 +142,11 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         };
 
         if events.is_empty() {
+            let snapshot = bot.dashboard_snapshot(cycles);
+            if let Ok(mut tg) = bot.telegram.lock() {
+                tg.update_dashboard_snapshot(snapshot);
+                tg.maybe_flush();
+            }
             if !bot.feed.is_healthy() && feed_state.is_live() {
                 bot.store.mark_uncertain_external(
                     "WebSocket disconnected without a queued notification",
@@ -149,6 +167,12 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         "WebSocket disconnected from {provider}: {reason}"
                     ));
                     feed_state.degrade(format!("WebSocket disconnected from {provider}: {reason}"));
+                    if let Ok(tg) = bot.telegram.lock() {
+                        tg.notify_system_event(
+                            "انقطاع البث الحي (WebSocket)",
+                            &format!("Provider: {provider} | Reason: {reason}"),
+                        );
+                    }
                     warn!(
                         provider = %provider,
                         reason = %reason,

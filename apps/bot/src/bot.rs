@@ -97,6 +97,11 @@ pub(crate) struct Bot {
     pub(crate) eval_parallelism: usize,
     pub(crate) pending_exposures: HashMap<String, (Pubkey, Pubkey, u64)>,
     pub(crate) consecutive_reconcile_divergences: u32,
+    pub(crate) started_at: Instant,
+    pub(crate) app_mode: String,
+    pub(crate) cluster: String,
+    pub(crate) live_submit_enabled: bool,
+    pub(crate) pool_dex_map: HashMap<Pubkey, String>,
 }
 
 impl Bot {
@@ -126,5 +131,77 @@ impl Bot {
     pub(crate) fn mark_all_loops_dirty(&mut self) {
         self.all_loops_dirty = true;
         self.dirty_keys.clear();
+    }
+
+    /// Resolves the human-readable DEX venue name for a pool from the loaded
+    /// inventory map or the live account owner program ID.
+    pub(crate) fn pool_dex_name(&self, pool: &Pubkey) -> String {
+        if let Some(dex) = self.pool_dex_map.get(pool) {
+            return dex.clone();
+        }
+        if let Some(snap) = self.store.get(pool) {
+            let owner_bytes = snap.owner.to_bytes();
+            if owner_bytes == arb_config::pins::DLMM_PROGRAM_ID_BYTES {
+                return "Meteora DLMM".to_string();
+            }
+            if owner_bytes == arb_config::pins::DAMM_PROGRAM_ID_BYTES {
+                return "Meteora DAMM v2".to_string();
+            }
+            if owner_bytes == arb_config::pins::RAYDIUM_CPMM_PROGRAM_ID_BYTES {
+                return "Raydium CPMM".to_string();
+            }
+            if owner_bytes == arb_config::pins::RAYDIUM_CLMM_PROGRAM_ID_BYTES {
+                return "Raydium CLMM".to_string();
+            }
+        }
+        "DEX".to_string()
+    }
+
+    /// Captures a lock-free snapshot of live bot metrics, funnel, and risk caps
+    /// for the interactive Telegram dashboard.
+    pub(crate) fn dashboard_snapshot(&self, cycles: u64) -> crate::telegram::DashboardSnapshot {
+        use std::sync::atomic::Ordering;
+        let realized = self.realized_pnl_ledger.records();
+        let realized_pnl_lamports_total: i128 = realized
+            .iter()
+            .map(|r| i128::from(r.realized_pnl_lamports))
+            .sum();
+        crate::telegram::DashboardSnapshot {
+            app_mode: self.app_mode.clone(),
+            cluster: self.cluster.clone(),
+            live_submit_enabled: self.live_submit_enabled,
+            wallet: self.wallet.to_string(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            cycles,
+            feed_healthy: self.feed.is_healthy(),
+            ws_description: self.feed.describe(),
+            tracked_accounts: self.tracked_keys.len(),
+            loops_count: self.loops.len(),
+            pools_universe_count: self.pool_universe.len(),
+            pending_count: self.pending.len(),
+            jito_enabled: self.jito_bundle_enabled,
+            kill_switch_engaged: self.kill_switch.is_engaged(),
+            kill_switch_reason: self.kill_switch.reason(),
+            funnel: self.engine.funnel_snapshot(),
+            total_opportunities: self.metrics.opportunities.load(Ordering::Relaxed),
+            total_simulations_ok: self.metrics.simulations_ok.load(Ordering::Relaxed),
+            total_simulations_failed: self.metrics.simulations_failed.load(Ordering::Relaxed),
+            total_risk_rejections: self.metrics.risk_rejections.load(Ordering::Relaxed),
+            total_plans_rejected: self.metrics.plans_rejected.load(Ordering::Relaxed),
+            total_submissions: self.metrics.submissions.load(Ordering::Relaxed),
+            total_bundles: self.metrics.bundles.load(Ordering::Relaxed),
+            total_landed: self.metrics.landed.load(Ordering::Relaxed),
+            total_failed: self.metrics.failed.load(Ordering::Relaxed),
+            last_priority_fee_lamports: self.metrics.priority_fee_lamports.load(Ordering::Relaxed),
+            last_net_profit_raw: self.metrics.net_profit_raw.load(Ordering::Relaxed),
+            realized_trades_count: realized.len(),
+            realized_pnl_lamports_total,
+            min_net_profit_raw: self.risk.min_net_profit_raw,
+            max_notional_raw: self.risk.max_notional_raw,
+            max_daily_loss_lamports: self.risk.max_daily_loss_lamports,
+            max_trades_per_minute: self.risk.max_trades_per_minute,
+            max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
+            max_tip_lamports: self.risk.max_tip_lamports,
+        }
     }
 }

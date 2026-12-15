@@ -464,7 +464,7 @@ pub(crate) fn bootstrap(
     let simulator = Box::new(RpcSimulator {
         transport: Arc::clone(&transport),
     });
-    let blockhash_source = RpcBlockhashSource::new(new_rpc(&rpc_url, rpc_timeout));
+    let blockhash_source = RpcBlockhashSource::new(Arc::clone(&transport));
 
     let kill_switch = KillSwitch::new();
     let mut executor = Executor::new(policy, simulator, submitter, kill_switch.clone_handle())
@@ -691,6 +691,12 @@ pub(crate) fn bootstrap(
             }
         }
     }
+    let pool_dex_map: std::collections::HashMap<Pubkey, String> = pool_universe
+        .iter()
+        .map(|pool| (pool.key, pool.dex.clone()))
+        .collect();
+    let kill_switch_file_for_tg = config.runtime.kill_switch_file.as_ref().map(PathBuf::from);
+    let kill_switch_for_tg = kill_switch.clone_handle();
     let bot = Bot {
         transport,
         fetcher,
@@ -750,7 +756,20 @@ pub(crate) fn bootstrap(
         eval_parallelism: config.strategy.eval_parallelism,
         pending_exposures: std::collections::HashMap::new(),
         consecutive_reconcile_divergences: 0,
+        started_at: Instant::now(),
+        app_mode: format!("{:?}", app_mode),
+        cluster: format!("{:?}", config.cluster),
+        live_submit_enabled: landing == LandingDecision::LiveSubmit,
+        pool_dex_map,
     };
+    let initial_snapshot = bot.dashboard_snapshot(0);
+    if let Ok(mut tg) = bot.telegram.lock() {
+        tg.start_dashboard(
+            initial_snapshot,
+            kill_switch_for_tg,
+            kill_switch_file_for_tg,
+        );
+    }
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
     Ok(Some(Runtime {

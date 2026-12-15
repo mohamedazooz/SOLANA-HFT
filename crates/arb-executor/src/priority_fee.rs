@@ -34,14 +34,21 @@ pub fn nearest_rank_percentile(samples: &[u64], percentile_bps: u16) -> Option<u
 }
 
 /// Converts a micro-lamports-per-CU price into a total lamport fee and caps it.
+///
+/// The product is `u64 * u32`, which always fits in `u128` (< 2^96), so the
+/// checked multiplication cannot fail for any representable inputs; it is
+/// kept explicit (no saturation) per the checked-math policy. A total that
+/// does not fit in `u64` is capped, never wrapped.
+#[allow(clippy::manual_saturating_arithmetic)] // unreachable fallback, see above
 pub fn priority_fee_total_lamports(
     micro_lamports_per_cu: u64,
     compute_unit_limit: u32,
     cap_lamports: u64,
 ) -> u64 {
-    let total = u128::from(micro_lamports_per_cu)
-        .saturating_mul(u128::from(compute_unit_limit))
-        .div_ceil(1_000_000);
+    let product = u128::from(micro_lamports_per_cu)
+        .checked_mul(u128::from(compute_unit_limit))
+        .unwrap_or(u128::MAX);
+    let total = product.div_ceil(1_000_000);
     u64::try_from(total).unwrap_or(u64::MAX).min(cap_lamports)
 }
 
