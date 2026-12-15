@@ -1390,7 +1390,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // many times contributes only its latest state to the opportunity totals.
     let mut final_route_status_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut final_rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
-    let mut positive_route_measurements = Vec::<Value>::new();
+    let mut positive_candidate_measurements = Vec::<Value>::new();
+    let mut positive_selected_route_groups = std::collections::BTreeMap::<String, Value>::new();
     for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
         let status = evaluation
             .get("status")
@@ -1428,35 +1429,129 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .or_default() += 1;
         }
 
-        if status.starts_with("positive_") {
-            let route = candidates.get(route_index);
-            positive_route_measurements.push(serde_json::json!({
-                "route_index": route_index,
-                "status": status,
-                "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
-                "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
-                "loan_amount_raw": evaluation.get("optimal_loan_amount_raw").cloned().unwrap_or(Value::Null),
-                "loan_amount_sol": evaluation.get("optimal_loan_amount_sol").cloned().unwrap_or(Value::Null),
-                "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
-                "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
-                "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
-                "profit_after_modeled_costs_sol": evaluation.get("profit_after_modeled_costs_sol").cloned().unwrap_or(Value::Null),
-                "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
-                "costs_incomplete_reasons": evaluation.get("costs_incomplete_reasons").cloned().unwrap_or(Value::Null),
-                "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
-                "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
-                "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
-                "network_cost_valuation_source": evaluation.get("network_cost_valuation_source").cloned().unwrap_or(Value::Null),
-                "cost_inputs": evaluation.get("cost_inputs").cloned().unwrap_or(Value::Null),
-                "fee_and_optimizer_diagnostics": evaluation.get("fee_and_optimizer_diagnostics").cloned().unwrap_or(Value::Null),
-                "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
-                "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
-                "route_hop_count": route.map(|candidate| candidate.route_hops.len()).unwrap_or(0),
-                "route_dexes": route.map(|candidate| candidate.route_dexes.clone()).unwrap_or_default(),
-                "route_pools": route.map(|candidate| candidate.route_hops.iter().map(|hop| hop.pool.to_string()).collect::<Vec<_>>()).unwrap_or_default()
-            }));
+        if !status.starts_with("positive_") {
+            continue;
+        }
+
+        let route = candidates.get(route_index);
+        let selected_hops = evaluation
+            .get("route_hops")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let selected_route_dexes = evaluation
+            .get("route_dexes")
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let selected_route_pools = selected_hops
+            .iter()
+            .filter_map(|hop| hop.get("pool").cloned())
+            .collect::<Vec<_>>();
+
+        // The candidate is the two-pool search set. Bellman is allowed to
+        // choose either direction/order inside that set; opportunity identity
+        // must follow the exact optimizer-selected route, not the input order.
+        let selected_route_identity = serde_json::json!({
+            "flash_reserve": evaluation.get("flash_reserve").cloned().unwrap_or(Value::Null),
+            "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+            "route_hops": selected_hops.iter().map(|hop| {
+                serde_json::json!({
+                    "pool": hop.get("pool").cloned().unwrap_or(Value::Null),
+                    "input_mint": hop.get("input_mint").cloned().unwrap_or(Value::Null),
+                    "output_mint": hop.get("output_mint").cloned().unwrap_or(Value::Null),
+                    "swap_for_y": hop.get("swap_for_y").cloned().unwrap_or(Value::Null)
+                })
+            }).collect::<Vec<_>>()
+        });
+        let selected_route_identity_key = serde_json::to_string(&selected_route_identity)?;
+        let candidate_route_reference = serde_json::json!({
+            "route_index": route_index,
+            "route_dexes": route.map(|candidate| candidate.route_dexes.clone()).unwrap_or_default(),
+            "route_pools": route.map(|candidate| {
+                candidate.route_hops.iter().map(|hop| hop.pool.to_string()).collect::<Vec<_>>()
+            }).unwrap_or_default()
+        });
+
+        let measurement = serde_json::json!({
+            "route_index": route_index,
+            "status": status,
+            "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
+            "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+            "loan_amount_raw": evaluation.get("optimal_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "loan_amount_sol": evaluation.get("optimal_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
+            "profit_after_modeled_costs_sol": evaluation.get("profit_after_modeled_costs_sol").cloned().unwrap_or(Value::Null),
+            "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
+            "costs_incomplete_reasons": evaluation.get("costs_incomplete_reasons").cloned().unwrap_or(Value::Null),
+            "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+            "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+            "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+            "network_cost_valuation_source": evaluation.get("network_cost_valuation_source").cloned().unwrap_or(Value::Null),
+            "cost_inputs": evaluation.get("cost_inputs").cloned().unwrap_or(Value::Null),
+            "fee_and_optimizer_diagnostics": evaluation.get("fee_and_optimizer_diagnostics").cloned().unwrap_or(Value::Null),
+            "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+            "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
+            "candidate_route": candidate_route_reference,
+            "optimizer_selected_route_identity": selected_route_identity,
+            "optimizer_selected_route_hop_count": selected_hops.len(),
+            "optimizer_selected_route_dexes": selected_route_dexes,
+            "optimizer_selected_route_pools": selected_route_pools,
+            "optimizer_selected_route_hops": selected_hops
+        });
+        positive_candidate_measurements.push(measurement.clone());
+
+        if let Some(existing) = positive_selected_route_groups.get_mut(&selected_route_identity_key) {
+            let duplicate_count = existing
+                .get("duplicate_candidate_route_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .saturating_add(1);
+            existing["duplicate_candidate_route_count"] = serde_json::json!(duplicate_count);
+            if let Some(indices) = existing
+                .get_mut("candidate_route_indices")
+                .and_then(Value::as_array_mut)
+            {
+                indices.push(serde_json::json!(route_index));
+            }
+            if let Some(references) = existing
+                .get_mut("candidate_route_references")
+                .and_then(Value::as_array_mut)
+            {
+                references.push(candidate_route_reference);
+            }
+        } else {
+            let mut selected_measurement = measurement;
+            selected_measurement["candidate_route_indices"] =
+                serde_json::json!([route_index]);
+            selected_measurement["candidate_route_references"] =
+                serde_json::json!([candidate_route_reference]);
+            selected_measurement["duplicate_candidate_route_count"] = serde_json::json!(0);
+            positive_selected_route_groups.insert(
+                selected_route_identity_key,
+                selected_measurement,
+            );
         }
     }
+    // One row per actual route direction selected by the optimizer. The full
+    // candidate-level array is retained separately for provenance/auditing.
+    let positive_route_measurements = positive_selected_route_groups
+        .into_values()
+        .collect::<Vec<_>>();
+    let positive_selected_route_identity_count = positive_route_measurements.len();
+    let positive_selected_route_duplicate_candidate_count = positive_candidate_measurements
+        .len()
+        .saturating_sub(positive_selected_route_identity_count);
+    let fully_costed_selected_route_identity_count = positive_route_measurements
+        .iter()
+        .filter(|measurement| {
+            measurement
+                .get("costs_complete")
+                .and_then(Value::as_bool)
+                == Some(true)
+        })
+        .count();
 
     for (index, item) in exact_evaluations.iter().enumerate() {
         if item
