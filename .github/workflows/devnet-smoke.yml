@@ -127,6 +127,10 @@ jobs:
           SCAN_WS_SHARD_SIZE: "1000"
           # Measure the full bounded 50-route sample before opening the WebSocket watch window.
           SCAN_INITIAL_EXACT_ROUTES: "50"
+          SCAN_INITIAL_QUOTE_CONCURRENCY: "2"
+          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
+          WS_SUBSCRIBE_CONCURRENCY: "1"
+          WS_SUBSCRIBE_PACING_MS: "300"
           SCAN_MAX_EXACT_ROUTES: "50"
           SCAN_MAX_REEVALS_PER_TICK: "1"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
@@ -152,6 +156,10 @@ jobs:
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
           SCAN_INITIAL_EXACT_ROUTES: "50"
+          SCAN_INITIAL_QUOTE_CONCURRENCY: "2"
+          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
+          WS_SUBSCRIBE_CONCURRENCY: "1"
+          WS_SUBSCRIBE_PACING_MS: "300"
           SCAN_MAX_EXACT_ROUTES: "50"
           SCAN_MAX_REEVALS_PER_TICK: "1"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
