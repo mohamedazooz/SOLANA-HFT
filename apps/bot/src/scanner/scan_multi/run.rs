@@ -289,6 +289,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     let route_candidate_limit_reached = sol_base_only && candidates.len() >= max_route_candidates;
 
+    eprintln!(
+        "built {} routes with base currency {} from {} pools (max hops {}, route budget {}, limit reached: {})",
+        candidates.len(),
+        report_base_currency,
+        pools.len(),
+        max_route_hops,
+        max_route_candidates,
+        route_candidate_limit_reached
+    );
+
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
+        Arc::new(dlmm.clone()),
+        Arc::new(clmm.clone()),
+        Arc::new(cpmm.clone()),
+    ];
+    if let Some(damm) = &damm {
+        adapters.push(Arc::new(damm.clone()));
+    }
+    let dex_router = MultiDexRouter::new(adapters)?;
+    let exact_limit = std::env::var("SCAN_MAX_EXACT_ROUTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0);
+    // Zero/unset total budget means every discovered candidate remains
+    // schedulable. Only the first small batch is quoted before WS monitoring;
+    // all remaining candidates enter the dirty queue and are evaluated
+    // progressively, with quote work interleaved with event draining.
+    let max_exact_route_budget = exact_limit.unwrap_or(usize::MAX);
+    let configured_initial_exact_routes = std::env::var("SCAN_INITIAL_EXACT_ROUTES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(128);
+    let initial_exact_route_count = configured_initial_exact_routes
+        .min(candidates.len())
+        .min(max_exact_route_budget);
+    prioritize_candidates(&mut candidates);
+
     if let Some(path) = std::env::var("SCAN_EXPORT_LOOPS_FILE")
         .ok()
         .filter(|path| !path.trim().is_empty())
@@ -340,42 +378,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             path.trim()
         );
     }
-    eprintln!(
-        "built {} SOL-anchored routes from {} pools (max hops {}, route budget {}, limit reached: {})",
-        candidates.len(),
-        pools.len(),
-        max_route_hops,
-        max_route_candidates,
-        route_candidate_limit_reached
-    );
-
-    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
-        Arc::new(dlmm.clone()),
-        Arc::new(clmm.clone()),
-        Arc::new(cpmm.clone()),
-    ];
-    if let Some(damm) = &damm {
-        adapters.push(Arc::new(damm.clone()));
-    }
-    let dex_router = MultiDexRouter::new(adapters)?;
-    let exact_limit = std::env::var("SCAN_MAX_EXACT_ROUTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0);
-    // Zero/unset total budget means every discovered candidate remains
-    // schedulable. Only the first small batch is quoted before WS monitoring;
-    // all remaining candidates enter the dirty queue and are evaluated
-    // progressively, with quote work interleaved with event draining.
-    let max_exact_route_budget = exact_limit.unwrap_or(usize::MAX);
-    let configured_initial_exact_routes = std::env::var("SCAN_INITIAL_EXACT_ROUTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(128);
-    let initial_exact_route_count = configured_initial_exact_routes
-        .min(candidates.len())
-        .min(max_exact_route_budget);
-    prioritize_candidates(&mut candidates);
 
     let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
         .ok()
