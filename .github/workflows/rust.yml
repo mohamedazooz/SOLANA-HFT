@@ -16,6 +16,10 @@ jobs:
   test:
     name: Format, locked workspace check, release build, tests, and Clippy
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: never
+      CARGO_TERM_PROGRESS_WHEN: never
     steps:
       - name: Configure Git default branch for clean runner setup
         run: git config --global init.defaultBranch main
