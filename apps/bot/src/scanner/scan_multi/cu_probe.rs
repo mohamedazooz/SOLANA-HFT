@@ -254,7 +254,7 @@ fn probe_candidate_cu(
         &[candidate.pool_a, candidate.pool_b],
     )?;
     let costs = &cost_quote.costs;
-    let sizing = optimize_loan_amount(
+    let sizing = optimize_loan_amount_analytical(
         &loop_def,
         flash,
         dex,
@@ -263,8 +263,8 @@ fn probe_candidate_cu(
             min_loan_amount: configured_min_loan_amount()?,
             max_loan_amount: reserve_available,
         },
-        128,
         costs,
+        None,
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
@@ -295,6 +295,8 @@ fn probe_candidate_cu(
         "mid_mint": candidate.mid_mint.to_string(),
         "reserve_available": reserve_available.to_string(),
         "loan_amount": plan.loan_amount.to_string(),
+        "sizing_algorithm": "analytical_piecewise_mobius_one_selected_size_quote",
+        "loan_amount_quote_evaluations": sizing.evaluated,
         "total_repayment": plan.total_repayment.to_string(),
         "net_profit_raw": plan.net_profit_raw,
         "costs_complete": cost_quote.costs_complete,

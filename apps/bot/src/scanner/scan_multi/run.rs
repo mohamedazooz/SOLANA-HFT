@@ -55,6 +55,15 @@ fn confirmed_ws_subscription_keys(
     confirmed
 }
 
+fn confirmed_pool_universe_watch_key_count(
+    pool_universe_watch_keys: &HashSet<Pubkey>,
+    healthy_subscribed_keys: &HashSet<Pubkey>,
+) -> usize {
+    pool_universe_watch_keys
+        .intersection(healthy_subscribed_keys)
+        .count()
+}
+
 fn configured_ws_subscription_limit(
     configured: Option<&str>,
 ) -> Result<usize, std::num::ParseIntError> {
@@ -708,14 +717,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_account_keys = Vec::new();
     let mut subscribed_keys = HashSet::new();
     // Reserve one place for the Clock sysvar so slot heartbeats remain available.
-    if !try_queue_ws_account_key(
-        CLOCK_SYSVAR_ID,
-        &mut ws_account_keys,
-        &mut subscribed_keys,
-        max_ws_subscription_accounts,
-    ) {
-        return Err("SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS must be at least 1".into());
-    }
+    // The queue is empty here and zero means unlimited, so this mandatory key
+    // always fits any parsed subscription limit (including the minimum of 1).
+    subscribed_keys.insert(CLOCK_SYSVAR_ID);
+    ws_account_keys.push(CLOCK_SYSVAR_ID);
     let mut route_monitor_complete = vec![true; route_monitor_accounts.len()];
     for (route_index, keys) in route_monitor_accounts.iter().enumerate() {
         let mut ordered_route_keys = keys.iter().copied().collect::<Vec<_>>();
@@ -1958,16 +1963,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(SolanaWebSocketProvider::confirmed_subscription_count)
         .sum::<usize>();
-    let all_ws_subscriptions_confirmed =
-        ws_account_subscriptions_confirmed == ws_account_subscription_requests_accepted;
     let pool_universe_watch_keys_accepted = pool_universe_watch_keys
         .intersection(&subscribed_keys)
         .count();
-    let pool_universe_watch_keys_confirmed = if all_ws_subscriptions_confirmed {
-        pool_universe_watch_keys_accepted
-    } else {
-        0
-    };
+    let pool_universe_watch_keys_confirmed = confirmed_pool_universe_watch_key_count(
+        &pool_universe_watch_keys,
+        &healthy_subscribed_keys,
+    );
     put!(
         "pool_universe_watch_keys_acknowledged",
         pool_universe_watch_keys_confirmed
@@ -2345,7 +2347,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 mod initial_quote_concurrency_tests {
     use super::{
         bounded_initial_quote_worker_count, configured_ws_subscription_limit,
-        confirmed_ws_subscription_keys, try_queue_ws_account_key,
+        confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
+        try_queue_ws_account_key,
     };
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
@@ -2385,6 +2388,20 @@ mod initial_quote_concurrency_tests {
         assert!(!try_queue_ws_account_key(second, &mut queue, &mut seen, 1));
         assert_eq!(queue, vec![first]);
         assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn pool_watch_coverage_counts_healthy_shards_independently() {
+        let keys = (0..5).map(|_| Pubkey::new_unique()).collect::<Vec<_>>();
+        let healthy = confirmed_ws_subscription_keys(&keys, &[(true, 2), (false, 2), (true, 1)]);
+        let pool_watch_keys = [keys[0], keys[2], keys[4]]
+            .into_iter()
+            .collect::<HashSet<_>>();
+
+        assert_eq!(
+            confirmed_pool_universe_watch_key_count(&pool_watch_keys, &healthy),
+            2
+        );
     }
 
     #[test]

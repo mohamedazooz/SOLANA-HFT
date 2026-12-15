@@ -31,7 +31,6 @@ pub use cpmm::RaydiumCpmmAdapter;
 
 use arb_errors::{ArbError, ArbResult, DecodeError};
 use solana_pubkey::Pubkey;
-use solana_sdk::account::Account;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{Account as TokenAccountState, Mint};
 
@@ -161,7 +160,7 @@ pub(crate) fn require_discriminator(data: &[u8], expected: [u8; 8]) -> ArbResult
 pub(crate) fn decode_mint(
     snap: &arb_types::AccountSnapshot,
     expected_owner: &Pubkey,
-) -> ArbResult<Account> {
+) -> ArbResult<Vec<u8>> {
     if snap.owner != *expected_owner {
         return Err(ArbError::Decode(DecodeError::Owner {
             expected: expected_owner.to_string(),
@@ -181,13 +180,7 @@ pub(crate) fn decode_mint(
             snap.pubkey
         )));
     }
-    Ok(Account {
-        lamports: 0,
-        data: snap.data.to_vec(),
-        owner: *expected_owner,
-        executable: false,
-        rent_epoch: 0,
-    })
+    Ok(snap.data.to_vec())
 }
 
 /// Decodes a token-account snapshot of either token program and returns its

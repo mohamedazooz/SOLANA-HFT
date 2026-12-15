@@ -16,8 +16,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    AdapterRejection, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, DexAdapter, DiscoveredKeys,
+    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -351,14 +351,14 @@ impl RaydiumCpmmAdapter {
         expected_owner: &Pubkey,
         view: &SnapshotView,
     ) -> ArbResult<(Vec<u8>, Mint)> {
-        let account = decode_mint(view.require(mint)?, expected_owner)?;
-        let unpacked = StateWithExtensions::<Mint>::unpack(&account.data).map_err(|e| {
+        let account_data = decode_mint(view.require(mint)?, expected_owner)?;
+        let unpacked = StateWithExtensions::<Mint>::unpack(&account_data).map_err(|e| {
             ArbError::Decode(DecodeError::Malformed {
                 field: "mint",
                 reason: format!("{mint}: {e}"),
             })
         })?;
-        Ok((account.data.clone(), unpacked.base))
+        Ok((account_data.clone(), unpacked.base))
     }
 
     fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
@@ -514,6 +514,93 @@ struct QuoteState {
 }
 
 impl DexAdapter for RaydiumCpmmAdapter {
+    fn analytic_curve_profile(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<AnalyticCurveProfile> {
+        let quote = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        let input_transfer_fee = transfer_fee(
+            if quote.zero_for_one {
+                &quote.token_0_mint_bytes
+            } else {
+                &quote.token_1_mint_bytes
+            },
+            view.clock.epoch,
+            u64::MAX,
+        )
+        .ok()?;
+        let output_transfer_fee = transfer_fee(
+            if quote.zero_for_one {
+                &quote.token_1_mint_bytes
+            } else {
+                &quote.token_0_mint_bytes
+            },
+            view.clock.epoch,
+            u64::MAX,
+        )
+        .ok()?;
+        if input_transfer_fee != 0 || output_transfer_fee != 0 {
+            return None;
+        }
+
+        let denominator = FEE_DENOM;
+        let creator_enabled = quote.state.enable_creator_fee;
+        let creator_on_input = self
+            .is_creator_fee_on_input(&quote.state, quote.zero_for_one)
+            .ok()?;
+        let creator_rate = if creator_enabled {
+            u128::from(quote.config.creator_fee_rate)
+        } else {
+            0
+        };
+        let input_fee_rate = u128::from(quote.config.trade_fee_rate)
+            .checked_add(if creator_on_input { creator_rate } else { 0 })?;
+        let output_fee_rate = if creator_enabled && !creator_on_input {
+            creator_rate
+        } else {
+            0
+        };
+        let input_keep = denominator.checked_sub(input_fee_rate)?;
+        let output_keep = denominator.checked_sub(output_fee_rate)?;
+        if quote.in_net == 0 || quote.out_net == 0 || input_keep == 0 || output_keep == 0 {
+            return None;
+        }
+
+        // Trade fee is charged on input. Creator fee is either folded into
+        // the same input fee or deducted from output, matching the pinned
+        // cp-swap source semantics. Protocol/fund fee splits do not alter
+        // trader net output and must not be charged a second time.
+        let marginal_rate_num = quote
+            .out_net
+            .checked_mul(input_keep)?
+            .checked_mul(output_keep)?;
+        let marginal_rate_den = quote
+            .in_net
+            .checked_mul(denominator)?
+            .checked_mul(denominator)?;
+        let (virtual_input_reserve_num, virtual_input_reserve_den) = if input_keep == denominator {
+            (quote.in_net, 1)
+        } else {
+            (quote.in_net.checked_mul(denominator)?, input_keep)
+        };
+
+        Some(AnalyticCurveProfile {
+            segments: vec![AnalyticCurveSegment {
+                input_start: 0,
+                output_start: 0,
+                input_capacity: u128::MAX,
+                marginal_rate_num,
+                marginal_rate_den,
+                virtual_input_reserve_num,
+                virtual_input_reserve_den,
+            }],
+            monotone_concave: true,
+            complete: true,
+        })
+    }
+
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
         PoolMechanism::ConstantProduct
     }

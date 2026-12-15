@@ -1664,7 +1664,8 @@ pub fn optimize_multi_hop_loan_amount(
     )
 }
 
-/// Bounded multi-hop sizing with a deterministic primary objective and net-profit tie-breaker.
+/// Legacy bounded multi-hop sizing with a deterministic score. Retained for
+/// compatibility/tests; production uses converge_multi_hop_tip_analytical.
 /// The default API above remains max-net-profit compatible for existing callers.
 #[allow(clippy::too_many_arguments)]
 pub fn optimize_multi_hop_loan_amount_scored<F>(
@@ -1835,6 +1836,102 @@ pub struct MultiHopTipConvergence {
     pub candidates_infeasible: usize,
     /// Re-sizing passes executed (0 when the initial sizing already converged).
     pub passes: usize,
+    /// Number of exact adapter curve segments composed by the analytical solver.
+    pub analytical_curve_segments: usize,
+    /// True only when the analytical solver proved the continuous-model maximum.
+    /// Does not assert exhaustive optimality across integer quote-rounding plateaus.
+    pub continuous_model_maximum_proven: bool,
+}
+
+/// State and policy inputs for one analytical multi-hop sizing pass.
+pub struct MultiHopAnalyticalRequest<'a> {
+    pub route: &'a MultiHopRoute,
+    pub flash_source: &'a dyn FlashLoanSource,
+    pub dex: &'a dyn DexAdapter,
+    pub view: &'a SnapshotView,
+    pub bounds: SizingBounds,
+    pub costs: &'a mut ExternalCosts,
+    pub tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+}
+
+/// Analytical multi-hop sizing followed by exactly one authoritative route
+/// quote. The tip is computed from analytical gross profit; it is a monotone
+/// function of profit (bounded bps with a floor/cap), so it cannot change the
+/// maximizing principal. Network and priority fees are fixed for this built
+/// transaction and likewise do not move the derivative root.
+pub fn converge_multi_hop_tip_analytical(
+    request: MultiHopAnalyticalRequest<'_>,
+    compute_tip: impl Fn(i128) -> ArbResult<u64>,
+) -> ArbResult<MultiHopTipConvergence> {
+    let MultiHopAnalyticalRequest {
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        costs,
+        tip_policy,
+    } = request;
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid analytical multi-hop bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let hops = route
+        .hops
+        .iter()
+        .map(|hop| crate::analytical::AnalyticalHop {
+            pool: hop.pool,
+            swap_for_y: hop.direction.swap_for_y,
+        })
+        .collect::<Vec<_>>();
+    let modeled_dynamic_tip = if tip_policy.is_some() {
+        costs.tip_lamports
+    } else {
+        0
+    };
+    let fixed_external_lamports = costs
+        .total_lamports()?
+        .checked_sub(modeled_dynamic_tip)
+        .ok_or_else(|| ArbError::Optimizer("dynamic tip exceeds modeled external costs".into()))?;
+    let fixed_external_cost_raw = convert_costs_conservative(
+        fixed_external_lamports,
+        &route.loan_mint,
+        costs.raw_per_lamport,
+    )?;
+    let sizing =
+        crate::analytical::optimize_analytical_route(crate::analytical::AnalyticalRouteRequest {
+            hops: &hops,
+            flash_reserve: &route.flash_reserve,
+            flash_source,
+            dex,
+            view,
+            min_loan_amount: bounds.min_loan_amount,
+            max_loan_amount: bounds.max_loan_amount,
+            fixed_external_cost_raw,
+            tip_policy,
+        })?;
+    let modeled_tip_lamports = compute_tip(sizing.modeled_gross_profit_raw)?;
+    costs.tip_lamports = modeled_tip_lamports;
+    let mut plan =
+        evaluate_multi_hop_route(route, flash_source, dex, view, sizing.loan_amount, costs)?;
+    // Correct an integer-rounding difference using the exact selected-size
+    // quote. This reprices a fixed cost; it never re-sizes or re-quotes.
+    let tip_lamports = compute_tip(plan.gross_profit_raw)?;
+    if tip_lamports != costs.tip_lamports {
+        costs.tip_lamports = tip_lamports;
+        plan.reprice_external_costs(costs)?;
+    }
+    Ok(MultiHopTipConvergence {
+        plan,
+        tip_lamports,
+        candidates_evaluated: 1,
+        candidates_infeasible: 0,
+        passes: 0,
+        analytical_curve_segments: sizing.curve_segments,
+        continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
+    })
 }
 
 /// Re-size a multi-hop plan under tip-inclusive costs until the tip implied by
@@ -1929,6 +2026,8 @@ where
         candidates_evaluated: sizing.evaluated,
         candidates_infeasible: sizing.infeasible,
         passes,
+        analytical_curve_segments: 0,
+        continuous_model_maximum_proven: false,
     })
 }
 

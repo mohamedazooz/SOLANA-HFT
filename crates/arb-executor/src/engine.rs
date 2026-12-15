@@ -1,4 +1,4 @@
-//! Engine orchestration: account store -> coherent view -> bounded sizing ->
+//! Engine orchestration: account store -> coherent view -> analytical sizing ->
 //! risk gate -> composition -> sealing -> simulation-first execution.
 //!
 //! The engine is pure orchestration: every protocol decision lives in the
@@ -15,12 +15,13 @@ use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
 use arb_state::AccountStore;
+use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_analytical, MultiHopAnalyticalRequest, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -45,18 +46,8 @@ const MAX_DISCOVERY_ROUNDS: usize = 8;
 
 /// Route selection must explore more than the minimum loan size, but stay
 /// cheaper than the full execution sizing pass across all ready routes.
-const MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES: usize = 16;
-
 /// Keep multi-hop preselection bounded even when the execution optimizer uses
 /// its adaptive/default budget. Zero means the default preselection budget.
-fn multi_hop_route_selection_candidate_budget(configured: usize) -> usize {
-    if configured == 0 {
-        MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES
-    } else {
-        configured.clamp(2, MULTI_HOP_ROUTE_SELECTION_MAX_CANDIDATES)
-    }
-}
-
 /// Clamp operator-configured discovery convergence work to the documented
 /// safety budget. Zero is treated as one round for legacy/deserialized configs;
 /// config validation rejects zero on normal startup.
@@ -868,14 +859,11 @@ impl Engine {
         )))
     }
 
-    /// Pick the best multi-hop route using a bounded dynamic loan-size search.
-    ///
-    /// Do not require the configured minimum loan size itself to be profitable:
-    /// fixed transaction costs, flash-loan minimum fees, price impact and
-    /// liquidity steps can make small inputs lose while larger inputs win.
-    /// Each ready route is therefore screened with a smaller bounded sizing
-    /// pass; the selected route is sized again with the full execution budget
-    /// in `run_once_multi_hop` before risk admission and transaction building.
+    /// Pick the best multi-hop route using one analytical principal solve per
+    /// route and one authoritative selected-size quote. No principal grid,
+    /// repeated amount probing, or size-refinement pass is used here. The
+    /// selected route is solved again at execution time under its final CU
+    /// envelope and passes independent risk and simulation gates.
     pub fn select_best_multi_hop_route(
         &self,
         routes: &[MultiHopRoute],
@@ -888,8 +876,6 @@ impl Engine {
         );
 
         let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
-        let selection_budget =
-            multi_hop_route_selection_candidate_budget(self.strategy.optimizer_candidates);
         let bounds = SizingBounds {
             min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
             max_loan_amount: self.risk.max_notional_raw,
@@ -945,22 +931,23 @@ impl Engine {
             }
             let priority_fee_lamports =
                 if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                    // No extra RPC in measured mode: rank with the configured
-                    // maximum CU-price at the provisional CU limit. The selected
-                    // route is later repriced from its actual CU measurement.
-                    self.priority_fee_for_compute_unit_limit(&[], self.risk.compute_unit_limit)
+                    // Measured-CU route selection is a preflight ranking stage.
+                    // Do not price the configured CU ceiling here: the final
+                    // absolute priority fee is calculated from the selected
+                    // transaction's measured/requested CU envelope in
+                    // run_once_multi_hop, before final profit/risk admission.
+                    0
                 } else {
-                    self.resolve_priority_fee_lamports(&unique_pools)
+                    match self.resolve_priority_fee_lamports(&unique_pools) {
+                        Ok(fee) => fee,
+                        Err(_) => {
+                            self.funnel
+                                .multi_hop_priority_fee_reject
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
                 };
-            let priority_fee_lamports = match priority_fee_lamports {
-                Ok(fee) => fee,
-                Err(_) => {
-                    self.funnel
-                        .multi_hop_priority_fee_reject
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    continue;
-                }
-            };
 
             let mut costs = ExternalCosts {
                 network_fee_lamports: self.lamports_per_signature,
@@ -969,10 +956,26 @@ impl Engine {
                 raw_per_lamport: Some(raw_per_lamport),
             };
             let tip_cap = self.risk.max_tip_lamports;
+            let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+            let tip_policy = if tip_profit_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
+                None
+            } else {
+                if tip_profit_bps >= 10_000 {
+                    return Err(ArbError::Optimizer(
+                        "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                    ));
+                }
+                Some(ProfitSharePolicy {
+                    profit_bps: tip_profit_bps,
+                    raw_per_lamport,
+                    min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                    max_tip_lamports: tip_cap,
+                })
+            };
             let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
                 let mut tip = dynamic_tip_lamports(
                     gross_profit_raw,
-                    self.strategy.jito_tip_profit_bps.unwrap_or(0),
+                    tip_profit_bps,
                     Some(raw_per_lamport),
                     tip_cap,
                 )?;
@@ -986,32 +989,17 @@ impl Engine {
                 Ok(tip)
             };
 
-            let landing_tracker = self.landing_tracker.as_deref();
-            let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-            let convergence = match converge_multi_hop_tip_with_sizing_scored(
-                route,
-                self.flash.as_ref(),
-                self.dex.as_ref(),
-                &view,
-                bounds,
-                selection_budget,
-                &mut costs,
-                compute_tip,
-                3,
-                |candidate, modeled_tip_lamports| {
-                    landing_ev_score_parts(
-                        candidate.gross_profit_raw,
-                        candidate.net_profit_raw,
-                        &route.loan_mint,
-                        priority_fee_lamports,
-                        tip_profit_bps,
-                        Some(raw_per_lamport),
-                        tip_cap,
-                        self.strategy.landing_prior_bps,
-                        landing_tracker,
-                        modeled_tip_lamports,
-                    )
+            let convergence = match converge_multi_hop_tip_analytical(
+                MultiHopAnalyticalRequest {
+                    route,
+                    flash_source: self.flash.as_ref(),
+                    dex: self.dex.as_ref(),
+                    view: &view,
+                    bounds,
+                    costs: &mut costs,
+                    tip_policy,
                 },
+                compute_tip,
             ) {
                 Ok(convergence) => convergence,
                 Err(_) => {
@@ -1036,8 +1024,8 @@ impl Engine {
                 u64::try_from(convergence.passes).unwrap_or(u64::MAX),
                 std::sync::atomic::Ordering::Relaxed,
             );
-
             let plan = convergence.plan;
+            let landing_tracker = self.landing_tracker.as_deref();
             let score = landing_ev_score_parts(
                 plan.gross_profit_raw,
                 plan.net_profit_raw,
@@ -1078,7 +1066,7 @@ impl Engine {
     }
 
     /// Run one full cycle for a multi-hop route: coherent route view ->
-    /// bounded sizing -> dynamic tip repricing -> per-hop min-out floors ->
+    /// analytical sizing -> one selected-size quote -> dynamic tip repricing -> per-hop min-out floors ->
     /// exposure and multi-hop risk admission -> composition -> V1 sealing ->
     /// execution through the 2-pool shim. Returns `Ok(None)` when no
     /// profitable size exists.
@@ -1151,6 +1139,28 @@ impl Engine {
             max_loan_amount: self.risk.max_notional_raw,
         };
         let tip_cap = self.risk.max_tip_lamports;
+        let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let tip_policy = if tip_bps == 0 || tip_cap < MIN_BUNDLE_TIP_LAMPORTS {
+            None
+        } else {
+            if tip_bps >= 10_000 {
+                return Err(ArbError::Optimizer(
+                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
+                ));
+            }
+            let tip_raw_per_lamport = raw_per_lamport.ok_or_else(|| {
+                ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(
+                    "dynamic Jito profit-share requires a known loan-mint-per-lamport valuation"
+                        .into(),
+                ))
+            })?;
+            Some(ProfitSharePolicy {
+                profit_bps: tip_bps,
+                raw_per_lamport: tip_raw_per_lamport,
+                min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+                max_tip_lamports: tip_cap,
+            })
+        };
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
             let mut tip = dynamic_tip_lamports(
                 gross_profit_raw,
@@ -1167,33 +1177,17 @@ impl Engine {
             }
             Ok(tip)
         };
-        let landing_tracker = self.landing_tracker.as_deref();
-        let tip_profit_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let prior_landing_bps = self.strategy.landing_prior_bps;
-        let convergence = converge_multi_hop_tip_with_sizing_scored(
-            route,
-            self.flash.as_ref(),
-            self.dex.as_ref(),
-            &view,
-            bounds,
-            self.strategy.optimizer_candidates,
-            &mut costs,
-            compute_tip,
-            3,
-            |candidate, modeled_tip_lamports| {
-                landing_ev_score_parts(
-                    candidate.gross_profit_raw,
-                    candidate.net_profit_raw,
-                    &candidate.route.loan_mint,
-                    priority_fee_lamports,
-                    tip_profit_bps,
-                    raw_per_lamport,
-                    tip_cap,
-                    prior_landing_bps,
-                    landing_tracker,
-                    modeled_tip_lamports,
-                )
+        let convergence = converge_multi_hop_tip_analytical(
+            arb_strategy::graph::MultiHopAnalyticalRequest {
+                route,
+                flash_source: self.flash.as_ref(),
+                dex: self.dex.as_ref(),
+                view: &view,
+                bounds,
+                costs: &mut costs,
+                tip_policy,
             },
+            compute_tip,
         )?;
         let mut plan = convergence.plan;
         let tip_lamports = convergence.tip_lamports;
