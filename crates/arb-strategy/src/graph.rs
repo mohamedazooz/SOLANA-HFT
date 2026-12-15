@@ -1612,7 +1612,43 @@ where
     } else {
         max_candidates
     };
-    let grid = generate_candidates(bounds.min_loan_amount, bounds.max_loan_amount, budget_total);
+
+    // Map hydrated pool/bin/tick boundaries back into loan-mint inputs before
+    // sampling the coarse grid. Every selected amount is still re-quoted with
+    // the exact fixed route below; depth profiles only improve candidate
+    // placement and never substitute for protocol quote validation.
+    let mut depth_graph = RouteGraph::new();
+    for hop in &route.hops {
+        let _ = depth_graph.add_pool_from_view(hop.pool, dex, view);
+    }
+    let depth_candidates = collect_depth_candidates(
+        &depth_graph,
+        dex,
+        view,
+        route.loan_mint,
+        bounds,
+        route.hops.len(),
+        128,
+    );
+    let boundary_center_budget = if budget_total >= 6 {
+        budget_total / 4
+    } else {
+        0
+    };
+    let boundary_centers =
+        select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
+    let all_candidate_inputs = build_depth_aware_candidate_inputs(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &boundary_centers,
+        budget_total,
+    );
+    let grid = select_budgeted_candidate_inputs(
+        &all_candidate_inputs,
+        &boundary_centers,
+        budget_total,
+    );
+
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
         best_amount: Option<u64>,
