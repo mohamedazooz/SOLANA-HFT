@@ -28,6 +28,108 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
+fn bounded_initial_quote_worker_count(configured: Option<&str>, route_count: usize) -> usize {
+    if route_count == 0 {
+        return 0;
+    }
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(route_count)
+}
+
+fn confirmed_ws_subscription_keys(
+    account_keys: &[Pubkey],
+    shard_confirmation: &[(bool, usize)],
+) -> HashSet<Pubkey> {
+    let mut confirmed = HashSet::new();
+    let mut offset = 0usize;
+    for (is_confirmed, shard_size) in shard_confirmation {
+        if *is_confirmed {
+            confirmed.extend(account_keys.iter().skip(offset).take(*shard_size).copied());
+        }
+        offset = offset.saturating_add(*shard_size);
+    }
+    debug_assert_eq!(offset, account_keys.len());
+    confirmed
+}
+
+fn configured_ws_subscription_limit(
+    configured: Option<&str>,
+) -> Result<usize, std::num::ParseIntError> {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().parse::<usize>())
+        .transpose()
+        .map(|value| value.unwrap_or(0))
+}
+
+fn try_queue_ws_account_key(
+    key: Pubkey,
+    ws_account_keys: &mut Vec<Pubkey>,
+    subscribed_keys: &mut HashSet<Pubkey>,
+    max_accounts: usize,
+) -> bool {
+    if subscribed_keys.contains(&key) {
+        return true;
+    }
+    if max_accounts > 0 && ws_account_keys.len() >= max_accounts {
+        return false;
+    }
+    subscribed_keys.insert(key);
+    ws_account_keys.push(key);
+    true
+}
+
+type RescanCandidateIdentity = (
+    Pubkey,
+    Pubkey,
+    Option<Pubkey>,
+    u8,
+    Vec<(Pubkey, Pubkey, Pubkey)>,
+);
+
+fn rescan_candidate_identity(candidate: &Candidate) -> RescanCandidateIdentity {
+    if candidate.route_hops.len() == 2 {
+        let (_, _, _, first_pool, second_pool) = two_leg_candidate_identity(
+            candidate.flash_reserve,
+            candidate.loan_mint,
+            candidate.wsol_reserve,
+            candidate.route_hops[0].pool,
+            candidate.route_hops[1].pool,
+        );
+        (
+            candidate.flash_reserve,
+            candidate.loan_mint,
+            candidate.wsol_reserve,
+            0,
+            vec![
+                (first_pool, Pubkey::default(), Pubkey::default()),
+                (second_pool, Pubkey::default(), Pubkey::default()),
+            ],
+        )
+    } else {
+        (
+            candidate.flash_reserve,
+            candidate.loan_mint,
+            candidate.wsol_reserve,
+            1,
+            candidate
+                .route_hops
+                .iter()
+                .map(|hop| {
+                    (
+                        hop.pool,
+                        hop.direction.input_mint,
+                        hop.direction.output_mint,
+                    )
+                })
+                .collect(),
+        )
+    }
+}
+
 fn scanner_simulation_enabled() -> bool {
     std::env::var("SCAN_SIMULATE").ok().is_some_and(|value| {
         matches!(
@@ -417,32 +519,100 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // quote discovery runs, making account notifications appear to be 0.
         .unwrap_or(1);
 
-    // Quote only a bounded initial batch before opening WebSockets. Keep a
-    // placeholder and the minimal pool/mint watch set for every remaining
-    // candidate so pool notifications can dirty the relevant routes and the
-    // queue can progressively exact-quote the entire eligible universe.
+    // Exact quotes are independent read-only evaluations. Bound concurrency to
+    // avoid serial RPC latency without creating an unbounded burst against the
+    // public Devnet provider. Every route still builds its own coherent snapshot.
+    let quote_worker_count = bounded_initial_quote_worker_count(
+        std::env::var("SCAN_INITIAL_QUOTE_CONCURRENCY")
+            .ok()
+            .as_deref(),
+        initial_exact_route_count,
+    );
+    let initial_exact_quote_started_at = Instant::now();
+    let mut initial_quote_results: Vec<Option<(Value, u64)>> = std::iter::repeat_with(|| None)
+        .take(initial_exact_route_count)
+        .collect();
+    if quote_worker_count > 0 {
+        let next_route = std::sync::atomic::AtomicUsize::new(0);
+        let candidates_ref = candidates.as_slice();
+        let rpc_urls_ref = rpc_urls.as_slice();
+        let dex_router_ref = &dex_router;
+        let flash_source_ref = &flash_source;
+        std::thread::scope(|scope| {
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            for _ in 0..quote_worker_count {
+                let result_tx = result_tx.clone();
+                let next_route = &next_route;
+                let candidates = candidates_ref;
+                let rpc_urls = rpc_urls_ref;
+                let dex_router = dex_router_ref;
+                let flash_source = flash_source_ref;
+                scope.spawn(move || loop {
+                    let route_index = next_route.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(candidate) = candidates.get(route_index) else {
+                        break;
+                    };
+                    if route_index >= initial_exact_route_count {
+                        break;
+                    }
+                    let evaluation_started_at = Instant::now();
+                    let evaluation =
+                        evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
+                            .unwrap_or_else(|err| {
+                                serde_json::json!({
+                                    "status": "quote_rejected",
+                                    "loan_mint": candidate.loan_mint,
+                                    "pool_a": candidate.pool_a,
+                                    "pool_b": candidate.pool_b,
+                                    "reason": err.to_string()
+                                })
+                            });
+                    let elapsed_us = u64::try_from(evaluation_started_at.elapsed().as_micros())
+                        .unwrap_or(u64::MAX);
+                    if result_tx
+                        .send((route_index, evaluation, elapsed_us))
+                        .is_err()
+                    {
+                        break;
+                    }
+                });
+            }
+            drop(result_tx);
+            for (route_index, evaluation, elapsed_us) in result_rx {
+                initial_quote_results[route_index] = Some((evaluation, elapsed_us));
+            }
+        });
+    }
+    let initial_exact_quote_wall_elapsed_us =
+        u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let initial_exact_quote_duration_samples_us = initial_quote_results
+        .iter()
+        .filter_map(|result| result.as_ref().map(|(_, elapsed_us)| *elapsed_us))
+        .collect::<Vec<_>>();
+    let initial_exact_quote_duration_total_us = initial_exact_quote_duration_samples_us
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+
+    // Materialize the route status vector and watch-key indexes after exact
+    // quote work, so this metric no longer includes RPC/optimizer latency.
+    let initial_candidate_materialization_started_at = Instant::now();
     let mut pool_vaults_by_key = pools
         .iter()
         .map(|pool| (pool.key, (pool.vault_x, pool.vault_y)))
         .collect::<HashMap<_, _>>();
     let mut exact_evaluations = Vec::with_capacity(candidates.len());
     let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
-    let mut initial_exact_quote_duration_samples_us = Vec::with_capacity(initial_exact_route_count);
-    let initial_exact_quote_started_at = Instant::now();
     for (route_index, candidate) in candidates.iter().enumerate() {
-        let evaluation_started_at = Instant::now();
         let evaluation = if route_index < initial_exact_route_count {
-            evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source).unwrap_or_else(
-                |err| {
-                    serde_json::json!({
-                        "status": "quote_rejected",
-                        "loan_mint": candidate.loan_mint,
-                        "pool_a": candidate.pool_a,
-                        "pool_b": candidate.pool_b,
-                        "reason": err.to_string()
-                    })
-                },
-            )
+            initial_quote_results[route_index]
+                .take()
+                .map(|(evaluation, _)| evaluation)
+                .ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "initial quote worker did not return route {route_index}"
+                    ))
+                })?
         } else if route_index < max_exact_route_budget {
             serde_json::json!({
                 "status": "awaiting_exact_quote",
@@ -460,11 +630,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_b": candidate.pool_b
             })
         };
-        if route_index < initial_exact_route_count {
-            initial_exact_quote_duration_samples_us.push(
-                u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
-            );
-        }
         let mut monitored = route_monitor_keys(candidate, &evaluation);
         for hop in &candidate.route_hops {
             if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
@@ -478,12 +643,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
-    let initial_candidate_materialization_elapsed_us =
-        u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let initial_exact_quote_duration_total_us = initial_exact_quote_duration_samples_us
-        .iter()
-        .copied()
-        .fold(0u64, u64::saturating_add);
+    let initial_candidate_materialization_elapsed_us = u64::try_from(
+        initial_candidate_materialization_started_at
+            .elapsed()
+            .as_micros(),
+    )
+    .unwrap_or(u64::MAX);
 
     // Persist the useful economic signal even when the subsequent WS connection
     // fails. Do not print raw RPC/provider error strings: endpoints can contain
@@ -530,17 +695,43 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         initial_exact_route_count, initial_status_counts, rejection_reason_counts
     );
 
-    // Index every quote dependency back to the routes it can dirty. There is
-    // no global account cap: subscriptions are sharded across independent WS
-    // connections to respect provider per-connection limits.
+    // Public RPC services impose per-IP/method request limits, so an opt-in
+    // subscription budget keeps Devnet smoke runs within provider capacity.
+    // Zero remains unlimited for dedicated/private production WebSocket RPC.
+    let max_ws_subscription_accounts = configured_ws_subscription_limit(
+        std::env::var("SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS")
+            .ok()
+            .as_deref(),
+    )?;
+    let mut ws_subscription_keys_skipped = HashSet::new();
     let mut account_routes: HashMap<Pubkey, Vec<usize>> = HashMap::new();
     let mut ws_account_keys = Vec::new();
     let mut subscribed_keys = HashSet::new();
+    // Reserve one place for the Clock sysvar so slot heartbeats remain available.
+    if !try_queue_ws_account_key(
+        CLOCK_SYSVAR_ID,
+        &mut ws_account_keys,
+        &mut subscribed_keys,
+        max_ws_subscription_accounts,
+    ) {
+        return Err("SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS must be at least 1".into());
+    }
     let mut route_monitor_complete = vec![true; route_monitor_accounts.len()];
     for (route_index, keys) in route_monitor_accounts.iter().enumerate() {
-        for key in keys {
-            if subscribed_keys.insert(*key) {
-                ws_account_keys.push(*key);
+        let mut ordered_route_keys = keys.iter().copied().collect::<Vec<_>>();
+        ordered_route_keys.sort_unstable();
+        for key in &ordered_route_keys {
+            if !subscribed_keys.contains(key)
+                && !try_queue_ws_account_key(
+                    *key,
+                    &mut ws_account_keys,
+                    &mut subscribed_keys,
+                    max_ws_subscription_accounts,
+                )
+            {
+                route_monitor_complete[route_index] = false;
+                ws_subscription_keys_skipped.insert(*key);
+                continue;
             }
             if route_index < max_exact_route_budget {
                 let routes = account_routes.entry(*key).or_default();
@@ -551,9 +742,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Monitor every discovered pool state and every known vault, even when a
-    // route has not yet received an exact quote. Dependency closure for DLMM
-    // bin arrays / CLMM tick arrays is added per exact route as it is hydrated.
+    // Retain the complete discovered universe for coverage accounting, but only
+    // enqueue keys that fit the configured WebSocket budget.
     let mut pool_universe_watch_keys = HashSet::new();
     for pool in &pools {
         pool_universe_watch_keys.insert(pool.key);
@@ -564,13 +754,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             pool_universe_watch_keys.insert(pool.vault_y);
         }
     }
-    for key in pool_universe_watch_keys.iter().copied() {
-        if subscribed_keys.insert(key) {
-            ws_account_keys.push(key);
+    let mut ordered_pool_universe_keys =
+        pool_universe_watch_keys.iter().copied().collect::<Vec<_>>();
+    ordered_pool_universe_keys.sort_unstable();
+    for key in ordered_pool_universe_keys {
+        if !subscribed_keys.contains(&key)
+            && !try_queue_ws_account_key(
+                key,
+                &mut ws_account_keys,
+                &mut subscribed_keys,
+                max_ws_subscription_accounts,
+            )
+        {
+            ws_subscription_keys_skipped.insert(key);
         }
-    }
-    if subscribed_keys.insert(CLOCK_SYSVAR_ID) {
-        ws_account_keys.push(CLOCK_SYSVAR_ID);
     }
 
     let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
@@ -641,7 +838,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
-    let mut ws_account_subscription_acks = 0usize;
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, shards={}, shard_size={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
@@ -666,7 +862,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 ))
             })?;
         feed.subscribe(chunk)?;
-        ws_account_subscription_acks += chunk.len();
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
     }
@@ -704,6 +899,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_route_reevaluations = 0usize;
     let mut ws_progressive_exact_quotes = 0usize;
     let mut ws_live_route_refresh_evaluations = 0usize;
+    let mut ws_incomplete_monitor_route_skips = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
     let mut ws_coalesced_dirty_marks = 0usize;
@@ -821,10 +1017,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         continue;
                     }
                     pool_universe_watch_keys.insert(key);
-                    if !subscribed_keys.insert(key) {
+                    if subscribed_keys.contains(&key) {
                         continue;
                     }
-                    ws_account_keys.push(key);
+                    if !try_queue_ws_account_key(
+                        key,
+                        &mut ws_account_keys,
+                        &mut subscribed_keys,
+                        max_ws_subscription_accounts,
+                    ) {
+                        ws_subscription_keys_skipped.insert(key);
+                        continue;
+                    }
                     if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                         let mut feed =
                             connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
@@ -839,44 +1043,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                     ))
                                 })?;
                         feed.subscribe(&[key])?;
-                        ws_account_subscription_acks += 1;
                         feeds.push(feed);
                         feed_shard_sizes.push(1);
                     } else {
                         let shard = feeds.len() - 1;
                         feeds[shard].subscribe(&[key])?;
-                        ws_account_subscription_acks += 1;
                         feed_shard_sizes[shard] += 1;
                     }
                 }
             }
 
+            let mut known_candidate_identities = candidates
+                .iter()
+                .map(rescan_candidate_identity)
+                .collect::<HashSet<_>>();
             let mut added = 0usize;
             for candidate in fresh_candidates {
-                if candidates.iter().any(|existing| {
-                    let same_route_identity =
-                        if existing.route_hops.len() == 2 && candidate.route_hops.len() == 2 {
-                            two_leg_candidate_identity(
-                                existing.flash_reserve,
-                                existing.loan_mint,
-                                existing.wsol_reserve,
-                                existing.route_hops[0].pool,
-                                existing.route_hops[1].pool,
-                            ) == two_leg_candidate_identity(
-                                candidate.flash_reserve,
-                                candidate.loan_mint,
-                                candidate.wsol_reserve,
-                                candidate.route_hops[0].pool,
-                                candidate.route_hops[1].pool,
-                            )
-                        } else {
-                            existing.route_hops == candidate.route_hops
-                        };
-                    existing.flash_reserve == candidate.flash_reserve
-                        && existing.loan_mint == candidate.loan_mint
-                        && existing.wsol_reserve == candidate.wsol_reserve
-                        && same_route_identity
-                }) {
+                if !known_candidate_identities.insert(rescan_candidate_identity(&candidate)) {
                     continue;
                 }
                 let route_index = candidates.len();
@@ -907,15 +1090,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                for key in &monitored {
-                    if route_index < max_exact_route_budget {
-                        let routes = account_routes.entry(*key).or_default();
-                        if !routes.contains(&route_index) {
-                            routes.push(route_index);
+                let mut candidate_monitor_complete = true;
+                let mut ordered_monitored_keys = monitored.iter().copied().collect::<Vec<_>>();
+                ordered_monitored_keys.sort_unstable();
+                for key in &ordered_monitored_keys {
+                    if !subscribed_keys.contains(key) {
+                        if !try_queue_ws_account_key(
+                            *key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            max_ws_subscription_accounts,
+                        ) {
+                            candidate_monitor_complete = false;
+                            ws_subscription_keys_skipped.insert(*key);
+                            continue;
                         }
-                    }
-                    if subscribed_keys.insert(*key) {
-                        ws_account_keys.push(*key);
                         if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size)
                             >= ws_shard_size
                         {
@@ -932,20 +1121,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                         ))
                                     })?;
                             feed.subscribe(&[*key])?;
-                            ws_account_subscription_acks += 1;
                             feeds.push(feed);
                             feed_shard_sizes.push(1);
                         } else {
                             let shard = feeds.len() - 1;
                             feeds[shard].subscribe(&[*key])?;
-                            ws_account_subscription_acks += 1;
                             feed_shard_sizes[shard] += 1;
+                        }
+                    }
+                    if route_index < max_exact_route_budget {
+                        let routes = account_routes.entry(*key).or_default();
+                        if !routes.contains(&route_index) {
+                            routes.push(route_index);
                         }
                     }
                 }
                 pool_keys.extend(candidate.route_hops.iter().map(|hop| hop.pool));
                 route_monitor_accounts.push(monitored);
-                route_monitor_complete.push(true);
+                route_monitor_complete.push(candidate_monitor_complete);
                 log_route_event(
                     "inventory_route_queued",
                     route_index,
@@ -1177,7 +1370,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "ws_slot_notifications": ws_slot_notifications,
                     "ws_connected_events": ws_connected_events,
                     "ws_disconnect_events": ws_disconnect_events,
-                    "ws_account_subscription_acks": ws_account_subscription_acks,
+                    "ws_account_subscription_requests_accepted": ws_account_keys.len(),
+                    "ws_account_subscriptions_confirmed": feeds
+                        .iter()
+                        .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                        .sum::<usize>(),
+                    "ws_account_subscription_acks": feeds
+                        .iter()
+                        .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                        .sum::<usize>(),
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -1186,6 +1387,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "route_reevaluations": ws_route_reevaluations,
                     "progressive_exact_quotes": ws_progressive_exact_quotes,
                     "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
+                    "incomplete_monitor_route_skips": ws_incomplete_monitor_route_skips,
+                    "incomplete_route_monitor_count": route_monitor_complete.iter().filter(|complete| !**complete).count(),
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
                     "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
@@ -1201,6 +1404,27 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             last_health_log = Instant::now();
         }
         if !feed_healthy || dirty_routes.is_empty() {
+            continue;
+        }
+
+        let dirty_before_monitor_filter = dirty_routes.len();
+        dirty_routes.retain(|route_index| {
+            route_monitor_complete
+                .get(*route_index)
+                .copied()
+                .unwrap_or(false)
+        });
+        dirty_since.retain(|route_index, _| {
+            route_monitor_complete
+                .get(*route_index)
+                .copied()
+                .unwrap_or(false)
+        });
+        let incomplete_monitor_routes_skipped =
+            dirty_before_monitor_filter.saturating_sub(dirty_routes.len());
+        ws_incomplete_monitor_route_skips =
+            ws_incomplete_monitor_route_skips.saturating_add(incomplete_monitor_routes_skipped);
+        if dirty_routes.is_empty() {
             continue;
         }
 
@@ -1264,10 +1488,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
             let mut newly_discovered = Vec::new();
-            for key in &monitored {
-                if subscribed_keys.insert(*key) {
-                    ws_account_keys.push(*key);
+            let mut ordered_monitored_keys = monitored.iter().copied().collect::<Vec<_>>();
+            ordered_monitored_keys.sort_unstable();
+            for key in &ordered_monitored_keys {
+                if !subscribed_keys.contains(key) {
                     newly_discovered.push(*key);
+                    continue;
                 }
                 let routes = account_routes.entry(*key).or_default();
                 if !routes.contains(&route_index) {
@@ -1280,6 +1506,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 *route_keys = monitored;
             }
             for key in newly_discovered {
+                if subscribed_keys.contains(&key) {
+                    continue;
+                }
+                if !try_queue_ws_account_key(
+                    key,
+                    &mut ws_account_keys,
+                    &mut subscribed_keys,
+                    max_ws_subscription_accounts,
+                ) {
+                    route_monitor_complete[route_index] = false;
+                    ws_subscription_keys_skipped.insert(key);
+                    continue;
+                }
                 if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                     let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
                         .map_err(|error| {
@@ -1292,14 +1531,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             ))
                         })?;
                     feed.subscribe(&[key])?;
-                    ws_account_subscription_acks += 1;
                     feeds.push(feed);
                     feed_shard_sizes.push(1);
                 } else {
                     let shard = feeds.len() - 1;
                     feeds[shard].subscribe(&[key])?;
-                    ws_account_subscription_acks += 1;
                     feed_shard_sizes[shard] += 1;
+                }
+                let routes = account_routes.entry(key).or_default();
+                if !routes.contains(&route_index) {
+                    routes.push(route_index);
                 }
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
@@ -1529,6 +1770,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // The feed worker marks a shard healthy only after restoring every retained
+    // account subscription. Map that confirmed shard state back to the exact
+    // contiguous account ranges used when the shards were built.
+    let shard_confirmation = feeds
+        .iter()
+        .zip(feed_shard_sizes.iter())
+        .map(|(feed, shard_size)| {
+            (
+                feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
+                *shard_size,
+            )
+        })
+        .collect::<Vec<_>>();
+    let healthy_subscribed_keys =
+        confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+
     let report_routes: Vec<serde_json::Value> = candidates
         .iter()
         .take(MAX_REPORT_ROUTES)
@@ -1566,9 +1823,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             let route_keys = route_monitor_accounts.get(route_index);
             let required_account_count = route_keys.map_or(0, HashSet::len);
-            let subscribed_account_count = route_keys.map_or(0, |keys| {
+            let accepted_account_count = route_keys.map_or(0, |keys| {
                 keys.iter()
                     .filter(|key| subscribed_keys.contains(key))
+                    .count()
+            });
+            let confirmed_account_count = route_keys.map_or(0, |keys| {
+                keys.iter()
+                    .filter(|key| healthy_subscribed_keys.contains(key))
                     .count()
             });
             let subscription_coverage_complete = route_monitor_complete
@@ -1576,7 +1838,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .copied()
                 .unwrap_or(false)
                 && required_account_count > 0
-                && subscribed_account_count == required_account_count;
+                && confirmed_account_count == required_account_count;
 
             serde_json::json!({
                 "flash_reserve": candidate.flash_reserve,
@@ -1618,9 +1880,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_b_quote_snapshot_slot": quote_snapshot_slot,
                 "quote_snapshot_accounts_same_slot": quote_accounts_same_slot,
 
-                // This measures acknowledged dependency subscriptions, not updates.
+                // Accepted local subscription intents and healthy-server-confirmed
+                // subscriptions are separate; neither is an account notification.
                 "ws_required_account_count": required_account_count,
-                "ws_subscribed_account_count": subscribed_account_count,
+                "ws_subscription_requests_accepted_account_count": accepted_account_count,
+                "ws_subscribed_account_count": confirmed_account_count,
                 "ws_subscription_coverage_complete": subscription_coverage_complete,
                 // Backward-compatible alias; prefer ws_subscription_coverage_complete.
                 "ws_monitor_coverage_complete": subscription_coverage_complete,
@@ -1689,19 +1953,46 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "pool_universe_watch_key_count",
         pool_universe_watch_keys.len()
     );
+    let ws_account_subscription_requests_accepted = ws_account_keys.len();
+    let ws_account_subscriptions_confirmed = feeds
+        .iter()
+        .map(SolanaWebSocketProvider::confirmed_subscription_count)
+        .sum::<usize>();
+    let all_ws_subscriptions_confirmed =
+        ws_account_subscriptions_confirmed == ws_account_subscription_requests_accepted;
+    let pool_universe_watch_keys_accepted = pool_universe_watch_keys
+        .intersection(&subscribed_keys)
+        .count();
+    let pool_universe_watch_keys_confirmed = if all_ws_subscriptions_confirmed {
+        pool_universe_watch_keys_accepted
+    } else {
+        0
+    };
     put!(
         "pool_universe_watch_keys_acknowledged",
-        pool_universe_watch_keys
-            .iter()
-            .filter(|key| subscribed_keys.contains(key))
-            .count()
+        pool_universe_watch_keys_confirmed
     );
     put!(
         "pool_universe_watch_coverage_complete",
+        pool_universe_watch_keys_confirmed == pool_universe_watch_keys.len()
+    );
+    put!(
+        "pool_universe_watch_keys_accepted_for_subscription",
+        pool_universe_watch_keys_accepted
+    );
+    put!(
+        "pool_universe_watch_keys_skipped_by_limit",
         pool_universe_watch_keys
-            .iter()
-            .all(|key| subscribed_keys.contains(key))
-            && ws_account_subscription_acks == ws_account_keys.len()
+            .intersection(&ws_subscription_keys_skipped)
+            .count()
+    );
+    put!(
+        "ws_subscription_account_limit",
+        max_ws_subscription_accounts
+    );
+    put!(
+        "ws_subscription_keys_skipped_by_limit",
+        ws_subscription_keys_skipped.len()
     );
     put!("monitor_dropped_pool_count", monitor_dropped);
     put!("configured_per_dex_pool_cap", per_dex_limit);
@@ -1721,6 +2012,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         exact_budget_exhausted_route_count
     );
     put!("initial_exact_route_batch_size", initial_exact_route_count);
+    put!("initial_exact_quote_worker_count", quote_worker_count);
+    put!(
+        "initial_exact_quote_wall_elapsed_us",
+        initial_exact_quote_wall_elapsed_us
+    );
     put!("max_exact_route_budget", max_exact_route_budget);
     put!("exact_routes_pending_queue", dirty_routes.len());
     put!(
@@ -1856,7 +2152,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_slot_notifications", ws_slot_notifications);
     put!("ws_connected_events", ws_connected_events);
     put!("ws_disconnect_events", ws_disconnect_events);
-    put!("ws_account_subscription_acks", ws_account_subscription_acks);
+    put!(
+        "ws_account_subscription_requests_accepted",
+        ws_account_subscription_requests_accepted
+    );
+    put!(
+        "ws_account_subscriptions_confirmed",
+        ws_account_subscriptions_confirmed
+    );
+    put!(
+        "ws_account_subscriptions_server_confirmed",
+        healthy_subscribed_keys.len()
+    );
+    // This count is backed by active per-account tasks created only after a
+    // successful server ACK; retained reconnect intent is excluded.
+    put!(
+        "ws_account_subscription_acks",
+        ws_account_subscriptions_confirmed
+    );
     put!(
         "ws_account_update_counts",
         ws_account_update_counts
@@ -1990,6 +2303,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
             "route_build_elapsed_us": route_build_elapsed_us,
             "initial_candidate_materialization_elapsed_us": initial_candidate_materialization_elapsed_us,
+            "initial_exact_quote_wall_elapsed_us": initial_exact_quote_wall_elapsed_us,
+            "initial_exact_quote_worker_count": quote_worker_count,
+            "ws_account_subscription_requests_accepted": ws_account_subscription_requests_accepted,
+            "ws_account_subscriptions_confirmed": ws_account_subscriptions_confirmed,
+            "ws_subscription_account_limit": max_ws_subscription_accounts,
+            "ws_subscription_keys_skipped_by_limit": ws_subscription_keys_skipped.len(),
             "initial_exact_quote_duration_total_us": initial_exact_quote_duration_total_us,
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
             "scanner_elapsed_us": scanner_elapsed_us,
@@ -2002,7 +2321,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     );
     println!(
-        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 dirty-to-refresh={}us; p95 quote duration={}us; head_slot={ws_head_slot}",
+        "Pools: DLMM={dlmm_count}, CLMM={clmm_count}, CPMM={cpmm_count}; routes={}; WS notifications={ws_notifications}; subscriptions accepted/confirmed={ws_account_subscription_requests_accepted}/{ws_account_subscriptions_confirmed}; route triggers={ws_route_trigger_events}; marked dirty={ws_routes_marked_dirty}; coalesced={ws_coalesced_dirty_marks}; route refreshes={ws_route_reevaluations}; max batch={ws_max_event_batch}; p95 dirty-to-refresh={}us; p95 quote duration={}us; head_slot={ws_head_slot}",
         candidates.len(),
         latency_percentile_us(&reevaluation_latency_samples_us, 95).unwrap_or_default(),
         latency_percentile_us(&reevaluation_duration_samples_us, 95).unwrap_or_default()
@@ -2020,4 +2339,64 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod initial_quote_concurrency_tests {
+    use super::{
+        bounded_initial_quote_worker_count, configured_ws_subscription_limit,
+        confirmed_ws_subscription_keys, try_queue_ws_account_key,
+    };
+    use solana_sdk::pubkey::Pubkey;
+    use std::collections::HashSet;
+
+    #[test]
+    fn quote_worker_count_defaults_to_four_and_respects_route_count() {
+        assert_eq!(bounded_initial_quote_worker_count(None, 50), 4);
+        assert_eq!(bounded_initial_quote_worker_count(None, 2), 2);
+        assert_eq!(bounded_initial_quote_worker_count(None, 0), 0);
+    }
+
+    #[test]
+    fn quote_worker_count_is_clamped_to_one_through_eight() {
+        assert_eq!(bounded_initial_quote_worker_count(Some("0"), 50), 1);
+        assert_eq!(bounded_initial_quote_worker_count(Some("99"), 50), 8);
+        assert_eq!(bounded_initial_quote_worker_count(Some("2"), 50), 2);
+        assert_eq!(bounded_initial_quote_worker_count(Some("invalid"), 50), 4);
+    }
+
+    #[test]
+    fn websocket_subscription_limit_is_opt_in_and_validated() {
+        assert_eq!(configured_ws_subscription_limit(None).unwrap(), 0);
+        assert_eq!(configured_ws_subscription_limit(Some("")).unwrap(), 0);
+        assert_eq!(configured_ws_subscription_limit(Some("100")).unwrap(), 100);
+        assert!(configured_ws_subscription_limit(Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn websocket_subscription_queue_deduplicates_and_enforces_cap() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let mut queue = Vec::new();
+        let mut seen = HashSet::new();
+
+        assert!(try_queue_ws_account_key(first, &mut queue, &mut seen, 1));
+        assert!(try_queue_ws_account_key(first, &mut queue, &mut seen, 1));
+        assert!(!try_queue_ws_account_key(second, &mut queue, &mut seen, 1));
+        assert_eq!(queue, vec![first]);
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn websocket_confirmed_keys_only_include_healthy_confirmed_shard_ranges() {
+        let keys = (0..5).map(|_| Pubkey::new_unique()).collect::<Vec<_>>();
+        let confirmed = confirmed_ws_subscription_keys(&keys, &[(true, 2), (false, 2), (true, 1)]);
+
+        assert_eq!(confirmed.len(), 3);
+        assert!(confirmed.contains(&keys[0]));
+        assert!(confirmed.contains(&keys[1]));
+        assert!(!confirmed.contains(&keys[2]));
+        assert!(!confirmed.contains(&keys[3]));
+        assert!(confirmed.contains(&keys[4]));
+    }
 }
