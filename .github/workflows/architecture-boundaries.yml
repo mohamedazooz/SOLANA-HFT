@@ -24,7 +24,7 @@ jobs:
       - name: Install pinned stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: stable
+          toolchain: 1.100.1
       - name: Export workspace dependency graph
         run: cargo metadata --no-deps --format-version 1 --locked > /tmp/cargo-metadata.json
       - name: Test boundary import parser
