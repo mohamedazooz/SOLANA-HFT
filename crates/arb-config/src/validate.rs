@@ -82,6 +82,34 @@ pub(crate) fn validate_config_with_live_authorization(
             .into());
         }
     }
+    // Profit thresholds are raw units of the borrowed mint and ultimately
+    // become the closing swap's u64 min_amount_out. Reject invalid values
+    // before any strategy evaluation or transaction composition.
+    if cfg.risk.min_net_profit_raw < 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.min_net_profit_raw",
+            reason: "must be >= 0; a negative threshold can admit loss-making routes".to_string(),
+        }
+        .into());
+    }
+    if cfg.risk.min_net_profit_raw > i128::from(u64::MAX) {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.min_net_profit_raw",
+            reason: "must fit u64 because the on-chain closing min_amount_out is u64".to_string(),
+        }
+        .into());
+    }
+    if cfg.cluster == Cluster::MainnetBeta
+        && cfg.enable_live_submit
+        && cfg.risk.min_net_profit_raw == 0
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.min_net_profit_raw",
+            reason: "must be > 0 for live mainnet-beta; configure a positive raw-unit profit floor before enabling live submission".to_string(),
+        }
+        .into());
+    }
+
     // Section 10: eliminate dual `0 = unlimited` ambiguity on caps.
     if cfg.risk.max_notional_raw == 0 {
         return Err(ConfigError::InvalidValue {
