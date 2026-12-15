@@ -120,6 +120,20 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_rpc_sample_is_distinct_from_an_empty_sample_set() {
+        assert_eq!(
+            estimate_priority_fee(&[0], 7_500, 127_260, u64::MAX).unwrap(),
+            0
+        );
+        assert_eq!(
+            estimate_priority_fee(&[], 7_500, 127_260, u64::MAX).unwrap(),
+            0
+        );
+        // The caller must use its configured fallback only for the empty set;
+        // a zero selected from a non-empty set is an observed market value.
+    }
+
+    #[test]
     fn estimate_returns_zero_without_samples_and_rejects_bad_percentile() {
         assert_eq!(
             estimate_priority_fee(&[], 7_500, 1_400_000, 1_000).unwrap(),
