@@ -1643,11 +1643,8 @@ where
         &boundary_centers,
         budget_total,
     );
-    let grid = select_budgeted_candidate_inputs(
-        &all_candidate_inputs,
-        &boundary_centers,
-        budget_total,
-    );
+    let grid =
+        select_budgeted_candidate_inputs(&all_candidate_inputs, &boundary_centers, budget_total);
 
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
