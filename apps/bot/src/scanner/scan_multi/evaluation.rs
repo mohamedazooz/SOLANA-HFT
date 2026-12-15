@@ -131,6 +131,7 @@ fn evaluate_candidate_inner(
     flash: &KaminoKlendAdapter,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    let evaluation_started_at = Instant::now();
     validate_candidate_route(candidate)?;
     let mut base_keys = vec![
         candidate.flash_reserve,
@@ -155,12 +156,16 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    let bootstrap_snapshot_started_at = Instant::now();
     let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    let bootstrap_snapshot_elapsed_us =
+        u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
 
     // Validate the complete directed cycle against decoded on-chain mints and
     // hydrate both directions of each pool, so Bellman can compare alternative
     // orderings without silently missing the reverse bin/tick account set.
+    let initial_discovery_started_at = Instant::now();
     let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
     for (index, hop) in candidate.route_hops.iter().enumerate() {
         let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
@@ -199,12 +204,18 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    let initial_account_discovery_elapsed_us =
+        u64::try_from(initial_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_snapshot_started_at = Instant::now();
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
+    let discovery_snapshot_elapsed_us =
+        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&bootstrap, &discovery_view, &hop.pool)?;
     }
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
+    let refined_discovery_started_at = Instant::now();
     let mut refined_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
     for hop in &candidate.route_hops {
         let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
@@ -225,10 +236,24 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    let view = if final_keys == first_keys {
+    let refined_account_discovery_elapsed_us =
+        u64::try_from(refined_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let final_snapshot_reused_discovery_view = final_keys == first_keys;
+    let final_snapshot_started_at = Instant::now();
+    let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
     } else {
         fetch_snapshot_view(urls, &final_keys)?
+    };
+    let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
+        0
+    } else {
+        u64::try_from(final_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    };
+    let snapshot_fetch_calls = if final_snapshot_reused_discovery_view {
+        2usize
+    } else {
+        3usize
     };
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&bootstrap, &view, &hop.pool)?;
@@ -293,6 +318,7 @@ fn evaluate_candidate_inner(
         .iter()
         .map(|hop| hop.pool)
         .collect::<Vec<_>>();
+    let external_costs_started_at = Instant::now();
     let cost_quote = external_costs(
         urls,
         dex,
@@ -303,6 +329,8 @@ fn evaluate_candidate_inner(
         candidate.wsol_reserve,
         &route_pool_keys,
     )?;
+    let external_costs_elapsed_us =
+        u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let mut modeled_costs = cost_quote.costs;
 
     // Expose the graph search budget instead of hard-coding it. A zero
@@ -326,10 +354,13 @@ fn evaluate_candidate_inner(
 
     // Build Bellman over every pool in the candidate cycle, using the same
     // coherent and dependency-complete snapshot for all exact quotes.
+    let route_graph_build_started_at = Instant::now();
     let mut route_graph = RouteGraph::new();
     for pool in &route_pool_keys {
         route_graph.add_pool_from_view(*pool, dex, &view)?;
     }
+    let route_graph_build_elapsed_us =
+        u64::try_from(route_graph_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let max_route_hops = candidate
         .route_hops
         .len()
@@ -369,6 +400,7 @@ fn evaluate_candidate_inner(
         })
     };
 
+    let optimizer_pipeline_started_at = Instant::now();
     let mut bellman = run_bellman(&modeled_costs)?;
     let mut dynamic_tip_converged = cost_quote.jito_tip_profit_bps.is_none();
     if let Some(tip_bps) = cost_quote.jito_tip_profit_bps {
@@ -392,6 +424,8 @@ fn evaluate_candidate_inner(
             }
         }
     }
+    let bellman_optimizer_pipeline_elapsed_us =
+        u64::try_from(optimizer_pipeline_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let costs = &modeled_costs;
     let costs_complete = cost_quote.costs_complete && dynamic_tip_converged;
 
@@ -913,6 +947,23 @@ fn evaluate_candidate_inner(
     put!("depth_capped_max_raw", Value::Null);
     put!("analytic_estimate_raw", Value::Null);
     put!("monitored_account_keys", sorted_monitored_keys);
+    put!(
+        "evaluation_timings_us",
+        serde_json::json!({
+            "bootstrap_snapshot": bootstrap_snapshot_elapsed_us,
+            "initial_account_discovery": initial_account_discovery_elapsed_us,
+            "discovery_snapshot": discovery_snapshot_elapsed_us,
+            "refined_account_discovery": refined_account_discovery_elapsed_us,
+            "final_snapshot": final_snapshot_elapsed_us,
+            "final_snapshot_reused_discovery_view": final_snapshot_reused_discovery_view,
+            "snapshot_fetch_calls": snapshot_fetch_calls,
+            "external_costs": external_costs_elapsed_us,
+            "route_graph_build": route_graph_build_elapsed_us,
+            "bellman_optimizer_pipeline": bellman_optimizer_pipeline_elapsed_us,
+            "optimizer_inner": bellman.elapsed_ns,
+            "total": u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+        })
+    );
 
     Ok(Value::Object(report))
 }
