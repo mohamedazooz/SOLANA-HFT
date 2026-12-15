@@ -38,6 +38,24 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# These clarifications are pinned to exact license-file hashes and package versions.
+# klend-interface uses BUSL-1.1 plus an Additional Use Grant: it may be used
+# unmodified as a dependency in an application, but not to operate a separate
+# lending protocol. Re-review this condition before changing the dependency.
+[[licenses.clarify]]
+name = "klend-interface"
+version = "0.11.0"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xa4b12681 }]
+
+# crates.io publishes this 0.0.2 client with a license-file instead of an SPDX
+# package license field. The packaged LICENSE is Apache-2.0 (docs.rs source).
+[[licenses.clarify]]
+name = "solana-config-program-client"
+version = "0.0.2"
+expression = "Apache-2.0"
+license-files = [{ path = "LICENSE", hash = 0xd0891cfa }]
+
 [licenses.private]
 ignore = true
 
