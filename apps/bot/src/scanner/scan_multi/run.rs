@@ -703,7 +703,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_head_slot = 0u64;
     let mut ws_route_reevaluations = 0usize;
     let mut ws_progressive_exact_quotes = 0usize;
-    let mut ws_exact_quotes_while_ws_unhealthy = 0usize;
     let mut ws_live_route_refresh_evaluations = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
@@ -1186,7 +1185,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reevals_deferred": ws_reevals_deferred,
                     "route_reevaluations": ws_route_reevaluations,
                     "progressive_exact_quotes": ws_progressive_exact_quotes,
-                    "exact_quotes_while_ws_unhealthy": ws_exact_quotes_while_ws_unhealthy,
                     "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
@@ -1202,45 +1200,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             );
             last_health_log = Instant::now();
         }
-        if dirty_routes.is_empty() {
+        if !feed_healthy || dirty_routes.is_empty() {
             continue;
         }
 
-        // Startup candidates have no prior WS-dependent state: each first exact
-        // quote obtains a fresh, same-context HTTP snapshot. They may progress
-        // while a WS shard is reconnecting. Previously quoted routes remain
-        // paused until every shard is healthy, so a reconnect gap never causes
-        // stale live-route refreshes.
-        let eligible_dirty_routes = if feed_healthy {
-            dirty_routes.clone()
-        } else {
-            dirty_routes
-                .iter()
-                .copied()
-                .filter(|route_index| {
-                    exact_evaluations
-                        .get(*route_index)
-                        .and_then(|evaluation| evaluation.get("status"))
-                        .and_then(Value::as_str)
-                        == Some("awaiting_exact_quote")
-                })
-                .collect::<HashSet<_>>()
-        };
-        if eligible_dirty_routes.is_empty() {
-            continue;
-        }
-
-        let mut eligible_dirty_routes = eligible_dirty_routes;
         let dirty = take_dirty_budget(
-            &mut eligible_dirty_routes,
+            &mut dirty_routes,
             max_reevals_per_tick,
             &mut next_dirty_route_cursor,
         );
-        for route_index in &dirty {
-            dirty_routes.remove(route_index);
-        }
-        ws_reevals_deferred =
-            ws_reevals_deferred.saturating_add(dirty_routes.len());
+        ws_reevals_deferred = ws_reevals_deferred.saturating_add(dirty_routes.len());
         for route_index in dirty {
             let was_awaiting_exact_quote = exact_evaluations
                 .get(route_index)
@@ -1249,9 +1218,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 == Some("awaiting_exact_quote");
             if was_awaiting_exact_quote {
                 ws_progressive_exact_quotes += 1;
-                if !feed_healthy {
-                    ws_exact_quotes_while_ws_unhealthy += 1;
-                }
             } else {
                 ws_live_route_refresh_evaluations += 1;
             }
@@ -1902,7 +1868,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("ws_route_reevaluations", ws_route_reevaluations);
     put!("ws_progressive_exact_quotes", ws_progressive_exact_quotes);
-    put!("ws_exact_quotes_while_ws_unhealthy", ws_exact_quotes_while_ws_unhealthy);
     put!("ws_live_route_refresh_evaluations", ws_live_route_refresh_evaluations);
     put!("ws_max_event_batch", ws_max_event_batch);
     put!("ws_loop_iterations", ws_loop_iterations);
@@ -2023,7 +1988,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "scanner_elapsed_us": scanner_elapsed_us,
             "route_reevaluations": ws_route_reevaluations,
             "progressive_exact_quotes": ws_progressive_exact_quotes,
-            "exact_quotes_while_ws_unhealthy": ws_exact_quotes_while_ws_unhealthy,
             "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
             "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
             "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
