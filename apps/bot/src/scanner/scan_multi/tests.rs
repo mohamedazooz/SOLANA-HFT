@@ -570,6 +570,30 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
 }
 
 #[test]
+fn offline_exact_quote_budget_progresses_only_unquoted_routes() {
+    let evaluations = vec![
+        serde_json::json!({"status": "quote_rejected"}),
+        serde_json::json!({"status": "awaiting_exact_quote"}),
+        serde_json::json!({"status": "positive_candidate_requires_simulation"}),
+        serde_json::json!({"status": "awaiting_exact_quote"}),
+        serde_json::json!({"status": "awaiting_exact_quote"}),
+    ];
+    let mut dirty: HashSet<usize> = (0..5).collect();
+    let mut cursor = 1usize;
+    let first = take_pending_exact_quote_budget(&mut dirty, &evaluations, 2, &mut cursor);
+    assert_eq!(first, vec![1, 3]);
+    assert_eq!(dirty, HashSet::from([0, 2, 4]));
+    assert_eq!(cursor, 4);
+
+    let second = take_pending_exact_quote_budget(&mut dirty, &evaluations, 2, &mut cursor);
+    assert_eq!(second, vec![4]);
+    assert_eq!(dirty, HashSet::from([0, 2]));
+    assert!(
+        take_pending_exact_quote_budget(&mut dirty, &evaluations, 2, &mut cursor).is_empty(),
+        "already-quoted routes remain deferred until WebSocket health returns"
+    );
+}
+#[test]
 fn quote_snapshot_slot_requires_a_coherent_exact_quote() {
     let coherent = serde_json::json!({
         "quote_slot": 480_570_839,

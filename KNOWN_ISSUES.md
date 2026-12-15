@@ -156,9 +156,12 @@ history; their baselines are noted inline.
 - **L-003 · Measured hot-path p99 under production WS load** remains
   unmeasured in CI; unit tests verify histogram wiring only
   (`docs/audit/KNOWN_LIMITATIONS.md`).
-- **L-004 · Windows OpenSSL:** `windows-openssl-vendored` is `cfg(windows)`-only;
-  Linux CI (system OpenSSL) is authoritative. This sandbox required a local
-  `OPENSSL_DIR` (see ENGINEERING_BASELINE.md) — environment-specific, no repo change.
+- **L-004 ? Windows OpenSSL ? RESOLVED in `feat/analytical-dynamic-loan-sizing`:**
+  patched the pinned `solana-secp256r1-program` 2.2.4 host verifier to use
+  RustCrypto `p256` instead of OpenSSL, added the vendored package to the
+  workspace, and removed obsolete Windows OpenSSL dev-dependencies/features.
+  `cargo tree --offline -e all -i openssl-sys -p arb-strategy` confirms that
+  `openssl-sys` is absent; the replacement verifier tests pass 4/4.
 
 ## Deletion registry
 

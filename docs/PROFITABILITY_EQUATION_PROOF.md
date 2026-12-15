@@ -122,6 +122,16 @@ Each evaluation now emits network_cost_valuation_source (wsol-identity, configur
 - cargo fmt --all -- --check and git diff --check: passed.
 - Windows tests use a Windows-only dev dependency enabling openssl-vendored for Solana secp256r1 verification. The MSVC linker reports missing OpenSSL PDB debug files (LNK4099), but the test executables link and run successfully. No global OpenSSL installation or system PATH was changed.
 
+### Windows test-host follow-up (2026-12-15)
+
+The OpenSSL workaround described in the earlier validation record is superseded
+on the analytical sizing branch. The workspace now vendors the compatible
+`solana-secp256r1-program` 2.2.4 host verifier using RustCrypto `p256`, removes
+the OpenSSL Windows feature/dev-dependencies, and resolves the Solana SDK test
+graph without `openssl-sys`. The replacement verifier tests passed 4/4;
+`cargo clippy --offline --workspace --all-targets -- -D warnings` also passed
+after the branch-local changes. This is not yet a main-branch or CI result.
+
 ### Devnet read-only probe
 
 The read-only Devnet inventory discovery returned 12,683 Meteora DLMM accounts, 4,437 Raydium CLMM accounts, 15,592 Raydium CPMM accounts, and 353 Kamino reserve accounts. The first scan then failed while fetching token-account amounts, with a generic RPC request-send error; it did not reach candidate quotes or WSOL valuation. A second attempt added the public Devnet RPC as a process-only fallback but made no further progress and was stopped. This is an RPC/inventory-fetch blocker, not evidence that the conversion is wrong or that any route is profitable.

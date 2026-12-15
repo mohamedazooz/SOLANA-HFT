@@ -416,7 +416,7 @@ fn kamino_snapshot_ratio(
     let loan_state = flash.decode_reserve(loan_snapshot).map_err(|error| {
         format!("cannot decode loan-mint price reserve {loan_reserve}: {error}")
     })?;
-    let (max_price_age_ms, _) = configured_lamports("MAX_PRICE_AGE_MS", 5_000)?;
+    let (max_price_age_ms, _) = configured_lamports("MAX_PRICE_AGE_MS", DEFAULT_MAX_PRICE_AGE_MS)?;
     let max_price_age_secs = max_price_age_seconds(max_price_age_ms).ok_or_else(|| {
         format!(
             "MAX_PRICE_AGE_MS={max_price_age_ms} is below 1000ms; Kamino timestamps have second precision"

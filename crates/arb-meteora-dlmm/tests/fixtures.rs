@@ -1392,6 +1392,47 @@ fn adapter_quote_matches_independent_sdk_math_with_fees_across_bins() {
     );
     assert_eq!(quote.consumed_input, amount_in);
     assert!(rate0 > rate1, "variable rate rises with bin drift");
+
+    // The analytical profile must now preserve the distinct per-bin fee
+    // state, rather than applying the active-bin fee to the full ladder.
+    let profile = f
+        .adapter
+        .analytic_curve_profile(&f.pool, &f.view, SwapForY::X_TO_Y)
+        .expect("variable-fee analytical profile");
+    assert_eq!(profile.segments.len(), 2, "one segment per non-empty bin");
+    let first = profile.segments[0];
+    let second = profile.segments[1];
+    assert!(
+        second.marginal_rate_num * first.marginal_rate_den
+            < first.marginal_rate_num * second.marginal_rate_den,
+        "the second bin's marginal rate must include its higher volatility fee"
+    );
+    assert!(first.input_capacity > 0 && second.input_capacity > 0);
+    assert_eq!(first.fee_rate.map(|(_, den)| den), Some(fee_precision));
+    assert_eq!(second.fee_rate.map(|(_, den)| den), Some(fee_precision));
+    let first_fee_rate = first.fee_rate.expect("first-bin fee").0;
+    let second_fee_rate = second.fee_rate.expect("second-bin fee").0;
+    let first_state = first
+        .volatility_fee_state
+        .expect("first-bin volatility state");
+    let second_state = second
+        .volatility_fee_state
+        .expect("second-bin volatility state");
+    assert_eq!(first_state.active_bin_id, 1);
+    assert_eq!(second_state.active_bin_id, 0);
+    assert_eq!(first_state.index_reference, second_state.index_reference);
+    assert_eq!(
+        first_state.last_update_timestamp,
+        second_state.last_update_timestamp
+    );
+    assert!(
+        second_state.volatility_accumulator > first_state.volatility_accumulator,
+        "the volatility accumulator must advance between the two Bin segments"
+    );
+    assert!(
+        second_fee_rate > first_fee_rate,
+        "per-bin fee metadata must preserve the volatility increase"
+    );
 }
 
 #[test]

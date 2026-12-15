@@ -22,6 +22,8 @@ pub struct DiscoveryFunnel {
     pub multi_hop_view_reject: AtomicU64,
     pub multi_hop_oracle_reject: AtomicU64,
     pub multi_hop_priority_fee_reject: AtomicU64,
+    pub multi_hop_priority_fee_preselection_bound_lamports: AtomicU64,
+    pub multi_hop_post_measured_profit_reject: AtomicU64,
     pub multi_hop_sizing_reject: AtomicU64,
     pub multi_hop_profit_reject: AtomicU64,
     pub multi_hop_selected: AtomicU64,
@@ -50,6 +52,8 @@ pub struct DiscoveryFunnelSnapshot {
     pub multi_hop_view_reject: u64,
     pub multi_hop_oracle_reject: u64,
     pub multi_hop_priority_fee_reject: u64,
+    pub multi_hop_priority_fee_preselection_bound_lamports: u64,
+    pub multi_hop_post_measured_profit_reject: u64,
     pub multi_hop_sizing_reject: u64,
     pub multi_hop_profit_reject: u64,
     pub multi_hop_selected: u64,
@@ -79,6 +83,8 @@ impl DiscoveryFunnel {
             &self.multi_hop_view_reject,
             &self.multi_hop_oracle_reject,
             &self.multi_hop_priority_fee_reject,
+            &self.multi_hop_priority_fee_preselection_bound_lamports,
+            &self.multi_hop_post_measured_profit_reject,
             &self.multi_hop_sizing_reject,
             &self.multi_hop_profit_reject,
             &self.multi_hop_selected,
@@ -111,6 +117,12 @@ impl DiscoveryFunnel {
             multi_hop_oracle_reject: self.multi_hop_oracle_reject.load(Ordering::Relaxed),
             multi_hop_priority_fee_reject: self
                 .multi_hop_priority_fee_reject
+                .load(Ordering::Relaxed),
+            multi_hop_priority_fee_preselection_bound_lamports: self
+                .multi_hop_priority_fee_preselection_bound_lamports
+                .load(Ordering::Relaxed),
+            multi_hop_post_measured_profit_reject: self
+                .multi_hop_post_measured_profit_reject
                 .load(Ordering::Relaxed),
             multi_hop_sizing_reject: self.multi_hop_sizing_reject.load(Ordering::Relaxed),
             multi_hop_profit_reject: self.multi_hop_profit_reject.load(Ordering::Relaxed),

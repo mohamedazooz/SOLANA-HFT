@@ -17,7 +17,7 @@
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
-use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, RiskRejection};
+use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError};
 use arb_protocol_interface::{
     spl_mint_decimals, AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary,
     DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
@@ -290,24 +290,22 @@ impl RaydiumClmmAdapter {
     /// `next_initialized_tick_array_start_index`).
     fn tick_array_starts_in_direction(
         &self,
-        pool: &Pubkey,
+        _pool: &Pubkey,
         state: &ClmmPoolState,
         ext: Option<&ClmmBitmapExtension>,
         zero_for_one: bool,
         max: usize,
-    ) -> ArbResult<Vec<i32>> {
+    ) -> ArbResult<TickArrayWalk> {
         let spacing = state.tick_spacing;
-        // A default-bitmap miss with tick_spacing < 15 requires the bitmap
-        // extension account. During discovery the extension may not be in the
-        // bootstrap view yet (on-chain swap_v2 reads it from the remaining
-        // accounts at execution time), so a missing extension ends the
-        // enumeration instead of failing it; discovery classifies the
-        // extension PDA as optional and the caller converges on a refetch.
-        // Quoting keeps the strict on-chain rejection.
         let (initialized, first) = match first_initialized_tick_array_start_with_ext(state, ext) {
             Ok(pair) => pair,
-            Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => {
-                return Ok(Vec::new())
+            Err(error)
+                if ext.is_none() && error.to_string().contains("tick-array bitmap extension") =>
+            {
+                return Ok(TickArrayWalk {
+                    starts: Vec::new(),
+                    requires_bitmap_extension: true,
+                });
             }
             Err(error) => return Err(error),
         };
@@ -325,17 +323,25 @@ impl RaydiumClmmAdapter {
             ) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "pool {pool}: no initialized tick array in swap direction"
-                    ))))
+                    return Ok(TickArrayWalk {
+                        starts: Vec::new(),
+                        requires_bitmap_extension: false,
+                    });
                 }
-                Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => {
-                    return Ok(Vec::new())
+                Err(error)
+                    if ext.is_none()
+                        && error.to_string().contains("tick-array bitmap extension") =>
+                {
+                    return Ok(TickArrayWalk {
+                        starts: Vec::new(),
+                        requires_bitmap_extension: true,
+                    });
                 }
                 Err(error) => return Err(error),
             }
         };
         let mut starts = vec![first];
+        let mut requires_bitmap_extension = false;
         while starts.len() < max {
             let last = match starts.last() {
                 Some(last) => *last,
@@ -351,13 +357,23 @@ impl RaydiumClmmAdapter {
             ) {
                 Ok(Some(next)) => starts.push(next),
                 Ok(None) => break,
-                Err(ArbError::Protocol(message)) if message.contains("bitmap extension") => break,
+                Err(error)
+                    if ext.is_none()
+                        && error.to_string().contains("tick-array bitmap extension") =>
+                {
+                    // Keep all default-bitmap arrays already found. Discovery
+                    // will fetch the extension and run this walk again.
+                    requires_bitmap_extension = true;
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
-        Ok(starts)
+        Ok(TickArrayWalk {
+            starts,
+            requires_bitmap_extension,
+        })
     }
-
     fn tick_array_pdas(&self, pool: &Pubkey, starts: &[i32]) -> Vec<Pubkey> {
         starts
             .iter()
@@ -366,6 +382,13 @@ impl RaydiumClmmAdapter {
     }
 }
 
+/// Directional tick-array enumeration and its hydration state. A partial
+/// list is useful for discovery, but it is not proof that the direction is
+/// exhausted when the bitmap extension has not yet been fetched.
+struct TickArrayWalk {
+    starts: Vec<i32>,
+    requires_bitmap_extension: bool,
+}
 struct QuoteState {
     pool: ClmmPoolState,
     config: ClmmAmmConfig,
@@ -387,6 +410,140 @@ fn digest_keys(pool: &Pubkey, state: &ClmmPoolState) -> Vec<Pubkey> {
 }
 
 impl DexAdapter for RaydiumClmmAdapter {
+    fn analytic_curve_profile_rejection_reason(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<String> {
+        let loaded = match self.load_quote_state(pool, view) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                return Some(format!(
+                    "CLMM quote-state hydration/validation failed: {error}"
+                ));
+            }
+        };
+        let state = &loaded.pool;
+        if state.liquidity == 0 {
+            return Some("CLMM has zero active liquidity at the snapshot tick".into());
+        }
+        if state.dynamic_fee_enabled {
+            return Some(
+                "Raydium CLMM dynamic fee is enabled; the current analytical curve does not model its amount/state dependence"
+                    .into(),
+            );
+        }
+        if loaded.config.trade_fee_rate >= 1_000_000 {
+            return Some("CLMM configured trade fee consumes all input".into());
+        }
+        let epoch = view.clock.epoch;
+        let (input_mint, output_mint) = if swap_for_y.0 {
+            (&loaded.mint_0_bytes, &loaded.mint_1_bytes)
+        } else {
+            (&loaded.mint_1_bytes, &loaded.mint_0_bytes)
+        };
+        let (input_mint_key, output_mint_key) = if swap_for_y.0 {
+            (state.token_mint_0, state.token_mint_1)
+        } else {
+            (state.token_mint_1, state.token_mint_0)
+        };
+        let input_schedule = match crate::transfer_fee_schedule(input_mint, epoch) {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                return Some(format!(
+                    "CLMM input Token-2022 fee schedule could not be decoded: {error}"
+                ));
+            }
+        };
+        if let Some((schedule_epoch, basis_points, maximum_fee)) = input_schedule {
+            if basis_points > 0 && maximum_fee > 0 {
+                return Some(format!(
+                    "CLMM input mint {input_mint_key} has an active Token-2022 transfer-fee schedule (clock_epoch={epoch}, schedule_epoch={schedule_epoch}, basis_points={basis_points}, maximum_fee_raw={maximum_fee}); exact quote applies its amount-dependent ceil/cap fee, but analytical sizing rejects this unsegmented schedule"
+                ));
+            }
+        }
+        let output_schedule = match crate::transfer_fee_schedule(output_mint, epoch) {
+            Ok(schedule) => schedule,
+            Err(error) => {
+                return Some(format!(
+                    "CLMM output Token-2022 fee schedule could not be decoded: {error}"
+                ));
+            }
+        };
+        if let Some((schedule_epoch, basis_points, maximum_fee)) = output_schedule {
+            if basis_points > 0 && maximum_fee > 0 {
+                return Some(format!(
+                    "CLMM output mint {output_mint_key} has an active Token-2022 transfer-fee schedule (clock_epoch={epoch}, schedule_epoch={schedule_epoch}, basis_points={basis_points}, maximum_fee_raw={maximum_fee}); exact quote applies its amount-dependent ceil/cap fee, but analytical sizing rejects this unsegmented schedule"
+                ));
+            }
+        }
+        let extension = match self.bitmap_extension(pool, view) {
+            Ok(extension) => extension,
+            Err(error) => {
+                return Some(format!("CLMM bitmap extension is invalid: {error}"));
+            }
+        };
+        let walk = match self.tick_array_starts_in_direction(
+            pool,
+            state,
+            extension.as_ref().map(|(_, value)| value),
+            swap_for_y.0,
+            self.max_tick_arrays,
+        ) {
+            Ok(walk) => walk,
+            Err(error) => {
+                return Some(format!(
+                    "CLMM directional tick-array bitmap walk failed: {error}"
+                ));
+            }
+        };
+        if walk.requires_bitmap_extension {
+            return Some(
+                "CLMM direction reaches the bitmap-extension range, but that extension account is absent from the coherent snapshot; no-liquidity has not been established"
+                    .into(),
+            );
+        }
+        let starts = walk.starts;
+        if starts.is_empty() {
+            return Some(
+                "CLMM bitmap state contains no initialized tick array in the requested direction"
+                    .into(),
+            );
+        }
+        let arrays = match starts
+            .iter()
+            .map(|start| {
+                let key = derive_tick_array_pda(pool, *start, &self.program_id);
+                self.decode_tick_array(view.require(&key)?)
+            })
+            .collect::<ArbResult<Vec<_>>>()
+        {
+            Ok(arrays) => arrays,
+            Err(error) => {
+                return Some(format!(
+                    "CLMM required TickArray hydration/decoding failed: {error}"
+                ));
+            }
+        };
+        if arrays
+            .iter()
+            .flat_map(|array| array.ticks.iter())
+            .any(|tick| {
+                tick.liquidity_gross > 0 && (tick.has_limit_orders() || !tick.has_liquidity())
+            })
+        {
+            return Some(
+                "CLMM contains initialized tick liquidity/order state unsupported by the analytical curve"
+                    .into(),
+            );
+        }
+        Some(
+            "CLMM has no representable directional initialized-tick segment (walk is empty or curve arithmetic failed)"
+                .into(),
+        )
+    }
+
     fn analytic_curve_profile(
         &self,
         pool: &Pubkey,
@@ -424,7 +581,7 @@ impl DexAdapter for RaydiumClmmAdapter {
         }
 
         let extension = self.bitmap_extension(pool, view).ok()?;
-        let starts = self
+        let walk = self
             .tick_array_starts_in_direction(
                 pool,
                 state,
@@ -433,6 +590,10 @@ impl DexAdapter for RaydiumClmmAdapter {
                 self.max_tick_arrays,
             )
             .ok()?;
+        if walk.requires_bitmap_extension {
+            return None;
+        }
+        let starts = walk.starts;
         if starts.is_empty() {
             return None;
         }
@@ -561,6 +722,8 @@ impl DexAdapter for RaydiumClmmAdapter {
                     };
 
                     segments.push(AnalyticCurveSegment {
+                        fee_rate: Some((u128::from(fee_rate), 1_000_000)),
+                        volatility_fee_state: None,
                         input_start,
                         output_start,
                         input_capacity,
@@ -663,25 +826,14 @@ impl DexAdapter for RaydiumClmmAdapter {
         // discovery against the enriched snapshot. Do not fabricate an empty
         // extension or mark it as present: the quote walk still rejects a
         // genuinely missing extension when Raydium requires it.
-        let starts = match self.tick_array_starts_in_direction(
+        let walk = self.tick_array_starts_in_direction(
             pool,
             &state,
             ext.as_ref(),
             swap_for_y.0,
             self.max_tick_arrays,
-        ) {
-            Ok(starts) => starts,
-            Err(ArbError::Protocol(message))
-                if ext.is_none() && message.contains("tick-array bitmap extension") =>
-            {
-                return Ok(DiscoveredKeys {
-                    required,
-                    optional: vec![ext_key],
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        let array_keys = self.tick_array_pdas(pool, &starts);
+        )?;
+        let array_keys = self.tick_array_pdas(pool, &walk.starts);
         // Cross-check each derived tick-array key against the bootstrap
         // view: a key is required iff its account is already fetched,
         // otherwise it is optional (the caller fetches and repeats).
@@ -1799,6 +1951,21 @@ mod tests {
 
     #[test]
     fn transfer_fee_is_netted_on_both_sides() {
+        let active_schedule =
+            crate::transfer_fee_schedule(&token_2022_mint_with_transfer_fee(100), 0)
+                .expect("transfer fee schedule")
+                .expect("transfer fee config");
+        assert_eq!(active_schedule, (0, 100, u64::MAX));
+        let token_2022_mint = token_2022_mint_with_transfer_fee(100);
+        assert_eq!(crate::transfer_fee(&token_2022_mint, 0, 1).unwrap(), 1);
+        assert_eq!(
+            crate::transfer_fee(&token_2022_mint, 0, 10_001).unwrap(),
+            101
+        );
+        assert_eq!(
+            crate::transfer_fee_schedule(&spl_mint_data(6), 0).expect("legacy mint schedule"),
+            None
+        );
         let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);

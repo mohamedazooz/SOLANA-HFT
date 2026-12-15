@@ -18,6 +18,7 @@ members = [
     "crates/arb-tx",
     "crates/arb-executor",
     "apps/bot",
+    "vendor/solana-secp256r1-program",
 ]
 
 [workspace.package]
@@ -82,3 +83,5 @@ overflow-checks = true
 # to be silently dropped by solana-pubsub-client 2.3.13's typed stream parser.
 [patch.crates-io]
 solana-pubsub-client = { path = "vendor/solana-pubsub-client" }
+# Host verification of the secp256r1 precompile uses RustCrypto p256 rather than OpenSSL.
+solana-secp256r1-program = { path = "vendor/solana-secp256r1-program" }
