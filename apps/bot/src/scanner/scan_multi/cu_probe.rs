@@ -257,9 +257,9 @@ fn probe_candidate_cu(
     let tip_policy = cost_quote
         .jito_tip_profit_bps
         .map(|profit_bps| {
-            let raw_per_lamport = costs.raw_per_lamport.ok_or_else(|| {
-                "dynamic Jito tip requires a complete loan-mint lamport valuation"
-            })?;
+            let raw_per_lamport = costs
+                .raw_per_lamport
+                .ok_or("dynamic Jito tip requires a complete loan-mint lamport valuation")?;
             Ok::<_, Box<dyn Error>>(arb_strategy::analytical::ProfitSharePolicy {
                 profit_bps,
                 raw_per_lamport,

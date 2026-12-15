@@ -159,3 +159,11 @@ material.
   supported or profitable.
 - Independent security review and explicit human approval for canary /
   production remain open.
+
+## Telegram Dashboard, Live Prices, and Failover Controls
+
+- **Interactive Dashboard & Alerts**: When `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set, the bot runs a non-blocking bounded alert worker and a `getUpdates` command poller supporting `/dashboard`, `/status`, `/funnel`, `/opps`, `/rejections`, `/prices`, and `/health` with inline refresh controls.
+- **Hot-Path Cost Protection**: Rejected cycles record pool prices, spreads, and token-decimal formatting from cheap reserve/pool state (`depth_profile` + `mint_identity`) without executing extra swap quote probes on the critical path; cached `/prices` snapshots refresh at most once per advancing slot after cycle discovery and execution.
+- **Control Chat Guard**: Interactive kill-switch commands from Telegram are restricted to chat IDs explicitly allowlisted in `TELEGRAM_CONTROL_CHAT_IDS`.
+- **Zero-Wait Failover**: HTTP `429` rate-limit responses and WebSocket connection failures immediately cool down or rotate to the next configured healthy endpoint without sleeping until all backups in the pass are exhausted (`RPC_MAX_FAILURES_BEFORE_COOLDOWN=1` default).
+- **Automated VPS Deployment**: `.github/workflows/deploy-vps.yml` deploys prebuilt `main` release artifacts and restarts `solana-hft.service` when `vars.VPS_DEPLOY_ENABLED == 'true'`.

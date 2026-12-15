@@ -161,12 +161,11 @@ fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
 }
 
 /// Decodes a mint snapshot (SPL Token or Token-2022), rejecting active transfer
-/// hooks. Returns the decoded mint plus the account shape `solana_sdk`
-/// quote helpers consume.
-pub(crate) fn decode_mint(
-    snap: &arb_types::AccountSnapshot,
+/// hooks. Returns the borrowed mint bytes plus the decoded base `Mint`.
+pub(crate) fn decode_mint<'a>(
+    snap: &'a arb_types::AccountSnapshot,
     expected_owner: &Pubkey,
-) -> ArbResult<Vec<u8>> {
+) -> ArbResult<(&'a [u8], Mint)> {
     if snap.owner != *expected_owner {
         return Err(ArbError::Decode(DecodeError::Owner {
             expected: expected_owner.to_string(),
@@ -179,27 +178,29 @@ pub(crate) fn decode_mint(
             reason: format!("{}: {e}", snap.pubkey),
         })
     })?;
-    let extension_types = unpacked.get_extension_types().map_err(|error| {
-        ArbError::Decode(DecodeError::Malformed {
-            field: "mint_extensions",
-            reason: format!("{}: {error}", snap.pubkey),
-        })
-    })?;
-    if extension_types.contains(&ExtensionType::TransferHook) {
-        let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+    if *expected_owner == spl_token_2022::ID {
+        let extension_types = unpacked.get_extension_types().map_err(|error| {
             ArbError::Decode(DecodeError::Malformed {
-                field: "mint_transfer_hook",
+                field: "mint_extensions",
                 reason: format!("{}: {error}", snap.pubkey),
             })
         })?;
-        if !transfer_hook_is_fully_revoked(hook) {
-            return Err(ArbError::Protocol(format!(
-                "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
-                snap.pubkey
-            )));
+        if extension_types.contains(&ExtensionType::TransferHook) {
+            let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "mint_transfer_hook",
+                    reason: format!("{}: {error}", snap.pubkey),
+                })
+            })?;
+            if !transfer_hook_is_fully_revoked(hook) {
+                return Err(ArbError::Protocol(format!(
+                    "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                    snap.pubkey
+                )));
+            }
         }
     }
-    Ok(snap.data.to_vec())
+    Ok((&snap.data, unpacked.base))
 }
 
 /// Decodes a token-account snapshot of either token program and returns its

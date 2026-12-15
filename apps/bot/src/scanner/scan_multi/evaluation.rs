@@ -250,9 +250,11 @@ fn evaluate_candidate_inner(
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
     let discovery_snapshot_elapsed_us =
         u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&bootstrap, &discovery_view, &hop.pool)?;
-    }
+    // Pools can legitimately move between the bootstrap read and dependency
+    // hydration. The discovery_view is a newer coherent same-slot snapshot;
+    // re-discover every direction from that state below. Only require the
+    // pool to remain unchanged between this final dependency-discovery state
+    // and the snapshot that will actually be used for quoting.
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
     let refined_discovery_started_at = Instant::now();
@@ -296,7 +298,7 @@ fn evaluate_candidate_inner(
         3usize
     };
     for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&bootstrap, &view, &hop.pool)?;
+        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
     view.coherent(0)?;
 

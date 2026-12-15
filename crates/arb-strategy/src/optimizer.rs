@@ -13,8 +13,8 @@ use crate::single_bin::{
     optimal_single_bin_borrow, AmmLeg, Fraction, SingleBinLeg, SingleBinModel,
 };
 use crate::{
-    convert_costs_conservative, derive_leg_direction, evaluate_loop, ArbLoop, ArbPlan,
-    ExternalCosts,
+    convert_costs_conservative, derive_leg_direction, evaluate_loop, evaluate_loop_with_directions,
+    resolve_loop_directions, ArbLoop, ArbPlan, ExternalCosts,
 };
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolDepth, PoolMechanism};
@@ -414,9 +414,11 @@ where
         &global_candidates,
     );
 
-    // Retain the winning quote plan: rebuilding it after the search would
-    // repeat both protocol quotes for the selected amount.
-    let mut memo: HashMap<u64, Option<ArbPlan>> = HashMap::with_capacity(max_candidates);
+    // Retain only the winning quote plan: rebuilding it after the search would
+    // repeat both protocol quotes for the selected amount, while storing all
+    // non-winning plans in a HashMap retains dozens of unused FeeLedgers/Vecs.
+    let mut seen_amounts: HashSet<u64> = HashSet::with_capacity(max_candidates);
+    let mut best_plan: Option<ArbPlan> = None;
     let mut best_amount: Option<u64> = None;
     let mut best_score: Option<(i128, i128)> = None;
     let mut infeasible = 0usize;
@@ -430,8 +432,10 @@ where
     let mut first_infeasible_reason: Option<(u64, String)> = None;
     let mut infeasible_reason_counts: HashMap<String, usize> = HashMap::new();
 
+    let resolved_directions = resolve_loop_directions(loop_def, dex, view);
     let mut probe = |amount: u64,
-                     memo: &mut HashMap<u64, Option<ArbPlan>>,
+                     seen_amounts: &mut HashSet<u64>,
+                     best_plan: &mut Option<ArbPlan>,
                      best_amount: &mut Option<u64>,
                      best_score: &mut Option<(i128, i128)>,
                      min_profitable_input: &mut Option<u64>,
@@ -443,11 +447,28 @@ where
         if *budget == 0 {
             return Ok(());
         }
-        if memo.contains_key(&amount) {
+        if !seen_amounts.insert(amount) {
             return Ok(());
         }
         *budget -= 1;
-        match evaluate_loop(loop_def, flash_source, dex, view, amount, costs) {
+        let eval_result = match &resolved_directions {
+            Ok(resolved) => evaluate_loop_with_directions(
+                loop_def,
+                resolved,
+                flash_source,
+                dex,
+                view,
+                amount,
+                costs,
+            ),
+            Err(error) => {
+                // Loop topology / mint-identity errors are size-invariant;
+                // stop probing further candidates immediately.
+                *budget = 0;
+                Err(ArbError::Routing(error.to_string()))
+            }
+        };
+        match eval_result {
             Ok(plan) => {
                 *evaluated += 1;
                 *max_safe_input = (*max_safe_input).max(amount);
@@ -458,10 +479,10 @@ where
                     *min_profitable_input =
                         Some(min_profitable_input.map_or(amount, |m| m.min(amount)));
                 }
-                memo.insert(amount, Some(plan));
                 if is_better_score(candidate_score, *best_score) {
                     *best_score = Some(candidate_score);
                     *best_amount = Some(amount);
+                    *best_plan = Some(plan);
                 }
             }
             Err(error) => {
@@ -477,7 +498,6 @@ where
                 }
                 *infeasible_reason_counts.entry(reason).or_default() += 1;
                 *infeasible += 1;
-                memo.insert(amount, None);
             }
         }
         Ok(())
@@ -486,7 +506,8 @@ where
     for &amount in &candidates {
         probe(
             amount,
-            &mut memo,
+            &mut seen_amounts,
+            &mut best_plan,
             &mut best_amount,
             &mut best_score,
             &mut min_profitable_input,
@@ -519,7 +540,8 @@ where
                 let before = best_score;
                 probe(
                     candidate,
-                    &mut memo,
+                    &mut seen_amounts,
+                    &mut best_plan,
                     &mut best_amount,
                     &mut best_score,
                     &mut min_profitable_input,
@@ -540,7 +562,7 @@ where
     }
 
     let skipped_by_budget = total_candidates.saturating_sub(evaluated + infeasible);
-    let chosen = best_amount.ok_or_else(|| {
+    let _chosen = best_amount.ok_or_else(|| {
         let first_failure = first_infeasible_reason
             .as_ref()
             .map(|(amount, reason)| format!("amount {amount}: {reason}"))
@@ -559,7 +581,7 @@ where
         ))
     })?;
 
-    let plan = memo.remove(&chosen).flatten().ok_or_else(|| {
+    let plan = best_plan.ok_or_else(|| {
         ArbError::Optimizer("winning candidate missing from evaluation cache".into())
     })?;
     Ok(SizingReport {

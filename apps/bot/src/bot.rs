@@ -89,6 +89,7 @@ pub(crate) struct Bot {
     pub(crate) jito_tip_allowlist: HashSet<String>,
     pub(crate) telegram: std::sync::Mutex<crate::telegram::TelegramReporter>,
     pub(crate) live_prices: std::sync::Mutex<Vec<crate::telegram_format::LiveLoopPrice>>,
+    pub(crate) last_live_prices_slot: Option<u64>,
     pub(crate) jito_tip_refresh_secs: u64,
     pub(crate) last_jito_tip_refresh: Instant,
     pub(crate) last_pending_poll_ms: u64,

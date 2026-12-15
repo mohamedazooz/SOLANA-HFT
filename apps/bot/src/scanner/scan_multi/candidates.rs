@@ -33,6 +33,21 @@ pub(super) fn build_candidates(
     reserves: &HashMap<Pubkey, LoanReserve>,
     wsol_reserve: Option<Pubkey>,
 ) -> Vec<Candidate> {
+    build_candidates_bounded(pools, reserves, wsol_reserve, usize::MAX).0
+}
+
+/// Scanner-only bounded two-leg materialization. Each economic candidate has
+/// two pool-order variants, so at most twice the requested route budget is
+/// generated before duplicate directions are collapsed.
+pub(super) fn build_candidates_bounded(
+    pools: &[Pool],
+    reserves: &HashMap<Pubkey, LoanReserve>,
+    wsol_reserve: Option<Pubkey>,
+    max_candidates: usize,
+) -> (Vec<Candidate>, bool) {
+    if max_candidates == 0 {
+        return (Vec::new(), false);
+    }
     let inventory_pools = pools
         .iter()
         .map(|pool| crate::universe::InventoryPool {
@@ -58,62 +73,74 @@ pub(super) fn build_candidates(
             mint: reserve.mint,
         })
         .collect::<Vec<_>>();
+
+    let loop_budget = max_candidates.saturating_mul(2).max(1);
+    let bounded_loops =
+        crate::universe::two_leg_loops_bounded(&inventory_pools, &inventory_reserves, loop_budget);
+    let loop_limit_reached = bounded_loops.len() >= loop_budget;
     let mut seen_cycle_identities = HashSet::new();
-    crate::universe::two_leg_loops(&inventory_pools, &inventory_reserves)
-        .into_iter()
-        .filter_map(|loop_def| {
-            let identity = two_leg_candidate_identity(
-                loop_def.flash_reserve,
-                loop_def.loan_mint,
-                wsol_reserve,
-                loop_def.pool_a,
-                loop_def.pool_b,
-            );
-            if !seen_cycle_identities.insert(identity) {
-                return None;
-            }
-            let pool_a = *pool_by_key.get(&loop_def.pool_a)?;
-            let pool_b = *pool_by_key.get(&loop_def.pool_b)?;
-            Some(Candidate {
-                flash_reserve: loop_def.flash_reserve,
-                wsol_reserve,
-                loan_mint: loop_def.loan_mint,
-                mid_mint: loop_def.mid_mint,
-                pool_a: loop_def.pool_a,
-                pool_a_dex: intern_dex(&loop_def.pool_a_dex),
-                pool_a_rank: pool_ranks
-                    .get(&loop_def.pool_a)
-                    .copied()
-                    .unwrap_or_default(),
-                pool_b: loop_def.pool_b,
-                pool_b_dex: intern_dex(&loop_def.pool_b_dex),
-                pool_b_rank: pool_ranks
-                    .get(&loop_def.pool_b)
-                    .copied()
-                    .unwrap_or_default(),
-                route_hops: vec![
-                    RouteHop {
-                        pool: loop_def.pool_a,
-                        direction: direction_for_pool(
-                            pool_a,
-                            loop_def.loan_mint,
-                            loop_def.mid_mint,
-                        )?,
-                    },
-                    RouteHop {
-                        pool: loop_def.pool_b,
-                        direction: direction_for_pool(
-                            pool_b,
-                            loop_def.mid_mint,
-                            loop_def.loan_mint,
-                        )?,
-                    },
-                ],
-                route_dexes: vec![pool_a.dex, pool_b.dex],
-                route_ranks: vec![pool_a.rank, pool_b.rank],
-            })
-        })
-        .collect()
+    let mut candidates = Vec::with_capacity(max_candidates.min(pools.len().saturating_mul(2)));
+    for loop_def in bounded_loops {
+        let identity = two_leg_candidate_identity(
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            wsol_reserve,
+            loop_def.pool_a,
+            loop_def.pool_b,
+        );
+        if !seen_cycle_identities.insert(identity) {
+            continue;
+        }
+        let Some(pool_a) = pool_by_key.get(&loop_def.pool_a).copied() else {
+            continue;
+        };
+        let Some(pool_b) = pool_by_key.get(&loop_def.pool_b).copied() else {
+            continue;
+        };
+        let Some(direction_a) = direction_for_pool(pool_a, loop_def.loan_mint, loop_def.mid_mint)
+        else {
+            continue;
+        };
+        let Some(direction_b) = direction_for_pool(pool_b, loop_def.mid_mint, loop_def.loan_mint)
+        else {
+            continue;
+        };
+        candidates.push(Candidate {
+            flash_reserve: loop_def.flash_reserve,
+            wsol_reserve,
+            loan_mint: loop_def.loan_mint,
+            mid_mint: loop_def.mid_mint,
+            pool_a: loop_def.pool_a,
+            pool_a_dex: intern_dex(&loop_def.pool_a_dex),
+            pool_a_rank: pool_ranks
+                .get(&loop_def.pool_a)
+                .copied()
+                .unwrap_or_default(),
+            pool_b: loop_def.pool_b,
+            pool_b_dex: intern_dex(&loop_def.pool_b_dex),
+            pool_b_rank: pool_ranks
+                .get(&loop_def.pool_b)
+                .copied()
+                .unwrap_or_default(),
+            route_hops: vec![
+                RouteHop {
+                    pool: loop_def.pool_a,
+                    direction: direction_a,
+                },
+                RouteHop {
+                    pool: loop_def.pool_b,
+                    direction: direction_b,
+                },
+            ],
+            route_dexes: vec![pool_a.dex, pool_b.dex],
+            route_ranks: vec![pool_a.rank, pool_b.rank],
+        });
+        if candidates.len() >= max_candidates {
+            break;
+        }
+    }
+    let limit_reached = loop_limit_reached || candidates.len() >= max_candidates;
+    (candidates, limit_reached)
 }
 
 /// Construct globally connected WSOL cycles from every retained pool. Pools

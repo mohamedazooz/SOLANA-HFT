@@ -72,8 +72,13 @@ pub fn reconcile(
     let remote_keys: std::collections::HashSet<Pubkey> =
         remote.iter().map(|snapshot| snapshot.pubkey).collect();
 
+    let store = local
+        .snapshots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     for remote_snapshot in remote {
-        let Some(local_snapshot) = local.get(&remote_snapshot.pubkey) else {
+        let Some(local_snapshot) = store.get(&remote_snapshot.pubkey) else {
             report.divergences.push(Divergence::MissingLocal {
                 pubkey: remote_snapshot.pubkey,
             });
@@ -105,11 +110,11 @@ pub fn reconcile(
         }
     }
 
-    for key in local.keys() {
-        if !remote_keys.contains(&key) {
+    for key in store.keys() {
+        if !remote_keys.contains(key) {
             report
                 .divergences
-                .push(Divergence::MissingRemote { pubkey: key });
+                .push(Divergence::MissingRemote { pubkey: *key });
         }
     }
 

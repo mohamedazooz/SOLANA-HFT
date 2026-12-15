@@ -242,34 +242,25 @@ pub(crate) fn require_same_mint_identity(
     Ok(())
 }
 
-/// Evaluate the full loop at `loan_amount` on a coherent view.
-/// `costs` are the external per-transaction costs (network + priority + tip)
-/// the executor intends to pay; each component is recorded in the plan's fee
-/// ledger and converted into loan-mint units conservatively (ceiling).
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_loop(
+/// Pre-resolved, loan-size-invariant loop directions and mint-identity checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResolvedLoopDirections {
+    pub dir_a: LegDirection,
+    pub dir_b: LegDirection,
+}
+
+/// Resolve and validate loop topology, leg directions, and mint identities
+/// once per `(loop_def, view)` so candidate-sizing searches do not repeat
+/// invariant pool/mint decodes for every loan amount.
+pub(crate) fn resolve_loop_directions(
     loop_def: &ArbLoop,
-    flash_source: &dyn FlashLoanSource,
     dex: &dyn DexAdapter,
     view: &SnapshotView,
-    loan_amount: u64,
-    costs: &ExternalCosts,
-) -> ArbResult<ArbPlan> {
-    if loan_amount == 0 {
-        return Err(ArbError::Protocol("loan amount is zero".into()));
-    }
+) -> ArbResult<ResolvedLoopDirections> {
     if loop_def.pool_a == loop_def.pool_b {
         return Err(ArbError::Routing(format!(
             "pool_a and pool_b cannot be identical ({})",
             loop_def.pool_a
-        )));
-    }
-
-    let flash_terms = flash_source.flash_loan_terms(&loop_def.flash_reserve, view, loan_amount)?;
-    if flash_terms.mint != loop_def.loan_mint {
-        return Err(ArbError::Routing(format!(
-            "reserve liquidity mint {} does not match loop loan mint {}",
-            flash_terms.mint, loop_def.loan_mint
         )));
     }
 
@@ -306,6 +297,59 @@ pub fn evaluate_loop(
         &loop_def.pool_a,
         &loop_def.pool_b,
     )?;
+
+    Ok(ResolvedLoopDirections { dir_a, dir_b })
+}
+
+/// Evaluate the full loop at `loan_amount` on a coherent view.
+/// `costs` are the external per-transaction costs (network + priority + tip)
+/// the executor intends to pay; each component is recorded in the plan's fee
+/// ledger and converted into loan-mint units conservatively (ceiling).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_loop(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<ArbPlan> {
+    let resolved = resolve_loop_directions(loop_def, dex, view)?;
+    evaluate_loop_with_directions(
+        loop_def,
+        &resolved,
+        flash_source,
+        dex,
+        view,
+        loan_amount,
+        costs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_loop_with_directions(
+    loop_def: &ArbLoop,
+    resolved: &ResolvedLoopDirections,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<ArbPlan> {
+    if loan_amount == 0 {
+        return Err(ArbError::Protocol("loan amount is zero".into()));
+    }
+
+    let flash_terms = flash_source.flash_loan_terms(&loop_def.flash_reserve, view, loan_amount)?;
+    if flash_terms.mint != loop_def.loan_mint {
+        return Err(ArbError::Routing(format!(
+            "reserve liquidity mint {} does not match loop loan mint {}",
+            flash_terms.mint, loop_def.loan_mint
+        )));
+    }
+
+    let dir_a = resolved.dir_a;
+    let dir_b = resolved.dir_b;
 
     let leg_a = dex.quote_exact_in(&loop_def.pool_a, view, loan_amount, dir_a.swap_for_y)?;
     if leg_a.amount_out == 0 {
@@ -410,7 +454,7 @@ pub fn combined_provenance<'a>(
     computed_at_ns: UnixTimestampNs,
     provenances: impl IntoIterator<Item = &'a QuoteProvenance>,
 ) -> QuoteProvenance {
-    let mut digests: Vec<(Pubkey, u64)> = Vec::new();
+    let mut digests: Vec<(Pubkey, u64)> = Vec::with_capacity(16);
     let mut slot: Option<arb_types::Slot> = None;
     for p in provenances {
         slot = Some(match slot {

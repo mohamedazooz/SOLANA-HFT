@@ -136,7 +136,7 @@ impl IngestionPipeline {
 
     /// Drain all currently buffered updates into a vector (non-blocking).
     pub fn drain(&self) -> Vec<AccountUpdate> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.receiver.len());
         while let Ok(update) = self.receiver.try_recv() {
             out.push(update);
         }
@@ -250,16 +250,21 @@ impl DedupTracker {
     /// stamps a fresh monotonic write version on each notification. Returns
     /// `true` when the update should be applied downstream.
     pub fn accept_identical(&mut self, update: &AccountUpdate) -> bool {
-        if let Some((slot, data)) = self.last_payload.get(&update.pubkey) {
-            if *slot == update.slot && data.as_ref() == update.data.as_ref() {
-                return false;
+        match self.last_payload.entry(update.pubkey) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let (slot, data) = occ.get_mut();
+                if *slot == update.slot && data.as_ref() == update.data.as_ref() {
+                    return false;
+                }
+                *slot = update.slot;
+                *data = std::sync::Arc::clone(&update.data);
+                true
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert((update.slot, std::sync::Arc::clone(&update.data)));
+                true
             }
         }
-        self.last_payload.insert(
-            update.pubkey,
-            (update.slot, std::sync::Arc::clone(&update.data)),
-        );
-        true
     }
 }
 

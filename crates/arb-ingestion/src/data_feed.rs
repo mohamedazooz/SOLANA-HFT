@@ -219,7 +219,7 @@ impl SolanaWebSocketProvider {
         let Some(first) = self.next_event(timeout)? else {
             return Ok(Vec::new());
         };
-        let mut drained = Vec::with_capacity(max_events.min(64));
+        let mut drained = Vec::with_capacity(max_events.min(1024));
         drained.push(first);
 
         while drained.len() < max_events {
@@ -231,6 +231,10 @@ impl SolanaWebSocketProvider {
                     return Err(transport_error("WebSocket event channel closed"));
                 }
             }
+        }
+
+        if drained.len() == 1 && !matches!(drained[0], FeedEvent::Account(_)) {
+            return Ok(drained);
         }
 
         Ok(coalesce_events(drained))
@@ -486,6 +490,7 @@ fn run_worker(
 
             backoff = Duration::from_millis(500);
             let provider_name = provider_name(&endpoint);
+            let provider_id = ProviderId::new(&provider_name);
             if let Ok(mut active) = active_endpoint.lock() {
                 *active = endpoint.clone();
             }
@@ -497,7 +502,7 @@ fn run_worker(
             let mut account_tasks = HashMap::<Pubkey, AccountSubscriptionTask>::new();
             let account_subscription_context = AccountSubscriptionContext {
                 client: Arc::clone(&client),
-                provider: provider_name.clone(),
+                provider: provider_id,
                 event_tx: event_tx.clone(),
                 failure_tx: failure_tx.clone(),
                 write_version: Arc::clone(&write_version),
@@ -756,7 +761,7 @@ fn run_worker(
 #[derive(Clone)]
 struct AccountSubscriptionContext {
     client: Arc<PubsubClient>,
-    provider: String,
+    provider: ProviderId,
     event_tx: Sender<ArbResult<FeedEvent>>,
     failure_tx: tokio_mpsc::Sender<String>,
     write_version: Arc<AtomicU64>,
@@ -978,7 +983,7 @@ async fn start_logs_subscription(
                     let event = Ok(FeedEvent::ProgramLogs {
                         program,
                         slot: notification.context.slot,
-                        signature: notification.value.signature.clone(),
+                        signature: notification.value.signature,
                         failed: notification.value.err.is_some(),
                     });
                     if event_tx.try_send(event).is_err() {
@@ -1042,7 +1047,7 @@ fn map_account_update(
     pubkey: Pubkey,
     slot: u64,
     account: UiAccount,
-    provider: &str,
+    provider: &ProviderId,
     write_version: u64,
 ) -> ArbResult<AccountUpdate> {
     let owner = Pubkey::from_str(&account.owner)
@@ -1058,7 +1063,7 @@ fn map_account_update(
         data: Arc::from(data),
         slot,
         write_version,
-        provider: ProviderId::new(provider),
+        provider: provider.clone(),
         received_at_ns: arb_types::now_unix_ns(),
     })
 }
@@ -1180,8 +1185,6 @@ mod batch_tests {
             "slotSubscribe failed: connection closed"
         ));
     }
-
-
 
     #[test]
     fn session_reconnect_retains_every_requested_subscription_intent() {

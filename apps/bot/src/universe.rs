@@ -64,7 +64,25 @@ pub fn clamp_pages(pages: u32) -> u32 {
 /// Every directed two-pool loop for a mint pair that has a flash reserve.
 /// Cross-venue directions are emitted before same-venue ones. Nothing after
 /// this list is dropped for report size or an exact-quote cap.
+/// Every directed two-pool loop for a mint pair that has a flash reserve.
+/// This compatibility API remains exhaustive for bot/bootstrap callers.
 pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> Vec<TwoLegLoop> {
+    two_leg_loops_bounded(pools, reserves, usize::MAX)
+}
+
+/// Bounded scanner candidate generation. Mint-pair groups and pools within each
+/// group are visited by descending aggregate/liquidity rank; cross-venue pairs
+/// are emitted before same-venue pairs. The limit applies during combination
+/// enumeration, not after materializing the full Cartesian product.
+pub fn two_leg_loops_bounded(
+    pools: &[InventoryPool],
+    reserves: &[InventoryReserve],
+    max_loops: usize,
+) -> Vec<TwoLegLoop> {
+    if max_loops == 0 {
+        return Vec::new();
+    }
+
     let reserve_by_mint = first_reserve_by_mint(reserves);
     let mut groups: HashMap<(Pubkey, Pubkey), Vec<&InventoryPool>> = HashMap::new();
     let mut seen_pool_keys = HashSet::new();
@@ -72,20 +90,38 @@ pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> 
         if !seen_pool_keys.insert(pool.key) || pool.mint_x == pool.mint_y {
             continue;
         }
-        let pair = ordered_pair(pool.mint_x, pool.mint_y);
-        groups.entry(pair).or_default().push(pool);
+        groups
+            .entry(ordered_pair(pool.mint_x, pool.mint_y))
+            .or_default()
+            .push(pool);
     }
 
-    let mut ordered_groups: Vec<_> = groups.into_iter().collect();
-    ordered_groups.sort_by_key(|(pair, _)| *pair);
+    let mut ordered_groups = groups
+        .into_iter()
+        .map(|(pair, mut group)| {
+            let aggregate_rank = group
+                .iter()
+                .fold(0u128, |total, pool| total.saturating_add(pool.rank));
+            group.sort_by(|a, b| {
+                b.rank
+                    .cmp(&a.rank)
+                    .then(a.dex.cmp(&b.dex))
+                    .then(a.key.cmp(&b.key))
+            });
+            (pair, group, aggregate_rank)
+        })
+        .collect::<Vec<_>>();
+    ordered_groups.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(max_loops.min(pools.len().saturating_mul(2)));
     let mut seen = HashSet::new();
-    for ((mint_x, mint_y), mut group) in ordered_groups {
+    for ((mint_x, mint_y), group, _) in ordered_groups {
+        if out.len() >= max_loops {
+            break;
+        }
         if group.len() < 2 {
             continue;
         }
-        group.sort_by(|a, b| a.dex.cmp(&b.dex).then(a.key.cmp(&b.key)));
         for cross_dex_only in [true, false] {
             for i in 0..group.len() {
                 for j in (i + 1)..group.len() {
@@ -96,11 +132,23 @@ pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> 
                     }
                     if let Some(reserve) = reserve_by_mint.get(&mint_x) {
                         push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, a, b);
+                        if out.len() >= max_loops {
+                            return out;
+                        }
                         push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, b, a);
+                        if out.len() >= max_loops {
+                            return out;
+                        }
                     }
                     if let Some(reserve) = reserve_by_mint.get(&mint_y) {
                         push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, a, b);
+                        if out.len() >= max_loops {
+                            return out;
+                        }
                         push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, b, a);
+                        if out.len() >= max_loops {
+                            return out;
+                        }
                     }
                 }
             }
@@ -788,6 +836,45 @@ mod tests {
                 && loop_def.pool_a == pool_b.key
                 && loop_def.pool_b == pool_a.key
         }));
+    }
+
+    #[test]
+    fn bounded_two_leg_generation_stops_early_and_prioritizes_liquidity() {
+        let low_loan = Pubkey::new_unique();
+        let low_mid = Pubkey::new_unique();
+        let high_loan = Pubkey::new_unique();
+        let high_mid = Pubkey::new_unique();
+
+        let mut low_a = pool(Pubkey::new_unique(), low_loan, low_mid, "Meteora-DLMM");
+        low_a.rank = 10;
+        let mut low_b = pool(Pubkey::new_unique(), low_loan, low_mid, "Raydium-CLMM");
+        low_b.rank = 10;
+        let mut high_a = pool(Pubkey::new_unique(), high_loan, high_mid, "Meteora-DLMM");
+        high_a.rank = 1_000;
+        let mut high_b = pool(Pubkey::new_unique(), high_loan, high_mid, "Raydium-CLMM");
+        high_b.rank = 900;
+
+        let high_a_key = high_a.key;
+        let high_b_key = high_b.key;
+        let reserves = [
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: low_loan,
+            },
+            InventoryReserve {
+                key: Pubkey::new_unique(),
+                mint: high_loan,
+            },
+        ];
+        let loops = two_leg_loops_bounded(&[low_a, low_b, high_a, high_b], &reserves, 1);
+
+        assert_eq!(loops.len(), 1);
+        assert!(
+            [loops[0].pool_a, loops[0].pool_b].contains(&high_a_key)
+                && [loops[0].pool_a, loops[0].pool_b].contains(&high_b_key),
+            "the highest aggregate-liquidity pair is emitted before lower-ranked groups"
+        );
+        assert!(two_leg_loops_bounded(&[], &reserves, 0).is_empty());
     }
 
     #[test]

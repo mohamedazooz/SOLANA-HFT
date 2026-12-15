@@ -272,18 +272,11 @@ pub struct MultiHopArbPlan {
 }
 
 /// Evaluate a multi-hop route at `loan_amount` by chaining exact DEX quotes:
-/// `A1 = Q1(A0)`, `A2 = Q2(A1)`, ..., `Final = Qn(An-1)`.
-pub fn evaluate_multi_hop_route(
+fn validate_multi_hop_route_topology(
     route: &MultiHopRoute,
-    flash_source: &dyn FlashLoanSource,
     dex: &dyn DexAdapter,
     view: &SnapshotView,
-    loan_amount: u64,
-    costs: &ExternalCosts,
-) -> ArbResult<MultiHopArbPlan> {
-    if loan_amount == 0 {
-        return Err(ArbError::Protocol("loan amount is zero".into()));
-    }
+) -> ArbResult<()> {
     if route.hops.len() < 2 {
         return Err(ArbError::Routing(format!(
             "multi-hop route requires at least 2 hops, got {}",
@@ -305,6 +298,7 @@ pub fn evaluate_multi_hop_route(
     )?;
 
     let mut seen_pools = HashSet::with_capacity(route.hops.len());
+    let mut current_mint = route.loan_mint;
     for (idx, hop) in route.hops.iter().enumerate() {
         if !seen_pools.insert(hop.pool) {
             return Err(ArbError::Routing(format!(
@@ -312,27 +306,6 @@ pub fn evaluate_multi_hop_route(
                 hop.pool
             )));
         }
-    }
-
-    let flash_terms = flash_source.flash_loan_terms(&route.flash_reserve, view, loan_amount)?;
-    if flash_terms.mint != route.loan_mint {
-        return Err(ArbError::Routing(format!(
-            "reserve liquidity mint {} does not match route loan mint {}",
-            flash_terms.mint, route.loan_mint
-        )));
-    }
-
-    let mut legs = Vec::with_capacity(route.hops.len());
-    let mut current_amount = loan_amount;
-    let mut current_mint = route.loan_mint;
-    let mut fee_ledger = FeeLedger::new();
-    let mut max_price_impact_bps: Option<i32> = None;
-    let mut unique_accounts: HashSet<Pubkey> = HashSet::new();
-    for key in &flash_terms.required_accounts {
-        unique_accounts.insert(*key);
-    }
-
-    for (idx, hop) in route.hops.iter().enumerate() {
         let expected_out = if idx + 1 == route.hops.len() {
             Some(&route.loan_mint)
         } else {
@@ -348,24 +321,6 @@ pub fn evaluate_multi_hop_route(
             )?;
         }
         let verified_dir = derive_leg_direction(dex, &hop.pool, view, &current_mint, expected_out)?;
-        if idx > 0 {
-            require_same_mint_identity(
-                dex,
-                view,
-                &current_mint,
-                &route.hops[idx - 1].pool,
-                &hop.pool,
-            )?;
-        }
-        if idx + 1 == route.hops.len() {
-            require_same_mint_identity(
-                dex,
-                view,
-                &route.loan_mint,
-                &route.hops[0].pool,
-                &hop.pool,
-            )?;
-        }
         if verified_dir != hop.direction {
             return Err(ArbError::Routing(format!(
                 "hop {idx} pool {} direction mismatch: expected {:?} ({} -> {}), got {:?} ({} -> {})",
@@ -378,6 +333,66 @@ pub fn evaluate_multi_hop_route(
                 hop.direction.output_mint,
             )));
         }
+        current_mint = verified_dir.output_mint;
+    }
+
+    if current_mint != route.loan_mint {
+        return Err(ArbError::Routing(format!(
+            "multi-hop route did not close back to loan mint {}: ended at {current_mint}",
+            route.loan_mint
+        )));
+    }
+    Ok(())
+}
+
+/// Evaluate a multi-hop route at `loan_amount` on a coherent [`SnapshotView`]:
+/// `A1 = Q1(A0)`, `A2 = Q2(A1)`, ..., `Final = Qn(An-1)`.
+pub fn evaluate_multi_hop_route(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<MultiHopArbPlan> {
+    if loan_amount == 0 {
+        return Err(ArbError::Protocol("loan amount is zero".into()));
+    }
+    validate_multi_hop_route_topology(route, dex, view)?;
+    evaluate_multi_hop_route_validated(route, flash_source, dex, view, loan_amount, costs)
+}
+
+fn evaluate_multi_hop_route_validated(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<MultiHopArbPlan> {
+    if loan_amount == 0 {
+        return Err(ArbError::Protocol("loan amount is zero".into()));
+    }
+
+    let flash_terms = flash_source.flash_loan_terms(&route.flash_reserve, view, loan_amount)?;
+    if flash_terms.mint != route.loan_mint {
+        return Err(ArbError::Routing(format!(
+            "reserve liquidity mint {} does not match route loan mint {}",
+            flash_terms.mint, route.loan_mint
+        )));
+    }
+
+    let mut legs = Vec::with_capacity(route.hops.len());
+    let mut current_amount = loan_amount;
+    let mut fee_ledger = FeeLedger::new();
+    let mut max_price_impact_bps: Option<i32> = None;
+    let mut unique_accounts: HashSet<Pubkey> = HashSet::with_capacity(24);
+    for key in &flash_terms.required_accounts {
+        unique_accounts.insert(*key);
+    }
+
+    for (idx, hop) in route.hops.iter().enumerate() {
+        let verified_dir = hop.direction;
         let quote = dex.quote_exact_in(&hop.pool, view, current_amount, verified_dir.swap_for_y)?;
         if quote.amount_out == 0 {
             return Err(ArbError::Routing(format!(
@@ -413,15 +428,7 @@ pub fn evaluate_multi_hop_route(
             unique_accounts.insert(*key);
         }
         current_amount = quote.amount_out;
-        current_mint = verified_dir.output_mint;
         legs.push(quote);
-    }
-
-    if current_mint != route.loan_mint {
-        return Err(ArbError::Routing(format!(
-            "multi-hop route did not close back to loan mint {}: ended at {current_mint}",
-            route.loan_mint
-        )));
     }
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
@@ -589,6 +596,10 @@ pub fn bellman_best_cycle(
             repayment: u64,
             cost_i128: i128,
         ) {
+            if self.states_visited >= self.max_states {
+                self.truncated = true;
+                return;
+            }
             // Bellman state identity includes exact amount, remaining hops,
             // last pool (mint-identity continuity), and the visited pool/mint
             // and account closures that constrain all future actions.
@@ -611,14 +622,11 @@ pub fn bellman_best_cycle(
                 self.memoized_hits += 1;
                 return;
             }
-            if self.states_visited >= self.max_states {
-                self.truncated = true;
-                return;
-            }
             self.states_visited += 1;
 
-            let edges = self.graph.edges_from(&current_mint).to_vec();
-            for edge in edges {
+            let edge_count = self.graph.edges_from(&current_mint).len();
+            for edge_idx in 0..edge_count {
+                let edge = self.graph.edges_from(&current_mint)[edge_idx].clone();
                 if path.len() >= self.max_hops {
                     break;
                 }
@@ -1017,8 +1025,8 @@ fn collect_depth_candidates_recursive(
     visited_mints: &mut HashSet<Pubkey>,
     collection: &mut DepthCandidateCollection,
 ) {
-    let edges = graph.edges_from(&current_mint).to_vec();
-    for edge in edges {
+    let mut prefix_cache = HashMap::new();
+    for edge in graph.edges_from(&current_mint) {
         if collection.path_states_visited >= max_path_states {
             collection.truncated = true;
             return;
@@ -1063,7 +1071,6 @@ fn collect_depth_candidates_recursive(
             .len()
             .saturating_sub(sampled_targets.len());
 
-        let mut prefix_cache = HashMap::new();
         let mut mapped = Vec::with_capacity(sampled_targets.len());
         for target in sampled_targets {
             match map_depth_boundary_to_loan(
@@ -1744,12 +1751,19 @@ where
         budget: budget_total,
     };
 
+    let topology_valid = validate_multi_hop_route_topology(route, dex, view).is_ok();
     let probe = |amount: u64, st: &mut SearchState| {
         if st.budget == 0 || st.memo.contains_key(&amount) {
             return;
         }
         st.budget -= 1;
-        match evaluate_multi_hop_route(route, flash_source, dex, view, amount, costs) {
+        if !topology_valid {
+            st.budget = 0;
+            st.infeasible += 1;
+            st.memo.insert(amount, None);
+            return;
+        }
+        match evaluate_multi_hop_route_validated(route, flash_source, dex, view, amount, costs) {
             Ok(plan) => {
                 st.evaluated += 1;
                 st.max_safe_input = st.max_safe_input.max(amount);
