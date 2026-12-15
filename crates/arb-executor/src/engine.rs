@@ -1682,10 +1682,7 @@ mod tests {
     fn measured_cu_preflight_uses_final_fee_instead_of_ceiling_fee() {
         struct FixedPriorityFeeSource;
         impl PriorityFeeSource for FixedPriorityFeeSource {
-            fn recent_priority_fees(
-                &self,
-                _writable_accounts: &[Pubkey],
-            ) -> ArbResult<Vec<u64>> {
+            fn recent_priority_fees(&self, _writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
                 Ok(vec![2_000_000])
             }
         }
@@ -1697,11 +1694,7 @@ mod tests {
         h.engine.priority_fee_source = Some(Arc::new(FixedPriorityFeeSource));
 
         assert_eq!(
-            crate::priority_fee::priority_fee_total_lamports(
-                2_000_000,
-                1_400_000,
-                3_000_000
-            ),
+            crate::priority_fee::priority_fee_total_lamports(2_000_000, 1_400_000, 3_000_000),
             2_800_000
         );
 
