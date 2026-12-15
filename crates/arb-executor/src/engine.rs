@@ -896,6 +896,22 @@ impl Engine {
         );
 
         let mut best: Option<((i128, i128), &MultiHopRoute)> = None;
+        // Measured-CU sizing happens after route selection. Until that CU limit is
+        // measured, price selection with the maximum configured v1 fee at the
+        // protocol CU ceiling. This avoids treating priority fees as free while
+        // remaining conservative without adding one fee RPC request per route.
+        let priority_fee_preselection_bound_lamports =
+            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                self.priority_fee_for_compute_unit_limit(&[], MAX_COMPUTE_UNIT_LIMIT)?
+            } else {
+                0
+            };
+        self.funnel
+            .multi_hop_priority_fee_preselection_bound_lamports
+            .store(
+                priority_fee_preselection_bound_lamports,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         let bounds = SizingBounds {
             min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
             max_loan_amount: self.risk.max_notional_raw,
@@ -957,12 +973,7 @@ impl Engine {
             }
             let priority_fee_lamports =
                 if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                    // Measured-CU route selection is a preflight ranking stage.
-                    // Do not price the configured CU ceiling here: the final
-                    // absolute priority fee is calculated from the selected
-                    // transaction's measured/requested CU envelope in
-                    // run_once_multi_hop, before final profit/risk admission.
-                    0
+                    priority_fee_preselection_bound_lamports
                 } else {
                     match self.resolve_priority_fee_lamports(&unique_pools) {
                         Ok(fee) => fee,
@@ -1312,6 +1323,19 @@ impl Engine {
             plan.reprice_external_costs(&measured_costs)?;
 
             if plan.net_profit_raw < self.risk.min_net_profit_raw {
+                self.funnel
+                    .multi_hop_post_measured_profit_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    route_hops = route.hops.len(),
+                    loan_amount = plan.loan_amount,
+                    gross_profit_raw = plan.gross_profit_raw,
+                    net_profit_after_measured_fee_raw = plan.net_profit_raw,
+                    measured_priority_fee_lamports = priority_fee_lamports,
+                    tip_lamports,
+                    min_net_profit_raw = self.risk.min_net_profit_raw,
+                    "multi-hop route rejected after measured-CU priority-fee repricing; no transaction submitted"
+                );
                 return Ok(None);
             }
 

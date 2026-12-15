@@ -515,6 +515,60 @@ struct QuoteState {
 }
 
 impl DexAdapter for RaydiumCpmmAdapter {
+    fn analytic_curve_profile_rejection_reason(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<String> {
+        let quote = match self.load_quote_state(pool, view, swap_for_y) {
+            Ok(quote) => quote,
+            Err(error) => {
+                return Some(format!(
+                    "Raydium CPMM quote state unavailable while checking Token-2022 schedules: {error}"
+                ));
+            }
+        };
+        let (input_mint, input_bytes, output_mint, output_bytes) = if quote.zero_for_one {
+            (
+                quote.state.token_0_mint,
+                quote.token_0_mint_bytes.as_slice(),
+                quote.state.token_1_mint,
+                quote.token_1_mint_bytes.as_slice(),
+            )
+        } else {
+            (
+                quote.state.token_1_mint,
+                quote.token_1_mint_bytes.as_slice(),
+                quote.state.token_0_mint,
+                quote.token_0_mint_bytes.as_slice(),
+            )
+        };
+
+        for (side, mint, bytes) in [
+            ("input", input_mint, input_bytes),
+            ("output", output_mint, output_bytes),
+        ] {
+            match crate::transfer_fee_schedule(bytes, view.clock.epoch) {
+                Err(error) => {
+                    return Some(format!(
+                        "Raydium CPMM {side} mint {mint} Token-2022 transfer-fee schedule decode failed at clock_epoch={}: {error}",
+                        view.clock.epoch
+                    ));
+                }
+                Ok(Some((schedule_epoch, basis_points, maximum_fee)))
+                    if basis_points > 0 && maximum_fee > 0 =>
+                {
+                    return Some(format!(
+                        "Raydium CPMM {side} mint {mint} has an active Token-2022 transfer-fee schedule (clock_epoch={}, schedule_epoch={schedule_epoch}, basis_points={basis_points}, maximum_fee_raw={maximum_fee}); exact quotes apply the amount-dependent ceil/cap fee, but analytical sizing rejects this unsegmented staircase",
+                        view.clock.epoch
+                    ));
+                }
+                Ok(Some(_)) | Ok(None) => {}
+            }
+        }
+        None
+    }
     fn analytic_curve_profile(
         &self,
         pool: &Pubkey,
@@ -589,6 +643,8 @@ impl DexAdapter for RaydiumCpmmAdapter {
 
         Some(AnalyticCurveProfile {
             segments: vec![AnalyticCurveSegment {
+                fee_rate: None,
+                volatility_fee_state: None,
                 input_start: 0,
                 output_start: 0,
                 input_capacity: u128::MAX,

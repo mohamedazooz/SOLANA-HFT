@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
+const DEFAULT_MAX_PRICE_AGE_MS: u64 = arb_config::DEFAULT_MAX_PRICE_AGE_MS;
 const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
@@ -230,6 +231,7 @@ use candidates::{
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
+    take_pending_exact_quote_budget,
 };
 use env::{
     env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,

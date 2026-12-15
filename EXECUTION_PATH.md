@@ -29,7 +29,7 @@ WebSocket account notifications (sharded, deduped, write-versioned)
         ├─ discovery (DexAdapter::discover_account_keys) → pool_bundle_cache
         │    (fingerprint-gated) → register_loop_keys → subscribe new keys → defer
         └─ coherent → FlashArbAccounts
-  → sizing + preflight cost model (base fee + tip; in Measured mode priority fee is provisional zero)
+  → sizing + preflight cost model (base fee + tip; Measured mode uses the configured maximum v1 priority-fee bound at the 1.4M CU ceiling)
   → compose (arb-tx, Transaction V1 seal)
   → simulate (measured-CU probe; tune the CU limit)
   → measured priority-fee repricing (route samples × final CU limit)
@@ -48,11 +48,13 @@ Key invariants verified in code:
   quote-on-HTTP-only state).
 - Fees-only failure accounting: a failed transaction settles base fee +
   priority fee + tip with zero residual profit postings (`costs.rs` tests).
-- Measured-mode preflight is never submission eligibility: priority fee is
-  provisional zero only to avoid rejecting on the configured CU ceiling;
-  final measured fee is re-priced and must pass the full net-profit/RiskGate
-  checks before signing. If the fee changes, the rebuilt final V1 message is
-  simulated again.
+- Measured-mode route ranking is conservative, not submission eligibility:
+  it includes the configured maximum v1 priority-fee bound at the protocol
+  1.4M CU ceiling. After simulation, the final fee is re-priced from retained
+  route samples at the tuned requested-CU limit and must pass the full
+  net-profit/RiskGate checks before signing. Post-measurement floor rejection
+  logs its measured fee and net-profit values; a changed fee causes the
+  rebuilt final V1 message to be simulated again.
 
 ## Scanner evaluation (apps/bot/src/scanner/scan_multi/evaluation.rs)
 
@@ -72,8 +74,9 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
     repeated principal probing, or local size refinement
   → execution: re-solve the winning route analytically, quote its selected
     amount once, then apply final fee/risk/min-out/simulation gates
-  → Measured CU: route-ranking uses a zero-priority-fee preflight only; after
-    simulation the final requested-CU priority fee is repriced and re-admitted
+  → Measured CU: route-ranking uses the configured maximum v1 priority-fee
+    bound at 1.4M CU; the final requested-CU fee is re-priced after
+    simulation and re-admitted before any submission
   → continuous-model maximum is reported only within a certified liquidity
     domain; exact quote validates the selected raw amount, not every rounding plateau
   → optional simulation (SCAN_SIMULATE) → JSON report + monitored account keys
@@ -82,7 +85,7 @@ Candidate (closed cycle, 2..=6 hops, distinct pools)
 ## Transaction shape (arb-tx, Transaction V1)
 
 ```
-[ComputeBudget: limit (measured or configured), price]
+[Transaction V1 message config: compute_unit_limit + absolute priority_fee_lamports]
 [ix 0] Kamino flash borrow (reserve, receiver ATA, amount)
 [ix 1..N] N swap legs (adapter-composed, full account metas;
           hop i reads hop i-1's output ATA, closing leg writes the loan ATA)

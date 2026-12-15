@@ -1051,6 +1051,31 @@ fn current_total_fee_rate(lb_pair: &LbPair, unix_timestamp: i64) -> Option<u128>
     }
 }
 
+/// Return a schedule-specific explanation when the active Token-2022 epoch
+/// charges an amount-dependent transfer fee. Exact quotes support this
+/// schedule; the continuous optimizer does not yet model its ceil/cap staircase.
+fn token_2022_fee_schedule_reason(
+    mint: &Account,
+    mint_key: &Pubkey,
+    epoch: u64,
+    side: &str,
+) -> ArbResult<Option<String>> {
+    let Some(schedule) = commons::get_epoch_transfer_fee(mint, epoch)
+        .map_err(|error| protocol_err("DLMM Token-2022 transfer-fee schedule", error))?
+    else {
+        return Ok(None);
+    };
+    let schedule_epoch = u64::from(schedule.epoch);
+    let basis_points = u16::from(schedule.transfer_fee_basis_points);
+    let maximum_fee = u64::from(schedule.maximum_fee);
+    if basis_points == 0 || maximum_fee == 0 {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "DLMM {side} mint {mint_key} has an active Token-2022 transfer-fee schedule (clock_epoch={epoch}, schedule_epoch={schedule_epoch}, basis_points={basis_points}, maximum_fee_raw={maximum_fee}); exact quotes apply it, but analytical sizing rejects the amount-dependent ceil/cap staircase"
+    )))
+}
+
 /// Marginal rate (raw output per raw input, exact `num / den`) and the raw
 /// input that fully consumes `out_amount` at one bin priced `price`
 /// (Q64.64 Y-raw per X-raw). The input ceiling is then shrunk by
@@ -1084,6 +1109,130 @@ fn bin_rate_and_input(
 }
 
 impl DexAdapter for MeteoraDlmmAdapter {
+    fn analytic_curve_profile_rejection_reason(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<String> {
+        let state = match self.load_quote_state(pool, view, swap_for_y) {
+            Ok(state) => state,
+            Err(error) => {
+                return Some(format!("DLMM quote-state hydration failed: {error}"));
+            }
+        };
+
+        let epoch = view.clock.epoch;
+        let (input_mint, output_mint) = if swap_for_y.0 {
+            (&state.mint_x, &state.mint_y)
+        } else {
+            (&state.mint_y, &state.mint_x)
+        };
+        match token_2022_fee_schedule_reason(
+            input_mint,
+            if swap_for_y.0 {
+                &state.lb_pair.token_x_mint
+            } else {
+                &state.lb_pair.token_y_mint
+            },
+            epoch,
+            "input",
+        ) {
+            Ok(Some(reason)) => return Some(reason),
+            Ok(None) => {}
+            Err(error) => {
+                return Some(format!(
+                    "DLMM input Token-2022 schedule decode failed: {error}"
+                ))
+            }
+        }
+        match token_2022_fee_schedule_reason(
+            output_mint,
+            if swap_for_y.0 {
+                &state.lb_pair.token_y_mint
+            } else {
+                &state.lb_pair.token_x_mint
+            },
+            epoch,
+            "output",
+        ) {
+            Ok(Some(reason)) => return Some(reason),
+            Ok(None) => {}
+            Err(error) => {
+                return Some(format!(
+                    "DLMM output Token-2022 schedule decode failed: {error}"
+                ))
+            }
+        }
+        if current_total_fee_rate(&state.lb_pair, view.clock.unix_timestamp).is_none() {
+            return Some(
+                "DLMM current volatility/reference fee could not be computed from the snapshot clock"
+                    .into(),
+            );
+        }
+        if state.bin_arrays.is_empty() {
+            return Some("DLMM has no hydrated BinArray accounts in the quote snapshot".into());
+        }
+        let active_array_idx = match BinArray::bin_id_to_bin_array_index(state.lb_pair.active_id) {
+            Ok(index) => i64::from(index),
+            Err(error) => return Some(format!("DLMM active bin index is invalid: {error}")),
+        };
+        let has_active_array = state
+            .bin_arrays
+            .values()
+            .any(|array| array.index == active_array_idx);
+        if !has_active_array {
+            return Some(format!(
+                "DLMM active BinArray {active_array_idx} is missing from the hydrated snapshot"
+            ));
+        }
+
+        // A matching limit order is not represented by the ordinary-bin curve.
+        for array in state.bin_arrays.values() {
+            let array_index = match i32::try_from(array.index) {
+                Ok(index) => index,
+                Err(_) => continue,
+            };
+            let bins_per_array = match i32::try_from(MAX_BIN_PER_ARRAY) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let lower = match array_index.checked_mul(bins_per_array) {
+                Some(value) => value,
+                None => continue,
+            };
+            let upper = match lower.checked_add(bins_per_array - 1) {
+                Some(value) => value,
+                None => continue,
+            };
+            let step = if swap_for_y.0 { -1 } else { 1 };
+            let mut bin_id = if swap_for_y.0 { upper } else { lower };
+            loop {
+                if let Ok(bin) = array.get_bin(bin_id) {
+                    let (open_order, processed_order) =
+                        bin.get_limit_order_amounts_by_direction(swap_for_y.0);
+                    if open_order > 0 || processed_order > 0 {
+                        return Some(
+                            "DLMM has limit-order liquidity in the selected direction; the bin curve excludes it"
+                                .into(),
+                        );
+                    }
+                }
+                if bin_id == if swap_for_y.0 { lower } else { upper } {
+                    break;
+                }
+                match bin_id.checked_add(step) {
+                    Some(next) => bin_id = next,
+                    None => break,
+                }
+            }
+        }
+        Some(
+            "DLMM has no representable directional bin segment (zero bin liquidity/price or checked curve arithmetic failed)"
+                .into(),
+        )
+    }
+
     fn analytic_curve_profile(
         &self,
         pool: &Pubkey,
@@ -1091,46 +1240,50 @@ impl DexAdapter for MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<AnalyticCurveProfile> {
         let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
-        // The variable fee changes as a swap walks bins. A single constant
-        // marginal curve would then be false. Do not size analytically unless
-        // the pinned on-chain model has a path-invariant fee.
-        if state.lb_pair.parameters.variable_fee_control != 0 {
-            return None;
-        }
+
         let epoch = view.clock.epoch;
-        let input_transfer_fee = calculate_transfer_fee_excluded_amount(
+        if token_2022_fee_schedule_reason(
             if swap_for_y.0 {
                 &state.mint_x
             } else {
                 &state.mint_y
             },
-            u64::MAX,
-            epoch,
-        )
-        .ok()?
-        .transfer_fee;
-        let output_transfer_fee = calculate_transfer_fee_excluded_amount(
             if swap_for_y.0 {
-                &state.mint_y
+                &state.lb_pair.token_x_mint
             } else {
-                &state.mint_x
+                &state.lb_pair.token_y_mint
             },
-            u64::MAX,
             epoch,
+            "input",
         )
         .ok()?
-        .transfer_fee;
-        if input_transfer_fee != 0 || output_transfer_fee != 0 {
+        .is_some()
+            || token_2022_fee_schedule_reason(
+                if swap_for_y.0 {
+                    &state.mint_y
+                } else {
+                    &state.mint_x
+                },
+                if swap_for_y.0 {
+                    &state.lb_pair.token_y_mint
+                } else {
+                    &state.lb_pair.token_x_mint
+                },
+                epoch,
+                "output",
+            )
+            .ok()?
+            .is_some()
+        {
             return None;
         }
 
-        let fee_rate = current_total_fee_rate(&state.lb_pair, view.clock.unix_timestamp)?;
+        // The SDK updates time-based references once per swap. Dynamic fee
+        // accumulator updates then happen before each non-empty bin.
+        let mut fee_pair = state.lb_pair;
+        fee_pair.update_references(view.clock.unix_timestamp).ok()?;
         let precision = u128::from(commons::FEE_PRECISION);
-        let kept = precision.checked_sub(fee_rate)?;
-        if kept == 0 {
-            return None;
-        }
-        let fee_on_input = state.lb_pair.fee_on_input(swap_for_y.0);
+        let fee_on_input = fee_pair.fee_on_input(swap_for_y.0);
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let active_array_idx = i64::from(BinArray::bin_id_to_bin_array_index(active_id).ok()?);
@@ -1170,8 +1323,9 @@ impl DexAdapter for MeteoraDlmmAdapter {
         let mut segments = Vec::new();
         let array_direction = if swap_for_y.0 { -1i64 } else { 1i64 };
         let mut expected_array_index = active_array_idx;
+        let ordered_len = ordered.len();
 
-        for array in ordered {
+        for (array_position, array) in ordered.into_iter().enumerate() {
             if array.index != expected_array_index {
                 break;
             }
@@ -1218,18 +1372,20 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 }
                 let raw_output = bin.get_max_amount_out(swap_for_y.0);
                 if raw_output > 0 && price > 0 {
+                    // Match the pinned SDK: update volatility once per
+                    // non-empty bin, then price this bin using that fee state.
+                    fee_pair.update_volatility_accumulator().ok()?;
+                    let fee_rate = fee_pair.get_total_fee().ok()?;
+                    if fee_rate >= precision {
+                        return None;
+                    }
                     let net_input = u128::from(bin.get_max_amount_in(price, swap_for_y.0).ok()?);
                     let (gross_input, net_output) = if fee_on_input {
-                        let fee = u128::from(
-                            state
-                                .lb_pair
-                                .compute_fee(u64::try_from(net_input).ok()?)
-                                .ok()?,
-                        );
+                        let fee =
+                            u128::from(fee_pair.compute_fee(u64::try_from(net_input).ok()?).ok()?);
                         (net_input.checked_add(fee)?, u128::from(raw_output))
                     } else {
-                        let fee =
-                            u128::from(state.lb_pair.compute_fee_from_amount(raw_output).ok()?);
+                        let fee = u128::from(fee_pair.compute_fee_from_amount(raw_output).ok()?);
                         (net_input, u128::from(raw_output).checked_sub(fee)?)
                     };
                     if gross_input == 0 || net_output == 0 {
@@ -1238,6 +1394,18 @@ impl DexAdapter for MeteoraDlmmAdapter {
                     let (marginal_rate_num, marginal_rate_den) =
                         dlmm_fee_adjusted_marginal_rate(price, swap_for_y.0, fee_rate)?;
                     segments.push(AnalyticCurveSegment {
+                        fee_rate: Some((fee_rate, precision)),
+                        volatility_fee_state: Some(
+                            arb_protocol_interface::AnalyticVolatilityFeeState {
+                                active_bin_id: fee_pair.active_id,
+                                index_reference: fee_pair.v_parameters.index_reference,
+                                volatility_reference: fee_pair.v_parameters.volatility_reference,
+                                volatility_accumulator: fee_pair
+                                    .v_parameters
+                                    .volatility_accumulator,
+                                last_update_timestamp: fee_pair.v_parameters.last_update_timestamp,
+                            },
+                        ),
                         input_start,
                         output_start,
                         input_capacity: gross_input,
@@ -1252,7 +1420,11 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 if bin_id == end_bin {
                     break;
                 }
+                fee_pair.advance_active_bin(swap_for_y.0).ok()?;
                 bin_id = bin_id.checked_add(step)?;
+            }
+            if array_position + 1 < ordered_len {
+                fee_pair.advance_active_bin(swap_for_y.0).ok()?;
             }
         }
 

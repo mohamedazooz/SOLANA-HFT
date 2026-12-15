@@ -444,10 +444,12 @@ fn golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale() {
     wsol.liquidity.market_price_sf = PodU128::from_primitive(2_000);
     wsol.liquidity.market_price_last_updated_ts = 1_700_000_000;
     wsol.liquidity.mint_decimals = 9;
+    wsol.config.token_info.max_age_price_seconds = 60;
     usdc.liquidity.mint_pubkey = Pubkey::new_unique();
     usdc.liquidity.market_price_sf = PodU128::from_primitive(1);
     usdc.liquidity.market_price_last_updated_ts = 1_700_000_000;
     usdc.liquidity.mint_decimals = 6;
+    usdc.config.token_info.max_age_price_seconds = 60;
 
     let (num, den) = raw_units_per_lamport(&wsol, &usdc, 1_700_000_010, 30).expect("ratio");
     assert_eq!((num, den), (2, 1));
@@ -455,6 +457,13 @@ fn golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale() {
 
     let stale = raw_units_per_lamport(&wsol, &usdc, 1_700_000_100, 30);
     assert!(stale.is_err(), "price older than 30s must be rejected");
+
+    let mut zero_age = usdc;
+    zero_age.config.token_info.max_age_price_seconds = 0;
+    assert!(
+        raw_units_per_lamport(&wsol, &zero_age, 1_700_000_010, 30).is_err(),
+        "zero protocol max_age_price_seconds must be rejected"
+    );
 }
 
 /// Independent transcription of klend `ReserveFees::calculate_flash_loan_fees`

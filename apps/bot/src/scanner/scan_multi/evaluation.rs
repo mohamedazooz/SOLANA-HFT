@@ -419,7 +419,7 @@ fn evaluate_candidate_inner(
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?}",
+            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
             cost_quote.priority_fee_source,
             cost_quote.priority_fee_sample_count,
             cost_quote.priority_fee_percentile_bps,
@@ -427,7 +427,11 @@ fn evaluate_candidate_inner(
             cost_quote.jito_tip_profit_bps,
             cost_quote.valuation_source,
             cost_quote.valuation_fallback_reason,
-            cost_quote.incomplete_reasons()
+            cost_quote.incomplete_reasons(),
+            cost_quote.costs.network_fee_lamports,
+            cost_quote.costs.priority_fee_lamports,
+            cost_quote.costs.tip_lamports,
+            cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
         )
         .into()
     })?;
@@ -1127,6 +1131,37 @@ mod sol_format_tests {
         assert_eq!(format_sol_from_lamports(0), "0");
     }
 }
+fn safe_route_reason(reason: &str) -> String {
+    let mut output = String::with_capacity(reason.len().min(192));
+    let mut chars = reason.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        let tail = &reason[index..];
+        let is_url = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .any(|scheme| tail.starts_with(scheme));
+        if is_url {
+            output.push_str("<redacted-endpoint>");
+            while let Some((_, next)) = chars.peek() {
+                if next.is_whitespace() || matches!(*next, ',' | ';' | ')' | ']' | '}') {
+                    break;
+                }
+                chars.next();
+            }
+        } else if character.is_control() {
+            output.push(' ');
+        } else {
+            output.push(character);
+        }
+        if output.len() >= 192 {
+            while output.len() > 192 {
+                output.pop();
+            }
+            break;
+        }
+    }
+    output
+}
+
 fn route_event_slot(slot: u64, evaluation: &Value) -> Option<u64> {
     (slot > 0)
         .then_some(slot)
@@ -1143,6 +1178,7 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
             "route_index": route_index,
             "slot": route_event_slot(slot, evaluation),
             "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+            "reason": evaluation.get("reason").and_then(Value::as_str).map(safe_route_reason),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
             "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
             "profit_after_modeled_costs_sol": evaluation
@@ -1160,7 +1196,7 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
 
 #[cfg(test)]
 mod event_slot_tests {
-    use super::{combine_discovered_keys, route_event_slot};
+    use super::{combine_discovered_keys, route_event_slot, safe_route_reason};
     use arb_protocol_interface::DiscoveredKeys;
     use solana_pubkey::Pubkey;
 
@@ -1183,6 +1219,24 @@ mod event_slot_tests {
     fn missing_slot_is_null_instead_of_a_fake_zero() {
         let evaluation = serde_json::json!({ "status": "quote_rejected" });
         assert_eq!(route_event_slot(0, &evaluation), None);
+    }
+
+    #[test]
+    fn route_rejection_reason_is_preserved_for_diagnostics() {
+        let reason =
+            safe_route_reason("optimizer: no feasible analytical interval after exact quote");
+        assert!(reason.contains("optimizer"));
+        assert!(reason.contains("no feasible analytical interval"));
+    }
+
+    #[test]
+    fn route_rejection_reason_redacts_provider_urls() {
+        let reason = safe_route_reason(
+            "rpc error from https://rpc.example/v1?api-key=super-secret while fetching account",
+        );
+        assert!(reason.contains("<redacted-endpoint>"));
+        assert!(!reason.contains("super-secret"));
+        assert!(!reason.contains("rpc.example"));
     }
 
     #[test]

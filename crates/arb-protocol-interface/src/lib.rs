@@ -338,6 +338,17 @@ pub struct DepthBoundary {
 /// y = output_start + p * (x - input_start) / (1 + (x - input_start) / R)
 /// where p is marginal_rate_num / marginal_rate_den and
 /// R is virtual_input_reserve_num / virtual_input_reserve_den.
+/// Dynamic DLMM volatility-fee state captured after updating the accumulator
+/// for the corresponding non-empty Bin. This allows exact audit/replay of why
+/// that Bin received its particular variable fee rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalyticVolatilityFeeState {
+    pub active_bin_id: i32,
+    pub index_reference: i32,
+    pub volatility_reference: u32,
+    pub volatility_accumulator: u32,
+    pub last_update_timestamp: i64,
+}
 /// A zero virtual-reserve numerator denotes a linear segment (DLMM bin).
 ///
 /// input_capacity is the gross input width, including input-side fees.
@@ -345,6 +356,13 @@ pub struct DepthBoundary {
 /// be represented unless their exact piecewise behavior is segmented.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnalyticCurveSegment {
+    /// Exact protocol/LP fee fraction on the fee-bearing side for this
+    /// segment. DLMM stores the per-bin epoch/volatility fee here; None
+    /// means the adapter folded fees into the curve but has no segment-local fraction.
+    pub fee_rate: Option<(u128, u128)>,
+    /// DLMM state at this segment's Bin; None for fixed-fee curves or
+    /// protocols whose dynamic fee state is represented differently.
+    pub volatility_fee_state: Option<AnalyticVolatilityFeeState>,
     pub input_start: u128,
     pub output_start: u128,
     pub input_capacity: u128,
@@ -451,6 +469,18 @@ pub trait DexAdapter: Send + Sync {
         _view: &SnapshotView,
         _swap_for_y: SwapForY,
     ) -> Option<AnalyticCurveProfile> {
+        None
+    }
+
+    /// Explain why an exact analytical curve is unavailable for this pool.
+    /// Diagnostics are advisory only: callers must still require the exact
+    /// curve profile before sizing or simulation.
+    fn analytic_curve_profile_rejection_reason(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+    ) -> Option<String> {
         None
     }
 

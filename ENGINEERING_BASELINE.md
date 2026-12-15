@@ -102,3 +102,14 @@ and (c) regeneration of the Phase-Zero deliverable set as executable evidence.
 ## Consolidation note (2026-12-15)
 
 This historical baseline was recorded against commit 1c11b813 on 2026-12-14. PRs #64 and #65 referenced above have since been merged and are no longer open. The current consolidation PR carries the code and evidence changes from the remaining open PR set #66, #67, and #69–#75; see its PR description for the exact included branches and validation gates.
+
+## Windows host-crypto follow-up (2026-12-15)
+
+The historical Phase-Zero note above predates the analytical sizing branch.
+That branch now patches `solana-secp256r1-program` 2.2.4 with the compatible
+RustCrypto `p256` host verifier, removing the transitive `openssl-sys` build
+from the Solana SDK/Meteora test graph. The old `windows-openssl-vendored`
+feature and package dev-dependencies are removed. Verified locally:
+`cargo tree --offline -e all -i openssl-sys -p arb-strategy` reports no package,
+and the replacement precompile verifier suite passes 4 tests. This is a
+branch-local resolution until merged; archived reports remain historical.

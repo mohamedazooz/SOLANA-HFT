@@ -214,6 +214,43 @@ pub(crate) fn token_account_amount(snap: &arb_types::AccountSnapshot) -> ArbResu
     Ok((unpacked.base.mint, unpacked.base.amount))
 }
 
+/// Active Token-2022 transfer-fee schedule for an epoch:
+/// (schedule activation epoch, basis points, maximum raw fee).
+/// Exposes the parameters for the full ceil-rounded/capped fee function.
+pub(crate) fn transfer_fee_schedule(
+    mint_data: &[u8],
+    epoch: u64,
+) -> ArbResult<Option<(u64, u16, u64)>> {
+    let unpacked = StateWithExtensions::<Mint>::unpack(mint_data).map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint",
+            reason: format!("transfer-fee schedule read: {e}"),
+        })
+    })?;
+    let extension_types = unpacked.get_extension_types().map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_extensions",
+            reason: format!("transfer-fee schedule TLV: {e}"),
+        })
+    })?;
+    if !extension_types.contains(&ExtensionType::TransferFeeConfig) {
+        return Ok(None);
+    }
+    let config = unpacked
+        .get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>()
+        .map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "transfer_fee_config",
+                reason: format!("active schedule decode: {e}"),
+            })
+        })?;
+    let fee = config.get_epoch_fee(epoch);
+    Ok(Some((
+        u64::from(fee.epoch),
+        u16::from(fee.transfer_fee_basis_points),
+        u64::from(fee.maximum_fee),
+    )))
+}
 /// Transfer fee the mint charges on a transfer of `amount` at `epoch`,
 /// ceiling-rounded, exactly as the on-chain `get_transfer_fee` helper of both
 /// Raydium programs. Zero for mints without the `TransferFeeConfig` extension.
