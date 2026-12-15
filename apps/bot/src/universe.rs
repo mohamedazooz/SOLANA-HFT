@@ -282,6 +282,91 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
     Ok((pools, reserves))
 }
 
+/// Persist an inventory discovered from live on-chain program accounts.
+/// The schema is shared with the bot bootstrap parser; no venue API/mainnet
+/// inventory fallback is involved.
+pub fn write_inventory_snapshot(
+    path: &str,
+    source: &str,
+    pools: &[InventoryPool],
+    reserves: &[InventoryReserve],
+) -> ArbResult<()> {
+    if pools.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SCAN_EXPORT_INVENTORY_FILE",
+            reason: "refusing to export an empty pool inventory".into(),
+        }));
+    }
+    if reserves.is_empty() {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SCAN_EXPORT_INVENTORY_FILE",
+            reason: "refusing to export an inventory without active flash-loan reserves".into(),
+        }));
+    }
+
+    let body = inventory_snapshot_value(pools, reserves, source);
+    if let Some(parent) = Path::new(path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "SCAN_EXPORT_INVENTORY_FILE",
+                reason: format!("failed to create inventory directory: {err}"),
+            })
+        })?;
+    }
+    let encoded = serde_json::to_vec_pretty(&body).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "SCAN_EXPORT_INVENTORY_FILE",
+            reason: format!("failed to encode inventory snapshot: {err}"),
+        })
+    })?;
+    fs::write(path, encoded).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "SCAN_EXPORT_INVENTORY_FILE",
+            reason: format!("failed to write {path}: {err}"),
+        })
+    })?;
+    tracing::info!(
+        path,
+        source,
+        pools = pools.len(),
+        reserves = reserves.len(),
+        "wrote on-chain discovery inventory snapshot"
+    );
+    Ok(())
+}
+
+fn inventory_snapshot_value(
+    pools: &[InventoryPool],
+    reserves: &[InventoryReserve],
+    source: &str,
+) -> Value {
+    json!({
+        "coverage": {
+            "complete": true,
+            "source": source,
+            "pagination": "on-chain program-account discovery; all returned accounts decoded or explicitly rejected"
+        },
+        "generated_at_unix_seconds": SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or_default(),
+        "pools": pools.iter().map(|pool| json!({
+            "key": pool.key.to_string(),
+            "mint_x": pool.mint_x.to_string(),
+            "mint_y": pool.mint_y.to_string(),
+            "dex": pool.dex,
+            "rank": pool.rank,
+        })).collect::<Vec<_>>(),
+        "reserves": reserves.iter().map(|reserve| json!({
+            "key": reserve.key.to_string(),
+            "mint": reserve.mint.to_string(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Download the top liquidity pages and write the inventory the bot and the
 /// scanner both read. Page count is the only fetch bound.
 pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
@@ -722,6 +807,24 @@ mod tests {
             "both directions of every pool pair stay, got {}",
             loops.len()
         );
+    }
+
+    #[test]
+    fn onchain_inventory_snapshot_round_trips_through_bot_parser() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pools = vec![
+            pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"),
+            pool(Pubkey::new_unique(), mint_y, mint_x, "Raydium-CLMM"),
+        ];
+        let reserves = vec![InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: mint_x,
+        }];
+        let raw = inventory_snapshot_value(&pools, &reserves, "devnet-onchain").to_string();
+        let (parsed_pools, parsed_reserves) = parse_inventory(&raw).expect("bot inventory schema");
+        assert_eq!(parsed_pools, pools);
+        assert_eq!(parsed_reserves, reserves);
     }
 
     #[test]
