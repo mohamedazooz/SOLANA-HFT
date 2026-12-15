@@ -29,7 +29,22 @@ use std::{
 };
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-const ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 32;
+
+fn configured_account_subscribe_concurrency(configured: Option<&str>) -> usize {
+    configured
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY)
+        .clamp(1, MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY)
+}
+
+fn configured_account_subscribe_pacing_ms(configured: Option<&str>) -> u64 {
+    configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(25)
+        .min(5_000)
+}
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCOUNT_SUBSCRIBE_RETRIES: usize = 1;
@@ -696,14 +711,15 @@ async fn start_account_subscriptions(
     // large accountSubscribe burst at once. Space the fan-out windows with a
     // small pacing delay (WS_SUBSCRIBE_PACING_MS, default 25ms) so the
     // subscription stream stays within provider PubSub quotas.
-    let pacing = std::env::var("WS_SUBSCRIBE_PACING_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(25)
-        .min(5_000);
+    let concurrency = configured_account_subscribe_concurrency(
+        std::env::var("WS_SUBSCRIBE_CONCURRENCY").ok().as_deref(),
+    );
+    let pacing_ms = configured_account_subscribe_pacing_ms(
+        std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
+    );
     for attempt in 0..=ACCOUNT_SUBSCRIBE_RETRIES {
         let mut retry_keys = Vec::new();
-        for window in pending_keys.chunks(ACCOUNT_SUBSCRIBE_CONCURRENCY) {
+        for window in pending_keys.chunks(concurrency) {
             let requests = window
                 .iter()
                 .copied()
@@ -738,8 +754,8 @@ async fn start_account_subscriptions(
                     Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
                 }
             }
-            if pacing > 0 {
-                tokio::time::sleep(Duration::from_millis(pacing)).await;
+            if pacing_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
             }
         }
         if retry_keys.is_empty() {
@@ -1083,6 +1099,20 @@ mod batch_tests {
             "9nNqcRJENNxY4cNCVdkB6KnQhbNfjbK59soHstX73ooR: accountSubscribe stream ended \
              (channel closed)"
         ));
+    }
+
+    #[test]
+    fn subscription_concurrency_and_pacing_are_bounded_and_configurable() {
+        assert_eq!(configured_account_subscribe_concurrency(None), 8);
+        assert_eq!(configured_account_subscribe_concurrency(Some("1")), 1);
+        assert_eq!(configured_account_subscribe_concurrency(Some("99")), 32);
+        assert_eq!(configured_account_subscribe_concurrency(Some("invalid")), 8);
+        assert_eq!(configured_account_subscribe_concurrency(Some("0")), 1);
+
+        assert_eq!(configured_account_subscribe_pacing_ms(None), 25);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("250")), 250);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("9000")), 5_000);
+        assert_eq!(configured_account_subscribe_pacing_ms(Some("invalid")), 25);
     }
 
     #[test]
