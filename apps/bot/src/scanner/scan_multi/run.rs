@@ -702,6 +702,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
     let mut ws_route_reevaluations = 0usize;
+    let mut ws_progressive_exact_quotes = 0usize;
+    let mut ws_exact_quotes_while_ws_unhealthy = 0usize;
+    let mut ws_live_route_refresh_evaluations = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
     let mut ws_coalesced_dirty_marks = 0usize;
@@ -852,10 +855,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let mut added = 0usize;
             for candidate in fresh_candidates {
                 if candidates.iter().any(|existing| {
+                    let same_route_identity =
+                        if existing.route_hops.len() == 2 && candidate.route_hops.len() == 2 {
+                            two_leg_candidate_identity(
+                                existing.flash_reserve,
+                                existing.loan_mint,
+                                existing.wsol_reserve,
+                                existing.route_hops[0].pool,
+                                existing.route_hops[1].pool,
+                            ) == two_leg_candidate_identity(
+                                candidate.flash_reserve,
+                                candidate.loan_mint,
+                                candidate.wsol_reserve,
+                                candidate.route_hops[0].pool,
+                                candidate.route_hops[1].pool,
+                            )
+                        } else {
+                            existing.route_hops == candidate.route_hops
+                        };
                     existing.flash_reserve == candidate.flash_reserve
                         && existing.loan_mint == candidate.loan_mint
                         && existing.wsol_reserve == candidate.wsol_reserve
-                        && existing.route_hops == candidate.route_hops
+                        && same_route_identity
                 }) {
                     continue;
                 }
@@ -1098,8 +1119,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // subscriptions were established. Re-quote everything
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
+                        let quoteable_route_count =
+                            exact_evaluations.len().min(max_exact_route_budget);
                         let (marked, coalesced) = mark_routes_dirty(
-                            0..exact_evaluations.len(),
+                            0..quoteable_route_count,
                             &mut dirty_routes,
                             &mut dirty_since,
                             Instant::now(),
@@ -1119,8 +1142,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
         let all_feeds_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
         if all_feeds_healthy && !feed_healthy {
+            let quoteable_route_count = exact_evaluations.len().min(max_exact_route_budget);
             let (marked, coalesced) = mark_routes_dirty(
-                0..exact_evaluations.len(),
+                0..quoteable_route_count,
                 &mut dirty_routes,
                 &mut dirty_since,
                 Instant::now(),
@@ -1161,6 +1185,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "dirty_routes": dirty_routes.len(),
                     "reevals_deferred": ws_reevals_deferred,
                     "route_reevaluations": ws_route_reevaluations,
+                    "progressive_exact_quotes": ws_progressive_exact_quotes,
+                    "exact_quotes_while_ws_unhealthy": ws_exact_quotes_while_ws_unhealthy,
+                    "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
                     "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
@@ -1175,17 +1202,62 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             );
             last_health_log = Instant::now();
         }
-        if !feed_healthy || dirty_routes.is_empty() {
+        if dirty_routes.is_empty() {
             continue;
         }
 
+        // Startup candidates have no prior WS-dependent state: each first exact
+        // quote obtains a fresh, same-context HTTP snapshot. They may progress
+        // while a WS shard is reconnecting. Previously quoted routes remain
+        // paused until every shard is healthy, so a reconnect gap never causes
+        // stale live-route refreshes.
+        let eligible_dirty_routes = if feed_healthy {
+            dirty_routes.clone()
+        } else {
+            dirty_routes
+                .iter()
+                .copied()
+                .filter(|route_index| {
+                    exact_evaluations
+                        .get(*route_index)
+                        .and_then(|evaluation| evaluation.get("status"))
+                        .and_then(Value::as_str)
+                        == Some("awaiting_exact_quote")
+                })
+                .collect::<HashSet<_>>()
+        };
+        if eligible_dirty_routes.is_empty() {
+            ws_reevals_deferred = ws_reevals_deferred.saturating_add(dirty_routes.len());
+            continue;
+        }
+
+        let mut eligible_dirty_routes = eligible_dirty_routes;
         let dirty = take_dirty_budget(
-            &mut dirty_routes,
+            &mut eligible_dirty_routes,
             max_reevals_per_tick,
             &mut next_dirty_route_cursor,
         );
-        ws_reevals_deferred += dirty_routes.len();
+        for route_index in &dirty {
+            dirty_routes.remove(route_index);
+        }
+        if !feed_healthy {
+            ws_reevals_deferred =
+                ws_reevals_deferred.saturating_add(dirty_routes.len());
+        }
         for route_index in dirty {
+            let was_awaiting_exact_quote = exact_evaluations
+                .get(route_index)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote");
+            if was_awaiting_exact_quote {
+                ws_progressive_exact_quotes += 1;
+                if !feed_healthy {
+                    ws_exact_quotes_while_ws_unhealthy += 1;
+                }
+            } else {
+                ws_live_route_refresh_evaluations += 1;
+            }
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
             };
@@ -1727,6 +1799,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("ws_route_reevaluations", ws_route_reevaluations);
+    put!("ws_progressive_exact_quotes", ws_progressive_exact_quotes);
+    put!("ws_exact_quotes_while_ws_unhealthy", ws_exact_quotes_while_ws_unhealthy);
+    put!("ws_live_route_refresh_evaluations", ws_live_route_refresh_evaluations);
     put!("ws_max_event_batch", ws_max_event_batch);
     put!("ws_loop_iterations", ws_loop_iterations);
     put!(
@@ -1831,6 +1906,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
             "scanner_elapsed_us": scanner_elapsed_us,
             "route_reevaluations": ws_route_reevaluations,
+            "progressive_exact_quotes": ws_progressive_exact_quotes,
+            "exact_quotes_while_ws_unhealthy": ws_exact_quotes_while_ws_unhealthy,
+            "live_route_refresh_evaluations": ws_live_route_refresh_evaluations,
             "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
             "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
             "report_path": report_path
