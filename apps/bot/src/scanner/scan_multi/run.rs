@@ -433,8 +433,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     let mut ws_account_subscription_acks = 0usize;
     for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
-        let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-            .map_err(|error| {
+        let mut feed =
+            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|error| {
                 let mut safe_error = error.to_string();
                 for endpoint in &ws_urls {
                     safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
