@@ -28,6 +28,15 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
+fn scanner_simulation_enabled() -> bool {
+    std::env::var("SCAN_SIMULATE").ok().is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes"
+        )
+    })
+}
+
 fn strategy_pools_for_base_currency(pools: Vec<Pool>, _sol_base_only: bool) -> (Vec<Pool>, usize) {
     // The base currency constrains the flash-loan mint and route closure, not
     // the intermediate token universe. Keep non-WSOL pools for multi-hop paths.
@@ -418,8 +427,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect::<HashMap<_, _>>();
     let mut exact_evaluations = Vec::with_capacity(candidates.len());
     let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
-    let mut initial_exact_quote_duration_samples_us =
-        Vec::with_capacity(initial_exact_route_count);
+    let mut initial_exact_quote_duration_samples_us = Vec::with_capacity(initial_exact_route_count);
     let initial_exact_quote_started_at = Instant::now();
     for (route_index, candidate) in candidates.iter().enumerate() {
         let evaluation_started_at = Instant::now();
@@ -1539,7 +1547,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     );
     put!("discovered_pool_count", discovered_pool_count);
-    put!("discovered_pool_counts_by_dex", discovered_pool_counts.clone());
+    put!(
+        "discovered_pool_counts_by_dex",
+        discovered_pool_counts.clone()
+    );
     put!(
         "supported_pool_count",
         pools.iter().filter(|pool| pool.dex != "Unknown").count()
@@ -1587,7 +1598,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("initial_exact_route_batch_size", initial_exact_route_count);
     put!("max_exact_route_budget", max_exact_route_budget);
     put!("exact_routes_pending_queue", dirty_routes.len());
-    put!("inventory_discovery_elapsed_us", inventory_discovery_elapsed_us);
+    put!(
+        "inventory_discovery_elapsed_us",
+        inventory_discovery_elapsed_us
+    );
     put!("route_build_elapsed_us", route_build_elapsed_us);
     put!(
         "initial_candidate_materialization_elapsed_us",
@@ -1597,7 +1611,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "initial_exact_quote_duration_total_us",
         initial_exact_quote_duration_total_us
     );
-    put!("initial_exact_quote_duration_sample_count", initial_exact_quote_duration_samples_us.len());
+    put!(
+        "initial_exact_quote_duration_sample_count",
+        initial_exact_quote_duration_samples_us.len()
+    );
     put!(
         "initial_exact_quote_duration_p50_us",
         latency_percentile_us(&initial_exact_quote_duration_samples_us, 50)
@@ -1608,7 +1625,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!("websocket_watch_elapsed_us", websocket_watch_elapsed_us);
     put!("scanner_elapsed_us", scanner_elapsed_us);
-    put!("simulation_enabled", scan_simulate_enabled());
+    put!("simulation_enabled", scanner_simulation_enabled());
     put!(
         "exact_quote_selection",
         serde_json::json!({
@@ -1640,7 +1657,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "final_unique_route_status_counts",
         final_route_status_counts.clone()
     );
-    put!("final_unique_route_rejection_reason_counts", final_rejection_reason_counts);
+    put!(
+        "final_unique_route_rejection_reason_counts",
+        final_rejection_reason_counts
+    );
     put!("positive_route_measurements", positive_route_measurements);
     put!("ws_subscribed_account_count", ws_account_keys.len());
     put!("ws_account_notifications", ws_notifications);
@@ -1756,10 +1776,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "no_live_execution": true
         })
     );
-    put!(
-        "initial_exact_quote_status_counts",
-        initial_status_counts
-    );
+    put!("initial_exact_quote_status_counts", initial_status_counts);
     put!(
         "initial_exact_quote_rejection_reason_prefix_counts",
         rejection_reason_counts
@@ -1780,7 +1797,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .filter(|path| !path.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("solana-hft-multi-dex-scan.json"));
-    if let Some(parent) = report_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+    if let Some(parent) = report_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
@@ -1803,7 +1823,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "positive_routes": positive_candidate_count,
             "fully_costed_positive_routes_requiring_simulation": fully_costed_candidate_count,
             "positive_estimates_with_incomplete_costs": positive_estimate_count,
-            "simulation_enabled": scan_simulate_enabled(),
+            "simulation_enabled": scanner_simulation_enabled(),
             "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
             "route_build_elapsed_us": route_build_elapsed_us,
             "initial_candidate_materialization_elapsed_us": initial_candidate_materialization_elapsed_us,
