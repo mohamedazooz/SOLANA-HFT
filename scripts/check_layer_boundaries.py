@@ -108,7 +108,7 @@ def imported_crate_roots(source: str) -> set[str]:
             crate_name
             for crate_name in ALL_SOURCE_CRATE_ROOTS
             if re.search(
-                rf"(?<![A-Za-z0-9_]){re.escape(crate_name)}(?=\s*::)",
+                rf"(?<![A-Za-z0-9_]){re.escape(crate_name)}(?=\s*(?:::|\bas\b|$|[,}]))",
                 tree,
             )
         )
