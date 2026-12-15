@@ -17,6 +17,15 @@ pub struct DiscoveryFunnel {
     pub risk_reject: AtomicU64,
     pub execution_eligible: AtomicU64,
     pub execution_unavailable: AtomicU64,
+    pub multi_hop_routes_seen: AtomicU64,
+    pub multi_hop_invalid_route: AtomicU64,
+    pub multi_hop_view_reject: AtomicU64,
+    pub multi_hop_oracle_reject: AtomicU64,
+    pub multi_hop_priority_fee_reject: AtomicU64,
+    pub multi_hop_sizing_reject: AtomicU64,
+    pub multi_hop_profit_reject: AtomicU64,
+    pub multi_hop_selected: AtomicU64,
+    pub multi_hop_selection_elapsed_us: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -33,6 +42,15 @@ pub struct DiscoveryFunnelSnapshot {
     pub risk_reject: u64,
     pub execution_eligible: u64,
     pub execution_unavailable: u64,
+    pub multi_hop_routes_seen: u64,
+    pub multi_hop_invalid_route: u64,
+    pub multi_hop_view_reject: u64,
+    pub multi_hop_oracle_reject: u64,
+    pub multi_hop_priority_fee_reject: u64,
+    pub multi_hop_sizing_reject: u64,
+    pub multi_hop_profit_reject: u64,
+    pub multi_hop_selected: u64,
+    pub multi_hop_selection_elapsed_us: u64,
 }
 
 impl DiscoveryFunnel {
@@ -50,6 +68,15 @@ impl DiscoveryFunnel {
             &self.risk_reject,
             &self.execution_eligible,
             &self.execution_unavailable,
+            &self.multi_hop_routes_seen,
+            &self.multi_hop_invalid_route,
+            &self.multi_hop_view_reject,
+            &self.multi_hop_oracle_reject,
+            &self.multi_hop_priority_fee_reject,
+            &self.multi_hop_sizing_reject,
+            &self.multi_hop_profit_reject,
+            &self.multi_hop_selected,
+            &self.multi_hop_selection_elapsed_us,
         ] {
             c.store(0, Ordering::Relaxed);
         }
@@ -69,6 +96,15 @@ impl DiscoveryFunnel {
             risk_reject: self.risk_reject.load(Ordering::Relaxed),
             execution_eligible: self.execution_eligible.load(Ordering::Relaxed),
             execution_unavailable: self.execution_unavailable.load(Ordering::Relaxed),
+            multi_hop_routes_seen: self.multi_hop_routes_seen.load(Ordering::Relaxed),
+            multi_hop_invalid_route: self.multi_hop_invalid_route.load(Ordering::Relaxed),
+            multi_hop_view_reject: self.multi_hop_view_reject.load(Ordering::Relaxed),
+            multi_hop_oracle_reject: self.multi_hop_oracle_reject.load(Ordering::Relaxed),
+            multi_hop_priority_fee_reject: self.multi_hop_priority_fee_reject.load(Ordering::Relaxed),
+            multi_hop_sizing_reject: self.multi_hop_sizing_reject.load(Ordering::Relaxed),
+            multi_hop_profit_reject: self.multi_hop_profit_reject.load(Ordering::Relaxed),
+            multi_hop_selected: self.multi_hop_selected.load(Ordering::Relaxed),
+            multi_hop_selection_elapsed_us: self.multi_hop_selection_elapsed_us.load(Ordering::Relaxed),
         }
     }
 
