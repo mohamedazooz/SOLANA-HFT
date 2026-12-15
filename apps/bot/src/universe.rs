@@ -361,7 +361,7 @@ fn inventory_snapshot_value(
             "mint_x": pool.mint_x.to_string(),
             "mint_y": pool.mint_y.to_string(),
             "dex": pool.dex,
-            "rank": pool.rank,
+            "rank": pool.rank.to_string(),
         })).collect::<Vec<_>>(),
         "reserves": reserves.iter().map(|reserve| json!({
             "key": reserve.key.to_string(),
@@ -425,7 +425,7 @@ pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
             "mint_x": pool.mint_x.to_string(),
             "mint_y": pool.mint_y.to_string(),
             "dex": pool.dex,
-            "rank": pool.rank,
+            "rank": pool.rank.to_string(),
         })).collect::<Vec<_>>(),
         "reserves": reserves.iter().map(|reserve| json!({
             "key": reserve.key.to_string(),
@@ -816,8 +816,10 @@ mod tests {
     fn onchain_inventory_snapshot_round_trips_through_bot_parser() {
         let mint_x = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();
+        let mut large_rank_pool = pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM");
+        large_rank_pool.rank = u128::from(u64::MAX) + 7;
         let pools = vec![
-            pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"),
+            large_rank_pool,
             pool(Pubkey::new_unique(), mint_y, mint_x, "Raydium-CLMM"),
         ];
         let reserves = vec![InventoryReserve {
