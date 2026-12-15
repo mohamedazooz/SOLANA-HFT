@@ -186,6 +186,7 @@ mod tests {
         let deriver = PdaDeriver::new(commons::dlmm::ID);
         let pair = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
 
         assert_eq!(deriver.oracle(pair).address, derive_oracle_pda(pair).0);
         assert_eq!(deriver.reserve(pair, mint).address, derive_reserve_pda(mint, pair).0);
