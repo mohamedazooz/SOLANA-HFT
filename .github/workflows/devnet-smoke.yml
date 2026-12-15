@@ -38,15 +38,28 @@ jobs:
     name: Devnet RPC + WebSocket + Raydium SDK parity
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: never
+      CARGO_TERM_PROGRESS_WHEN: never
+      npm_config_engine_strict: "true"
+      npm_config_audit: "false"
+      npm_config_fund: "false"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Configure Git default branch for clean runner setup
+        run: git config --global init.defaultBranch main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned action revision
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
+          package-manager-cache: false
 
       - name: Compile scanner and live quote harness
         run: |
@@ -59,7 +72,13 @@ jobs:
 
       - name: Install pinned Raydium SDK V2
         if: github.event_name == 'pull_request'
-        run: npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false @raydium-io/raydium-sdk-v2@0.2.87-alpha
+        env:
+          npm_config_loglevel: error
+        run: |
+          # This SDK snapshot has legacy transitive npm dependencies. Keep its
+          # native optional accelerators disabled in CI; the JS quote path is
+          # the parity target and remains deterministic.
+          npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false --no-audit --no-fund --ignore-scripts @raydium-io/raydium-sdk-v2@0.2.87-alpha
 
       - name: Generate live quotes with Raydium SDK V2
         if: github.event_name == 'pull_request'
@@ -90,9 +109,8 @@ jobs:
           SCAN_SIMULATE: "0"
         run: cargo run --locked -p bot --bin scan_multi
 
-      - name: Probe full Devnet inventory and live quote pipeline (diagnostic)
+      - name: Probe full Devnet inventory and live quote pipeline
         if: github.event_name == 'pull_request'
-        continue-on-error: true
         env:
           SOLANA_CLUSTER: devnet
           DEVNET_RPC_HTTP_URL: https://api.devnet.solana.com
@@ -133,10 +151,19 @@ jobs:
     environment: devnet
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: never
+      CARGO_TERM_PROGRESS_WHEN: never
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Configure Git default branch for clean runner setup
+        run: git config --global init.defaultBranch main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned action revision
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - name: Build bot and run one-cycle Devnet Shadow simulation
@@ -164,5 +191,5 @@ jobs:
             exit 1
           fi
 
-          cargo build --locked -p bot --bin bot
-          cargo run --locked -p bot --bin bot -- --once
+          cargo build --release --locked -p bot --bin bot
+          cargo run --release --locked -p bot --bin bot -- --once

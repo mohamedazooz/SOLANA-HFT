@@ -455,9 +455,23 @@ pub(super) fn select_monitored_pools(
         }
     }
 
-    let candidate_pools = if routable.is_empty() { pools } else { routable };
+    // If no pair currently touches an active flash reserve, retain the full
+    // graph as a fallback: singleton pools may still be intermediate hops in
+    // longer cycles. Do not report those retained pools as dropped.
+    let (candidate_pools, eligibility_dropped) = if routable.is_empty() {
+        (pools, 0)
+    } else {
+        (routable, unroutable)
+    };
+
+    // Zero is the documented "unlimited" setting. The generic cap helper
+    // treats zero as a literal zero-cap, so bypass it explicitly here.
+    if per_dex_limit == 0 {
+        return (candidate_pools, eligibility_dropped);
+    }
+
     let (kept, cap_dropped) = keep_most_liquid_per_dex(candidate_pools, per_dex_limit);
-    (kept, unroutable.saturating_add(cap_dropped))
+    (kept, eligibility_dropped.saturating_add(cap_dropped))
 }
 
 pub(super) fn discovery_snapshot(
