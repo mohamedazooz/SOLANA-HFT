@@ -2,6 +2,7 @@
 
 use crate::engine::{Engine, MIN_LOAN_AMOUNT};
 use crate::landing::LandingTracker;
+use arb_config::ComputeUnitLimitMode;
 use arb_errors::{ArbError, ArbResult};
 use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
@@ -22,7 +23,9 @@ pub struct PreparedLoop {
     pub view: SnapshotView,
     pub plan: ArbPlan,
     pub priority_fee_lamports: u64,
+    pub priority_fee_samples: Vec<u64>,
     pub tip_lamports: u64,
+    pub raw_per_lamport: Option<(u64, u64)>,
     pub oracle_quote: Option<OracleQuote>,
     pub sizing: SizingReport,
     pub min_out_a: u64,
@@ -128,7 +131,7 @@ fn landing_ev_score(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn breakdown_from_plan(
+pub(crate) fn breakdown_from_plan(
     plan: &ArbPlan,
     network_fee_lamports: u64,
     priority_fee_lamports: u64,
@@ -245,8 +248,20 @@ impl Engine {
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
+        let (quoted_priority_fee_lamports, priority_fee_samples) = self
+            .resolve_priority_fee_quote(
+                &[loop_def.pool_a, loop_def.pool_b],
+                self.risk.compute_unit_limit,
+            )?;
+        // In measured mode the configured CU ceiling is only a provisional
+        // upper bound. Use known costs to reach simulation; the actual
+        // priority fee is priced and re-admitted after CU measurement.
         let priority_fee_lamports =
-            self.resolve_priority_fee_lamports(&[loop_def.pool_a, loop_def.pool_b])?;
+            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+                0
+            } else {
+                quoted_priority_fee_lamports
+            };
         let costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -516,6 +531,11 @@ impl Engine {
             });
         }
 
+        let decision = if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
+            "measured_cu_preflight_pending"
+        } else {
+            "execution_ready"
+        };
         let breakdown = breakdown_from_plan(
             &plan,
             self.lamports_per_signature,
@@ -523,7 +543,7 @@ impl Engine {
             tip_lamports,
             self.risk.min_net_profit_raw,
             plan.provenance.slot.0,
-            "execution_ready",
+            decision,
             None,
         );
 
@@ -534,7 +554,9 @@ impl Engine {
                 view,
                 plan,
                 priority_fee_lamports,
+                priority_fee_samples,
                 tip_lamports,
+                raw_per_lamport,
                 oracle_quote,
                 sizing: report,
                 min_out_a,

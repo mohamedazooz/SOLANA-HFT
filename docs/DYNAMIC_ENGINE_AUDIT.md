@@ -70,9 +70,16 @@ report carries per-size net profit.
   Fixed/Measured modes with `cu_safety_margin_bps` + `cu_fixed_overhead`;
   measured CU over the limit is rejected fail-closed
   (`compute_unit_overrun_is_rejected_fail_closed`).
-- v1 sealed design note: the priority fee is a fixed lamports total embedded
-  in the message (not price×CU), so the measured-CU check is an invariant,
-  not a repricing; true repricing happens before the gate.
+- V1 embeds an absolute lamport total, not a price×CU formula. In
+  `Fixed` mode the quoted total is priced before composition.
+- In `Measured` mode a provisional zero-priority-fee plan is used only to
+  reach bounded simulation; it is not executable eligibility. After the
+  measured CU limit is known, the engine computes the final absolute fee from
+  the retained route-scoped samples (or the configured price fallback), then
+  re-prices the ledger and re-checks the net-profit floor and RiskGate. If the
+  fee changed, the transaction is rebuilt with updated closing min-out floors
+  and the exact final message is simulated again before `Executor::execute`
+  can sign or submit. The executor performs its own final admission.
 
 ## 6. Economic profit single authority — VERIFIED
 

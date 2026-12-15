@@ -29,10 +29,12 @@ WebSocket account notifications (sharded, deduped, write-versioned)
         ├─ discovery (DexAdapter::discover_account_keys) → pool_bundle_cache
         │    (fingerprint-gated) → register_loop_keys → subscribe new keys → defer
         └─ coherent → FlashArbAccounts
-  → risk gate (arb-strategy::risk) on each ready loop
-  → plan (loan amount from sizing; costs from ExternalCosts)
+  → sizing + preflight cost model (base fee + tip; in Measured mode priority fee is provisional zero)
   → compose (arb-tx, Transaction V1 seal)
-  → simulate (executor; measured-CU two-pass when configured)
+  → simulate (measured-CU probe; tune the CU limit)
+  → measured priority-fee repricing (route samples × final CU limit)
+  → final net-profit + RiskGate admission; recompute min-out
+  → rebuild + re-simulate exact final-fee V1 message when fee changed
   → policy gate (Shadow default; live requires explicit authorization chain)
   → submit (standard RPC or Jito bundle; SubmissionJournal WAL before send)
   → landing tracking (processed/confirmed/finalized/expired)
@@ -46,6 +48,11 @@ Key invariants verified in code:
   quote-on-HTTP-only state).
 - Fees-only failure accounting: a failed transaction settles base fee +
   priority fee + tip with zero residual profit postings (`costs.rs` tests).
+- Measured-mode preflight is never submission eligibility: priority fee is
+  provisional zero only to avoid rejecting on the configured CU ceiling;
+  final measured fee is re-priced and must pass the full net-profit/RiskGate
+  checks before signing. If the fee changes, the rebuilt final V1 message is
+  simulated again.
 
 ## Scanner evaluation (apps/bot/src/scanner/scan_multi/evaluation.rs)
 

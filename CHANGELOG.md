@@ -4,6 +4,11 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed — 2026-12-15 (measured-CU priority fee preflight)
+- **Two-pool and multi-hop execution:** in `Measured` CU mode, do not charge the configured 1.4M-CU ceiling fee during initial sizing and reject an otherwise viable route before measurement. The bounded preflight uses base fee + modeled tip, measures the composed route, and derives the final absolute V1 priority fee from the measured CU limit and retained route-scoped RPC samples.
+- **Final admission:** reprice the external-fee ledger, re-check the configured net-profit floor and risk gate, recompute closing min-out floors, then rebuild and simulate the exact final-fee message whenever the priority fee changes. No signer/submission path is reached on a failed final gate. `Fixed` CU mode retains its fee-before-composition behavior.
+- **Regression coverage:** 2.8M-lamport ceiling versus 790k-lamport measured fee at 395k CU; zero/empty sample distinction; multi-hop fee-ledger idempotence.
+
 ### Added - 2026-12-15 (confirmed transaction cost audit)
 - **V1-only transaction path:** removed the Legacy/V0/ALT transaction builder, selector and fallback API; `arb-tx` now exposes only the V1 sealer. Jito dispatch and finalized reconciliation reject non-V1 envelopes/metadata, and the compatibility workflow tests V1 limits and rejection behavior only.
 - **Expected-cost snapshot:** persist the per-component FeeLedger, CU limit,

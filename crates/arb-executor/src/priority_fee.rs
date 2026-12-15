@@ -104,6 +104,36 @@ mod tests {
     }
 
     #[test]
+    fn measured_cu_limit_reprices_v1_total_priority_fee() {
+        assert_eq!(
+            priority_fee_total_lamports(2_000_000, 1_400_000, u64::MAX),
+            2_800_000
+        );
+        assert_eq!(
+            priority_fee_total_lamports(2_000_000, 127_260, u64::MAX),
+            254_520
+        );
+        assert_eq!(
+            estimate_priority_fee(&[2_000_000], 7_500, 127_260, u64::MAX).unwrap(),
+            254_520
+        );
+    }
+
+    #[test]
+    fn a_zero_rpc_sample_is_distinct_from_an_empty_sample_set() {
+        assert_eq!(
+            estimate_priority_fee(&[0], 7_500, 127_260, u64::MAX).unwrap(),
+            0
+        );
+        assert_eq!(
+            estimate_priority_fee(&[], 7_500, 127_260, u64::MAX).unwrap(),
+            0
+        );
+        // The caller must use its configured fallback only for the empty set;
+        // a zero selected from a non-empty set is an observed market value.
+    }
+
+    #[test]
     fn estimate_returns_zero_without_samples_and_rejects_bad_percentile() {
         assert_eq!(
             estimate_priority_fee(&[], 7_500, 1_400_000, 1_000).unwrap(),
