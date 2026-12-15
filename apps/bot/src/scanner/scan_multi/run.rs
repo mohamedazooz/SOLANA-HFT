@@ -407,9 +407,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
     eprintln!(
         "Initial exact quote summary: routes={}, outcomes={:?}, rejection_reason_prefixes={:?}",
-        initial_exact_route_count,
-        initial_status_counts,
-        rejection_reason_counts
+        initial_exact_route_count, initial_status_counts, rejection_reason_counts
     );
 
     // Index every quote dependency back to the routes it can dirty. There is
