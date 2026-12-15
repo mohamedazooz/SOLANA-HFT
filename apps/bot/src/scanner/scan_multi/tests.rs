@@ -43,8 +43,18 @@ fn keeps_more_than_fifty_pools_on_every_dex() {
 #[test]
 fn zero_per_dex_limit_keeps_full_fallback_pool_universe() {
     let pools = vec![
-        pool(Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), "Meteora-DLMM"),
-        pool(Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), "Raydium-CPMM"),
+        pool(
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            "Meteora-DLMM",
+        ),
+        pool(
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            "Raydium-CPMM",
+        ),
     ];
 
     let (kept, dropped) = select_monitored_pools(pools, &HashMap::new(), 0);
@@ -65,14 +75,33 @@ fn zero_per_dex_limit_keeps_all_routable_pools_and_drops_only_unroutable_ones() 
         },
     )]);
     let pools = vec![
-        pool(Pubkey::new_unique(), Pubkey::new_unique(), Pubkey::new_unique(), "Meteora-DLMM"),
-        pool(Pubkey::new_unique(), loan_mint, intermediate_mint, "Meteora-DLMM"),
-        pool(Pubkey::new_unique(), loan_mint, intermediate_mint, "Raydium-CLMM"),
+        pool(
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            "Meteora-DLMM",
+        ),
+        pool(
+            Pubkey::new_unique(),
+            loan_mint,
+            intermediate_mint,
+            "Meteora-DLMM",
+        ),
+        pool(
+            Pubkey::new_unique(),
+            loan_mint,
+            intermediate_mint,
+            "Raydium-CLMM",
+        ),
     ];
 
     let (kept, dropped) = select_monitored_pools(pools, &reserves, 0);
 
-    assert_eq!(kept.len(), 2, "all currently routable pools must be retained");
+    assert_eq!(
+        kept.len(),
+        2,
+        "all currently routable pools must be retained"
+    );
     assert_eq!(dropped, 1, "only the non-routable singleton is dropped");
     assert!(kept.iter().all(|entry| entry.mint_x == loan_mint));
 }
