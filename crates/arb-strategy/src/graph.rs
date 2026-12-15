@@ -1552,6 +1552,87 @@ pub fn rank_multi_hop_plans(plans: &mut [MultiHopArbPlan]) {
     });
 }
 
+/// Collect liquidity transition inputs only along the fixed route being
+/// sized. This avoids exploring permutations of the route's pools and keeps
+/// preselection bounded by hop count rather than the full graph search budget.
+fn collect_fixed_route_depth_candidate_groups(
+    route: &MultiHopRoute,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+) -> Vec<Vec<u64>> {
+    const MAX_BOUNDARIES_PER_HOP: usize = 8;
+
+    let mut groups = Vec::with_capacity(route.hops.len());
+    let mut prefix = Vec::with_capacity(route.hops.len());
+
+    for hop in &route.hops {
+        let depth = dex.depth_profile(&hop.pool, view, hop.direction.swap_for_y);
+        let mut raw_targets = Vec::new();
+
+        if let Some(depth) = depth {
+            if depth.first_step_depth > 0 {
+                raw_targets.push(u128::from(depth.first_step_depth));
+            }
+            // For constant-product pools this is a reserve reference scale,
+            // not a hard input cap. It remains only an advisory sample point.
+            if depth.absorbable_input > 0 {
+                raw_targets.push(depth.absorbable_input);
+            }
+        }
+        if let Some(boundaries) =
+            dex.depth_boundaries(&hop.pool, view, hop.direction.swap_for_y)
+        {
+            raw_targets.extend(
+                boundaries
+                    .into_iter()
+                    .map(|boundary| boundary.cumulative_input),
+            );
+        }
+
+        let targets = raw_targets
+            .into_iter()
+            .filter_map(|target| u64::try_from(target).ok())
+            .collect::<Vec<_>>();
+        let sampled = sample_evenly(&targets, MAX_BOUNDARIES_PER_HOP);
+
+        // The prefix changes at every hop. Its cache must not be shared with
+        // another prefix, otherwise the same loan amount could reuse an
+        // intermediate output computed from a different set of swaps.
+        let mut prefix_cache = HashMap::new();
+        let mut mapped = sampled
+            .into_iter()
+            .filter_map(|target| {
+                map_depth_boundary_to_loan(
+                    dex,
+                    view,
+                    route.loan_mint,
+                    &prefix,
+                    u128::from(target),
+                    bounds,
+                    &mut prefix_cache,
+                )
+            })
+            .collect::<Vec<_>>();
+        mapped.sort_unstable();
+        mapped.dedup();
+        if !mapped.is_empty() {
+            groups.push(mapped);
+        }
+
+        prefix.push(PoolEdge {
+            pool: hop.pool,
+            input_mint: hop.direction.input_mint,
+            output_mint: hop.direction.output_mint,
+            swap_for_y: hop.direction.swap_for_y,
+            mechanism: dex.mechanism(&hop.pool, view),
+            marginal_rate: depth.and_then(|profile| profile.rate()),
+        });
+    }
+
+    groups
+}
+
 /// Sizing result for a multi-hop route.
 #[derive(Debug, Clone)]
 pub struct MultiHopSizingReport {
@@ -1613,30 +1694,18 @@ where
         max_candidates
     };
 
-    // Map hydrated pool/bin/tick boundaries back into loan-mint inputs before
-    // sampling the coarse grid. Every selected amount is still re-quoted with
-    // the exact fixed route below; depth profiles only improve candidate
-    // placement and never substitute for protocol quote validation.
-    let mut depth_graph = RouteGraph::new();
-    for hop in &route.hops {
-        let _ = depth_graph.add_pool_from_view(hop.pool, dex, view);
-    }
-    let depth_candidates = collect_depth_candidates(
-        &depth_graph,
-        dex,
-        view,
-        route.loan_mint,
-        bounds,
-        route.hops.len(),
-        128,
-    );
+    // Map only this route's hydrated pool/bin/tick/range boundaries back
+    // into loan-mint inputs before sampling the coarse grid. The helper follows
+    // the ordered route prefixes directly; exact quotes remain authoritative.
+    let depth_groups =
+        collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
     let boundary_center_budget = if budget_total >= 6 {
         budget_total / 4
     } else {
         0
     };
     let boundary_centers =
-        select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
+        select_stratified_boundary_centers(&depth_groups, boundary_center_budget);
     let all_candidate_inputs = build_depth_aware_candidate_inputs(
         bounds.min_loan_amount,
         bounds.max_loan_amount,
