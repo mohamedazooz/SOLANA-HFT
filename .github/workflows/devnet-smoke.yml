@@ -46,8 +46,13 @@ jobs:
       npm_config_audit: "false"
       npm_config_fund: "false"
     steps:
+      - name: Configure Git default branch for clean runner setup
+        run: git config --global init.defaultBranch main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned action revision
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
@@ -146,9 +151,18 @@ jobs:
     environment: devnet
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      RUSTFLAGS: "-D warnings"
+      CARGO_TERM_COLOR: never
+      CARGO_TERM_PROGRESS_WHEN: never
     steps:
+      - name: Configure Git default branch for clean runner setup
+        run: git config --global init.defaultBranch main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned action revision
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install system OpenSSL
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
