@@ -413,10 +413,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     let mut ws_account_subscription_acks = 0usize;
-    for chunk in ws_account_keys.chunks(ws_shard_size) {
-        let mut feed =
-            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|_| {
-                std::io::Error::other("could not connect to configured WebSocket endpoints")
+    let initial_ws_shard_count = ws_account_keys.len().div_ceil(ws_shard_size);
+    eprintln!(
+        "Opening WebSocket account feeds: accounts={}, shards={}, shard_size={}, endpoints={}, cluster={}",
+        ws_account_keys.len(),
+        initial_ws_shard_count,
+        ws_shard_size,
+        ws_urls.len(),
+        cluster
+    );
+    for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
+        let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
+            .map_err(|err| {
+                std::io::Error::other(format!(
+                    "could not connect WebSocket shard {}/{} (accounts={}): {err}",
+                    shard_index + 1,
+                    initial_ws_shard_count,
+                    chunk.len()
+                ))
             })?;
         feed.subscribe(chunk)?;
         ws_account_subscription_acks += chunk.len();
@@ -585,10 +599,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                         let mut feed =
                             connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                .map_err(|_| {
-                                    std::io::Error::other(
-                                        "could not connect a pool-universe rescan WebSocket shard",
-                                    )
+                                .map_err(|err| {
+                                    std::io::Error::other(format!(
+                                        "could not connect pool-universe rescan WebSocket shard (account={key}): {err}"
+                                    ))
                                 })?;
                         feed.subscribe(&[key])?;
                         ws_account_subscription_acks += 1;
@@ -655,10 +669,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         {
                             let mut feed =
                                 connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                    .map_err(|_| {
-                                        std::io::Error::other(
-                                            "could not connect an inventory-rescan WebSocket shard",
-                                        )
+                                    .map_err(|err| {
+                                        std::io::Error::other(format!(
+                                            "could not connect inventory-rescan WebSocket shard (account={key}): {err}"
+                                        ))
                                     })?;
                             feed.subscribe(&[*key])?;
                             ws_account_subscription_acks += 1;
@@ -996,8 +1010,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             for key in newly_discovered {
                 if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                     let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                        .map_err(|_| {
-                            std::io::Error::other("could not connect an additional WebSocket shard")
+                        .map_err(|err| {
+                            std::io::Error::other(format!(
+                                "could not connect additional route WebSocket shard (account={key}): {err}"
+                            ))
                         })?;
                     feed.subscribe(&[key])?;
                     ws_account_subscription_acks += 1;
