@@ -2,6 +2,7 @@
 //! packed dynamic-fee info with its volatility accumulator semantics.
 
 use arb_errors::{ArbError, ArbResult, DecodeError};
+use arb_protocol_interface::AdapterRejection;
 use solana_pubkey::Pubkey;
 
 use super::bitmap::Bitmap1024;
@@ -262,12 +263,18 @@ impl ClmmPoolState {
     }
 
     /// `is_fee_on_input` (pool_fee.rs).
-    pub fn is_fee_on_input(&self, zero_for_one: bool) -> bool {
+    ///
+    /// Unknown `fee_on` values are rejected. The docs define only
+    /// FromInput (0), Token0Only (1), and Token1Only (2).
+    pub fn is_fee_on_input(&self, zero_for_one: bool) -> ArbResult<bool> {
         match self.fee_on {
-            FEE_ON_FROM_INPUT => true,
-            FEE_ON_TOKEN0_ONLY => zero_for_one,
-            FEE_ON_TOKEN1_ONLY => !zero_for_one,
-            _ => true,
+            FEE_ON_FROM_INPUT => Ok(true),
+            FEE_ON_TOKEN0_ONLY => Ok(zero_for_one),
+            FEE_ON_TOKEN1_ONLY => Ok(!zero_for_one),
+            other => Err(AdapterRejection::PoolState(format!(
+                "clmm fee_on {other} is not 0, 1, or 2"
+            ))
+            .into()),
         }
     }
 }

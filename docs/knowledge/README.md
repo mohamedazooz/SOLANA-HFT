@@ -39,6 +39,7 @@ Production account ingestion is JSON-RPC WebSocket (`accountSubscribe` / `slotSu
 
 - Protocol index: [`protocols/README.md`](protocols/README.md)
 - DLMM index: [`protocols/meteora-dlmm/README.md`](protocols/meteora-dlmm/README.md)
+- Raydium index: [`protocols/raydium/README.md`](protocols/raydium/README.md)
 - Dysnix index: [`dysnix/README.md`](dysnix/README.md)
 - Dysnix inventory: [`dysnix/RESEARCH_INDEX.md`](dysnix/RESEARCH_INDEX.md)
 - What not to change in production: [`dysnix/RECOMMENDATIONS_FOR_SOLANA_HFT.md`](dysnix/RECOMMENDATIONS_FOR_SOLANA_HFT.md)

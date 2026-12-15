@@ -267,7 +267,9 @@ pub fn clmm_swap_exact_base_input_with_limits(
     }
 
     let spacing = pool.tick_spacing;
-    let fee_on_input = pool.is_fee_on_input(zero_for_one);
+    let fee_on_input = pool
+        .is_fee_on_input(zero_for_one)
+        .map_err(ClmmWalkError::Fatal)?;
     let trade_fee_rate = ctx.config.trade_fee_rate;
     let protocol_rate = ctx.config.protocol_fee_rate;
     let fund_rate = ctx.config.fund_fee_rate;

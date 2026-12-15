@@ -28,23 +28,24 @@ Revalidate current revisions before implementation.
 - Pin the SDK release and on-chain program source separately; DAMM v2 is not interchangeable with DAMM v1.
 
 ## Raydium CPMM
+- Local authority index (read before editing the adapter): `docs/knowledge/protocols/raydium/README.md`. The 2026-12-15 docs mirror, when checked out beside this repo, is `../solana-info/knowledge/raydium`.
 - CPMM fee model (trade fee, protocol/fund shares, optional creator fee and input/output-side modes): https://docs.raydium.io/products/cpmm/fees
-- Constant-product swap math and fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
+- Constant-product swap math and fee accounting: https://docs.raydium.io/products/algorithms/constant-product
 - CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
 
 ## Raydium CLMM
 - CLMM program repository: https://github.com/raydium-io/raydium-clmm
-- CLMM math and tick model: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
-- Concentrated-liquidity derivations: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/clmm-math.mdx
+- CLMM math and tick model: https://docs.raydium.io/products/clmm/math
+- Concentrated-liquidity derivations: https://docs.raydium.io/products/algorithms/clmm-math
 
 ## Raydium fee-accounting references (official documentation source)
-- Cross-product fee comparison (AMM v4 vs CPMM vs CLMM vs Stable AMM; denominators and splits): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/fee-comparison.mdx
-- CPMM fee model (trade fee, protocol/fund sub-shares, independent creator fee, input/output-side modes): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/fees.mdx
-- CPMM program instructions and account semantics: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/cpmm/instructions.mdx
-- CLMM per-step fee math (trade fee split into protocol, fund and LP portions): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
-- Stable AMM fee model (0.02% gross fee; 12% protocol / 88% LP; no fund or creator fee): https://github.com/raydium-io/raydium-docs-v1/blob/main/products/stable/fees.mdx
-- Constant-product invariant and CPMM fee accounting: https://github.com/raydium-io/raydium-docs-v1/blob/main/algorithms/constant-product.mdx
-- Program addresses (distinguish CLMM program prefix from a separate AMM product): https://github.com/raydium-io/raydium-docs-v1/blob/main/reference/program-addresses.mdx
+- Cross-product fee comparison (AMM v4 vs CPMM vs CLMM vs Stable AMM; denominators and splits): https://docs.raydium.io/reference/fee-comparison
+- CPMM fee model (trade fee, protocol/fund sub-shares, independent creator fee, input/output-side modes): https://docs.raydium.io/products/cpmm/fees
+- CPMM program instructions and account semantics: https://docs.raydium.io/products/cpmm/instructions
+- CLMM per-step fee math (trade fee split into protocol, fund and LP portions): https://docs.raydium.io/products/clmm/math
+- Stable AMM fee model (0.02% gross fee; 12% protocol / 88% LP; no fund or creator fee): https://docs.raydium.io/products/stable/fees
+- Constant-product invariant and CPMM fee accounting: https://docs.raydium.io/products/algorithms/constant-product
+- Program addresses (distinguish CLMM program prefix from a separate AMM product): https://docs.raydium.io/reference/program-addresses
 - CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
 
 ## Meteora quote and fee-accounting references
@@ -184,10 +185,10 @@ Implementation decisions:
 
 ## Dynamic-fee boundary parity correction (2026-12-04)
 
-- Raydium CLMM math reference: https://github.com/raydium-io/raydium-docs-v1/blob/main/products/clmm/math.mdx
+- Raydium CLMM math reference: https://docs.raydium.io/products/clmm/math
 - Raydium on-chain swap state and dynamic-fee tests: https://github.com/raydium-io/raydium-clmm/blob/master/programs/amm/src/instructions/swap.rs
 
-The SDK V2 and on-chain implementations use strict `<` comparisons: no change while elapsed time is less than filter_period; reduction applies from equality with filter_period up to (but excluding) decay_period; reset applies at equality with decay_period and thereafter. The local port and regression test assert both equality boundaries and the interior windows. This is source-level alignment, not a claim that live pool/amount quote parity or Devnet price parity has been completed.
+The SDK V2 and on-chain implementations use strict `<` comparisons: no change while elapsed time is less than filter_period; reduction applies from equality with filter_period up to (but excluding) decay_period; reset applies at equality with decay_period and thereafter. The 2026-12-15 page `products/clmm/fees` uses `>=` on both boundaries; that page does not replace the pinned program. The local port and regression test assert both equality boundaries and the interior windows. This is source-level alignment, not a claim that live pool/amount quote parity or Devnet price parity has been completed.
 ### Raydium SDK V2 ? CLMM quote and dynamic-fee reference
 
 - Repository: https://github.com/raydium-io/raydium-sdk-V2
@@ -203,7 +204,7 @@ The SDK V2 and on-chain implementations use strict `<` comparisons: no change wh
 - Meteora official SDK source repository and Rust `commons` tests: https://github.com/MeteoraAg/dlmm-sdk
 - Raydium SDK V2 CLMM quote/pool implementation: https://github.com/raydium-io/raydium-sdk-V2
 - Raydium CLMM program source for Tick Array traversal and liquidity transitions: https://github.com/raydium-io/raydium-clmm
-- Raydium CLMM account/instruction/remaining-account documentation: https://github.com/raydium-io/raydium-docs-v1/tree/main/products/clmm
+- Raydium CLMM account/instruction/remaining-account documentation: https://docs.raydium.io/products/clmm
 - Orca Whirlpools open-source Rust SDK and client/core separation: https://github.com/orca-so/whirlpools
 - Orca Rust swap implementation and TickArray quote path: https://github.com/orca-so/whirlpools/blob/main/rust-sdk/whirlpool/src/swap.rs
 - Jupiter Swap API routing/transaction-build separation: https://github.com/jup-ag/docs/tree/main/swap

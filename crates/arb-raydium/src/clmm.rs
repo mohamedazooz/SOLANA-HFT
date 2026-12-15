@@ -8,6 +8,8 @@
 //! - `amount_calculate_specified = amount - transfer_fee(input_mint, amount)`
 //!   for base-input swaps; the walk consumes the transfer-fee-net amount.
 //! - the swapper receives `gross_out - transfer_fee(output_mint, gross_out)`.
+//!   `minAmountOut` is the gross the program compares, lifted from the caller's
+//!   net receipt floor when the output mint charges a transfer fee.
 //! - dynamic-fee pools are quoted with Raydium's per-tick-spacing volatility
 //!   accumulator, strict filter/decay windows, quadratic surcharge and 10% cap;
 //!   disabled pools, unreached `open_time`, limit-order ticks, and walks needing
@@ -32,7 +34,10 @@ use crate::clmm_math::{
     MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
 };
 use crate::u256::{wide_div_rem, wide_mul, U256};
-use crate::{decode_mint, token_account_amount, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
+use crate::{
+    decode_mint, min_gross_out_covering_net, token_account_amount, transfer_fee, CLMM_PROGRAM_ID,
+    CLMM_SWAP_V2_IX,
+};
 
 /// SPL Memo program (v2), a named fixed account of `swap_v2`.
 const SPL_MEMO_PROGRAM_ID: Pubkey =
@@ -226,6 +231,9 @@ impl RaydiumClmmAdapter {
     /// explicitly on anything missing, disabled, or unsupported.
     fn load_quote_state(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<QuoteState> {
         let state = self.pool(pool, view)?;
+        // Reject before any quote. `true` only forces the match; an unknown
+        // byte fails for every direction.
+        state.is_fee_on_input(true)?;
         if !state.swap_enabled() {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: swap disabled by status bitmask"
@@ -437,7 +445,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             .collect::<ArbResult<Vec<_>>>()
             .ok()?;
 
-        let fee_on_input = state.is_fee_on_input(zero_for_one);
+        let fee_on_input = state.is_fee_on_input(zero_for_one).ok()?;
         let q64 = 1u128.checked_shl(64)?;
         let mut current_sqrt = state.sqrt_price_x64;
         let mut current_liquidity = state.liquidity;
@@ -799,7 +807,7 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             (loaded.pool.token_mint_1, loaded.pool.token_mint_0)
         };
-        let fee_mint = if loaded.pool.is_fee_on_input(zero_for_one) {
+        let fee_mint = if loaded.pool.is_fee_on_input(zero_for_one)? {
             input_mint
         } else {
             output_mint
@@ -1077,6 +1085,12 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             MAX_SQRT_PRICE_X64 - 1
         };
+        let output_mint_account = view.require(&output_mint)?;
+        let min_amount_out = min_gross_out_covering_net(
+            &output_mint_account.data,
+            view.clock.epoch,
+            min_amount_out,
+        )?;
         let mut data = CLMM_SWAP_V2_IX.to_vec();
         data.extend_from_slice(&amount.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());
@@ -1688,6 +1702,66 @@ mod tests {
             assert_eq!(ix.accounts[13], AccountMeta::new(fx.ext_key, false));
             assert_eq!(ix.accounts[14], AccountMeta::new(fx.array_keys[0], false));
         }
+    }
+
+    #[test]
+    fn unknown_fee_on_rejects_the_quote() {
+        let (fx, entries) = fixture(true, 9);
+        let err = adapter()
+            .quote_exact_in(&fx.pool_key, &view_of(&entries), 1_000_000, SwapForY(true))
+            .expect_err("unknown fee_on");
+        let message = err.to_string();
+        assert!(message.contains("fee_on 9"), "{message}");
+    }
+
+    #[test]
+    fn build_lifts_min_amount_out_to_cover_the_output_transfer_fee() {
+        let (fx, entries) = fixture(true, 0);
+        let entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .into_iter()
+            .map(|(key, snap_account)| {
+                if key == fx.mint_1 {
+                    snap(
+                        fx.mint_1,
+                        spl_token_2022::ID,
+                        token_2022_mint_with_transfer_fee(100),
+                    )
+                } else if key == fx.vault_1 {
+                    snap(
+                        fx.vault_1,
+                        spl_token_2022::ID,
+                        token_account_data(fx.mint_1, 20_000_000_000),
+                    )
+                } else {
+                    (key, snap_account)
+                }
+            })
+            .collect();
+        let view = view_of(&entries);
+        let a = adapter();
+        let quote = a
+            .quote_exact_in(&fx.pool_key, &view, 1_000_000_000, SwapForY(true))
+            .expect("quote");
+        assert!(quote.output_transfer_fee > 0);
+        let ix = a
+            .build_swap_instruction(
+                &fx.pool_key,
+                &view,
+                &quote,
+                quote.amount_out,
+                &Pubkey::new_from_array([10u8; 32]),
+                &Pubkey::new_from_array([11u8; 32]),
+                &Pubkey::new_from_array([12u8; 32]),
+            )
+            .expect("build");
+        let min_out = u64::from_le_bytes(ix.data[16..24].try_into().expect("min out"));
+        assert!(min_out > quote.amount_out);
+        let mint = view.require(&fx.mint_1).expect("output mint");
+        let epoch = view.clock.epoch;
+        let receipt = min_out - crate::transfer_fee(&mint.data, epoch, min_out).expect("fee");
+        assert!(receipt >= quote.amount_out);
+        let previous_fee = crate::transfer_fee(&mint.data, epoch, min_out - 1).expect("fee");
+        assert!((min_out - 1) - previous_fee < quote.amount_out);
     }
 
     #[test]

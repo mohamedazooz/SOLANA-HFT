@@ -217,6 +217,54 @@ pub(crate) fn transfer_fee(mint_data: &[u8], epoch: u64, amount: u64) -> ArbResu
         .unwrap_or(u64::MAX))
 }
 
+/// Smallest pool-sent amount whose post-transfer-fee receipt is at least `min_net`.
+///
+/// Raydium compares `minAmountOut` with the gross amount the pool sends, not
+/// with what the wallet receives. Callers pass the net receipt floor from
+/// `ProtocolQuote::amount_out`. A zero transfer fee returns `min_net`
+/// unchanged. The inverse is `spl-token-2022`'s `calculate_pre_fee_amount`,
+/// which picks the smaller gross when rounding makes two inputs share a net.
+pub(crate) fn min_gross_out_covering_net(
+    mint_data: &[u8],
+    epoch: u64,
+    min_net: u64,
+) -> ArbResult<u64> {
+    let unpacked = StateWithExtensions::<Mint>::unpack(mint_data).map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint",
+            reason: format!("transfer-fee inverse: {e}"),
+        })
+    })?;
+    let config = match unpacked
+        .get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>()
+    {
+        Ok(config) => config,
+        Err(_) => return Ok(min_net),
+    };
+    let epoch_fee = config.get_epoch_fee(epoch);
+    let gross = epoch_fee.calculate_pre_fee_amount(min_net).ok_or_else(|| {
+        ArbError::Protocol("output transfer fee cannot leave the requested net receipt".into())
+    })?;
+    let receipt = epoch_fee.calculate_post_fee_amount(gross).ok_or_else(|| {
+        ArbError::Protocol("output transfer fee gross does not fit after the fee".into())
+    })?;
+    if receipt < min_net {
+        return Err(ArbError::Protocol(
+            "output transfer fee gross does not cover the net receipt floor".into(),
+        ));
+    }
+    if gross > 0 {
+        if let Some(previous) = epoch_fee.calculate_post_fee_amount(gross - 1) {
+            if previous >= min_net {
+                return Err(ArbError::Protocol(
+                    "output transfer fee inverse is not the smallest covering gross".into(),
+                ));
+            }
+        }
+    }
+    Ok(gross)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +277,23 @@ mod tests {
         assert!(read_pubkey(&data, 0).is_err());
     }
 
+    fn transfer_fee_mint(bps: u16, maximum_fee: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[44] = 6;
+        data[45] = 1;
+        data.resize(165, 0);
+        data.push(1);
+        let ext_type = u16::from(spl_token_2022::extension::ExtensionType::TransferFeeConfig);
+        data.extend_from_slice(&ext_type.to_le_bytes());
+        data.extend_from_slice(&108u16.to_le_bytes());
+        let mut cfg = vec![0u8; 90];
+        cfg.extend_from_slice(&0u64.to_le_bytes());
+        cfg.extend_from_slice(&maximum_fee.to_le_bytes());
+        cfg.extend_from_slice(&bps.to_le_bytes());
+        data.extend_from_slice(&cfg);
+        data
+    }
+
     #[test]
     fn program_ids_match_deployed_idl_addresses() {
         assert_eq!(
@@ -239,5 +304,39 @@ mod tests {
             CLMM_PROGRAM_ID.to_string(),
             "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
         );
+    }
+
+    #[test]
+    fn min_gross_equals_net_when_the_output_mint_has_no_transfer_fee() {
+        let mint = {
+            let mut data = vec![0u8; 82];
+            data[44] = 9;
+            data[45] = 1;
+            data
+        };
+        assert_eq!(min_gross_out_covering_net(&mint, 0, 9_900).unwrap(), 9_900);
+    }
+
+    #[test]
+    fn min_gross_is_the_smallest_amount_whose_receipt_covers_the_net_floor() {
+        let mint = transfer_fee_mint(100, u64::MAX);
+        let gross = min_gross_out_covering_net(&mint, 0, 9_900).unwrap();
+        let fee_now = transfer_fee(&mint, 0, gross).unwrap();
+        let fee_prev = transfer_fee(&mint, 0, gross - 1).unwrap();
+        assert_eq!(gross, 10_000);
+        assert_eq!(gross - fee_now, 9_900);
+        assert!((gross - 1) - fee_prev < 9_900);
+    }
+
+    #[test]
+    fn min_gross_respects_the_transfer_fee_cap() {
+        let mint = transfer_fee_mint(100, 1);
+        assert_eq!(min_gross_out_covering_net(&mint, 0, 100).unwrap(), 101);
+    }
+
+    #[test]
+    fn min_gross_rejects_a_fee_that_can_never_leave_the_requested_receipt() {
+        let mint = transfer_fee_mint(10_000, u64::MAX);
+        assert!(min_gross_out_covering_net(&mint, 0, 1).is_err());
     }
 }
