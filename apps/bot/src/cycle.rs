@@ -130,6 +130,19 @@ impl Bot {
         blockhash_source: &dyn BlockhashSource,
         wallet: &Pubkey,
     ) -> ArbResult<bool> {
+        if !self.live_submit_budget.allows_execution() {
+            info!("live submit budget exhausted; engine cycle skipped");
+            return Ok(false);
+        }
+        if let Some(limit) = self.max_runtime {
+            if self.search_started_at.elapsed() >= limit {
+                info!(
+                    limit_secs = limit.as_secs(),
+                    "max runtime reached; engine cycle skipped"
+                );
+                return Ok(false);
+            }
+        }
         Metrics::inc(&self.metrics.cycles);
         if !self.feed.is_healthy() {
             self.store
@@ -451,10 +464,13 @@ impl Bot {
             std::sync::atomic::Ordering::Relaxed,
         );
         let eval_results: Vec<(ArbLoop, ArbResult<RunOnceResult>, Duration)> = if self
-            .eval_parallelism
-            > 1
-            && ready_loops.len() > 1
+            .live_submit_budget
+            .is_bounded()
         {
+            // A finite budget must not evaluate loops in parallel: each
+            // worker could sign before the first result is observed.
+            self.execute_loops_until_budget(ready_loops, clock, &blockhash, block_height)
+        } else if self.eval_parallelism > 1 && ready_loops.len() > 1 {
             let mut collected = Vec::with_capacity(ready_loops.len());
             for chunk in ready_loops.chunks(self.eval_parallelism) {
                 let chunk_out = std::thread::scope(|scope| {
@@ -643,22 +659,26 @@ impl Bot {
             return Ok(true);
         }
 
-        match self.run_multi_hop_stage(&loops, clock, wallet, &blockhash, block_height) {
-            Ok(false) => {}
-            Ok(true) => cycle_had_error = true,
-            Err(err) => {
-                if is_fatal_state_error(&err) {
-                    self.kill_switch
-                        .engage("state uncertainty or fork detected");
-                    return Err(err);
+        if !self.live_submit_budget.allows_execution() {
+            info!("skipping multi-hop execution because the live submit budget is exhausted");
+        } else {
+            match self.run_multi_hop_stage(&loops, clock, wallet, &blockhash, block_height) {
+                Ok(false) => {}
+                Ok(true) => cycle_had_error = true,
+                Err(err) => {
+                    if is_fatal_state_error(&err) {
+                        self.kill_switch
+                            .engage("state uncertainty or fork detected");
+                        return Err(err);
+                    }
+                    match &err {
+                        ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
+                        ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
+                        _ => Metrics::inc(&self.metrics.plans_rejected),
+                    }
+                    warn!(error = %err, "multi-hop cycle rejected");
+                    cycle_had_error = true;
                 }
-                match &err {
-                    ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
-                    ArbError::Simulation(_) => Metrics::inc(&self.metrics.simulations_failed),
-                    _ => Metrics::inc(&self.metrics.plans_rejected),
-                }
-                warn!(error = %err, "multi-hop cycle rejected");
-                cycle_had_error = true;
             }
         }
 
@@ -1413,6 +1433,7 @@ impl Bot {
                     );
                 }
                 self.queue_pending(&report)?;
+                self.note_live_submit(&report.outcome);
             }
             Ok(None) => {
                 debug!("no profitable multi-hop route this cycle");
@@ -1425,6 +1446,55 @@ impl Bot {
     /// Builds the transaction-level account set for one loop from the stored
     /// view: the wallet plus its associated token accounts for the loan and
     /// mid mints, each derived under the mint's owning token program.
+    /// Runs ready loops one at a time and stops after the live-submit budget is spent.
+    fn execute_loops_until_budget(
+        &mut self,
+        ready_loops: Vec<(ArbLoop, FlashArbAccounts)>,
+        clock: ClockContext,
+        blockhash: &BlockhashContext,
+        block_height: u64,
+    ) -> Vec<(ArbLoop, ArbResult<RunOnceResult>, Duration)> {
+        let mut collected = Vec::with_capacity(ready_loops.len());
+        for (loop_def, accounts) in ready_loops {
+            if !self.live_submit_budget.allows_execution() {
+                info!("live submit budget exhausted; remaining loops will not execute");
+                break;
+            }
+            let started = Instant::now();
+            let res = self
+                .engine
+                .run_once(&loop_def, clock, &accounts, blockhash, block_height);
+            let outcome = match res.as_ref() {
+                Ok(run) => run.report.as_ref().map(|report| report.outcome.clone()),
+                Err(_) => None,
+            };
+            let exhausted = outcome.is_some_and(|outcome| self.note_live_submit(&outcome));
+            collected.push((loop_def, res, started.elapsed()));
+            if exhausted {
+                break;
+            }
+        }
+        collected
+    }
+
+    /// Counts a live signature and engages the kill switch when the budget is spent.
+    /// Returns true only for the submission that exhausts a finite budget.
+    fn note_live_submit(&mut self, outcome: &arb_executor::ExecutionOutcome) -> bool {
+        let exhausted = self.live_submit_budget.observe(outcome);
+        if exhausted {
+            if let Some(signature) = crate::live_submit::live_submit_signature(outcome) {
+                info!(
+                    signature,
+                    used = self.live_submit_budget.used(),
+                    "live submit budget exhausted; kill switch engaged"
+                );
+            }
+            self.kill_switch.engage("max live submits reached");
+            self.budget_exhausted_at.get_or_insert_with(Instant::now);
+        }
+        exhausted
+    }
+
     fn build_loop_accounts(
         &self,
         loop_def: &ArbLoop,

@@ -16,6 +16,7 @@ mod feed;
 #[cfg(feature = "geyser")]
 mod geyser_impl;
 mod lifecycle;
+mod live_submit;
 mod metrics_server;
 mod oracle;
 mod pending;
@@ -68,6 +69,17 @@ struct Args {
     /// Stop after this many engine cycles.
     #[arg(long, value_name = "N")]
     max_cycles: Option<u64>,
+
+    /// Sign at most this many live submissions (`Submitted` or `BundleSubmitted`),
+    /// then engage the kill switch and exit after landing confirmation.
+    /// Omit the flag to keep the historical unbounded submit behavior.
+    #[arg(long, value_name = "N")]
+    max_live_submits: Option<u64>,
+
+    /// Exit after this many seconds when no live submit has been sent.
+    /// A submit already in flight still waits for landing confirmation.
+    #[arg(long, value_name = "SECS")]
+    max_runtime_secs: Option<u64>,
 
     /// Probe every configured HTTP RPC endpoint with a read-only
     /// `getEpochInfo` call, print the result, and exit without starting the
@@ -202,6 +214,8 @@ fn main() {
             "poll_ms": args.poll_ms,
             "once": args.once,
             "max_cycles": args.max_cycles,
+            "max_live_submits": args.max_live_submits,
+            "max_runtime_secs": args.max_runtime_secs,
             "probe_rpc": args.probe_rpc,
             "probe_jito": args.probe_jito,
         }),

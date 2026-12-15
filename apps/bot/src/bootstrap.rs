@@ -756,6 +756,13 @@ pub(crate) fn bootstrap(
         eval_parallelism: config.strategy.eval_parallelism,
         pending_exposures: std::collections::HashMap::new(),
         consecutive_reconcile_divergences: 0,
+        live_submit_budget: match args.max_live_submits {
+            Some(max) => crate::live_submit::LiveSubmitBudget::limited(max),
+            None => crate::live_submit::LiveSubmitBudget::unlimited(),
+        },
+        max_runtime: args.max_runtime_secs.map(Duration::from_secs),
+        search_started_at: Instant::now(),
+        budget_exhausted_at: None,
     };
 
     let cycle_limit = if args.once { Some(1) } else { args.max_cycles };
