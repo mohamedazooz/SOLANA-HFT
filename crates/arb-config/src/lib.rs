@@ -1881,7 +1881,21 @@ mod tests {
         };
         assert!(mainnet_zero_profit
             .validate_with_live_authorization(true)
-            .is_ok());
+            .is_err());
+    }
+
+    #[test]
+    fn negative_min_net_profit_is_rejected_in_all_modes() {
+        let mut cfg = Config::default();
+        cfg.risk.min_net_profit_raw = -1;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn min_net_profit_must_fit_the_onchain_u64_output_floor() {
+        let mut cfg = Config::default();
+        cfg.risk.min_net_profit_raw = i128::from(u64::MAX) + 1;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]
