@@ -193,6 +193,43 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         discovery::inventory_coverage()
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+
+    if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+    {
+        let export_pools = pools
+            .iter()
+            .map(|pool| crate::universe::InventoryPool {
+                key: pool.key,
+                mint_x: pool.mint_x,
+                mint_y: pool.mint_y,
+                dex: pool.dex.to_string(),
+                rank: pool.rank,
+            })
+            .collect::<Vec<_>>();
+        let mut export_reserves = best_reserve
+            .values()
+            .map(|reserve| crate::universe::InventoryReserve {
+                key: reserve.key,
+                mint: reserve.mint,
+            })
+            .collect::<Vec<_>>();
+        export_reserves.sort_by_key(|reserve| (reserve.mint, reserve.key));
+        crate::universe::write_inventory_snapshot(
+            path.trim(),
+            &format!("{cluster}-onchain-program-account-discovery"),
+            &export_pools,
+            &export_reserves,
+        )?;
+        eprintln!(
+            "Devnet inventory export complete: pools={}, active_reserves={}, path={}",
+            export_pools.len(),
+            export_reserves.len(),
+            path.trim()
+        );
+    }
+
     let strategy_reserves = strategy_reserves_for_base_currency(&best_reserve, sol_base_only)?;
     // A SOL-denominated route borrows WSOL. Its cost conversion is exact 1:1
     // with lamports, so it must not depend on a stale external WSOL oracle.
@@ -251,9 +288,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         build_candidates(&pools, &strategy_reserves, wsol_reserve)
     };
     let route_candidate_limit_reached = sol_base_only && candidates.len() >= max_route_candidates;
+
     eprintln!(
-        "built {} SOL-anchored routes from {} pools (max hops {}, route budget {}, limit reached: {})",
+        "built {} routes with base currency {} from {} pools (max hops {}, route budget {}, limit reached: {})",
         candidates.len(),
+        report_base_currency,
         pools.len(),
         max_route_hops,
         max_route_candidates,
@@ -287,6 +326,57 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .min(candidates.len())
         .min(max_exact_route_budget);
     prioritize_candidates(&mut candidates);
+
+    if let Some(path) = std::env::var("SCAN_EXPORT_LOOPS_FILE")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+    {
+        let loop_limit = std::env::var("SCAN_EXPORT_LOOP_LIMIT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+            .unwrap_or(64)
+            .min(256);
+        let mut seen = std::collections::HashSet::new();
+        let loop_rows = candidates
+            .iter()
+            .filter(|candidate| candidate.route_hops.len() == 2)
+            .filter(|candidate| {
+                seen.insert((
+                    candidate.flash_reserve,
+                    candidate.loan_mint,
+                    candidate.pool_a,
+                    candidate.pool_b,
+                ))
+            })
+            .take(loop_limit)
+            .map(|candidate| {
+                serde_json::json!({
+                    "flash_reserve": candidate.flash_reserve.to_string(),
+                    "loan_mint": candidate.loan_mint.to_string(),
+                    "pool_a": candidate.pool_a.to_string(),
+                    "pool_b": candidate.pool_b.to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        if loop_rows.is_empty() {
+            return Err(
+                "no two-leg Devnet candidate routes available for bot Shadow bootstrap".into(),
+            );
+        }
+        if let Some(parent) = std::path::Path::new(path.trim())
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path.trim(), serde_json::to_vec_pretty(&loop_rows)?)?;
+        eprintln!(
+            "Bot Shadow loop export complete: loops={}, path={}",
+            loop_rows.len(),
+            path.trim()
+        );
+    }
 
     let watch_seconds = std::env::var("SCAN_WATCH_SECONDS")
         .ok()
@@ -455,26 +545,94 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
     let mut ws_rotation = WeightedRotation::new(endpoint_weights(&ws_urls));
+    let expected_ws_shards = ws_account_keys.len().div_ceil(ws_shard_size);
+    eprintln!(
+        "WebSocket subscription plan: accounts={}, shards={}, shard_size={}, configured_endpoints={}",
+        ws_account_keys.len(),
+        expected_ws_shards,
+        ws_shard_size,
+        ws_urls.len()
+    );
+    for (route_index, evaluation) in exact_evaluations
+        .iter()
+        .take(initial_exact_route_count)
+        .enumerate()
+    {
+        // Emit initial quote results before opening the full subscription set.
+        // A provider connection failure must not erase the already-computed
+        // quote diagnostics from the startup phase.
+        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
+    }
+
+    // Persist the useful economic signal even when the subsequent WS connection
+    // fails. Do not print raw RPC/provider error strings: endpoints can contain
+    // credentials. Reason labels are reduced to a bounded safe prefix.
+    let mut initial_status_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
+    for evaluation in exact_evaluations.iter().take(initial_exact_route_count) {
+        let status = evaluation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("missing_status")
+            .to_string();
+        *initial_status_counts.entry(status.clone()).or_default() += 1;
+        if status == "quote_rejected" {
+            if let Some(reason) = evaluation.get("reason").and_then(Value::as_str) {
+                let prefix = reason
+                    .split(':')
+                    .next()
+                    .unwrap_or("unknown")
+                    .chars()
+                    .filter(|character| {
+                        character.is_ascii_alphanumeric()
+                            || *character == '_'
+                            || *character == '-'
+                            || *character == ' '
+                    })
+                    .take(48)
+                    .collect::<String>();
+                let label = if prefix.trim().is_empty() {
+                    "unclassified".to_string()
+                } else {
+                    prefix.trim().to_string()
+                };
+                *rejection_reason_counts.entry(label).or_default() += 1;
+            } else {
+                *rejection_reason_counts
+                    .entry("missing_reason".to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+    eprintln!(
+        "Initial exact quote summary: routes={}, outcomes={:?}, rejection_reason_prefixes={:?}",
+        initial_exact_route_count, initial_status_counts, rejection_reason_counts
+    );
+
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     let mut ws_account_subscription_acks = 0usize;
-    let initial_ws_shard_count = ws_account_keys.len().div_ceil(ws_shard_size);
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, shards={}, shard_size={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
-        initial_ws_shard_count,
+        expected_ws_shards,
         ws_shard_size,
         ws_urls.len(),
         cluster
     );
     for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
         let mut feed =
-            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|err| {
+            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|error| {
+                let mut safe_error = error.to_string();
+                for endpoint in &ws_urls {
+                    safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                }
                 std::io::Error::other(format!(
-                    "could not connect WebSocket shard {}/{} (accounts={}): {err}",
+                    "could not connect WebSocket shard {}/{} (accounts={}, configured_endpoints={}): {safe_error}",
                     shard_index + 1,
-                    initial_ws_shard_count,
-                    chunk.len()
+                    expected_ws_shards,
+                    chunk.len(),
+                    ws_urls.len()
                 ))
             })?;
         feed.subscribe(chunk)?;
@@ -534,13 +692,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .map(|route| (*route, startup_dirty_at))
         .collect();
     let mut last_health_log = Instant::now();
-    for (route_index, evaluation) in exact_evaluations
-        .iter()
-        .take(initial_exact_route_count)
-        .enumerate()
-    {
-        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
-    }
     let provider_quotas: Vec<Value> = ws_urls
         .iter()
         .map(|url| match documented_quota(url) {
@@ -644,9 +795,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                         let mut feed =
                             connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                .map_err(|err| {
+                                .map_err(|error| {
+                                    let mut safe_error = error.to_string();
+                                    for endpoint in &ws_urls {
+                                        safe_error =
+                                            safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                                    }
                                     std::io::Error::other(format!(
-                                        "could not connect pool-universe rescan WebSocket shard (account={key}): {err}"
+                                        "could not connect pool-universe rescan WebSocket shard (account={key}): {safe_error}"
                                     ))
                                 })?;
                         feed.subscribe(&[key])?;
@@ -714,9 +870,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         {
                             let mut feed =
                                 connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                    .map_err(|err| {
+                                    .map_err(|error| {
+                                        let mut safe_error = error.to_string();
+                                        for endpoint in &ws_urls {
+                                            safe_error = safe_error
+                                                .replace(endpoint, "<redacted-ws-endpoint>");
+                                        }
                                         std::io::Error::other(format!(
-                                            "could not connect inventory-rescan WebSocket shard (account={key}): {err}"
+                                            "could not connect inventory-rescan WebSocket shard (account={key}): {safe_error}"
                                         ))
                                     })?;
                             feed.subscribe(&[*key])?;
@@ -1055,9 +1216,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             for key in newly_discovered {
                 if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
                     let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                        .map_err(|err| {
+                        .map_err(|error| {
+                            let mut safe_error = error.to_string();
+                            for endpoint in &ws_urls {
+                                safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                            }
                             std::io::Error::other(format!(
-                                "could not connect additional route WebSocket shard (account={key}): {err}"
+                                "could not connect additional route WebSocket shard (account={key}): {safe_error}"
                             ))
                         })?;
                     feed.subscribe(&[key])?;
