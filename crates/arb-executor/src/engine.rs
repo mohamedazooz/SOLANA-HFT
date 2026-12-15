@@ -410,13 +410,14 @@ impl Engine {
             return Ok(configured_total);
         }
 
-        let estimated = estimate_priority_fee(
+        // A non-empty sample set is authoritative even when its selected
+        // percentile is zero. Only an empty sample set uses the configured cap.
+        estimate_priority_fee(
             samples,
             self.strategy.priority_fee_percentile_bps,
             compute_unit_limit,
             configured_total,
-        )?;
-        Ok(if estimated > 0 { estimated } else { configured_total })
+        )
     }
 
     /// Compatibility path for consumers that have no measured CU value.
