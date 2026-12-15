@@ -125,8 +125,8 @@ jobs:
           # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
-          # Quote a small startup batch, then progressively exact-quote the remaining bounded route set.
-          SCAN_INITIAL_EXACT_ROUTES: "12"
+          # Measure the full bounded 50-route sample before opening the WebSocket watch window.
+          SCAN_INITIAL_EXACT_ROUTES: "50"
           SCAN_MAX_EXACT_ROUTES: "50"
           SCAN_MAX_REEVALS_PER_TICK: "1"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
@@ -151,7 +151,7 @@ jobs:
           # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
-          SCAN_INITIAL_EXACT_ROUTES: "12"
+          SCAN_INITIAL_EXACT_ROUTES: "50"
           SCAN_MAX_EXACT_ROUTES: "50"
           SCAN_MAX_REEVALS_PER_TICK: "1"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
