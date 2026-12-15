@@ -1465,8 +1465,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         });
         positive_candidate_measurements.push(measurement.clone());
 
-        if let Some(existing) =
-            positive_selected_route_groups.get_mut(&selected_route_identity_key)
+        if let Some(existing) = positive_selected_route_groups.get_mut(&selected_route_identity_key)
         {
             let duplicate_count = existing
                 .get("duplicate_candidate_route_count")
