@@ -50,6 +50,7 @@ fn strategy_reserves_for_base_currency(
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
+    let scanner_started_at = Instant::now();
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
     if cluster != "mainnet-beta" && cluster != "devnet" {
         return Err(
@@ -173,6 +174,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         )?)
     };
 
+    let inventory_discovery_started_at = Instant::now();
     let (mut pools, reserves) = if cluster == "devnet" {
         discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
     } else {
@@ -193,6 +195,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         discovery::inventory_coverage()
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let inventory_discovery_elapsed_us =
+        u64::try_from(inventory_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
         .ok()
@@ -243,6 +247,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "{} flash-loanable Kamino reserve mints discovered",
         best_reserve.len()
     );
+    let route_build_started_at = Instant::now();
     let per_dex_limit = monitored_pools_per_dex();
     let (strategy_pools, base_currency_pool_dropped) =
         strategy_pools_for_base_currency(pools, sol_base_only);
@@ -288,6 +293,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         build_candidates(&pools, &strategy_reserves, wsol_reserve)
     };
     let route_candidate_limit_reached = sol_base_only && candidates.len() >= max_route_candidates;
+    let route_build_elapsed_us =
+        u64::try_from(route_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     eprintln!(
         "built {} routes with base currency {} from {} pools (max hops {}, route budget {}, limit reached: {})",
@@ -411,7 +418,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect::<HashMap<_, _>>();
     let mut exact_evaluations = Vec::with_capacity(candidates.len());
     let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
+    let mut initial_exact_quote_duration_samples_us =
+        Vec::with_capacity(initial_exact_route_count);
+    let initial_exact_quote_started_at = Instant::now();
     for (route_index, candidate) in candidates.iter().enumerate() {
+        let evaluation_started_at = Instant::now();
         let evaluation = if route_index < initial_exact_route_count {
             evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source).unwrap_or_else(
                 |err| {
@@ -441,6 +452,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "pool_b": candidate.pool_b
             })
         };
+        if route_index < initial_exact_route_count {
+            initial_exact_quote_duration_samples_us.push(
+                u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
+        }
         let mut monitored = route_monitor_keys(candidate, &evaluation);
         for hop in &candidate.route_hops {
             if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
@@ -454,6 +470,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         route_monitor_accounts.push(monitored);
         exact_evaluations.push(evaluation);
     }
+    let initial_exact_quote_elapsed_us =
+        u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     // Persist the useful economic signal even when the subsequent WS connection
     // fails. Do not print raw RPC/provider error strings: endpoints can contain
@@ -734,6 +752,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+    let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
@@ -1241,6 +1260,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ws_route_reevaluations += 1;
         }
     }
+
+    let websocket_watch_elapsed_us =
+        u64::try_from(websocket_watch_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let scanner_elapsed_us =
+        u64::try_from(scanner_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
     let positive_candidate_count = exact_evaluations
         .iter()
