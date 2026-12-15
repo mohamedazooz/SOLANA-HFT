@@ -518,11 +518,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect();
     if quote_worker_count > 0 {
         let next_route = std::sync::atomic::AtomicUsize::new(0);
+        let candidates_ref = candidates.as_slice();
+        let rpc_urls_ref = rpc_urls.as_slice();
+        let dex_router_ref = &dex_router;
+        let flash_source_ref = &flash_source;
         std::thread::scope(|scope| {
             let (result_tx, result_rx) = std::sync::mpsc::channel();
             for _ in 0..quote_worker_count {
                 let result_tx = result_tx.clone();
                 let next_route = &next_route;
+                let candidates = candidates_ref;
+                let rpc_urls = rpc_urls_ref;
+                let dex_router = dex_router_ref;
+                let flash_source = flash_source_ref;
                 scope.spawn(move || loop {
                     let route_index = next_route.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(candidate) = candidates.get(route_index) else {
@@ -533,7 +541,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     let evaluation_started_at = Instant::now();
                     let evaluation =
-                        evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
+                        evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
                             .unwrap_or_else(|err| {
                                 serde_json::json!({
                                     "status": "quote_rejected",
@@ -573,7 +581,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Materialize the route status vector and watch-key indexes after exact
     // quote work, so this metric no longer includes RPC/optimizer latency.
     let initial_candidate_materialization_started_at = Instant::now();
-    let pool_vaults_by_key = pools
+    let mut pool_vaults_by_key = pools
         .iter()
         .map(|pool| (pool.key, (pool.vault_x, pool.vault_y)))
         .collect::<HashMap<_, _>>();
@@ -1340,8 +1348,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         "ws_connected_events": ws_connected_events,
                         "ws_disconnect_events": ws_disconnect_events,
                         "ws_account_subscription_requests_accepted": ws_account_keys.len(),
-                        "ws_account_subscriptions_confirmed": feeds.iter().zip(feed_shard_sizes.iter()).filter(|(feed, _)| feed.is_healthy()).map(|(_, size)| *size).sum::<usize>(),
-                        "ws_account_subscription_acks": Value::Null,
+                        "ws_account_subscriptions_confirmed": feeds
+                            .iter()
+                            .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                            .sum::<usize>(),
+                        "ws_account_subscription_acks": feeds
+                            .iter()
+                            .map(SolanaWebSocketProvider::confirmed_subscription_count)
+                            .sum::<usize>(),
                         "ws_route_trigger_events": ws_route_trigger_events,
                         "routes_marked_dirty": ws_routes_marked_dirty,
                         "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -1895,9 +1909,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let ws_account_subscription_requests_accepted = ws_account_keys.len();
     let ws_account_subscriptions_confirmed = feeds
         .iter()
-        .zip(feed_shard_sizes.iter())
-        .filter(|(feed, _)| feed.is_healthy())
-        .map(|(_, size)| *size)
+        .map(SolanaWebSocketProvider::confirmed_subscription_count)
         .sum::<usize>();
     let all_ws_subscriptions_confirmed =
         ws_account_subscriptions_confirmed == ws_account_subscription_requests_accepted;
@@ -2101,9 +2113,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "ws_account_subscriptions_confirmed",
         ws_account_subscriptions_confirmed
     );
-    // Deprecated field: the feed API also accepts intents queued for reconnect,
-    // so it cannot truthfully expose a per-account server ACK count here.
-    put!("ws_account_subscription_acks", Value::Null);
+    // This count is backed by active per-account tasks created only after a
+    // successful server ACK; retained reconnect intent is excluded.
+    put!(
+        "ws_account_subscription_acks",
+        ws_account_subscriptions_confirmed
+    );
     put!(
         "ws_account_update_counts",
         ws_account_update_counts
