@@ -18,7 +18,13 @@ pub(super) fn two_leg_candidate_identity(
     } else {
         (pool_b, pool_a)
     };
-    (flash_reserve, loan_mint, wsol_reserve, first_pool, second_pool)
+    (
+        flash_reserve,
+        loan_mint,
+        wsol_reserve,
+        first_pool,
+        second_pool,
+    )
 }
 
 pub(super) fn build_candidates(
