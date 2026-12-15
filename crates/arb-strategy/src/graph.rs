@@ -1741,9 +1741,9 @@ where
         max_safe_input: 0,
         evaluated: 0,
         infeasible: 0,
-        // The coarse grid is fully evaluated above; reserve only the remainder
-        // for the local refinement phase.
-        budget: budget_total.saturating_sub(grid.len()),
+        // The coarse grid is capped at coarse_budget, leaving the remainder
+        // of the total evaluation budget available for local refinement.
+        budget: budget_total,
     };
 
     let probe = |amount: u64, st: &mut SearchState| {
