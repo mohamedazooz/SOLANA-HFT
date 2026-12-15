@@ -128,7 +128,7 @@ impl PdaDeriver {
             .cache
             .state
             .read()
-            .expect("DLMM PDA cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .get(&key)
             .copied()
@@ -147,7 +147,7 @@ impl PdaDeriver {
             .cache
             .state
             .write()
-            .expect("DLMM PDA cache lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = state.entries.get(&key).copied() {
             return existing;
         }
@@ -315,7 +315,7 @@ impl PdaDeriver {
             .cache
             .state
             .read()
-            .expect("DLMM PDA cache lock poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entries
             .len();
         PdaCacheStats {
@@ -334,7 +334,7 @@ impl PdaDeriver {
             .cache
             .state
             .write()
-            .expect("DLMM PDA cache lock poisoned") = CacheState::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CacheState::default();
         self.cache.hits.store(0, Ordering::Relaxed);
         self.cache.misses.store(0, Ordering::Relaxed);
         self.cache.evictions.store(0, Ordering::Relaxed);

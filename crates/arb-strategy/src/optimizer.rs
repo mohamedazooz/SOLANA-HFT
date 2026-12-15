@@ -331,7 +331,9 @@ where
             // Re-read the best point each iteration. The previous version
             // captured the initial best amount and kept probing around it
             // even after a better point had been found.
-            let current = best_amount.expect("checked above");
+            let Some(current) = best_amount else {
+                break;
+            };
             let upsides = [
                 current.saturating_sub(step).max(bounds.min_loan_amount),
                 current.saturating_add(step).min(bounds.max_loan_amount),

@@ -226,10 +226,9 @@ impl Bot {
             if candidates.len() != 1 {
                 return Err(format!("cannot uniquely infer loan mint/ATA from finalized transaction: {} candidate mints", candidates.len()));
             }
-            let (mint, ata) = candidates
-                .into_iter()
-                .next()
-                .expect("one candidate checked");
+            let Some((mint, ata)) = candidates.into_iter().next() else {
+                return Err("journaled candidate map emptied after uniqueness check".into());
+            };
             loan_mint = mint;
             loan_ata = ata;
         }

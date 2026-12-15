@@ -368,20 +368,20 @@ fn run() -> Result<Value, Box<dyn Error>> {
 }
 
 fn main() {
-    match run() {
-        Ok(output) => {
-            let serialized =
-                serde_json::to_string_pretty(&output).expect("serialize parity output");
-            if let Ok(path) = std::env::var("RAYDIUM_SNAPSHOT_OUT") {
-                std::fs::write(&path, &serialized).expect("write immutable Raydium snapshot");
-            }
-            println!("{}", serialized);
-        }
-        Err(error) => {
-            eprintln!("raydium SDK parity harness failed: {error:#}");
-            std::process::exit(1);
-        }
+    if let Err(err) = emit() {
+        eprintln!("raydium SDK parity harness failed: {err:#}");
+        std::process::exit(1);
     }
+}
+
+fn emit() -> Result<(), Box<dyn Error>> {
+    let output = run()?;
+    let serialized = serde_json::to_string_pretty(&output)?;
+    if let Ok(path) = std::env::var("RAYDIUM_SNAPSHOT_OUT") {
+        std::fs::write(&path, &serialized)?;
+    }
+    println!("{serialized}");
+    Ok(())
 }
 
 #[cfg(test)]

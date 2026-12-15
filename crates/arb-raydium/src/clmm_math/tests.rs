@@ -32,7 +32,7 @@ fn bmp1024(bits: &[usize]) -> Bitmap1024 {
 
 fn flip_ext_bit(ext: &mut ClmmBitmapExtension, start: i32, spacing: u16) {
     let (offset, _) = ext.get_bitmap(start, spacing).expect("flip in range");
-    let bit = tick_array_offset_in_bitmap(start, spacing) as usize;
+    let bit = tick_array_offset_in_bitmap(start, spacing).expect("offset in range") as usize;
     if start < 0 {
         ext.negative[offset].set_bit(bit);
     } else {
@@ -199,10 +199,22 @@ fn default_bitmap_search_eigenvalues() {
 
 #[test]
 fn bitmap_tick_boundary_vectors() {
-    assert_eq!(get_bitmap_tick_boundary(-430080, 1), (-430080, -399360));
-    assert_eq!(get_bitmap_tick_boundary(-460800, 1), (-460800, -430080));
-    assert_eq!(get_bitmap_tick_boundary(430080, 1), (430080, 460800));
-    assert_eq!(get_bitmap_tick_boundary(399360, 1), (399360, 430080));
+    assert_eq!(
+        get_bitmap_tick_boundary(-430080, 1).unwrap(),
+        (-430080, -399360)
+    );
+    assert_eq!(
+        get_bitmap_tick_boundary(-460800, 1).unwrap(),
+        (-460800, -430080)
+    );
+    assert_eq!(
+        get_bitmap_tick_boundary(430080, 1).unwrap(),
+        (430080, 460800)
+    );
+    assert_eq!(
+        get_bitmap_tick_boundary(399360, 1).unwrap(),
+        (399360, 430080)
+    );
 }
 
 #[test]

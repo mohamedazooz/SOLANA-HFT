@@ -236,9 +236,9 @@ pub(super) fn fetch_token_account_amounts(
                                 .as_ref()
                                 .and_then(|acc| {
                                     let data = &acc.data;
-                                    (data.len() >= 72).then(|| {
-                                        u64::from_le_bytes(data[64..72].try_into().unwrap())
-                                    })
+                                    data.get(64..72)
+                                        .and_then(|bytes| bytes.try_into().ok())
+                                        .map(u64::from_le_bytes)
                                 })
                                 .unwrap_or(0);
                             amounts.insert(*key, amount);
