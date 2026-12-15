@@ -10,6 +10,7 @@ must not reimplement symbols already in pinned `commons`.
 | Path | Role |
 | --- | --- |
 | `crates/arb-meteora-dlmm/src/lib.rs` | `MeteoraDlmmAdapter`: decode LbPair / bin arrays / bitmap extension, `quote_exact_in` via `commons`, `build_swap_instruction`, mint gates, `ProtocolQuote` fee split |
+| `crates/arb-meteora-dlmm/src/pda.rs` | Program-scoped PDA derivation and bounded cache for pair-v2, oracle, reserves, bin arrays, bitmap extension, and event authority; SDK-parity tests |
 | `crates/arb-meteora-dlmm/tests/fixtures.rs` | Golden quotes, multi-bin variable-fee parity, Token-2022, bitmap extension |
 | `crates/arb-meteora-dlmm/tests/sdk_historical_vector.rs` | SDK-historical mainnet bytes → `commons` + adapter quote parity |
 | `crates/arb-meteora-dlmm/tests/fixtures/sdk_mainnet/` | Saved account `.bin` + `manifest.json` |
