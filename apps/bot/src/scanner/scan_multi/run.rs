@@ -1039,7 +1039,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
-    let mut dirty_routes: HashSet<usize> = (0..candidates.len()).collect();
+    let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
