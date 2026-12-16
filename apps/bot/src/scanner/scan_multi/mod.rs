@@ -261,9 +261,11 @@ use candidates::{
 };
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
+    route_monitor_keys, select_monitored_pools, select_route_universe,
     take_dirty_budget_excluding, validate_cached_devnet_inventory,
 };
+#[cfg(test)]
+use discovery::take_dirty_budget;
 use env::{
     env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,
     websocket_to_http,
