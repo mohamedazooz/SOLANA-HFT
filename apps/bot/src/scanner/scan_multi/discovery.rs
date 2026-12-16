@@ -750,11 +750,13 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
     monitored
 }
 
-/// Drain the dirty set for one loop iteration, capped at `budget` routes.
-/// Routes beyond the budget are returned to the set so they are re-evaluated
-/// in a later iteration instead of starving the WebSocket event drain.
+/// Select a bounded, round-robin slice of dirty routes.
+///
+/// Keeping the dirty set ordered avoids draining and sorting every pending
+/// route on each loop iteration. Selection is O(log N + budget), followed by
+/// O(budget log N) removals, instead of O(N log N) work for a tiny budget.
 pub(super) fn take_dirty_budget(
-    dirty_routes: &mut HashSet<usize>,
+    dirty_routes: &mut BTreeSet<usize>,
     budget: usize,
     next_route_cursor: &mut usize,
 ) -> Vec<usize> {
@@ -762,18 +764,15 @@ pub(super) fn take_dirty_budget(
         return Vec::new();
     }
 
-    let mut drained: Vec<usize> = dirty_routes.drain().collect();
-    drained.sort_unstable();
+    let selected = dirty_routes
+        .range(*next_route_cursor..)
+        .chain(dirty_routes.range(..*next_route_cursor))
+        .take(budget)
+        .copied()
+        .collect::<Vec<_>>();
 
-    // Rotate at the next route index so a small per-tick budget cannot keep
-    // selecting the same low indexes while higher indexes remain dirty.
-    let split = drained.partition_point(|route| *route < *next_route_cursor);
-    drained.rotate_left(split);
-
-    let selected_len = budget.min(drained.len());
-    let selected = drained[..selected_len].to_vec();
-    for route in &drained[selected_len..] {
-        dirty_routes.insert(*route);
+    for route in &selected {
+        dirty_routes.remove(route);
     }
 
     if let Some(last_selected) = selected.last() {
@@ -784,7 +783,7 @@ pub(super) fn take_dirty_budget(
 
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
-    dirty_routes: &mut HashSet<usize>,
+    dirty_routes: &mut BTreeSet<usize>,
     dirty_since: &mut HashMap<usize, Instant>,
     now: Instant,
 ) -> (usize, usize)
