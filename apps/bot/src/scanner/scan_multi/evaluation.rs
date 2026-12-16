@@ -20,6 +20,90 @@ impl BoundedExactSizingReport {
     }
 }
 
+type RouteDependencyCacheKey = (
+    Pubkey,
+    Pubkey,
+    Option<Pubkey>,
+    Vec<(Pubkey, Pubkey, Pubkey)>,
+);
+
+struct RouteDependencyCacheEntry {
+    keys: Vec<Pubkey>,
+    last_used: Instant,
+}
+
+type RouteDependencyCache =
+    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
+
+static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
+    std::sync::OnceLock::new();
+
+fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
+    (
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.wsol_reserve,
+        candidate
+            .route_hops
+            .iter()
+            .map(|hop| {
+                (
+                    hop.pool,
+                    hop.direction.input_mint,
+                    hop.direction.output_mint,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
+    entry.last_used = Instant::now();
+    Some(entry.keys.clone())
+}
+
+fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
+    const MAX_CACHED_ROUTES: usize = 16_384;
+
+    let mut normalized = keys.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = route_dependency_cache_key(candidate);
+
+    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
+        if let Some(oldest_key) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest_key);
+        }
+    }
+
+    entries.insert(
+        key,
+        RouteDependencyCacheEntry {
+            keys: normalized,
+            last_used: Instant::now(),
+        },
+    );
+}
+
+fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
+    requested
+        .iter()
+        .all(|key| available.binary_search(key).is_ok())
+}
+
 pub(super) fn evaluate_candidate(
     urls: &[String],
     candidate: &Candidate,
@@ -207,8 +291,19 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    // Cache the dependency *keys*, never the account bytes. Each quote still
+    // fetches fresh data from one coherent RPC context slot.
+    let cached_dependencies = cached_route_dependencies(candidate);
+    let warm_dependency_cache_hit = cached_dependencies
+        .as_ref()
+        .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
+    let bootstrap_keys = if warm_dependency_cache_hit {
+        cached_dependencies.unwrap_or_else(|| base_keys.clone())
+    } else {
+        base_keys.clone()
+    };
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -257,10 +352,23 @@ fn evaluate_candidate_inner(
     );
     let initial_account_discovery_elapsed_us =
         u64::try_from(initial_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view_reused_bootstrap = contains_all_sorted(&bootstrap_keys, &first_keys);
     let discovery_snapshot_started_at = Instant::now();
-    let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
-    let discovery_snapshot_elapsed_us =
-        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view = if discovery_view_reused_bootstrap {
+        bootstrap.clone()
+    } else {
+        fetch_snapshot_view(urls, &first_keys)?
+    };
+    let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
+        0
+    } else {
+        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    };
+    let discovery_view_keys = if discovery_view_reused_bootstrap {
+        bootstrap_keys.as_slice()
+    } else {
+        first_keys.as_slice()
+    };
     // Pools can legitimately move between the bootstrap read and dependency
     // hydration. The discovery_view is a newer coherent same-slot snapshot;
     // re-discover every direction from that state below. Only require the
@@ -291,7 +399,8 @@ fn evaluate_candidate_inner(
     );
     let refined_account_discovery_elapsed_us =
         u64::try_from(refined_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let final_snapshot_reused_discovery_view = final_keys == first_keys;
+    let final_snapshot_reused_discovery_view =
+        contains_all_sorted(discovery_view_keys, &final_keys);
     let final_snapshot_started_at = Instant::now();
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
@@ -303,11 +412,9 @@ fn evaluate_candidate_inner(
     } else {
         u64::try_from(final_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     };
-    let snapshot_fetch_calls = if final_snapshot_reused_discovery_view {
-        2usize
-    } else {
-        3usize
-    };
+    let snapshot_fetch_calls = 1usize
+        + usize::from(!discovery_view_reused_bootstrap)
+        + usize::from(!final_snapshot_reused_discovery_view);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
@@ -320,6 +427,9 @@ fn evaluate_candidate_inner(
             );
         }
     }
+    // Persist only a fully hydrated and validated dependency closure. A later
+    // quote must rediscover it from fresh pool state before skipping hydration.
+    store_route_dependencies(candidate, &final_keys);
 
     let first_pool = candidate
         .route_hops
@@ -1061,6 +1171,7 @@ fn evaluate_candidate_inner(
     put!(
         "evaluation_timings_us",
         serde_json::json!({
+            "warm_dependency_cache_hit": warm_dependency_cache_hit,
             "bootstrap_snapshot": bootstrap_snapshot_elapsed_us,
             "initial_account_discovery": initial_account_discovery_elapsed_us,
             "discovery_snapshot": discovery_snapshot_elapsed_us,
