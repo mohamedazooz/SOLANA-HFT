@@ -100,7 +100,7 @@ fn evaluate_candidate_batch(
     dex_router: &MultiDexRouter,
     flash_source: &KaminoKlendAdapter,
     worker_count: usize,
-    max_price_impact_limit_bps: u16,
+    max_price_impact_limit_bps: u32,
 ) -> Vec<(usize, Value, u64)> {
     let jobs = dirty_route_indices
         .iter()
@@ -214,7 +214,7 @@ fn start_quote_workers(
     rpc_urls: Vec<String>,
     dex_router: Arc<MultiDexRouter>,
     flash_source: Arc<KaminoKlendAdapter>,
-    max_price_impact_limit_bps: u16,
+    max_price_impact_limit_bps: u32,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 4);
     let (job_sender, job_receiver) =
