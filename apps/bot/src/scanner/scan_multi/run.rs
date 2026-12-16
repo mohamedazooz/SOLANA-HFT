@@ -1692,6 +1692,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
                     "dirty_routes": dirty_routes.len(),
+                    "quote_worker_in_flight_routes": in_flight_routes.len(),
+                    "quote_worker_queued_jobs": quote_workers.queued_jobs(),
+                    "quote_worker_queued_results": quote_workers.queued_results(),
+                    "stale_quote_results_discarded": stale_quote_results,
                     "deferred_route_queue_depth_accumulator": deferred_route_queue_depth_accumulator,
                     "exact_route_reevaluations": exact_route_reevaluations,
                     "queued_exact_quotes": queued_exact_quotes,
@@ -1862,7 +1866,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         deferred_route_queue_depth_accumulator = deferred_route_queue_depth_accumulator
             .saturating_add(dirty_routes.len());
-        for route_index in dirty {
+        let dirty_len = dirty.len();
+        for (position, route_index) in dirty.into_iter().enumerate() {
             let Some(candidate) = candidates.get(route_index).cloned() else {
                 continue;
             };
@@ -1890,11 +1895,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 Err(crossbeam_channel::TrySendError::Full(task)) => {
+                    // Restore the failed task and every not-yet-submitted route;
+                    // taking a bounded batch must never silently drop its tail.
                     dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
                     break;
                 }
                 Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
                     dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
                     return Err("quote worker pool disconnected unexpectedly".into());
                 }
             }
@@ -2386,13 +2399,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "route_quote_scheduling",
         serde_json::json!({
-            "mode": "single_fair_dirty_route_queue",
+            "mode": "persistent_bounded_workers_nonblocking_ws_event_loop",
             "total_exact_quote_quota": null,
             "candidate_universe_limit": max_route_candidates,
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
             "max_parallel_reeval_workers": 4,
+            "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
+            "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
+            "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
@@ -2535,6 +2551,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_route_trigger_events", ws_route_trigger_events);
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!("quote_jobs_submitted", quote_jobs_submitted);
+    put!("stale_quote_results_discarded", stale_quote_results);
+    put!("quote_worker_in_flight_routes_at_shutdown", in_flight_routes.len());
+    put!("quote_worker_queued_jobs_at_shutdown", quote_workers.queued_jobs());
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!(
