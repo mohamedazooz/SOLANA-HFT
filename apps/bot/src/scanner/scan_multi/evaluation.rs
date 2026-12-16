@@ -25,13 +25,21 @@ pub(super) fn evaluate_candidate(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u16,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
         let mut attempt_keys = HashSet::new();
-        match evaluate_candidate_inner(urls, candidate, dex, flash, &mut attempt_keys) {
+        match evaluate_candidate_inner(
+            urls,
+            candidate,
+            dex,
+            flash,
+            max_price_impact_limit_bps,
+            &mut attempt_keys,
+        ) {
             Ok(mut evaluation) => {
                 monitored_keys.extend(attempt_keys);
                 let mut keys = monitored_keys
@@ -172,6 +180,7 @@ fn evaluate_candidate_inner(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u16,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -451,8 +460,6 @@ fn evaluate_candidate_inner(
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
-    let risk_config = arb_config::Config::load_or_default(None)?;
-    let max_price_impact_limit_bps = risk_config.risk.max_price_impact_bps;
     let price_impact_observations = bounded
         .plan
         .legs
