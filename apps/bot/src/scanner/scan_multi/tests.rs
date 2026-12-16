@@ -581,6 +581,24 @@ fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
 }
 
 #[test]
+fn dirty_budget_skips_in_flight_routes_and_keeps_them_dirty() {
+    let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
+    let in_flight: HashSet<usize> = [1, 2, 4].into_iter().collect();
+    let mut cursor = 0usize;
+
+    assert_eq!(
+        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
+        vec![0, 3]
+    );
+    assert_eq!(dirty_routes, [1usize, 2, 4, 5].into_iter().collect());
+    assert_eq!(
+        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
+        vec![5]
+    );
+    assert_eq!(dirty_routes, [1usize, 2, 4].into_iter().collect());
+}
+
+#[test]
 fn quote_snapshot_slot_requires_a_coherent_exact_quote() {
     let coherent = serde_json::json!({
         "quote_slot": 480_570_839,
