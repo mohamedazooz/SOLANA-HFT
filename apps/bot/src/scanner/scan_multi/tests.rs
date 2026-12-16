@@ -575,9 +575,18 @@ fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
     let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
     let mut cursor = 7usize;
 
-    assert_eq!(take_dirty_budget(&mut dirty_routes, 3, &mut cursor), vec![7, 8, 9]);
-    assert_eq!(take_dirty_budget(&mut dirty_routes, 3, &mut cursor), vec![0, 1, 2]);
-    assert_eq!(take_dirty_budget(&mut dirty_routes, 8, &mut cursor), vec![3, 4, 5, 6]);
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![7, 8, 9]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 8, &mut cursor),
+        vec![3, 4, 5, 6]
+    );
     assert!(dirty_routes.is_empty());
 }
 

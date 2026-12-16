@@ -249,8 +249,8 @@ fn start_quote_workers(
                             "reason": error.to_string()
                         })
                     });
-                    let duration_us = u64::try_from(started_at.elapsed().as_micros())
-                        .unwrap_or(u64::MAX);
+                    let duration_us =
+                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                     if results
                         .send(QuoteResult {
                             route_index: task.route_index,
@@ -578,8 +578,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Risk configuration is process-static for this scan. Load it once rather
     // than performing filesystem/config work inside every route quote.
-    let max_price_impact_limit_bps =
-        arb_config::Config::load_or_default(None)?.risk.max_price_impact_bps;
+    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
+        .risk
+        .max_price_impact_bps;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -1770,16 +1771,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut evaluated_batch = Vec::new();
         while let Ok(result) = quote_workers.try_result() {
             in_flight_routes.remove(&result.route_index);
-            if quote_result_is_current(
-                &route_revisions,
-                result.route_index,
-                result.revision,
-            ) {
-                evaluated_batch.push((
-                    result.route_index,
-                    result.evaluation,
-                    result.duration_us,
-                ));
+            if quote_result_is_current(&route_revisions, result.route_index, result.revision) {
+                evaluated_batch.push((result.route_index, result.evaluation, result.duration_us));
             } else {
                 stale_quote_results = stale_quote_results.saturating_add(1);
                 let (marked, _) = mark_routes_dirty(
@@ -1910,8 +1903,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             max_reevals_per_tick,
             &mut next_dirty_route_cursor,
         );
-        deferred_route_queue_depth_accumulator = deferred_route_queue_depth_accumulator
-            .saturating_add(dirty_routes.len());
+        deferred_route_queue_depth_accumulator =
+            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
         for (position, route_index) in dirty.iter().copied().enumerate() {
             let Some(candidate) = candidates.get(route_index).cloned() else {
                 continue;
@@ -2598,8 +2591,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("quote_jobs_submitted", quote_jobs_submitted);
     put!("stale_quote_results_discarded", stale_quote_results);
-    put!("quote_worker_in_flight_routes_at_shutdown", in_flight_routes.len());
-    put!("quote_worker_queued_jobs_at_shutdown", quote_workers.queued_jobs());
+    put!(
+        "quote_worker_in_flight_routes_at_shutdown",
+        in_flight_routes.len()
+    );
+    put!(
+        "quote_worker_queued_jobs_at_shutdown",
+        quote_workers.queued_jobs()
+    );
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!(
