@@ -287,6 +287,32 @@ where
     }
 }
 
+#[cfg(test)]
+mod quote_revision_tests {
+    use super::bump_route_revisions;
+
+    #[test]
+    fn updates_invalidate_only_the_affected_route_revisions() {
+        let mut revisions = vec![0u64; 4];
+        bump_route_revisions([1usize, 3, 3], &mut revisions);
+        assert_eq!(revisions, vec![0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn route_revisions_saturate_without_wrapping_to_a_valid_old_revision() {
+        let mut revisions = vec![u64::MAX];
+        bump_route_revisions([0usize], &mut revisions);
+        assert_eq!(revisions, vec![u64::MAX]);
+    }
+
+    #[test]
+    fn out_of_range_routes_do_not_panic_or_mutate_other_revisions() {
+        let mut revisions = vec![4u64, 8];
+        bump_route_revisions([usize::MAX, 1], &mut revisions);
+        assert_eq!(revisions, vec![4, 9]);
+    }
+}
+
 fn try_queue_ws_account_key(
     key: Pubkey,
     ws_account_keys: &mut Vec<Pubkey>,
@@ -1866,8 +1892,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         deferred_route_queue_depth_accumulator = deferred_route_queue_depth_accumulator
             .saturating_add(dirty_routes.len());
-        let dirty_len = dirty.len();
-        for (position, route_index) in dirty.into_iter().enumerate() {
+        for (position, route_index) in dirty.iter().copied().enumerate() {
             let Some(candidate) = candidates.get(route_index).cloned() else {
                 continue;
             };
