@@ -551,7 +551,7 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
 
 #[test]
 fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
-    let mut dirty_routes: HashSet<usize> = (0..10).collect();
+    let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
     let mut cursor = 0usize;
     let batch = take_dirty_budget(&mut dirty_routes, 3, &mut cursor);
     assert_eq!(batch.len(), 3);
@@ -561,12 +561,23 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
     evaluated.sort_unstable();
     assert_eq!(evaluated, (0..10).collect::<Vec<usize>>());
 
-    let mut small: HashSet<usize> = [1usize, 2].into_iter().collect();
+    let mut small: BTreeSet<usize> = [1usize, 2].into_iter().collect();
     let mut cursor = 0usize;
     let mut batch = take_dirty_budget(&mut small, 8, &mut cursor);
     batch.sort_unstable();
     assert_eq!(batch, vec![1, 2]);
     assert!(small.is_empty());
+}
+
+#[test]
+fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
+    let mut cursor = 7usize;
+
+    assert_eq!(take_dirty_budget(&mut dirty_routes, 3, &mut cursor), vec![7, 8, 9]);
+    assert_eq!(take_dirty_budget(&mut dirty_routes, 3, &mut cursor), vec![0, 1, 2]);
+    assert_eq!(take_dirty_budget(&mut dirty_routes, 8, &mut cursor), vec![3, 4, 5, 6]);
+    assert!(dirty_routes.is_empty());
 }
 
 #[test]
