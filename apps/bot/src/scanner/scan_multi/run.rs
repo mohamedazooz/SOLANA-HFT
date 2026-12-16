@@ -98,6 +98,7 @@ fn evaluate_candidate_batch(
     dex_router: &MultiDexRouter,
     flash_source: &KaminoKlendAdapter,
     worker_count: usize,
+    max_price_impact_limit_bps: u16,
 ) -> Vec<(usize, Value, u64)> {
     let jobs = dirty_route_indices
         .iter()
@@ -129,8 +130,14 @@ fn evaluate_candidate_batch(
                     continue;
                 };
                 let evaluation_started = Instant::now();
-                let evaluation = evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
-                    .unwrap_or_else(|err| {
+                let evaluation = evaluate_candidate(
+                    rpc_urls,
+                    candidate,
+                    dex_router,
+                    flash_source,
+                    max_price_impact_limit_bps,
+                )
+                .unwrap_or_else(|err| {
                         serde_json::json!({
                             "status": "quote_rejected",
                             "loan_mint": candidate.loan_mint,
@@ -312,6 +319,8 @@ fn strategy_reserves_for_base_currency(
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
+    let max_price_impact_limit_bps =
+        arb_config::Config::load_or_default(None)?.risk.max_price_impact_bps;
     let scanner_started_at = Instant::now();
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
     if cluster != "mainnet-beta" && cluster != "devnet" {
@@ -1602,6 +1611,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &dex_router,
             &flash_source,
             parallel_reeval_workers,
+            max_price_impact_limit_bps,
         );
         for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
