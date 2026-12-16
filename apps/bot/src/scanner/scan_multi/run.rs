@@ -287,9 +287,25 @@ where
     }
 }
 
+fn quote_result_is_current(
+    route_revisions: &[u64],
+    route_index: usize,
+    result_revision: u64,
+) -> bool {
+    route_revisions.get(route_index).copied() == Some(result_revision)
+}
+
 #[cfg(test)]
 mod quote_revision_tests {
-    use super::bump_route_revisions;
+    use super::{bump_route_revisions, quote_result_is_current};
+
+    #[test]
+    fn quote_results_are_accepted_only_for_the_current_route_revision() {
+        let revisions = [4u64, 9, 12];
+        assert!(quote_result_is_current(&revisions, 1, 9));
+        assert!(!quote_result_is_current(&revisions, 1, 8));
+        assert!(!quote_result_is_current(&revisions, 3, 0));
+    }
 
     #[test]
     fn updates_invalidate_only_the_affected_route_revisions() {
@@ -1559,6 +1575,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(routes) = account_routes.get(&update.pubkey) {
                         ws_dependency_account_notifications += 1;
                         ws_route_trigger_events += routes.len();
+                        bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             routes.iter().copied(),
                             &mut dirty_routes,
@@ -1753,8 +1770,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut evaluated_batch = Vec::new();
         while let Ok(result) = quote_workers.try_result() {
             in_flight_routes.remove(&result.route_index);
-            let current_revision = route_revisions.get(result.route_index).copied();
-            if current_revision == Some(result.revision) {
+            if quote_result_is_current(
+                &route_revisions,
+                result.route_index,
+                result.revision,
+            ) {
                 evaluated_batch.push((
                     result.route_index,
                     result.evaluation,
