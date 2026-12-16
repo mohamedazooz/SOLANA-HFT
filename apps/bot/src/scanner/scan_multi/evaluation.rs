@@ -109,7 +109,7 @@ pub(super) fn evaluate_candidate(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
-    max_price_impact_limit_bps: u16,
+    max_price_impact_limit_bps: u32,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
@@ -264,7 +264,7 @@ fn evaluate_candidate_inner(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
-    max_price_impact_limit_bps: u16,
+    max_price_impact_limit_bps: u32,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
