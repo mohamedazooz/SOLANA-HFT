@@ -223,7 +223,8 @@ fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
             coalesced += merged;
         }
 
-        let batch: Vec<usize> = dirty_routes.drain().collect();
+        let batch: Vec<usize> = dirty_routes.iter().copied().collect();
+        dirty_routes.clear();
         reevaluations += batch.len();
         for route in batch {
             assert!(dirty_since.remove(&route).is_some());
@@ -464,7 +465,7 @@ fn routable_pool_selection_prioritizes_multi_pool_pairs_across_all_tokens() {
 #[test]
 fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
     let now = Instant::now();
-    let mut dirty_routes = HashSet::new();
+    let mut dirty_routes = BTreeSet::new();
     let mut dirty_since = HashMap::new();
     let route_count = 1_000usize;
     let event_count = 100_000usize;
