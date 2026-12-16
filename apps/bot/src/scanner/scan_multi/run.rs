@@ -1172,6 +1172,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
+    let mut route_revisions = vec![0u64; candidates.len()];
+    let mut in_flight_routes = HashSet::<usize>::new();
+    let mut stale_quote_results = 0usize;
+    let mut quote_jobs_submitted = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
@@ -1413,6 +1417,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &evaluation,
                 );
                 candidates.push(candidate);
+                route_revisions.push(0);
                 exact_evaluations.push(evaluation);
                 schedulable_route_count = candidates.len();
                 let (marked, _) = mark_routes_dirty(
@@ -1443,7 +1448,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut events = Vec::with_capacity(512);
         for (shard_index, feed) in feeds.iter_mut().enumerate() {
             let timeout = if shard_index == 0 {
-                Duration::from_millis(50)
+                // Poll worker completions frequently while quotes are running;
+                // otherwise retain the lower-CPU idle wait.
+                Duration::from_millis(if in_flight_routes.is_empty() { 50 } else { 3 })
             } else {
                 Duration::ZERO
             };
@@ -1574,6 +1581,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(routes) = account_routes.get(&update.pubkey) {
                             ws_dependency_account_notifications += 1;
                             ws_route_trigger_events += routes.len();
+                            // Every account mutation invalidates any quote
+                            // already running against an older route revision.
+                            bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                             let (marked, coalesced) = mark_routes_dirty(
                                 routes.iter().copied(),
                                 &mut dirty_routes,
@@ -1607,6 +1617,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
                         let quoteable_route_count = exact_evaluations.len();
+                        bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             0..quoteable_route_count,
                             &mut dirty_routes,
@@ -1632,6 +1643,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         if all_feeds_healthy && !feed_healthy {
             let quoteable_route_count = exact_evaluations.len();
+            bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
             let (marked, coalesced) = mark_routes_dirty(
                 0..quoteable_route_count,
                 &mut dirty_routes,
@@ -1699,53 +1711,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             );
             last_health_log = Instant::now();
         }
-        if dirty_routes.is_empty() {
-            // Avoid a busy loop while waiting for a new WS update or inventory
-            // rescan. The pause does not affect the latency of queued quotes.
+        if dirty_routes.is_empty() && in_flight_routes.is_empty() {
+            // No queued or running work; avoid a busy loop while waiting for WS.
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        // Every route evaluation and every WebSocket-triggered refresh uses
-        // the same fair queue and the same evaluate_candidate quote pipeline.
-        // HTTP snapshot quoting remains available while WebSocket is degraded;
-        // only dependency subscription expansion is gated by feed health.
-        let dirty = take_dirty_budget(
-            &mut dirty_routes,
-            max_reevals_per_tick,
-            &mut next_dirty_route_cursor,
-        );
-        if dirty.is_empty() {
-            // Avoid spinning when the unified route queue is empty.
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        deferred_route_queue_depth_accumulator =
-            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
-        for &route_index in &dirty {
-            let was_awaiting_exact_quote = exact_evaluations
-                .get(route_index)
-                .and_then(|evaluation| evaluation.get("status"))
-                .and_then(Value::as_str)
-                == Some("awaiting_exact_quote");
-            if was_awaiting_exact_quote {
-                queued_exact_quotes += 1;
+        // Drain completed quotes without waiting. An account update increments
+        // its route revision; results computed against an earlier revision are
+        // discarded and the route remains queued for a fresh quote.
+        let mut evaluated_batch = Vec::new();
+        while let Ok(result) = quote_workers.try_result() {
+            in_flight_routes.remove(&result.route_index);
+            let current_revision = route_revisions.get(result.route_index).copied();
+            if current_revision == Some(result.revision) {
+                evaluated_batch.push((
+                    result.route_index,
+                    result.evaluation,
+                    result.duration_us,
+                ));
             } else {
-                websocket_triggered_route_refreshes += 1;
+                stale_quote_results = stale_quote_results.saturating_add(1);
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(result.route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                if marked > 0 {
+                    ws_routes_marked_dirty = ws_routes_marked_dirty.saturating_add(marked);
+                }
             }
         }
-
-        // Exact RPC quoting is the only parallel section. Results are sorted
-        // back into queue order before any route-monitor or WS state mutates.
-        let evaluated_batch = evaluate_candidate_batch(
-            &dirty,
-            &candidates,
-            &rpc_urls,
-            &dex_router,
-            &flash_source,
-            parallel_reeval_workers,
-            max_price_impact_limit_bps,
-        );
         for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
@@ -1853,6 +1850,54 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
             exact_route_reevaluations += 1;
+        }
+
+        // Submit only work that is not already queued or executing. Submission
+        // is non-blocking; full queues put the route back into the fair dirty set.
+        let dirty = take_dirty_budget_excluding(
+            &mut dirty_routes,
+            &in_flight_routes,
+            max_reevals_per_tick,
+            &mut next_dirty_route_cursor,
+        );
+        deferred_route_queue_depth_accumulator = deferred_route_queue_depth_accumulator
+            .saturating_add(dirty_routes.len());
+        for route_index in dirty {
+            let Some(candidate) = candidates.get(route_index).cloned() else {
+                continue;
+            };
+            let revision = route_revisions.get(route_index).copied().unwrap_or(0);
+            let was_awaiting_exact_quote = exact_evaluations
+                .get(route_index)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote");
+
+            let task = QuoteTask {
+                route_index,
+                revision,
+                candidate,
+            };
+            match quote_workers.try_submit(task) {
+                Ok(()) => {
+                    in_flight_routes.insert(route_index);
+                    quote_jobs_submitted = quote_jobs_submitted.saturating_add(1);
+                    if was_awaiting_exact_quote {
+                        queued_exact_quotes = queued_exact_quotes.saturating_add(1);
+                    } else {
+                        websocket_triggered_route_refreshes =
+                            websocket_triggered_route_refreshes.saturating_add(1);
+                    }
+                }
+                Err(crossbeam_channel::TrySendError::Full(task)) => {
+                    dirty_routes.insert(task.route_index);
+                    break;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
+                    dirty_routes.insert(task.route_index);
+                    return Err("quote worker pool disconnected unexpectedly".into());
+                }
+            }
         }
     }
 
