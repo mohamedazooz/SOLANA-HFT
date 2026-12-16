@@ -147,13 +147,20 @@ where
     T: DeserializeOwned,
 {
     fn drop(&mut self) {
-        self.send_unsubscribe()
-            .unwrap_or_else(|_| warn!("unable to unsubscribe from websocket"));
-        self.socket
-            .write()
-            .unwrap()
-            .close(None)
-            .unwrap_or_else(|_| warn!("unable to close websocket"));
+        if let Err(error) = self.send_unsubscribe() {
+            warn!("unable to unsubscribe from websocket: {error}");
+        }
+
+        let close_result = match self.socket.write() {
+            Ok(mut socket) => socket.close(None),
+            Err(poisoned) => {
+                warn!("websocket lock poisoned during drop; recovering lock to close socket");
+                poisoned.into_inner().close(None)
+            }
+        };
+        if let Err(error) = close_result {
+            warn!("unable to close websocket: {error}");
+        }
     }
 }
 
@@ -165,8 +172,11 @@ where
         writable_socket: &Arc<RwLock<WebSocket<MaybeTlsStream<TcpStream>>>>,
         body: String,
     ) -> Result<u64, PubsubClientError> {
-        writable_socket.write().unwrap().send(Message::Text(body))?;
-        let message = writable_socket.write().unwrap().read()?;
+        let mut socket = writable_socket.write().map_err(|error| {
+            PubsubClientError::RequestError(format!("websocket lock poisoned: {error}"))
+        })?;
+        socket.send(Message::Text(body))?;
+        let message = socket.read()?;
         Self::extract_subscription_id(message)
     }
 
@@ -196,22 +206,28 @@ where
     /// the async client in [`crate::nonblocking::pubsub_client`].
     pub fn send_unsubscribe(&self) -> Result<(), PubsubClientError> {
         let method = format!("{}Unsubscribe", self.operation);
-        self.socket
-            .write()
-            .unwrap()
+        let mut socket = self.socket.write().map_err(|error| {
+            PubsubClientError::RequestError(format!("websocket lock poisoned: {error}"))
+        })?;
+        socket
             .send(Message::Text(
                 json!({
                 "jsonrpc":"2.0","id":1,"method":method,"params":[self.subscription_id]
                 })
                 .to_string(),
             ))
-            .map_err(|err| err.into())
+            .map_err(Into::into)
     }
 
     fn read_message(
         writable_socket: &Arc<RwLock<WebSocket<MaybeTlsStream<TcpStream>>>>,
     ) -> Result<Option<T>, PubsubClientError> {
-        let message = writable_socket.write().unwrap().read()?;
+        let message = writable_socket
+            .write()
+            .map_err(|error| {
+                PubsubClientError::RequestError(format!("websocket lock poisoned: {error}"))
+            })?
+            .read()?;
         if message.is_ping() {
             return Ok(None);
         }
@@ -243,9 +259,13 @@ where
         if self.t_cleanup.is_some() {
             info!("websocket thread - shutting down");
             self.exit.store(true, Ordering::Relaxed);
-            let x = self.t_cleanup.take().unwrap().join();
+            let Some(cleanup) = self.t_cleanup.take() else {
+                warn!("websocket thread - cleanup handle disappeared during shutdown");
+                return Ok(());
+            };
+            let result = cleanup.join();
             info!("websocket thread - shut down.");
-            x
+            result
         } else {
             warn!("websocket thread - already shut down.");
             Ok(())

@@ -1,4 +1,6 @@
 use super::*;
+use arb_errors::RiskRejection;
+use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
 /// the best candidate found inside the finite search budget; it is not a proof
@@ -449,8 +451,27 @@ fn evaluate_candidate_inner(
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
+    let risk_config = arb_config::Config::load_or_default(None)?;
+    let max_price_impact_limit_bps = risk_config.risk.max_price_impact_bps;
+    let price_impact_observations = bounded
+        .plan
+        .legs
+        .iter()
+        .map(|leg| leg.price_impact_bps)
+        .collect::<Vec<_>>();
+    let price_impact_guard = check_price_impact_bps(
+        &price_impact_observations,
+        bounded.plan.route.hops.len(),
+        max_price_impact_limit_bps,
+    );
+    let price_impact_guard_status = match &price_impact_guard {
+        Ok(_) => "within_limit",
+        Err(RiskRejection::PriceImpactLimit { .. }) => "rejected_limit",
+        Err(RiskRejection::PriceImpactUnavailable { .. }) => "unknown",
+        Err(_) => "rejected",
+    };
     let best_profitable_loan_amount = bounded.selected_profitable_loan_amount();
-    let selected_candidate_loan_amount = if costs_complete {
+    let selected_candidate_loan_amount = if costs_complete && price_impact_guard.is_ok() {
         best_profitable_loan_amount
     } else {
         None
@@ -587,7 +608,12 @@ fn evaluate_candidate_inner(
     );
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
     if plan.net_profit_raw > 0 && costs_complete {
-        status = "positive_candidate_bounded_exact_search_not_global_proof";
+        status = match &price_impact_guard {
+            Err(RiskRejection::PriceImpactLimit { .. }) => "price_impact_rejected",
+            Err(RiskRejection::PriceImpactUnavailable { .. }) => "price_impact_unknown",
+            Err(_) => "price_impact_rejected",
+            Ok(_) => "positive_candidate_bounded_exact_search_not_global_proof",
+        };
     }
     let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
@@ -636,24 +662,29 @@ fn evaluate_candidate_inner(
                                 }
                             }
                         }
-                    } else if let Err(error) =
-                        ensure_simulation_prerequisites(urls, &payer, &plan, &view)
-                    {
-                        status = "positive_candidate_simulation_failed";
-                        serde_json::json!({"status": "failed", "reason": error.to_string()})
                     } else {
-                        match simulate_flash_plan(urls, &payer, flash, dex, &view, &plan, costs) {
-                            Ok(result) => {
-                                if result["status"].as_str() == Some("passed") {
-                                    status = "positive_candidate_simulation_passed";
-                                } else {
-                                    status = "positive_candidate_simulation_failed";
+                        match ensure_simulation_prerequisites(urls, &payer, &plan, &view) {
+                            Ok(accounts) => {
+                                match simulate_flash_plan(
+                                    urls, flash, dex, &view, &plan, costs, &accounts,
+                                ) {
+                                    Ok(result) => {
+                                        if result["status"].as_str() == Some("passed") {
+                                            status = "positive_candidate_simulation_passed";
+                                        } else {
+                                            status = "positive_candidate_simulation_failed";
+                                        }
+                                        result
+                                    }
+                                    Err(error) => {
+                                        status = "positive_candidate_simulation_failed";
+                                        serde_json::json!({"status":"failed","reason":error.to_string()})
+                                    }
                                 }
-                                result
                             }
                             Err(error) => {
                                 status = "positive_candidate_simulation_failed";
-                                serde_json::json!({"status":"failed","reason":error.to_string()})
+                                serde_json::json!({"status": "failed", "reason": error.to_string()})
                             }
                         }
                     }
@@ -672,7 +703,14 @@ fn evaluate_candidate_inner(
         } else if !cost_quote.costs_complete {
             "external_cost_inputs_are_incomplete"
         } else {
-            "no_positive_candidate_in_bounded_exact_quote_search"
+            match &price_impact_guard {
+                Err(RiskRejection::PriceImpactLimit { .. }) => "maximum_price_impact_exceeded",
+                Err(RiskRejection::PriceImpactUnavailable { .. }) => {
+                    "price_impact_unknown_for_one_or_more_hops"
+                }
+                Err(_) => "price_impact_guard_rejected",
+                Ok(_) => "no_positive_candidate_in_bounded_exact_quote_search",
+            }
         };
         serde_json::json!({"status":"skipped","reason":reason})
     };
@@ -717,6 +755,13 @@ fn evaluate_candidate_inner(
 
     put!("status", status);
     put!("simulation", simulation);
+    put!("max_price_impact_bps", bounded.plan.max_price_impact_bps);
+    put!("max_price_impact_limit_bps", max_price_impact_limit_bps);
+    put!("price_impact_guard_status", price_impact_guard_status);
+    put!(
+        "price_impact_guard_error",
+        price_impact_guard.as_ref().err().map(ToString::to_string)
+    );
     put!("loan_mint", candidate.loan_mint);
     put!(
         "profit_currency",

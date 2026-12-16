@@ -10,10 +10,11 @@ use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
 use crate::loop_eval::{breakdown_from_plan, landing_ev_score_parts, PreparedLoop};
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
+use crate::tip_floor::{clamp_tip_to_floor, TipFloorSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
 use arb_errors::{ArbError, ArbResult, SimulationError};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource};
+use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, ProtocolQuote};
 use arb_state::AccountStore;
 use arb_strategy::costs::{
     validate_oracle_quote, OracleQuote, PriceOracle, StaticConfigOracle, WSOL_MINT,
@@ -46,9 +47,37 @@ const MAX_DISCOVERY_ROUNDS: usize = 8;
 /// Exact-quote budget for ranking every ready multi-hop route before selecting
 /// one for the full execution sizing pass.
 const MULTI_HOP_PRESELECT_CANDIDATES: usize = 12;
+/// Anti-spam priority-fee ceiling (lamports) when Jito bundle dispatch +
+/// tipping is active, because bundle inclusion is decided by the Jito tip.
+const BUNDLE_PRIORITY_FEE_ANTI_SPAM_LAMPORTS: u64 = 1_000;
 /// Dynamic-tip convergence is deterministic and normally settles in 1-2
 /// passes; bound pathological integer-rounding oscillations.
 const MAX_DYNAMIC_TIP_SIZING_PASSES: usize = 4;
+
+/// Derive a legal loan-size domain from the live reserve liquidity and the
+/// operator's risk notional. Unknown reserve capacity is never treated as an
+/// unbounded or zero-fee loan.
+pub(crate) fn reserve_capped_sizing_bounds(
+    min_loan_amount: u64,
+    max_notional_raw: u64,
+    reserve_available: Option<u64>,
+) -> ArbResult<SizingBounds> {
+    let reserve_available = reserve_available.ok_or_else(|| {
+        ArbError::Optimizer(
+            "flash reserve available liquidity is unknown; refusing loan sizing".into(),
+        )
+    })?;
+    let max_loan_amount = max_notional_raw.min(reserve_available);
+    if min_loan_amount == 0 || min_loan_amount > max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "no legal loan-size range: minimum {min_loan_amount}, risk cap {max_notional_raw}, reserve available {reserve_available}"
+        )));
+    }
+    Ok(SizingBounds {
+        min_loan_amount,
+        max_loan_amount,
+    })
+}
 
 /// Route selection must explore more than the minimum loan size, but stay
 /// cheaper than the full execution sizing pass across all ready routes.
@@ -59,6 +88,28 @@ const MAX_DYNAMIC_TIP_SIZING_PASSES: usize = 4;
 /// config validation rejects zero on normal startup.
 fn bounded_discovery_rounds(configured: usize) -> usize {
     configured.clamp(1, MAX_DISCOVERY_ROUNDS)
+}
+
+#[cfg(test)]
+mod reserve_sizing_bounds_tests {
+    use super::reserve_capped_sizing_bounds;
+
+    #[test]
+    fn loan_size_is_capped_by_the_smaller_of_risk_and_live_reserve() {
+        let by_reserve = reserve_capped_sizing_bounds(100, 1_000, Some(600)).expect("bounds");
+        assert_eq!(by_reserve.min_loan_amount, 100);
+        assert_eq!(by_reserve.max_loan_amount, 600);
+
+        let by_risk = reserve_capped_sizing_bounds(100, 500, Some(900)).expect("bounds");
+        assert_eq!(by_risk.max_loan_amount, 500);
+    }
+
+    #[test]
+    fn unknown_or_insufficient_reserve_liquidity_fails_closed() {
+        assert!(reserve_capped_sizing_bounds(100, 1_000, None).is_err());
+        assert!(reserve_capped_sizing_bounds(100, 1_000, Some(99)).is_err());
+        assert!(reserve_capped_sizing_bounds(100, 1_000, Some(0)).is_err());
+    }
 }
 
 /// Fully wired engine over one flash-loan source and one DEX adapter.
@@ -75,6 +126,8 @@ pub struct Engine {
     /// Optional live priority-fee source. When absent, the configured
     /// per-CU price is converted to a v1 total and capped.
     pub priority_fee_source: Option<Arc<dyn PriorityFeeSource>>,
+    /// Optional cached Jito market tip-floor source (lamports).
+    pub tip_floor_source: Option<Arc<dyn TipFloorSource>>,
     /// Optional mutable risk ledger (daily loss + trade rate). When absent,
     /// only the stateless risk gate runs.
     pub risk_ledger: Option<Arc<RiskLedger>>,
@@ -97,12 +150,56 @@ pub struct Engine {
     pub funnel: DiscoveryFunnel,
 }
 
+/// Exact token flow and fee components for one quoted DEX hop.
+#[derive(Debug, Clone)]
+pub struct HopQuoteReport {
+    pub pool: solana_pubkey::Pubkey,
+    pub input_mint: solana_pubkey::Pubkey,
+    pub output_mint: solana_pubkey::Pubkey,
+    pub amount_in_raw: u64,
+    pub amount_out_raw: u64,
+    pub fee_raw: u64,
+    pub fee_mint: solana_pubkey::Pubkey,
+    pub protocol_fee_raw: u64,
+    pub creator_fee_raw: u64,
+    pub creator_fee_mint: solana_pubkey::Pubkey,
+    pub creator_fee_on_output: bool,
+    pub input_transfer_fee_raw: u64,
+    pub output_transfer_fee_raw: u64,
+}
+
+fn hop_quote_report(
+    pool: solana_pubkey::Pubkey,
+    input_mint: solana_pubkey::Pubkey,
+    output_mint: solana_pubkey::Pubkey,
+    quote: &ProtocolQuote,
+) -> HopQuoteReport {
+    HopQuoteReport {
+        pool,
+        input_mint,
+        output_mint,
+        amount_in_raw: quote.consumed_input,
+        amount_out_raw: quote.amount_out,
+        fee_raw: quote.fee,
+        fee_mint: quote.fee_mint,
+        protocol_fee_raw: quote.protocol_fee,
+        creator_fee_raw: quote.creator_fee,
+        creator_fee_mint: quote.creator_fee_mint,
+        creator_fee_on_output: quote.creator_fee_on_output,
+        input_transfer_fee_raw: quote.input_transfer_fee,
+        output_transfer_fee_raw: quote.output_transfer_fee,
+    }
+}
+
 /// One engine cycle result, with everything needed for observability.
 #[derive(Debug, Clone)]
 pub struct CycleReport {
     pub loop_def: ArbLoop,
     pub outcome: ExecutionOutcome,
     pub loan_amount: u64,
+    pub flash_fee_raw: u64,
+    pub total_repayment_raw: u64,
+    pub hop_quotes: Vec<HopQuoteReport>,
     pub net_profit_raw: i128,
     pub gross_profit_raw: i128,
     pub cost_lamports: u64,
@@ -165,6 +262,7 @@ impl Engine {
             executor,
             tip_accounts,
             priority_fee_source: None,
+            tip_floor_source: None,
             risk_ledger: None,
             landing_tracker: None,
             slot_cadence: arb_strategy::slot_cadence::SlotCadenceEstimator::default(),
@@ -225,6 +323,18 @@ impl Engine {
     pub fn with_priority_fee_source(mut self, source: Arc<dyn PriorityFeeSource>) -> Self {
         self.priority_fee_source = Some(source);
         self
+    }
+
+    /// Enables live Jito market tip-floor clamping for bundle tips.
+    pub fn with_tip_floor_source(mut self, source: Arc<dyn TipFloorSource>) -> Self {
+        self.tip_floor_source = Some(source);
+        self
+    }
+
+    pub(crate) fn resolve_tip_floor_lamports(&self) -> Option<u64> {
+        self.tip_floor_source
+            .as_ref()
+            .and_then(|source| source.tip_floor_lamports().ok().flatten())
     }
 
     /// Enables the mutable daily-loss and trade-rate ledger.
@@ -417,18 +527,26 @@ impl Engine {
             .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
             .min(self.risk.max_priority_fee_lamports);
 
-        if samples.is_empty() {
-            return Ok(configured_total);
+        let fee = if samples.is_empty() {
+            configured_total
+        } else {
+            // A non-empty sample set is authoritative even when its selected
+            // percentile is zero. Only an empty sample set uses the configured cap.
+            estimate_priority_fee(
+                samples,
+                self.strategy.priority_fee_percentile_bps,
+                compute_unit_limit,
+                configured_total,
+            )?
+        };
+        let bundle_tip_active = self.executor.bundle_dispatcher.is_some()
+            && self.strategy.jito_tip_profit_bps.unwrap_or(0) > 0
+            && self.risk.max_tip_lamports >= MIN_BUNDLE_TIP_LAMPORTS;
+        if bundle_tip_active {
+            Ok(fee.min(BUNDLE_PRIORITY_FEE_ANTI_SPAM_LAMPORTS))
+        } else {
+            Ok(fee)
         }
-
-        // A non-empty sample set is authoritative even when its selected
-        // percentile is zero. Only an empty sample set uses the configured cap.
-        estimate_priority_fee(
-            samples,
-            self.strategy.priority_fee_percentile_bps,
-            compute_unit_limit,
-            configured_total,
-        )
     }
 
     /// Compatibility path for consumers that have no measured CU value.
@@ -671,6 +789,22 @@ impl Engine {
                 loop_def: loop_def.clone(),
                 outcome,
                 loan_amount: plan.loan_amount,
+                flash_fee_raw: plan.flash_terms.origination_fee,
+                total_repayment_raw: plan.total_repayment,
+                hop_quotes: vec![
+                    hop_quote_report(
+                        loop_def.pool_a,
+                        plan.leg_a_direction.input_mint,
+                        plan.leg_a_direction.output_mint,
+                        &plan.leg_a,
+                    ),
+                    hop_quote_report(
+                        loop_def.pool_b,
+                        plan.leg_b_direction.input_mint,
+                        plan.leg_b_direction.output_mint,
+                        &plan.leg_b,
+                    ),
+                ],
                 net_profit_raw: plan.net_profit_raw,
                 gross_profit_raw: plan.gross_profit_raw,
                 cost_lamports: plan.cost_lamports,
@@ -688,6 +822,24 @@ impl Engine {
                 hop_count: 2,
             }),
         })
+    }
+
+    pub(crate) fn resolve_sizing_bounds(
+        &self,
+        reserve: &solana_pubkey::Pubkey,
+        view: &SnapshotView,
+        min_loan_amount: u64,
+    ) -> ArbResult<SizingBounds> {
+        let available = match self.flash.flash_loan_max_amount(reserve, view) {
+            Some(amount) => Some(amount),
+            None => {
+                // Surface the underlying decode, slot-skew, or reserve-disabled
+                // error instead of collapsing it to "available liquidity is unknown".
+                self.flash.flash_loan_terms(reserve, view, 1)?;
+                None
+            }
+        };
+        reserve_capped_sizing_bounds(min_loan_amount, self.risk.max_notional_raw, available)
     }
 
     /// Resolve and validate the freshness-bounded oracle quote (A2) for one
@@ -912,11 +1064,8 @@ impl Engine {
                 priority_fee_preselection_bound_lamports,
                 std::sync::atomic::Ordering::Relaxed,
             );
-        let bounds = SizingBounds {
-            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
-            max_loan_amount: self.risk.max_notional_raw,
-        };
-        if bounds.min_loan_amount > bounds.max_loan_amount {
+        let min_loan_amount = self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT);
+        if min_loan_amount > self.risk.max_notional_raw {
             self.funnel.multi_hop_sizing_reject.fetch_add(
                 u64::try_from(routes.len()).unwrap_or(u64::MAX),
                 std::sync::atomic::Ordering::Relaxed,
@@ -944,6 +1093,16 @@ impl Engine {
                     continue;
                 }
             };
+            let bounds =
+                match self.resolve_sizing_bounds(&route.flash_reserve, &view, min_loan_amount) {
+                    Ok(bounds) => bounds,
+                    Err(_) => {
+                        self.funnel
+                            .multi_hop_sizing_reject
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                };
 
             // Use the same freshness-validated reserve oracle and priority-fee
             // source as the execution path; missing valuation fails closed.
@@ -1175,27 +1334,22 @@ impl Engine {
         };
 
         let sizing_started = std::time::Instant::now();
-        let bounds = SizingBounds {
-            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
-            max_loan_amount: self.risk.max_notional_raw,
-        };
+        let bounds = self.resolve_sizing_bounds(
+            &route.flash_reserve,
+            &view,
+            self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+        )?;
         let tip_cap = self.risk.max_tip_lamports;
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
+        let tip_floor = self.resolve_tip_floor_lamports();
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
-            let mut tip = dynamic_tip_lamports(
+            let tip = dynamic_tip_lamports(
                 gross_profit_raw,
                 self.strategy.jito_tip_profit_bps.unwrap_or(0),
                 raw_per_lamport,
                 tip_cap,
             )?;
-            if tip > 0 {
-                if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-                    tip = 0;
-                } else {
-                    tip = tip.max(MIN_BUNDLE_TIP_LAMPORTS);
-                }
-            }
-            Ok(tip)
+            Ok(clamp_tip_to_floor(tip, tip_floor, tip_cap))
         };
         let convergence = converge_multi_hop_tip_with_sizing_scored(
             route,
@@ -1427,6 +1581,22 @@ impl Engine {
             loop_def: shim.loop_def,
             outcome,
             loan_amount: plan.loan_amount,
+            flash_fee_raw: plan.flash_terms.origination_fee,
+            total_repayment_raw: plan.total_repayment,
+            hop_quotes: plan
+                .route
+                .hops
+                .iter()
+                .zip(&plan.legs)
+                .map(|(hop, quote)| {
+                    hop_quote_report(
+                        hop.pool,
+                        hop.direction.input_mint,
+                        hop.direction.output_mint,
+                        quote,
+                    )
+                })
+                .collect(),
             net_profit_raw: plan.net_profit_raw,
             gross_profit_raw: plan.gross_profit_raw,
             cost_lamports: plan.cost_lamports,
@@ -1810,6 +1980,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
 
         Harness {

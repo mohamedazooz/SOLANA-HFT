@@ -32,6 +32,8 @@ This deliberately avoids treating Meteora's devnet Data API response as authorit
 
 The public Devnet RPC may throttle or disable program-account scans. Configure a dedicated Devnet RPC in `DEVNET_RPC_HTTP_URL` and failover endpoints in `DEVNET_RPC_HTTP_FALLBACK_URLS` when needed. The program IDs are defined as constants in the scanner and should be checked against the official protocol repositories before changing them.
 
+For a bounded diagnostic run when the configured Devnet provider does not answer `getProgramAccounts`, an explicit `SCAN_INVENTORY_FILE` may seed candidate discovery from a previously captured on-chain inventory. The scanner accepts it only when its manifest says `complete=true`, its source is `devnet-onchain-program-account-discovery`, and its `generated_at_unix_seconds` age is within `SCAN_DEVNET_INVENTORY_MAX_AGE_SECS` (default 21,600 seconds; hard cap 86,400). In this mode `inventory_coverage.complete=false` is reported because a fresh full program-account scan was not performed. Each exact quote still fetches and validates the current pool, vault, mint, bin/tick and reserve dependencies against a live same-slot RPC snapshot. A cached inventory is never re-exported with a refreshed timestamp. This is a diagnostic fallback, not a replacement for current full discovery.
+
 ## Dynamic-fee Raydium CLMM
 
 The adapter decodes the 80-byte pool-local DynamicFeeInfo:
@@ -83,7 +85,7 @@ Reference: https://solana.com/docs/rpc/http/getmultipleaccounts
 - Newly selected DLMM bins and CLMM tick arrays are subscribed as they are discovered. WebSocket notification telemetry classifies actual account payloads by owner and layout into pool state, SPL/Token-2022 vault, Meteora BinArray, Raydium CLMM TickArray, and other dependency counts. Both total notifications and unique accounts with updates are reported; a subscription ACK alone is never counted as an account update.
 - Reconnect triggers a reconciliation of all tracked routes because PubSub does not replay missed account history.
 - Inventory is refreshed every `SCAN_RESCAN_SECONDS` (default 300) and newly discovered routes are registered incrementally.
-- Initial route evaluations, route re-evaluations, inventory refreshes, and heartbeats are emitted as structured JSON lines on stdout; systemd captures them in journald.
+- Unified route-queue evaluations, WebSocket-triggered refreshes, inventory refreshes, and heartbeats are emitted as structured JSON lines on stdout; systemd captures them in journald.
 - SCAN_DEVNET_SMOKE_ONLY=1 exercises a coherent RPC Clock snapshot and requires distinct Clock-account notification slots from WebSocket. This separates RPC/WS connectivity validation from test-pool availability; it does not prove that a real Pool/Vault/BinArray/TickArray emitted an update.
 
 References:
@@ -92,7 +94,9 @@ References:
 
 ## Exact sizing and candidate coverage
 
-All discovered pools are grouped by unordered mint pair. Every supported cross-DEX pair and both directions are considered; the old 16-pools-per-pair and 512-route truncations have been removed. Exact-quote selection is round-robin across directional DEX-pair buckets; within each bucket, routes with a stronger weaker-leg liquidity proxy are considered first. This improves DEX coverage and avoids lexicographic-prefix bias, but it is **not** marginal-price-spread ranking and does not imply profitability. Set SCAN_MAX_EXACT_ROUTES to a positive integer only when deliberately applying an operator workload budget; zero/unset means all.
+All discovered pools are grouped by unordered mint pair. Every supported cross-DEX pair and both directions are considered; the old 16-pools-per-pair and 512-route truncations have been removed. The candidate universe is ordered round-robin across directional DEX-pair buckets, then routes with a stronger weaker-leg liquidity proxy are considered first. Every scheduled candidate enters one fair dirty-route queue; first quotes and later refreshes use the same `evaluate_candidate` path. There is no separate startup batch, offline-only selector, or total exact-quote quota. `SCAN_PARALLEL_REEVAL_WORKERS` defaults to 2 and is clamped to 1..=4. `SCAN_MAX_REEVALS_PER_TICK` is the requested queue budget, but the effective batch is capped at the worker count; the scanner drains WebSocket events between bounded quote waves. Exact quote workers return results in deterministic queue order, and all route-monitor, subscription, and report state is updated serially by the scanner loop. `SCAN_MAX_ROUTE_CANDIDATES` is the explicit combinatorial candidate-universe cap. This ordering improves DEX coverage but is **not** marginal-price-spread ranking and does not imply profitability.
+
+Each quoted hop must report price impact and remain within `MAX_PRICE_IMPACT_BPS` (default 1,000 bps / 10%). A hop above the cap is classified as `price_impact_rejected`; if any hop has no price-impact measurement, the route is classified as `price_impact_unknown` and is not simulated as a positive candidate. The same cap and unknown-data rejection are enforced again by the two-leg and multi-hop execution RiskGate, so scanner filtering is not the only protection.
 
 MIN_LOAN_AMOUNT is applied to both exact Bellman sizing and the CU probe. It is read from the environment (overriding the strategy.min_loan_amount value in CONFIG_PATH) and is expressed in raw units of the borrowed token mint, not USD or SOL. It must be at least 2 raw units for the Kamino kLend minimum origination fee and must not exceed the reserve's current available liquidity.
 
@@ -113,7 +117,13 @@ The scanner composes the flash-loan + N-swap v1 message (2-hop
 engine-identical per-hop min-out floors), applies the configured slippage
 bound, and calls `simulateTransaction` with `sigVerify=false` and
 `replaceRecentBlockhash=true`. It records simulation error, logs, compute
-units, message size, and `transaction_submitted=false`.
+units, message size, and `transaction_submitted=false`. When the RPC provider
+supports the `simulateTransaction.accounts` response option, it also returns
+the loan ATA's simulated post-state. The scanner compares the selected loan
+ATA's pre-simulation and post-simulation raw token balances in
+`loan_ata_balance_reconciliation`; if the provider rejects account return,
+the ordinary simulation result is retained and reconciliation is marked
+unavailable rather than turning a successful simulation into a failure.
 
 It does not create token accounts implicitly, sign the message, or submit it. If payer/ATAs are missing, simulation fails closed. A successful simulation is still not an execution authorization; executor risk checks, fee calculation, Jito auction/landing, and explicit operator approval remain separate gates.
 
@@ -122,6 +132,18 @@ Reference: https://solana.com/docs/rpc/http/simulatetransaction
 ## Profit and cost semantics
 
 DEX and Token-2022 fees already reflected in quote output are not subtracted twice. Kamino repayment/fee and transaction lamport costs are applied once through the strategy cost ledger.
+
+The optional `loan_ata_balance_reconciliation` compares the simulated change
+in the borrow-mint ATA with the optimizer's `net_profit_raw`. They are not
+expected to be identical: the ATA delta reflects the on-chain reserve fee
+actually charged and does not pay the wallet's base/priority transaction fee
+from the token account; the modeled net also subtracts external lamport costs
+and may apply the configured conservative Kamino minimum-fee floor even when
+the current reserve's on-chain flash-loan fee is lower. The report therefore
+retains the gross profit, total repayment, modeled flash-loan fee, on-chain
+`flash_loan_fee_sf`, external costs, and the reconciliation delta separately.
+A successful balance reconciliation is evidence about that simulated state
+only, not a realized balance change or a live-trading authorization.
 
 - SCAN_BASE_FEE_LAMPORTS is an explicit base-fee input.
 - Unless SCAN_PRIORITY_FEE_LAMPORTS is positive (fixed override), the scanner samples getRecentPrioritizationFees for the route's writable pool accounts. PRIORITY_FEE_PERCENTILE_BPS selects the nearest-rank percentile (default 7500); COMPUTE_UNIT_LIMIT converts micro-lamports/CU to total lamports; MAX_COMPUTE_UNIT_PRICE and MAX_PRIORITY_FEE_LAMPORTS cap the conservative fallback. PRIORITY_FEE_REFRESH_MS caches both successful samples and short-lived RPC failures so repeated route updates do not hammer a failed endpoint. The report records source, sample count and percentile.
@@ -140,7 +162,7 @@ Mainnet inventory bootstrap:
 .\apps\bot\scripts\scan_multi.ps1
 ```
 
-The bootstrap script defaults to unlimited Meteora/Raydium pagination (MaxPages=0), all exact routes (MaxExactRoutes=0), and a 30-second WebSocket watch. Set a positive MaxPages or MaxExactRoutes only as an explicit operator workload limit.
+The bootstrap script defaults to unlimited Meteora/Raydium pagination (MaxPages=0) and a 30-second WebSocket watch. There is no exact-quote route quota; use `SCAN_MAX_ROUTE_CANDIDATES` only when a deliberate bound on combinatorial route generation is required.
 
 Devnet RPC + live account-notification smoke (does not require an active pool or wallet):
 ```powershell

@@ -139,3 +139,23 @@ pub(crate) fn log_cycle_report(report: &CycleReport, audit: &AuditLogger) {
         }
     }
 }
+
+#[cfg(test)]
+mod profit_valuation_tests {
+    use super::raw_to_lamports;
+
+    #[test]
+    fn missing_or_invalid_valuation_is_unavailable_not_zero() {
+        assert_eq!(raw_to_lamports(0, None), None);
+        assert_eq!(raw_to_lamports(1, None), None);
+        assert_eq!(raw_to_lamports(1, Some((0, 1))), None);
+        assert_eq!(raw_to_lamports(1, Some((1, 0))), None);
+    }
+
+    #[test]
+    fn raw_profit_conversion_preserves_sign_and_fractional_units() {
+        assert_eq!(raw_to_lamports(150, Some((150, 1))), Some(1));
+        assert_eq!(raw_to_lamports(-300, Some((150, 1))), Some(-2));
+        assert_eq!(raw_to_lamports(75, Some((150, 1))), Some(0));
+    }
+}

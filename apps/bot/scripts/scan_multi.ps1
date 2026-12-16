@@ -2,8 +2,7 @@ param(
     [int]$MeteoraPageSize = 500,
     [int]$RaydiumPageSize = 200,
     [int]$MaxPages = 0,
-    [int]$WatchSeconds = 5,
-    [int]$MaxExactRoutes = 0
+    [int]$WatchSeconds = 5
 )
 
 # PowerShell 7 is required for bounded parallel API pagination. Relay parameters
@@ -15,15 +14,14 @@ if ($PSVersionTable.PSVersion.Major -lt 7) {
         '-MeteoraPageSize', $MeteoraPageSize,
         '-RaydiumPageSize', $RaydiumPageSize,
         '-MaxPages', $MaxPages,
-        '-WatchSeconds', $WatchSeconds,
-        '-MaxExactRoutes', $MaxExactRoutes)
+        '-WatchSeconds', $WatchSeconds)
     & $pwsh.Source @pwshArgs
     exit $LASTEXITCODE
 }
 
 $ErrorActionPreference = 'Stop'
-if ($MeteoraPageSize -lt 1 -or $RaydiumPageSize -lt 1 -or $MaxPages -lt 0 -or $WatchSeconds -lt 0 -or $MaxExactRoutes -lt 0) {
-    throw 'Page sizes must be positive; MaxPages, WatchSeconds and MaxExactRoutes must be zero (unlimited) or positive.'
+if ($MeteoraPageSize -lt 1 -or $RaydiumPageSize -lt 1 -or $MaxPages -lt 0 -or $WatchSeconds -lt 0) {
+    throw 'Page sizes must be positive; MaxPages and WatchSeconds must be zero (unlimited) or positive.'
 }
 
 function To-Rank {
@@ -251,7 +249,6 @@ Write-Host "Inventory file: $inventoryPath"
 
 $env:SCAN_INVENTORY_FILE = $inventoryPath
 $env:SCAN_WATCH_SECONDS = [string]$WatchSeconds
-$env:SCAN_MAX_EXACT_ROUTES = [string]$MaxExactRoutes
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'
 $cargoArgs = @('run', '--locked', '-p', 'bot', '--bin', 'scan_multi')

@@ -488,6 +488,10 @@ fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
     let cases = [
         (1u64 << 59, 1_000_001u64, 500_001u64),
         ((SF_ONE / 1_000) as u64, 1_000_000, 1_000),
+        // 0.0001% = 1e-6. The live reserve fee is rounded to raw units
+        // and still applies the protocol's minimum-one-unit rule.
+        ((SF_ONE / 1_000_000) as u64, 1_000_000, 1),
+        ((SF_ONE / 1_000_000) as u64, 10_000_000, 10),
         (1, 2, 1),
     ];
     for (sf, amount, expected) in cases {
@@ -523,6 +527,20 @@ fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
             )
             .expect("instructions");
         let program = f.adapter.program_id();
+        let encoded_liquidity_amount = |data: &[u8]| -> Option<u64> {
+            let amount_bytes = data.get(8..16)?.try_into().ok()?;
+            Some(u64::from_le_bytes(amount_bytes))
+        };
+        assert_eq!(
+            encoded_liquidity_amount(&borrow_ix.data),
+            Some(amount),
+            "SDK flash-borrow instruction carries principal only"
+        );
+        assert_eq!(
+            encoded_liquidity_amount(&repay_ix.data),
+            Some(amount),
+            "SDK flash-repay instruction carries principal only; fee is transferred separately"
+        );
         assert_eq!(
             borrow_ix.accounts[8].pubkey, program,
             "no referrer token state"
@@ -531,4 +549,49 @@ fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
         assert_eq!(repay_ix.accounts[8].pubkey, program);
         assert_eq!(repay_ix.accounts[9].pubkey, program);
     }
+}
+
+#[test]
+fn configured_local_fee_floor_is_applied_but_never_replaces_higher_reserve_fee() {
+    let mut floor_fixture = build_fixture(Some(None), 1_000_000_000);
+    floor_fixture.adapter = floor_fixture
+        .adapter
+        .with_minimum_flash_loan_fee_sf((SF_ONE / 1_000_000) as u64)
+        .expect("valid conservative fee floor");
+
+    let floor_terms = floor_fixture
+        .adapter
+        .flash_loan_terms(&floor_fixture.reserve_key, &floor_fixture.view, 10_000_000)
+        .expect("zero-fee reserve with configured model floor");
+    assert_eq!(floor_terms.origination_fee, 10);
+    assert_eq!(
+        floor_terms.total_repayment().expect("repayment sum"),
+        10_000_010
+    );
+
+    let mut higher_reserve_fee = build_fixture(Some(Some(SF_ONE / 1_000)), 1_000_000_000);
+    higher_reserve_fee.adapter = higher_reserve_fee
+        .adapter
+        .with_minimum_flash_loan_fee_sf((SF_ONE / 1_000_000) as u64)
+        .expect("valid conservative fee floor");
+    let live_terms = higher_reserve_fee
+        .adapter
+        .flash_loan_terms(
+            &higher_reserve_fee.reserve_key,
+            &higher_reserve_fee.view,
+            1_000_000,
+        )
+        .expect("higher live Reserve fee remains authoritative");
+    assert_eq!(live_terms.origination_fee, 1_000);
+}
+
+#[test]
+fn configured_local_fee_floor_rejects_values_above_one() {
+    let invalid_fee_sf = u64::try_from(SF_ONE + 1).expect("test value fits u64");
+    assert!(
+        KaminoKlendAdapter::mainnet(0)
+            .with_minimum_flash_loan_fee_sf(invalid_fee_sf)
+            .is_err(),
+        "a fee rate above 100% must fail closed"
+    );
 }

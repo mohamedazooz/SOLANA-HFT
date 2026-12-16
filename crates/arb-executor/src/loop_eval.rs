@@ -9,7 +9,7 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingBounds, SizingReport};
+use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
@@ -214,10 +214,11 @@ impl Engine {
             )));
         }
 
-        let bounds = SizingBounds {
-            min_loan_amount: self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
-            max_loan_amount: self.risk.max_notional_raw,
-        };
+        let bounds = self.resolve_sizing_bounds(
+            &loop_def.flash_reserve,
+            &view,
+            self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+        )?;
 
         let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
         let resolved = self.resolve_oracle_quote(
@@ -335,19 +336,17 @@ impl Engine {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         let tip_cap = self.risk.max_tip_lamports;
-        let mut tip_lamports = dynamic_tip_lamports(
+        let profit_share_tip = dynamic_tip_lamports(
             plan.gross_profit_raw,
             self.strategy.jito_tip_profit_bps.unwrap_or(0),
             raw_per_lamport,
             tip_cap,
         )?;
-        if tip_lamports > 0 {
-            if MIN_BUNDLE_TIP_LAMPORTS > tip_cap {
-                tip_lamports = 0;
-            } else {
-                tip_lamports = tip_lamports.max(MIN_BUNDLE_TIP_LAMPORTS);
-            }
-        }
+        let tip_lamports = crate::tip_floor::clamp_tip_to_floor(
+            profit_share_tip,
+            self.resolve_tip_floor_lamports(),
+            tip_cap,
+        );
         if tip_lamports > 0 {
             let costs = ExternalCosts {
                 tip_lamports,

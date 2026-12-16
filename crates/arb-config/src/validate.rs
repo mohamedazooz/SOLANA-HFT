@@ -133,6 +133,20 @@ pub(crate) fn validate_config_with_live_authorization(
         }
         .into());
     }
+    if cfg.risk.max_price_impact_bps > 10_000 {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_price_impact_bps",
+            reason: "must be <= 10_000 bps (100%)".to_string(),
+        }
+        .into());
+    }
+    if cfg.kamino.minimum_flash_loan_fee_sf > (1u64 << 60) {
+        return Err(ConfigError::InvalidValue {
+            field: "kamino.minimum_flash_loan_fee_sf",
+            reason: "must be <= 2^60 (1.0)".to_string(),
+        }
+        .into());
+    }
     if !(1..=10_000).contains(&cfg.strategy.borrow_liquidity_utilization_bps) {
         return Err(ConfigError::InvalidValue {
             field: "strategy.borrow_liquidity_utilization_bps",

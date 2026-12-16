@@ -160,9 +160,12 @@ Jito profit share.
 
 The search deliberately does not assume the DLMM curve is unimodal: bin
 boundaries, variable fees, and integer rounding can create discontinuities.
-OPTIMIZER_CANDIDATES=0 selects a bounded adaptive evaluation budget (clamped
-by the optimizer); a positive value is an explicit exact-quote budget. Reports
-include evaluated, infeasible, total-candidate, and skipped-by-budget counts.
+OPTIMIZER_CANDIDATES=0 selects a bounded adaptive loan-amount candidate
+budget (clamped by the optimizer); a positive value limits candidate principal
+amounts inside one route's sizing search. This is separate from route scheduling:
+the scanner has one fair route queue and no total route Exact Quote quota.
+Reports include evaluated, infeasible, total-candidate, and skipped-by-budget
+amount counts.
 A result is only proven best within the generated candidate set when
 candidate_set_fully_evaluated() is true; this is not a proof over every
 integer in a very large raw-unit domain.

@@ -54,6 +54,34 @@ const DEFAULT_MAX_PRICE_AGE_MS: u64 = arb_config::DEFAULT_MAX_PRICE_AGE_MS;
 const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
+/// Resolve the local conservative Kamino flash-fee floor used by scan and
+/// simulation paths. The reserve's on-chain fee remains authoritative when
+/// it is higher; this value never changes the on-chain program configuration.
+fn configured_minimum_kamino_flash_fee_sf() -> Result<u64, Box<dyn Error>> {
+    const SF_ONE: u64 = 1u64 << 60;
+
+    let config = match std::env::var("CONFIG_PATH")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+    {
+        Some(path) => arb_config::Config::load_file(&path)?,
+        None => arb_config::Config::default(),
+    };
+    let configured = std::env::var("MIN_FLASH_LOAN_FEE_SF")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let fee_sf = match configured {
+        Some(value) => value.trim().parse::<u64>()?,
+        None => config.kamino.minimum_flash_loan_fee_sf,
+    };
+    if fee_sf > SF_ONE {
+        return Err(
+            format!("MIN_FLASH_LOAN_FEE_SF must be <= {SF_ONE} (100%); got {fee_sf}").into(),
+        );
+    }
+    Ok(fee_sf)
+}
+
 /// Compare WebSocket update slots only when both pools have an observed update.
 /// `None` means unknown, not different.
 fn optional_slots_match(slot_a: Option<u64>, slot_b: Option<u64>) -> Option<bool> {
@@ -221,6 +249,8 @@ mod snapshot;
 
 pub use cu_probe::run_cu_probe;
 pub use run::run;
+#[allow(unused_imports)]
+pub use smoke::run_devnet_kamino_probe;
 
 #[cfg(test)]
 use candidates::route_kind;
@@ -232,7 +262,7 @@ use candidates::{
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
-    take_pending_exact_quote_budget,
+    validate_cached_devnet_inventory,
 };
 use env::{
     env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,
@@ -242,8 +272,8 @@ use evaluation::{evaluate_candidate, log_route_event};
 use kamino::{select_active_kamino_reserves, select_wsol_price_reserve};
 use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{
-    ensure_multi_hop_simulation_prerequisites, ensure_simulation_prerequisites,
-    simulate_flash_plan, simulate_multi_hop_plan,
+    associated_token_address, ensure_multi_hop_simulation_prerequisites,
+    ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
 };
 use smoke::run_devnet_smoke;
 use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};

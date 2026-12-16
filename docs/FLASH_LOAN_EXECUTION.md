@@ -18,6 +18,29 @@ Fee calculation uses `fixed::types::U68F60` matching `ReserveFees::calculate_fee
   - `flash_fee_fraction_for` returns `Some((0, 1u64 << 60))` so downstream sizers can still recognize the reserve as flash-loanable at 0 fee rather than treating it as unavailable (`None` is reserved strictly for disabled/inactive reserves).
 - For non-zero fee reserves: exact `U68F60` arithmetic with checked overflow handling (`MathError`).
 
+## 1.1 Official SDK and Fee Source
+
+All workspace consumers use the same pinned official `klend-interface` SDK revision:
+`0.12.0` (`c3258aaab68c1820fb0e34cab33d0d5e09ebf118`). The Reserve decoder reads
+`reserve.config.fees.flash_loan_fee_sf` from the on-chain Reserve account.
+`u64::MAX` means flash loans are disabled.
+
+Kamino's no-referrer flash-loan fee is an exclusive fee calculated in U68F60/SF60:
+`round(amount * flash_loan_fee_sf / 2^60)`, with a minimum of one raw unit
+when the configured rate is non-zero. Rounding follows the on-chain fixed-point
+implementation (nearest, ties away from zero). The current instruction builders
+pass the principal as the borrow and repay instruction amount; the KLend program
+transfers principal back to the supply vault and transfers the origination fee
+separately to the fee vault. Do not add the fee to the instruction amount a
+second time.
+
+`MIN_FLASH_LOAN_FEE_SF` is a local conservative modelling floor only. The
+adapter models `max(on-chain flash_loan_fee_sf, MIN_FLASH_LOAN_FEE_SF)` for sizing
+and profitability; the default is `1152921504607` (0.0001%, SF60). Setting
+it to zero disables the local floor. It never mutates Reserve state and never
+replaces the fee calculated by KLend on-chain. The runtime, scanner, and CU
+probe must all use the same configured floor.
+
 ## 2. Atomic Transaction & Instruction Order
 In `crates/arb-tx/src/lib.rs`, `compose_flash_arb` (2-pool) and `compose_multi_hop_flash_arb` (`2..=6` pools) build the canonical atomic instruction sequence:
 

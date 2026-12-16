@@ -224,19 +224,34 @@ impl PooledRpcTransport {
         commitment: &str,
         inner_instructions: bool,
     ) -> ArbResult<Value> {
-        let result = self.call_with_failover(
-            "simulateTransaction",
-            json!([
-                unsigned_wire_b64,
-                {
-                    "sigVerify": false,
-                    "replaceRecentBlockhash": true,
-                    "encoding": "base64",
-                    "commitment": commitment,
-                    "innerInstructions": inner_instructions
-                }
-            ]),
-        )?;
+        self.simulate_v1_wire_with_accounts(unsigned_wire_b64, commitment, inner_instructions, &[])
+    }
+
+    /// Simulate a Transaction v1 message and optionally return selected
+    /// post-simulation accounts for balance reconciliation. Account return is
+    /// diagnostic only and never changes the transaction or submission path.
+    pub fn simulate_v1_wire_with_accounts(
+        &self,
+        unsigned_wire_b64: &str,
+        commitment: &str,
+        inner_instructions: bool,
+        account_addresses: &[String],
+    ) -> ArbResult<Value> {
+        let mut config = json!({
+            "sigVerify": false,
+            "replaceRecentBlockhash": true,
+            "encoding": "base64",
+            "commitment": commitment,
+            "innerInstructions": inner_instructions
+        });
+        if !account_addresses.is_empty() {
+            config["accounts"] = json!({
+                "encoding": "base64",
+                "addresses": account_addresses
+            });
+        }
+        let result =
+            self.call_with_failover("simulateTransaction", json!([unsigned_wire_b64, config]))?;
         result.get("value").cloned().ok_or_else(|| {
             ArbError::Provider(ProviderError::Transport(
                 "simulateTransaction: response missing value".to_string(),

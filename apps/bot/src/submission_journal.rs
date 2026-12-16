@@ -63,8 +63,9 @@ pub struct PendingSubmission {
     pub reference: PendingRef,
     pub fee_lamports: u64,
     pub cost_lamports: u64,
-    /// Expected quote PnL in lamports; informational only, never realized.
-    pub expected_net_profit_lamports: i64,
+    /// Expected quote PnL in lamports; unavailable when token valuation is missing.
+    #[serde(default)]
+    pub expected_net_profit_lamports: Option<i64>,
     pub submitted_at_ms: u64,
     pub outcome: JournalOutcome,
     #[serde(default)]
@@ -155,7 +156,8 @@ enum WalEvent {
         key: String,
         fee_lamports: u64,
         cost_lamports: u64,
-        expected_net_profit_lamports: i64,
+        #[serde(default)]
+        expected_net_profit_lamports: Option<i64>,
         #[serde(default)]
         expected_tip_lamports: u64,
         wallet: String,
@@ -617,7 +619,7 @@ impl SubmissionJournal {
         key: &str,
         fee_lamports: u64,
         cost_lamports: u64,
-        expected_net_profit_lamports: i64,
+        expected_net_profit_lamports: Option<i64>,
         expected_tip_lamports: u64,
         wallet: &str,
         loan_ata: &str,
@@ -790,7 +792,7 @@ mod tests {
             reference: PendingRef::Signature("sig-1".into()),
             fee_lamports: 7,
             cost_lamports: 11,
-            expected_net_profit_lamports: 99,
+            expected_net_profit_lamports: Some(99),
             submitted_at_ms: 13,
             outcome: JournalOutcome::AwaitingFinality,
             lifecycle_stage: LifecycleStage::Journaled,
@@ -817,6 +819,22 @@ mod tests {
             reconciled: false,
             realized_pnl_lamports: None,
         }
+    }
+
+    #[test]
+    fn expected_profit_option_reads_legacy_numbers_and_preserves_missing_values() {
+        let mut legacy = serde_json::to_value(item()).unwrap();
+        legacy["expected_net_profit_lamports"] = serde_json::json!(99);
+        let legacy: PendingSubmission = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.expected_net_profit_lamports, Some(99));
+
+        let mut missing = serde_json::to_value(item()).unwrap();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_net_profit_lamports");
+        let missing: PendingSubmission = serde_json::from_value(missing).unwrap();
+        assert_eq!(missing.expected_net_profit_lamports, None);
     }
 
     #[test]
@@ -905,7 +923,7 @@ mod tests {
             restored[0].outcome,
             JournalOutcome::FinalizedSuccessAwaitingReconciliation
         );
-        assert_eq!(restored[0].expected_net_profit_lamports, 99);
+        assert_eq!(restored[0].expected_net_profit_lamports, Some(99));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(wal_of(&path));
     }
@@ -925,7 +943,7 @@ mod tests {
                     "sig:sig-1",
                     10,
                     12,
-                    13,
+                    Some(13),
                     0, // expected_tip_lamports
                     "wallet",
                     "ata",

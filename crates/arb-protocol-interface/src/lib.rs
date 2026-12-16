@@ -485,9 +485,12 @@ pub trait DexAdapter: Send + Sync {
     }
 
     /// Build the swap instruction reproducing `quote` on-chain.
-    /// `min_amount_out` is the slippage bound; `user*` are the trader's token
-    /// accounts. Must succeed whenever `quote_exact_in` succeeded with the
-    /// same view, and must reject (never silently degrade) otherwise.
+    /// `min_amount_out` is the minimum net amount credited to the user's
+    /// output token account after any protocol/token transfer fees. Adapters
+    /// translate this net receipt floor only when their on-chain instruction
+    /// explicitly compares a different amount. `user*` are the trader's
+    /// token accounts. Must reject (never silently degrade) if the quote and
+    /// instruction cannot be reproduced from the same view.
     #[allow(clippy::too_many_arguments)]
     fn build_swap_instruction(
         &self,

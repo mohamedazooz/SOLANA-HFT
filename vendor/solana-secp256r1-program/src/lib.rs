@@ -262,16 +262,18 @@ mod target_arch {
     mod test {
         use super::*;
 
-        fn fixed_secret() -> p256::SecretKey {
+        fn fixed_secret() -> Result<p256::SecretKey, Box<dyn std::error::Error>> {
             let mut scalar = [0u8; FIELD_SIZE];
             scalar[FIELD_SIZE - 1] = 7;
-            p256::SecretKey::from_slice(&scalar).expect("scalar 7 is in range")
+            Ok(p256::SecretKey::from_slice(&scalar)?)
         }
 
-        fn instruction_for(message: &[u8]) -> solana_instruction::Instruction {
-            let secret = fixed_secret();
-            let der = secret.to_sec1_der().expect("SEC1 DER");
-            new_secp256r1_instruction(message, der.as_slice()).expect("instruction")
+        fn instruction_for(
+            message: &[u8],
+        ) -> Result<solana_instruction::Instruction, Box<dyn std::error::Error>> {
+            let secret = fixed_secret()?;
+            let der = secret.to_sec1_der()?;
+            new_secp256r1_instruction(message, der.as_slice())
         }
 
         fn test_case(
@@ -388,9 +390,10 @@ mod target_arch {
         }
 
         #[test]
-        fn p256_signature_verifies_and_rejects_tamper_high_s_and_foreign_der() {
+        fn p256_signature_verifies_and_rejects_tamper_high_s_and_foreign_der(
+        ) -> Result<(), Box<dyn std::error::Error>> {
             let message = b"hello";
-            let mut instruction = instruction_for(message);
+            let mut instruction = instruction_for(message)?;
             let feature_set = solana_feature_set::FeatureSet::all_enabled();
             assert!(verify(&instruction.data, &[&instruction.data], &feature_set).is_ok());
 
@@ -402,7 +405,7 @@ mod target_arch {
                 Err(PrecompileError::InvalidSignature)
             );
 
-            let mut instruction = instruction_for(message);
+            let mut instruction = instruction_for(message)?;
             let s_offset = DATA_START + COMPRESSED_PUBKEY_SERIALIZED_SIZE + FIELD_SIZE;
             let mut current_s = [0u8; FIELD_SIZE];
             current_s.copy_from_slice(&instruction.data[s_offset..s_offset + FIELD_SIZE]);
@@ -414,17 +417,19 @@ mod target_arch {
             );
 
             assert!(sign_message(message, &[0x30, 0x03, 0x02, 0x01, 0x01]).is_err());
+            Ok(())
         }
 
         #[test]
-        fn signer_pads_a_31_byte_component_and_order_identity_holds() {
-            let secret = fixed_secret();
-            let der = secret.to_sec1_der().expect("SEC1 DER");
+        fn signer_pads_a_31_byte_component_and_order_identity_holds(
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let secret = fixed_secret()?;
+            let der = secret.to_sec1_der()?;
             let mut found_short_component = false;
             for i in 0..512u32 {
                 let mut message = b"hello".to_vec();
                 message.extend_from_slice(&i.to_le_bytes());
-                let signature = sign_message(&message, der.as_slice()).expect("signature");
+                let signature = sign_message(&message, der.as_slice())?;
                 let r = &signature[..FIELD_SIZE];
                 let s = &signature[FIELD_SIZE..];
                 if r[0] == 0 || s[0] == 0 {
@@ -457,6 +462,7 @@ mod target_arch {
             }
             assert_eq!(carry, 0);
             assert_eq!(doubled, SECP256R1_ORDER_MINUS_ONE);
+            Ok(())
         }
 
         fn sub_be(left: &[u8; FIELD_SIZE], right: &[u8; FIELD_SIZE]) -> [u8; FIELD_SIZE] {

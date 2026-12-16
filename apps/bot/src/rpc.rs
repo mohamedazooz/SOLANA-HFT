@@ -5,6 +5,7 @@
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError};
 use arb_executor::landing::{LandingStatus, LandingStatusSource, SubmissionRef};
 use arb_executor::priority_fee::PriorityFeeSource;
+use arb_executor::tip_floor::TipFloorSource;
 use arb_provider::{AccountFetcher, PooledRpcTransport, ProviderRegistry, RpcTransportPolicy};
 use arb_tx::{keypair_v1_from_bytes, KeypairV1};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
@@ -137,23 +138,22 @@ impl AccountFetcher for RpcFetcher {
 
 impl RpcFetcher {
     /// Returns the raw per-key results plus the latest RPC context slot,
-    /// chunked at Solana's 100-account `getMultipleAccounts` limit.
+    /// chunked at Solana's 100-account `getMultipleAccounts` limit with bounded
+    /// parallel batches on large cold-start hydrations.
     fn get_multiple(&self, keys: &[Pubkey]) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
         const MAX_ACCOUNTS_PER_BATCH: usize = 100;
+        const MAX_PARALLEL_BATCHES: usize = 4;
         if keys.is_empty() {
             return Ok((Slot(0), Vec::new()));
         }
-        let mut latest_slot = Slot(0);
-        let mut all_snapshots = Vec::with_capacity(keys.len());
         let received_at_ns = arb_types::now_unix_ns();
-        for chunk in keys.chunks(MAX_ACCOUNTS_PER_BATCH) {
+        let fetch_chunk = |chunk: &[Pubkey]| -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
             let response = self
                 .rpc
                 .get_multiple_accounts_with_commitment(chunk, self.commitment)
                 .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
 
             let slot = Slot(response.context.slot);
-            latest_slot = Slot(latest_slot.0.max(slot.0));
             if response.value.len() != chunk.len() {
                 return Err(ArbError::Provider(ProviderError::Transport(format!(
                     "getMultipleAccounts returned {} values for {} requested keys",
@@ -161,16 +161,54 @@ impl RpcFetcher {
                     chunk.len()
                 ))));
             }
-            for (account, key) in response.value.into_iter().zip(chunk.iter()) {
-                all_snapshots.push(account.map(|account| AccountSnapshot {
-                    pubkey: *key,
-                    owner: account.owner,
-                    data: Arc::from(account.data.as_slice()),
-                    slot,
-                    write_version: WriteVersion(0),
-                    provider: self.provider.clone(),
-                    received_at_ns,
-                }));
+            let snapshots = response
+                .value
+                .into_iter()
+                .zip(chunk.iter())
+                .map(|(account, key)| {
+                    account.map(|account| AccountSnapshot {
+                        pubkey: *key,
+                        owner: account.owner,
+                        data: Arc::from(account.data.as_slice()),
+                        slot,
+                        write_version: WriteVersion(0),
+                        provider: self.provider.clone(),
+                        received_at_ns,
+                    })
+                })
+                .collect();
+            Ok((slot, snapshots))
+        };
+
+        if keys.len() <= MAX_ACCOUNTS_PER_BATCH {
+            return fetch_chunk(keys);
+        }
+
+        let mut latest_slot = Slot(0);
+        let mut all_snapshots = Vec::with_capacity(keys.len());
+        let chunks: Vec<&[Pubkey]> = keys.chunks(MAX_ACCOUNTS_PER_BATCH).collect();
+        for wave in chunks.chunks(MAX_PARALLEL_BATCHES) {
+            let results: Vec<ArbResult<(Slot, Vec<Option<AccountSnapshot>>)>> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = wave
+                        .iter()
+                        .map(|chunk| scope.spawn(|| fetch_chunk(chunk)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(ArbError::Provider(ProviderError::Transport(
+                                    "getMultipleAccounts worker panicked".into(),
+                                )))
+                            })
+                        })
+                        .collect()
+                });
+            for result in results {
+                let (slot, snapshots) = result?;
+                latest_slot = Slot(latest_slot.0.max(slot.0));
+                all_snapshots.extend(snapshots);
             }
         }
         Ok((latest_slot, all_snapshots))
@@ -292,40 +330,63 @@ impl RpcLandingStatusSource {
         Ok(LandingStatus::Pending)
     }
 
-    pub(crate) fn bundle_signatures(&self, bundle_id: &str) -> ArbResult<Option<Vec<String>>> {
+    pub(crate) fn bundle_signatures_batch(
+        &self,
+        bundle_ids: &[&str],
+    ) -> ArbResult<Vec<Option<Vec<String>>>> {
+        const MAX_BUNDLE_STATUS_BATCH: usize = 5;
+        if bundle_ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
             ArbError::Executor("Jito bundle status endpoint is not configured".into())
         })?;
-        let result = self
-            .transport
-            .call_url(url, "getBundleStatuses", json!([[bundle_id]]))?;
-        let Some(entry) = result
-            .get("value")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-        else {
-            return Ok(None);
-        };
-        if entry.is_null() || entry.get("err").is_some_and(|err| !err.is_null()) {
-            return Ok(None);
+        let mut all_signatures = Vec::with_capacity(bundle_ids.len());
+        for chunk in bundle_ids.chunks(MAX_BUNDLE_STATUS_BATCH) {
+            let result = self
+                .transport
+                .call_url(url, "getBundleStatuses", json!([chunk]))?;
+            let entries = result.get("value").and_then(Value::as_array);
+            for idx in 0..chunk.len() {
+                let Some(entry) = entries.and_then(|items| items.get(idx)) else {
+                    all_signatures.push(None);
+                    continue;
+                };
+                if entry.is_null() || entry.get("err").is_some_and(|err| !err.is_null()) {
+                    all_signatures.push(None);
+                    continue;
+                }
+                let Some(items) = entry.get("transactions").and_then(Value::as_array) else {
+                    all_signatures.push(None);
+                    continue;
+                };
+                let signatures = items
+                    .iter()
+                    .map(|item| {
+                        item.as_str().map(str::to_owned).ok_or_else(|| {
+                            ArbError::Executor(
+                                "Jito returned a non-string bundle transaction signature".into(),
+                            )
+                        })
+                    })
+                    .collect::<ArbResult<Vec<_>>>()?;
+                if signatures.is_empty() {
+                    all_signatures.push(None);
+                } else {
+                    all_signatures.push(Some(signatures));
+                }
+            }
         }
-        let Some(items) = entry.get("transactions").and_then(Value::as_array) else {
-            return Ok(None);
-        };
-        let signatures = items
-            .iter()
-            .map(|item| {
-                item.as_str().map(str::to_owned).ok_or_else(|| {
-                    ArbError::Executor(
-                        "Jito returned a non-string bundle transaction signature".into(),
-                    )
-                })
-            })
-            .collect::<ArbResult<Vec<_>>>()?;
-        if signatures.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(signatures))
+        Ok(all_signatures)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bundle_signatures(&self, bundle_id: &str) -> ArbResult<Option<Vec<String>>> {
+        Ok(self
+            .bundle_signatures_batch(&[bundle_id])?
+            .into_iter()
+            .next()
+            .flatten())
     }
 }
 
@@ -514,6 +575,105 @@ pub(crate) fn new_rpc(url: &str, timeout: Duration) -> RpcClient {
         timeout,
         CommitmentConfig::confirmed(),
     )
+}
+
+const JITO_TIP_FLOOR_URL: &str = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
+const JITO_TIP_FLOOR_REFRESH_MS: u64 = 10_000;
+
+/// Cached HTTP poller for Jito's live tip-floor API (`landed_tips_50th_percentile`).
+/// Failures cache `None` for the refresh window so offline/shadow runs never block.
+pub(crate) struct JitoTipFloorSource {
+    agent: ureq::Agent,
+    url: String,
+    refresh_ms: u64,
+    cache: Mutex<Option<(u64, Option<u64>)>>,
+}
+
+impl JitoTipFloorSource {
+    pub(crate) fn new() -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_millis(1_500)))
+            .build()
+            .into();
+        Self {
+            agent,
+            url: JITO_TIP_FLOOR_URL.to_string(),
+            refresh_ms: JITO_TIP_FLOOR_REFRESH_MS,
+            cache: Mutex::new(None),
+        }
+    }
+}
+
+impl TipFloorSource for JitoTipFloorSource {
+    fn tip_floor_lamports(&self) -> ArbResult<Option<u64>> {
+        let now = now_ms();
+        if let Ok(guard) = self.cache.lock() {
+            if let Some((fetched_at_ms, cached)) = *guard {
+                if now.saturating_sub(fetched_at_ms) < self.refresh_ms {
+                    return Ok(cached);
+                }
+            }
+        }
+        let fetched = match self.agent.get(&self.url).call() {
+            Ok(resp) => match resp.into_body().read_json::<Value>() {
+                Ok(body) => body
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|entry| entry.get("landed_tips_50th_percentile"))
+                    .and_then(parse_sol_value_to_lamports),
+                Err(err) => {
+                    warn!(error = %err, "failed to parse Jito tip_floor JSON");
+                    None
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "Jito tip_floor poll failed; using profit-share tip only");
+                None
+            }
+        };
+        if let Ok(mut guard) = self.cache.lock() {
+            *guard = Some((now, fetched));
+        }
+        Ok(fetched)
+    }
+}
+
+/// Converts a JSON SOL decimal/scientific number (e.g. `1.73e-6` or `0.0001`)
+/// to integer lamports (`SOL * 10^9`) using pure integer arithmetic.
+fn parse_sol_value_to_lamports(value: &Value) -> Option<u64> {
+    let raw = match value {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.trim().to_string(),
+        _ => return None,
+    };
+    if raw.is_empty() || raw.starts_with('-') {
+        return None;
+    }
+    let (mantissa_str, exp_part) = match raw.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (raw.as_str(), 0),
+    };
+    let (int_part, frac_part) = match mantissa_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa_str, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    let digits_str = format!("{int_part}{frac_part}");
+    if !digits_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mantissa: u128 = digits_str.parse().ok()?;
+    let scale_exp = 9i32 + exp_part - i32::try_from(frac_part.len()).ok()?;
+    let lamports = if scale_exp >= 0 {
+        let pow = 10u128.checked_pow(u32::try_from(scale_exp).ok()?)?;
+        mantissa.checked_mul(pow)?
+    } else {
+        let pow = 10u128.checked_pow(u32::try_from(-scale_exp).ok()?)?;
+        mantissa / pow
+    };
+    u64::try_from(lamports).ok()
 }
 
 #[cfg(test)]

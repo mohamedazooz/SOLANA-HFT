@@ -38,7 +38,8 @@ use crate::router::build_dex_router_from_config;
 use crate::rpc::{
     build_pooled_transport, load_keypair, load_keypair_from_env, new_rpc, new_rpc_with_commitment,
     probe_rpc_endpoints, probe_timeout_from_env, redacted_url, rpc_pool, rpc_provider_id,
-    FailoverRpcFetcher, RpcFetcher, RpcLandingStatusSource, RpcPriorityFeeSource,
+    FailoverRpcFetcher, JitoTipFloorSource, RpcFetcher, RpcLandingStatusSource,
+    RpcPriorityFeeSource,
 };
 use crate::transports::{
     DurableSubmissionObserver, KeypairSubmitter, RpcBlockhashSource, RpcSimulator,
@@ -488,6 +489,21 @@ pub(crate) fn bootstrap(
             config.raydium.clmm_program_id,
         ];
     }
+    if landing == LandingDecision::LiveSubmit {
+        // Token-account lifecycle instructions are part of the atomic route:
+        // ATA create before borrow, classic SPL close after repay. Keep these
+        // protocol-owned programs allowlisted even when venue programs came
+        // from an explicit config list; user-supplied programs remain gated.
+        let required_lifecycle_programs = [
+            Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"),
+            spl_token::ID,
+        ];
+        for program in required_lifecycle_programs {
+            if !allowed_programs.contains(&program) {
+                allowed_programs.push(program);
+            }
+        }
+    }
     if !allowed_programs.is_empty() || landing == LandingDecision::LiveSubmit {
         executor = executor.with_signer_policy(SignerPolicy {
             allowed_programs,
@@ -521,7 +537,8 @@ pub(crate) fn bootstrap(
         .map(|adapter| adapter.program_id())
         .collect();
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(dex_router);
-    let kamino_adapter = KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew);
+    let kamino_adapter = KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew)
+        .with_minimum_flash_loan_fee_sf(config.kamino.minimum_flash_loan_fee_sf)?;
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(kamino_adapter.clone());
     let store = Arc::new(AccountStore::new());
     let mut engine_strategy = strategy.clone();
@@ -558,6 +575,10 @@ pub(crate) fn bootstrap(
         config.runtime.max_lamports_per_signature,
     )
     .with_dont_front_account(config.jito.dont_front_account);
+
+    if config.jito.bundle_enabled {
+        engine = engine.with_tip_floor_source(Arc::new(JitoTipFloorSource::new()));
+    }
 
     let landing_source = RpcLandingStatusSource {
         transport: Arc::clone(&transport),
@@ -596,6 +617,7 @@ pub(crate) fn bootstrap(
     )));
 
     let mut tracked_keys: Vec<Pubkey> = vec![solana_sdk::sysvar::clock::ID];
+    let mut tracked_key_set: HashSet<Pubkey> = HashSet::from([solana_sdk::sysvar::clock::ID]);
     for loop_def in &loops {
         for key in [
             loop_def.flash_reserve,
@@ -603,40 +625,28 @@ pub(crate) fn bootstrap(
             loop_def.pool_a,
             loop_def.pool_b,
         ] {
-            if !tracked_keys.contains(&key) {
+            if tracked_key_set.insert(key) {
                 tracked_keys.push(key);
             }
         }
     }
-    // All WSOL reserve-price candidates stay hot so the oracle can select the
-    // freshest consensus-time price. For other mints retain one primary
-    // reserve; the actual route loan reserve is already a required dependency.
-    let mut primary_reserves_by_mint = std::collections::BTreeMap::new();
+    // Keep all Kamino reserve-price candidates hot so the oracle can select the
+    // freshest consensus-time price for WSOL and any loan mint.
     let mut wsol_price_reserves = 0usize;
     for reserve in &flash_reserves {
         if reserve.mint == WSOL_MINT {
             wsol_price_reserves += 1;
-            if !tracked_keys.contains(&reserve.key) {
-                tracked_keys.push(reserve.key);
-            }
-        } else {
-            primary_reserves_by_mint
-                .entry(reserve.mint)
-                .or_insert(reserve.key);
         }
-    }
-    for reserve_key in primary_reserves_by_mint.values() {
-        if !tracked_keys.contains(reserve_key) {
-            tracked_keys.push(*reserve_key);
+        if tracked_key_set.insert(reserve.key) {
+            tracked_keys.push(reserve.key);
         }
     }
     info!(
         initial_tracked_accounts = tracked_keys.len(),
-        primary_kamino_reserves = primary_reserves_by_mint.len(),
         wsol_price_reserves,
         all_kamino_route_starts = flash_reserves.len(),
         inventory_pools = pool_universe.len(),
-        "initial WebSocket working set prepared; all WSOL oracle candidates and route dependencies are tracked"
+        "initial WebSocket working set prepared; all Kamino oracle candidates and route dependencies are tracked"
     );
 
     let pnl_path = std::env::var("HFT_REALIZED_PNL_LEDGER")
@@ -723,7 +733,7 @@ pub(crate) fn bootstrap(
         normalizer: arb_ingestion::MultiSourceNormalizer::new(),
         pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
-        loops,
+        loops: loops.into(),
         pool_universe,
         flash_reserves,
         multi_hop_route_cursor: 0,
@@ -731,6 +741,7 @@ pub(crate) fn bootstrap(
         subscription_last_used_cycle: std::collections::HashMap::new(),
         multi_hop_cycle_count: 0,
         tracked_keys,
+        tracked_key_set,
         optional_keys: HashSet::new(),
         dirty_keys: HashSet::new(),
         all_loops_dirty: true,

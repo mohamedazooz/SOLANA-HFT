@@ -212,6 +212,10 @@ pub enum RiskRejection {
     PoolNotAllowed(String),
     #[error("bin array bound exceeded: need {need}, max {max}")]
     BinArrayBound { need: usize, max: usize },
+    #[error("price impact {observed_bps} bps exceeds cap {limit_bps} bps")]
+    PriceImpactLimit { observed_bps: u32, limit_bps: u32 },
+    #[error("price impact unavailable for {unknown_legs} route legs")]
+    PriceImpactUnavailable { unknown_legs: usize },
     #[error("priority fee {requested} exceeds cap {cap}")]
     PriorityFeeCap { requested: u64, cap: u64 },
     #[error("daily loss limit reached: loss {loss} lamports >= limit {limit}")]

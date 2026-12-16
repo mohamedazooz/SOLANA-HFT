@@ -151,16 +151,16 @@ impl TelegramReporter {
             guard.kill_switch = Some(kill_switch);
             guard.kill_switch_file = kill_switch_file;
         }
-        if !self.is_enabled() || self.workers_started {
+        if self.workers_started {
             return;
         }
+        let (Some(token), Some(chat_id)) = (self.bot_token.clone(), self.chat_id.clone()) else {
+            return;
+        };
         self.workers_started = true;
 
         let (tx, rx) = bounded::<OutboundAlert>(ALERT_CHANNEL_CAPACITY);
         self.alert_tx = Some(tx);
-
-        let token = self.bot_token.clone().expect("checked enabled");
-        let chat_id = self.chat_id.clone().expect("checked enabled");
         let throttle_ms = std::env::var("TELEGRAM_GLOBAL_THROTTLE_SEC")
             .ok()
             .and_then(|v| v.trim().parse::<f64>().ok())
@@ -206,10 +206,12 @@ impl TelegramReporter {
         } else if is_submitted {
             self.submitted_count = self.submitted_count.saturating_add(1);
         }
-        self.best_net_profit_raw = Some(
-            self.best_net_profit_raw
-                .map_or(summary.net_profit_raw, |b| b.max(summary.net_profit_raw)),
-        );
+        if let Some(net_profit_raw) = summary.net_profit_raw {
+            self.best_net_profit_raw = Some(
+                self.best_net_profit_raw
+                    .map_or(net_profit_raw, |best| best.max(net_profit_raw)),
+            );
+        }
         if self.recent_details.len() < MAX_DETAIL_LINES {
             self.recent_details.push(summary.clone());
         }
@@ -364,15 +366,10 @@ impl TelegramReporter {
                 } else {
                     "غير محدد".to_string()
                 };
-                let net_fmt = if d.borrow_amount == 0 && d.net_profit_raw == 0 {
-                    "غير محسوب".to_string()
-                } else {
-                    format_token_amount_with_decimals(
-                        d.net_profit_raw,
-                        &d.loan_mint,
-                        d.loan_decimals,
-                    )
-                };
+                let net_fmt = d.net_profit_raw.map_or_else(
+                    || "غير محسوب".to_string(),
+                    |value| format_token_amount_with_decimals(value, &d.loan_mint, d.loan_decimals),
+                );
                 let price_info = match (d.pool_a_price, d.pool_b_price) {
                     (Some(pa), Some(pb)) => {
                         let unit = d.price_unit.as_deref().unwrap_or("");
@@ -864,6 +861,7 @@ mod tests {
             pool_a: "PoolA111".into(),
             pool_b: "PoolB222".into(),
             hops_summary: None,
+            hop_quote_summary: None,
             loan_mint: "So11111111111111111111111111111111111111112".into(),
             other_mint: Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into()),
             loan_decimals: Some(9),
@@ -876,13 +874,14 @@ mod tests {
             probe_swap1_out: None,
             probe_swap2_out: None,
             borrow_amount: 1_000_000,
-            flash_fee: 1,
-            swap1_output: 500_000,
-            swap1_fee: 100,
-            swap2_output: 1_000_500,
-            swap2_fee: 100,
-            gross_profit_raw: 499,
-            net_profit_raw: -500,
+            flash_fee: Some(1),
+            total_repayment_raw: Some(1_000_001),
+            swap1_output: Some(500_000),
+            swap1_fee: Some(100),
+            swap2_output: Some(1_000_500),
+            swap2_fee: Some(100),
+            gross_profit_raw: Some(499),
+            net_profit_raw: Some(-500),
             min_required_profit_raw: 10_000,
             network_fee_lamports: 5_000,
             priority_fee_lamports: 0,

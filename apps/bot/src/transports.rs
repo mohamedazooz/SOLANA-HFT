@@ -36,7 +36,7 @@ impl SubmissionIntentSink for DurableSubmissionObserver {
             reference: PendingRef::Signature(signature.to_owned()),
             fee_lamports: 0,
             cost_lamports: 0,
-            expected_net_profit_lamports: 0,
+            expected_net_profit_lamports: None,
             submitted_at_ms: now_ms(),
             outcome: JournalOutcome::AwaitingFinality,
             lifecycle_stage: LifecycleStage::Dispatched,

@@ -72,8 +72,9 @@ impl Bot {
             .as_ref()
             .map(|q| (q.price_num, q.price_den))
             .or(self.engine.strategy.loan_mint_raw_per_lamport);
-        let expected_net_profit_lamports =
-            raw_to_lamports(report.net_profit_raw, raw_per_lamport).unwrap_or(0);
+        // Missing/invalid valuation is not a zero-profit trade. Preserve the
+        // distinction through the journal and realized-PnL comparison.
+        let expected_net_profit_lamports = raw_to_lamports(report.net_profit_raw, raw_per_lamport);
         let loan_program = self
             .store
             .get(&report.loop_def.loan_mint)
@@ -214,7 +215,7 @@ impl Bot {
                 .parse::<Pubkey>()
                 .map_err(|e| format!("invalid journaled wallet pubkey: {e}"))?;
             let mut candidates = std::collections::BTreeMap::<String, String>::new();
-            for loop_def in &self.loops {
+            for loop_def in self.loops.iter() {
                 if let Some(snapshot) = self.store.get(&loop_def.loan_mint) {
                     let ata = derive_ata(&wallet_pubkey, &loop_def.loan_mint, &snapshot.owner)
                         .to_string();
@@ -350,9 +351,9 @@ impl Bot {
             slot: line.slot,
         })
         .collect();
-        let deviation_lamports = reconciled
-            .realized_pnl_lamports
-            .saturating_sub(pending.expected_net_profit_lamports);
+        let deviation_lamports = pending
+            .expected_net_profit_lamports
+            .map(|expected| reconciled.realized_pnl_lamports.saturating_sub(expected));
 
         let expected_base_fee_lamports = sum_expected_fee_component(
             &pending.expected_fee_entries,
@@ -430,11 +431,13 @@ impl Bot {
             self.metrics
                 .deviation_rent_cumulative_lamports
                 .fetch_add(rent_deviation, Ordering::Relaxed);
-            Metrics::inc(&self.metrics.deviation_count);
-            Metrics::set_i64(&self.metrics.deviation_last_lamports, deviation_lamports);
-            self.metrics
-                .deviation_cumulative_lamports
-                .fetch_add(deviation_lamports, Ordering::Relaxed);
+            if let Some(deviation) = deviation_lamports {
+                Metrics::inc(&self.metrics.deviation_count);
+                Metrics::set_i64(&self.metrics.deviation_last_lamports, deviation);
+                self.metrics
+                    .deviation_cumulative_lamports
+                    .fetch_add(deviation, Ordering::Relaxed);
+            }
             if let Ok(tg) = self.telegram.lock() {
                 tg.record_settlement(&crate::telegram::SettlementSummary {
                     signature: reconciled.signature.clone(),
@@ -543,7 +546,47 @@ impl Bot {
         self.last_pending_poll_ms = now;
         let mut remaining = Vec::with_capacity(self.pending.len());
         let mut polls = 0usize;
-        let mut jito_bundle_polls = 0usize;
+        let bundle_ids_to_poll: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|pending| {
+                !pending.reconciled
+                    && pending.outcome == JournalOutcome::AwaitingFinality
+                    && !pending.bundle_correlation_checked
+            })
+            .filter_map(|pending| {
+                pending
+                    .bundle_id
+                    .as_ref()
+                    .or(match &pending.reference {
+                        PendingRef::Bundle(id) => Some(id),
+                        _ => None,
+                    })
+                    .cloned()
+            })
+            .take(5)
+            .collect();
+        let mut bundle_batch_results: std::collections::HashMap<
+            String,
+            ArbResult<Option<Vec<String>>>,
+        > = std::collections::HashMap::new();
+        if !bundle_ids_to_poll.is_empty() {
+            let id_refs: Vec<&str> = bundle_ids_to_poll.iter().map(String::as_str).collect();
+            match self.landing_source.bundle_signatures_batch(&id_refs) {
+                Ok(entries) => {
+                    for (bundle_id, entry) in bundle_ids_to_poll.into_iter().zip(entries) {
+                        bundle_batch_results.insert(bundle_id, Ok(entry));
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    for bundle_id in bundle_ids_to_poll {
+                        bundle_batch_results
+                            .insert(bundle_id, Err(ArbError::Executor(msg.clone())));
+                    }
+                }
+            }
+        }
         for mut pending in std::mem::take(&mut self.pending) {
             if pending.reconciled {
                 continue;
@@ -590,9 +633,8 @@ impl Bot {
             if let Some(bundle_id) =
                 bundle_id_for_poll.filter(|_| !pending.bundle_correlation_checked)
             {
-                if jito_bundle_polls < 1 {
-                    jito_bundle_polls += 1;
-                    match self.landing_source.bundle_signatures(&bundle_id) {
+                if let Some(batch_res) = bundle_batch_results.remove(&bundle_id) {
+                    match batch_res {
                         Ok(Some(signatures)) => {
                             if signatures.len() != 1 {
                                 error!(count = signatures.len(), bundle_id = %bundle_id,
@@ -861,7 +903,7 @@ mod tests {
             reference: PendingRef::Signature(sig.into()),
             fee_lamports: 5_000,
             cost_lamports: 5_000,
-            expected_net_profit_lamports: 10_000,
+            expected_net_profit_lamports: Some(10_000),
             submitted_at_ms: 100,
             outcome: JournalOutcome::FinalizedSuccessAwaitingReconciliation,
             lifecycle_stage: LifecycleStage::Landed,
@@ -936,7 +978,9 @@ mod tests {
             oracle_price_num: frozen_rate.0,
             oracle_price_den: frozen_rate.1,
             expected_net_profit_lamports: pending.expected_net_profit_lamports,
-            deviation_lamports: rec.realized_pnl_lamports - pending.expected_net_profit_lamports,
+            deviation_lamports: pending
+                .expected_net_profit_lamports
+                .map(|expected| rec.realized_pnl_lamports.saturating_sub(expected)),
             double_entry_lines: vec![],
             cost_audit: None,
         };

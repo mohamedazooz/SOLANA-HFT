@@ -14,13 +14,13 @@
 use arb_errors::{ArbError, ArbResult, DecodeError, FlashLoanError, MathError};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
-use fixed::types::U68F60 as Fraction;
 use klend_interface::instructions::flash::{
     flash_borrow_reserve_liquidity, flash_repay_reserve_liquidity,
     FlashBorrowReserveLiquidityAccounts, FlashRepayReserveLiquidityAccounts,
 };
 use klend_interface::pda;
 use klend_interface::state::{from_account_data, Reserve};
+use klend_interface::Fraction;
 use klend_interface::KLEND_PROGRAM_ID;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
@@ -42,6 +42,8 @@ fn protocol_err(context: &str, e: impl std::fmt::Display) -> ArbError {
 pub struct KaminoKlendAdapter {
     program_id: Pubkey,
     max_slot_skew: u64,
+    /// Conservative model floor; never mutates the on-chain reserve fee.
+    minimum_flash_loan_fee_sf: u64,
 }
 
 impl KaminoKlendAdapter {
@@ -58,7 +60,33 @@ impl KaminoKlendAdapter {
         Self {
             program_id,
             max_slot_skew,
+            minimum_flash_loan_fee_sf: 0,
         }
+    }
+
+    /// Apply a conservative minimum fee rate to modeled repayment.
+    /// The actual on-chain program still reads its reserve configuration.
+    pub fn with_minimum_flash_loan_fee_sf(mut self, fee_sf: u64) -> ArbResult<Self> {
+        const SF_ONE: u64 = 1u64 << 60;
+        if fee_sf > SF_ONE {
+            return Err(ArbError::Protocol(format!(
+                "minimum flash-loan fee {fee_sf} exceeds 2^60 (100%)"
+            )));
+        }
+        self.minimum_flash_loan_fee_sf = fee_sf;
+        Ok(self)
+    }
+
+    pub fn minimum_flash_loan_fee_sf(&self) -> u64 {
+        self.minimum_flash_loan_fee_sf
+    }
+
+    fn applied_flash_loan_fee_sf(&self, reserve: &Reserve) -> u64 {
+        reserve
+            .config
+            .fees
+            .flash_loan_fee_sf
+            .max(self.minimum_flash_loan_fee_sf)
     }
 
     /// Mainnet adapter.
@@ -119,8 +147,18 @@ impl KaminoKlendAdapter {
     ///
     /// Returns the origination fee (all of it protocol fee; referral fee is 0
     /// without a referrer account).
-    fn calculate_origination_fee(reserve: &Reserve, amount: u64) -> ArbResult<u64> {
-        let flash_loan_fee_sf = u128::from(reserve.config.fees.flash_loan_fee_sf);
+    fn calculate_origination_fee(
+        reserve: &Reserve,
+        amount: u64,
+        minimum_flash_loan_fee_sf: u64,
+    ) -> ArbResult<u64> {
+        let flash_loan_fee_sf = u128::from(
+            reserve
+                .config
+                .fees
+                .flash_loan_fee_sf
+                .max(minimum_flash_loan_fee_sf),
+        );
         let amount_f = Fraction::from_num(amount);
 
         if flash_loan_fee_sf == 0 || amount == 0 {
@@ -143,9 +181,16 @@ impl KaminoKlendAdapter {
     /// (1 unit) and rounding are applied, so it slightly underestimates the
     /// fee on tiny borrows. Returns `Some((0, 1 << 60))` when the reserve is
     /// flash-loanable at 0% fee, and `None` when disabled/inactive/emergency.
-    fn flash_fee_fraction_for(reserve: &Reserve) -> Option<(u64, u64)> {
+    fn flash_fee_fraction_for(
+        reserve: &Reserve,
+        minimum_flash_loan_fee_sf: u64,
+    ) -> Option<(u64, u64)> {
         Self::validate_flash_loanable(reserve).ok()?;
-        let sf = reserve.config.fees.flash_loan_fee_sf;
+        let sf = reserve
+            .config
+            .fees
+            .flash_loan_fee_sf
+            .max(minimum_flash_loan_fee_sf);
         Some((sf, 1u64 << 60))
     }
 
@@ -266,7 +311,8 @@ impl FlashLoanSource for KaminoKlendAdapter {
         }
         Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
 
-        let origination_fee = Self::calculate_origination_fee(&decoded, amount)?;
+        let origination_fee =
+            Self::calculate_origination_fee(&decoded, amount, self.minimum_flash_loan_fee_sf)?;
         let snapshot_refs: Vec<&AccountSnapshot> = self
             .required_account_list(reserve, &decoded)
             .iter()
@@ -321,6 +367,17 @@ impl FlashLoanSource for KaminoKlendAdapter {
         }
 
         Self::validate_flash_loanable(&decoded)?;
+        let expected_modeled_fee = Self::calculate_origination_fee(
+            &decoded,
+            terms.principal,
+            self.minimum_flash_loan_fee_sf,
+        )?;
+        if terms.origination_fee != expected_modeled_fee {
+            return Err(ArbError::Protocol(format!(
+                "flash-loan fee terms drifted: quote {}, current modeled fee {}",
+                terms.origination_fee, expected_modeled_fee
+            )));
+        }
         let available = decoded.available_liquidity();
         if available < amount {
             return Err(ArbError::FlashLoan(FlashLoanError::InsufficientLiquidity {
@@ -385,13 +442,13 @@ impl FlashLoanSource for KaminoKlendAdapter {
 
     fn flash_fee_fraction(&self, reserve: &Pubkey, view: &SnapshotView) -> Option<(u64, u64)> {
         let decoded = self.reserve_from_view(reserve, view).ok()?;
-        Self::flash_fee_fraction_for(&decoded)
+        Self::flash_fee_fraction_for(&decoded, self.minimum_flash_loan_fee_sf)
     }
 
     fn flash_fee_minimum_raw(&self, reserve: &Pubkey, view: &SnapshotView) -> Option<u64> {
         let decoded = self.reserve_from_view(reserve, view).ok()?;
         Self::validate_flash_loanable(&decoded).ok()?;
-        Some(if decoded.config.fees.flash_loan_fee_sf == 0 {
+        Some(if self.applied_flash_loan_fee_sf(&decoded) == 0 {
             0
         } else {
             1

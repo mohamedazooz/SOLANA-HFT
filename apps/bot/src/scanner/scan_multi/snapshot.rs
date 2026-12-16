@@ -67,8 +67,9 @@ pub(super) fn fetch_snapshot_view(
             let responses = match responses {
                 Ok(responses) => responses,
                 Err(error) => {
+                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
                     failures.push(format!(
-                        "provider #{} attempt {}: {error}",
+                        "provider #{} attempt {}: {safe_error}",
                         provider_index + 1,
                         attempt + 1
                     ));
