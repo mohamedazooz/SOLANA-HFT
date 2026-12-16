@@ -760,6 +760,18 @@ pub(super) fn take_dirty_budget(
     budget: usize,
     next_route_cursor: &mut usize,
 ) -> Vec<usize> {
+    take_dirty_budget_excluding(dirty_routes, &HashSet::new(), budget, next_route_cursor)
+}
+
+/// Select routes that are dirty but not already queued or executing. In-flight
+/// routes remain dirty so an update received during a quote schedules one fresh
+/// evaluation after the current result is discarded.
+pub(super) fn take_dirty_budget_excluding(
+    dirty_routes: &mut BTreeSet<usize>,
+    in_flight_routes: &HashSet<usize>,
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
     if budget == 0 || dirty_routes.is_empty() {
         return Vec::new();
     }
@@ -767,6 +779,7 @@ pub(super) fn take_dirty_budget(
     let selected = dirty_routes
         .range(*next_route_cursor..)
         .chain(dirty_routes.range(..*next_route_cursor))
+        .filter(|route| !in_flight_routes.contains(route))
         .take(budget)
         .copied()
         .collect::<Vec<_>>();
