@@ -205,7 +205,7 @@ fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
     const UPDATES_PER_ROUTE: usize = 500;
     const WAVES: usize = 20;
 
-    let mut dirty_routes = HashSet::new();
+    let mut dirty_routes = BTreeSet::new();
     let mut dirty_since = HashMap::new();
     let mut newly_dirty = 0usize;
     let mut coalesced = 0usize;
@@ -918,7 +918,7 @@ fn websocket_account_updates_are_classified_by_owner_and_layout() {
 
 #[test]
 fn dirty_budget_round_robins_without_starving_high_route_indexes() {
-    let mut dirty: HashSet<usize> = (0..10).collect();
+    let mut dirty: BTreeSet<usize> = (0..10).collect();
     let mut cursor = 0usize;
     let mut visited = Vec::new();
 
