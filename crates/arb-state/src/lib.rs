@@ -4,8 +4,9 @@ use arb_errors::{ArbError, ArbResult, StateError};
 use arb_ingestion::{is_chain_provider, AccountUpdate};
 use arb_types::{AccountSnapshot, ClockContext, SnapshotRejection, SnapshotView};
 use solana_pubkey::Pubkey;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use tracing::warn;
 
@@ -16,8 +17,13 @@ pub struct AccountStore {
     snapshots: RwLock<HashMap<Pubkey, AccountSnapshot>>,
     uncertain: AtomicBool,
     uncertain_reason: Mutex<Option<String>>,
-    head_slot: RwLock<u64>,
+    head_slot: AtomicU64,
     live_feed_active: AtomicBool,
+}
+
+enum ApplyRejection {
+    Fork { key: Pubkey, from: u64, to: u64 },
+    CrossProviderConflict { key: Pubkey, slot: u64 },
 }
 
 impl Default for AccountStore {
@@ -32,17 +38,14 @@ impl AccountStore {
             snapshots: RwLock::new(HashMap::new()),
             uncertain: AtomicBool::new(false),
             uncertain_reason: Mutex::new(None),
-            head_slot: RwLock::new(0),
+            head_slot: AtomicU64::new(0),
             live_feed_active: AtomicBool::new(false),
         }
     }
 
     /// Highest slot observed across all accepted updates.
     pub fn head_slot(&self) -> u64 {
-        *self
-            .head_slot
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.head_slot.load(Ordering::Acquire)
     }
 
     pub fn is_uncertain(&self) -> bool {
@@ -71,13 +74,7 @@ impl AccountStore {
 
     /// Advance the observed head slot monotonically on WebSocket slot ticks.
     pub fn observe_slot(&self, slot: u64) {
-        let mut head = self
-            .head_slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot > *head {
-            *head = slot;
-        }
+        self.head_slot.fetch_max(slot, Ordering::AcqRel);
     }
 
     /// Atomically replaces the canonical state with a fresh HTTP recovery
@@ -122,13 +119,8 @@ impl AccountStore {
             .snapshots
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut head_guard = self
-            .head_slot
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *store_guard = replacement;
-        *head_guard = head;
-        drop(head_guard);
+        self.head_slot.store(head, Ordering::Release);
         drop(store_guard);
         *uncertainty_guard = None;
         self.uncertain.store(false, Ordering::SeqCst);
@@ -143,11 +135,17 @@ impl AccountStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.live_feed_active.store(false, Ordering::SeqCst);
-        if guard.is_none() {
+        let newly_uncertain = guard.is_none();
+        if newly_uncertain {
             *guard = Some(reason.clone());
         }
         self.uncertain.store(true, Ordering::SeqCst);
-        warn!(reason = %reason, "state marked uncertain");
+        // Emit one warning per uncertain epoch. During a prolonged WebSocket
+        // outage many queued batches can arrive while unhealthy; repeating the
+        // same warning for every batch creates avoidable disk and CPU pressure.
+        if newly_uncertain {
+            warn!(reason = %reason, "state marked uncertain");
+        }
     }
 
     /// Enter recovery without making the existing snapshots quoteable.
@@ -159,7 +157,7 @@ impl AccountStore {
 
     /// Later packets this many slots behind the stored slot are RPC lag, not a fork.
     const RPC_SLOT_LAG_TOLERANCE: u64 = 16;
-    fn snapshots_content_equal(a: &AccountSnapshot, b: &AccountSnapshot) -> bool {
+    fn snapshots_content_equal(a: &AccountSnapshot, b: &AccountUpdate) -> bool {
         a.owner == b.owner && a.data.as_ref() == b.data.as_ref()
     }
 
@@ -176,8 +174,7 @@ impl AccountStore {
         existing: &AccountSnapshot,
         update: &AccountUpdate,
     ) -> ArbResult<bool> {
-        let new_snapshot = update.clone().into_snapshot();
-        if Self::snapshots_content_equal(existing, &new_snapshot) {
+        if Self::snapshots_content_equal(existing, update) {
             return Ok(false);
         }
 
@@ -200,83 +197,106 @@ impl AccountStore {
         }
     }
 
-    pub fn apply(&self, update: AccountUpdate) -> ArbResult<()> {
-        if self.is_uncertain() {
-            return Err(ArbError::State(StateError::Uncertain));
-        }
+    fn apply_locked(
+        store: &mut HashMap<Pubkey, AccountSnapshot>,
+        update: AccountUpdate,
+        max_slot: &mut u64,
+    ) -> Result<(), ApplyRejection> {
         let key = update.pubkey;
-        let new_snapshot = update.clone().into_snapshot();
-        let mut store = self
-            .snapshots
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fork_info: Option<(u64, u64)> = match store.get(&key) {
-            Some(existing) if update.slot < existing.slot.0 => {
-                let gap = existing.slot.0.saturating_sub(update.slot);
-                // A packet a few slots behind, even if it arrives later, is a
-                // lagging RPC response. Keep the higher slot. A deep rewind is
-                // still a fork.
-                if update.received_at_ns <= existing.received_at_ns
-                    || gap <= Self::RPC_SLOT_LAG_TOLERANCE
-                {
-                    return Ok(());
-                }
-                Some((existing.slot.0, update.slot))
-            }
-            Some(existing) if update.slot == existing.slot.0 => {
-                let same_provider = update.provider == existing.provider;
-                if same_provider {
-                    if !Self::same_provider_tie_break(existing, &update) {
+        match store.entry(key) {
+            Entry::Occupied(mut occ) => {
+                let existing = occ.get();
+                if update.slot < existing.slot.0 {
+                    let gap = existing.slot.0.saturating_sub(update.slot);
+                    // A packet a few slots behind, even if it arrives later, is a
+                    // lagging RPC response. Keep the higher slot. A deep rewind is
+                    // still a fork.
+                    if update.received_at_ns <= existing.received_at_ns
+                        || gap <= Self::RPC_SLOT_LAG_TOLERANCE
+                    {
                         return Ok(());
                     }
-                } else {
-                    match Self::merge_same_slot_cross_provider(existing, &update) {
-                        Ok(false) => return Ok(()),
-                        Ok(true) => {}
-                        Err(err) => {
-                            drop(store);
-                            if matches!(err, ArbError::State(StateError::Uncertain)) {
-                                self.mark_uncertain(format!(
-                                    "same-slot multi-provider conflict for {key} at slot {}",
-                                    update.slot
-                                ));
+                    return Err(ApplyRejection::Fork {
+                        key,
+                        from: existing.slot.0,
+                        to: update.slot,
+                    });
+                }
+                if update.slot == existing.slot.0 {
+                    if update.provider == existing.provider {
+                        if !Self::same_provider_tie_break(existing, &update) {
+                            return Ok(());
+                        }
+                    } else {
+                        match Self::merge_same_slot_cross_provider(existing, &update) {
+                            Ok(false) => return Ok(()),
+                            Ok(true) => {}
+                            Err(_) => {
+                                return Err(ApplyRejection::CrossProviderConflict {
+                                    key,
+                                    slot: update.slot,
+                                });
                             }
-                            return Err(err);
                         }
                     }
                 }
-                store.insert(key, new_snapshot);
-                let mut head = self
-                    .head_slot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if update.slot > *head {
-                    *head = update.slot;
-                }
-                None
+                *max_slot = (*max_slot).max(update.slot);
+                *occ.get_mut() = update.into_snapshot();
             }
-            _ => {
-                store.insert(key, new_snapshot);
-                let mut head = self
-                    .head_slot
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if update.slot > *head {
-                    *head = update.slot;
-                }
-                None
+            Entry::Vacant(vac) => {
+                *max_slot = (*max_slot).max(update.slot);
+                vac.insert(update.into_snapshot());
             }
-        };
-        drop(store);
-        if let Some((from, to)) = fork_info {
-            self.mark_uncertain(format!("fork: {key} regressed from slot {from} to {to}"));
-            return Err(ArbError::State(StateError::ForkDetected {
-                key: key.to_string(),
-                from,
-                to,
-            }));
         }
         Ok(())
+    }
+
+    /// Apply a batch of updates under a single write lock and head-slot update.
+    pub fn apply_batch(&self, updates: impl IntoIterator<Item = AccountUpdate>) -> ArbResult<()> {
+        if self.is_uncertain() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let mut max_slot = 0u64;
+        let rejection = {
+            let mut store = self
+                .snapshots
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut rejection = None;
+            for update in updates {
+                if let Err(err) = Self::apply_locked(&mut store, update, &mut max_slot) {
+                    rejection = Some(err);
+                    break;
+                }
+            }
+            rejection
+        };
+        if max_slot > 0 {
+            self.head_slot.fetch_max(max_slot, Ordering::AcqRel);
+        }
+        if let Some(err) = rejection {
+            match err {
+                ApplyRejection::Fork { key, from, to } => {
+                    self.mark_uncertain(format!("fork: {key} regressed from slot {from} to {to}"));
+                    return Err(ArbError::State(StateError::ForkDetected {
+                        key: key.to_string(),
+                        from,
+                        to,
+                    }));
+                }
+                ApplyRejection::CrossProviderConflict { key, slot } => {
+                    self.mark_uncertain(format!(
+                        "same-slot multi-provider conflict for {key} at slot {slot}"
+                    ));
+                    return Err(ArbError::State(StateError::Uncertain));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, update: AccountUpdate) -> ArbResult<()> {
+        self.apply_batch(std::iter::once(update))
     }
 
     pub fn get(&self, key: &Pubkey) -> Option<AccountSnapshot> {
@@ -711,5 +731,41 @@ mod tests {
         assert_eq!(store.head_slot(), 100);
         store.observe_slot(105);
         assert_eq!(store.head_slot(), 105);
+    }
+
+    #[test]
+    fn repeated_external_faults_preserve_the_first_uncertainty_reason() {
+        let store = AccountStore::new();
+        store.mark_uncertain_external("first WebSocket disconnect");
+        store.mark_uncertain_external("repeated unhealthy batch");
+        assert!(store.is_uncertain());
+        assert_eq!(
+            store.uncertainty_reason().as_deref(),
+            Some("first WebSocket disconnect")
+        );
+    }
+
+    #[test]
+    fn apply_batch_updates_atomically_and_fails_closed_on_fork() {
+        let store = AccountStore::new();
+        let a = Pubkey::new_unique();
+        let b = Pubkey::new_unique();
+
+        store
+            .apply_batch([update(a, 50, 1), update(b, 55, 1)])
+            .unwrap();
+        assert_eq!(store.head_slot(), 55);
+        assert_eq!(store.get(&a).unwrap().slot, Slot(50));
+        assert_eq!(store.get(&b).unwrap().slot, Slot(55));
+
+        let mut fork = update(a, 10, 2);
+        fork.received_at_ns = UnixTimestampNs(10);
+        let err = store.apply_batch([update(b, 60, 2), fork]).unwrap_err();
+        assert!(matches!(
+            err,
+            ArbError::State(StateError::ForkDetected { .. })
+        ));
+        assert!(store.is_uncertain());
+        assert_eq!(store.head_slot(), 60);
     }
 }

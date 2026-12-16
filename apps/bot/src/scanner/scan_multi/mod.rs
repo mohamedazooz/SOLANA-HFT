@@ -20,7 +20,7 @@ use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
     derive_leg_direction,
-    optimizer::{optimize_loan_amount_analytical, SizingBounds},
+    optimizer::{optimize_loan_amount_with_tip, SizingBounds},
     ArbLoop, ExternalCosts, LegDirection, RouteHop,
 };
 use arb_tx::{
@@ -225,8 +225,9 @@ pub use run::run;
 #[cfg(test)]
 use candidates::route_kind;
 use candidates::{
-    build_candidates, build_global_candidates, count_multi_pool_pairs, prioritize_candidates,
-    route_bottleneck_liquidity_rank, route_kind_for_dexes, two_leg_candidate_identity,
+    build_candidates, build_candidates_bounded, build_global_candidates, count_multi_pool_pairs,
+    prioritize_candidates, route_bottleneck_liquidity_rank, route_kind_for_dexes,
+    two_leg_candidate_identity,
 };
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,

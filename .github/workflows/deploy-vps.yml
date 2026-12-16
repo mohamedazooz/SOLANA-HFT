@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: deploy-vps-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify-and-build:
@@ -46,8 +46,8 @@ jobs:
   deploy:
     name: Deploy Prebuilt Binary to VPS & Restart
     needs: verify-and-build
-    # A merge to main only builds an artifact; VPS restarts require an explicit manual dispatch.
-    if: github.event_name == 'workflow_dispatch' && vars.VPS_DEPLOY_ENABLED == 'true'
+    # Deploys automatically on pushes to main (and manual workflow_dispatch) when VPS_DEPLOY_ENABLED == 'true'.
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && vars.VPS_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -94,8 +94,9 @@ jobs:
             echo "::error::VPS_SSH_KEY is not a valid OpenSSH private key (check repo Secrets: multiline PEM, no extra quotes)."
             exit 1
           }
-          ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \
-            "mkdir -p $VPS_APP_DIR/bin $VPS_APP_DIR/logs $VPS_APP_DIR/data && cd $VPS_APP_DIR && git pull --ff-only origin main"
-          scp -i ~/.ssh/id_deploy -P "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new dist/bot "$VPS_USER@$VPS_HOST:$VPS_APP_DIR/bin/bot.new"
-          ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" -o StrictHostKeyChecking=accept-new "$VPS_USER@$VPS_HOST" \
-            "mv $VPS_APP_DIR/bin/bot.new $VPS_APP_DIR/bin/bot && chmod 755 $VPS_APP_DIR/bin/bot && sudo systemctl restart solana-hft && sudo systemctl is-active solana-hft"
+          SSH_OPTS="-o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15"
+          ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" $SSH_OPTS "$VPS_USER@$VPS_HOST" \
+            "mkdir -p $VPS_APP_DIR/bin $VPS_APP_DIR/logs $VPS_APP_DIR/data && cd $VPS_APP_DIR && git fetch origin main && git pull --ff-only origin main || true"
+          scp -C -i ~/.ssh/id_deploy -P "${VPS_PORT:-22}" $SSH_OPTS dist/bot "$VPS_USER@$VPS_HOST:$VPS_APP_DIR/bin/bot.new"
+          ssh -i ~/.ssh/id_deploy -p "${VPS_PORT:-22}" $SSH_OPTS "$VPS_USER@$VPS_HOST" \
+            "mv $VPS_APP_DIR/bin/bot.new $VPS_APP_DIR/bin/bot && chmod 755 $VPS_APP_DIR/bin/bot && sudo systemctl restart solana-hft && sleep 2 && sudo systemctl is-active solana-hft"

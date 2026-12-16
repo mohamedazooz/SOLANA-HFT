@@ -6,6 +6,12 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 > Production principal selection uses the analytical curve solver described below. Older Bellman/grid-search entries further down the changelog document the former implementation and remain for historical context.
 
+### Added / Changed — 2026-12-16 (Cycle optimization, live Telegram prices, ADR-0005/0006 & VPS CI/CD)
+- **Hot-path cycle optimization (`apps/bot/src/cycle.rs`)**: Consolidated `/prices` dashboard refreshes from four calls per cycle down to a single slot-cached refresh after execution and multi-hop stages; removed redundant `quote_exact_in` probes from rejected loops; added zero/non-finite divisor and pool-pair consistency guards in `compute_loop_prices` / `live_loop_market_context`; extracted shared alert and saturating metric helpers.
+- **Telegram live market context & Arabic explanations (`apps/bot/src/telegram_format.rs`, `apps/bot/src/telegram.rs`)**: Added `/prices`, live pool price & spread formatting with mint decimals, zero-borrow formatting fixes so rejected opportunities never render `0.000000` misleadingly, and interactive dashboard controls.
+- **Consensus-clock oracle & bounded exact principal sizing (`docs/adr/0005-consensus-clock-kamino-reserve-valuation.md`, `docs/adr/0006-bounded-exact-quote-principal-sizing.md`)**: Selected the freshest consensus-time Kamino reserve valuation and bounded exact-quote principal sizing across DEX/strategy/executor crates.
+- **Deployment & Hygiene (`.github/workflows/deploy-vps.yml`, `crates/arb-raydium`, `apps/bot/src/scanner/scan_multi/cu_probe.rs`)**: Enabled automatic `main` deployment gated by `VPS_DEPLOY_ENABLED == 'true'`, cleaned up Clippy strict lints, and synced `docs/10-bot-operations.md`.
+
 - Replaced production two-pool and multi-hop loan-amount candidate searches with piecewise analytical curve composition and a direct derivative solve. Added exact rational arithmetic, explicit CLMM/DLMM segment boundaries, Kamino liquidity/fee constraints, and bounded Jito profit-share regimes. Unsupported or insufficiently hydrated pool models fail closed; the selected size is quoted once and remains subject to final fee, risk, and simulation gates. See docs/12-analytical-dynamic-loan-sizing.md.
 - **All route selection and CU diagnostics:** route ranking and the read-only cu_probe now use the same closed-form analytical solver and one exact selected-size quote per route. Production code no longer calls the bounded amount-grid optimizer; the old API remains compatibility/test-only.
 

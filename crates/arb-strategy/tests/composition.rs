@@ -9,8 +9,10 @@ use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::{
     DexAdapter, DiscoveredKeys, FlashLoanSource, PoolMechanism, ProtocolQuote,
 };
+use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::optimizer::{
-    optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
+    optimize_loan_amount, optimize_loan_amount_scored, optimize_loan_amount_with_tip,
+    ScoredSizingOptions, SizingBounds,
 };
 use arb_strategy::risk::{KillSwitch, RiskGate};
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
@@ -1065,7 +1067,7 @@ fn optimizer_scored_api_uses_the_caller_objective() {
             depth_safety_bps: 10_000,
             costs: &zero_costs(),
             score: |plan: &arb_strategy::ArbPlan| {
-                (-(plan.loan_amount as i128), plan.net_profit_raw)
+                Ok((-(plan.loan_amount as i128), plan.net_profit_raw))
             },
         },
     )
@@ -1391,7 +1393,9 @@ fn depth_utilization_bps_monotonically_tightens_the_candidate_ceiling() {
                 depth_utilization_bps: utilization,
                 depth_safety_bps: 10_000,
                 costs: &zero_costs(),
-                score: |plan: &arb_strategy::ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
+                score: |plan: &arb_strategy::ArbPlan| {
+                    Ok((plan.net_profit_raw, plan.net_profit_raw))
+                },
             },
         )
         .expect("sizing succeeds")
@@ -1432,7 +1436,7 @@ fn adaptive_zero_budget_terminates_with_bounded_evaluations() {
             depth_utilization_bps: 10_000,
             depth_safety_bps: 10_000,
             costs: &zero_costs(),
-            score: |plan: &arb_strategy::ArbPlan| (plan.net_profit_raw, plan.net_profit_raw),
+            score: |plan: &arb_strategy::ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
         },
     )
     .expect("adaptive sizing succeeds");
@@ -1685,4 +1689,83 @@ fn multi_hop_tip_convergence_converges_on_real_adapters() {
         .all(|(leg, next)| next.consumed_input == leg.amount_out);
     assert!(chained, "each hop consumes the previous hop's exact output");
     assert!(report.passes <= 3);
+}
+
+#[test]
+fn optimizer_selects_max_net_after_size_dependent_jito_tip() {
+    let f = build_fixture(1u128 << 63, Some(None));
+    let loop_def = loop_of(&f);
+    let bounds = SizingBounds {
+        min_loan_amount: 1_000,
+        max_loan_amount: 1_015,
+    };
+    let costs = ExternalCosts {
+        network_fee_lamports: 1,
+        priority_fee_lamports: 0,
+        tip_lamports: 0,
+        raw_per_lamport: Some((1, 1)),
+    };
+    let tip_policy = ProfitSharePolicy {
+        profit_bps: 2_500,
+        raw_per_lamport: (1, 1),
+        min_tip_lamports: 1,
+        max_tip_lamports: 100,
+    };
+
+    let mut exhaustive_best: Option<i128> = None;
+    for amount in bounds.min_loan_amount..=bounds.max_loan_amount {
+        let Ok(plan) = evaluate_loop(&loop_def, &f.flash, &f.dex, &f.view, amount, &costs) else {
+            continue;
+        };
+        let gross = u128::try_from(plan.gross_profit_raw).unwrap_or(0);
+        let quoted_tip =
+            u64::try_from((gross * u128::from(tip_policy.profit_bps)) / 10_000).unwrap_or(u64::MAX);
+        let tip_lamports = if quoted_tip == 0 {
+            0
+        } else {
+            quoted_tip
+                .max(tip_policy.min_tip_lamports)
+                .min(tip_policy.max_tip_lamports)
+        };
+        let net = plan.net_profit_raw - i128::from(tip_lamports);
+        exhaustive_best = Some(exhaustive_best.map_or(net, |best| best.max(net)));
+    }
+
+    let report = optimize_loan_amount_with_tip(
+        &loop_def,
+        &f.flash,
+        &f.dex,
+        &f.view,
+        bounds,
+        64,
+        10_000,
+        10_000,
+        &costs,
+        Some(tip_policy),
+    )
+    .expect("tip-aware exact sizing succeeds");
+
+    let selected = evaluate_loop(
+        &loop_def,
+        &f.flash,
+        &f.dex,
+        &f.view,
+        report.plan.loan_amount,
+        &costs,
+    )
+    .expect("selected size remains exactly quotable");
+    let gross = u128::try_from(selected.gross_profit_raw).unwrap_or(0);
+    let quoted_tip =
+        u64::try_from((gross * u128::from(tip_policy.profit_bps)) / 10_000).unwrap_or(u64::MAX);
+    let selected_tip = if quoted_tip == 0 {
+        0
+    } else {
+        quoted_tip
+            .max(tip_policy.min_tip_lamports)
+            .min(tip_policy.max_tip_lamports)
+    };
+    let selected_net_after_tip = selected.net_profit_raw - i128::from(selected_tip);
+
+    assert_eq!(Some(selected_net_after_tip), exhaustive_best);
+    assert!(report.candidate_set_fully_evaluated());
 }

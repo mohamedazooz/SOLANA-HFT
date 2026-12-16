@@ -9,7 +9,7 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_analytical, SizingBounds, SizingReport};
+use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingBounds, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
@@ -40,9 +40,10 @@ pub struct LoopEvaluationOutcome {
     pub prepared: Option<PreparedLoop>,
 }
 
-/// Rank a candidate route for landing probability. This is a route-selection
-/// score at the caller's fixed probe amount; it is not the principal optimizer.
-/// Production loan sizing is performed separately by the analytical derivative.
+/// Rank an exact-quoted multi-hop candidate by landing-adjusted net value.
+/// The caller supplies the candidate's actual gross/net values and the tip
+/// already modeled in its costs; the score replaces that tip with the
+/// candidate-specific dynamic tip without double subtraction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn landing_ev_score_parts(
     gross_profit_raw: i128,
@@ -219,7 +220,13 @@ impl Engine {
         };
 
         let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-        let resolved = self.resolve_oracle_quote(&loop_def.loan_mint, clock.slot.0, now_ms)?;
+        let resolved = self.resolve_oracle_quote(
+            &loop_def.loan_mint,
+            &loop_def.flash_reserve,
+            clock.slot.0,
+            now_ms,
+            view.clock.unix_timestamp,
+        )?;
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
 
@@ -244,9 +251,11 @@ impl Engine {
             raw_per_lamport,
         };
 
-        // One derivative solve chooses the amount. The adapter curve is
-        // composed from one coherent snapshot; the exact quote path is called
-        // once for that amount and remains authoritative for all fee rounding.
+        // The analytical curve contributes boundary/optimum hints, but the
+        // executable amount is selected by a bounded exact-quote search. Each
+        // candidate pays the same fixed network-cost model; the dynamic Jito
+        // share is scored per candidate because it depends on gross profit.
+        // The selected quote remains authoritative for every protocol fee.
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
         let tip_policy = if tip_bps == 0 || self.risk.max_tip_lamports < MIN_BUNDLE_TIP_LAMPORTS {
             None
@@ -263,12 +272,15 @@ impl Engine {
                 max_tip_lamports: self.risk.max_tip_lamports,
             })
         };
-        let optimized = optimize_loan_amount_analytical(
+        let optimized = optimize_loan_amount_with_tip(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),
             &view,
             bounds,
+            self.strategy.optimizer_candidates,
+            self.strategy.borrow_liquidity_utilization_bps,
+            self.strategy.borrow_depth_safety_bps,
             &costs,
             tip_policy,
         );

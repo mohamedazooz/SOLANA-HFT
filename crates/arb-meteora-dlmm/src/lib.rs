@@ -7,7 +7,7 @@
 //!   never opens an RPC/WebSocket connection.
 //! - Missing, stale, or unsupported state is rejected explicitly.
 //! - Token-2022 transfer fees are supported (handled inside `commons` from mint
-//!   bytes); transfer hooks are rejected — the adapter never emits a swap2
+//!   bytes); only fully revoked hooks are accepted; active hooks reject because swap2
 //!   instruction with hook remaining-accounts it cannot quote for.
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
@@ -36,9 +36,15 @@ use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use solana_sdk::clock::Clock;
 use spl_token_2022::extension::default_account_state::DefaultAccountState;
+use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{AccountState, Mint};
 use std::collections::HashMap;
+
+fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
+    Option::<Pubkey>::from(hook.authority).is_none()
+        && Option::<Pubkey>::from(hook.program_id).is_none()
+}
 
 pub mod pda;
 use pda::PdaDeriver;
@@ -560,10 +566,18 @@ impl MeteoraDlmmAdapter {
                     }
                 }
                 ExtensionType::TransferHook => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "mint {} has a transfer-hook extension; hooks are not supported",
-                        snap.pubkey
-                    ))));
+                    let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+                        ArbError::Decode(DecodeError::Malformed {
+                            field: "mint_transfer_hook",
+                            reason: format!("{}: {error}", snap.pubkey),
+                        })
+                    })?;
+                    if !transfer_hook_is_fully_revoked(hook) {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                            snap.pubkey
+                        ))));
+                    }
                 }
                 other => {
                     return Err(ArbError::Risk(RiskRejection::PoolState(format!(
@@ -1562,7 +1576,17 @@ impl DexAdapter for MeteoraDlmmAdapter {
 
         let max_take = u8::try_from(self.max_bin_arrays).unwrap_or(u8::MAX);
         let mut take_count = self.bin_array_take_count;
-        let (state, bitmap_ext, required_accounts, spot_price_x64, quote) = loop {
+        let (
+            lb_pair,
+            _bitmap_ext_key,
+            mint_x,
+            mint_y,
+            bitmap_ext,
+            required_accounts,
+            traversed_aux_accounts,
+            spot_price_x64,
+            quote,
+        ) = loop {
             let state = self.load_quote_state_with_take(pool, view, swap_for_y, take_count)?;
             validate_quote_preconditions(pool, &state.lb_pair, &view.clock)?;
             let bitmap_ext = self.optional_bitmap_extension(&state, view)?;
@@ -1590,24 +1614,49 @@ impl DexAdapter for MeteoraDlmmAdapter {
             };
 
             let loaded_count = state.bin_array_keys.len();
-            let bin_arrays = state.bin_arrays.clone();
+            let traversed_aux_accounts = Self::traversed_bin_array_keys_for_input(
+                &state,
+                swap_for_y,
+                amount_in,
+                view.clock.unix_timestamp,
+            );
+            let QuoteState {
+                lb_pair,
+                bitmap_ext_key,
+                bin_arrays,
+                mint_x,
+                mint_y,
+                ..
+            } = state;
             match quote_exact_in(
                 *pool,
-                &state.lb_pair,
+                &lb_pair,
                 amount_in,
                 swap_for_y.0,
                 bin_arrays,
                 bitmap_ext.as_ref(),
                 &clock,
-                &state.mint_x,
-                &state.mint_y,
+                &mint_x,
+                &mint_y,
             ) {
-                Ok(q) => break (state, bitmap_ext, required_accounts, spot_price_x64, q),
+                Ok(q) => {
+                    break (
+                        lb_pair,
+                        bitmap_ext_key,
+                        mint_x,
+                        mint_y,
+                        bitmap_ext,
+                        required_accounts,
+                        traversed_aux_accounts,
+                        spot_price_x64,
+                        q,
+                    )
+                }
                 Err(e) => {
                     let msg = e.to_string();
                     if bitmap_ext.is_none() && msg.contains("BitmapExtensionAccountIsNotProvided") {
                         return Err(ArbError::Risk(RiskRejection::MissingAccount(
-                            state.bitmap_ext_key.to_string(),
+                            bitmap_ext_key.to_string(),
                         )));
                     }
                     if take_count < max_take
@@ -1648,19 +1697,9 @@ impl DexAdapter for MeteoraDlmmAdapter {
         };
 
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
-            (
-                state.lb_pair.token_x_mint,
-                state.lb_pair.token_y_mint,
-                &state.mint_x,
-                &state.mint_y,
-            )
+            (lb_pair.token_x_mint, lb_pair.token_y_mint, &mint_x, &mint_y)
         } else {
-            (
-                state.lb_pair.token_y_mint,
-                state.lb_pair.token_x_mint,
-                &state.mint_y,
-                &state.mint_x,
-            )
+            (lb_pair.token_y_mint, lb_pair.token_x_mint, &mint_y, &mint_x)
         };
         let input_transfer_fee =
             calculate_transfer_fee_excluded_amount(input_mint_account, amount_in, view.clock.epoch)
@@ -1673,7 +1712,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
         )
         .map_err(|e| protocol_err("dlmm output transfer fee", e))?
         .transfer_fee;
-        let fee_mint = if state.lb_pair.fee_on_input(swap_for_y.0) {
+        let fee_mint = if lb_pair.fee_on_input(swap_for_y.0) {
             input_mint
         } else {
             output_mint
@@ -1707,12 +1746,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
             // protocol_fee only. There is no ending bin on that struct, and
             // the fee-aware depth walk is not a quote, so this stays unset.
             end_bin: None,
-            traversed_aux_accounts: Self::traversed_bin_array_keys_for_input(
-                &state,
-                swap_for_y,
-                amount_in,
-                view.clock.unix_timestamp,
-            ),
+            traversed_aux_accounts,
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
@@ -1912,5 +1946,30 @@ mod analytical_curve_tests {
             dlmm_fee_adjusted_marginal_rate(2 * q64, true, fee_rate),
             Some((99, 50))
         );
+    }
+}
+
+#[cfg(test)]
+mod transfer_hook_revocation_tests {
+    use super::{transfer_hook_is_fully_revoked, TransferHook};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn only_fully_revoked_transfer_hooks_are_inert() {
+        assert!(transfer_hook_is_fully_revoked(&TransferHook::default()));
+        let active_program = TransferHook {
+            program_id: Some(Pubkey::new_from_array([7; 32]))
+                .try_into()
+                .expect("valid nonzero hook program"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_program));
+        let active_authority = TransferHook {
+            authority: Some(Pubkey::new_from_array([9; 32]))
+                .try_into()
+                .expect("valid nonzero hook authority"),
+            ..TransferHook::default()
+        };
+        assert!(!transfer_hook_is_fully_revoked(&active_authority));
     }
 }

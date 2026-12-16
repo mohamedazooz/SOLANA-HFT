@@ -253,8 +253,22 @@ fn probe_candidate_cu(
         candidate.wsol_reserve,
         &[candidate.pool_a, candidate.pool_b],
     )?;
-    let costs = &cost_quote.costs;
-    let sizing = optimize_loan_amount_analytical(
+    let mut costs = cost_quote.costs;
+    let tip_policy = cost_quote
+        .jito_tip_profit_bps
+        .map(|profit_bps| {
+            let raw_per_lamport = costs
+                .raw_per_lamport
+                .ok_or("dynamic Jito tip requires a complete loan-mint lamport valuation")?;
+            Ok::<_, Box<dyn Error>>(arb_strategy::analytical::ProfitSharePolicy {
+                profit_bps,
+                raw_per_lamport,
+                min_tip_lamports: cost_quote.min_jito_tip_lamports,
+                max_tip_lamports: cost_quote.max_tip_lamports,
+            })
+        })
+        .transpose()?;
+    let sizing = optimize_loan_amount_with_tip(
         &loop_def,
         flash,
         dex,
@@ -263,8 +277,11 @@ fn probe_candidate_cu(
             min_loan_amount: configured_min_loan_amount()?,
             max_loan_amount: reserve_available,
         },
-        costs,
-        None,
+        0,
+        5_000,
+        10_000,
+        &costs,
+        tip_policy,
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
@@ -274,9 +291,27 @@ fn probe_candidate_cu(
         )
         .into()
     })?;
-    let plan = sizing.plan;
+    let mut plan = sizing.plan;
+    let mut selected_tip_lamports = costs.tip_lamports;
+    if let Some(policy) = tip_policy {
+        let calculated = dynamic_tip_lamports(
+            plan.gross_profit_raw,
+            policy.profit_bps,
+            Some(policy.raw_per_lamport),
+            policy.max_tip_lamports,
+        )?;
+        selected_tip_lamports = if calculated == 0 {
+            0
+        } else {
+            calculated
+                .max(policy.min_tip_lamports)
+                .min(policy.max_tip_lamports)
+        };
+        costs.tip_lamports = selected_tip_lamports;
+        plan.reprice_external_costs(&costs)?;
+    }
 
-    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, costs) {
+    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, &costs) {
         Ok(result) => result,
         Err(error) => serde_json::json!({
             "status": "failed",
@@ -295,10 +330,16 @@ fn probe_candidate_cu(
         "mid_mint": candidate.mid_mint.to_string(),
         "reserve_available": reserve_available.to_string(),
         "loan_amount": plan.loan_amount.to_string(),
-        "sizing_algorithm": "analytical_piecewise_mobius_one_selected_size_quote",
+        "sizing_algorithm": "bounded_exact_quotes_max_net_profit_after_fees",
         "loan_amount_quote_evaluations": sizing.evaluated,
+        "loan_amount_candidate_set": sizing.total_candidates,
+        "loan_amount_infeasible_candidates": sizing.infeasible,
+        "loan_amount_skipped_by_budget": sizing.skipped_by_budget,
+        "loan_amount_analytic_seed": sizing.analytic_estimate.map(|amount| amount.to_string()),
         "total_repayment": plan.total_repayment.to_string(),
         "net_profit_raw": plan.net_profit_raw,
+        "jito_tip_lamports": selected_tip_lamports,
+        "cost_lamports_total": plan.cost_lamports,
         "costs_complete": cost_quote.costs_complete,
         "cost_inputs": {
             "base_fee_lamports_configured": cost_quote.base_fee_configured,

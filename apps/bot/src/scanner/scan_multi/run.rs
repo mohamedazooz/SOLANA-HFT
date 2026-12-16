@@ -402,20 +402,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(10_000)
         .clamp(1, 250_000);
-    let mut candidates = if sol_base_only {
-        build_global_candidates(
+    let (mut candidates, route_candidate_limit_reached) = if sol_base_only {
+        let candidates = build_global_candidates(
             &pools,
             &strategy_reserves,
             max_route_hops,
             max_route_candidates,
+        );
+        let limit_reached = candidates.len() >= max_route_candidates;
+        (candidates, limit_reached)
+    } else {
+        build_candidates_bounded(
+            &pools,
+            &strategy_reserves,
+            wsol_reserve,
+            max_route_candidates,
         )
-    } else {
-        build_candidates(&pools, &strategy_reserves, wsol_reserve)
-    };
-    let route_candidate_limit_reached = if sol_base_only {
-        candidates.len() >= max_route_candidates
-    } else {
-        candidates.len() > max_route_candidates
     };
 
     let discovered_route_candidate_count = candidates.len();
@@ -1104,7 +1106,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     max_route_candidates,
                 )
             } else {
-                build_candidates(&fresh_pools, &fresh_strategy_reserves, fresh_wsol_reserve)
+                build_candidates_bounded(
+                    &fresh_pools,
+                    &fresh_strategy_reserves,
+                    fresh_wsol_reserve,
+                    max_route_candidates,
+                )
+                .0
             };
             prioritize_candidates(&mut fresh_candidates);
 

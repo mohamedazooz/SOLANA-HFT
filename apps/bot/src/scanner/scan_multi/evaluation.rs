@@ -1,21 +1,19 @@
 use super::*;
-use arb_strategy::analytical::ProfitSharePolicy;
 
-/// Scanner-facing diagnostics for the one-shot analytical sizing path.
-struct AnalyticalSizingReport {
+/// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
+/// the best candidate found inside the finite search budget; it is not a proof
+/// that every raw integer in a large feasible interval was evaluated.
+struct BoundedExactSizingReport {
     plan: arb_strategy::graph::MultiHopArbPlan,
-    curve_segments: usize,
+    candidates_evaluated: usize,
+    candidates_infeasible: usize,
+    tip_convergence_passes: usize,
     exact_selected_route_quotes: usize,
     elapsed_ns: u64,
-    continuous_model_maximum_proven: bool,
 }
 
-impl AnalyticalSizingReport {
-    fn analytical_maximum_proven(&self) -> bool {
-        self.continuous_model_maximum_proven
-    }
-
-    fn profitable_loan_amount(&self) -> Option<u64> {
+impl BoundedExactSizingReport {
+    fn selected_profitable_loan_amount(&self) -> Option<u64> {
         (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
     }
 }
@@ -252,9 +250,11 @@ fn evaluate_candidate_inner(
     let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
     let discovery_snapshot_elapsed_us =
         u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&bootstrap, &discovery_view, &hop.pool)?;
-    }
+    // Pools can legitimately move between the bootstrap read and dependency
+    // hydration. The discovery_view is a newer coherent same-slot snapshot;
+    // re-discover every direction from that state below. Only require the
+    // pool to remain unchanged between this final dependency-discovery state
+    // and the snapshot that will actually be used for quoting.
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
     let refined_discovery_started_at = Instant::now();
@@ -298,7 +298,7 @@ fn evaluate_candidate_inner(
         3usize
     };
     for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&bootstrap, &view, &hop.pool)?;
+        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
     view.coherent(0)?;
 
@@ -375,8 +375,10 @@ fn evaluate_candidate_inner(
         u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let mut modeled_costs = cost_quote.costs;
 
-    // The scanner uses the same exact piecewise analytical sizing as the live
-    // engine. No loan-amount grid, Bellman probe, or tip-driven re-sizing pass.
+    // The scanner and live executor both use a bounded exact-quote search.
+    // Every candidate is quoted against this coherent snapshot and ranked
+    // after its own dynamic Jito tip; no continuous model point is treated as
+    // an executable or globally optimal principal.
     let optimizer_started = Instant::now();
     let max_route_hops = candidate
         .route_hops
@@ -384,52 +386,42 @@ fn evaluate_candidate_inner(
         .clamp(2, arb_strategy::graph::MAX_ROUTE_HOPS);
     let tip_bps = cost_quote.jito_tip_profit_bps;
     let fixed_tip_lamports = modeled_costs.tip_lamports;
-    let tip_policy = match tip_bps {
-        Some(bps) if bps > 0 && cost_quote.max_tip_lamports >= cost_quote.min_jito_tip_lamports => {
-            if bps >= 10_000 {
-                return Err(
-                    "Jito profit-share must be below 10000 bps for positive-net sizing".into(),
-                );
-            }
-            let raw_per_lamport = cost_quote.costs.raw_per_lamport.ok_or_else(|| {
-                "dynamic Jito tip requires a loan-mint lamport valuation".to_string()
-            })?;
-            Some(ProfitSharePolicy {
-                profit_bps: bps,
-                raw_per_lamport,
-                min_tip_lamports: cost_quote.min_jito_tip_lamports,
-                max_tip_lamports: cost_quote.max_tip_lamports,
-            })
-        }
-        _ => None,
-    };
     let route = arb_strategy::graph::MultiHopRoute {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
         hops: candidate.route_hops.clone(),
     };
-    let convergence = arb_strategy::graph::converge_multi_hop_tip_analytical(
-        arb_strategy::graph::MultiHopAnalyticalRequest {
-            route: &route,
-            flash_source: flash,
-            dex,
-            view: &view,
-            bounds: SizingBounds {
-                min_loan_amount,
-                max_loan_amount: reserve_available,
-            },
-            costs: &mut modeled_costs,
-            tip_policy,
+    let convergence = arb_strategy::graph::converge_multi_hop_tip_with_sizing_scored(
+        &route,
+        flash,
+        dex,
+        &view,
+        SizingBounds {
+            min_loan_amount,
+            max_loan_amount: reserve_available,
         },
+        0,
+        &mut modeled_costs,
         |gross_profit_raw| match tip_bps {
             Some(bps) => resolve_dynamic_tip(gross_profit_raw, bps, &cost_quote)
                 .map_err(|error| arb_errors::ArbError::Optimizer(error.to_string())),
             None => Ok(fixed_tip_lamports),
         },
+        4,
+        |plan, modeled_tip_lamports| {
+            score_multi_hop_after_candidate_tip(
+                plan,
+                modeled_tip_lamports,
+                &candidate.loan_mint,
+                tip_bps,
+                fixed_tip_lamports,
+                &cost_quote,
+            )
+        },
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; analytical sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
+            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
             cost_quote.priority_fee_source,
             cost_quote.priority_fee_sample_count,
             cost_quote.priority_fee_percentile_bps,
@@ -445,21 +437,20 @@ fn evaluate_candidate_inner(
         )
         .into()
     })?;
-    let analytical_curve_segments = convergence.analytical_curve_segments;
     let route_quote_count = convergence.plan.legs.len();
     let elapsed_ns = u64::try_from(optimizer_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    let analytical = AnalyticalSizingReport {
+    let bounded = BoundedExactSizingReport {
         plan: convergence.plan,
-        curve_segments: analytical_curve_segments,
+        candidates_evaluated: convergence.candidates_evaluated,
+        candidates_infeasible: convergence.candidates_infeasible,
+        tip_convergence_passes: convergence.passes,
         exact_selected_route_quotes: route_quote_count,
         elapsed_ns,
-        continuous_model_maximum_proven: convergence.continuous_model_maximum_proven,
     };
-    let analytical_optimizer_pipeline_elapsed_us = analytical.elapsed_ns / 1_000;
+    let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
-    let analytical_maximum_proven = analytical.analytical_maximum_proven();
-    let best_profitable_loan_amount = analytical.profitable_loan_amount();
-    let optimal_loan_amount = if costs_complete && analytical_maximum_proven {
+    let best_profitable_loan_amount = bounded.selected_profitable_loan_amount();
+    let selected_candidate_loan_amount = if costs_complete {
         best_profitable_loan_amount
     } else {
         None
@@ -467,18 +458,18 @@ fn evaluate_candidate_inner(
 
     let costs = &modeled_costs;
 
-    let selected_hop_a = analytical
+    let selected_hop_a = bounded
         .plan
         .route
         .hops
         .first()
-        .ok_or("analytical solver returned an empty route")?;
-    let selected_hop_b = analytical
+        .ok_or("bounded exact-quote search returned an empty route")?;
+    let selected_hop_b = bounded
         .plan
         .route
         .hops
         .last()
-        .ok_or("analytical solver returned an empty route")?;
+        .ok_or("bounded exact-quote search returned an empty route")?;
     let selected_pool_a = selected_hop_a.pool;
     let selected_pool_b = selected_hop_b.pool;
     let selected_mid_mint = selected_hop_a.direction.output_mint;
@@ -498,14 +489,14 @@ fn evaluate_candidate_inner(
     };
     let selected_pool_a_dex = route_dex_for_pool(selected_pool_a);
     let selected_pool_b_dex = route_dex_for_pool(selected_pool_b);
-    let selected_route_dexes = analytical
+    let selected_route_dexes = bounded
         .plan
         .route
         .hops
         .iter()
         .map(|hop| route_dex_for_pool(hop.pool))
         .collect::<Vec<_>>();
-    let selected_route_hop_count = analytical.plan.route.hops.len();
+    let selected_route_hop_count = bounded.plan.route.hops.len();
     let selected_loop = ArbLoop {
         flash_reserve: candidate.flash_reserve,
         loan_mint: candidate.loan_mint,
@@ -519,12 +510,12 @@ fn evaluate_candidate_inner(
     } else {
         SpreadVerdict::Unknown
     };
-    let selected_route_steps = analytical
+    let selected_route_steps = bounded
         .plan
         .route
         .hops
         .iter()
-        .zip(analytical.plan.legs.iter())
+        .zip(bounded.plan.legs.iter())
         .enumerate()
         .map(|(index, (hop, quote))| {
             serde_json::json!({
@@ -548,7 +539,7 @@ fn evaluate_candidate_inner(
             })
         })
         .collect::<Vec<_>>();
-    let selected_route_pool_depths = analytical
+    let selected_route_pool_depths = bounded
         .plan
         .route
         .hops
@@ -582,7 +573,7 @@ fn evaluate_candidate_inner(
     // values. Real N-hop composition happens in arb-tx
     // (`compose_multi_hop_flash_arb`) and is exercised end-to-end by
     // `simulate_multi_hop_plan` before any submission decision.
-    let plan = analytical.plan.execution_shim();
+    let plan = bounded.plan.execution_shim();
 
     let gross_edge_bps = edge_bps(plan.gross_profit_raw, plan.loan_amount);
     let after_modeled_costs_edge_bps = edge_bps(plan.net_profit_raw, plan.loan_amount);
@@ -595,8 +586,8 @@ fn evaluate_candidate_inner(
         u128::from(plan.leg_b.consumed_input),
     );
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
-    if plan.net_profit_raw > 0 && costs_complete && !analytical_maximum_proven {
-        status = "positive_estimate_analytical_model_incomplete";
+    if plan.net_profit_raw > 0 && costs_complete {
+        status = "positive_candidate_bounded_exact_search_not_global_proof";
     }
     let net_profit = if costs_complete {
         serde_json::Value::String(plan.net_profit_raw.to_string())
@@ -605,7 +596,7 @@ fn evaluate_candidate_inner(
     };
     let is_sol_loan = candidate.loan_mint == WSOL_MINT && loan_mint_decimals == 9;
     let sol_amount = |raw: i128| is_sol_loan.then(|| format_sol_from_lamports(raw));
-    let simulation = if optimal_loan_amount.is_some() {
+    let simulation = if selected_candidate_loan_amount.is_some() {
         if scan_simulate_enabled() {
             match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
@@ -613,7 +604,7 @@ fn evaluate_candidate_inner(
                         match ensure_multi_hop_simulation_prerequisites(
                             urls,
                             &payer,
-                            &analytical.plan.route,
+                            &bounded.plan.route,
                             &view,
                         ) {
                             Err(error) => {
@@ -627,7 +618,7 @@ fn evaluate_candidate_inner(
                                     flash,
                                     dex,
                                     &view,
-                                    &analytical.plan,
+                                    &bounded.plan,
                                     costs,
                                 ) {
                                     Ok(result) => {
@@ -681,16 +672,18 @@ fn evaluate_candidate_inner(
         } else if !cost_quote.costs_complete {
             "external_cost_inputs_are_incomplete"
         } else {
-            "analytical_curve_coverage_or_model_incomplete"
+            "no_positive_candidate_in_bounded_exact_quote_search"
         };
         serde_json::json!({"status":"skipped","reason":reason})
     };
 
-    let analytical_coverage_diagnostics = serde_json::json!({
-        "curve_segments_composed": analytical.curve_segments,
-        "exact_selected_route_quotes": analytical.exact_selected_route_quotes,
-        "loan_amount_grid_or_probe_count": 0,
-        "continuous_model_maximum_proven_within_certified_feasible_domain": analytical_maximum_proven
+    let exact_candidate_search_diagnostics = serde_json::json!({
+        "algorithm": "depth_aware_bounded_exact_quotes",
+        "candidates_evaluated": bounded.candidates_evaluated,
+        "candidates_infeasible": bounded.candidates_infeasible,
+        "tip_convergence_passes": bounded.tip_convergence_passes,
+        "exact_selected_route_quotes": bounded.exact_selected_route_quotes,
+        "raw_integer_domain_exhaustively_proven": false
     });
 
     let fee_and_optimizer_diagnostics = serde_json::json!({
@@ -704,7 +697,7 @@ fn evaluate_candidate_inner(
         "jito_tip_minimum_lamports": cost_quote.min_jito_tip_lamports,
         "valuation_fallback_reason": cost_quote.valuation_fallback_reason,
         "min_loan_amount_raw": min_loan_amount,
-        "amount_candidate_search_enabled": false
+        "amount_candidate_search_enabled": true
     });
 
     let mut sorted_monitored_keys = monitored_keys
@@ -731,10 +724,12 @@ fn evaluate_candidate_inner(
     );
     put!("profit_currency_mint", candidate.loan_mint);
     put!("profit_currency_decimals", loan_mint_decimals);
+    put!("optimal_loan_amount_sol", None::<String>);
     put!(
-        "optimal_loan_amount_sol",
+        "selected_candidate_loan_amount_sol",
         if is_sol_loan {
-            optimal_loan_amount.map(|amount| format_sol_from_lamports(i128::from(amount)))
+            selected_candidate_loan_amount
+                .map(|amount| format_sol_from_lamports(i128::from(amount)))
         } else {
             None
         }
@@ -882,43 +877,51 @@ fn evaluate_candidate_inner(
     put!("after_modeled_costs_edge_bps", after_modeled_costs_edge_bps);
     put!(
         "optimizer_objective",
-        "maximize_modeled_net_profit_within_certified_piecewise_curve_domain_then_exact_quote_selected_size"
+        "maximize_exact_net_profit_after_flash_swap_transfer_network_priority_and_jito_costs_within_bounded_candidate_set"
     );
     put!(
         "optimizer_search_scope",
-        "piecewise_rational_amm_curve_composition_and_analytic_derivative_root; one selected-size exact quote; no loan-amount grid or probing"
+        "depth-aware bounded integer candidate set; every candidate exact-quoted; local refinement; no global proof over every raw unit"
     );
     put!("optimizer_route_hop_limit", max_route_hops);
     put!("optimizer_route_pool_count", route_pool_keys.len());
     put!("optimizer_route_graph_pool_count", route_pool_keys.len());
     put!(
         "continuous_model_maximum_proven_within_certified_feasible_domain",
-        analytical_maximum_proven
+        false
     );
+    put!("global_integer_domain_maximum_proven", false);
     put!(
         "optimizer_algorithm",
-        "piecewise_rational_analytic_derivative"
+        "depth_aware_bounded_exact_quote_search"
     );
     put!(
-        "analytical_objective",
-        "piecewise Mobius route composition; analytical stationary roots and cost-regime boundaries"
+        "exact_quote_objective",
+        "maximum_net_profit_after_all_modeled_costs_with_candidate_specific_jito_tip"
     );
-    put!("analytical_curve_segments", analytical.curve_segments);
+    put!("analytical_curve_segments", 0usize);
     put!(
         "exact_selected_route_quotes",
-        analytical.exact_selected_route_quotes
+        bounded.exact_selected_route_quotes
     );
-    put!("optimizer_exact_amount_evaluations", 1usize);
-    put!("optimizer_amount_grid_enabled", false);
-    put!("analytical_curve_coverage", analytical_coverage_diagnostics);
+    put!(
+        "optimizer_exact_amount_evaluations",
+        bounded.candidates_evaluated
+    );
+    put!("optimizer_amount_grid_enabled", true);
+    put!("exact_candidate_search", exact_candidate_search_diagnostics);
     put!("pool_depths", selected_route_pool_depths);
-    put!("optimizer_elapsed_ns", analytical.elapsed_ns);
+    put!("optimizer_elapsed_ns", bounded.elapsed_ns);
     put!("flash_reserve_available_raw", reserve_available);
     put!(
         "flash_loan_fee_sf",
         reserve_state.config.fees.flash_loan_fee_sf
     );
-    put!("optimal_loan_amount_raw", optimal_loan_amount);
+    put!("optimal_loan_amount_raw", None::<u64>);
+    put!(
+        "selected_candidate_loan_amount_raw",
+        selected_candidate_loan_amount
+    );
     put!("best_evaluated_loan_amount_raw", plan.loan_amount);
     put!(
         "best_evaluated_profit_after_modeled_costs_raw",
@@ -926,19 +929,19 @@ fn evaluate_candidate_inner(
     );
     put!(
         "profitable_loan_amount_available",
-        optimal_loan_amount.is_some()
+        selected_candidate_loan_amount.is_some()
     );
     put!("leg_a_amount_out_raw", plan.leg_a.amount_out);
     put!("leg_b_amount_out_raw", plan.leg_b.amount_out);
-    put!("multi_hop_total_legs", analytical.plan.legs.len());
+    put!("multi_hop_total_legs", bounded.plan.legs.len());
     put!(
         "multi_hop_aggregate_fee_components",
         serde_json::json!({
-            "dex_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.fee).collect::<Vec<_>>(),
-            "protocol_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.protocol_fee).collect::<Vec<_>>(),
-            "creator_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.creator_fee).collect::<Vec<_>>(),
-            "input_transfer_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.input_transfer_fee).collect::<Vec<_>>(),
-            "output_transfer_fee_raw_by_hop": analytical.plan.legs.iter().map(|leg| leg.output_transfer_fee).collect::<Vec<_>>()
+            "dex_fee_raw_by_hop": bounded.plan.legs.iter().map(|leg| leg.fee).collect::<Vec<_>>(),
+            "protocol_fee_raw_by_hop": bounded.plan.legs.iter().map(|leg| leg.protocol_fee).collect::<Vec<_>>(),
+            "creator_fee_raw_by_hop": bounded.plan.legs.iter().map(|leg| leg.creator_fee).collect::<Vec<_>>(),
+            "input_transfer_fee_raw_by_hop": bounded.plan.legs.iter().map(|leg| leg.input_transfer_fee).collect::<Vec<_>>(),
+            "output_transfer_fee_raw_by_hop": bounded.plan.legs.iter().map(|leg| leg.output_transfer_fee).collect::<Vec<_>>()
         })
     );
     put!("total_repayment_raw", plan.total_repayment);
@@ -1014,11 +1017,51 @@ fn evaluate_candidate_inner(
             "final_snapshot_reused_discovery_view": final_snapshot_reused_discovery_view,
             "snapshot_fetch_calls": snapshot_fetch_calls,
             "external_costs": external_costs_elapsed_us,
-            "analytical_optimizer_pipeline": analytical_optimizer_pipeline_elapsed_us
+            "bounded_exact_optimizer_pipeline": bounded_optimizer_pipeline_elapsed_us
         })
     );
 
     Ok(Value::Object(report))
+}
+
+fn score_multi_hop_after_candidate_tip(
+    plan: &arb_strategy::graph::MultiHopArbPlan,
+    modeled_tip_lamports: u64,
+    loan_mint: &solana_pubkey::Pubkey,
+    tip_bps: Option<u16>,
+    fixed_tip_lamports: u64,
+    cost_quote: &pricing::ExternalCostQuote,
+) -> (i128, i128) {
+    let candidate_tip_lamports = match tip_bps {
+        Some(bps) => match resolve_dynamic_tip(plan.gross_profit_raw, bps, cost_quote) {
+            Ok(tip) => tip,
+            Err(_) => return (i128::MIN, i128::MIN),
+        },
+        None => fixed_tip_lamports,
+    };
+    let convert_tip = |lamports: u64| -> Option<i128> {
+        if lamports == 0 {
+            return Some(0);
+        }
+        let ratio = cost_quote.costs.raw_per_lamport?;
+        let raw =
+            arb_strategy::convert_costs_conservative(lamports, loan_mint, Some(ratio)).ok()?;
+        i128::try_from(raw).ok()
+    };
+    let Some(modeled_tip_raw) = convert_tip(modeled_tip_lamports) else {
+        return (i128::MIN, i128::MIN);
+    };
+    let Some(candidate_tip_raw) = convert_tip(candidate_tip_lamports) else {
+        return (i128::MIN, i128::MIN);
+    };
+    let Some(net_before_candidate_tip) = plan.net_profit_raw.checked_add(modeled_tip_raw) else {
+        return (i128::MIN, i128::MIN);
+    };
+    let Some(net_after_candidate_tip) = net_before_candidate_tip.checked_sub(candidate_tip_raw)
+    else {
+        return (i128::MIN, i128::MIN);
+    };
+    (net_after_candidate_tip, net_after_candidate_tip)
 }
 
 fn resolve_dynamic_tip(

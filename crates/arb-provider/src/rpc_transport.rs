@@ -137,11 +137,15 @@ impl PooledRpcTransport {
             "method": method,
             "params": params,
         });
+        self.call_url_body(url, method, &body)
+    }
+
+    fn call_url_body(&self, url: &str, method: &str, body: &Value) -> ArbResult<Value> {
         let response = self
             .agent
             .post(url)
             .header("content-type", "application/json")
-            .send_json(&body)
+            .send_json(body)
             .map_err(|e| {
                 let msg = e.to_string().replace(url, &redact_url(url));
                 ArbError::Provider(ProviderError::Transport(format!("{method}: {msg}")))
@@ -171,6 +175,12 @@ impl PooledRpcTransport {
     /// Calls `method` across healthy endpoints with automatic failover.
     /// If all endpoints are currently in cooldown, tries them once in order as a last resort.
     pub fn call_with_failover(&self, method: &str, params: Value) -> ArbResult<Value> {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
         let now = Self::now_ms();
         let mut tried_any = false;
         let mut last_err = None;
@@ -179,7 +189,7 @@ impl PooledRpcTransport {
                 continue;
             }
             tried_any = true;
-            match self.call_url(url, method, params.clone()) {
+            match self.call_url_body(url, method, &body) {
                 Ok(val) => {
                     self.mark_success(idx);
                     return Ok(val);
@@ -192,7 +202,7 @@ impl PooledRpcTransport {
         }
         if !tried_any {
             for (idx, url) in self.endpoints.iter().enumerate() {
-                match self.call_url(url, method, params.clone()) {
+                match self.call_url_body(url, method, &body) {
                     Ok(val) => {
                         self.mark_success(idx);
                         return Ok(val);
@@ -239,7 +249,41 @@ impl PooledRpcTransport {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    fn drain_http_request(stream: &mut TcpStream) {
+        let mut req = Vec::new();
+        let mut buf = [0u8; 2048];
+        let header_end = loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break None;
+            }
+            req.extend_from_slice(&buf[..n]);
+            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                break Some(pos + 4);
+            }
+        };
+        if let Some(hdr_end) = header_end {
+            let headers = String::from_utf8_lossy(&req[..hdr_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while req.len() < hdr_end + content_len {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
 
     #[test]
     fn pooled_transport_fails_over_and_simulates_v1() {
@@ -251,37 +295,7 @@ mod tests {
         let good_addr = good_listener.local_addr().unwrap();
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = good_listener.accept().unwrap();
-            let mut req = Vec::new();
-            let mut buf = [0u8; 2048];
-            let header_end = loop {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break None;
-                }
-                req.extend_from_slice(&buf[..n]);
-                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break Some(pos + 4);
-                }
-            };
-            if let Some(hdr_end) = header_end {
-                let headers = String::from_utf8_lossy(&req[..hdr_end]);
-                let content_len = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while req.len() < hdr_end + content_len {
-                    let n = stream.read(&mut buf).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    req.extend_from_slice(&buf[..n]);
-                }
-            }
+            drain_http_request(&mut stream);
             let body = r#"{"jsonrpc":"2.0","id":1,"result":{"value":{"err":null,"unitsConsumed":12345,"logs":["ok"]}}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -290,7 +304,7 @@ mod tests {
             );
             stream.write_all(resp.as_bytes()).unwrap();
             stream.flush().unwrap();
-            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.shutdown(Shutdown::Write);
         });
 
         let transport = PooledRpcTransport::new(
@@ -319,12 +333,12 @@ mod tests {
         let rl_addr = rl_listener.local_addr().unwrap();
         let rl_handle = std::thread::spawn(move || {
             let (mut stream, _) = rl_listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
+            drain_http_request(&mut stream);
             let resp =
                 "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
             stream.write_all(resp.as_bytes()).unwrap();
             let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
         });
 
         let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -332,8 +346,7 @@ mod tests {
         let ok_handle = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut stream, _) = ok_listener.accept().unwrap();
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
+                drain_http_request(&mut stream);
                 let body = r#"{"jsonrpc":"2.0","id":1,"result":42}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -342,6 +355,7 @@ mod tests {
                 );
                 stream.write_all(resp.as_bytes()).unwrap();
                 let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
             }
         });
 

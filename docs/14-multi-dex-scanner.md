@@ -47,7 +47,7 @@ At quote start it applies the same filter/decay reference update using the snaps
 
 Regression tests cover equality at both time boundaries, the decay interval, the reset interval, quadratic fee growth, the 10% cap, and dynamic-vs-static quote behavior.
 
-The quote is fail-closed for malformed dynamic-fee state, missing tick arrays/bitmap extensions, limit-order ticks, disabled pools, and unsupported Token-2022 transfer hooks.
+The quote is fail-closed for malformed dynamic-fee state, missing tick arrays/bitmap extensions, limit-order ticks, disabled pools, and active Token-2022 transfer hooks (fully revoked hooks are inert).
 
 Reference implementation: https://github.com/raydium-io/raydium-clmm (pool fee state and swap instruction).
 
@@ -173,7 +173,7 @@ The install script installs the unit but does not enable or start it. The Devnet
 - Snapshot batching tests verify the 100-account per-request limit and complete key coverage across multiple batches.
 - The full live Devnet run, live account-notification observation, and real route simulation must be recorded separately; local unit tests do not prove provider connectivity or Devnet liquidity.
 - Dynamic-fee math has been ported against Raydium's on-chain implementation; differential testing against SDK/on-chain quote vectors remains a release gate.
-- Dynamic-fee support does not imply every Raydium CLMM feature is supported: limit-order ticks and unsupported transfer hooks still reject.
+- Dynamic-fee support does not imply every Raydium CLMM feature is supported: limit-order ticks and active transfer hooks still reject; fully revoked hooks are treated as inert.
 - The scanner never sends a transaction. Devnet smoke mode is read-only and does not require a keypair.
 
 

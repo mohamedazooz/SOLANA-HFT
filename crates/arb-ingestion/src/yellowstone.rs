@@ -82,7 +82,7 @@ enum NormalizerDedupKey {
     Local {
         pubkey: Pubkey,
         slot: u64,
-        provider: String,
+        provider: ProviderId,
         write_version: u64,
     },
 }
@@ -98,7 +98,7 @@ fn normalizer_dedup_key(update: &AccountUpdate) -> NormalizerDedupKey {
         NormalizerDedupKey::Local {
             pubkey: update.pubkey,
             slot: update.slot,
-            provider: update.provider.0.to_string(),
+            provider: update.provider.clone(),
             write_version: update.write_version,
         }
     }
@@ -127,16 +127,20 @@ impl MultiSourceNormalizer {
         source: StreamSourceKind,
         update: AccountUpdate,
     ) -> Option<AccountUpdate> {
+        const MAX_NORMALIZER_CACHE_ENTRIES: usize = 100_000;
         let key = normalizer_dedup_key(&update);
-        let provider_key = update.provider.0.to_string();
-        let entry = self.stats.entry(provider_key).or_default();
+        let entry = if let Some(existing) = self.stats.get_mut(update.provider.0.as_ref()) {
+            existing
+        } else {
+            self.stats.entry(update.provider.0.to_string()).or_default()
+        };
         entry.total_events = entry.total_events.saturating_add(1);
 
         if let Some(&first_ns) = self.first_seen_ns.get(&key) {
             let lag = update.received_at_ns.0.saturating_sub(first_ns);
             entry.cumulative_lag_ns = entry.cumulative_lag_ns.saturating_add(lag);
         } else {
-            if self.first_seen_ns.len() >= 100_000 {
+            if self.first_seen_ns.len() >= MAX_NORMALIZER_CACHE_ENTRIES {
                 self.first_seen_ns.clear();
             }
             self.first_seen_ns
@@ -146,6 +150,9 @@ impl MultiSourceNormalizer {
 
         if source == StreamSourceKind::ShredStream {
             return None;
+        }
+        if self.seen_keys.len() >= MAX_NORMALIZER_CACHE_ENTRIES {
+            self.seen_keys.clear();
         }
         if !self.seen_keys.insert(key) {
             return None;

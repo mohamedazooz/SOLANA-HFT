@@ -196,7 +196,11 @@ impl RaydiumClmmAdapter {
     /// Mint snapshot bytes + owning token program. CLMM pools carry no
     /// per-side token program in their state; the swap instruction always
     /// passes both SPL token programs, so the mint's on-chain owner decides.
-    fn mint_bytes(&self, mint: &Pubkey, view: &SnapshotView) -> ArbResult<(Vec<u8>, Pubkey)> {
+    fn mint_bytes<'a>(
+        &self,
+        mint: &Pubkey,
+        view: &'a SnapshotView,
+    ) -> ArbResult<(&'a [u8], Pubkey)> {
         let snap = view.require(mint)?;
         if snap.owner != spl_token::ID && snap.owner != spl_token_2022::ID {
             return Err(ArbError::Decode(DecodeError::Owner {
@@ -204,12 +208,8 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        let account_data = decode_mint(snap, &snap.owner)?;
+        let (account_data, _mint) = decode_mint(snap, &snap.owner)?;
         Ok((account_data, snap.owner))
-    }
-
-    fn vault_amount(&self, vault: &Pubkey, view: &SnapshotView) -> ArbResult<(Pubkey, u64)> {
-        token_account_amount(view.require(vault)?)
     }
 
     /// Bitmap extension PDA + decoded content when the account exists in the
@@ -229,7 +229,11 @@ impl RaydiumClmmAdapter {
 
     /// Load pool + config + mints + vaults from the view, rejecting
     /// explicitly on anything missing, disabled, or unsupported.
-    fn load_quote_state(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<QuoteState> {
+    fn load_quote_state<'a>(
+        &self,
+        pool: &Pubkey,
+        view: &'a SnapshotView,
+    ) -> ArbResult<QuoteState<'a>> {
         let state = self.pool(pool, view)?;
         // Reject before any quote. `true` only forces the match; an unknown
         // byte fails for every direction.
@@ -251,15 +255,15 @@ impl RaydiumClmmAdapter {
         let config = self.config(&state, view)?;
         let (mint_0_bytes, mint_0_program) = self.mint_bytes(&state.token_mint_0, view)?;
         let (mint_1_bytes, mint_1_program) = self.mint_bytes(&state.token_mint_1, view)?;
-        let (vault_0_key, _) = self.vault_amount(&state.token_vault_0, view)?;
-        let (vault_1_key, _) = self.vault_amount(&state.token_vault_1, view)?;
+        let vault_0 = view.require(&state.token_vault_0)?;
+        let vault_1 = view.require(&state.token_vault_1)?;
+        let (vault_0_key, _) = token_account_amount(vault_0)?;
+        let (vault_1_key, _) = token_account_amount(vault_1)?;
         if vault_0_key != state.token_mint_0 || vault_1_key != state.token_mint_1 {
             return Err(
                 AdapterRejection::PoolState(format!("pool {pool}: vault mint mismatch")).into(),
             );
         }
-        let vault_0 = view.require(&state.token_vault_0)?;
-        let vault_1 = view.require(&state.token_vault_1)?;
         if vault_0.owner != mint_0_program || vault_1.owner != mint_1_program {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: vault token program mismatch"
@@ -389,11 +393,11 @@ struct TickArrayWalk {
     starts: Vec<i32>,
     requires_bitmap_extension: bool,
 }
-struct QuoteState {
+struct QuoteState<'a> {
     pool: ClmmPoolState,
     config: ClmmAmmConfig,
-    mint_0_bytes: Vec<u8>,
-    mint_1_bytes: Vec<u8>,
+    mint_0_bytes: &'a [u8],
+    mint_1_bytes: &'a [u8],
 }
 
 /// Base pool account set whose digests form the quote provenance.
@@ -803,7 +807,7 @@ impl DexAdapter for RaydiumClmmAdapter {
         let (bytes, program) = self.mint_bytes(mint, view)?;
         Ok(MintIdentity {
             token_program: program,
-            decimals: spl_mint_decimals(&bytes)?,
+            decimals: spl_mint_decimals(bytes)?,
         })
     }
 
@@ -877,7 +881,11 @@ impl DexAdapter for RaydiumClmmAdapter {
         // On-chain `exact_internal_v2`: the walk runs on the amount net of
         // the input-side transfer fee.
         let in_transfer_fee = transfer_fee(in_mint_bytes, epoch, amount_in)?;
-        let amount_pool = amount_in.saturating_sub(in_transfer_fee);
+        let amount_pool = amount_in.checked_sub(in_transfer_fee).ok_or_else(|| {
+            AdapterRejection::PoolState(format!(
+                "pool {pool}: input transfer fee exceeds input amount"
+            ))
+        })?;
         if amount_pool == 0 {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: input transfer fee consumes the entire amount"
