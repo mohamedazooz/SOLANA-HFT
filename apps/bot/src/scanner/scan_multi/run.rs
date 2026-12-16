@@ -28,17 +28,6 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
-fn bounded_initial_quote_worker_count(configured: Option<&str>, route_count: usize) -> usize {
-    if route_count == 0 {
-        return 0;
-    }
-    configured
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(4)
-        .clamp(1, 8)
-        .min(route_count)
-}
-
 fn confirmed_ws_subscription_keys(
     account_keys: &[Pubkey],
     shard_confirmation: &[(bool, usize)],
@@ -74,6 +63,99 @@ fn configured_ws_subscription_limit(
         .map(|value| value.unwrap_or(0))
 }
 
+fn ws_feed_set_is_healthy(feed_count: usize, all_feeds_healthy: bool) -> bool {
+    // Iterator::all returns true for an empty iterator. An empty feed set is
+    // degraded, never healthy; otherwise a failed WS setup can be mistaken for
+    // a live feed and route refreshes silently stop.
+    feed_count > 0 && all_feeds_healthy
+}
+
+fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 4)
+}
+
+fn order_candidate_batch_results(
+    mut results: Vec<(usize, usize, Value, u64)>,
+) -> Vec<(usize, Value, u64)> {
+    results.sort_unstable_by_key(|(position, _, _, _)| *position);
+    results
+        .into_iter()
+        .map(|(_, route_index, evaluation, duration_us)| (route_index, evaluation, duration_us))
+        .collect()
+}
+
+/// Quote a bounded wave concurrently, then return results in dirty-queue order.
+/// All scanner/WebSocket state remains owned by the caller and is updated only
+/// after this function returns.
+fn evaluate_candidate_batch(
+    dirty_route_indices: &[usize],
+    candidates: &[Candidate],
+    rpc_urls: &[String],
+    dex_router: &MultiDexRouter,
+    flash_source: &KaminoKlendAdapter,
+    worker_count: usize,
+) -> Vec<(usize, Value, u64)> {
+    let jobs = dirty_route_indices
+        .iter()
+        .enumerate()
+        .filter_map(|(position, route_index)| {
+            candidates
+                .get(*route_index)
+                .map(|_| (position, *route_index))
+        })
+        .collect::<Vec<_>>();
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+
+    let worker_count = worker_count.clamp(1, 4).min(jobs.len());
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for _ in 0..worker_count {
+            let sender = sender.clone();
+            let jobs = &jobs;
+            let next_job = &next_job;
+            scope.spawn(move || loop {
+                let job_index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((position, route_index)) = jobs.get(job_index).copied() else {
+                    break;
+                };
+                let Some(candidate) = candidates.get(route_index) else {
+                    continue;
+                };
+                let evaluation_started = Instant::now();
+                let evaluation = evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
+                    .unwrap_or_else(|err| {
+                        serde_json::json!({
+                            "status": "quote_rejected",
+                            "loan_mint": candidate.loan_mint,
+                            "pool_a": candidate.pool_a,
+                            "pool_b": candidate.pool_b,
+                            "reason": err.to_string()
+                        })
+                    });
+                let evaluation_duration_us = evaluation_started
+                    .elapsed()
+                    .as_micros()
+                    .min(u128::from(u64::MAX)) as u64;
+                if sender
+                    .send((position, route_index, evaluation, evaluation_duration_us))
+                    .is_err()
+                {
+                    break;
+                }
+            });
+        }
+        drop(sender);
+        order_candidate_batch_results(receiver.into_iter().collect())
+    })
+}
+
 fn try_queue_ws_account_key(
     key: Pubkey,
     ws_account_keys: &mut Vec<Pubkey>,
@@ -88,6 +170,66 @@ fn try_queue_ws_account_key(
     }
     subscribed_keys.insert(key);
     ws_account_keys.push(key);
+    true
+}
+
+/// Best-effort live monitoring for an already-schedulable route dependency.
+/// A WS failure must never abort the RPC-based exact-quote queue.
+fn try_subscribe_ws_account_key(
+    key: Pubkey,
+    ws_urls: &[String],
+    weighted: bool,
+    rotation: &mut WeightedRotation,
+    shard_size: usize,
+    feeds: &mut Vec<SolanaWebSocketProvider>,
+    feed_shard_sizes: &mut Vec<usize>,
+) -> bool {
+    if feeds.is_empty() {
+        return false;
+    }
+
+    let safe_error = |error: String| {
+        let mut safe = error;
+        for endpoint in ws_urls {
+            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
+        }
+        safe
+    };
+
+    if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
+        let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
+            Ok(feed) => feed,
+            Err(error) => {
+                eprintln!(
+                    "WebSocket dependency connection skipped (account={key}): {}",
+                    safe_error(error.to_string())
+                );
+                return false;
+            }
+        };
+        if let Err(error) = feed.subscribe(&[key]) {
+            eprintln!(
+                "WebSocket dependency subscription skipped (account={key}): {}",
+                safe_error(error.to_string())
+            );
+            return false;
+        }
+        feeds.push(feed);
+        feed_shard_sizes.push(1);
+        return true;
+    }
+
+    let Some(shard) = feeds.len().checked_sub(1) else {
+        return false;
+    };
+    if let Err(error) = feeds[shard].subscribe(&[key]) {
+        eprintln!(
+            "WebSocket dependency subscription skipped (account={key}): {}",
+            safe_error(error.to_string())
+        );
+        return false;
+    }
+    feed_shard_sizes[shard] += 1;
     true
 }
 
@@ -268,17 +410,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         max_bins,
         slot_skew,
     )?;
+    let minimum_kamino_flash_fee_sf = configured_minimum_kamino_flash_fee_sf()?;
     let (clmm, cpmm, flash_source) = if cluster == "devnet" {
         (
             RaydiumClmmAdapter::devnet(slot_skew)?,
             RaydiumCpmmAdapter::devnet(slot_skew)?,
-            KaminoKlendAdapter::devnet(slot_skew),
+            KaminoKlendAdapter::devnet(slot_skew)
+                .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
         )
     } else {
         (
             RaydiumClmmAdapter::mainnet(slot_skew)?,
             RaydiumCpmmAdapter::mainnet(slot_skew)?,
-            KaminoKlendAdapter::mainnet(slot_skew),
+            KaminoKlendAdapter::mainnet(slot_skew)
+                .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
         )
     };
 
@@ -295,7 +440,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
 
     let inventory_discovery_started_at = Instant::now();
-    let (mut pools, reserves) = if cluster == "devnet" {
+    let cached_devnet_inventory = if cluster == "devnet" {
+        validate_cached_devnet_inventory()?
+    } else {
+        None
+    };
+    let (mut pools, reserves) = if let Some((age_seconds, max_age_seconds)) =
+        cached_devnet_inventory
+    {
+        eprintln!(
+            "Devnet inventory cache accepted: age_seconds={age_seconds}, max_age_seconds={max_age_seconds}; full program-account discovery skipped, exact quotes will reload and validate current on-chain state"
+        );
+        load_inventory()?
+    } else if cluster == "devnet" {
         discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
     } else {
         load_inventory()?
@@ -309,8 +466,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .entry(pool.dex.to_string())
             .or_default() += 1;
     }
-    let inventory_coverage = if cluster == "devnet" {
-        Value::Null
+    let inventory_coverage = if let Some((age_seconds, max_age_seconds)) = cached_devnet_inventory {
+        serde_json::json!({
+            "complete": false,
+            "source": "cached-devnet-onchain-inventory",
+            "age_seconds": age_seconds,
+            "max_age_seconds": max_age_seconds,
+            "full_live_program_discovery_performed": false,
+            "exact_quote_live_state_revalidation": true
+        })
+    } else if cluster == "devnet" {
+        serde_json::Value::Null
     } else {
         discovery::inventory_coverage()
     };
@@ -318,10 +484,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let inventory_discovery_elapsed_us =
         u64::try_from(inventory_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-    if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
-        .ok()
-        .filter(|path| !path.trim().is_empty())
-    {
+    let inventory_export_path = if cached_devnet_inventory.is_none() {
+        std::env::var("SCAN_EXPORT_INVENTORY_FILE")
+            .ok()
+            .filter(|path| !path.trim().is_empty())
+    } else {
+        None
+    };
+    if let Some(path) = inventory_export_path {
         let export_pools = pools
             .iter()
             .map(|pool| crate::universe::InventoryPool {
@@ -431,29 +601,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         adapters.push(Arc::new(damm.clone()));
     }
     let dex_router = MultiDexRouter::new(adapters)?;
-    let exact_limit = std::env::var("SCAN_MAX_EXACT_ROUTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0);
-    // Zero/unset total budget means every discovered candidate remains
-    // schedulable. Only the first small batch is quoted before WS monitoring;
-    // all remaining candidates enter the dirty queue and are evaluated
-    // progressively, with quote work interleaved with event draining.
-    let max_exact_route_budget = exact_limit.unwrap_or(usize::MAX);
-    let configured_initial_exact_routes = std::env::var("SCAN_INITIAL_EXACT_ROUTES")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(128);
+    // Every discovered candidate is eligible for exact evaluation. There is
+    // no route-level exact-quote quota: the candidate-universe cap above is
+    // the only total bound. Startup quotes and subsequent refreshes use the
+    // same evaluate_candidate implementation.
     prioritize_candidates(&mut candidates);
     candidates.truncate(max_route_candidates);
+    let mut schedulable_route_count = candidates.len();
     let route_build_elapsed_us =
         u64::try_from(route_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    // Compute the exact-quote batch only after applying the route cap so the
-    // count can never exceed the scheduled candidate universe.
-    let initial_exact_route_count = configured_initial_exact_routes
-        .min(candidates.len())
-        .min(max_exact_route_budget);
+    // Every route starts unquoted and enters the same dirty-route queue.
+    // There is no separate initial exact batch or route-level exact quota.
     eprintln!(
         "Route candidates: discovered={}, scheduled={}, base_currency={}, pools={}, max_hops={}, route_budget={}, limit_reached={}",
         discovered_route_candidate_count,
@@ -537,98 +695,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(30, 3_600);
-    let max_reevals_per_tick = std::env::var("SCAN_MAX_REEVALS_PER_TICK")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        // Drain WebSocket events between route refreshes. A large batch here
-        // can monopolize the loop for tens of seconds while synchronous RPC
-        // quote discovery runs, making account notifications appear to be 0.
-        .unwrap_or(1);
-    let max_offline_exact_quotes_per_tick = std::env::var("SCAN_OFFLINE_EXACT_QUOTES_PER_TICK")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(2)
-        .min(8);
-
-    // Exact quotes are independent read-only evaluations. Bound concurrency to
-    // avoid serial RPC latency without creating an unbounded burst against the
-    // public Devnet provider. Every route still builds its own coherent snapshot.
-    let quote_worker_count = bounded_initial_quote_worker_count(
-        std::env::var("SCAN_INITIAL_QUOTE_CONCURRENCY")
+    let parallel_reeval_workers = configured_parallel_reeval_workers(
+        std::env::var("SCAN_PARALLEL_REEVAL_WORKERS")
             .ok()
             .as_deref(),
-        initial_exact_route_count,
     );
-    let initial_exact_quote_started_at = Instant::now();
-    let mut initial_quote_results: Vec<Option<(Value, u64)>> = std::iter::repeat_with(|| None)
-        .take(initial_exact_route_count)
-        .collect();
-    if quote_worker_count > 0 {
-        let next_route = std::sync::atomic::AtomicUsize::new(0);
-        let candidates_ref = candidates.as_slice();
-        let rpc_urls_ref = rpc_urls.as_slice();
-        let dex_router_ref = &dex_router;
-        let flash_source_ref = &flash_source;
-        std::thread::scope(|scope| {
-            let (result_tx, result_rx) = std::sync::mpsc::channel();
-            for _ in 0..quote_worker_count {
-                let result_tx = result_tx.clone();
-                let next_route = &next_route;
-                let candidates = candidates_ref;
-                let rpc_urls = rpc_urls_ref;
-                let dex_router = dex_router_ref;
-                let flash_source = flash_source_ref;
-                scope.spawn(move || loop {
-                    let route_index = next_route.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(candidate) = candidates.get(route_index) else {
-                        break;
-                    };
-                    if route_index >= initial_exact_route_count {
-                        break;
-                    }
-                    let evaluation_started_at = Instant::now();
-                    let evaluation =
-                        evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
-                            .unwrap_or_else(|err| {
-                                serde_json::json!({
-                                    "status": "quote_rejected",
-                                    "loan_mint": candidate.loan_mint,
-                                    "pool_a": candidate.pool_a,
-                                    "pool_b": candidate.pool_b,
-                                    "reason": err.to_string()
-                                })
-                            });
-                    let elapsed_us = u64::try_from(evaluation_started_at.elapsed().as_micros())
-                        .unwrap_or(u64::MAX);
-                    if result_tx
-                        .send((route_index, evaluation, elapsed_us))
-                        .is_err()
-                    {
-                        break;
-                    }
-                });
-            }
-            drop(result_tx);
-            for (route_index, evaluation, elapsed_us) in result_rx {
-                initial_quote_results[route_index] = Some((evaluation, elapsed_us));
-            }
-        });
-    }
-    let initial_exact_quote_wall_elapsed_us =
-        u64::try_from(initial_exact_quote_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let initial_exact_quote_duration_samples_us = initial_quote_results
-        .iter()
-        .filter_map(|result| result.as_ref().map(|(_, elapsed_us)| *elapsed_us))
-        .collect::<Vec<_>>();
-    let initial_exact_quote_duration_total_us = initial_exact_quote_duration_samples_us
-        .iter()
-        .copied()
-        .fold(0u64, u64::saturating_add);
-
-    // Materialize the route status vector and watch-key indexes after exact
-    // quote work, so this metric no longer includes RPC/optimizer latency.
+    let requested_max_reevals_per_tick = std::env::var("SCAN_MAX_REEVALS_PER_TICK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(parallel_reeval_workers)
+        .clamp(1, 4);
+    // One bounded quote wave per event-loop turn. The smaller of the
+    // configured queue budget and worker count keeps WS draining responsive.
+    let max_reevals_per_tick = requested_max_reevals_per_tick.min(parallel_reeval_workers);
+    eprintln!(
+        "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
+        parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
+    );
+    // Materialize the route status vector and initial pool/vault watch keys.
+    // Exact quotes are evaluated only after every route enters the shared queue.
     let initial_candidate_materialization_started_at = Instant::now();
     let mut pool_vaults_by_key = pools
         .iter()
@@ -636,33 +722,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .collect::<HashMap<_, _>>();
     let mut exact_evaluations = Vec::with_capacity(candidates.len());
     let mut route_monitor_accounts: Vec<HashSet<Pubkey>> = Vec::with_capacity(candidates.len());
-    for (route_index, candidate) in candidates.iter().enumerate() {
-        let evaluation = if route_index < initial_exact_route_count {
-            initial_quote_results[route_index]
-                .take()
-                .map(|(evaluation, _)| evaluation)
-                .ok_or_else(|| {
-                    std::io::Error::other(format!(
-                        "initial quote worker did not return route {route_index}"
-                    ))
-                })?
-        } else if route_index < max_exact_route_budget {
-            serde_json::json!({
-                "status": "awaiting_exact_quote",
-                "reason": "candidate_is_queued_for_progressive_exact_quote",
-                "loan_mint": candidate.loan_mint,
-                "pool_a": candidate.pool_a,
-                "pool_b": candidate.pool_b
-            })
-        } else {
-            serde_json::json!({
-                "status": "exact_evaluation_budget_exhausted",
-                "reason": "candidate_is_monitored_but_outside_explicit_exact_route_budget",
-                "loan_mint": candidate.loan_mint,
-                "pool_a": candidate.pool_a,
-                "pool_b": candidate.pool_b
-            })
-        };
+    for candidate in &candidates {
+        let evaluation = serde_json::json!({
+            "status": "awaiting_exact_quote",
+            "reason": "candidate_is_queued_for_the_unified_route_evaluation_queue",
+            "loan_mint": candidate.loan_mint,
+            "pool_a": candidate.pool_a,
+            "pool_b": candidate.pool_b
+        });
         let mut monitored = route_monitor_keys(candidate, &evaluation);
         for hop in &candidate.route_hops {
             if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
@@ -683,51 +750,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     )
     .unwrap_or(u64::MAX);
 
-    // Persist the useful economic signal even when the subsequent WS connection
-    // fails. Do not print raw RPC/provider error strings: endpoints can contain
-    // credentials. Reason labels are reduced to a bounded safe prefix.
-    let mut initial_status_counts = std::collections::BTreeMap::<String, usize>::new();
-    let mut rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
-    for evaluation in exact_evaluations.iter().take(initial_exact_route_count) {
-        let status = evaluation
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("missing_status")
-            .to_string();
-        *initial_status_counts.entry(status.clone()).or_default() += 1;
-        if status == "quote_rejected" {
-            if let Some(reason) = evaluation.get("reason").and_then(Value::as_str) {
-                let prefix = reason
-                    .split(':')
-                    .next()
-                    .unwrap_or("unknown")
-                    .chars()
-                    .filter(|character| {
-                        character.is_ascii_alphanumeric()
-                            || *character == '_'
-                            || *character == '-'
-                            || *character == ' '
-                    })
-                    .take(48)
-                    .collect::<String>();
-                let label = if prefix.trim().is_empty() {
-                    "unclassified".to_string()
-                } else {
-                    prefix.trim().to_string()
-                };
-                *rejection_reason_counts.entry(label).or_default() += 1;
-            } else {
-                *rejection_reason_counts
-                    .entry("missing_reason".to_string())
-                    .or_default() += 1;
-            }
-        }
-    }
-    eprintln!(
-        "Initial exact quote summary: routes={}, outcomes={:?}, rejection_reason_prefixes={:?}",
-        initial_exact_route_count, initial_status_counts, rejection_reason_counts
-    );
-
     // Public RPC services impose per-IP/method request limits, so an opt-in
     // subscription budget keeps Devnet smoke runs within provider capacity.
     // Apply the stricter of SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS (if non-zero) and
@@ -743,9 +765,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         max_ws_subscription_accounts.min(ws_account_budget)
     };
     let mut ws_subscription_keys_skipped = HashSet::new();
-    // Admit complete quote-dependency sets in candidate priority order. Routes
-    // beyond the exact-quote budget cannot be refreshed, so they do not consume
-    // WebSocket subscriptions. A route is either fully watched or marked partial.
+    // Admit complete quote-dependency sets in candidate priority order.
+    // Every route remains quoteable; the WS cap only controls live monitoring.
+    // A route is either fully watched or explicitly marked partial.
     let mut account_routes: HashMap<Pubkey, Vec<usize>> = HashMap::new();
     let mut ws_account_keys = Vec::new();
     let mut subscribed_keys = HashSet::new();
@@ -756,7 +778,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     for (route_index, keys) in route_monitor_accounts
         .iter()
         .enumerate()
-        .take(max_exact_route_budget)
+        .take(schedulable_route_count)
     {
         let mut ordered_route_keys = keys.iter().copied().collect::<Vec<_>>();
         ordered_route_keys.sort_unstable();
@@ -806,7 +828,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     let mut route_indices_by_pool: HashMap<Pubkey, Vec<usize>> = HashMap::new();
-    for (route_index, candidate) in candidates.iter().enumerate().take(max_exact_route_budget) {
+    for (route_index, candidate) in candidates.iter().enumerate().take(schedulable_route_count) {
         for hop in &candidate.route_hops {
             let routes = route_indices_by_pool.entry(hop.pool).or_default();
             if !routes.contains(&route_index) {
@@ -865,7 +887,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    for route_index in 0..route_monitor_complete.len().min(max_exact_route_budget) {
+    for route_index in 0..route_monitor_complete.len().min(schedulable_route_count) {
         route_monitor_complete[route_index] = route_monitor_accounts[route_index]
             .iter()
             .all(|key| subscribed_keys.contains(key));
@@ -882,62 +904,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ws_shard_size,
         ws_urls.len()
     );
-    for (route_index, evaluation) in exact_evaluations
-        .iter()
-        .take(initial_exact_route_count)
-        .enumerate()
-    {
-        // Emit initial quote results before opening the full subscription set.
-        // A provider connection failure must not erase the already-computed
-        // quote diagnostics from the startup phase.
-        log_route_event("initial_route_evaluated", route_index, 0, evaluation);
-    }
-
-    // Persist the useful economic signal even when the subsequent WS connection
-    // fails. Do not print raw RPC/provider error strings: endpoints can contain
-    // credentials. Reason labels are reduced to a bounded safe prefix.
-    let mut initial_status_counts = std::collections::BTreeMap::<String, usize>::new();
-    let mut rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
-    for evaluation in exact_evaluations.iter().take(initial_exact_route_count) {
-        let status = evaluation
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("missing_status")
-            .to_string();
-        *initial_status_counts.entry(status.clone()).or_default() += 1;
-        if status == "quote_rejected" {
-            if let Some(reason) = evaluation.get("reason").and_then(Value::as_str) {
-                let prefix = reason
-                    .split(':')
-                    .next()
-                    .unwrap_or("unknown")
-                    .chars()
-                    .filter(|character| {
-                        character.is_ascii_alphanumeric()
-                            || *character == '_'
-                            || *character == '-'
-                            || *character == ' '
-                    })
-                    .take(48)
-                    .collect::<String>();
-                let label = if prefix.trim().is_empty() {
-                    "unclassified".to_string()
-                } else {
-                    prefix.trim().to_string()
-                };
-                *rejection_reason_counts.entry(label).or_default() += 1;
-            } else {
-                *rejection_reason_counts
-                    .entry("missing_reason".to_string())
-                    .or_default() += 1;
-            }
-        }
-    }
-    eprintln!(
-        "Initial exact quote summary: routes={}, outcomes={:?}, rejection_reason_prefixes={:?}",
-        initial_exact_route_count, initial_status_counts, rejection_reason_counts
-    );
-
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     eprintln!(
@@ -950,34 +916,80 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         cluster
     );
     for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
-        let mut feed =
-            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation).map_err(|error| {
+        let mut feed = match connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation) {
+            Ok(feed) => feed,
+            Err(error) => {
                 let mut safe_error = error.to_string();
                 for endpoint in &ws_urls {
                     safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
                 }
-                std::io::Error::other(format!(
-                    "could not connect WebSocket shard {}/{} (accounts={}, configured_endpoints={}): {safe_error}",
+                eprintln!(
+                    "WebSocket shard {}/{} unavailable (accounts={}, endpoints={}): {}; continuing with RPC quote queue",
                     shard_index + 1,
                     expected_ws_shards,
                     chunk.len(),
-                    ws_urls.len()
-                ))
-            })?;
-        feed.subscribe(chunk)?;
+                    ws_urls.len(),
+                    safe_error
+                );
+                break;
+            }
+        };
+        if let Err(error) = feed.subscribe(chunk) {
+            let mut safe_error = error.to_string();
+            for endpoint in &ws_urls {
+                safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+            }
+            eprintln!(
+                "WebSocket shard {}/{} subscription failed (accounts={}): {}; continuing with RPC quote queue",
+                shard_index + 1,
+                expected_ws_shards,
+                chunk.len(),
+                safe_error
+            );
+            break;
+        }
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
     }
-    if feeds.is_empty() {
-        return Err("scanner has no WebSocket account dependencies to monitor".into());
-    }
-    eprintln!(
-        "WebSocket service ready: accounts={}, shards={}, shard_size={}, cluster={}",
-        ws_account_keys.len(),
-        feeds.len(),
-        ws_shard_size,
-        cluster
+    let shard_confirmation = feeds
+        .iter()
+        .zip(feed_shard_sizes.iter())
+        .map(|(feed, shard_size)| (feed.is_healthy(), *shard_size))
+        .collect::<Vec<_>>();
+    let confirmed_account_count = feed_shard_sizes.iter().sum::<usize>();
+    let confirmed_keys = confirmed_ws_subscription_keys(
+        &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
+        &shard_confirmation,
     );
+    // Keep only keys belonging to acknowledged healthy shards. This also lets
+    // a later inventory refresh retry keys left behind by a failed WS shard.
+    ws_account_keys.retain(|key| confirmed_keys.contains(key));
+    subscribed_keys = confirmed_keys;
+    for (complete, required_keys) in route_monitor_complete
+        .iter_mut()
+        .zip(route_monitor_accounts.iter())
+    {
+        *complete = required_keys
+            .iter()
+            .all(|key| subscribed_keys.contains(key));
+    }
+    if feeds.len() != expected_ws_shards || feeds.is_empty() {
+        eprintln!(
+            "WebSocket coverage degraded: confirmed_shards={}/{}, confirmed_accounts={}; RPC exact quotes remain enabled for {} queued routes",
+            feeds.len(),
+            expected_ws_shards,
+            ws_account_keys.len(),
+            candidates.len()
+        );
+    } else {
+        eprintln!(
+            "WebSocket service ready: confirmed_accounts={}, connected_shards={}, shard_size={}, cluster={}",
+            ws_account_keys.len(),
+            feeds.len(),
+            ws_shard_size,
+            cluster
+        );
+    }
 
     let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
@@ -1000,8 +1012,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
     let mut exact_route_reevaluations = 0usize;
-    let mut progressive_exact_quotes = 0usize;
-    let mut offline_progressive_exact_quotes = 0usize;
+    let mut queued_exact_quotes = 0usize;
     let mut websocket_triggered_route_refreshes = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
@@ -1013,10 +1024,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
     let mut reevaluation_duration_samples_us = Vec::new();
-    let mut feed_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
-    let mut dirty_routes: HashSet<usize> =
-        (initial_exact_route_count..candidates.len().min(max_exact_route_budget)).collect();
-    let mut next_dirty_route_cursor = initial_exact_route_count;
+    let mut feed_healthy = ws_feed_set_is_healthy(
+        feeds.len(),
+        feeds.iter().all(SolanaWebSocketProvider::is_healthy),
+    );
+    let mut dirty_routes: HashSet<usize> = (0..candidates.len()).collect();
+    let mut next_dirty_route_cursor = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
@@ -1051,9 +1064,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "base_currency": report_base_currency,
         "base_currency_mode": if sol_base_only { "WSOL loan mint, exact 1:1 SOL" } else { "multi-mint loan currency" },
             "candidate_routes": candidates.len(),
-            "evaluated_routes": initial_exact_route_count,
+            "evaluated_routes": 0,
             "pending_exact_quote_routes": dirty_routes.len(),
-            "max_exact_route_budget": max_exact_route_budget,
+            "schedulable_route_count": schedulable_route_count,
+            "route_quote_path": "single_dirty_route_queue",
             "inventory_coverage": inventory_coverage,
             "ws_accounts": ws_account_keys.len(),
             "ws_account_budget": ws_account_budget,
@@ -1117,8 +1131,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             prioritize_candidates(&mut fresh_candidates);
 
             // Expand the live pool-state watch set on every successful
-            // inventory refresh, including pools that are not in the exact
-            // quote batch yet.
+            // inventory refresh, independently from RPC route quote eligibility.
             for pool in &fresh_pools {
                 pool_keys.insert(pool.key);
                 pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
@@ -1130,6 +1143,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if subscribed_keys.contains(&key) {
                         continue;
                     }
+                    if !feed_healthy {
+                        ws_subscription_keys_skipped.insert(key);
+                        continue;
+                    }
                     if !try_queue_ws_account_key(
                         key,
                         &mut ws_account_keys,
@@ -1139,26 +1156,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_subscription_keys_skipped.insert(key);
                         continue;
                     }
-                    if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
-                        let mut feed =
-                            connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                .map_err(|error| {
-                                    let mut safe_error = error.to_string();
-                                    for endpoint in &ws_urls {
-                                        safe_error =
-                                            safe_error.replace(endpoint, "<redacted-ws-endpoint>");
-                                    }
-                                    std::io::Error::other(format!(
-                                        "could not connect pool-universe rescan WebSocket shard (account={key}): {safe_error}"
-                                    ))
-                                })?;
-                        feed.subscribe(&[key])?;
-                        feeds.push(feed);
-                        feed_shard_sizes.push(1);
-                    } else {
-                        let shard = feeds.len() - 1;
-                        feeds[shard].subscribe(&[key])?;
-                        feed_shard_sizes[shard] += 1;
+                    if !try_subscribe_ws_account_key(
+                        key,
+                        &ws_urls,
+                        weighted_sharding,
+                        &mut ws_rotation,
+                        ws_shard_size,
+                        &mut feeds,
+                        &mut feed_shard_sizes,
+                    ) {
+                        subscribed_keys.remove(&key);
+                        ws_account_keys.retain(|queued| *queued != key);
+                        ws_subscription_keys_skipped.insert(key);
                     }
                 }
             }
@@ -1169,27 +1178,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .collect::<HashSet<_>>();
             let mut added = 0usize;
             for candidate in fresh_candidates {
+                if candidates.len() >= max_route_candidates {
+                    break;
+                }
                 if !known_candidate_identities.insert(rescan_candidate_identity(&candidate)) {
                     continue;
                 }
                 let route_index = candidates.len();
-                let evaluation = if route_index < max_exact_route_budget {
-                    serde_json::json!({
-                        "status": "awaiting_exact_quote",
-                        "reason": "new_inventory_route_queued_for_progressive_exact_quote",
-                        "loan_mint": candidate.loan_mint,
-                        "pool_a": candidate.pool_a,
-                        "pool_b": candidate.pool_b
-                    })
-                } else {
-                    serde_json::json!({
-                        "status": "exact_evaluation_budget_exhausted",
-                        "reason": "new_inventory_route_is_monitored_but_outside_explicit_exact_route_budget",
-                        "loan_mint": candidate.loan_mint,
-                        "pool_a": candidate.pool_a,
-                        "pool_b": candidate.pool_b
-                    })
-                };
+                let evaluation = serde_json::json!({
+                    "status": "awaiting_exact_quote",
+                    "reason": "new_inventory_route_queued_for_the_unified_route_evaluation_queue",
+                    "loan_mint": candidate.loan_mint,
+                    "pool_a": candidate.pool_a,
+                    "pool_b": candidate.pool_b
+                });
                 let mut monitored = route_monitor_keys(&candidate, &evaluation);
                 for hop in &candidate.route_hops {
                     if let Some((vault_x, vault_y)) = pool_vaults_by_key.get(&hop.pool) {
@@ -1207,7 +1209,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     .iter()
                     .filter(|key| !subscribed_keys.contains(*key))
                     .count();
-                let can_subscribe_route = route_index < max_exact_route_budget
+                let can_subscribe_route = feed_healthy
                     && ws_account_keys.len().saturating_add(additional)
                         <= effective_ws_subscription_limit;
                 if can_subscribe_route {
@@ -1225,28 +1227,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             ws_subscription_keys_skipped.insert(*key);
                             continue;
                         }
-                        if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size)
-                            >= ws_shard_size
-                        {
-                            let mut feed =
-                                connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                                    .map_err(|error| {
-                                        let mut safe_error = error.to_string();
-                                        for endpoint in &ws_urls {
-                                            safe_error = safe_error
-                                                .replace(endpoint, "<redacted-ws-endpoint>");
-                                        }
-                                        std::io::Error::other(format!(
-                                            "could not connect inventory-rescan WebSocket shard (account={key}): {safe_error}"
-                                        ))
-                                    })?;
-                            feed.subscribe(&[*key])?;
-                            feeds.push(feed);
-                            feed_shard_sizes.push(1);
-                        } else {
-                            let shard = feeds.len() - 1;
-                            feeds[shard].subscribe(&[*key])?;
-                            feed_shard_sizes[shard] += 1;
+                        if !try_subscribe_ws_account_key(
+                            *key,
+                            &ws_urls,
+                            weighted_sharding,
+                            &mut ws_rotation,
+                            ws_shard_size,
+                            &mut feeds,
+                            &mut feed_shard_sizes,
+                        ) {
+                            subscribed_keys.remove(key);
+                            ws_account_keys.retain(|queued| queued != key);
+                            candidate_monitor_complete = false;
+                            ws_subscription_keys_skipped.insert(*key);
                         }
                     }
                 } else {
@@ -1257,15 +1250,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                 }
-                if route_index < max_exact_route_budget {
-                    for key in monitored
-                        .iter()
-                        .filter(|key| subscribed_keys.contains(*key))
-                    {
-                        let routes = account_routes.entry(*key).or_default();
-                        if !routes.contains(&route_index) {
-                            routes.push(route_index);
-                        }
+                for key in monitored
+                    .iter()
+                    .filter(|key| subscribed_keys.contains(*key))
+                {
+                    let routes = account_routes.entry(*key).or_default();
+                    if !routes.contains(&route_index) {
+                        routes.push(route_index);
                     }
                 }
                 pool_keys.extend(candidate.route_hops.iter().map(|hop| hop.pool));
@@ -1281,15 +1272,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 );
                 candidates.push(candidate);
                 exact_evaluations.push(evaluation);
-                if route_index < max_exact_route_budget {
-                    let (marked, _) = mark_routes_dirty(
-                        std::iter::once(route_index),
-                        &mut dirty_routes,
-                        &mut dirty_since,
-                        Instant::now(),
-                    );
-                    ws_routes_marked_dirty += marked;
-                }
+                schedulable_route_count = candidates.len();
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                ws_routes_marked_dirty += marked;
                 added += 1;
             }
             println!(
@@ -1315,12 +1305,41 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             } else {
                 Duration::ZERO
             };
-            if let Some(event) = feed.next_event(timeout)? {
+            let first_event = match feed.next_event(timeout) {
+                Ok(event) => event,
+                Err(error) => {
+                    ws_disconnect_events += 1;
+                    ws_reconnect_pending = true;
+                    pool_slots.clear();
+                    let mut safe_error = error.to_string();
+                    for endpoint in &ws_urls {
+                        safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                    }
+                    eprintln!(
+                        "WebSocket shard {shard_index} read failed: {safe_error}; RPC route queue continues"
+                    );
+                    continue;
+                }
+            };
+            if let Some(event) = first_event {
                 events.push(event);
                 for _ in 1..256 {
-                    match feed.next_event(Duration::ZERO)? {
-                        Some(event) => events.push(event),
-                        None => break,
+                    match feed.next_event(Duration::ZERO) {
+                        Ok(Some(event)) => events.push(event),
+                        Ok(None) => break,
+                        Err(error) => {
+                            ws_disconnect_events += 1;
+                            ws_reconnect_pending = true;
+                            pool_slots.clear();
+                            let mut safe_error = error.to_string();
+                            for endpoint in &ws_urls {
+                                safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                            }
+                            eprintln!(
+                                "WebSocket shard {shard_index} event drain failed: {safe_error}; RPC route queue continues"
+                            );
+                            break;
+                        }
                     }
                 }
             }
@@ -1445,8 +1464,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // subscriptions were established. Re-quote everything
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
-                        let quoteable_route_count =
-                            exact_evaluations.len().min(max_exact_route_budget);
+                        let quoteable_route_count = exact_evaluations.len();
                         let (marked, coalesced) = mark_routes_dirty(
                             0..quoteable_route_count,
                             &mut dirty_routes,
@@ -1466,9 +1484,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        let all_feeds_healthy = feeds.iter().all(SolanaWebSocketProvider::is_healthy);
+        let all_feeds_healthy = ws_feed_set_is_healthy(
+            feeds.len(),
+            feeds.iter().all(SolanaWebSocketProvider::is_healthy),
+        );
         if all_feeds_healthy && !feed_healthy {
-            let quoteable_route_count = exact_evaluations.len().min(max_exact_route_budget);
+            let quoteable_route_count = exact_evaluations.len();
             let (marked, coalesced) = mark_routes_dirty(
                 0..quoteable_route_count,
                 &mut dirty_routes,
@@ -1519,8 +1540,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "dirty_routes": dirty_routes.len(),
                     "deferred_route_queue_depth_accumulator": deferred_route_queue_depth_accumulator,
                     "exact_route_reevaluations": exact_route_reevaluations,
-                    "progressive_exact_quotes": progressive_exact_quotes,
-                    "offline_progressive_exact_quotes": offline_progressive_exact_quotes,
+                    "queued_exact_quotes": queued_exact_quotes,
                     "websocket_triggered_route_refreshes": websocket_triggered_route_refreshes,
                     "incomplete_route_monitor_count": route_monitor_complete.iter().filter(|complete| !**complete).count(),
                     "max_event_batch": ws_max_event_batch,
@@ -1538,64 +1558,55 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             last_health_log = Instant::now();
         }
         if dirty_routes.is_empty() {
+            // Avoid a busy loop while waiting for a new WS update or inventory
+            // rescan. The pause does not affect the latency of queued quotes.
+            std::thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        // Exact quote evaluation is an HTTP snapshot operation and does not
-        // depend on WebSocket health. Continue the initial exact-quote queue
-        // during a WS outage, but defer already-quoted dirty routes until the
-        // feed is healthy.
-        let dirty = if feed_healthy {
-            take_dirty_budget(
-                &mut dirty_routes,
-                max_reevals_per_tick,
-                &mut next_dirty_route_cursor,
-            )
-        } else {
-            take_pending_exact_quote_budget(
-                &mut dirty_routes,
-                &exact_evaluations,
-                max_offline_exact_quotes_per_tick,
-                &mut next_dirty_route_cursor,
-            )
-        };
+        // Every route evaluation and every WebSocket-triggered refresh uses
+        // the same fair queue and the same evaluate_candidate quote pipeline.
+        // HTTP snapshot quoting remains available while WebSocket is degraded;
+        // only dependency subscription expansion is gated by feed health.
+        let dirty = take_dirty_budget(
+            &mut dirty_routes,
+            max_reevals_per_tick,
+            &mut next_dirty_route_cursor,
+        );
         if dirty.is_empty() {
+            // Avoid spinning when the unified route queue is empty.
+            std::thread::sleep(Duration::from_millis(25));
             continue;
         }
         deferred_route_queue_depth_accumulator =
             deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
-        for route_index in dirty {
+        for &route_index in &dirty {
             let was_awaiting_exact_quote = exact_evaluations
                 .get(route_index)
                 .and_then(|evaluation| evaluation.get("status"))
                 .and_then(Value::as_str)
                 == Some("awaiting_exact_quote");
             if was_awaiting_exact_quote {
-                progressive_exact_quotes += 1;
-                if !feed_healthy {
-                    offline_progressive_exact_quotes += 1;
-                }
+                queued_exact_quotes += 1;
             } else {
                 websocket_triggered_route_refreshes += 1;
             }
+        }
+
+        // Exact RPC quoting is the only parallel section. Results are sorted
+        // back into queue order before any route-monitor or WS state mutates.
+        let evaluated_batch = evaluate_candidate_batch(
+            &dirty,
+            &candidates,
+            &rpc_urls,
+            &dex_router,
+            &flash_source,
+            parallel_reeval_workers,
+        );
+        for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
             };
-            let evaluation_started = Instant::now();
-            let evaluation = evaluate_candidate(&rpc_urls, candidate, &dex_router, &flash_source)
-                .unwrap_or_else(|err| {
-                    serde_json::json!({
-                        "status": "quote_rejected",
-                        "loan_mint": candidate.loan_mint,
-                        "pool_a": candidate.pool_a,
-                        "pool_b": candidate.pool_b,
-                        "reason": err.to_string()
-                    })
-                });
-            let evaluation_duration_us = evaluation_started
-                .elapsed()
-                .as_micros()
-                .min(u128::from(u64::MAX)) as u64;
             if reevaluation_duration_samples_us.len() >= 4_096 {
                 reevaluation_duration_samples_us.drain(..2_048);
             }
@@ -1664,34 +1675,32 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 if subscribed_keys.contains(&key) {
                     continue;
                 }
-                if !try_queue_ws_account_key(
-                    key,
-                    &mut ws_account_keys,
-                    &mut subscribed_keys,
-                    effective_ws_subscription_limit,
-                ) {
+                if !feed_healthy
+                    || !try_queue_ws_account_key(
+                        key,
+                        &mut ws_account_keys,
+                        &mut subscribed_keys,
+                        effective_ws_subscription_limit,
+                    )
+                {
                     route_monitor_complete[route_index] = false;
                     ws_subscription_keys_skipped.insert(key);
                     continue;
                 }
-                if feed_shard_sizes.last().copied().unwrap_or(ws_shard_size) >= ws_shard_size {
-                    let mut feed = connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation)
-                        .map_err(|error| {
-                            let mut safe_error = error.to_string();
-                            for endpoint in &ws_urls {
-                                safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
-                            }
-                            std::io::Error::other(format!(
-                                "could not connect additional route WebSocket shard (account={key}): {safe_error}"
-                            ))
-                        })?;
-                    feed.subscribe(&[key])?;
-                    feeds.push(feed);
-                    feed_shard_sizes.push(1);
-                } else {
-                    let shard = feeds.len() - 1;
-                    feeds[shard].subscribe(&[key])?;
-                    feed_shard_sizes[shard] += 1;
+                if !try_subscribe_ws_account_key(
+                    key,
+                    &ws_urls,
+                    weighted_sharding,
+                    &mut ws_rotation,
+                    ws_shard_size,
+                    &mut feeds,
+                    &mut feed_shard_sizes,
+                ) {
+                    subscribed_keys.remove(&key);
+                    ws_account_keys.retain(|queued| *queued != key);
+                    route_monitor_complete[route_index] = false;
+                    ws_subscription_keys_skipped.insert(key);
+                    continue;
                 }
                 let routes = account_routes.entry(key).or_default();
                 if !routes.contains(&route_index) {
@@ -1734,16 +1743,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .iter()
         .filter(|item| item.get("status").and_then(Value::as_str) == Some("awaiting_exact_quote"))
         .count();
-    let exact_budget_exhausted_route_count = exact_evaluations
-        .iter()
-        .filter(|item| {
-            item.get("status").and_then(Value::as_str) == Some("exact_evaluation_budget_exhausted")
-        })
-        .count();
+    // All discovered candidates are schedulable. Routes still awaiting a
+    // quote are not classified as profitable or unprofitable; they simply
+    // remain in the unified queue until evaluated.
     let evaluated_exact_route_count = exact_evaluations
         .len()
-        .saturating_sub(unquoted_candidate_route_count)
-        .saturating_sub(exact_budget_exhausted_route_count);
+        .saturating_sub(unquoted_candidate_route_count);
 
     // These are final per-route states, not event counts: a route re-evaluated
     // many times contributes only its latest state to the opportunity totals.
@@ -1836,10 +1841,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "status": status,
             "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
             "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
-            "loan_amount_raw": evaluation.get("optimal_loan_amount_raw").cloned().unwrap_or(Value::Null),
-            "loan_amount_sol": evaluation.get("optimal_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "loan_amount_sol": evaluation.get("best_evaluated_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "selected_candidate_loan_amount_raw": evaluation.get("selected_candidate_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "selected_candidate_loan_amount_sol": evaluation.get("selected_candidate_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "best_evaluated_loan_amount_sol": evaluation.get("best_evaluated_loan_amount_sol").cloned().unwrap_or(Value::Null),
+            "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
+            "total_repayment_raw": evaluation.get("total_repayment_raw").cloned().unwrap_or(Value::Null),
+            "flash_loan_fee_raw": evaluation.get("flash_loan_fee_raw").cloned().unwrap_or(Value::Null),
+            "flash_loan_fee_in_loan_mint_raw": evaluation.get("flash_loan_fee_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+            "flash_loan_fee_sf": evaluation.get("flash_loan_fee_sf").cloned().unwrap_or(Value::Null),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
             "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
+            "max_price_impact_bps": evaluation.get("max_price_impact_bps").cloned().unwrap_or(Value::Null),
+            "max_price_impact_limit_bps": evaluation.get("max_price_impact_limit_bps").cloned().unwrap_or(Value::Null),
+            "price_impact_guard_status": evaluation.get("price_impact_guard_status").cloned().unwrap_or(Value::Null),
+            "price_impact_guard_error": evaluation.get("price_impact_guard_error").cloned().unwrap_or(Value::Null),
+            "profit_semantics": evaluation.get("profit_semantics").cloned().unwrap_or(Value::Null),
             "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
             "profit_after_modeled_costs_sol": evaluation.get("profit_after_modeled_costs_sol").cloned().unwrap_or(Value::Null),
             "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
@@ -1914,12 +1933,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .is_some_and(|status| status.starts_with("positive_"))
         {
             println!(
-                "POSITIVE CANDIDATE #{index}: currency={} loan={} amount_sol={} modeled_profit_sol={} net_profit_sol={} slot={}",
+                "POSITIVE CANDIDATE #{index}: currency={} loan={} best_evaluated_amount_raw={} selected_amount_raw={} modeled_profit_raw={} net_profit_raw={} slot={}",
                 item.get("profit_currency").unwrap_or(&Value::Null),
                 item.get("loan_mint").unwrap_or(&Value::Null),
-                item.get("optimal_loan_amount_sol").unwrap_or(&Value::Null),
-                item.get("profit_after_modeled_costs_sol").unwrap_or(&Value::Null),
-                item.get("net_profit_sol").unwrap_or(&Value::Null),
+                item.get("best_evaluated_loan_amount_raw").unwrap_or(&Value::Null),
+                item.get("selected_candidate_loan_amount_raw").unwrap_or(&Value::Null),
+                item.get("profit_after_modeled_costs_raw").unwrap_or(&Value::Null),
+                item.get("net_profit_raw").unwrap_or(&Value::Null),
                 item.get("quote_slot").unwrap_or(&Value::Null)
             );
         }
@@ -2159,17 +2179,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "unquoted_candidate_route_count",
         unquoted_candidate_route_count
     );
-    put!(
-        "exact_evaluation_budget_exhausted_route_count",
-        exact_budget_exhausted_route_count
-    );
-    put!("initial_exact_route_batch_size", initial_exact_route_count);
-    put!("initial_exact_quote_worker_count", quote_worker_count);
-    put!(
-        "initial_exact_quote_wall_elapsed_us",
-        initial_exact_quote_wall_elapsed_us
-    );
-    put!("max_exact_route_budget", max_exact_route_budget);
+    put!("schedulable_route_count", schedulable_route_count);
+    put!("unified_route_queue_initial_depth", candidates.len());
+    put!("unified_route_queue_remaining", dirty_routes.len());
     put!("exact_routes_pending_queue", dirty_routes.len());
     put!(
         "inventory_discovery_elapsed_us",
@@ -2180,31 +2192,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "initial_candidate_materialization_elapsed_us",
         initial_candidate_materialization_elapsed_us
     );
-    put!(
-        "initial_exact_quote_duration_total_us",
-        initial_exact_quote_duration_total_us
-    );
-    put!(
-        "initial_exact_quote_duration_sample_count",
-        initial_exact_quote_duration_samples_us.len()
-    );
-    put!(
-        "initial_exact_quote_duration_p50_us",
-        latency_percentile_us(&initial_exact_quote_duration_samples_us, 50)
-    );
-    put!(
-        "initial_exact_quote_duration_p95_us",
-        latency_percentile_us(&initial_exact_quote_duration_samples_us, 95)
-    );
     put!("websocket_watch_elapsed_us", websocket_watch_elapsed_us);
     put!("scanner_elapsed_us", scanner_elapsed_us);
     put!("simulation_enabled", scanner_simulation_enabled());
     put!(
-        "exact_quote_selection",
+        "route_quote_scheduling",
         serde_json::json!({
-            "total_limit": exact_limit,
-            "initial_batch_limit": initial_exact_route_count,
-            "scheduling": "initial_exact_batch_then_progressive_dirty_queue_round_robin",
+            "mode": "single_fair_dirty_route_queue",
+            "total_exact_quote_quota": null,
+            "candidate_universe_limit": max_route_candidates,
+            "per_tick_evaluation_limit": max_reevals_per_tick,
+            "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
+            "parallel_reeval_workers": parallel_reeval_workers,
+            "max_parallel_reeval_workers": 4,
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
@@ -2348,11 +2348,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
     put!("exact_route_reevaluations", exact_route_reevaluations);
-    put!("progressive_exact_quotes", progressive_exact_quotes);
-    put!(
-        "offline_progressive_exact_quotes",
-        offline_progressive_exact_quotes
-    );
+    put!("queued_exact_quotes", queued_exact_quotes);
     put!(
         "websocket_triggered_route_refreshes",
         websocket_triggered_route_refreshes
@@ -2417,14 +2413,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "positive_selected_route_duplicate_candidate_count": "extra positive candidate evaluations that map to an already-counted optimizer-selected route",
             "positive_route_measurements": "one row per unique optimizer-selected route; candidate provenance is retained in candidate_route_indices and candidate_route_references",
             "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
-            "not_included": "routes outside an explicit exact quote budget are reported separately and are not counted as negative",
+            "unquoted": "every discovered candidate is scheduled in one fair route queue; routes awaiting a quote are not counted as profitable or unprofitable",
             "no_live_execution": true
         })
-    );
-    put!("initial_exact_quote_status_counts", initial_status_counts);
-    put!(
-        "initial_exact_quote_rejection_reason_prefix_counts",
-        rejection_reason_counts
     );
     put!(
         "important",
@@ -2432,7 +2423,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "WebSocket account updates trigger re-evaluation of affected routes; the quote itself is refreshed from one coherent HTTP getMultipleAccounts context",
             "WebSocket account subscriptions are capped by SCAN_WS_MAX_ACCOUNTS; complete route dependency sets are admitted by priority and incomplete coverage is reported",
             "a positive estimate is not a confirmed net opportunity unless base, priority, and Jito costs are all configured and priced",
-            "no transaction is signed, simulated, or submitted by this scanner"
+            "no transaction is signed or submitted; read-only simulation runs only when SCAN_SIMULATE=1"
         ])
     );
     let report = Value::Object(report);
@@ -2463,7 +2454,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "candidate_routes": candidates.len(),
             "exact_evaluated_unique_routes": evaluated_exact_route_count,
             "unquoted_routes": unquoted_candidate_route_count,
-            "exact_budget_exhausted_routes": exact_budget_exhausted_route_count,
             "final_route_status_counts": final_route_status_counts.clone(),
             "positive_candidate_evaluations": positive_candidate_count,
             "positive_routes": positive_selected_route_identity_count,
@@ -2474,18 +2464,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "inventory_discovery_elapsed_us": inventory_discovery_elapsed_us,
             "route_build_elapsed_us": route_build_elapsed_us,
             "initial_candidate_materialization_elapsed_us": initial_candidate_materialization_elapsed_us,
-            "initial_exact_quote_wall_elapsed_us": initial_exact_quote_wall_elapsed_us,
-            "initial_exact_quote_worker_count": quote_worker_count,
+            "unified_route_queue_initial_depth": candidates.len(),
             "ws_account_subscription_requests_accepted": ws_account_subscription_requests_accepted,
             "ws_account_subscriptions_confirmed": ws_account_subscriptions_confirmed,
             "ws_subscription_account_limit": max_ws_subscription_accounts,
             "ws_subscription_keys_skipped_by_limit": ws_subscription_keys_skipped.len(),
-            "initial_exact_quote_duration_total_us": initial_exact_quote_duration_total_us,
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
             "scanner_elapsed_us": scanner_elapsed_us,
             "exact_route_reevaluations": exact_route_reevaluations,
-            "progressive_exact_quotes": progressive_exact_quotes,
-            "offline_progressive_exact_quotes": offline_progressive_exact_quotes,
+            "queued_exact_quotes": queued_exact_quotes,
             "websocket_triggered_route_refreshes": websocket_triggered_route_refreshes,
             "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
             "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
@@ -2514,28 +2501,55 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod initial_quote_concurrency_tests {
+mod route_queue_tests {
     use super::{
-        bounded_initial_quote_worker_count, configured_ws_subscription_limit,
+        configured_parallel_reeval_workers, configured_ws_subscription_limit,
         confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
-        try_queue_ws_account_key,
+        order_candidate_batch_results, try_queue_ws_account_key, ws_feed_set_is_healthy,
     };
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
 
     #[test]
-    fn quote_worker_count_defaults_to_four_and_respects_route_count() {
-        assert_eq!(bounded_initial_quote_worker_count(None, 50), 4);
-        assert_eq!(bounded_initial_quote_worker_count(None, 2), 2);
-        assert_eq!(bounded_initial_quote_worker_count(None, 0), 0);
+    fn parallel_reevaluation_workers_are_bounded_and_default_to_two() {
+        assert_eq!(configured_parallel_reeval_workers(None), 2);
+        assert_eq!(configured_parallel_reeval_workers(Some("")), 2);
+        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 2);
+        assert_eq!(configured_parallel_reeval_workers(Some("0")), 1);
+        assert_eq!(configured_parallel_reeval_workers(Some("3")), 3);
+        assert_eq!(configured_parallel_reeval_workers(Some("99")), 4);
     }
 
     #[test]
-    fn quote_worker_count_is_clamped_to_one_through_eight() {
-        assert_eq!(bounded_initial_quote_worker_count(Some("0"), 50), 1);
-        assert_eq!(bounded_initial_quote_worker_count(Some("99"), 50), 8);
-        assert_eq!(bounded_initial_quote_worker_count(Some("2"), 50), 2);
-        assert_eq!(bounded_initial_quote_worker_count(Some("invalid"), 50), 4);
+    fn parallel_quote_results_restore_original_queue_order() {
+        let results = order_candidate_batch_results(vec![
+            (2, 30, serde_json::json!({ "route": 30 }), 300),
+            (0, 10, serde_json::json!({ "route": 10 }), 100),
+            (1, 20, serde_json::json!({ "route": 20 }), 200),
+        ]);
+
+        assert_eq!(
+            results
+                .iter()
+                .map(|(route, _, _)| *route)
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            results
+                .iter()
+                .map(|(_, _, duration)| *duration)
+                .collect::<Vec<_>>(),
+            vec![100, 200, 300]
+        );
+    }
+
+    #[test]
+    fn websocket_feed_set_requires_a_real_healthy_shard() {
+        assert!(!ws_feed_set_is_healthy(0, true));
+        assert!(!ws_feed_set_is_healthy(0, false));
+        assert!(ws_feed_set_is_healthy(1, true));
+        assert!(!ws_feed_set_is_healthy(1, false));
     }
 
     #[test]

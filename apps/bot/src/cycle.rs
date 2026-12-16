@@ -9,17 +9,23 @@ use arb_protocol_interface::PoolMechanism;
 use arb_provider::AccountFetcher;
 use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
 use arb_strategy::ArbLoop;
-use arb_tx::{FlashArbAccounts, MultiHopFlashArbAccounts};
+use arb_tx::{
+    create_associated_token_account, create_associated_token_account_idempotent, FlashArbAccounts,
+    MultiHopFlashArbAccounts, TemporaryTokenAccount,
+};
 use arb_types::ClockContext;
 use arb_types::OpportunityStage;
 use solana_pubkey::Pubkey;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::bot::Bot;
 use crate::pool_bundle::{loop_discovery_fingerprint, pool_bundle_cache_key};
 use crate::route_identity::RouteIdentity;
+use crate::telegram_format::short_key;
 use crate::transports::derive_ata;
 use crate::universe::InventoryPool;
 use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
@@ -31,6 +37,8 @@ const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
 const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 32;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
 const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
+type ExpectedWalletTokenAccount = (Pubkey, Pubkey, Pubkey);
+type LoopAccountBuild = (FlashArbAccounts, Vec<ExpectedWalletTokenAccount>);
 
 fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
     let mut graph = RouteGraph::new();
@@ -174,6 +182,110 @@ fn known_mint_decimals_fallback(mint: &Pubkey) -> Option<u8> {
         | "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB" => Some(6),
         _ => None,
     }
+}
+
+/// Validate existing SPL/Token-2022 accounts and build ATA setup instructions.
+/// Persistent loan ATAs use idempotent creation; missing classic SPL intermediate
+/// ATAs use strict Create because they are closed after repayment. Invalid accounts
+/// are rejected before quoting.
+fn validate_wallet_token_account(
+    snapshot: &arb_types::AccountSnapshot,
+    wallet: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+) -> ArbResult<()> {
+    if snapshot.owner != *token_program {
+        return Err(ArbError::Protocol(format!(
+            "wallet token account {} has token-program owner {}, expected {}",
+            snapshot.pubkey, snapshot.owner, token_program
+        )));
+    }
+    let data = snapshot.data.as_ref();
+    if data.len() < 165 {
+        return Err(ArbError::Protocol(format!(
+            "wallet token account {} is truncated: {} bytes",
+            snapshot.pubkey,
+            data.len()
+        )));
+    }
+    let actual_mint = Pubkey::new_from_array(
+        data[0..32]
+            .try_into()
+            .map_err(|_| ArbError::Protocol("invalid token-account mint bytes".into()))?,
+    );
+    let actual_authority = Pubkey::new_from_array(
+        data[32..64]
+            .try_into()
+            .map_err(|_| ArbError::Protocol("invalid token-account authority bytes".into()))?,
+    );
+    if actual_mint != *mint || actual_authority != *wallet {
+        return Err(ArbError::Protocol(format!(
+            "wallet token account {} identity mismatch: mint {} (expected {}), authority {} (expected {})",
+            snapshot.pubkey, actual_mint, mint, actual_authority, wallet
+        )));
+    }
+    if data[108] != 1 {
+        return Err(ArbError::Protocol(format!(
+            "wallet token account {} is not initialized and unfrozen (state={})",
+            snapshot.pubkey, data[108]
+        )));
+    }
+    Ok(())
+}
+
+fn validate_wallet_token_account_set(
+    wallet: &Pubkey,
+    expected: &[(Pubkey, Pubkey, Pubkey)],
+    by_key: &std::collections::HashMap<Pubkey, arb_types::AccountSnapshot>,
+) -> ArbResult<(
+    Vec<solana_sdk::instruction::Instruction>,
+    Vec<TemporaryTokenAccount>,
+)> {
+    let mut setup = Vec::new();
+    let mut setup_keys = std::collections::HashSet::new();
+    let mut temporary = Vec::new();
+    let loan_ata = expected.first().map(|(ata, _, _)| *ata);
+    for (ata, mint, token_program) in expected {
+        let derived = derive_ata(wallet, mint, token_program);
+        if derived != *ata {
+            return Err(ArbError::Protocol(format!(
+                "derived ATA mismatch for mint {mint}: expected {derived}, got {ata}"
+            )));
+        }
+        const TOKEN_2022_PROGRAM_ID: Pubkey =
+            Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+        if *token_program != spl_token::ID && *token_program != TOKEN_2022_PROGRAM_ID {
+            return Err(ArbError::Protocol(format!(
+                "mint {mint} uses unsupported token program {token_program}; refusing ATA creation"
+            )));
+        }
+        match by_key.get(ata) {
+            Some(snapshot) => validate_wallet_token_account(snapshot, wallet, mint, token_program)?,
+            None if setup_keys.insert(*ata) => {
+                let is_temporary_classic_ata =
+                    Some(*ata) != loan_ata && *token_program == spl_token::ID;
+                let create_instruction = if is_temporary_classic_ata {
+                    // Non-idempotent Create fails if another transaction wins
+                    // the preflight race, preventing us from closing its ATA.
+                    create_associated_token_account(wallet, wallet, mint, token_program)
+                } else {
+                    create_associated_token_account_idempotent(wallet, wallet, mint, token_program)
+                };
+                setup.push(create_instruction);
+                // Never close the loan ATA; the final balance can include
+                // arbitrage profit. Only classic SPL intermediate accounts
+                // created by this strict Create instruction are eligible.
+                if is_temporary_classic_ata {
+                    temporary.push(TemporaryTokenAccount {
+                        address: *ata,
+                        token_program: *token_program,
+                    });
+                }
+            }
+            None => {}
+        }
+    }
+    Ok((setup, temporary))
 }
 
 impl Bot {
@@ -326,6 +438,7 @@ impl Bot {
                 pool_a,
                 pool_b,
                 hops_summary: None,
+                hop_quote_summary: None,
                 loan_mint,
                 other_mint: market.other_mint,
                 loan_decimals: market.loan_decimals,
@@ -338,13 +451,14 @@ impl Bot {
                 probe_swap1_out: None,
                 probe_swap2_out: None,
                 borrow_amount: 0,
-                flash_fee: 0,
-                swap1_output: 0,
-                swap1_fee: 0,
-                swap2_output: 0,
-                swap2_fee: 0,
-                gross_profit_raw: 0,
-                net_profit_raw: 0,
+                flash_fee: None,
+                total_repayment_raw: None,
+                swap1_output: None,
+                swap1_fee: None,
+                swap2_output: None,
+                swap2_fee: None,
+                gross_profit_raw: None,
+                net_profit_raw: None,
                 min_required_profit_raw: self.risk.min_net_profit_raw,
                 network_fee_lamports: 0,
                 priority_fee_lamports: 0,
@@ -399,6 +513,7 @@ fn discovery_telegram_summary(
         pool_a: loop_def.pool_a.to_string(),
         pool_b: loop_def.pool_b.to_string(),
         hops_summary: None,
+        hop_quote_summary: None,
         loan_mint: loop_def.loan_mint.to_string(),
         other_mint: market.other_mint,
         loan_decimals: market.loan_decimals,
@@ -411,13 +526,90 @@ fn discovery_telegram_summary(
         probe_swap1_out: None,
         probe_swap2_out: None,
         borrow_amount: breakdown.flash_principal.max(breakdown.input_amount),
-        flash_fee: breakdown.flash_fee,
-        swap1_output: breakdown.swap1_output,
-        swap1_fee: breakdown.swap1_fee,
-        swap2_output: breakdown.swap2_output,
-        swap2_fee: breakdown.swap2_fee,
-        gross_profit_raw: breakdown.gross_profit_raw,
-        net_profit_raw: breakdown.net_profit_raw,
+        flash_fee: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.flash_fee),
+        total_repayment_raw: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then(|| {
+            breakdown
+                .flash_principal
+                .saturating_add(breakdown.flash_fee)
+        }),
+        swap1_output: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.swap1_output),
+        swap1_fee: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.swap1_fee),
+        swap2_output: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.swap2_output),
+        swap2_fee: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.swap2_fee),
+        gross_profit_raw: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.gross_profit_raw),
+        net_profit_raw: matches!(
+            run.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+                | arb_types::OpportunityStage::Profitable
+                | arb_types::OpportunityStage::RiskApproved
+                | arb_types::OpportunityStage::ExecutionEligible
+                | arb_types::OpportunityStage::SimulationValidated
+                | arb_types::OpportunityStage::SubmissionAuthorized
+        )
+        .then_some(breakdown.net_profit_raw),
         min_required_profit_raw: breakdown.min_required_profit_raw,
         network_fee_lamports: breakdown.network_fee_lamports,
         priority_fee_lamports: breakdown.priority_fee_lamports,
@@ -534,9 +726,15 @@ impl Bot {
         self.dirty_keys.clear();
 
         let mut cycle_had_error = false;
-        let loops = self.loops.clone();
+        let loops = Arc::clone(&self.loops);
         let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
+        // Parallel to ready_loops; batch-validated once before any route is evaluated.
+        let mut ready_receive_accounts: Vec<Vec<(Pubkey, Pubkey, Pubkey)>> =
+            Vec::with_capacity(loops.len());
         let mut pending_hydrate: Vec<Pubkey> = Vec::new();
+        let mut pending_hydrate_set: HashSet<Pubkey> = HashSet::new();
+        let mut pending_subscribe: Vec<Pubkey> = Vec::new();
+        let mut pending_subscribe_set: HashSet<Pubkey> = HashSet::new();
         let mut deferred_loop_indices: Vec<usize> = Vec::new();
         self.relieve_feed_pressure();
         for (loop_idx, loop_def) in loops.iter().enumerate() {
@@ -545,7 +743,9 @@ impl Bot {
                     continue;
                 }
             }
-            self.relieve_feed_pressure();
+            if loop_idx & 0xff == 0 {
+                self.relieve_feed_pressure();
+            }
             if !self.feed.is_healthy() {
                 self.store
                     .mark_uncertain_external("WebSocket feed disconnected during engine cycle");
@@ -566,7 +766,7 @@ impl Bot {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
                     for key in &bootstrap_keys {
-                        if !pending_hydrate.contains(key) {
+                        if pending_hydrate_set.insert(*key) {
                             pending_hydrate.push(*key);
                         }
                     }
@@ -577,7 +777,7 @@ impl Bot {
                         .keys_if_fresh(&cache_key, fingerprint)
                     {
                         for key in &cached_keys {
-                            if !pending_hydrate.contains(key) {
+                            if pending_hydrate_set.insert(*key) {
                                 pending_hydrate.push(*key);
                             }
                         }
@@ -644,28 +844,19 @@ impl Bot {
                     all_keys
                 }
             };
-            let fresh: Vec<Pubkey> = discovered_keys_all
-                .iter()
-                .filter(|key| !self.tracked_keys.contains(key))
-                .copied()
-                .collect();
-            if !fresh.is_empty() {
-                if let Err(err) = self.feed.subscribe(&fresh) {
-                    warn!(error = %err, "failed to subscribe to newly discovered accounts");
-                    cycle_had_error = true;
-                    continue;
-                }
-                for key in &fresh {
-                    self.tracked_keys.push(*key);
-                    if !pending_hydrate.contains(key) {
+            let mut has_fresh_keys = false;
+            for key in &discovered_keys_all {
+                if !self.is_tracked_key(key) {
+                    has_fresh_keys = true;
+                    if pending_subscribe_set.insert(*key) {
+                        pending_subscribe.push(*key);
+                    }
+                    if pending_hydrate_set.insert(*key) {
                         pending_hydrate.push(*key);
                     }
                 }
-                if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                    if let Ok(mut guard) = grpc_keys.write() {
-                        guard.extend(fresh.iter().copied());
-                    }
-                }
+            }
+            if has_fresh_keys {
                 deferred_loop_indices.push(loop_idx);
                 continue;
             }
@@ -681,7 +872,7 @@ impl Bot {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
                     for key in bootstrap_keys.iter().chain(discovered_keys_all.iter()) {
-                        if !pending_hydrate.contains(key) {
+                        if pending_hydrate_set.insert(*key) {
                             pending_hydrate.push(*key);
                         }
                     }
@@ -691,7 +882,10 @@ impl Bot {
                 Err(err) => Err(err),
             };
             match accounts {
-                Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
+                Ok((accounts, receive_accounts)) => {
+                    ready_loops.push((loop_def.clone(), accounts));
+                    ready_receive_accounts.push(receive_accounts);
+                }
                 Err(err) => {
                     if is_fatal_state_error(&err) {
                         warn!(error = %err, "state gap during account derivation; aborting cycle for full snapshot recovery");
@@ -703,6 +897,19 @@ impl Bot {
                     warn!(error = %err, "loop account derivation failed");
                     cycle_had_error = true;
                 }
+            }
+        }
+
+        if !pending_subscribe.is_empty() {
+            if let Err(err) = self.feed.subscribe(&pending_subscribe) {
+                warn!(
+                    error = %err,
+                    count = pending_subscribe.len(),
+                    "failed to batch-subscribe to newly discovered accounts"
+                );
+                cycle_had_error = true;
+            } else {
+                self.track_keys(&pending_subscribe);
             }
         }
 
@@ -735,7 +942,10 @@ impl Bot {
                     for loop_idx in deferred_loop_indices {
                         let loop_def = &loops[loop_idx];
                         match self.build_loop_accounts(loop_def, clock, wallet) {
-                            Ok(accounts) => ready_loops.push((loop_def.clone(), accounts)),
+                            Ok((accounts, receive_accounts)) => {
+                                ready_loops.push((loop_def.clone(), accounts));
+                                ready_receive_accounts.push(receive_accounts);
+                            }
                             Err(err) if is_incoherent_snapshot_error(&err) => {
                                 warn!(error = %err, "incoherent WebSocket snapshot persisted after targeted refresh");
                                 self.store.mark_uncertain_external(
@@ -765,6 +975,58 @@ impl Bot {
             self.store
                 .mark_uncertain_external("WebSocket feed disconnected before evaluation");
             return Ok(true);
+        }
+
+        // Validate all two-leg wallet ATAs with one bounded batch RPC.
+        // Existing accounts must match wallet/mint/program and be initialized;
+        // missing accounts receive idempotent setup instructions in the same tx.
+        if !ready_receive_accounts.is_empty() {
+            let mut required_keys: Vec<Pubkey> = ready_receive_accounts
+                .iter()
+                .flatten()
+                .map(|(ata, _, _)| *ata)
+                .collect();
+            required_keys.sort_unstable();
+            required_keys.dedup();
+            match self.fetcher.fetch_accounts(&required_keys) {
+                Ok(snapshots) => {
+                    let by_key: std::collections::HashMap<Pubkey, arb_types::AccountSnapshot> =
+                        snapshots
+                            .into_iter()
+                            .map(|snapshot| (snapshot.pubkey, snapshot))
+                            .collect();
+                    let mut verified_loops = Vec::with_capacity(ready_loops.len());
+                    for ((loop_def, mut accounts), expected) in
+                        ready_loops.drain(..).zip(ready_receive_accounts.drain(..))
+                    {
+                        match validate_wallet_token_account_set(wallet, &expected, &by_key) {
+                            Ok((ata_setup_instructions, temporary_token_accounts)) => {
+                                accounts.ata_setup_instructions = ata_setup_instructions;
+                                accounts.temporary_token_accounts = temporary_token_accounts;
+                                verified_loops.push((loop_def, accounts));
+                            }
+                            Err(err) => {
+                                warn!(
+                                    pool_a = %loop_def.pool_a,
+                                    pool_b = %loop_def.pool_b,
+                                    error = %err,
+                                    "loop rejected before quote: required receiving ATA is unavailable or invalid"
+                                );
+                                cycle_had_error = true;
+                            }
+                        }
+                    }
+                    ready_loops = verified_loops;
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        requested = required_keys.len(),
+                        "failed to batch-check loop receiving token accounts; cycle skipped"
+                    );
+                    return Ok(true);
+                }
+            }
         }
 
         let ready_count = ready_loops.len();
@@ -852,7 +1114,18 @@ impl Bot {
                             bd.priority_fee_lamports.saturating_add(bd.tip_lamports),
                         );
                     }
-                    if bd.net_profit_raw != 0 {
+                    if matches!(
+                        run.discovery.stage,
+                        arb_types::OpportunityStage::ProfitCalculated
+                            | arb_types::OpportunityStage::Profitable
+                            | arb_types::OpportunityStage::RiskApproved
+                            | arb_types::OpportunityStage::ExecutionEligible
+                            | arb_types::OpportunityStage::SimulationValidated
+                            | arb_types::OpportunityStage::SubmissionAuthorized
+                    ) {
+                        // A calculated zero is real data and must overwrite the
+                        // previous sample. Stages before profit calculation are
+                        // not reported as a fabricated zero.
                         Metrics::set_i64(
                             &self.metrics.net_profit_raw,
                             saturating_i128_to_i64(bd.net_profit_raw),
@@ -870,6 +1143,7 @@ impl Bot {
                                 pool_a: loop_def.pool_a.to_string(),
                                 pool_b: loop_def.pool_b.to_string(),
                                 hops_summary: None,
+                                hop_quote_summary: None,
                                 loan_mint: loop_def.loan_mint.to_string(),
                                 other_mint: market.other_mint,
                                 loan_decimals: market.loan_decimals,
@@ -882,13 +1156,14 @@ impl Bot {
                                 probe_swap1_out: None,
                                 probe_swap2_out: None,
                                 borrow_amount: report.loan_amount,
-                                flash_fee: bd.flash_fee,
-                                swap1_output: bd.swap1_output,
-                                swap1_fee: bd.swap1_fee,
-                                swap2_output: bd.swap2_output,
-                                swap2_fee: bd.swap2_fee,
-                                gross_profit_raw: report.gross_profit_raw,
-                                net_profit_raw: report.net_profit_raw,
+                                flash_fee: Some(report.flash_fee_raw),
+                                total_repayment_raw: Some(report.total_repayment_raw),
+                                swap1_output: Some(bd.swap1_output),
+                                swap1_fee: Some(bd.swap1_fee),
+                                swap2_output: Some(bd.swap2_output),
+                                swap2_fee: Some(bd.swap2_fee),
+                                gross_profit_raw: Some(report.gross_profit_raw),
+                                net_profit_raw: Some(report.net_profit_raw),
                                 min_required_profit_raw: self.risk.min_net_profit_raw,
                                 network_fee_lamports: bd.network_fee_lamports,
                                 priority_fee_lamports: report.priority_fee_lamports,
@@ -1265,17 +1540,10 @@ impl Bot {
                 if !actually_evicted.is_empty() {
                     let evicted_set: std::collections::HashSet<Pubkey> =
                         actually_evicted.iter().copied().collect();
-                    self.tracked_keys.retain(|key| !evicted_set.contains(key));
+                    self.untrack_keys(&evicted_set);
                     self.subscription_last_used_cycle
                         .retain(|key, _| !evicted_set.contains(key));
                     self.store.remove_many(&actually_evicted);
-                    if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                        if let Ok(mut guard) = grpc_keys.write() {
-                            for key in &actually_evicted {
-                                guard.remove(key);
-                            }
-                        }
-                    }
                     debug!(
                         evicted = actually_evicted.len(),
                         active_route_keys = active_route_keys.len(),
@@ -1364,7 +1632,7 @@ impl Bot {
                 .copied()
                 .collect();
             for key in &missing_base {
-                if !self.tracked_keys.contains(key)
+                if !self.is_tracked_key(key)
                     && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
                 {
                     required_subscriptions.insert(*key);
@@ -1412,7 +1680,7 @@ impl Bot {
                     .copied()
                     .collect();
                 for key in &missing_required {
-                    if !self.tracked_keys.contains(key)
+                    if !self.is_tracked_key(key)
                         && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
                     {
                         required_subscriptions.insert(*key);
@@ -1420,7 +1688,7 @@ impl Bot {
                 }
                 for key in &discovered.optional {
                     if self.store.get(key).is_none()
-                        && !self.tracked_keys.contains(key)
+                        && !self.is_tracked_key(key)
                         && optional_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
                     {
                         optional_subscriptions.insert(*key);
@@ -1490,19 +1758,14 @@ impl Bot {
                 fresh.push(key);
             }
         }
-        fresh.retain(|key| !self.tracked_keys.contains(key));
+        fresh.retain(|key| !self.is_tracked_key(key));
         fresh = self.admit_multi_hop_subscriptions(fresh, &active_route_keys, cycle);
         if !fresh.is_empty() {
             match self.feed.subscribe(&fresh) {
                 Ok(()) => {
-                    self.tracked_keys.extend(fresh.iter().copied());
+                    self.track_keys(&fresh);
                     for key in &fresh {
                         self.subscription_last_used_cycle.insert(*key, cycle);
-                    }
-                    if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                        if let Ok(mut guard) = grpc_keys.write() {
-                            guard.extend(fresh.iter().copied());
-                        }
                     }
                     debug!(
                         count = fresh.len(),
@@ -1540,9 +1803,33 @@ impl Bot {
         ready
     }
 
+    /// Batch-check every loan/intermediate ATA needed by a multi-hop route.
+    /// Existing accounts are verified; missing accounts are initialized
+    /// idempotently in the composed transaction. Invalid accounts fail closed.
+    fn validate_multi_hop_token_accounts(
+        &self,
+        wallet: &Pubkey,
+        expected: &[(Pubkey, Pubkey, Pubkey)],
+    ) -> ArbResult<(
+        Vec<solana_sdk::instruction::Instruction>,
+        Vec<TemporaryTokenAccount>,
+    )> {
+        let mut keys: Vec<Pubkey> = expected.iter().map(|(ata, _, _)| *ata).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let snapshots = self.fetcher.fetch_accounts(&keys)?;
+        let by_key: std::collections::HashMap<Pubkey, _> = snapshots
+            .into_iter()
+            .map(|snapshot| (snapshot.pubkey, snapshot))
+            .collect();
+        validate_wallet_token_account_set(wallet, expected, &by_key)
+    }
+
     /// Derives the wallet ATAs for one multi-hop route: the loan ATA plus one
     /// intermediate ATA per non-closing hop output mint, each under the
-    /// mint's owning token program.
+    /// mint's owning token program. A single batched RPC preflight verifies
+    /// mint, authority, program owner and initialized state for existing ATAs;
+    /// missing ATAs are returned as setup instructions.
     fn build_multi_hop_accounts(
         &self,
         route: &MultiHopRoute,
@@ -1556,15 +1843,24 @@ impl Bot {
                 .ok_or_else(|| ArbError::State(StateError::MissingSnapshot(mint.to_string())))
         };
         let loan_program = owner_of(&route.loan_mint)?;
+        let user_loan_ata = derive_ata(wallet, &route.loan_mint, &loan_program);
         let mut intermediate_atas = Vec::with_capacity(route.hops.len().saturating_sub(1));
+        let mut expected = vec![(user_loan_ata, route.loan_mint, loan_program)];
         for hop in &route.hops[..route.hops.len().saturating_sub(1)] {
-            let program = owner_of(&hop.direction.output_mint)?;
-            intermediate_atas.push(derive_ata(wallet, &hop.direction.output_mint, &program));
+            let mint = hop.direction.output_mint;
+            let program = owner_of(&mint)?;
+            let ata = derive_ata(wallet, &mint, &program);
+            intermediate_atas.push(ata);
+            expected.push((ata, mint, program));
         }
+        let (ata_setup_instructions, temporary_token_accounts) =
+            self.validate_multi_hop_token_accounts(wallet, &expected)?;
         Ok(MultiHopFlashArbAccounts {
             user: *wallet,
-            user_loan_ata: derive_ata(wallet, &route.loan_mint, &loan_program),
+            user_loan_ata,
             intermediate_atas,
+            ata_setup_instructions,
+            temporary_token_accounts,
         })
     }
 
@@ -1698,18 +1994,13 @@ impl Bot {
         for key in &route_keys {
             if self.feed.is_subscribed(key) {
                 self.subscription_last_used_cycle.insert(*key, cycle);
-                if !self.tracked_keys.contains(key) {
-                    self.tracked_keys.push(*key);
+                if !self.is_tracked_key(key) {
                     newly_tracked.push(*key);
                 }
             }
         }
         if !newly_tracked.is_empty() {
-            if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                if let Ok(mut guard) = grpc_keys.write() {
-                    guard.extend(newly_tracked);
-                }
-            }
+            self.track_keys(&newly_tracked);
         }
 
         let requested: Vec<Pubkey> = route_keys
@@ -1732,14 +2023,9 @@ impl Bot {
                 warn!(error = %err, "failed to subscribe to multi-hop accounts");
                 return Ok(true);
             }
-            self.tracked_keys.extend(fresh.iter().copied());
+            self.track_keys(&fresh);
             for key in &fresh {
                 self.subscription_last_used_cycle.insert(*key, cycle);
-            }
-            if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                if let Ok(mut guard) = grpc_keys.write() {
-                    guard.extend(fresh.iter().copied());
-                }
             }
             debug!(
                 count = fresh.len(),
@@ -1798,10 +2084,46 @@ impl Bot {
                         pool_a: report.loop_def.pool_a.to_string(),
                         pool_b: report.loop_def.pool_b.to_string(),
                         hops_summary: Some(hops_summary),
+                        hop_quote_summary: Some(
+                            report
+                                .hop_quotes
+                                .iter()
+                                .enumerate()
+                                .map(|(index, quote)| {
+                                    format!(
+                                        "Hop {} pool {}: {} -> {} | in={} | out={} | LP/market fee={} {} | protocol fee={} {} | creator fee={} {} ({}) | Token-2022 input fee={} {} | output fee={} {}",
+                                        index + 1,
+                                        short_key(&quote.pool.to_string()),
+                                        short_key(&quote.input_mint.to_string()),
+                                        short_key(&quote.output_mint.to_string()),
+                                        quote.amount_in_raw,
+                                        quote.amount_out_raw,
+                                        quote.fee_raw,
+                                        short_key(&quote.fee_mint.to_string()),
+                                        quote.protocol_fee_raw,
+                                        short_key(&quote.fee_mint.to_string()),
+                                        quote.creator_fee_raw,
+                                        short_key(&quote.creator_fee_mint.to_string()),
+                                        if quote.creator_fee_on_output { "output" } else { "input" },
+                                        quote.input_transfer_fee_raw,
+                                        short_key(&quote.input_mint.to_string()),
+                                        quote.output_transfer_fee_raw,
+                                        short_key(&quote.output_mint.to_string()),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        ),
                         loan_mint: report.loop_def.loan_mint.to_string(),
-                        other_mint: None,
+                        other_mint: report
+                            .hop_quotes
+                            .first()
+                            .map(|quote| quote.output_mint.to_string()),
                         loan_decimals: known_mint_decimals_fallback(&report.loop_def.loan_mint),
-                        other_decimals: None,
+                        other_decimals: report
+                            .hop_quotes
+                            .first()
+                            .and_then(|quote| known_mint_decimals_fallback(&quote.output_mint)),
                         pool_a_price: None,
                         pool_b_price: None,
                         price_unit: None,
@@ -1810,13 +2132,18 @@ impl Bot {
                         probe_swap1_out: None,
                         probe_swap2_out: None,
                         borrow_amount: report.loan_amount,
-                        flash_fee: 0,
-                        swap1_output: 0,
-                        swap1_fee: 0,
-                        swap2_output: 0,
-                        swap2_fee: 0,
-                        gross_profit_raw: report.gross_profit_raw,
-                        net_profit_raw: report.net_profit_raw,
+                        flash_fee: Some(report.flash_fee_raw),
+                        total_repayment_raw: Some(report.total_repayment_raw),
+                        swap1_output: report.hop_quotes.first().map(|quote| quote.amount_out_raw),
+                        swap1_fee: report.hop_quotes.first().map(|quote| {
+                            quote.fee_raw.saturating_add(quote.protocol_fee_raw)
+                        }),
+                        swap2_output: report.hop_quotes.last().map(|quote| quote.amount_out_raw),
+                        swap2_fee: report.hop_quotes.last().map(|quote| {
+                            quote.fee_raw.saturating_add(quote.protocol_fee_raw)
+                        }),
+                        gross_profit_raw: Some(report.gross_profit_raw),
+                        net_profit_raw: Some(report.net_profit_raw),
                         min_required_profit_raw: self.risk.min_net_profit_raw,
                         network_fee_lamports: report
                             .cost_lamports
@@ -1940,7 +2267,7 @@ impl Bot {
         loop_def: &ArbLoop,
         clock: ClockContext,
         wallet: &Pubkey,
-    ) -> ArbResult<FlashArbAccounts> {
+    ) -> ArbResult<LoopAccountBuild> {
         let view = self.engine.build_view(loop_def, clock)?;
         let pair_a = self.engine.dex.pool_mints(&loop_def.pool_a, &view)?;
         let mid_mint = pair_a.other(&loop_def.loan_mint).ok_or_else(|| {
@@ -1959,17 +2286,107 @@ impl Bot {
             .get(&mid_mint)
             .map(|snapshot| snapshot.owner)
             .ok_or_else(|| ArbError::State(StateError::MissingSnapshot(mid_mint.to_string())))?;
-        Ok(FlashArbAccounts {
-            user: *wallet,
-            user_loan_ata: derive_ata(wallet, &loop_def.loan_mint, &loan_program),
-            user_mid_ata: derive_ata(wallet, &mid_mint, &mid_program),
-        })
+        let user_loan_ata = derive_ata(wallet, &loop_def.loan_mint, &loan_program);
+        let user_mid_ata = derive_ata(wallet, &mid_mint, &mid_program);
+        Ok((
+            FlashArbAccounts {
+                user: *wallet,
+                user_loan_ata,
+                user_mid_ata,
+                ata_setup_instructions: Vec::new(),
+                temporary_token_accounts: Vec::new(),
+            },
+            vec![
+                (user_loan_ata, loop_def.loan_mint, loan_program),
+                (user_mid_ata, mid_mint, mid_program),
+            ],
+        ))
     }
 }
 
 #[cfg(test)]
 mod route_universe_graph_tests {
     use super::*;
+
+    fn wallet_token_snapshot(
+        ata: Pubkey,
+        token_program: Pubkey,
+        mint: Pubkey,
+        wallet: Pubkey,
+        state: u8,
+    ) -> arb_types::AccountSnapshot {
+        let mut data = vec![0u8; 165];
+        data[..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(wallet.as_ref());
+        data[108] = state;
+        arb_types::AccountSnapshot {
+            pubkey: ata,
+            owner: token_program,
+            data: std::sync::Arc::from(data.into_boxed_slice()),
+            slot: arb_types::Slot(1),
+            write_version: arb_types::WriteVersion(1),
+            provider: arb_types::ProviderId::new("ata-preflight-test"),
+            received_at_ns: arb_types::UnixTimestampNs(0),
+        }
+    }
+
+    #[test]
+    fn wallet_receiving_ata_preflight_checks_owner_mint_and_initialized_state() {
+        let wallet = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_program = spl_token::ID;
+        let ata = derive_ata(&wallet, &mint, &token_program);
+        let expected = [(ata, mint, token_program)];
+        let valid = wallet_token_snapshot(ata, token_program, mint, wallet, 1);
+        let valid_map = [(ata, valid)].into_iter().collect();
+        assert!(validate_wallet_token_account_set(&wallet, &expected, &valid_map).is_ok());
+
+        let wrong_mint = wallet_token_snapshot(ata, token_program, Pubkey::new_unique(), wallet, 1);
+        let wrong_mint_map = [(ata, wrong_mint)].into_iter().collect();
+        assert!(validate_wallet_token_account_set(&wallet, &expected, &wrong_mint_map).is_err());
+
+        let frozen = wallet_token_snapshot(ata, token_program, mint, wallet, 2);
+        let frozen_map = [(ata, frozen)].into_iter().collect();
+        assert!(validate_wallet_token_account_set(&wallet, &expected, &frozen_map).is_err());
+
+        let missing = std::collections::HashMap::new();
+        let (setup, temporary) = validate_wallet_token_account_set(&wallet, &expected, &missing)
+            .expect("missing loan ATA should receive an idempotent create instruction");
+        assert_eq!(setup.len(), 1);
+        assert_eq!(setup[0].data.as_slice(), &[1]);
+        assert!(temporary.is_empty(), "loan ATA must remain persistent");
+
+        let mid_mint = Pubkey::new_unique();
+        let mid_ata = derive_ata(&wallet, &mid_mint, &token_program);
+        let missing_pair = std::collections::HashMap::new();
+        let (setup, temporary) = validate_wallet_token_account_set(
+            &wallet,
+            &[
+                (ata, mint, token_program),
+                (mid_ata, mid_mint, token_program),
+            ],
+            &missing_pair,
+        )
+        .expect("missing loan and intermediate ATAs should be prepared");
+        assert_eq!(setup.len(), 2);
+        assert_eq!(
+            setup[0].data.as_slice(),
+            &[1],
+            "loan ATA remains idempotent"
+        );
+        assert_eq!(
+            setup[1].data.as_slice(),
+            &[0],
+            "temporary ATA uses strict create"
+        );
+        assert_eq!(temporary.len(), 1);
+        assert_eq!(temporary[0].address, mid_ata);
+        assert_eq!(temporary[0].token_program, spl_token::ID);
+
+        let wrong_program = wallet_token_snapshot(ata, Pubkey::new_unique(), mint, wallet, 1);
+        let wrong_program_map = [(ata, wrong_program)].into_iter().collect();
+        assert!(validate_wallet_token_account_set(&wallet, &expected, &wrong_program_map).is_err());
+    }
 
     #[test]
     fn every_selected_pool_is_registered_once_in_the_route_graph() {

@@ -36,7 +36,8 @@ use spl_token_2022::extension::{
     transfer_fee::{TransferFee, TransferFeeConfig},
     BaseStateWithExtensions, ExtensionType, StateWithExtensions,
 };
-use spl_token_2022::state::Mint;
+use spl_token_2022::solana_program::program_pack::Pack;
+use spl_token_2022::state::{Account as TokenAccountState, AccountState, Mint};
 
 /// Meteora DAMM v2 (`cp-amm`) mainnet program id (`declare_id!` of the
 /// program crate).
@@ -49,6 +50,8 @@ const SWAP_DISCRIMINATOR: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0
 
 /// `constants::seeds::POOL_AUTHORITY_PREFIX`.
 const POOL_AUTHORITY_SEED: &[u8] = b"pool_authority";
+/// Pool-side token vault PDA seeds: `[token_vault, token_mint, pool]`.
+const TOKEN_VAULT_SEED: &[u8] = b"token_vault";
 
 /// `const_pda::EVENT_AUTHORITY_SEEDS` (`#[event_cpi]` authority PDA).
 const EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
@@ -166,6 +169,49 @@ impl DammV2Adapter {
         };
         let mint_in = self.load_mint(mint_in, view)?;
         let mint_out = self.load_mint(mint_out, view)?;
+
+        let expected_vault_a = Pubkey::find_program_address(
+            &[
+                TOKEN_VAULT_SEED,
+                pool_state.token_a_mint.as_ref(),
+                pool.as_ref(),
+            ],
+            &self.program_id,
+        )
+        .0;
+        let expected_vault_b = Pubkey::find_program_address(
+            &[
+                TOKEN_VAULT_SEED,
+                pool_state.token_b_mint.as_ref(),
+                pool.as_ref(),
+            ],
+            &self.program_id,
+        )
+        .0;
+        if pool_state.token_a_vault != expected_vault_a
+            || pool_state.token_b_vault != expected_vault_b
+        {
+            return Err(ArbError::Protocol(format!(
+                "pool {pool}: DAMM v2 vault PDA mismatch (A expected {expected_vault_a}, got {}; B expected {expected_vault_b}, got {})",
+                pool_state.token_a_vault, pool_state.token_b_vault
+            )));
+        }
+
+        let token_a_program = view.require(&pool_state.token_a_mint)?.owner;
+        let token_b_program = view.require(&pool_state.token_b_mint)?.owner;
+        self.validate_pool_vault(
+            view.require(&pool_state.token_a_vault)?,
+            &token_a_program,
+            &pool_state.token_a_mint,
+            "token_a_vault",
+        )?;
+        self.validate_pool_vault(
+            view.require(&pool_state.token_b_vault)?,
+            &token_b_program,
+            &pool_state.token_b_mint,
+            "token_b_vault",
+        )?;
+
         Ok((pool_state, mint_in, mint_out, a_to_b, current_point))
     }
 
@@ -190,15 +236,12 @@ impl DammV2Adapter {
     fn load_mint(&self, mint: Pubkey, view: &SnapshotView) -> ArbResult<MintInfo> {
         let snap = view.require(&mint)?;
         let token_program = snap.owner;
-        if token_program == spl_token::ID {
-            return Ok(MintInfo { transfer_fee: None });
-        }
-        if token_program != spl_token_2022::ID {
+        if token_program != spl_token::ID && token_program != spl_token_2022::ID {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "mint {mint} is owned by unsupported token program {token_program}"
             ))));
         }
-        if mint == spl_token_2022::native_mint::ID {
+        if token_program == spl_token_2022::ID && mint == spl_token_2022::native_mint::ID {
             return Err(ArbError::Risk(RiskRejection::PoolState(
                 "Token-2022 wrapped SOL is rejected by DAMM v2 pools; refusing to quote".into(),
             )));
@@ -209,7 +252,20 @@ impl DammV2Adapter {
                 reason: format!("{mint}: {e}"),
             })
         })?;
-        let extension_types = unpacked.get_extension_types().unwrap_or_default();
+        if !unpacked.base.is_initialized {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} is not initialized"
+            ))));
+        }
+        if token_program == spl_token::ID {
+            return Ok(MintInfo { transfer_fee: None });
+        }
+        let extension_types = unpacked.get_extension_types().map_err(|error| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "mint_extensions",
+                reason: format!("{mint}: {error}"),
+            })
+        })?;
         if extension_types.contains(&ExtensionType::TransferHook) {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "mint {mint} has a transfer-hook extension; hooks are not supported"
@@ -220,11 +276,74 @@ impl DammV2Adapter {
                 "mint {mint} is non-transferable; cannot be swapped"
             ))));
         }
-        let transfer_fee = unpacked
-            .get_extension::<TransferFeeConfig>()
-            .ok()
-            .map(|cfg| *cfg.get_epoch_fee(view.clock.epoch));
+        let transfer_fee = if extension_types.contains(&ExtensionType::TransferFeeConfig) {
+            let config = unpacked
+                .get_extension::<TransferFeeConfig>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_transfer_fee",
+                        reason: format!("{mint}: {error}"),
+                    })
+                })?;
+            Some(*config.get_epoch_fee(view.clock.epoch))
+        } else {
+            None
+        };
         Ok(MintInfo { transfer_fee })
+    }
+
+    /// Validate both pool-side vault accounts against the mint token program,
+    /// mint key and global DAMM pool authority before trusting pool balances.
+    fn validate_pool_vault(
+        &self,
+        snap: &AccountSnapshot,
+        expected_token_program: &Pubkey,
+        expected_mint: &Pubkey,
+        label: &'static str,
+    ) -> ArbResult<()> {
+        if snap.owner != *expected_token_program {
+            return Err(DecodeError::Owner {
+                expected: expected_token_program.to_string(),
+                actual: snap.owner.to_string(),
+            }
+            .into());
+        }
+        let base = if snap.data.len() == TokenAccountState::LEN {
+            TokenAccountState::unpack(&snap.data).map_err(|e| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "pool_vault",
+                    reason: format!("{label} {}: {e}", snap.pubkey),
+                })
+            })?
+        } else {
+            StateWithExtensions::<TokenAccountState>::unpack(&snap.data)
+                .map_err(|e| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "pool_vault",
+                        reason: format!("{label} {}: {e}", snap.pubkey),
+                    })
+                })?
+                .base
+        };
+        if base.mint != *expected_mint {
+            return Err(ArbError::Protocol(format!(
+                "{label} {} mint mismatch: expected {expected_mint}, got {}",
+                snap.pubkey, base.mint
+            )));
+        }
+        if base.owner != self.pool_authority {
+            return Err(ArbError::Protocol(format!(
+                "{label} {} authority mismatch: expected pool authority {}, got {}",
+                snap.pubkey, self.pool_authority, base.owner
+            )));
+        }
+        if base.state != AccountState::Initialized {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "{label} {} is not an initialized, unfrozen token account",
+                snap.pubkey
+            ))));
+        }
+        Ok(())
     }
 
     /// Apply the mint's epoch transfer fee exactly like the program's

@@ -295,6 +295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         user,
         user_loan_ata: Pubkey::new_unique(),
         user_mid_ata: Pubkey::new_unique(),
+        ata_setup_instructions: Vec::new(),
+        temporary_token_accounts: Vec::new(),
     };
     let constraints = TxConstraints {
         max_priority_fee_lamports: 1_000_000,

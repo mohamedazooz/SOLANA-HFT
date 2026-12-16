@@ -10,6 +10,7 @@ mod scanner;
 fn main() {
     let result = match std::env::args().nth(1).as_deref() {
         Some("cu-probe") => scanner::run_cu_probe(),
+        Some("kamino-probe") => scanner::run_devnet_kamino_probe(),
         _ => scanner::run(),
     };
     if let Err(err) = result {

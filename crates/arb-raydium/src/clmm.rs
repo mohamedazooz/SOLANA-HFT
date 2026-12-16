@@ -8,8 +8,9 @@
 //! - `amount_calculate_specified = amount - transfer_fee(input_mint, amount)`
 //!   for base-input swaps; the walk consumes the transfer-fee-net amount.
 //! - the swapper receives `gross_out - transfer_fee(output_mint, gross_out)`.
-//!   `minAmountOut` is the gross the program compares, lifted from the caller's
-//!   net receipt floor when the output mint charges a transfer fee.
+//!   Raydium's `swap_v2` compares the minimum-output threshold against the
+//!   post-transfer user token-account balance delta, so the threshold stays
+//!   net of Token-2022 output transfer fees.
 //! - dynamic-fee pools are quoted with Raydium's per-tick-spacing volatility
 //!   accumulator, strict filter/decay windows, quadratic surcharge and 10% cap;
 //!   disabled pools, unreached `open_time`, limit-order ticks, and walks needing
@@ -34,10 +35,10 @@ use crate::clmm_math::{
     MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
 };
 use crate::u256::{wide_div_rem, wide_mul, U256};
-use crate::{
-    decode_mint, min_gross_out_covering_net, token_account_amount, transfer_fee, CLMM_PROGRAM_ID,
-    CLMM_SWAP_V2_IX,
-};
+use crate::{decode_mint, token_account_details, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
+
+const POOL_VAULT_SEED: &[u8] = b"pool_vault";
+const OBSERVATION_SEED: &[u8] = b"observation";
 
 /// SPL Memo program (v2), a named fixed account of `swap_v2`.
 const SPL_MEMO_PROGRAM_ID: Pubkey =
@@ -255,10 +256,28 @@ impl RaydiumClmmAdapter {
         let config = self.config(&state, view)?;
         let (mint_0_bytes, mint_0_program) = self.mint_bytes(&state.token_mint_0, view)?;
         let (mint_1_bytes, mint_1_program) = self.mint_bytes(&state.token_mint_1, view)?;
+        let expected_vault_0 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), state.token_mint_0.as_ref()],
+            &self.program_id,
+        )
+        .0;
+        let expected_vault_1 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), state.token_mint_1.as_ref()],
+            &self.program_id,
+        )
+        .0;
+        if state.token_vault_0 != expected_vault_0 || state.token_vault_1 != expected_vault_1 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CLMM vault PDA mismatch (expected {expected_vault_0}/{expected_vault_1}, got {}/{})",
+                state.token_vault_0, state.token_vault_1
+            ))
+            .into());
+        }
+
         let vault_0 = view.require(&state.token_vault_0)?;
         let vault_1 = view.require(&state.token_vault_1)?;
-        let (vault_0_key, _) = token_account_amount(vault_0)?;
-        let (vault_1_key, _) = token_account_amount(vault_1)?;
+        let (vault_0_key, vault_0_authority, _, vault_0_state) = token_account_details(vault_0)?;
+        let (vault_1_key, vault_1_authority, _, vault_1_state) = token_account_details(vault_1)?;
         if vault_0_key != state.token_mint_0 || vault_1_key != state.token_mint_1 {
             return Err(
                 AdapterRejection::PoolState(format!("pool {pool}: vault mint mismatch")).into(),
@@ -267,6 +286,31 @@ impl RaydiumClmmAdapter {
         if vault_0.owner != mint_0_program || vault_1.owner != mint_1_program {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: vault token program mismatch"
+            ))
+            .into());
+        }
+        // Raydium CLMM vaults are owned by this pool-state account, not by
+        // the program-wide CPMM authority PDA.
+        if vault_0_authority != *pool || vault_1_authority != *pool {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CLMM vault authority must equal the pool-state key"
+            ))
+            .into());
+        }
+        if vault_0_state != spl_token_2022::state::AccountState::Initialized
+            || vault_1_state != spl_token_2022::state::AccountState::Initialized
+        {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CLMM vault is uninitialized or frozen"
+            ))
+            .into());
+        }
+        let expected_observation =
+            Pubkey::find_program_address(&[OBSERVATION_SEED, pool.as_ref()], &self.program_id).0;
+        if state.observation_key != expected_observation {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CLMM observation PDA mismatch: expected {expected_observation}, got {}",
+                state.observation_key
             ))
             .into());
         }
@@ -1245,12 +1289,10 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             MAX_SQRT_PRICE_X64 - 1
         };
-        let output_mint_account = view.require(&output_mint)?;
-        let min_amount_out = min_gross_out_covering_net(
-            &output_mint_account.data,
-            view.clock.epoch,
-            min_amount_out,
-        )?;
+        // swap_v2 compares against the user's net output-account balance
+        // delta after Token-2022 transfer fees. min_amount_out is already
+        // expressed in those net receipt units; grossing it up would overstate
+        // the threshold and reject valid swaps with output transfer fees.
         let mut data = CLMM_SWAP_V2_IX.to_vec();
         data.extend_from_slice(&amount.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());
@@ -1421,9 +1463,10 @@ mod tests {
         data
     }
 
-    fn token_account_data(mint: Pubkey, amount: u64) -> Vec<u8> {
+    fn token_account_data(mint: Pubkey, authority: Pubkey, amount: u64) -> Vec<u8> {
         let mut data = vec![0u8; 165];
         data[0..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(authority.as_ref());
         data[64..72].copy_from_slice(&amount.to_le_bytes());
         data[108] = 1; // AccountState::Initialized
         data
@@ -1553,9 +1596,21 @@ mod tests {
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
-        let vault_0 = Pubkey::new_from_array([5u8; 32]);
-        let vault_1 = Pubkey::new_from_array([6u8; 32]);
-        let observation = Pubkey::new_from_array([7u8; 32]);
+        let vault_0 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let vault_1 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_1.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let observation = Pubkey::find_program_address(
+            &[b"observation", pool_key.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
         let liquidity: u128 = 1_000_000_000_000_000;
 
         let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
@@ -1603,12 +1658,12 @@ mod tests {
             snap(
                 vault_0,
                 spl_token::ID,
-                token_account_data(mint_0, 10_000_000_000),
+                token_account_data(mint_0, pool_key, 10_000_000_000),
             ),
             snap(
                 vault_1,
                 spl_token::ID,
-                token_account_data(mint_1, 20_000_000_000),
+                token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
             snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
             snap(ext_key, crate::CLMM_PROGRAM_ID, ext_data),
@@ -1865,6 +1920,54 @@ mod tests {
     }
 
     #[test]
+    fn quote_rejects_a_vault_with_the_wrong_token_authority() {
+        let (fx, entries) = fixture(true, 0);
+        let wrong_authority = Pubkey::new_from_array([99u8; 32]);
+        let entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .into_iter()
+            .map(|(key, snapshot)| {
+                if key == fx.vault_0 {
+                    snap(
+                        fx.vault_0,
+                        spl_token::ID,
+                        token_account_data(fx.mint_0, wrong_authority, 10_000_000_000),
+                    )
+                } else {
+                    (key, snapshot)
+                }
+            })
+            .collect();
+        let error = adapter()
+            .quote_exact_in(&fx.pool_key, &view_of(&entries), 1_000_000, SwapForY(true))
+            .expect_err("vault authority must equal the pool-state account");
+        assert!(
+            error.to_string().contains("authority must equal"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn quote_rejects_a_frozen_vault() {
+        let (fx, entries) = fixture(true, 0);
+        let entries: Vec<(Pubkey, AccountSnapshot)> = entries
+            .into_iter()
+            .map(|(key, snapshot)| {
+                if key == fx.vault_0 {
+                    let mut data = token_account_data(fx.mint_0, fx.pool_key, 10_000_000_000);
+                    data[108] = 2; // AccountState::Frozen.
+                    snap(fx.vault_0, spl_token::ID, data)
+                } else {
+                    (key, snapshot)
+                }
+            })
+            .collect();
+        let error = adapter()
+            .quote_exact_in(&fx.pool_key, &view_of(&entries), 1_000_000, SwapForY(true))
+            .expect_err("frozen vault must fail closed");
+        assert!(error.to_string().contains("frozen"), "{error}");
+    }
+
+    #[test]
     fn unknown_fee_on_rejects_the_quote() {
         let (fx, entries) = fixture(true, 9);
         let err = adapter()
@@ -1875,7 +1978,7 @@ mod tests {
     }
 
     #[test]
-    fn build_lifts_min_amount_out_to_cover_the_output_transfer_fee() {
+    fn build_keeps_min_amount_out_as_the_net_output_receipt_floor() {
         let (fx, entries) = fixture(true, 0);
         let entries: Vec<(Pubkey, AccountSnapshot)> = entries
             .into_iter()
@@ -1890,7 +1993,7 @@ mod tests {
                     snap(
                         fx.vault_1,
                         spl_token_2022::ID,
-                        token_account_data(fx.mint_1, 20_000_000_000),
+                        token_account_data(fx.mint_1, fx.pool_key, 20_000_000_000),
                     )
                 } else {
                     (key, snap_account)
@@ -1915,13 +2018,12 @@ mod tests {
             )
             .expect("build");
         let min_out = u64::from_le_bytes(ix.data[16..24].try_into().expect("min out"));
-        assert!(min_out > quote.amount_out);
-        let mint = view.require(&fx.mint_1).expect("output mint");
-        let epoch = view.clock.epoch;
-        let receipt = min_out - crate::transfer_fee(&mint.data, epoch, min_out).expect("fee");
-        assert!(receipt >= quote.amount_out);
-        let previous_fee = crate::transfer_fee(&mint.data, epoch, min_out - 1).expect("fee");
-        assert!((min_out - 1) - previous_fee < quote.amount_out);
+        assert!(quote.output_transfer_fee > 0);
+        assert!(quote.amount_out + quote.output_transfer_fee > quote.amount_out);
+        assert_eq!(
+            min_out, quote.amount_out,
+            "Raydium swap_v2 checks the net amount credited to the user's token account"
+        );
     }
 
     #[test]
@@ -1978,9 +2080,21 @@ mod tests {
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
-        let vault_0 = Pubkey::new_from_array([5u8; 32]);
-        let vault_1 = Pubkey::new_from_array([6u8; 32]);
-        let observation = Pubkey::new_from_array([7u8; 32]);
+        let vault_0 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let vault_1 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_1.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let observation = Pubkey::find_program_address(
+            &[b"observation", pool_key.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
         let liquidity: u128 = 1_000_000_000_000_000;
         let net: i128 = 500_000_000_000_000;
         let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
@@ -2026,12 +2140,12 @@ mod tests {
             snap(
                 vault_0,
                 spl_token_2022::ID,
-                token_account_data(mint_0, 10_000_000_000),
+                token_account_data(mint_0, pool_key, 10_000_000_000),
             ),
             snap(
                 vault_1,
                 spl_token::ID,
-                token_account_data(mint_1, 20_000_000_000),
+                token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
             snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
             snap(
@@ -2231,9 +2345,21 @@ mod tests {
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
-        let vault_0 = Pubkey::new_from_array([5u8; 32]);
-        let vault_1 = Pubkey::new_from_array([6u8; 32]);
-        let observation = Pubkey::new_from_array([7u8; 32]);
+        let vault_0 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let vault_1 = Pubkey::find_program_address(
+            &[b"pool_vault", pool_key.as_ref(), mint_1.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let observation = Pubkey::find_program_address(
+            &[b"observation", pool_key.as_ref()],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
         let liquidity: u128 = 1_000_000_000_000_000;
         let sqrt = get_sqrt_price_at_tick(306_700).expect("sqrt");
         let bitmap = bmp1024(&[1018, 1019, 1020, 1021, 1022, 1023]);
@@ -2265,12 +2391,12 @@ mod tests {
             snap(
                 vault_0,
                 spl_token::ID,
-                token_account_data(mint_0, 10_000_000_000),
+                token_account_data(mint_0, pool_key, 10_000_000_000),
             ),
             snap(
                 vault_1,
                 spl_token::ID,
-                token_account_data(mint_1, 20_000_000_000),
+                token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
             snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
         ];

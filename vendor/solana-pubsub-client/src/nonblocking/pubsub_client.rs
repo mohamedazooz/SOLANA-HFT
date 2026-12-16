@@ -90,11 +90,10 @@
 //!
 //!             // With the subscription started,
 //!             // send a signal back to the main task for synchronization.
-//!             ready_sender.send(()).expect("channel");
+//!             ready_sender.send(())?;
 //!
 //!             // Send the unsubscribe closure back to the main task.
-//!             unsubscribe_sender.send((slot_unsubscribe, "slot"))
-//!                 .map_err(|e| format!("{}", e)).expect("channel");
+//!             unsubscribe_sender.send((slot_unsubscribe, "slot"))?;
 //!
 //!             // Drop senders so that the channels can close.
 //!             // The main task will receive until channels are closed.
@@ -120,9 +119,8 @@
 //!             let (mut root_notifications, root_unsubscribe) =
 //!                 pubsub_client.root_subscribe().await?;
 //!
-//!             ready_sender.send(()).expect("channel");
-//!             unsubscribe_sender.send((root_unsubscribe, "root"))
-//!                 .map_err(|e| format!("{}", e)).expect("channel");
+//!             ready_sender.send(())?;
+//!             unsubscribe_sender.send((root_unsubscribe, "root"))?;
 //!             drop((ready_sender, unsubscribe_sender));
 //!
 //!             while let Some(root) = root_notifications.next().await {
@@ -298,7 +296,11 @@ impl PubsubClient {
 
     pub async fn shutdown(self) -> PubsubClientResult {
         let _ = self.shutdown_sender.send(());
-        self.ws.await.unwrap() // WS future should not be cancelled or panicked
+        self.ws.await.map_err(|error| {
+            PubsubClientError::RequestError(format!(
+                "websocket task failed during shutdown: {error}"
+            ))
+        })?
     }
 
     #[deprecated(since = "2.0.2", note = "PubsubClient::node_version is no longer used")]
@@ -607,7 +609,7 @@ impl PubsubClient {
                                 }
                                 Err(err) => format!(
                                     "Failed to deserialize RPC error response: {} [{}]",
-                                    serde_json::to_string(error_object).unwrap(),
+                                    error_object.to_string(),
                                     err
                                 )
                             }
@@ -703,9 +705,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_notification_normalizes_javascript_rounded_u64_max_rent_epoch() {
+    fn account_notification_normalizes_javascript_rounded_u64_max_rent_epoch(
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let raw = r#"{"context":{"slot":7},"value":{"data":["","base64"],"executable":false,"lamports":1,"owner":"11111111111111111111111111111111","rentEpoch":18446744073709552000,"space":0}}"#;
-        let mut notification: Value = serde_json::from_str(raw).expect("raw account notification");
+        let mut notification: Value = serde_json::from_str(raw)?;
 
         PubsubClient::normalize_account_rent_epoch(&mut notification);
 
@@ -715,9 +718,9 @@ mod tests {
                 .and_then(Value::as_u64),
             Some(u64::MAX)
         );
-        let decoded: RpcResponse<UiAccount> =
-            serde_json::from_value(notification).expect("UiAccount must deserialize");
+        let decoded: RpcResponse<UiAccount> = serde_json::from_value(notification)?;
         assert_eq!(decoded.context.slot, 7);
+        Ok(())
     }
 
     #[test]

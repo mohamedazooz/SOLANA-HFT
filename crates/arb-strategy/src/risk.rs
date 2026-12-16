@@ -439,6 +439,37 @@ fn plan_fingerprint(plan: &ArbPlan) -> u64 {
     h
 }
 
+/// Enforce the configured per-hop price-impact cap. Missing measurements are
+/// rejected rather than interpreted as zero; expected_hops also detects a
+/// truncated quote list before execution admission.
+pub fn check_price_impact_bps(
+    impacts: &[Option<i32>],
+    expected_hops: usize,
+    limit_bps: u32,
+) -> Result<u32, RiskRejection> {
+    let observed_max_bps = impacts
+        .iter()
+        .flatten()
+        .filter(|impact| **impact > 0)
+        .map(|impact| u32::try_from(*impact).unwrap_or(u32::MAX))
+        .max()
+        .unwrap_or(0);
+    if observed_max_bps > limit_bps {
+        return Err(RiskRejection::PriceImpactLimit {
+            observed_bps: observed_max_bps,
+            limit_bps,
+        });
+    }
+
+    let unknown_legs = expected_hops
+        .saturating_sub(impacts.len())
+        .saturating_add(impacts.iter().filter(|impact| impact.is_none()).count());
+    if unknown_legs > 0 {
+        return Err(RiskRejection::PriceImpactUnavailable { unknown_legs });
+    }
+    Ok(observed_max_bps)
+}
+
 /// Single-authority ledger sum for one lamport-denominated component. Both
 /// admission paths (2-hop and multi-hop) must read caps from this helper so
 /// the cap arithmetic can never diverge between them.
@@ -509,6 +540,12 @@ impl<'a> RiskGate<'a> {
         }
 
         let cfg = self.config;
+        check_price_impact_bps(
+            &[plan.leg_a.price_impact_bps, plan.leg_b.price_impact_bps],
+            2,
+            cfg.max_price_impact_bps,
+        )
+        .map_err(ArbError::Risk)?;
 
         // Snapshot coherence and staleness.
         view.coherent(cfg.max_slot_skew).map_err(ArbError::from)?;
@@ -641,6 +678,17 @@ impl<'a> RiskGate<'a> {
         }
 
         let cfg = self.config;
+        let price_impacts = plan
+            .legs
+            .iter()
+            .map(|leg| leg.price_impact_bps)
+            .collect::<Vec<_>>();
+        check_price_impact_bps(
+            &price_impacts,
+            plan.route.hops.len(),
+            cfg.max_price_impact_bps,
+        )
+        .map_err(ArbError::Risk)?;
         view.coherent(cfg.max_slot_skew)?;
         if head_slot > view.clock.slot.0 {
             let lag = head_slot - view.clock.slot.0;
@@ -756,6 +804,33 @@ mod tests {
     use super::*;
 
     const T0: u64 = 1_700_000_000_000;
+
+    #[test]
+    fn price_impact_guard_enforces_limit_and_rejects_unknown_hops() {
+        assert_eq!(
+            check_price_impact_bps(&[Some(1_000), Some(250)], 2, 1_000),
+            Ok(1_000)
+        );
+        assert_eq!(
+            check_price_impact_bps(&[Some(1_001), Some(0)], 2, 1_000),
+            Err(RiskRejection::PriceImpactLimit {
+                observed_bps: 1_001,
+                limit_bps: 1_000
+            })
+        );
+        assert_eq!(
+            check_price_impact_bps(&[Some(100), None], 2, 1_000),
+            Err(RiskRejection::PriceImpactUnavailable { unknown_legs: 1 })
+        );
+        assert_eq!(
+            check_price_impact_bps(&[Some(100)], 2, 1_000),
+            Err(RiskRejection::PriceImpactUnavailable { unknown_legs: 1 })
+        );
+        assert_eq!(
+            check_price_impact_bps(&[Some(-50), Some(20)], 2, 1_000),
+            Ok(20)
+        );
+    }
 
     #[test]
     fn daily_loss_accumulates_and_resets_next_day() {
@@ -1022,7 +1097,48 @@ mod tests {
                 required_accounts: Vec::new(),
                 provenance: provenance.clone(),
             },
-            legs: Vec::new(),
+            legs: vec![
+                arb_protocol_interface::ProtocolQuote {
+                    amount_out: 1_000,
+                    consumed_input: 1_000,
+                    fee: 0,
+                    protocol_fee: 0,
+                    creator_fee: 0,
+                    fee_mint: mint,
+                    creator_fee_mint: mint,
+                    creator_fee_on_output: false,
+                    input_transfer_fee: 0,
+                    output_transfer_fee: 0,
+                    execution_price_x64: None,
+                    price_impact_bps: Some(0),
+                    next_initialized_tick: None,
+                    swap_for_y: arb_types::SwapForY(true),
+                    end_bin: None,
+                    traversed_aux_accounts: Vec::new(),
+                    required_accounts: Vec::new(),
+                    provenance: provenance.clone(),
+                },
+                arb_protocol_interface::ProtocolQuote {
+                    amount_out: 1_000,
+                    consumed_input: 1_000,
+                    fee: 0,
+                    protocol_fee: 0,
+                    creator_fee: 0,
+                    fee_mint: mint,
+                    creator_fee_mint: mint,
+                    creator_fee_on_output: false,
+                    input_transfer_fee: 0,
+                    output_transfer_fee: 0,
+                    execution_price_x64: None,
+                    price_impact_bps: Some(0),
+                    next_initialized_tick: None,
+                    swap_for_y: arb_types::SwapForY(true),
+                    end_bin: None,
+                    traversed_aux_accounts: Vec::new(),
+                    required_accounts: Vec::new(),
+                    provenance: provenance.clone(),
+                },
+            ],
             total_repayment: 1_000,
             cost_lamports: u64::try_from(gross.saturating_sub(net)).unwrap_or(0),
             gross_profit_raw: gross,
@@ -1032,6 +1148,31 @@ mod tests {
             fee_ledger,
             provenance,
         }
+    }
+
+    #[test]
+    fn multi_hop_gate_rejects_excessive_and_unknown_price_impact() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+
+        let mut excessive = multi_hop_gate_plan(2_000, 10_000, 10_000, 100_000);
+        if let Some(leg) = excessive.legs.get_mut(1) {
+            leg.price_impact_bps = Some(1_001);
+        }
+        assert!(matches!(
+            gate.admit_multi_hop(&excessive, &multi_hop_gate_view(), 1),
+            Err(ArbError::Risk(RiskRejection::PriceImpactLimit { .. }))
+        ));
+
+        let mut unknown = multi_hop_gate_plan(2_000, 10_000, 10_000, 100_000);
+        if let Some(leg) = unknown.legs.get_mut(1) {
+            leg.price_impact_bps = None;
+        }
+        assert!(matches!(
+            gate.admit_multi_hop(&unknown, &multi_hop_gate_view(), 1),
+            Err(ArbError::Risk(RiskRejection::PriceImpactUnavailable { .. }))
+        ));
     }
 
     #[test]
@@ -1131,7 +1272,7 @@ mod tests {
             swap_for_y: arb_types::SwapForY(true),
             end_bin: None,
             execution_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             traversed_aux_accounts: Vec::new(),
             required_accounts: Vec::new(),
@@ -1164,6 +1305,28 @@ mod tests {
             fee_ledger,
             provenance,
         }
+    }
+
+    #[test]
+    fn two_leg_gate_rejects_excessive_and_unknown_price_impact() {
+        let config = arb_config::RiskConfig::default();
+        let kill = KillSwitch::new();
+        let gate = RiskGate::new(&config, &kill);
+        let view = multi_hop_gate_view();
+
+        let mut excessive = admission_plan(2_000, 1_000);
+        excessive.leg_b.price_impact_bps = Some(1_001);
+        assert!(matches!(
+            gate.admit(&excessive, &view, 42),
+            Err(ArbError::Risk(RiskRejection::PriceImpactLimit { .. }))
+        ));
+
+        let mut unknown = admission_plan(2_000, 1_000);
+        unknown.leg_b.price_impact_bps = None;
+        assert!(matches!(
+            gate.admit(&unknown, &view, 42),
+            Err(ArbError::Risk(RiskRejection::PriceImpactUnavailable { .. }))
+        ));
     }
 
     #[test]

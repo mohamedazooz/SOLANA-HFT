@@ -1532,7 +1532,8 @@ impl MultiHopArbPlan {
     pub fn ranking_score(&self) -> RouteRankingScore {
         RouteRankingScore {
             net_profit_raw: self.net_profit_raw,
-            max_price_impact_bps: self.max_price_impact_bps.unwrap_or(0),
+            // Unknown impact is worst-ranked, never treated as a perfect 0 bps quote.
+            max_price_impact_bps: self.max_price_impact_bps.unwrap_or(i32::MAX),
             total_required_accounts: self.total_required_accounts,
             hop_count: self.route.hops.len(),
             snapshot_slot: self.provenance.slot.0,
@@ -3280,6 +3281,15 @@ mod tests {
             fee_ledger: FeeLedger::new(),
             provenance,
         };
+
+        assert_eq!(plan.ranking_score().max_price_impact_bps, 12);
+        let mut unknown_impact_plan = plan.clone();
+        unknown_impact_plan.max_price_impact_bps = None;
+        assert_eq!(
+            unknown_impact_plan.ranking_score().max_price_impact_bps,
+            i32::MAX,
+            "unknown price impact must not rank as a perfect zero-impact route"
+        );
 
         let shim = plan.execution_shim();
         assert_eq!(shim.loop_def.flash_reserve, flash_reserve);

@@ -97,6 +97,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "MIN_NET_PROFIT_RAW",
     "MAX_NOTIONAL_RAW",
     "MAX_SLIPPAGE_BPS",
+    "MAX_PRICE_IMPACT_BPS",
     "MAX_STALENESS_SLOTS",
     "MAX_SLOT_SKEW",
     "MAX_BIN_ARRAYS_PER_SWAP",
@@ -160,6 +161,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "DAMM_PROGRAM_ID",
     "KLEND_PROGRAM_ID",
     "KAMINO_RESERVE",
+    "MIN_FLASH_LOAN_FEE_SF",
     "METEORA_QUOTE_BIN_ARRAYS_TAKE",
     "DAMM_DEPTH_STEP_BPS",
     "RAYDIUM_CLMM_TICK_ARRAYS_PER_QUOTE",
@@ -796,6 +798,11 @@ fn apply_risk_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.origins
             .insert("risk.max_slippage_bps", ConfigOrigin::Env);
     }
+    if let Some(v) = env_u32("MAX_PRICE_IMPACT_BPS", "MAX_PRICE_IMPACT_BPS")? {
+        cfg.risk.max_price_impact_bps = v;
+        cfg.origins
+            .insert("risk.max_price_impact_bps", ConfigOrigin::Env);
+    }
     if let Some(v) = env_u64("MAX_STALENESS_SLOTS", "MAX_STALENESS_SLOTS")? {
         cfg.risk.max_staleness_slots = v;
         cfg.origins
@@ -1099,6 +1106,19 @@ fn apply_strategy_and_protocol_overrides(cfg: &mut Config) -> ArbResult<()> {
         "kamino.reserve",
         &mut cfg.origins,
     )?;
+    if let Some(v) = env_u64("MIN_FLASH_LOAN_FEE_SF", "MIN_FLASH_LOAN_FEE_SF")? {
+        const SF_ONE: u64 = 1u64 << 60;
+        if v > SF_ONE {
+            return Err(ConfigError::InvalidValue {
+                field: "MIN_FLASH_LOAN_FEE_SF",
+                reason: format!("must be <= 2^60 (1.0); got {v}"),
+            }
+            .into());
+        }
+        cfg.kamino.minimum_flash_loan_fee_sf = v;
+        cfg.origins
+            .insert("kamino.minimum_flash_loan_fee_sf", ConfigOrigin::Env);
+    }
     apply_pubkey_override(
         "DAMM_PROGRAM_ID",
         &mut cfg.damm.program_id,

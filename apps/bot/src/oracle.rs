@@ -10,12 +10,14 @@ use arb_strategy::costs::{OracleQuote, PriceOracle, WSOL_MINT};
 use arb_strategy::ArbLoop;
 use klend_interface::state::Reserve;
 use solana_pubkey::Pubkey;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) struct KaminoSnapshotOracle {
     store: Arc<AccountStore>,
     adapter: KaminoKlendAdapter,
     wsol_reserves: Vec<Pubkey>,
+    reserves_by_mint: HashMap<Pubkey, Vec<Pubkey>>,
     max_age_ms: u64,
 }
 
@@ -40,12 +42,96 @@ impl KaminoSnapshotOracle {
         );
         wsol_reserves.sort_unstable();
         wsol_reserves.dedup();
+
+        let mut reserves_by_mint: HashMap<Pubkey, Vec<Pubkey>> = HashMap::new();
+        for reserve in reserves {
+            reserves_by_mint
+                .entry(reserve.mint)
+                .or_default()
+                .push(reserve.key);
+        }
+        for loop_def in loops {
+            reserves_by_mint
+                .entry(loop_def.loan_mint)
+                .or_default()
+                .push(loop_def.flash_reserve);
+        }
+        for keys in reserves_by_mint.values_mut() {
+            keys.sort_unstable();
+            keys.dedup();
+        }
+
         Self {
             store,
             adapter,
             wsol_reserves,
+            reserves_by_mint,
             max_age_ms,
         }
+    }
+
+    fn select_freshest_reserve(
+        &self,
+        mint: &Pubkey,
+        candidates: &[Pubkey],
+        slot: u64,
+        cluster_unix_timestamp: i64,
+        max_age_secs: u64,
+    ) -> ArbResult<(Pubkey, Reserve)> {
+        let mut selected: Option<(Pubkey, Reserve, i64)> = None;
+        let mut missing = 0usize;
+        let mut future = 0usize;
+        let mut stale_or_zero = 0usize;
+        let mut decode_failed = 0usize;
+        for key in candidates {
+            let Some(snapshot) = self.store.get(key) else {
+                missing += 1;
+                continue;
+            };
+            if snapshot.slot.0 > slot {
+                future += 1;
+                continue;
+            }
+            let reserve = match self.adapter.decode_reserve(&snapshot) {
+                Ok(reserve) => reserve,
+                Err(_) => {
+                    decode_failed += 1;
+                    continue;
+                }
+            };
+            if reserve.liquidity.mint_pubkey != *mint {
+                decode_failed += 1;
+                continue;
+            }
+            let Ok(updated) = i64::try_from(reserve.liquidity.market_price_last_updated_ts) else {
+                decode_failed += 1;
+                continue;
+            };
+            if !reserve_price_is_fresh(
+                reserve.market_price(),
+                updated,
+                cluster_unix_timestamp,
+                max_age_secs,
+            ) {
+                stale_or_zero += 1;
+                continue;
+            }
+            if selected
+                .as_ref()
+                .is_none_or(|(_, _, current_updated)| updated > *current_updated)
+            {
+                selected = Some((*key, reserve, updated));
+            }
+        }
+
+        selected
+            .map(|(key, reserve, _)| (key, reserve))
+            .ok_or_else(|| {
+                ArbError::Protocol(format!(
+                    "no fresh Kamino reserve market price for mint {mint} at route slot {slot}: candidates={}, missing={missing}, future={future}, stale_or_zero={stale_or_zero}, decode_failed={decode_failed}, max_age_secs={max_age_secs}",
+                    candidates.len()
+                ))
+            })
     }
 }
 
@@ -86,58 +172,42 @@ impl PriceOracle for KaminoSnapshotOracle {
         }
 
         let max_age_secs = self.max_age_ms / 1_000;
-        let mut selected: Option<(Pubkey, Reserve, i64)> = None;
-        let mut missing = 0usize;
-        let mut future = 0usize;
-        let mut stale_or_zero = 0usize;
-        let mut decode_failed = 0usize;
-        for key in &self.wsol_reserves {
-            let Some(snapshot) = self.store.get(key) else {
-                missing += 1;
-                continue;
-            };
-            if snapshot.slot.0 > slot {
-                future += 1;
-                continue;
-            }
-            let reserve = match self.adapter.decode_reserve(&snapshot) {
-                Ok(reserve) => reserve,
-                Err(_) => {
-                    decode_failed += 1;
-                    continue;
-                }
-            };
-            if reserve.liquidity.mint_pubkey != WSOL_MINT {
-                decode_failed += 1;
-                continue;
-            }
-            let updated =
-                i64::try_from(reserve.liquidity.market_price_last_updated_ts).unwrap_or(0);
-            if !reserve_price_is_fresh(
-                reserve.market_price(),
-                updated,
+        let (wsol_key, wsol) = self.select_freshest_reserve(
+            &WSOL_MINT,
+            &self.wsol_reserves,
+            slot,
+            cluster_unix_timestamp,
+            max_age_secs,
+        )?;
+        let loan_is_fresh =
+            i64::try_from(loan.liquidity.market_price_last_updated_ts).is_ok_and(|updated| {
+                reserve_price_is_fresh(
+                    loan.market_price(),
+                    updated,
+                    cluster_unix_timestamp,
+                    max_age_secs,
+                )
+            });
+        let (loan_price_key, loan_price_reserve) = if loan_is_fresh {
+            (*loan_reserve, loan)
+        } else if let Some(candidates) = self.reserves_by_mint.get(loan_mint) {
+            self.select_freshest_reserve(
+                loan_mint,
+                candidates,
+                slot,
                 cluster_unix_timestamp,
                 max_age_secs,
-            ) {
-                stale_or_zero += 1;
-                continue;
-            }
-            if selected
-                .as_ref()
-                .is_none_or(|(_, _, current_updated)| updated > *current_updated)
-            {
-                selected = Some((*key, reserve, updated));
-            }
-        }
-
-        let (wsol_key, wsol, _) = selected.ok_or_else(|| {
-            ArbError::Protocol(format!(
-                "no fresh Kamino WSOL market-price reserve for route slot {slot}: candidates={}, missing={missing}, future={future}, stale_or_zero={stale_or_zero}, decode_failed={decode_failed}, max_age_secs={max_age_secs}",
-                self.wsol_reserves.len()
-            ))
-        })?;
-        let (price_num, price_den) =
-            raw_units_per_lamport(&wsol, &loan, cluster_unix_timestamp, max_age_secs)?;
+            )
+            .unwrap_or((*loan_reserve, loan))
+        } else {
+            (*loan_reserve, loan)
+        };
+        let (price_num, price_den) = raw_units_per_lamport(
+            &wsol,
+            &loan_price_reserve,
+            cluster_unix_timestamp,
+            max_age_secs,
+        )?;
         Ok(OracleQuote {
             price_num,
             price_den,
@@ -145,7 +215,7 @@ impl PriceOracle for KaminoSnapshotOracle {
             slot,
             timestamp_ms: now_ms,
             source: "kamino-reserve".to_string(),
-            oracle_id: format!("loan={loan_reserve};wsol={wsol_key}"),
+            oracle_id: format!("loan={loan_price_key};wsol={wsol_key}"),
         })
     }
 }

@@ -23,11 +23,12 @@ any environment value. `0` on a cap is a literal zero cap, never "unlimited";
 | Variable | Default | Meaning |
 |---|---|---|
 | `SCAN_MAX_REEVALS_PER_TICK` | `32` | Max dirty routes re-evaluated per tick; overflow stays dirty for the next tick (bounded CPU, no lost updates). |
+| `SCAN_TOKEN_ACCOUNT_PREFILTER_MAX_KEYS` | `1000` | Max unique vault accounts read during optional discovery prefilter; larger sets are deferred to route-scoped Exact Quote validation to avoid unbounded startup RPC work. |
+| `SCAN_TOKEN_ACCOUNT_BATCH_SIZE` | `100` | Unique SPL/Token-2022 vault accounts requested per discovery batch, bounded to 100. |
 | `WEIGHTED_WS_SHARDING` | `1` (on) | Weight each provider's primary WS connection by its documented request-rate quota; `0` = uniform. |
 | `PROVIDER_WEIGHT_OVERRIDES` | empty | Per-host weight overrides, format `host=weight,host=weight`. |
 | `SCAN_WS_SHARD_SIZE` | `100` | Accounts per WS subscription shard. |
 | `SCAN_MAX_POOLS_PER_DEX` | `500` | Discovery breadth cap. |
-| `SCAN_MAX_EXACT_ROUTES` | `0` (off) | Prefix cut for exact evaluation. |
 | `SCAN_MIN_NET_PROFIT_RAW` | `0` | Scanner-side reporting threshold (the executable gate remains `RiskConfig::min_net_profit_raw`). |
 | `SCAN_PRIORITY_FEE_LAMPORTS` / `SCAN_JITO_TIP_LAMPORTS` | `0` | Scanner cost-model defaults; the executor reprices dynamically per cycle. |
 

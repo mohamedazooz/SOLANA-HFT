@@ -34,6 +34,8 @@ pub struct OpportunitySummary {
     pub pool_a: String,
     pub pool_b: String,
     pub hops_summary: Option<String>,
+    /// Per-hop exact input/output and fee components; absent means no exact route quote.
+    pub hop_quote_summary: Option<String>,
     pub loan_mint: String,
     pub other_mint: Option<String>,
     pub loan_decimals: Option<u8>,
@@ -46,13 +48,15 @@ pub struct OpportunitySummary {
     pub probe_swap1_out: Option<u64>,
     pub probe_swap2_out: Option<u64>,
     pub borrow_amount: u64,
-    pub flash_fee: u64,
-    pub swap1_output: u64,
-    pub swap1_fee: u64,
-    pub swap2_output: u64,
-    pub swap2_fee: u64,
-    pub gross_profit_raw: i128,
-    pub net_profit_raw: i128,
+    pub flash_fee: Option<u64>,
+    pub total_repayment_raw: Option<u64>,
+    pub swap1_output: Option<u64>,
+    pub swap1_fee: Option<u64>,
+    pub swap2_output: Option<u64>,
+    pub swap2_fee: Option<u64>,
+    /// None means no exact quote/principal produced a calculated profit.
+    pub gross_profit_raw: Option<i128>,
+    pub net_profit_raw: Option<i128>,
     pub min_required_profit_raw: i128,
     pub network_fee_lamports: u64,
     pub priority_fee_lamports: u64,
@@ -75,7 +79,7 @@ pub struct SettlementSummary {
     pub slot: u64,
     pub execution_succeeded: bool,
     pub realized_pnl_lamports: i64,
-    pub expected_net_profit_lamports: i64,
+    pub expected_net_profit_lamports: Option<i64>,
     pub fee_lamports: u64,
     pub tip_lamports: u64,
     pub ata_rent_delta_lamports: i128,
@@ -332,20 +336,14 @@ pub fn format_opportunity_alert(d: &OpportunitySummary) -> String {
     } else {
         "غير محدد (لا يوجد حجم مربح)".to_string()
     };
-    let (gross_str, net_str) = if d.borrow_amount == 0
-        && d.gross_profit_raw == 0
-        && d.net_profit_raw == 0
-    {
-        (
-            "غير محسوب (رُفض قبل التحجيم)".to_string(),
-            "غير محسوب (رُفض قبل التحجيم)".to_string(),
-        )
-    } else {
-        (
-            format_token_amount_with_decimals(d.gross_profit_raw, &d.loan_mint, d.loan_decimals),
-            format_token_amount_with_decimals(d.net_profit_raw, &d.loan_mint, d.loan_decimals),
-        )
-    };
+    let gross_str = d.gross_profit_raw.map_or_else(
+        || "غير محسوب (لم ينتج Exact Quote صالح)".to_string(),
+        |value| format_token_amount_with_decimals(value, &d.loan_mint, d.loan_decimals),
+    );
+    let net_str = d.net_profit_raw.map_or_else(
+        || "غير محسوب (لم ينتج Exact Quote صالح)".to_string(),
+        |value| format_token_amount_with_decimals(value, &d.loan_mint, d.loan_decimals),
+    );
     let min_req_str =
         format_token_amount_with_decimals(d.min_required_profit_raw, &d.loan_mint, d.loan_decimals);
     let total_fees_lamports = d
@@ -401,37 +399,63 @@ pub fn format_opportunity_alert(d: &OpportunitySummary) -> String {
             escape_html(hops)
         ));
     }
+    if let Some(quote_summary) = &d.hop_quote_summary {
+        out.push_str(&format!(
+            "🧾 <b>تدفق التوكن والرسوم لكل Hop:</b>\n<code>{}</code>\n",
+            escape_html(quote_summary)
+        ));
+    }
 
+    let flash_fee = d
+        .flash_fee
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "غير متاح (لم ينتج Exact Quote)".to_string());
+    let repayment = d
+        .total_repayment_raw
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "غير متاح".to_string());
     out.push_str(&format!(
         "💰 <b>أصل الاقتراض:</b> <code>{}</code> (<code>{}</code>)\n\
         📦 <b>حجم الاقتراض:</b> <code>{}</code>\n\
-        🏦 <b>رسوم الفلاش لون:</b> <code>{}</code> raw\n",
+        🏦 <b>رسوم الفلاش لون:</b> <code>{}</code> raw\n\
+        🔒 <b>إجمالي السداد (Principal + Fee):</b> <code>{}</code> raw\n",
         escape_html(&mint_name),
         escape_html(&short_key(&d.loan_mint)),
         escape_html(&borrow_str),
-        d.flash_fee,
+        flash_fee,
+        repayment,
     ));
 
-    if d.swap1_output > 0 || d.swap2_output > 0 {
-        let s1_str = match d.other_mint.as_deref() {
-            Some(om) => {
-                format_token_amount_with_decimals(i128::from(d.swap1_output), om, d.other_decimals)
-            }
-            None => d.swap1_output.to_string(),
-        };
-        let s2_str = format_token_amount_with_decimals(
-            i128::from(d.swap2_output),
-            &d.loan_mint,
-            d.loan_decimals,
+    if d.swap1_output.is_some() || d.swap2_output.is_some() {
+        let s1_str = d.swap1_output.map_or_else(
+            || "غير متاح".to_string(),
+            |value| match d.other_mint.as_deref() {
+                Some(om) => {
+                    format_token_amount_with_decimals(i128::from(value), om, d.other_decimals)
+                }
+                None => value.to_string(),
+            },
         );
+        let s2_str = d.swap2_output.map_or_else(
+            || "غير متاح".to_string(),
+            |value| {
+                format_token_amount_with_decimals(i128::from(value), &d.loan_mint, d.loan_decimals)
+            },
+        );
+        let s1_fee = d
+            .swap1_fee
+            .map_or_else(|| "غير متاح".to_string(), |v| v.to_string());
+        let s2_fee = d
+            .swap2_fee
+            .map_or_else(|| "غير متاح".to_string(), |v| v.to_string());
         out.push_str(&format!(
             "🔁 <b>نتائج المبادلة:</b>\n\
             • Swap 1 Out: <code>{}</code> (Fee: <code>{}</code>)\n\
             • Swap 2 Out: <code>{}</code> (Fee: <code>{}</code>)\n",
             escape_html(&s1_str),
-            d.swap1_fee,
+            s1_fee,
             escape_html(&s2_str),
-            d.swap2_fee,
+            s2_fee,
         ));
     } else if let (Some(p_in), Some(p_s1), Some(p_s2)) =
         (d.probe_amount_in, d.probe_swap1_out, d.probe_swap2_out)
@@ -530,7 +554,10 @@ pub fn format_settlement_alert(s: &SettlementSummary) -> String {
         "❌ <b>فشل تنفيذ صفقة على السلسلة (Finalized)</b>"
     };
     let pnl_str = format_lamports_sol(i128::from(s.realized_pnl_lamports));
-    let exp_str = format_lamports_sol(i128::from(s.expected_net_profit_lamports));
+    let exp_str = s.expected_net_profit_lamports.map_or_else(
+        || "غير متاح (تعذر تحويل عملة الربح)".to_string(),
+        |value| format_lamports_sol(i128::from(value)),
+    );
     let cu_str = s
         .compute_units_consumed
         .map_or_else(|| "-".to_string(), |v| v.to_string());
@@ -792,11 +819,10 @@ pub fn format_recent_opps_view(recent: &[OpportunitySummary]) -> String {
         } else {
             "غير محدد".to_string()
         };
-        let net_str = if d.borrow_amount == 0 && d.net_profit_raw == 0 {
-            "غير محسوب".to_string()
-        } else {
-            format_token_amount_with_decimals(d.net_profit_raw, &d.loan_mint, d.loan_decimals)
-        };
+        let net_str = d.net_profit_raw.map_or_else(
+            || "غير محسوب".to_string(),
+            |value| format_token_amount_with_decimals(value, &d.loan_mint, d.loan_decimals),
+        );
         out.push_str(&format!(
             "{n}. {icon} <b>{da} ⇄ {db}</b>\n\
             • أحواض: <code>{pa}</code> / <code>{pb}</code>{price_line}\n\
@@ -887,6 +913,7 @@ mod tests {
             pool_a: "PoolA11111111111111111111111111111111111111".into(),
             pool_b: "PoolB22222222222222222222222222222222222222".into(),
             hops_summary: None,
+            hop_quote_summary: None,
             loan_mint: WSOL_MINT_STR.into(),
             other_mint: Some(USDC_MINT_STR.into()),
             loan_decimals: Some(9),
@@ -899,13 +926,14 @@ mod tests {
             probe_swap1_out: None,
             probe_swap2_out: None,
             borrow_amount: 250_000_000,
-            flash_fee: 250,
-            swap1_output: 100_000,
-            swap1_fee: 100,
-            swap2_output: 250_005_000,
-            swap2_fee: 200,
-            gross_profit_raw: 4_750,
-            net_profit_raw: -5_250,
+            flash_fee: Some(250),
+            total_repayment_raw: Some(250_000_250),
+            swap1_output: Some(100_000),
+            swap1_fee: Some(100),
+            swap2_output: Some(250_005_000),
+            swap2_fee: Some(200),
+            gross_profit_raw: Some(4_750),
+            net_profit_raw: Some(-5_250),
             min_required_profit_raw: 10_000,
             network_fee_lamports: 5_000,
             priority_fee_lamports: 5_000,
@@ -940,6 +968,7 @@ mod tests {
             pool_a: "PoolA11111111111111111111111111111111111111".into(),
             pool_b: "PoolB22222222222222222222222222222222222222".into(),
             hops_summary: None,
+            hop_quote_summary: None,
             loan_mint: WSOL_MINT_STR.into(),
             other_mint: Some(USDC_MINT_STR.into()),
             loan_decimals: Some(9),
@@ -952,13 +981,14 @@ mod tests {
             probe_swap1_out: Some(150_125_000),
             probe_swap2_out: Some(999_168_000),
             borrow_amount: 0,
-            flash_fee: 0,
-            swap1_output: 0,
-            swap1_fee: 0,
-            swap2_output: 0,
-            swap2_fee: 0,
-            gross_profit_raw: 0,
-            net_profit_raw: 0,
+            flash_fee: None,
+            total_repayment_raw: None,
+            swap1_output: None,
+            swap1_fee: None,
+            swap2_output: None,
+            swap2_fee: None,
+            gross_profit_raw: None,
+            net_profit_raw: None,
             min_required_profit_raw: 10_000,
             network_fee_lamports: 5_000,
             priority_fee_lamports: 0,
@@ -980,6 +1010,32 @@ mod tests {
         assert!(msg.contains("محاكاة قياس حي"));
         assert!(msg.contains("غير محدد (لا يوجد حجم مربح)"));
         assert!(!msg.contains("0.000000 SOL (0 raw)"));
+    }
+
+    #[test]
+    fn settlement_alert_does_not_turn_missing_expected_profit_into_zero() {
+        let missing = SettlementSummary {
+            signature: "sig".into(),
+            slot: 42,
+            execution_succeeded: true,
+            realized_pnl_lamports: 1_000,
+            expected_net_profit_lamports: None,
+            fee_lamports: 5_000,
+            tip_lamports: 0,
+            ata_rent_delta_lamports: 0,
+            compute_units_consumed: None,
+            loan_token_delta_raw: 1,
+        };
+        let message = format_settlement_alert(&missing);
+        assert!(message.contains("غير متاح"));
+        assert!(!message.contains("الربح المتوقع كان:</b> <code>0.000000 SOL"));
+
+        let known_zero = SettlementSummary {
+            expected_net_profit_lamports: Some(0),
+            ..missing
+        };
+        let message = format_settlement_alert(&known_zero);
+        assert!(message.contains("الربح المتوقع كان:</b> <code>0.000000 SOL"));
     }
 
     #[test]

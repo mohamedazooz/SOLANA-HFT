@@ -26,9 +26,9 @@ use solana_pubkey::Pubkey;
 use spl_token_2022::state::Mint;
 
 use crate::{
-    decode_mint, min_gross_out_covering_net, read_pubkey, read_u64, require_discriminator,
-    token_account_amount, transfer_fee, CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN,
-    CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
+    decode_mint, read_pubkey, read_u64, require_discriminator, token_account_details, transfer_fee,
+    CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
+    CPMM_SWAP_BASE_INPUT_IX,
 };
 
 /// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
@@ -79,6 +79,8 @@ const CREATOR_FEE_ON_ONLY_TOKEN1: u8 = 2;
 
 /// `AUTH_SEED` of the cp-swap program (vault and LP-mint authority PDA).
 const AUTH_SEED: &[u8] = b"vault_and_lp_mint_auth_seed";
+const POOL_VAULT_SEED: &[u8] = b"pool_vault";
+const OBSERVATION_SEED: &[u8] = b"observation";
 
 /// Decoded CPMM `PoolState` (only the fields the adapter consumes).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,10 +436,30 @@ impl RaydiumCpmmAdapter {
             self.mint_bytes(&state.token_0_mint, &state.token_0_program, view)?;
         let (token_1_mint_bytes, _token_1_mint) =
             self.mint_bytes(&state.token_1_mint, &state.token_1_program, view)?;
+        let expected_vault_0 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), state.token_0_mint.as_ref()],
+            &self.program_id,
+        )
+        .0;
+        let expected_vault_1 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), state.token_1_mint.as_ref()],
+            &self.program_id,
+        )
+        .0;
+        if state.token_0_vault != expected_vault_0 || state.token_1_vault != expected_vault_1 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CPMM vault PDA mismatch (expected {expected_vault_0}/{expected_vault_1}, got {}/{})",
+                state.token_0_vault, state.token_1_vault
+            ))
+            .into());
+        }
+
         let vault_0 = view.require(&state.token_0_vault)?;
         let vault_1 = view.require(&state.token_1_vault)?;
-        let (vault_0_key, vault_0_amount) = token_account_amount(vault_0)?;
-        let (vault_1_key, vault_1_amount) = token_account_amount(vault_1)?;
+        let (vault_0_key, vault_0_authority, vault_0_amount, vault_0_state) =
+            token_account_details(vault_0)?;
+        let (vault_1_key, vault_1_authority, vault_1_amount, vault_1_state) =
+            token_account_details(vault_1)?;
         if vault_0_key != state.token_0_mint || vault_1_key != state.token_1_mint {
             return Err(
                 AdapterRejection::PoolState(format!("pool {pool}: vault mint mismatch")).into(),
@@ -449,6 +471,38 @@ impl RaydiumCpmmAdapter {
         if vault_0.owner != state.token_0_program || vault_1.owner != state.token_1_program {
             return Err(AdapterRejection::PoolState(format!(
                 "pool {pool}: vault token program mismatch"
+            ))
+            .into());
+        }
+        let (expected_authority, expected_authority_bump) =
+            Pubkey::find_program_address(&[AUTH_SEED], &self.program_id);
+        if state.auth_bump != expected_authority_bump {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CPMM authority bump mismatch: expected {expected_authority_bump}, got {}",
+                state.auth_bump
+            ))
+            .into());
+        }
+        if vault_0_authority != expected_authority || vault_1_authority != expected_authority {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CPMM vault authority does not match the program authority PDA"
+            ))
+            .into());
+        }
+        if vault_0_state != spl_token_2022::state::AccountState::Initialized
+            || vault_1_state != spl_token_2022::state::AccountState::Initialized
+        {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CPMM vault is uninitialized or frozen"
+            ))
+            .into());
+        }
+        let expected_observation =
+            Pubkey::find_program_address(&[OBSERVATION_SEED, pool.as_ref()], &self.program_id).0;
+        if state.observation_key != expected_observation {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CPMM observation PDA mismatch: expected {expected_observation}, got {}",
+                state.observation_key
             ))
             .into());
         }
@@ -946,12 +1000,10 @@ impl DexAdapter for RaydiumCpmmAdapter {
             AccountMeta::new(state.observation_key, false),
         ];
 
-        let output_mint_account = view.require(&output_mint)?;
-        let min_amount_out = min_gross_out_covering_net(
-            &output_mint_account.data,
-            view.clock.epoch,
-            min_amount_out,
-        )?;
+        // cp-swap checks minimum_amount_out against amount_out after the
+        // output Token-2022 transfer fee. Keep this threshold in net receipt
+        // units; converting it to gross makes the on-chain slippage check too
+        // strict for output mints with transfer fees.
         let mut data = CPMM_SWAP_BASE_INPUT_IX.to_vec();
         data.extend_from_slice(&amount_in.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());

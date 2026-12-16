@@ -135,7 +135,8 @@ pub(super) fn discover_devnet_inventory(
     // by on-chain `liquidity`, which implies funded vaults).
     let before = pools.len();
     let liquidity_filter_started_at = Instant::now();
-    let (pools, dropped_dead) = filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    let (pools, dropped_dead, unknown_vaults) =
+        filter_pools_without_vault_liquidity(pools, rpc_urls)?;
     eprintln!(
         "Devnet inventory timing: stage=vault_liquidity_filter pools_before={} pools_after={} elapsed_us={}",
         before,
@@ -143,14 +144,15 @@ pub(super) fn discover_devnet_inventory(
         liquidity_filter_started_at.elapsed().as_micros()
     );
     eprintln!(
-        "Devnet on-chain inventory: DLMM={}, CLMM={}, CPMM={}, Kamino reserves={} | liquidity filter: empty CLMM={}, dead DLMM/CPMM dropped={} of {}",
+        "Devnet on-chain inventory: DLMM={}, CLMM={}, CPMM={}, Kamino reserves={} | liquidity filter: empty CLMM={}, confirmed-empty DLMM/CPMM dropped={} of {}, unknown vault states retained={}",
         pools.iter().filter(|p| p.dex == "Meteora-DLMM").count(),
         pools.iter().filter(|p| p.dex == "Raydium-CLMM").count(),
         pools.iter().filter(|p| p.dex == "Raydium-CPMM").count(),
         reserves.len(),
         empty_clmm,
         dropped_dead,
-        before
+        before,
+        unknown_vaults
     );
     if pools.is_empty() {
         return Err("Devnet on-chain discovery found no supported Meteora/Raydium pools".into());
@@ -220,16 +222,30 @@ pub(super) fn fetch_program_accounts(
     .into())
 }
 
-/// Fetch SPL token account amounts (8 bytes at offset 64).
+fn decode_initialized_token_account_amount(owner: &Pubkey, data: &[u8]) -> Option<u64> {
+    const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+    if *owner != spl_token::ID && owner.to_string() != TOKEN_2022_PROGRAM_ID {
+        return None;
+    }
+    if data.len() < 165 || data[108] != 1 {
+        return None;
+    }
+    data.get(64..72)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
+}
+
+/// Fetch SPL/Token-2022 token account amounts (8 bytes at offset 64).
 /// Uses bounded batches, exponential retry delay, and provider failover.
-/// A missing or unparsable account is treated as a zero balance.
+/// `None` means the account was missing, malformed, or not initialized;
+/// it must never be rewritten as a genuine zero balance.
 pub(super) fn fetch_token_account_amounts(
     rpc_urls: &[String],
     keys: &[Pubkey],
-) -> Result<HashMap<Pubkey, u64>, Box<dyn Error>> {
-    const DEFAULT_BATCH: usize = 50;
+) -> Result<HashMap<Pubkey, Option<u64>>, Box<dyn Error>> {
+    const DEFAULT_BATCH: usize = 100;
     const MAX_BATCH: usize = 100;
-    const MAX_ATTEMPTS_PER_PROVIDER: usize = 3;
+    const MAX_ATTEMPTS_PER_PROVIDER: usize = 2;
 
     if keys.is_empty() {
         return Ok(HashMap::new());
@@ -245,14 +261,22 @@ pub(super) fn fetch_token_account_amounts(
         .clamp(1, MAX_BATCH);
 
     let mut amounts = HashMap::with_capacity(keys.len());
+    let total_batches = keys.len().div_ceil(batch_size);
     for (batch_index, batch) in keys.chunks(batch_size).enumerate() {
+        let batch_started_at = Instant::now();
+        eprintln!(
+            "Devnet vault balance batch {}/{} starting: {} accounts",
+            batch_index + 1,
+            total_batches,
+            batch.len()
+        );
         let mut provider_failures = Vec::new();
         let mut batch_succeeded = false;
 
         for url in rpc_urls {
             let rpc = RpcClient::new_with_timeout_and_commitment(
                 url.clone(),
-                Duration::from_secs(45),
+                Duration::from_secs(20),
                 CommitmentConfig::confirmed(),
             );
 
@@ -262,16 +286,16 @@ pub(super) fn fetch_token_account_amounts(
                     .get_multiple_accounts_with_commitment(batch, CommitmentConfig::confirmed())
                 {
                     Ok(response) => {
-                        for (key, account) in batch.iter().zip(response.value.iter()) {
-                            let amount = account
-                                .as_ref()
-                                .and_then(|acc| {
-                                    let data = &acc.data;
-                                    data.get(64..72)
-                                        .and_then(|bytes| bytes.try_into().ok())
-                                        .map(u64::from_le_bytes)
-                                })
-                                .unwrap_or(0);
+                        for (index, key) in batch.iter().enumerate() {
+                            let amount =
+                                response.value.get(index).and_then(Option::as_ref).and_then(
+                                    |account| {
+                                        decode_initialized_token_account_amount(
+                                            &account.owner,
+                                            &account.data,
+                                        )
+                                    },
+                                );
                             amounts.insert(*key, amount);
                         }
                         batch_succeeded = true;
@@ -311,20 +335,47 @@ pub(super) fn fetch_token_account_amounts(
             )
             .into());
         }
+        eprintln!(
+            "Devnet vault balance batch {}/{} completed: elapsed_ms={}",
+            batch_index + 1,
+            total_batches,
+            batch_started_at.elapsed().as_millis()
+        );
     }
 
     Ok(amounts)
 }
 
-/// Drop pools whose reserve/vault token accounts are empty. Only pools that
-/// share a normalized mint pair with at least one other pool can form a
-/// candidate route, so vault balances are fetched only for those. Pools with
-/// unknown vaults (`Pubkey::default()`, inventory-file entries) are kept but
-/// counted. Returns the surviving pools and the number dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VaultLiquidity {
+    Funded { rank: u128 },
+    Empty,
+    Unknown,
+}
+
+fn classify_vault_liquidity(x: Option<u64>, y: Option<u64>) -> VaultLiquidity {
+    match (x, y) {
+        (Some(x), Some(y)) if x > 0 && y > 0 => VaultLiquidity::Funded {
+            rank: u128::from(x) + u128::from(y),
+        },
+        (Some(0), _) | (_, Some(0)) => VaultLiquidity::Empty,
+        _ => VaultLiquidity::Unknown,
+    }
+}
+
+fn vault_prefilter_fits_budget(unique_vault_accounts: usize, max_accounts: usize) -> bool {
+    max_accounts > 0 && unique_vault_accounts <= max_accounts
+}
+
+/// Drop only pools whose two reserve/vault states prove one side is empty.
+/// Missing, malformed, or uninitialized token accounts remain Unknown and are
+/// kept for exact adapter validation; they are never converted into zero.
+/// Only pools sharing a normalized mint pair are batch-checked. Returns the
+/// surviving pools, confirmed-empty count, and unknown-vault count.
 pub(super) fn filter_pools_without_vault_liquidity(
     pools: Vec<Pool>,
     rpc_urls: &[String],
-) -> Result<(Vec<Pool>, usize), Box<dyn Error>> {
+) -> Result<(Vec<Pool>, usize, usize), Box<dyn Error>> {
     let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
     for pool in &pools {
         let pair = if pool.mint_x < pool.mint_y {
@@ -354,24 +405,70 @@ pub(super) fn filter_pools_without_vault_liquidity(
         }
     }
 
+    // Avoid turning a broad on-chain inventory scan into hundreds of
+    // sequential RPC round trips. If the prefilter domain is too large, defer
+    // balance validation to the bounded exact-quote path, which already loads
+    // and validates each route's actual vault accounts from one coherent view.
+    const DEFAULT_MAX_PREFILTER_KEYS: usize = 1_000;
+    const MAX_PREFILTER_KEYS: usize = 50_000;
+    let max_prefilter_keys = std::env::var("SCAN_TOKEN_ACCOUNT_PREFILTER_MAX_KEYS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_PREFILTER_KEYS)
+        .min(MAX_PREFILTER_KEYS);
+    let prefilter_pool_count = checked.iter().filter(|needs_check| **needs_check).count();
+    vault_keys.sort_unstable();
+    vault_keys.dedup();
+    if !vault_prefilter_fits_budget(vault_keys.len(), max_prefilter_keys) {
+        eprintln!(
+            "Devnet vault liquidity prefilter deferred: pools_to_check={}, unique_vault_accounts={}, cap={}; all pools retained as unverified and exact adapters will validate vaults on demand",
+            prefilter_pool_count,
+            vault_keys.len(),
+            max_prefilter_keys
+        );
+        return Ok((pools, 0, prefilter_pool_count));
+    }
+
+    let batch_size = std::env::var("SCAN_TOKEN_ACCOUNT_BATCH_SIZE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(100)
+        .clamp(1, 100);
+    let batch_count = vault_keys.len().div_ceil(batch_size);
+    eprintln!(
+        "Devnet vault liquidity prefilter starting: pools_to_check={}, unique_vault_accounts={}, batch_size={}, batches={}, timeout_per_batch=20s",
+        prefilter_pool_count,
+        vault_keys.len(),
+        batch_size,
+        batch_count
+    );
+
     let amounts = fetch_token_account_amounts(rpc_urls, &vault_keys)?;
     let mut kept = Vec::with_capacity(pools.len());
-    let mut dropped = 0usize;
+    let mut dropped_empty = 0usize;
+    let mut unknown_vaults = 0usize;
     for (mut pool, needs_check) in pools.into_iter().zip(checked) {
         if needs_check {
-            let amount = |vault: Pubkey| amounts.get(&vault).copied().unwrap_or(0u64);
-            let (x, y) = (amount(pool.vault_x), amount(pool.vault_y));
-            if x > 0 && y > 0 {
-                pool.rank = u128::from(x) + u128::from(y);
-                kept.push(pool);
-            } else {
-                dropped += 1;
+            let x = amounts.get(&pool.vault_x).copied().flatten();
+            let y = amounts.get(&pool.vault_y).copied().flatten();
+            match classify_vault_liquidity(x, y) {
+                VaultLiquidity::Funded { rank } => {
+                    pool.rank = rank;
+                    kept.push(pool);
+                }
+                VaultLiquidity::Empty => dropped_empty += 1,
+                VaultLiquidity::Unknown => {
+                    unknown_vaults += 1;
+                    kept.push(pool);
+                }
             }
         } else {
             kept.push(pool);
         }
     }
-    Ok((kept, dropped))
+    Ok((kept, dropped_empty, unknown_vaults))
 }
 
 /// Keep at most `limit` pools per DEX family, prioritized by measured
@@ -521,6 +618,72 @@ pub(super) fn discovery_snapshot(
     }
 }
 
+fn validate_devnet_inventory_cache_age(
+    root: &Value,
+    now_seconds: u64,
+    max_age_seconds: u64,
+) -> std::io::Result<u64> {
+    let invalid =
+        |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_owned());
+    let coverage = root
+        .get("coverage")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("Devnet inventory cache is missing its coverage manifest"))?;
+    if coverage.get("complete").and_then(Value::as_bool) != Some(true)
+        || coverage.get("source").and_then(Value::as_str)
+            != Some("devnet-onchain-program-account-discovery")
+    {
+        return Err(invalid(
+            "Devnet inventory cache must be a complete on-chain program-account discovery snapshot",
+        ));
+    }
+    let generated_at = root
+        .get("generated_at_unix_seconds")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("Devnet inventory cache timestamp is missing or invalid"))?;
+    if generated_at > now_seconds.saturating_add(60) {
+        return Err(invalid("Devnet inventory cache timestamp is in the future"));
+    }
+    let age_seconds = now_seconds.saturating_sub(generated_at);
+    if max_age_seconds == 0 || age_seconds > max_age_seconds {
+        return Err(invalid(&format!(
+            "Devnet inventory cache is stale: age_seconds={age_seconds}, max_age_seconds={max_age_seconds}"
+        )));
+    }
+    Ok(age_seconds)
+}
+
+/// Validate an explicitly supplied Devnet on-chain inventory cache before it
+/// is used to seed route discovery. Every exact quote still fetches current
+/// pool/reserve dependencies from the live Devnet snapshot. A cache is never
+/// reported as a fresh/full inventory discovery.
+pub(super) fn validate_cached_devnet_inventory() -> Result<Option<(u64, u64)>, Box<dyn Error>> {
+    let Some(path) = std::env::var("SCAN_INVENTORY_FILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(path.trim())?;
+    let root: Value = serde_json::from_str(&raw)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let max_age_seconds = std::env::var("SCAN_DEVNET_INVENTORY_MAX_AGE_SECS")
+        .ok()
+        .map(|value| value.parse::<u64>())
+        .transpose()?
+        .filter(|value| *value > 0)
+        .unwrap_or(21_600)
+        .min(86_400);
+    let age_seconds = validate_devnet_inventory_cache_age(&root, now, max_age_seconds)?;
+    let (pools, reserves) = crate::universe::parse_inventory(&raw)?;
+    if pools.is_empty() || reserves.is_empty() {
+        return Err("Devnet inventory cache has no supported pools or Kamino reserves".into());
+    }
+    Ok(Some((age_seconds, max_age_seconds)))
+}
+
 pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
     let path = std::env::var("SCAN_INVENTORY_FILE")
         .or_else(|_| std::env::var("DISCOVERY_INVENTORY_FILE"))
@@ -619,44 +782,6 @@ pub(super) fn take_dirty_budget(
     selected
 }
 
-/// When WebSocket is unavailable, only fresh exact quotes are safe to process.
-/// Already-quoted routes remain dirty until live account monitoring recovers;
-/// this prevents outage handling from masquerading as fresh route updates.
-pub(super) fn take_pending_exact_quote_budget(
-    dirty_routes: &mut HashSet<usize>,
-    evaluations: &[Value],
-    budget: usize,
-    next_route_cursor: &mut usize,
-) -> Vec<usize> {
-    if budget == 0 || dirty_routes.is_empty() {
-        return Vec::new();
-    }
-    let mut eligible = dirty_routes
-        .iter()
-        .copied()
-        .filter(|route| {
-            evaluations
-                .get(*route)
-                .and_then(|evaluation| evaluation.get("status"))
-                .and_then(Value::as_str)
-                == Some("awaiting_exact_quote")
-        })
-        .collect::<Vec<_>>();
-    eligible.sort_unstable();
-    if eligible.is_empty() {
-        return Vec::new();
-    }
-    let split = eligible.partition_point(|route| *route < *next_route_cursor);
-    eligible.rotate_left(split);
-    let selected = eligible.into_iter().take(budget).collect::<Vec<_>>();
-    for route in &selected {
-        dirty_routes.remove(route);
-    }
-    if let Some(last_selected) = selected.last() {
-        *next_route_cursor = last_selected.saturating_add(1);
-    }
-    selected
-}
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
     dirty_routes: &mut HashSet<usize>,
@@ -695,4 +820,108 @@ pub(super) fn inventory_coverage() -> Value {
         .ok()
         .and_then(|inventory| inventory.get("coverage").cloned())
         .unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod vault_liquidity_tests {
+    use super::{
+        classify_vault_liquidity, decode_initialized_token_account_amount, VaultLiquidity,
+    };
+    use solana_pubkey::Pubkey;
+
+    fn token_account_data(amount: u64, state: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = state;
+        data
+    }
+
+    #[test]
+    fn a_real_zero_balance_is_distinct_from_missing_or_invalid_state() {
+        let data = token_account_data(0, 1);
+        assert_eq!(
+            decode_initialized_token_account_amount(&spl_token::ID, &data),
+            Some(0)
+        );
+        assert_eq!(
+            classify_vault_liquidity(Some(0), Some(10)),
+            VaultLiquidity::Empty
+        );
+        assert_eq!(
+            classify_vault_liquidity(Some(10), Some(20)),
+            VaultLiquidity::Funded { rank: 30 }
+        );
+    }
+
+    #[test]
+    fn vault_prefilter_budget_is_bounded_and_never_partially_selects_pools() {
+        assert!(super::vault_prefilter_fits_budget(1_000, 1_000));
+        assert!(!super::vault_prefilter_fits_budget(1_001, 1_000));
+        assert!(!super::vault_prefilter_fits_budget(1, 0));
+    }
+
+    #[test]
+    fn missing_malformed_frozen_or_wrong_owner_accounts_are_unknown_not_zero() {
+        let initialized = token_account_data(0, 1);
+        let missing: Option<u64> = None;
+        let truncated = decode_initialized_token_account_amount(&spl_token::ID, &initialized[..64]);
+        let frozen =
+            decode_initialized_token_account_amount(&spl_token::ID, &token_account_data(0, 2));
+        let wrong_owner =
+            decode_initialized_token_account_amount(&Pubkey::new_unique(), &initialized);
+        assert_eq!(missing, None);
+        assert_eq!(truncated, None);
+        assert_eq!(frozen, None);
+        assert_eq!(wrong_owner, None);
+        assert_eq!(
+            classify_vault_liquidity(None, Some(10)),
+            VaultLiquidity::Unknown
+        );
+    }
+}
+
+#[cfg(test)]
+mod devnet_inventory_cache_tests {
+    use super::validate_devnet_inventory_cache_age;
+    use serde_json::json;
+
+    fn valid_manifest(generated_at: u64) -> serde_json::Value {
+        json!({
+            "coverage": {
+                "complete": true,
+                "source": "devnet-onchain-program-account-discovery"
+            },
+            "generated_at_unix_seconds": generated_at
+        })
+    }
+
+    #[test]
+    fn accepts_only_a_fresh_complete_onchain_devnet_inventory() {
+        let manifest = valid_manifest(9_940);
+        assert_eq!(
+            validate_devnet_inventory_cache_age(&manifest, 10_000, 120)
+                .expect("fresh source-backed Devnet cache should be accepted"),
+            60
+        );
+    }
+
+    #[test]
+    fn rejects_incomplete_or_untrusted_inventory_sources() {
+        let mut incomplete = valid_manifest(9_940);
+        incomplete["coverage"]["complete"] = json!(false);
+        assert!(validate_devnet_inventory_cache_age(&incomplete, 10_000, 120).is_err());
+
+        let mut wrong_source = valid_manifest(9_940);
+        wrong_source["coverage"]["source"] = json!("mainnet-api-inventory");
+        assert!(validate_devnet_inventory_cache_age(&wrong_source, 10_000, 120).is_err());
+    }
+
+    #[test]
+    fn rejects_future_and_stale_inventory_timestamps() {
+        let future = valid_manifest(10_100);
+        assert!(validate_devnet_inventory_cache_age(&future, 10_000, 120).is_err());
+
+        let stale = valid_manifest(9_000);
+        assert!(validate_devnet_inventory_cache_age(&stale, 10_000, 120).is_err());
+    }
 }

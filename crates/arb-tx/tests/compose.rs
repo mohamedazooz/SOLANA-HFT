@@ -8,9 +8,10 @@ use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
 use arb_strategy::{evaluate_loop, ArbLoop, ExternalCosts};
 use arb_tx::{
-    compose_flash_arb, keypair_v1_from_bytes, seal_message_v1, FlashArbAccounts,
-    KeypairSignerTrait, KeypairV1, TipTransfer, TxConstraints, V1Budget,
-    BASE_FEE_LAMPORTS_PER_SIGNATURE, TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE, TX_V1_VERSION_BYTE,
+    compose_flash_arb, create_associated_token_account, create_associated_token_account_idempotent,
+    keypair_v1_from_bytes, seal_message_v1, FlashArbAccounts, KeypairSignerTrait, KeypairV1,
+    TemporaryTokenAccount, TipTransfer, TxConstraints, V1Budget, BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    TX_V1_MAX_ADDRESSES, TX_V1_MAX_SIZE, TX_V1_VERSION_BYTE,
 };
 use arb_types::{
     AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, UnixTimestampNs, WriteVersion,
@@ -133,6 +134,7 @@ struct Fixture {
     dex: MeteoraDlmmAdapter,
     flash: KaminoKlendAdapter,
     loan_mint: Pubkey,
+    mid_mint: Pubkey,
     reserve_key: Pubkey,
     pool_a: Pubkey,
     pool_b: Pubkey,
@@ -238,6 +240,7 @@ fn build_fixture() -> Fixture {
         dex,
         flash,
         loan_mint,
+        mid_mint,
         reserve_key,
         pool_a,
         pool_b,
@@ -314,6 +317,8 @@ fn accounts() -> FlashArbAccounts {
         user: Pubkey::new_unique(),
         user_loan_ata: Pubkey::new_unique(),
         user_mid_ata: Pubkey::new_unique(),
+        ata_setup_instructions: Vec::new(),
+        temporary_token_accounts: Vec::new(),
     }
 }
 
@@ -359,6 +364,92 @@ fn full_transaction_composes_in_canonical_order() {
     );
 
     assert_eq!(&composed.instructions[3].data[16], &composed.borrow_index);
+}
+
+#[test]
+fn missing_wallet_atas_are_created_before_borrow_and_preserve_signature_fee() {
+    let f = build_fixture();
+    let costs = plan_costs(0, 0);
+    let plan = evaluate_plan_with_costs(&f, 1_000_000, &costs);
+    let user = Pubkey::new_unique();
+
+    let loan_setup =
+        create_associated_token_account_idempotent(&user, &user, &f.loan_mint, &spl_token::ID);
+    let mid_setup = create_associated_token_account(&user, &user, &f.mid_mint, &spl_token::ID);
+    let loan_ata = loan_setup.accounts[1].pubkey;
+    let mid_ata = mid_setup.accounts[1].pubkey;
+    let ata_program = loan_setup.program_id;
+
+    let accounts = FlashArbAccounts {
+        user,
+        user_loan_ata: loan_ata,
+        user_mid_ata: mid_ata,
+        ata_setup_instructions: vec![loan_setup, mid_setup],
+        temporary_token_accounts: vec![TemporaryTokenAccount {
+            address: mid_ata,
+            token_program: spl_token::ID,
+        }],
+    };
+    let composed = compose_flash_arb(
+        &f.flash,
+        &f.dex,
+        &f.view,
+        &plan,
+        &accounts,
+        &constraints(),
+        costs.priority_fee_lamports,
+        None,
+        plan.leg_a.amount_out,
+        plan.total_repayment,
+    )
+    .expect("ATA setup and flash arbitrage should compose");
+
+    assert_eq!(composed.borrow_index, 2);
+    assert_eq!(composed.instructions[0].program_id, ata_program);
+    assert_eq!(composed.instructions[1].program_id, ata_program);
+    assert_eq!(composed.instructions[0].data, vec![1]);
+    // The intermediate account uses strict Create because this same tx closes it.
+    assert_eq!(composed.instructions[1].data, vec![0]);
+    assert_eq!(composed.instructions[2].program_id, f.flash.program_id());
+    assert_eq!(composed.instructions[3].program_id, f.dex.program_id());
+    assert_eq!(composed.instructions[5].program_id, f.flash.program_id());
+    assert_eq!(composed.instructions[5].data[16], composed.borrow_index);
+    // Cleanup occurs strictly after Kamino's flash repay and closes only the
+    // newly-created intermediate ATA, never the loan ATA holding profit.
+    assert_eq!(composed.instructions[6].program_id, spl_token::ID);
+    assert_eq!(composed.instructions[6].data.as_slice(), &[9]);
+    assert_eq!(composed.instructions[6].accounts[0].pubkey, mid_ata);
+    assert_eq!(composed.instructions[6].accounts[1].pubkey, user);
+    assert_eq!(composed.instructions[6].accounts[2].pubkey, user);
+
+    // Idempotent creation is deliberately rejected for a closable ATA: an
+    // ATA created by a competing transaction between preflight and execution
+    // must never be closed by this route.
+    let mut raced_accounts = accounts.clone();
+    raced_accounts.ata_setup_instructions[1] =
+        create_associated_token_account_idempotent(&user, &user, &f.mid_mint, &spl_token::ID);
+    assert!(compose_flash_arb(
+        &f.flash,
+        &f.dex,
+        &f.view,
+        &plan,
+        &raced_accounts,
+        &constraints(),
+        costs.priority_fee_lamports,
+        None,
+        plan.leg_a.amount_out,
+        plan.total_repayment,
+    )
+    .is_err());
+
+    assert_eq!(
+        composed.network_fee_lamports,
+        BASE_FEE_LAMPORTS_PER_SIGNATURE
+    );
+    assert_eq!(
+        composed.total_cost_lamports().unwrap(),
+        BASE_FEE_LAMPORTS_PER_SIGNATURE + costs.priority_fee_lamports
+    );
 }
 
 #[test]
@@ -897,10 +988,21 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
 
     let keypair = KeypairV1::new_from_array([7u8; 32]);
     let user: Pubkey = keypair.pubkey().to_bytes().into();
+    let temporary_mint = fix.route.hops[0].direction.output_mint;
+    let temporary_token_program = spl_token::ID;
+    let temporary_setup =
+        create_associated_token_account(&user, &user, &temporary_mint, &temporary_token_program);
+    let temporary_ata = temporary_setup.accounts[1].pubkey;
+    let ata_program = temporary_setup.program_id;
     let accts = MultiHopFlashArbAccounts {
         user,
         user_loan_ata: Pubkey::new_unique(),
-        intermediate_atas: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+        intermediate_atas: vec![temporary_ata, Pubkey::new_unique()],
+        ata_setup_instructions: vec![temporary_setup],
+        temporary_token_accounts: vec![TemporaryTokenAccount {
+            address: temporary_ata,
+            token_program: temporary_token_program,
+        }],
     };
     let min_outs = [
         plan.legs[0].amount_out,
@@ -920,8 +1022,19 @@ fn multi_hop_flash_arb_composes_three_dlmm_pools_and_roundtrips_v1() {
         ComposeOptions::default(),
     )
     .expect("compose 3-hop");
-    assert_eq!(composed.instructions.len(), 5, "borrow + 3 swaps + repay");
-    assert_eq!(composed.borrow_index, 0);
+    assert_eq!(
+        composed.instructions.len(),
+        7,
+        "setup + borrow + 3 swaps + repay + cleanup"
+    );
+    assert_eq!(composed.borrow_index, 1);
+    assert_eq!(composed.instructions[0].program_id, ata_program);
+    assert_eq!(composed.instructions[1].program_id, fix.flash.program_id());
+    assert_eq!(composed.instructions[5].program_id, fix.flash.program_id());
+    assert_eq!(composed.instructions[5].data[16], composed.borrow_index);
+    assert_eq!(composed.instructions[6].program_id, spl_token::ID);
+    assert_eq!(composed.instructions[6].data.as_slice(), &[9]);
+    assert_eq!(composed.instructions[6].accounts[0].pubkey, temporary_ata);
 
     let sealed = seal_message_v1(
         &user,
@@ -966,6 +1079,8 @@ fn multi_hop_tip_precedes_borrow_and_repay_encodes_that_index() {
         user,
         user_loan_ata: Pubkey::new_unique(),
         intermediate_atas: vec![Pubkey::new_unique(), Pubkey::new_unique()],
+        ata_setup_instructions: Vec::new(),
+        temporary_token_accounts: Vec::new(),
     };
     let min_outs = [
         plan.legs[0].amount_out,

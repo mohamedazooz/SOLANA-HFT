@@ -2,8 +2,8 @@
 //! (SIMD-0296 / SIMD-0385).
 //!
 //! Canonical instruction order:
-//! `[tip transfer] -> borrow -> swap A -> swap B -> repay` with the
-//! borrow/repay sharing the `borrow_index` recorded at composition time.
+//! `[tip transfer] -> [missing ATA setup] -> borrow -> swaps -> repay -> [close empty temporary ATAs]`
+//! with the borrow/repay sharing the `borrow_index` recorded at composition time.
 //!
 //! v1 rules enforced here:
 //! - No `ComputeBudgetProgram` instructions. On v1 they are no-ops; the
@@ -31,7 +31,7 @@ use arb_protocol_interface::{DexAdapter, FlashLoanSource};
 use arb_strategy::{ArbPlan, MultiHopArbPlan};
 use arb_types::SnapshotView;
 use base64::Engine as _;
-use solana_instruction::Instruction;
+use solana_instruction::{AccountMeta, Instruction};
 pub use solana_keypair_4::{Keypair as KeypairV1, Signer as KeypairSignerTrait};
 use solana_message_4::{v1, VersionedMessage as VersionedMessageV1};
 use solana_pubkey::Pubkey;
@@ -62,6 +62,62 @@ pub const MIN_BUNDLE_TIP_LAMPORTS: u64 = 1_000;
 
 /// Maximum compute units the runtime grants a transaction.
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
+
+const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
+    Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
+
+/// Build the canonical Associated Token Program `Create` or `CreateIdempotent` instruction.
+/// The caller must only request this for a verified SPL Token or Token-2022 mint.
+/// The derived ATA is deterministic from owner, token program and mint.
+fn associated_token_account_instruction(
+    payer: &Pubkey,
+    owner: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+    idempotent: bool,
+) -> Instruction {
+    let ata = Pubkey::find_program_address(
+        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+        &ASSOCIATED_TOKEN_PROGRAM_ID,
+    )
+    .0;
+    Instruction {
+        program_id: ASSOCIATED_TOKEN_PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(*owner, false),
+            AccountMeta::new_readonly(*mint, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            AccountMeta::new_readonly(*token_program, false),
+        ],
+        // AssociatedTokenInstruction::Create = 0; CreateIdempotent = 1.
+        data: vec![u8::from(idempotent)],
+    }
+}
+
+/// Create a new ATA and fail if it already exists. Use for ephemeral ATAs
+/// that will be closed later in this same transaction: this prevents a
+/// preflight-to-execution race from closing an account created elsewhere.
+pub fn create_associated_token_account(
+    payer: &Pubkey,
+    owner: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+) -> Instruction {
+    associated_token_account_instruction(payer, owner, mint, token_program, false)
+}
+
+/// Create an ATA if it is missing; safe for persistent user token accounts.
+pub fn create_associated_token_account_idempotent(
+    payer: &Pubkey,
+    owner: &Pubkey,
+    mint: &Pubkey,
+    token_program: &Pubkey,
+) -> Instruction {
+    associated_token_account_instruction(payer, owner, mint, token_program, true)
+}
 
 /// Ed25519 signature size; v1 signatures are appended un-prefixed at the tail.
 const SIGNATURE_SIZE: usize = 64;
@@ -428,16 +484,115 @@ pub struct TxConstraints {
     pub max_message_size: usize,
 }
 
-/// Trader token accounts used by both swap legs.
+/// A newly-created intermediate SPL Token account that is expected to be
+/// empty after its downstream swap. It is closed only after flash repayment.
+/// Token-2022 accounts are deliberately excluded because extensions can add
+/// withheld balances and additional close-account preconditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemporaryTokenAccount {
+    pub address: Pubkey,
+    pub token_program: Pubkey,
+}
+
+/// Trader token accounts used by both swap legs.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlashArbAccounts {
     /// Fee payer and swap authority.
     pub user: Pubkey,
     /// User's loan-mint token account: receives the flash-borrow principal,
-    /// feeds leg A, receives leg B output, and repays the loan.
+    /// feeds leg A, receives leg B output, and repays the loan. It is persistent
+    /// because the route's profit can remain in this account.
     pub user_loan_ata: Pubkey,
     /// User's mid-mint token account: receives leg A output, feeds leg B.
     pub user_mid_ata: Pubkey,
+    /// ATA setup instructions run before flash borrow. The loan ATA uses
+    /// idempotent creation; closable intermediate ATAs use strict Create.
+    pub ata_setup_instructions: Vec<Instruction>,
+    /// Newly-created intermediate accounts to close after the repay instruction.
+    pub temporary_token_accounts: Vec<TemporaryTokenAccount>,
+}
+
+/// Append cleanup only for verified intermediate ATAs created in this same
+/// transaction. The loan ATA is never closed: it can contain the route profit.
+/// Token-2022 is excluded because extension state may prevent a safe close.
+fn append_temporary_token_account_closures(
+    instructions: &mut Vec<Instruction>,
+    user: &Pubkey,
+    loan_ata: &Pubkey,
+    intermediate_atas: &[Pubkey],
+    setup_instructions: &[Instruction],
+    temporary_accounts: &[TemporaryTokenAccount],
+) -> ArbResult<()> {
+    let mut seen = std::collections::HashSet::with_capacity(temporary_accounts.len());
+    for temporary in temporary_accounts {
+        if temporary.address == *loan_ata {
+            return Err(ArbError::Protocol(
+                "refusing to close the loan ATA because it may hold route profit".into(),
+            ));
+        }
+        if !intermediate_atas.contains(&temporary.address) {
+            return Err(ArbError::Protocol(format!(
+                "temporary token account {} is not a route intermediate ATA",
+                temporary.address
+            )));
+        }
+        if temporary.token_program != spl_token::ID {
+            return Err(ArbError::Protocol(format!(
+                "automatic cleanup is restricted to classic SPL Token accounts; {} uses {}",
+                temporary.address, temporary.token_program
+            )));
+        }
+        if !seen.insert(temporary.address) {
+            return Err(ArbError::Protocol(format!(
+                "duplicate temporary token account cleanup: {}",
+                temporary.address
+            )));
+        }
+        let created_by_this_transaction = setup_instructions.iter().any(|setup| {
+            if setup.program_id != ASSOCIATED_TOKEN_PROGRAM_ID
+                || setup.data.as_slice() != [0]
+                || setup.accounts.len() != 6
+            {
+                return false;
+            }
+            let payer = setup.accounts[0].pubkey;
+            let ata = setup.accounts[1].pubkey;
+            let owner = setup.accounts[2].pubkey;
+            let mint = setup.accounts[3].pubkey;
+            let token_program = setup.accounts[5].pubkey;
+            let derived = Pubkey::find_program_address(
+                &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+                &ASSOCIATED_TOKEN_PROGRAM_ID,
+            )
+            .0;
+            payer == *user
+                && owner == *user
+                && ata == temporary.address
+                && derived == temporary.address
+                && token_program == temporary.token_program
+        });
+        if !created_by_this_transaction {
+            return Err(ArbError::Protocol(format!(
+                "refusing to close {}: no matching idempotent ATA setup instruction",
+                temporary.address
+            )));
+        }
+        let close = spl_token::instruction::close_account(
+            &temporary.token_program,
+            &temporary.address,
+            user,
+            user,
+            &[],
+        )
+        .map_err(|error| {
+            ArbError::Protocol(format!(
+                "failed to build close instruction for {}: {error:?}",
+                temporary.address
+            ))
+        })?;
+        instructions.push(close);
+    }
+    Ok(())
 }
 
 /// Optional validator tip transfer included in the transaction.
@@ -731,7 +886,9 @@ pub fn compose_flash_arb_with_options(
         ));
     }
 
-    let mut instructions = Vec::with_capacity(5);
+    let mut instructions = Vec::with_capacity(
+        5 + accounts.ata_setup_instructions.len() + accounts.temporary_token_accounts.len(),
+    );
     if let Some(t) = &tip {
         instructions.push(system_instruction::transfer(
             &accounts.user,
@@ -739,6 +896,7 @@ pub fn compose_flash_arb_with_options(
             t.lamports,
         ));
     }
+    instructions.extend(accounts.ata_setup_instructions.iter().cloned());
 
     let borrow_index = u8::try_from(instructions.len())
         .map_err(|_| ArbError::Transaction(TransactionError::TooManyAccounts { max: 256 }))?;
@@ -785,6 +943,14 @@ pub fn compose_flash_arb_with_options(
     instructions.push(swap_a);
     instructions.push(swap_b);
     instructions.push(repay_ix);
+    append_temporary_token_account_closures(
+        &mut instructions,
+        &accounts.user,
+        &accounts.user_loan_ata,
+        &[accounts.user_mid_ata],
+        &accounts.ata_setup_instructions,
+        &accounts.temporary_token_accounts,
+    )?;
 
     let network_fee_lamports = estimate_signature_fee(
         &accounts.user,
@@ -822,10 +988,15 @@ pub struct MultiHopFlashArbAccounts {
     pub user: Pubkey,
     pub user_loan_ata: Pubkey,
     pub intermediate_atas: Vec<Pubkey>,
+    /// ATA setup instructions for missing loan/intermediate ATAs. Persistent
+    /// loan accounts use idempotent creation; closable intermediates use Create.
+    pub ata_setup_instructions: Vec<Instruction>,
+    /// Newly-created classic SPL intermediate accounts closed after repayment.
+    pub temporary_token_accounts: Vec<TemporaryTokenAccount>,
 }
 
 /// Compose an `N >= 2` hop flash-loan arbitrage transaction:
-/// `[tip transfer] -> borrow -> swap_0 -> ... -> swap_{n-1} -> repay`.
+/// `[tip transfer] -> [missing ATA setup] -> borrow -> swaps -> repay -> cleanup`.
 #[allow(clippy::too_many_arguments)]
 pub fn compose_multi_hop_flash_arb(
     flash: &dyn FlashLoanSource,
@@ -882,7 +1053,12 @@ pub fn compose_multi_hop_flash_arb(
         ));
     }
 
-    let mut instructions = Vec::with_capacity(hop_count + 3);
+    let mut instructions = Vec::with_capacity(
+        hop_count
+            + 3
+            + accounts.ata_setup_instructions.len()
+            + accounts.temporary_token_accounts.len(),
+    );
     if let Some(t) = &tip {
         instructions.push(system_instruction::transfer(
             &accounts.user,
@@ -890,6 +1066,7 @@ pub fn compose_multi_hop_flash_arb(
             t.lamports,
         ));
     }
+    instructions.extend(accounts.ata_setup_instructions.iter().cloned());
     let borrow_index = u8::try_from(instructions.len())
         .map_err(|_| ArbError::Transaction(TransactionError::TooManyAccounts { max: 256 }))?;
     let (borrow_ix, repay_ix) = flash.build_flash_instructions(
@@ -937,6 +1114,14 @@ pub fn compose_multi_hop_flash_arb(
         instructions.push(swap_ix);
     }
     instructions.push(repay_ix);
+    append_temporary_token_account_closures(
+        &mut instructions,
+        &accounts.user,
+        &accounts.user_loan_ata,
+        &accounts.intermediate_atas,
+        &accounts.ata_setup_instructions,
+        &accounts.temporary_token_accounts,
+    )?;
 
     let network_fee_lamports = estimate_signature_fee(
         &accounts.user,
@@ -1054,6 +1239,39 @@ mod tests {
     use solana_keypair_4::Signer as KeypairSigner;
     use solana_sdk::sysvar::clock::ID as CLOCK_ID;
 
+    #[test]
+    fn associated_token_create_instruction_uses_canonical_idempotent_accounts() {
+        let payer = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let mint = Pubkey::new_unique();
+        let token_program = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let instruction =
+            create_associated_token_account_idempotent(&payer, &owner, &mint, &token_program);
+        let expected_ata = Pubkey::find_program_address(
+            &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+            &ASSOCIATED_TOKEN_PROGRAM_ID,
+        )
+        .0;
+
+        assert_eq!(instruction.program_id, ASSOCIATED_TOKEN_PROGRAM_ID);
+        assert_eq!(instruction.data.as_slice(), &[1]);
+        assert_eq!(instruction.accounts.len(), 6);
+        assert_eq!(instruction.accounts[0].pubkey, payer);
+        assert!(instruction.accounts[0].is_signer);
+        assert!(instruction.accounts[0].is_writable);
+        assert_eq!(instruction.accounts[1].pubkey, expected_ata);
+        assert!(instruction.accounts[1].is_writable);
+        assert_eq!(instruction.accounts[2].pubkey, owner);
+        assert_eq!(instruction.accounts[3].pubkey, mint);
+        assert_eq!(instruction.accounts[4].pubkey, SYSTEM_PROGRAM_ID);
+        assert_eq!(instruction.accounts[5].pubkey, token_program);
+
+        let strict = create_associated_token_account(&payer, &owner, &mint, &token_program);
+        assert_eq!(strict.program_id, ASSOCIATED_TOKEN_PROGRAM_ID);
+        assert_eq!(strict.accounts, instruction.accounts);
+        assert_eq!(strict.data.as_slice(), &[0]);
+    }
+
     fn blockhash() -> Hash {
         Hash::new_from_array([7u8; 32])
     }
@@ -1112,7 +1330,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
@@ -1463,6 +1681,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
         let err = compose_flash_arb(
             &flash,
@@ -1492,6 +1712,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
         let constraints = TxConstraints {
             max_priority_fee_lamports: 100,
@@ -1525,6 +1747,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
         let constraints = TxConstraints {
             max_tip_lamports: 1_000,
@@ -1660,6 +1884,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
         let tip_account = Pubkey::new_unique();
         let composed = compose_flash_arb(
@@ -1795,6 +2021,8 @@ mod tests {
             user: Pubkey::new_unique(),
             user_loan_ata: Pubkey::new_unique(),
             user_mid_ata: Pubkey::new_unique(),
+            ata_setup_instructions: Vec::new(),
+            temporary_token_accounts: Vec::new(),
         };
         let composed = compose_flash_arb(
             &ScriptedFlash,

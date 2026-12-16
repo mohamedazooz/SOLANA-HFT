@@ -509,6 +509,7 @@ pub mod landing;
 pub mod loop_eval;
 pub mod metrics;
 pub mod priority_fee;
+pub mod tip_floor;
 
 pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
@@ -1546,7 +1547,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,

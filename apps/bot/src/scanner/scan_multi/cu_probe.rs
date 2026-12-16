@@ -42,17 +42,20 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
         max_bins,
         slot_skew,
     )?;
+    let minimum_kamino_flash_fee_sf = configured_minimum_kamino_flash_fee_sf()?;
     let (clmm, cpmm, flash_source) = if cluster == "devnet" {
         (
             RaydiumClmmAdapter::devnet(slot_skew)?,
             RaydiumCpmmAdapter::devnet(slot_skew)?,
-            KaminoKlendAdapter::devnet(slot_skew),
+            KaminoKlendAdapter::devnet(slot_skew)
+                .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
         )
     } else {
         (
             RaydiumClmmAdapter::mainnet(slot_skew)?,
             RaydiumCpmmAdapter::mainnet(slot_skew)?,
-            KaminoKlendAdapter::mainnet(slot_skew),
+            KaminoKlendAdapter::mainnet(slot_skew)
+                .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
         )
     };
     let damm = if cluster == "devnet" {
@@ -311,14 +314,28 @@ fn probe_candidate_cu(
         plan.reprice_external_costs(&costs)?;
     }
 
-    let simulation = match simulate_flash_plan(urls, payer_raw, flash, dex, &view, &plan, &costs) {
-        Ok(result) => result,
-        Err(error) => serde_json::json!({
-            "status": "failed",
-            "reason": error.to_string(),
-            "transaction_submitted": false,
-        }),
+    // This dedicated CU probe intentionally excludes ATA admission/setup
+    // and cleanup. It measures the raw account-load path and never signs or submits.
+    let probe_payer = Pubkey::from_str(payer_raw)?;
+    let probe_loan_ata = associated_token_address(&probe_payer, &plan.loop_def.loan_mint, &view)?;
+    let probe_mid_ata =
+        associated_token_address(&probe_payer, &plan.leg_a_direction.output_mint, &view)?;
+    let probe_accounts = FlashArbAccounts {
+        user: probe_payer,
+        user_loan_ata: probe_loan_ata,
+        user_mid_ata: probe_mid_ata,
+        ata_setup_instructions: Vec::new(),
+        temporary_token_accounts: Vec::new(),
     };
+    let simulation =
+        match simulate_flash_plan(urls, flash, dex, &view, &plan, &costs, &probe_accounts) {
+            Ok(result) => result,
+            Err(error) => serde_json::json!({
+                "status": "failed",
+                "reason": error.to_string(),
+                "transaction_submitted": false,
+            }),
+        };
 
     Ok(serde_json::json!({
         "event": "cu_probe_candidate",

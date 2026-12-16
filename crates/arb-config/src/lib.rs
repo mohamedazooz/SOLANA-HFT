@@ -19,6 +19,10 @@ pub const UNLIMITED_CAP: u64 = u64::MAX;
 /// max_age_price_seconds remains an additional hard bound.
 pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
 
+/// Conservative minimum Kamino flash-loan fee: 0.0001% as a 60-bit fixed-point
+/// fraction (2^60 = 1). The on-chain reserve fee remains authoritative when higher.
+pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 1_152_921_504_607;
+
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
 /// configuration path (env/profile clamping in `env.rs`, hard rejection in
 /// `validate.rs`), so no profile, JSON file, or override can run canary mode
@@ -260,6 +264,9 @@ pub struct RiskConfig {
     pub reject_on_bin_array_bound: bool,
     /// Maximum slippage tolerated per swap leg, in basis points.
     pub max_slippage_bps: u64,
+    /// Maximum allowed price impact per swap hop, in basis points.
+    /// Unknown impact is rejected by the risk gate.
+    pub max_price_impact_bps: u32,
     /// Maximum realized daily loss in lamports before new trades are blocked.
     pub max_daily_loss_lamports: u64,
     /// Maximum submissions in any rolling 60-second window.
@@ -292,6 +299,7 @@ impl Default for RiskConfig {
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
             max_slippage_bps: 30,
+            max_price_impact_bps: 1_000,
             max_daily_loss_lamports: 1_000_000_000,
             max_trades_per_minute: 60,
             max_pool_exposure_raw: UNLIMITED_CAP,
@@ -326,6 +334,9 @@ pub struct KaminoConfig {
     /// Reserve used as the flash-loan source.
     #[serde(with = "pubkey_serde")]
     pub reserve: Pubkey,
+    /// Conservative minimum flash-loan fee used for profit sizing. The adapter
+    /// takes max(on-chain reserve fee, this floor); it never changes on-chain state.
+    pub minimum_flash_loan_fee_sf: u64,
 }
 
 impl Default for KaminoConfig {
@@ -333,6 +344,7 @@ impl Default for KaminoConfig {
         Self {
             program_id: pins::klend_program_id(),
             reserve: Pubkey::default(),
+            minimum_flash_loan_fee_sf: DEFAULT_MIN_FLASH_LOAN_FEE_SF,
         }
     }
 }

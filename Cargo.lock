@@ -86,6 +86,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54dae3d1d7b8956f3506c4e999a74e77f932a59153ccf38ab8cf96db74bb9dc0"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -504,7 +505,6 @@ dependencies = [
  "arb-protocol-interface",
  "arb-types",
  "bytemuck",
- "fixed",
  "klend-interface",
  "solana-instruction 2.3.3",
  "solana-pubkey 2.4.0",
@@ -3540,8 +3540,8 @@ dependencies = [
 
 [[package]]
 name = "klend-interface"
-version = "0.11.0"
-source = "git+https://github.com/Kamino-Finance/klend?rev=686913ee421e0c5f3dc44c4c8344461ee0e4fb89#686913ee421e0c5f3dc44c4c8344461ee0e4fb89"
+version = "0.12.0"
+source = "git+https://github.com/Kamino-Finance/klend?rev=c3258aaab68c1820fb0e34cab33d0d5e09ebf118#c3258aaab68c1820fb0e34cab33d0d5e09ebf118"
 dependencies = [
  "bitflags",
  "borsh 0.10.4",
@@ -8595,7 +8595,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

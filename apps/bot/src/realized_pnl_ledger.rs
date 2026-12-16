@@ -66,9 +66,9 @@ pub struct RealizedPnlRecord {
     #[serde(default = "default_one")]
     pub oracle_price_den: u64,
     #[serde(default)]
-    pub expected_net_profit_lamports: i64,
+    pub expected_net_profit_lamports: Option<i64>,
     #[serde(default)]
-    pub deviation_lamports: i64,
+    pub deviation_lamports: Option<i64>,
     #[serde(default)]
     pub double_entry_lines: Vec<PersistedDoubleEntryLine>,
     #[serde(default)]
@@ -328,8 +328,8 @@ mod tests {
             oracle_id: "test:1/1".into(),
             oracle_price_num: 1,
             oracle_price_den: 1,
-            expected_net_profit_lamports: 10,
-            deviation_lamports: -13,
+            expected_net_profit_lamports: Some(10),
+            deviation_lamports: Some(-13),
             double_entry_lines: vec![
                 PersistedDoubleEntryLine {
                     account: "asset:loan_token".into(),

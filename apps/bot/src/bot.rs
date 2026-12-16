@@ -38,7 +38,7 @@ pub(crate) struct Bot {
     pub(crate) dedup: DedupTracker,
     pub(crate) pipeline: IngestionPipeline,
     pub(crate) risk: arb_config::RiskConfig,
-    pub(crate) loops: Vec<ArbLoop>,
+    pub(crate) loops: Arc<[ArbLoop]>,
     /// Full ranked pool metadata used to discover routes beyond configured pairs.
     pub(crate) pool_universe: Vec<InventoryPool>,
     /// Kamino reserve starts whose mints occur in the selected pool universe.
@@ -52,6 +52,7 @@ pub(crate) struct Bot {
     /// Monotonic cycle counter used by subscription leases.
     pub(crate) multi_hop_cycle_count: u64,
     pub(crate) tracked_keys: Vec<Pubkey>,
+    pub(crate) tracked_key_set: HashSet<Pubkey>,
     /// Optional PDAs (e.g. uninitialized DLMM bitmap extensions / distant bin arrays)
     /// that may legitimately return `None` from `getMultipleAccounts` during rebuilds.
     pub(crate) optional_keys: HashSet<Pubkey>,
@@ -133,6 +134,49 @@ impl Bot {
             let entry = self.loop_account_index.entry(*key).or_default();
             if !entry.contains(&loop_index) {
                 entry.push(loop_index);
+            }
+        }
+    }
+
+    /// Returns `true` if `key` is currently in the tracked WebSocket set.
+    #[inline]
+    pub(crate) fn is_tracked_key(&self, key: &Pubkey) -> bool {
+        self.tracked_key_set.contains(key)
+    }
+
+    /// Appends newly tracked keys to both the ordered `tracked_keys` list and
+    /// `tracked_key_set`, plus `grpc_tracked_keys` when configured.
+    pub(crate) fn track_keys(&mut self, keys: &[Pubkey]) {
+        let mut added = false;
+        for &key in keys {
+            if self.tracked_key_set.insert(key) {
+                self.tracked_keys.push(key);
+                added = true;
+            }
+        }
+        if added {
+            if let Some(grpc_keys) = &self.grpc_tracked_keys {
+                if let Ok(mut guard) = grpc_keys.write() {
+                    guard.extend(keys.iter().copied());
+                }
+            }
+        }
+    }
+
+    /// Removes evicted keys from `tracked_keys`, `tracked_key_set`, and `grpc_tracked_keys`.
+    pub(crate) fn untrack_keys(&mut self, evicted: &HashSet<Pubkey>) {
+        if evicted.is_empty() {
+            return;
+        }
+        self.tracked_keys.retain(|key| !evicted.contains(key));
+        for key in evicted {
+            self.tracked_key_set.remove(key);
+        }
+        if let Some(grpc_keys) = &self.grpc_tracked_keys {
+            if let Ok(mut guard) = grpc_keys.write() {
+                for key in evicted {
+                    guard.remove(key);
+                }
             }
         }
     }

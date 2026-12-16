@@ -95,6 +95,16 @@ fn classic_mint_bytes() -> Vec<u8> {
     data
 }
 
+fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID);
+    let mut data = vec![0u8; 165];
+    data[..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(authority.as_ref());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1;
+    data
+}
+
 fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> AccountSnapshot {
     AccountSnapshot {
         pubkey: *pubkey,
@@ -115,9 +125,17 @@ fn build(
     let adapter = DammV2Adapter::mainnet(0).expect("adapter");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
-    let vault_a = Pubkey::new_unique();
-    let vault_b = Pubkey::new_unique();
     let pool = Pubkey::new_unique();
+    let vault_a = Pubkey::find_program_address(
+        &[b"token_vault", mint_a.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
+    let vault_b = Pubkey::find_program_address(
+        &[b"token_vault", mint_b.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
     let bytes = pool_bytes(
         sqrt_price,
         1,
@@ -133,8 +151,16 @@ fn build(
         snap(&pool, &DAMM_V2_PROGRAM_ID, bytes),
         snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
-        snap(&vault_a, &spl_token::ID, vec![0u8; 165]),
-        snap(&vault_b, &spl_token::ID, vec![0u8; 165]),
+        snap(
+            &vault_a,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_a, 1_000_000),
+        ),
+        snap(
+            &vault_b,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_b, 1_000_000),
+        ),
     ]
     .into_iter()
     .map(|s| (s.pubkey, s))

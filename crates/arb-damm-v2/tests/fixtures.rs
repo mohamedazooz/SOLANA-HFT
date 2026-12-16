@@ -67,6 +67,16 @@ fn classic_mint_bytes() -> Vec<u8> {
     data
 }
 
+fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID);
+    let mut data = vec![0u8; 165];
+    data[..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(authority.as_ref());
+    data[64..72].copy_from_slice(&amount.to_le_bytes());
+    data[108] = 1; // Initialized; not frozen.
+    data
+}
+
 /// Token-2022 mint carrying an active transfer-fee extension.
 fn token_2022_mint_bytes(transfer_fee_bps: u16, maximum_fee: u64) -> Vec<u8> {
     let mut buffer = vec![
@@ -187,9 +197,17 @@ fn fixture(collect_fee_mode: u8) -> (DammV2Adapter, PoolFixture, SnapshotView) {
     let adapter = DammV2Adapter::mainnet(0).expect("adapter config");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
-    let vault_a = Pubkey::new_unique();
-    let vault_b = Pubkey::new_unique();
     let pool = Pubkey::new_unique();
+    let vault_a = Pubkey::find_program_address(
+        &[b"token_vault", mint_a.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
+    let vault_b = Pubkey::find_program_address(
+        &[b"token_vault", mint_b.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
     let fixture = PoolFixture {
         pool,
         mint_a,
@@ -202,8 +220,16 @@ fn fixture(collect_fee_mode: u8) -> (DammV2Adapter, PoolFixture, SnapshotView) {
         snap(&pool, &DAMM_V2_PROGRAM_ID, fixture.bytes.clone()),
         snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
-        snap(&vault_a, &spl_token::ID, vec![0u8; 165]),
-        snap(&vault_b, &spl_token::ID, vec![0u8; 165]),
+        snap(
+            &vault_a,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_a, 1_000_000),
+        ),
+        snap(
+            &vault_b,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_b, 1_000_000),
+        ),
     ]);
     (adapter, fixture, view)
 }
@@ -218,9 +244,17 @@ fn fixture_with_mints(
     let adapter = DammV2Adapter::mainnet(0).expect("adapter config");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
-    let vault_a = Pubkey::new_unique();
-    let vault_b = Pubkey::new_unique();
     let pool = Pubkey::new_unique();
+    let vault_a = Pubkey::find_program_address(
+        &[b"token_vault", mint_a.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
+    let vault_b = Pubkey::find_program_address(
+        &[b"token_vault", mint_b.as_ref(), pool.as_ref()],
+        &DAMM_V2_PROGRAM_ID,
+    )
+    .0;
     let fixture = PoolFixture {
         pool,
         mint_a,
@@ -233,8 +267,8 @@ fn fixture_with_mints(
         snap(&pool, &DAMM_V2_PROGRAM_ID, fixture.bytes.clone()),
         snap(&mint_a, mint_a_owner, mint_a_bytes),
         snap(&mint_b, mint_b_owner, mint_b_bytes),
-        snap(&vault_a, &spl_token::ID, vec![0u8; 165]),
-        snap(&vault_b, &spl_token::ID, vec![0u8; 165]),
+        snap(&vault_a, mint_a_owner, pool_vault_bytes(&mint_a, 1_000_000)),
+        snap(&vault_b, mint_b_owner, pool_vault_bytes(&mint_b, 1_000_000)),
     ]);
     (adapter, fixture, view)
 }
@@ -263,8 +297,16 @@ fn real_mainnet_pool_decodes_and_quotes() {
         snap(&pool, &DAMM_V2_PROGRAM_ID, bytes),
         snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
-        snap(&decoded.token_a_vault, &spl_token::ID, vec![0u8; 165]),
-        snap(&decoded.token_b_vault, &spl_token::ID, vec![0u8; 165]),
+        snap(
+            &decoded.token_a_vault,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_a, 1_000_000),
+        ),
+        snap(
+            &decoded.token_b_vault,
+            &spl_token::ID,
+            pool_vault_bytes(&mint_b, 1_000_000),
+        ),
     ]);
 
     let mints = adapter.pool_mints(&pool, &view).expect("mints");
@@ -283,6 +325,34 @@ fn real_mainnet_pool_decodes_and_quotes() {
             .map(|s| s / 1_000_000_000)
             .expect("fee")
     });
+}
+
+#[test]
+fn quote_rejects_noncanonical_vault_pda_before_using_balances() {
+    let (adapter, fixture, _view) = fixture(2);
+    let wrong_vault = Pubkey::new_unique();
+    let mut bytes = fixture.bytes.clone();
+    write_pubkey(&mut bytes, 232, &wrong_vault);
+    let bad_view = view_from(vec![
+        snap(&fixture.pool, &DAMM_V2_PROGRAM_ID, bytes),
+        snap(&fixture.mint_a, &spl_token::ID, classic_mint_bytes()),
+        snap(&fixture.mint_b, &spl_token::ID, classic_mint_bytes()),
+        snap(
+            &fixture.vault_a,
+            &spl_token::ID,
+            pool_vault_bytes(&fixture.mint_a, 1_000_000),
+        ),
+        snap(
+            &fixture.vault_b,
+            &spl_token::ID,
+            pool_vault_bytes(&fixture.mint_b, 1_000_000),
+        ),
+    ]);
+    let error = adapter
+        .quote_exact_in(&fixture.pool, &bad_view, TRADE_AMOUNT, SwapForY(true))
+        .expect_err("noncanonical pool vault must be rejected");
+    assert!(error.to_string().contains("vault PDA mismatch"), "{error}");
+    assert_ne!(wrong_vault, fixture.vault_a);
 }
 
 #[test]
@@ -346,8 +416,16 @@ fn compounding_fee_bps_does_not_change_trader_amount_out() {
         snap(&pool, &DAMM_V2_PROGRAM_ID, bytes),
         snap(&f.mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&f.mint_b, &spl_token::ID, classic_mint_bytes()),
-        snap(&f.vault_a, &spl_token::ID, vec![0u8; 165]),
-        snap(&f.vault_b, &spl_token::ID, vec![0u8; 165]),
+        snap(
+            &f.vault_a,
+            &spl_token::ID,
+            pool_vault_bytes(&f.mint_a, 1_000_000),
+        ),
+        snap(
+            &f.vault_b,
+            &spl_token::ID,
+            pool_vault_bytes(&f.mint_b, 1_000_000),
+        ),
     ]);
     let quoted = adapter
         .quote_exact_in(&pool, &view, TRADE_AMOUNT, SwapForY(true))
