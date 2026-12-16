@@ -78,6 +78,7 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .clamp(1, 4)
 }
 
+#[cfg(test)]
 fn order_candidate_batch_results(
     mut results: Vec<(usize, usize, Value, u64)>,
 ) -> Vec<(usize, Value, u64)> {
@@ -91,6 +92,7 @@ fn order_candidate_batch_results(
 /// Quote a bounded wave concurrently, then return results in dirty-queue order.
 /// All scanner/WebSocket state remains owned by the caller and is updated only
 /// after this function returns.
+#[cfg(test)]
 fn evaluate_candidate_batch(
     dirty_route_indices: &[usize],
     candidates: &[Candidate],
@@ -161,6 +163,128 @@ fn evaluate_candidate_batch(
         drop(sender);
         order_candidate_batch_results(receiver.into_iter().collect())
     })
+}
+
+#[derive(Clone)]
+struct QuoteTask {
+    route_index: usize,
+    revision: u64,
+    candidate: Candidate,
+}
+
+struct QuoteResult {
+    route_index: usize,
+    revision: u64,
+    evaluation: Value,
+    duration_us: u64,
+}
+
+struct QuoteWorkerPool {
+    jobs: crossbeam_channel::Sender<QuoteTask>,
+    results: crossbeam_channel::Receiver<QuoteResult>,
+    _workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl QuoteWorkerPool {
+    fn try_submit(
+        &self,
+        task: QuoteTask,
+    ) -> Result<(), crossbeam_channel::TrySendError<QuoteTask>> {
+        self.jobs.try_send(task)
+    }
+
+    fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
+        self.results.try_recv()
+    }
+
+    fn queued_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    fn queued_results(&self) -> usize {
+        self.results.len()
+    }
+}
+
+/// Long-lived bounded workers keep HTTP and optimizer work off the WS event
+/// loop. Every job owns its candidate and revision; no mutable scanner state is
+/// shared with the worker thread.
+fn start_quote_workers(
+    worker_count: usize,
+    rpc_urls: Vec<String>,
+    dex_router: Arc<MultiDexRouter>,
+    flash_source: Arc<KaminoKlendAdapter>,
+    max_price_impact_limit_bps: u16,
+) -> Result<QuoteWorkerPool, Box<dyn Error>> {
+    let worker_count = worker_count.clamp(1, 4);
+    let (job_sender, job_receiver) =
+        crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
+    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    let mut workers = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let jobs = job_receiver.clone();
+        let results = result_sender.clone();
+        let rpc_urls = rpc_urls.clone();
+        let dex_router = Arc::clone(&dex_router);
+        let flash_source = Arc::clone(&flash_source);
+        let worker = std::thread::Builder::new()
+            .name(format!("solana-hft-quote-{worker_index}"))
+            .spawn(move || {
+                while let Ok(task) = jobs.recv() {
+                    let started_at = Instant::now();
+                    let evaluation = evaluate_candidate(
+                        &rpc_urls,
+                        &task.candidate,
+                        dex_router.as_ref(),
+                        flash_source.as_ref(),
+                        max_price_impact_limit_bps,
+                    )
+                    .unwrap_or_else(|error| {
+                        serde_json::json!({
+                            "status": "quote_rejected",
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": error.to_string()
+                        })
+                    });
+                    let duration_us = u64::try_from(started_at.elapsed().as_micros())
+                        .unwrap_or(u64::MAX);
+                    if results
+                        .send(QuoteResult {
+                            route_index: task.route_index,
+                            revision: task.revision,
+                            evaluation,
+                            duration_us,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        workers.push(worker);
+    }
+    drop(job_receiver);
+    drop(result_sender);
+
+    Ok(QuoteWorkerPool {
+        jobs: job_sender,
+        results: result_receiver,
+        _workers: workers,
+    })
+}
+
+fn bump_route_revisions<I>(routes: I, revisions: &mut [u64])
+where
+    I: IntoIterator<Item = usize>,
+{
+    for route in routes {
+        if let Some(revision) = revisions.get_mut(route) {
+            *revision = revision.saturating_add(1);
+        }
+    }
 }
 
 fn try_queue_ws_account_key(
@@ -611,7 +735,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Some(damm) = &damm {
         adapters.push(Arc::new(damm.clone()));
     }
-    let dex_router = MultiDexRouter::new(adapters)?;
+    let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
     // the only total bound. Startup quotes and subsequent refreshes use the
@@ -724,6 +848,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
+    let quote_workers = start_quote_workers(
+        parallel_reeval_workers,
+        rpc_urls.clone(),
+        Arc::clone(&dex_router),
+        Arc::new(flash_source.clone()),
+        max_price_impact_limit_bps,
+    )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
     let initial_candidate_materialization_started_at = Instant::now();
