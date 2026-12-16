@@ -138,14 +138,14 @@ fn evaluate_candidate_batch(
                     max_price_impact_limit_bps,
                 )
                 .unwrap_or_else(|err| {
-                        serde_json::json!({
-                            "status": "quote_rejected",
-                            "loan_mint": candidate.loan_mint,
-                            "pool_a": candidate.pool_a,
-                            "pool_b": candidate.pool_b,
-                            "reason": err.to_string()
-                        })
-                    });
+                    serde_json::json!({
+                        "status": "quote_rejected",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b,
+                        "reason": err.to_string()
+                    })
+                });
                 let evaluation_duration_us = evaluation_started
                     .elapsed()
                     .as_micros()
@@ -319,8 +319,6 @@ fn strategy_reserves_for_base_currency(
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
-    let max_price_impact_limit_bps =
-        arb_config::Config::load_or_default(None)?.risk.max_price_impact_bps;
     let scanner_started_at = Instant::now();
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
     if cluster != "mainnet-beta" && cluster != "devnet" {
@@ -412,6 +410,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Risk configuration is process-static for this scan. Load it once rather
+    // than performing filesystem/config work inside every route quote.
+    let max_price_impact_limit_bps =
+        arb_config::Config::load_or_default(None)?.risk.max_price_impact_bps;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
