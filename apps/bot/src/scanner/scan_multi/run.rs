@@ -361,6 +361,7 @@ fn try_subscribe_ws_account_keys(
     feed_shard_sizes: &[usize],
     feed_shard_pending_sizes: &mut [usize],
     pending_subscriptions: &mut Vec<PendingWsSubscription>,
+    pending_ws_subscription_keys: &mut HashSet<Pubkey>,
 ) -> Vec<Pubkey> {
     if feeds.is_empty() || shard_size == 0 {
         return Vec::new();
@@ -400,9 +401,15 @@ fn try_subscribe_ws_account_keys(
                     shard_index,
                     request,
                 });
+                pending_ws_subscription_keys.extend(batch.iter().copied());
                 accepted.extend(batch);
             }
-            Ok(None) => accepted.extend(batch),
+            Ok(None) => {
+                // The provider already owns an active or pending request but
+                // this scanner has no matching local ACK record. Do not report
+                // it as newly subscribed; a later reconciliation can retry.
+                break;
+            }
             Err(error) => {
                 eprintln!("WebSocket async subscription enqueue failed: {error}");
                 break;
@@ -424,6 +431,7 @@ fn poll_ws_subscription_acks(
     ws_account_keys: &mut Vec<Pubkey>,
     subscribed_keys: &mut HashSet<Pubkey>,
     ws_subscription_keys_skipped: &mut HashSet<Pubkey>,
+    pending_ws_subscription_keys: &mut HashSet<Pubkey>,
     account_routes: &mut HashMap<Pubkey, Vec<usize>>,
     route_monitor_complete: &mut [bool],
     route_monitor_accounts: &[HashSet<Pubkey>],
@@ -463,6 +471,7 @@ fn poll_ws_subscription_acks(
             }
             let mut affected_routes = HashSet::new();
             for key in &keys {
+                pending_ws_subscription_keys.remove(key);
                 ws_subscription_keys_skipped.remove(key);
                 if let Some(routes) = account_routes.get(key) {
                     affected_routes.extend(routes.iter().copied());
@@ -482,6 +491,7 @@ fn poll_ws_subscription_acks(
             subscribed_keys.retain(|key| !failed.contains(key));
             ws_account_keys.retain(|key| !failed.contains(key));
             for key in &keys {
+                pending_ws_subscription_keys.remove(key);
                 ws_subscription_keys_skipped.insert(*key);
                 account_routes.remove(key);
             }
@@ -496,7 +506,9 @@ fn poll_ws_subscription_acks(
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
-        *complete = required_keys.iter().all(|key| subscribed_keys.contains(key));
+        *complete = required_keys.iter().all(|key| {
+            subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
+        });
     }
 
     (successful_keys, failed_keys, marked_dirty)
@@ -1282,6 +1294,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let mut feed_shard_pending_sizes = vec![0usize; feeds.len()];
     let mut pending_ws_subscriptions = Vec::<PendingWsSubscription>::new();
+    let mut pending_ws_subscription_keys = HashSet::<Pubkey>::new();
     let mut ws_async_subscription_ack_successes = 0usize;
     let mut ws_async_subscription_ack_failures = 0usize;
     let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
@@ -1396,6 +1409,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &mut ws_account_keys,
             &mut subscribed_keys,
             &mut ws_subscription_keys_skipped,
+            &mut pending_ws_subscription_keys,
             &mut account_routes,
             &mut route_monitor_complete,
             &route_monitor_accounts,
@@ -1431,6 +1445,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .copied()
                         .collect::<Vec<_>>();
                     missing.sort_unstable();
+                    if required_keys
+                        .iter()
+                        .any(|key| pending_ws_subscription_keys.contains(key))
+                    {
+                        continue;
+                    }
                     if missing.is_empty() {
                         if let Some(complete) = route_monitor_complete.get_mut(route_index) {
                             *complete = true;
@@ -1454,6 +1474,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &feed_shard_sizes,
                         &mut feed_shard_pending_sizes,
                         &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -1575,6 +1596,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &feed_shard_sizes,
                     &mut feed_shard_pending_sizes,
                     &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                 )
                 .into_iter()
                 .collect::<HashSet<_>>();
@@ -1650,6 +1672,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &feed_shard_sizes,
                         &mut feed_shard_pending_sizes,
                         &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -1976,6 +1999,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "ws_async_subscription_ack_successes": ws_async_subscription_ack_successes,
                     "ws_async_subscription_ack_failures": ws_async_subscription_ack_failures,
                     "ws_pending_subscription_ack_batches": pending_ws_subscriptions.len(),
+                    "ws_pending_subscription_keys": pending_ws_subscription_keys.len(),
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -2112,6 +2136,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &feed_shard_sizes,
                     &mut feed_shard_pending_sizes,
                     &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                 )
                 .into_iter()
                 .collect::<HashSet<_>>();
@@ -2868,6 +2893,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_async_subscription_ack_successes", ws_async_subscription_ack_successes);
     put!("ws_async_subscription_ack_failures", ws_async_subscription_ack_failures);
     put!("ws_pending_subscription_ack_batches_at_shutdown", pending_ws_subscriptions.len());
+    put!("ws_pending_subscription_keys_at_shutdown", pending_ws_subscription_keys.len());
     put!("ws_subscription_shard_count", feeds.len());
     put!("ws_shard_size", ws_shard_size);
     put!("ws_head_slot", ws_head_slot);
