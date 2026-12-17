@@ -74,8 +74,8 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
     configured
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 4)
+        .unwrap_or(4)
+        .clamp(1, 8)
 }
 
 /// Count positive exact evaluations by whether every modeled cost input is complete.
@@ -871,6 +871,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(30, 3_600);
+    // Retry incomplete account subscriptions independently of inventory rescans.
+    // PubSub is best-effort; a transient subscribe failure must not permanently
+    // leave an otherwise quoteable route without live dependency updates.
+    let ws_subscription_retry_ms = std::env::var("SCAN_WS_SUBSCRIPTION_RETRY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(5_000)
+        .clamp(1_000, 60_000);
     let parallel_reeval_workers = configured_parallel_reeval_workers(
         std::env::var("SCAN_PARALLEL_REEVAL_WORKERS")
             .ok()
@@ -881,7 +889,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(parallel_reeval_workers)
-        .clamp(1, 4);
+        .clamp(1, 8);
     // One bounded quote wave per event-loop turn. The smaller of the
     // configured queue budget and worker count keeps WS draining responsive.
     let max_reevals_per_tick = requested_max_reevals_per_tick.min(parallel_reeval_workers);
@@ -1267,10 +1275,95 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+    let mut next_subscription_retry =
+        Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
+    let mut ws_subscription_retry_attempts = 0usize;
+    let mut ws_subscription_retry_successes = 0usize;
+    let mut ws_subscription_retry_failures = 0usize;
     let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
+
+        // Retry only incomplete route dependency sets, at a bounded cadence.
+        // This repairs transient accountSubscribe failures without polling account
+        // state and without exceeding the operator's explicit WS subscription cap.
+        if Instant::now() >= next_subscription_retry {
+            if feed_healthy {
+                for route_index in 0..route_monitor_accounts.len() {
+                    if route_monitor_complete.get(route_index).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let Some(required_keys) = route_monitor_accounts.get(route_index) else {
+                        continue;
+                    };
+                    let mut missing = required_keys
+                        .iter()
+                        .filter(|key| !subscribed_keys.contains(*key))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    missing.sort_unstable();
+                    if missing.is_empty() {
+                        if let Some(complete) = route_monitor_complete.get_mut(route_index) {
+                            *complete = true;
+                        }
+                        continue;
+                    }
+                    // Admit a route's missing dependency set atomically. Partial
+                    // admission would inflate apparent coverage without a usable feed.
+                    if ws_account_keys.len().saturating_add(missing.len())
+                        > effective_ws_subscription_limit
+                    {
+                        ws_subscription_keys_skipped.extend(missing);
+                        continue;
+                    }
+                    for key in missing {
+                        ws_subscription_retry_attempts =
+                            ws_subscription_retry_attempts.saturating_add(1);
+                        if !try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        ) {
+                            ws_subscription_retry_failures =
+                                ws_subscription_retry_failures.saturating_add(1);
+                            ws_subscription_keys_skipped.insert(key);
+                            continue;
+                        }
+                        if try_subscribe_ws_account_key(
+                            key,
+                            &ws_urls,
+                            weighted_sharding,
+                            &mut ws_rotation,
+                            ws_shard_size,
+                            &mut feeds,
+                            &mut feed_shard_sizes,
+                        ) {
+                            ws_subscription_retry_successes =
+                                ws_subscription_retry_successes.saturating_add(1);
+                            ws_subscription_keys_skipped.remove(&key);
+                            let routes = account_routes.entry(key).or_default();
+                            if !routes.contains(&route_index) {
+                                routes.push(route_index);
+                            }
+                        } else {
+                            subscribed_keys.remove(&key);
+                            ws_account_keys.retain(|queued| *queued != key);
+                            ws_subscription_retry_failures =
+                                ws_subscription_retry_failures.saturating_add(1);
+                            ws_subscription_keys_skipped.insert(key);
+                        }
+                    }
+                    if let Some(complete) = route_monitor_complete.get_mut(route_index) {
+                        *complete = required_keys.iter().all(|key| subscribed_keys.contains(key));
+                    }
+                }
+            }
+            next_subscription_retry =
+                Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
+        }
+
         if Instant::now() >= next_rescan {
             let (mut fresh_pools, fresh_reserves) = if cluster == "devnet" {
                 discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
@@ -1730,6 +1823,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .iter()
                         .map(SolanaWebSocketProvider::confirmed_subscription_count)
                         .sum::<usize>(),
+                    "ws_subscription_retry_interval_ms": ws_subscription_retry_ms,
+                    "ws_subscription_retry_attempts": ws_subscription_retry_attempts,
+                    "ws_subscription_retry_successes": ws_subscription_retry_successes,
+                    "ws_subscription_retry_failures": ws_subscription_retry_failures,
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -2778,13 +2875,13 @@ mod route_queue_tests {
     }
 
     #[test]
-    fn parallel_reevaluation_workers_are_bounded_and_default_to_two() {
-        assert_eq!(configured_parallel_reeval_workers(None), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("")), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 2);
+    fn parallel_reevaluation_workers_are_bounded_and_default_to_four() {
+        assert_eq!(configured_parallel_reeval_workers(None), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("")), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 4);
         assert_eq!(configured_parallel_reeval_workers(Some("0")), 1);
         assert_eq!(configured_parallel_reeval_workers(Some("3")), 3);
-        assert_eq!(configured_parallel_reeval_workers(Some("99")), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("99")), 8);
     }
 
     #[test]
