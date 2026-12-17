@@ -1639,4 +1639,3 @@ mod route_dependency_cache_eviction_tests {
         assert_eq!(state.insertion_order.front(), Some(&second));
     }
 }
-
