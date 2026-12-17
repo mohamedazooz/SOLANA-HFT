@@ -167,12 +167,29 @@ impl CpmmAmmConfig {
             }));
         }
         require_discriminator(data, CLMM_AMM_CONFIG_DISC)?;
-        Ok(Self {
+        let config = Self {
             trade_fee_rate: read_u64(data, config_layout::TRADE_FEE_RATE)?,
             protocol_fee_rate: read_u64(data, config_layout::PROTOCOL_FEE_RATE)?,
             fund_fee_rate: read_u64(data, config_layout::FUND_FEE_RATE)?,
             creator_fee_rate: read_u64(data, config_layout::CREATOR_FEE_RATE)?,
-        })
+        };
+        let trade_and_creator = u128::from(config.trade_fee_rate)
+            .checked_add(u128::from(config.creator_fee_rate))
+            .ok_or_else(|| ArbError::Protocol("CPMM trade/creator fee rate overflow".into()))?;
+        let protocol_and_fund = u128::from(config.protocol_fee_rate)
+            .checked_add(u128::from(config.fund_fee_rate))
+            .ok_or_else(|| ArbError::Protocol("CPMM protocol/fund fee rate overflow".into()))?;
+        if trade_and_creator >= FEE_DENOM || protocol_and_fund > FEE_DENOM {
+            return Err(ArbError::Protocol(format!(
+                "invalid CPMM AmmConfig fee rates: trade={} creator={} protocol={} fund={} denominator={}",
+                config.trade_fee_rate,
+                config.creator_fee_rate,
+                config.protocol_fee_rate,
+                config.fund_fee_rate,
+                FEE_DENOM
+            )));
+        }
+        Ok(config)
     }
 }
 
@@ -1067,6 +1084,26 @@ mod tests {
 
         data[0] ^= 0xff;
         assert!(CpmmAmmConfig::decode(&data).is_err());
+    }
+
+    #[test]
+    fn amm_config_decoder_rejects_fee_splits_above_program_limits() {
+        let mut data = vec![0u8; 236];
+        data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+        data[12..20].copy_from_slice(&10_000u64.to_le_bytes());
+        data[20..28].copy_from_slice(&600_000u64.to_le_bytes());
+        data[28..36].copy_from_slice(&500_000u64.to_le_bytes());
+        data[36..44].copy_from_slice(&150_000_000u64.to_le_bytes());
+        data[108..116].copy_from_slice(&2_500u64.to_le_bytes());
+
+        let error = CpmmAmmConfig::decode(&data).expect_err("invalid protocol/fund split");
+        assert!(error.to_string().contains("invalid CPMM AmmConfig fee rates"));
+
+        data[20..28].copy_from_slice(&120_000u64.to_le_bytes());
+        data[28..36].copy_from_slice(&150_000u64.to_le_bytes());
+        data[12..20].copy_from_slice(&999_000u64.to_le_bytes());
+        let error = CpmmAmmConfig::decode(&data).expect_err("invalid trade/creator sum");
+        assert!(error.to_string().contains("invalid CPMM AmmConfig fee rates"));
     }
 
     #[test]
