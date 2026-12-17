@@ -1416,7 +1416,6 @@ mod url_redaction_tests {
     }
 }
 
-
 #[cfg(test)]
 mod pending_subscription_ack_tests {
     use super::*;
