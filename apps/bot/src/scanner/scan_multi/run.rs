@@ -217,9 +217,7 @@ struct QuoteWorkerPool {
 impl QuoteWorkerPool {
     fn try_submit(&self, task: QuoteTask) -> Result<(), QuoteSubmitError> {
         self.jobs.try_send(task).map_err(|error| match error {
-            crossbeam_channel::TrySendError::Full(task) => {
-                QuoteSubmitError::Full(Box::new(task))
-            }
+            crossbeam_channel::TrySendError::Full(task) => QuoteSubmitError::Full(Box::new(task)),
             crossbeam_channel::TrySendError::Disconnected(task) => {
                 QuoteSubmitError::Disconnected(Box::new(task))
             }
@@ -369,10 +367,8 @@ mod quote_revision_tests {
     #[test]
     fn quote_worker_preserves_regular_evaluation_errors() {
         let result = evaluate_quote_safely(|| {
-            Err(
-                Box::new(std::io::Error::other("snapshot unavailable"))
-                    as Box<dyn std::error::Error>,
-            )
+            Err(Box::new(std::io::Error::other("snapshot unavailable"))
+                as Box<dyn std::error::Error>)
         });
         assert_eq!(result, Err("snapshot unavailable".to_string()));
     }
