@@ -230,6 +230,19 @@ impl QuoteWorkerPool {
     }
 }
 
+/// Isolate a route evaluation panic so one malformed or unexpected pool
+/// state cannot kill a persistent worker and strand the route in-flight.
+fn evaluate_quote_safely<F>(evaluate: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<Value, Box<dyn Error>>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(evaluate)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("quote evaluator panicked; persistent worker recovered".to_string()),
+    }
+}
+
 /// Long-lived bounded workers keep HTTP and optimizer work off the WS event
 /// loop. Every job owns its candidate and revision; no mutable scanner state is
 /// shared with the worker thread.
@@ -257,22 +270,24 @@ fn start_quote_workers(
             .spawn(move || {
                 while let Ok(task) = jobs.recv() {
                     let started_at = Instant::now();
-                    let evaluation = evaluate_candidate(
-                        &rpc_urls,
-                        &task.candidate,
-                        dex_router.as_ref(),
-                        flash_source.as_ref(),
-                        max_price_impact_limit_bps,
-                    )
-                    .unwrap_or_else(|error| {
-                        serde_json::json!({
+                    let evaluation = match evaluate_quote_safely(|| {
+                        evaluate_candidate(
+                            &rpc_urls,
+                            &task.candidate,
+                            dex_router.as_ref(),
+                            flash_source.as_ref(),
+                            max_price_impact_limit_bps,
+                        )
+                    }) {
+                        Ok(evaluation) => evaluation,
+                        Err(reason) => serde_json::json!({
                             "status": "quote_rejected",
                             "loan_mint": task.candidate.loan_mint,
                             "pool_a": task.candidate.pool_a,
                             "pool_b": task.candidate.pool_b,
-                            "reason": error.to_string()
-                        })
-                    });
+                            "reason": reason
+                        }),
+                    };
                     let duration_us =
                         u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                     if results
@@ -321,7 +336,32 @@ fn quote_result_is_current(
 
 #[cfg(test)]
 mod quote_revision_tests {
-    use super::{bump_route_revisions, quote_result_is_current};
+    use super::{
+        bump_route_revisions, evaluate_quote_safely, quote_result_is_current,
+    };
+
+    #[test]
+    fn quote_worker_converts_panics_to_rejections_without_unwinding() {
+        let result = evaluate_quote_safely(|| -> Result<Value, Box<dyn Error>> {
+            panic!("simulated adapter panic");
+        });
+        assert_eq!(
+            result,
+            Err("quote evaluator panicked; persistent worker recovered".to_string())
+        );
+        let later = evaluate_quote_safely(|| {
+            Ok(serde_json::json!({"status": "positive_candidate"}))
+        });
+        assert_eq!(later, Ok(serde_json::json!({"status": "positive_candidate"})));
+    }
+
+    #[test]
+    fn quote_worker_preserves_regular_evaluation_errors() {
+        let result = evaluate_quote_safely(|| {
+            Err(Box::new(std::io::Error::other("snapshot unavailable")) as Box<dyn Error>)
+        });
+        assert_eq!(result, Err("snapshot unavailable".to_string()));
+    }
 
     #[test]
     fn quote_results_are_accepted_only_for_the_current_route_revision() {
