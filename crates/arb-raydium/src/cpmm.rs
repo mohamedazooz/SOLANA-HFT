@@ -1097,13 +1097,17 @@ mod tests {
         data[108..116].copy_from_slice(&2_500u64.to_le_bytes());
 
         let error = CpmmAmmConfig::decode(&data).expect_err("invalid protocol/fund split");
-        assert!(error.to_string().contains("invalid CPMM AmmConfig fee rates"));
+        assert!(error
+            .to_string()
+            .contains("invalid CPMM AmmConfig fee rates"));
 
         data[20..28].copy_from_slice(&120_000u64.to_le_bytes());
         data[28..36].copy_from_slice(&150_000u64.to_le_bytes());
         data[12..20].copy_from_slice(&999_000u64.to_le_bytes());
         let error = CpmmAmmConfig::decode(&data).expect_err("invalid trade/creator sum");
-        assert!(error.to_string().contains("invalid CPMM AmmConfig fee rates"));
+        assert!(error
+            .to_string()
+            .contains("invalid CPMM AmmConfig fee rates"));
     }
 
     #[test]
