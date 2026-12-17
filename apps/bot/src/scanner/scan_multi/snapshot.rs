@@ -1,7 +1,11 @@
 use super::*;
 
-type SharedRpcClientCache =
-    std::sync::Mutex<std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>>;
+struct SharedRpcClientCacheState {
+    entries: std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>,
+    insertion_order: std::collections::VecDeque<(String, u64)>,
+}
+
+type SharedRpcClientCache = std::sync::Mutex<SharedRpcClientCacheState>;
 
 static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
     std::sync::OnceLock::new();
@@ -19,10 +23,10 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<
     let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
 
     {
-        let entries = cache
+        let state = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(client) = entries.get(&key) {
+        if let Some(client) = state.entries.get(&key) {
             return std::sync::Arc::clone(client);
         }
     }
@@ -32,16 +36,21 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<
         timeout,
         CommitmentConfig::confirmed(),
     ));
-    let mut entries = cache
+    let mut state = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = entries.get(&key) {
+    if let Some(existing) = state.entries.get(&key) {
         return std::sync::Arc::clone(existing);
     }
-    if entries.len() >= 32 {
-        entries.clear();
+    if state.entries.len() >= 32 {
+        while let Some(oldest_key) = state.insertion_order.pop_front() {
+            if state.entries.remove(&oldest_key).is_some() {
+                break;
+            }
+        }
     }
-    entries.insert(key, std::sync::Arc::clone(&client));
+    state.insertion_order.push_back(key.clone());
+    state.entries.insert(key, std::sync::Arc::clone(&client));
     client
 }
 
