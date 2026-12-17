@@ -1868,7 +1868,6 @@ where
         }
     }
 
-    drop(probe);
     let failure_summary = summarize_multi_hop_infeasible_failures(
         first_infeasible_reason.as_ref(),
         &infeasible_reason_counts,
