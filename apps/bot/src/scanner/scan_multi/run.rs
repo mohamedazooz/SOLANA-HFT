@@ -336,9 +336,7 @@ fn quote_result_is_current(
 
 #[cfg(test)]
 mod quote_revision_tests {
-    use super::{
-        bump_route_revisions, evaluate_quote_safely, quote_result_is_current,
-    };
+    use super::{bump_route_revisions, evaluate_quote_safely, quote_result_is_current};
 
     #[test]
     fn quote_worker_converts_panics_to_rejections_without_unwinding() {
@@ -349,10 +347,12 @@ mod quote_revision_tests {
             result,
             Err("quote evaluator panicked; persistent worker recovered".to_string())
         );
-        let later = evaluate_quote_safely(|| {
+        let later =
+            evaluate_quote_safely(|| Ok(serde_json::json!({"status": "positive_candidate"})));
+        assert_eq!(
+            later,
             Ok(serde_json::json!({"status": "positive_candidate"}))
-        });
-        assert_eq!(later, Ok(serde_json::json!({"status": "positive_candidate"})));
+        );
     }
 
     #[test]
