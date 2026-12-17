@@ -196,6 +196,11 @@ struct QuoteTask {
     candidate: Candidate,
 }
 
+enum QuoteSubmitError {
+    Full(Box<QuoteTask>),
+    Disconnected(Box<QuoteTask>),
+}
+
 struct QuoteResult {
     route_index: usize,
     revision: u64,
@@ -210,11 +215,15 @@ struct QuoteWorkerPool {
 }
 
 impl QuoteWorkerPool {
-    fn try_submit(
-        &self,
-        task: QuoteTask,
-    ) -> Result<(), crossbeam_channel::TrySendError<QuoteTask>> {
-        self.jobs.try_send(task)
+    fn try_submit(&self, task: QuoteTask) -> Result<(), QuoteSubmitError> {
+        self.jobs.try_send(task).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(task) => {
+                QuoteSubmitError::Full(Box::new(task))
+            }
+            crossbeam_channel::TrySendError::Disconnected(task) => {
+                QuoteSubmitError::Disconnected(Box::new(task))
+            }
+        })
     }
 
     fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
@@ -340,9 +349,11 @@ mod quote_revision_tests {
 
     #[test]
     fn quote_worker_converts_panics_to_rejections_without_unwinding() {
-        let result = evaluate_quote_safely(|| -> Result<Value, Box<dyn Error>> {
-            panic!("simulated adapter panic");
-        });
+        let result = evaluate_quote_safely(
+            || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                panic!("simulated adapter panic");
+            },
+        );
         assert_eq!(
             result,
             Err("quote evaluator panicked; persistent worker recovered".to_string())
@@ -358,7 +369,10 @@ mod quote_revision_tests {
     #[test]
     fn quote_worker_preserves_regular_evaluation_errors() {
         let result = evaluate_quote_safely(|| {
-            Err(Box::new(std::io::Error::other("snapshot unavailable")) as Box<dyn Error>)
+            Err(
+                Box::new(std::io::Error::other("snapshot unavailable"))
+                    as Box<dyn std::error::Error>,
+            )
         });
         assert_eq!(result, Err("snapshot unavailable".to_string()));
     }
@@ -1996,7 +2010,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             websocket_triggered_route_refreshes.saturating_add(1);
                     }
                 }
-                Err(crossbeam_channel::TrySendError::Full(task)) => {
+                Err(QuoteSubmitError::Full(task)) => {
                     // Restore the failed task and every not-yet-submitted route;
                     // taking a bounded batch must never silently drop its tail.
                     dirty_routes.insert(task.route_index);
@@ -2005,7 +2019,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     break;
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
+                Err(QuoteSubmitError::Disconnected(task)) => {
                     dirty_routes.insert(task.route_index);
                     for pending_route in dirty.iter().skip(position + 1) {
                         dirty_routes.insert(*pending_route);
