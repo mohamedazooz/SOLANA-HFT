@@ -29,11 +29,14 @@ type RouteDependencyCacheKey = (
 
 struct RouteDependencyCacheEntry {
     keys: Vec<Pubkey>,
-    last_used: Instant,
 }
 
-type RouteDependencyCache =
-    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
+struct RouteDependencyCacheState {
+    entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
+    insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
+}
+
+type RouteDependencyCache = std::sync::Mutex<RouteDependencyCacheState>;
 
 static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
     std::sync::OnceLock::new();
@@ -59,11 +62,10 @@ fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey 
 
 fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = cache
+    let mut state = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
-    entry.last_used = Instant::now();
+    let entry = state.entries.get_mut(&route_dependency_cache_key(candidate))?;
     Some(entry.keys.clone())
 }
 
@@ -74,28 +76,27 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
     normalized.sort_unstable();
     normalized.dedup();
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = cache
+    let mut state = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let key = route_dependency_cache_key(candidate);
 
-    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
-        if let Some(oldest_key) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest_key);
-        }
+    if let Some(existing) = state.entries.get_mut(&key) {
+        existing.keys = normalized;
+        return;
     }
 
-    entries.insert(
-        key,
-        RouteDependencyCacheEntry {
-            keys: normalized,
-            last_used: Instant::now(),
-        },
-    );
+    // FIFO eviction is O(1) and avoids scanning the full cache while holding
+    // the global quote-path mutex. Cache hits do not mutate insertion order.
+    while state.entries.len() >= MAX_CACHED_ROUTES {
+        let Some(oldest_key) = state.insertion_order.pop_front() else {
+            break;
+        };
+        state.entries.remove(&oldest_key);
+    }
+
+    state.insertion_order.push_back(key.clone());
+    state.entries.insert(key, RouteDependencyCacheEntry { keys: normalized });
 }
 
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
