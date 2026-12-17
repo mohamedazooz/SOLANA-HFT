@@ -1,67 +1,89 @@
 # SOLANA-HFT — Documentation Index
 
-**Last updated:** 2026-12-08
+**Last updated:** 2026-12-17
 
-Use this file as the single entry point. Older scattered audits at the repo root were removed to avoid confusion.
+This index is the entry point for engineering, protocol, operations and audit documentation. Use current implementation documents first; treat archive material and old reports as historical evidence, not current configuration.
 
-## 1. Start here (operators & agents)
+## 1. Start here
 
-| Doc | Purpose |
-|-----|---------|
-| [`../AGENTS.md`](../AGENTS.md) | Mandatory agent/engineering rules |
-| [`../README.md`](../README.md) | Build, run, safety gates |
-| [`audit/dalil.md`](audit/dalil.md) | Discovery, snapshot, profit, hot path (English) |
-| [`guides/dalil-ar.md`](guides/dalil-ar.md) | Same topics — deep Arabic narrative |
-| [`reports/HANDOFF.md`](reports/HANDOFF.md) | VPS shadow deployment contract |
+| Document | Purpose |
+|---|---|
+| [`../README.md`](../README.md) | Project overview, safety posture, local build and validation |
+| [`../AGENTS.md`](../AGENTS.md) | Mandatory repository and engineering rules |
+| [`00-project-overview-ar.md`](00-project-overview-ar.md) | Arabic project overview |
+| [`01-architecture.md`](01-architecture.md) | Current high-level architecture |
+| [`02-workspace-and-crate-ownership.md`](02-workspace-and-crate-ownership.md) | Workspace and crate boundaries |
+| [`audit/README.md`](audit/README.md) | Current audit bundle |
+| [`audit/dalil.md`](audit/dalil.md) | Discovery, snapshots, profit accounting and hot path |
+| [`guides/dalil-ar.md`](guides/dalil-ar.md) | Arabic companion guide |
+| [`reports/HANDOFF.md`](reports/HANDOFF.md) | VPS handoff, safety posture and next-agent contract |
 
-## 2. Specification set (roadmap & design)
+## 2. Architecture and design
 
-| Doc | Purpose |
-|-----|---------|
-| [`PLAN.md`](PLAN.md) | Master roadmap and phases |
-| [`REQUIREMENTS.md`](REQUIREMENTS.md) | Acceptance criteria |
-| [`architecture/SYSTEM_OVERVIEW.md`](architecture/SYSTEM_OVERVIEW.md) | **Implemented** off-chain bot vs on-chain programs, trust boundaries |
-| [`architecture/ONCHAIN_OFFCHAIN_BOUNDARIES.md`](architecture/ONCHAIN_OFFCHAIN_BOUNDARIES.md) | What stays off-chain; when a custom program would need an ADR |
-| [`architecture/CRATE_AND_MODULE_LAYOUT.md`](architecture/CRATE_AND_MODULE_LAYOUT.md) | Current `arb-*` crates vs rejected `hft-*` rename; layering agents |
-| [`architecture/RECOMMENDED_EVOLUTION.md`](architecture/RECOMMENDED_EVOLUTION.md) | WebSocket now; gRPC/shreds only after a human gate |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | C4 proposal (`hft-*` names). Not the Cargo member list |
-| [`audit/RUNTIME_ARCHITECTURE.md`](audit/RUNTIME_ARCHITECTURE.md) | **Code-mapped** on-chain / off-chain / hot path |
-| [`TASKS.md`](TASKS.md) | Work tracker |
-| [`DECISIONS.md`](DECISIONS.md) | ADR index |
-| [`agents/layering-execution/`](agents/layering-execution/README.md) | **Layering bundle:** plan + roster L1–L4 + ADR 0004 ingest |
-| [`adr/0004-multi-source-write-version-and-feed-merge.md`](adr/0004-multi-source-write-version-and-feed-merge.md) | WS/gRPC merge and feed budgeting |
-| [`API_DOCS.md`](API_DOCS.md) | Config schema, errors, interfaces |
+| Document | Purpose |
+|---|---|
+| [`PLAN.md`](PLAN.md) | Roadmap and phase ordering |
+| [`REQUIREMENTS.md`](REQUIREMENTS.md) | Acceptance criteria and open decisions |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | C4 proposal; compare with implemented architecture docs |
+| [`architecture/SYSTEM_OVERVIEW.md`](architecture/SYSTEM_OVERVIEW.md) | Off-chain bot and on-chain trust boundaries |
+| [`architecture/ONCHAIN_OFFCHAIN_BOUNDARIES.md`](architecture/ONCHAIN_OFFCHAIN_BOUNDARIES.md) | On-chain/off-chain responsibilities |
+| [`architecture/CRATE_AND_MODULE_LAYOUT.md`](architecture/CRATE_AND_MODULE_LAYOUT.md) | Implemented crate and module ownership |
+| [`architecture/RECOMMENDED_EVOLUTION.md`](architecture/RECOMMENDED_EVOLUTION.md) | Feed and architecture evolution constraints |
+| [`DECISIONS.md`](DECISIONS.md) | Decision-record index |
+| [`adr/`](adr/) | Architecture decision records |
+| [`TASKS.md`](TASKS.md) | Engineering task tracker |
+| [`API_DOCS.md`](API_DOCS.md) | Interfaces, configuration and error contracts |
 
-## 3. December 2026 audit (implementation truth)
+## 3. Scanner, route evaluation and reliability
 
-| Doc | Purpose |
-|-----|---------|
-| [`audit/README.md`](audit/README.md) | Audit bundle index |
-| [`audit/DISCOVERY_AUDIT.md`](audit/DISCOVERY_AUDIT.md) | Hidden gates, funnel, blockers |
-| [`audit/HOT_PATH_AUDIT.md`](audit/HOT_PATH_AUDIT.md) | Latency path & metrics |
-| [`audit/KNOWN_LIMITATIONS.md`](audit/KNOWN_LIMITATIONS.md) | Unverified / unsupported |
-| [`audit/TEST_REPORT.md`](audit/TEST_REPORT.md) | Commands & test evidence |
+| Document | Purpose |
+|---|---|
+| [`14-multi-dex-scanner.md`](14-multi-dex-scanner.md) | Multi-DEX inventory, snapshots, WebSocket service and exact quote flow |
+| [`SCANNER_RELIABILITY_TODO.md`](SCANNER_RELIABILITY_TODO.md) | Implemented scanner changes, CI/Devnet evidence gates and outstanding reliability work |
+| [`12-cross-dex-opportunity-evaluation.md`](12-cross-dex-opportunity-evaluation.md) | Candidate funnel, sizing and net-profit admission |
+| [`03-live-data-and-websocket.md`](03-live-data-and-websocket.md) | Feed lifecycle and live data model |
+| [`WEBSOCKET_SNAPSHOT_ARCHITECTURE.md`](WEBSOCKET_SNAPSHOT_ARCHITECTURE.md) | Snapshot consistency and notification semantics |
+| [`07-risk-rejection-policy.md`](07-risk-rejection-policy.md) | Risk rejection codes and fail-closed policy |
+| [`15-execution-best-practices.md`](15-execution-best-practices.md) | Execution best practices and implementation mapping |
+| [`20-phase-e-performance-engineering.md`](20-phase-e-performance-engineering.md) | Performance engineering and measurement gates |
+| [`21-meteora-bin-array-engineering.md`](21-meteora-bin-array-engineering.md) | DLMM BinArray geometry and dependency handling |
 
-## 4. Protocol & math deep dives
+**Metric interpretation:** discovered pools, candidate routes, schedulable routes, hydrated routes, queued quotes, in-flight quotes, exact quote outcomes, fully-costed candidates, simulations, submissions and landed transactions are distinct counters. Subscription ACKs are not account notifications. Do not describe quote-decision latency as transaction landing latency.
 
-| Area | Index |
-|------|--------|
-| Meteora DLMM | [`meteora/00-index.md`](meteora/00-index.md). Verified protocol KB: [`knowledge/protocols/meteora-dlmm/README.md`](knowledge/protocols/meteora-dlmm/README.md) |
-| Kamino kLend | [`kamino/00-index.md`](kamino/00-index.md) |
-| Opportunity funnel | [`12-cross-dex-opportunity-evaluation.md`](12-cross-dex-opportunity-evaluation.md) |
-| Risk policy | [`07-risk-rejection-policy.md`](07-risk-rejection-policy.md) |
-| WebSocket / snapshot | [`03-live-data-and-websocket.md`](03-live-data-and-websocket.md), [`WEBSOCKET_SNAPSHOT_ARCHITECTURE.md`](WEBSOCKET_SNAPSHOT_ARCHITECTURE.md) |
-| Dysnix / RPC Fast research | [`knowledge/dysnix/README.md`](knowledge/dysnix/README.md) — vendor claims only; WebSocket stays the production feed |
+## 4. Mathematics, sizing and protocol accounting
 
-## 5. Operations & milestones
+| Area | Reference |
+|---|---|
+| Arbitrage math | [`04-arbitrage-math-and-sizing.md`](04-arbitrage-math-and-sizing.md) |
+| Flash-loan sizing | [`11-single-bin-flash-loan-sizing.md`](11-single-bin-flash-loan-sizing.md) |
+| Boundary-aware sizing | [`16-boundary-aware-sizing.md`](16-boundary-aware-sizing.md) |
+| AMM curve and fee models | [`17-amm-models-and-fee-accounting.md`](17-amm-models-and-fee-accounting.md) |
+| Flash-loan execution | [`FLASH_LOAN_EXECUTION.md`](FLASH_LOAN_EXECUTION.md) |
+| Realized reconciliation | [`19-finalized-transaction-reconciliation.md`](19-finalized-transaction-reconciliation.md) |
 
-| Doc | Purpose |
-|-----|---------|
-| [`runbooks/institutional-ops.md`](runbooks/institutional-ops.md) | Institutional ops |
-| [`runbooks/canary-mainnet.md`](runbooks/canary-mainnet.md) | Shadow → canary → live gates |
-| [`reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`](reports/DEVNET-EXECUTION-REPORT-2026-12-06.md) | Devnet execution proof |
-| [`adr/0003-institutional-architecture.md`](adr/0003-institutional-architecture.md) | Institutional ADR |
+Protocol references:
+- Meteora DLMM: [`meteora/00-index.md`](meteora/00-index.md) and [`knowledge/protocols/meteora-dlmm/README.md`](knowledge/protocols/meteora-dlmm/README.md)
+- Kamino kLend: [`kamino/00-index.md`](kamino/00-index.md)
+- Raydium: adapter notes and upstream references linked from [`14-multi-dex-scanner.md`](14-multi-dex-scanner.md)
+- Vendor/RPC research: [`knowledge/dysnix/README.md`](knowledge/dysnix/README.md); vendor material is research context, not a substitute for protocol behavior or the production WebSocket feed.
 
-## 6. Archive (historical only)
+## 5. Operations and release gates
 
-Superseded audits and plans: [`archive/README.md`](archive/README.md). Do not implement from archive without verifying against current code.
+| Document | Purpose |
+|---|---|
+| [`10-bot-operations.md`](10-bot-operations.md) | Runtime modes, alerts, kill switch and operational behavior |
+| [`runbooks/institutional-ops.md`](runbooks/institutional-ops.md) | Deployment and monitoring |
+| [`runbooks/canary-mainnet.md`](runbooks/canary-mainnet.md) | Shadow-to-canary release gates |
+| [`reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`](reports/DEVNET-EXECUTION-REPORT-2026-12-06.md) | Historical Devnet execution report |
+| [`adr/0003-institutional-architecture.md`](adr/0003-institutional-architecture.md) | Operational architecture decision |
+| [`../.github/workflows/`](../.github/workflows/) | CI, security, economics, compatibility and controlled smoke workflows |
+
+**Release rule:** unit tests, static checks, a positive quote or a successful RPC connection are not substitutes for complete transaction simulation, dependency/subscription coverage, a fresh Devnet artifact, and explicit human approval for any live canary.
+
+## 6. Audit and historical material
+
+- Current code audits: [`audit/`](audit/)
+- Historical plans and superseded reviews: [`archive/README.md`](archive/README.md)
+- Earlier phase reports: [`reports/`](reports/)
+
+Do not apply an archived recommendation until it has been checked against current code and current protocol SDK/program behavior.
