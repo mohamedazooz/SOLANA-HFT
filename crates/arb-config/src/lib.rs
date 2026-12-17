@@ -19,9 +19,9 @@ pub const UNLIMITED_CAP: u64 = u64::MAX;
 /// max_age_price_seconds remains an additional hard bound.
 pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
 
-/// Conservative minimum Kamino flash-loan fee: 0.0001% as a 60-bit fixed-point
+/// Conservative minimum Kamino flash-loan fee: 0.001% as a 60-bit fixed-point
 /// fraction (2^60 = 1). The on-chain reserve fee remains authoritative when higher.
-pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 1_152_921_504_607;
+pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
 
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
 /// configuration path (env/profile clamping in `env.rs`, hard rejection in
@@ -2585,4 +2585,15 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn default_kamino_flash_fee_floor_is_exactly_point_zero_zero_one_percent() {
+        let sf = u128::from(DEFAULT_MIN_FLASH_LOAN_FEE_SF);
+        let denominator = 1_u128 << 60;
+
+        // 0.001% = 1 / 100_000. The fixed-point floor rounds upward so
+        // the modeled minimum can never be below the configured percentage.
+        assert!(sf * 100_000 >= denominator);
+        assert!((sf - 1) * 100_000 < denominator);
+    }
+
 }
