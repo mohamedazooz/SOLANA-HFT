@@ -78,7 +78,6 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .clamp(1, 4)
 }
 
-#[cfg(test)]
 /// Count positive exact evaluations by whether every modeled cost input is complete.
 fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) {
     let mut fully_costed = 0usize;
@@ -103,6 +102,7 @@ fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) 
     (fully_costed, costs_incomplete)
 }
 
+#[cfg(test)]
 fn order_candidate_batch_results(
     mut results: Vec<(usize, usize, Value, u64)>,
 ) -> Vec<(usize, Value, u64)> {
