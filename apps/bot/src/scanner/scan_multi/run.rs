@@ -1292,9 +1292,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
-        *complete = required_keys
-            .iter()
-            .all(|key| confirmed_keys.contains(key));
+        *complete = required_keys.iter().all(|key| confirmed_keys.contains(key));
     }
     if feeds.len() != expected_ws_shards || feeds.is_empty() {
         eprintln!(
