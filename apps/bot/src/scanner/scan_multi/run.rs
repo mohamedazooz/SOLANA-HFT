@@ -404,6 +404,80 @@ fn try_subscribe_ws_account_key(
     true
 }
 
+/// Subscribe a dependency set in bounded batches instead of blocking the scanner
+/// once per account. The feed owns ACK tracking; callers publish only keys whose
+/// batch was accepted, preserving the route-to-account reverse index.
+fn try_subscribe_ws_account_keys(
+    keys: &[Pubkey],
+    ws_urls: &[String],
+    weighted: bool,
+    rotation: &mut WeightedRotation,
+    shard_size: usize,
+    feeds: &mut Vec<SolanaWebSocketProvider>,
+    feed_shard_sizes: &mut Vec<usize>,
+) -> Vec<Pubkey> {
+    if feeds.is_empty() || shard_size == 0 {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::with_capacity(keys.len());
+    let mut pending = keys
+        .iter()
+        .copied()
+        .filter(|key| seen.insert(*key))
+        .collect::<Vec<_>>();
+    let mut accepted = Vec::with_capacity(pending.len());
+
+    while !pending.is_empty() {
+        if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
+            match connect_ws_shard(ws_urls, weighted, rotation) {
+                Ok(feed) => {
+                    feeds.push(feed);
+                    feed_shard_sizes.push(0);
+                }
+                Err(error) => {
+                    eprintln!("WebSocket dependency shard creation failed: {}", {
+                        let mut safe = error.to_string();
+                        for endpoint in ws_urls {
+                            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
+                        }
+                        safe
+                    });
+                    break;
+                }
+            }
+        }
+
+        let Some(shard_index) = feeds.len().checked_sub(1) else {
+            break;
+        };
+        let current = feed_shard_sizes.get(shard_index).copied().unwrap_or(shard_size);
+        let capacity = shard_size.saturating_sub(current);
+        if capacity == 0 {
+            break;
+        }
+        let take = capacity.min(pending.len());
+        let batch = pending.drain(..take).collect::<Vec<_>>();
+        match feeds[shard_index].subscribe(&batch) {
+            Ok(()) => {
+                feed_shard_sizes[shard_index] =
+                    feed_shard_sizes[shard_index].saturating_add(batch.len());
+                accepted.extend(batch);
+            }
+            Err(error) => {
+                let mut safe = error.to_string();
+                for endpoint in ws_urls {
+                    safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
+                }
+                eprintln!("WebSocket dependency batch subscription failed: {safe}");
+                break;
+            }
+        }
+    }
+
+    accepted
+}
+
 type RescanCandidateIdentity = (
     Pubkey,
     Pubkey,
@@ -1949,41 +2023,41 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if let Some(route_keys) = route_monitor_accounts.get_mut(route_index) {
                 *route_keys = monitored;
             }
-            for key in newly_discovered {
-                if subscribed_keys.contains(&key) {
-                    continue;
-                }
-                if !feed_healthy
-                    || !try_queue_ws_account_key(
-                        key,
-                        &mut ws_account_keys,
-                        &mut subscribed_keys,
-                        effective_ws_subscription_limit,
-                    )
-                {
-                    route_monitor_complete[route_index] = false;
-                    ws_subscription_keys_skipped.insert(key);
-                    continue;
-                }
-                if !try_subscribe_ws_account_key(
-                    key,
+            if !newly_discovered.is_empty() && feed_healthy {
+                let accepted = try_subscribe_ws_account_keys(
+                    &newly_discovered,
                     &ws_urls,
                     weighted_sharding,
                     &mut ws_rotation,
                     ws_shard_size,
                     &mut feeds,
                     &mut feed_shard_sizes,
-                ) {
-                    subscribed_keys.remove(&key);
-                    ws_account_keys.retain(|queued| *queued != key);
-                    route_monitor_complete[route_index] = false;
-                    ws_subscription_keys_skipped.insert(key);
-                    continue;
+                )
+                .into_iter()
+                .collect::<HashSet<_>>();
+
+                for key in newly_discovered {
+                    if accepted.contains(&key)
+                        && try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        )
+                    {
+                        let routes = account_routes.entry(key).or_default();
+                        if !routes.contains(&route_index) {
+                            routes.push(route_index);
+                        }
+                        ws_subscription_keys_skipped.remove(&key);
+                    } else {
+                        route_monitor_complete[route_index] = false;
+                        ws_subscription_keys_skipped.insert(key);
+                    }
                 }
-                let routes = account_routes.entry(key).or_default();
-                if !routes.contains(&route_index) {
-                    routes.push(route_index);
-                }
+            } else if !newly_discovered.is_empty() {
+                route_monitor_complete[route_index] = false;
+                ws_subscription_keys_skipped.extend(newly_discovered);
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
