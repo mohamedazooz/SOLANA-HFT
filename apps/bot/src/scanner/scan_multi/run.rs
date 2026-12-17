@@ -1499,8 +1499,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             fresh_pool_watch_keys.sort_unstable();
             fresh_pool_watch_keys.dedup();
             if feed_healthy {
+                // Enforce the configured account budget before sending subscribe
+                // requests; never create provider-side subscriptions that the
+                // scanner cannot track in its reverse dependency index.
+                let remaining_budget = if effective_ws_subscription_limit == 0 {
+                    fresh_pool_watch_keys.len()
+                } else {
+                    effective_ws_subscription_limit.saturating_sub(ws_account_keys.len())
+                };
+                let admitted = fresh_pool_watch_keys
+                    .iter()
+                    .take(remaining_budget)
+                    .copied()
+                    .collect::<Vec<_>>();
+                let admitted_set = admitted.iter().copied().collect::<HashSet<_>>();
                 let accepted = try_subscribe_ws_account_keys(
-                    &fresh_pool_watch_keys,
+                    &admitted,
                     &ws_urls,
                     weighted_sharding,
                     &mut ws_rotation,
@@ -1511,7 +1525,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .into_iter()
                 .collect::<HashSet<_>>();
                 for key in fresh_pool_watch_keys {
-                    if accepted.contains(&key)
+                    if admitted_set.contains(&key)
+                        && accepted.contains(&key)
                         && try_queue_ws_account_key(
                             key,
                             &mut ws_account_keys,
