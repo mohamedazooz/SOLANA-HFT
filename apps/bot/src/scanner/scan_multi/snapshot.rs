@@ -1,5 +1,50 @@
 use super::*;
 
+type SharedRpcClientCache =
+    std::sync::Mutex<std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>>;
+
+static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
+    std::sync::OnceLock::new();
+
+/// Reuse one HTTP transport per endpoint/timeout so sequential route quotes
+/// retain the underlying HTTP connection pool instead of rebuilding it for
+/// every account batch. The cache is bounded; in-flight callers keep their
+/// Arc even when old entries are evicted.
+pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<RpcClient> {
+    let timeout_ns = match u64::try_from(timeout.as_nanos()) {
+        Ok(value) => value,
+        Err(_) => u64::MAX,
+    };
+    let key = (url.to_owned(), timeout_ns);
+    let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
+
+    {
+        let entries = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(client) = entries.get(&key) {
+            return std::sync::Arc::clone(client);
+        }
+    }
+
+    let client = std::sync::Arc::new(RpcClient::new_with_timeout_and_commitment(
+        url.to_owned(),
+        timeout,
+        CommitmentConfig::confirmed(),
+    ));
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = entries.get(&key) {
+        return std::sync::Arc::clone(existing);
+    }
+    if entries.len() >= 32 {
+        entries.clear();
+    }
+    entries.insert(key, std::sync::Arc::clone(&client));
+    client
+}
+
 pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     let mut keys = requested_keys
         .iter()
@@ -40,11 +85,7 @@ pub(super) fn fetch_snapshot_view(
                         let batch = batch.clone();
                         let url = url.clone();
                         scope.spawn(move || {
-                            let rpc = RpcClient::new_with_timeout_and_commitment(
-                                url,
-                                Duration::from_secs(12),
-                                CommitmentConfig::confirmed(),
-                            );
+                            let rpc = shared_rpc_client(&url, Duration::from_secs(12));
                             rpc.get_multiple_accounts_with_commitment(
                                 &batch,
                                 CommitmentConfig::confirmed(),
@@ -189,6 +230,24 @@ pub(super) fn merge_discovered_keys(
     keys.sort_unstable();
     keys.dedup();
     keys
+}
+
+#[cfg(test)]
+mod rpc_client_cache_tests {
+    use super::shared_rpc_client;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn http_clients_are_reused_per_endpoint_and_timeout_policy() {
+        let endpoint = "http://127.0.0.1:18899";
+        let first = shared_rpc_client(endpoint, Duration::from_secs(12));
+        let second = shared_rpc_client(endpoint, Duration::from_secs(12));
+        let priority_fee = shared_rpc_client(endpoint, Duration::from_secs(4));
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &priority_fee));
+    }
 }
 
 pub(super) fn ensure_pool_unchanged(

@@ -205,7 +205,7 @@ fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
     const UPDATES_PER_ROUTE: usize = 500;
     const WAVES: usize = 20;
 
-    let mut dirty_routes = HashSet::new();
+    let mut dirty_routes = BTreeSet::new();
     let mut dirty_since = HashMap::new();
     let mut newly_dirty = 0usize;
     let mut coalesced = 0usize;
@@ -223,7 +223,8 @@ fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
             coalesced += merged;
         }
 
-        let batch: Vec<usize> = dirty_routes.drain().collect();
+        let batch: Vec<usize> = dirty_routes.iter().copied().collect();
+        dirty_routes.clear();
         reevaluations += batch.len();
         for route in batch {
             assert!(dirty_since.remove(&route).is_some());
@@ -464,7 +465,7 @@ fn routable_pool_selection_prioritizes_multi_pool_pairs_across_all_tokens() {
 #[test]
 fn websocket_bursts_coalesce_repeated_route_marks_without_losing_routes() {
     let now = Instant::now();
-    let mut dirty_routes = HashSet::new();
+    let mut dirty_routes = BTreeSet::new();
     let mut dirty_since = HashMap::new();
     let route_count = 1_000usize;
     let event_count = 100_000usize;
@@ -551,7 +552,7 @@ fn route_monitor_keys_exclude_the_clock_sysvar() {
 
 #[test]
 fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
-    let mut dirty_routes: HashSet<usize> = (0..10).collect();
+    let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
     let mut cursor = 0usize;
     let batch = take_dirty_budget(&mut dirty_routes, 3, &mut cursor);
     assert_eq!(batch.len(), 3);
@@ -561,12 +562,50 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
     evaluated.sort_unstable();
     assert_eq!(evaluated, (0..10).collect::<Vec<usize>>());
 
-    let mut small: HashSet<usize> = [1usize, 2].into_iter().collect();
+    let mut small: BTreeSet<usize> = [1usize, 2].into_iter().collect();
     let mut cursor = 0usize;
     let mut batch = take_dirty_budget(&mut small, 8, &mut cursor);
     batch.sort_unstable();
     assert_eq!(batch, vec![1, 2]);
     assert!(small.is_empty());
+}
+
+#[test]
+fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
+    let mut cursor = 7usize;
+
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![7, 8, 9]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 8, &mut cursor),
+        vec![3, 4, 5, 6]
+    );
+    assert!(dirty_routes.is_empty());
+}
+
+#[test]
+fn dirty_budget_skips_in_flight_routes_and_keeps_them_dirty() {
+    let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
+    let in_flight: HashSet<usize> = [1, 2, 4].into_iter().collect();
+    let mut cursor = 0usize;
+
+    assert_eq!(
+        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
+        vec![0, 3]
+    );
+    assert_eq!(dirty_routes, [1usize, 2, 4, 5].into_iter().collect());
+    assert_eq!(
+        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
+        vec![5]
+    );
+    assert_eq!(dirty_routes, [1usize, 2, 4].into_iter().collect());
 }
 
 #[test]
@@ -889,7 +928,7 @@ fn websocket_account_updates_are_classified_by_owner_and_layout() {
 
 #[test]
 fn dirty_budget_round_robins_without_starving_high_route_indexes() {
-    let mut dirty: HashSet<usize> = (0..10).collect();
+    let mut dirty: BTreeSet<usize> = (0..10).collect();
     let mut cursor = 0usize;
     let mut visited = Vec::new();
 

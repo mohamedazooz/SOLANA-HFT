@@ -43,7 +43,7 @@ use solana_sdk::{
     commitment_config::CommitmentConfig, hash::Hash, sysvar::clock::ID as CLOCK_SYSVAR_ID,
 };
 use spl_discriminator::SplDiscriminate;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -259,9 +259,11 @@ use candidates::{
     prioritize_candidates, route_bottleneck_liquidity_rank, route_kind_for_dexes,
     two_leg_candidate_identity,
 };
+#[cfg(test)]
+use discovery::take_dirty_budget;
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
+    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget_excluding,
     validate_cached_devnet_inventory,
 };
 use env::{
@@ -276,7 +278,9 @@ use simulation::{
     ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
 };
 use smoke::run_devnet_smoke;
-use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};
+use snapshot::{
+    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys, shared_rpc_client,
+};
 
 #[cfg(test)]
 mod tests;

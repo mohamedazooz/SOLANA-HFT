@@ -78,6 +78,7 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .clamp(1, 4)
 }
 
+#[cfg(test)]
 /// Count positive exact evaluations by whether every modeled cost input is complete.
 fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) {
     let mut fully_costed = 0usize;
@@ -115,6 +116,7 @@ fn order_candidate_batch_results(
 /// Quote a bounded wave concurrently, then return results in dirty-queue order.
 /// All scanner/WebSocket state remains owned by the caller and is updated only
 /// after this function returns.
+#[cfg(test)]
 fn evaluate_candidate_batch(
     dirty_route_indices: &[usize],
     candidates: &[Candidate],
@@ -122,6 +124,7 @@ fn evaluate_candidate_batch(
     dex_router: &MultiDexRouter,
     flash_source: &KaminoKlendAdapter,
     worker_count: usize,
+    max_price_impact_limit_bps: u32,
 ) -> Vec<(usize, Value, u64)> {
     let jobs = dirty_route_indices
         .iter()
@@ -153,16 +156,22 @@ fn evaluate_candidate_batch(
                     continue;
                 };
                 let evaluation_started = Instant::now();
-                let evaluation = evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
-                    .unwrap_or_else(|err| {
-                        serde_json::json!({
-                            "status": "quote_rejected",
-                            "loan_mint": candidate.loan_mint,
-                            "pool_a": candidate.pool_a,
-                            "pool_b": candidate.pool_b,
-                            "reason": err.to_string()
-                        })
-                    });
+                let evaluation = evaluate_candidate(
+                    rpc_urls,
+                    candidate,
+                    dex_router,
+                    flash_source,
+                    max_price_impact_limit_bps,
+                )
+                .unwrap_or_else(|err| {
+                    serde_json::json!({
+                        "status": "quote_rejected",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b,
+                        "reason": err.to_string()
+                    })
+                });
                 let evaluation_duration_us = evaluation_started
                     .elapsed()
                     .as_micros()
@@ -178,6 +187,170 @@ fn evaluate_candidate_batch(
         drop(sender);
         order_candidate_batch_results(receiver.into_iter().collect())
     })
+}
+
+#[derive(Clone)]
+struct QuoteTask {
+    route_index: usize,
+    revision: u64,
+    candidate: Candidate,
+}
+
+struct QuoteResult {
+    route_index: usize,
+    revision: u64,
+    evaluation: Value,
+    duration_us: u64,
+}
+
+struct QuoteWorkerPool {
+    jobs: crossbeam_channel::Sender<QuoteTask>,
+    results: crossbeam_channel::Receiver<QuoteResult>,
+    _workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl QuoteWorkerPool {
+    fn try_submit(
+        &self,
+        task: QuoteTask,
+    ) -> Result<(), crossbeam_channel::TrySendError<QuoteTask>> {
+        self.jobs.try_send(task)
+    }
+
+    fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
+        self.results.try_recv()
+    }
+
+    fn queued_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    fn queued_results(&self) -> usize {
+        self.results.len()
+    }
+}
+
+/// Long-lived bounded workers keep HTTP and optimizer work off the WS event
+/// loop. Every job owns its candidate and revision; no mutable scanner state is
+/// shared with the worker thread.
+fn start_quote_workers(
+    worker_count: usize,
+    rpc_urls: Vec<String>,
+    dex_router: Arc<MultiDexRouter>,
+    flash_source: Arc<KaminoKlendAdapter>,
+    max_price_impact_limit_bps: u32,
+) -> Result<QuoteWorkerPool, Box<dyn Error>> {
+    let worker_count = worker_count.clamp(1, 4);
+    let (job_sender, job_receiver) =
+        crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
+    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    let mut workers = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let jobs = job_receiver.clone();
+        let results = result_sender.clone();
+        let rpc_urls = rpc_urls.clone();
+        let dex_router = Arc::clone(&dex_router);
+        let flash_source = Arc::clone(&flash_source);
+        let worker = std::thread::Builder::new()
+            .name(format!("solana-hft-quote-{worker_index}"))
+            .spawn(move || {
+                while let Ok(task) = jobs.recv() {
+                    let started_at = Instant::now();
+                    let evaluation = evaluate_candidate(
+                        &rpc_urls,
+                        &task.candidate,
+                        dex_router.as_ref(),
+                        flash_source.as_ref(),
+                        max_price_impact_limit_bps,
+                    )
+                    .unwrap_or_else(|error| {
+                        serde_json::json!({
+                            "status": "quote_rejected",
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": error.to_string()
+                        })
+                    });
+                    let duration_us =
+                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if results
+                        .send(QuoteResult {
+                            route_index: task.route_index,
+                            revision: task.revision,
+                            evaluation,
+                            duration_us,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        workers.push(worker);
+    }
+    drop(job_receiver);
+    drop(result_sender);
+
+    Ok(QuoteWorkerPool {
+        jobs: job_sender,
+        results: result_receiver,
+        _workers: workers,
+    })
+}
+
+fn bump_route_revisions<I>(routes: I, revisions: &mut [u64])
+where
+    I: IntoIterator<Item = usize>,
+{
+    for route in routes {
+        if let Some(revision) = revisions.get_mut(route) {
+            *revision = revision.saturating_add(1);
+        }
+    }
+}
+
+fn quote_result_is_current(
+    route_revisions: &[u64],
+    route_index: usize,
+    result_revision: u64,
+) -> bool {
+    route_revisions.get(route_index).copied() == Some(result_revision)
+}
+
+#[cfg(test)]
+mod quote_revision_tests {
+    use super::{bump_route_revisions, quote_result_is_current};
+
+    #[test]
+    fn quote_results_are_accepted_only_for_the_current_route_revision() {
+        let revisions = [4u64, 9, 12];
+        assert!(quote_result_is_current(&revisions, 1, 9));
+        assert!(!quote_result_is_current(&revisions, 1, 8));
+        assert!(!quote_result_is_current(&revisions, 3, 0));
+    }
+
+    #[test]
+    fn updates_invalidate_only_the_affected_route_revisions() {
+        let mut revisions = vec![0u64; 4];
+        bump_route_revisions([1usize, 3, 3], &mut revisions);
+        assert_eq!(revisions, vec![0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn route_revisions_saturate_without_wrapping_to_a_valid_old_revision() {
+        let mut revisions = vec![u64::MAX];
+        bump_route_revisions([0usize], &mut revisions);
+        assert_eq!(revisions, vec![u64::MAX]);
+    }
+
+    #[test]
+    fn out_of_range_routes_do_not_panic_or_mutate_other_revisions() {
+        let mut revisions = vec![4u64, 8];
+        bump_route_revisions([usize::MAX, 1], &mut revisions);
+        assert_eq!(revisions, vec![4, 9]);
+    }
 }
 
 fn try_queue_ws_account_key(
@@ -427,6 +600,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Risk configuration is process-static for this scan. Load it once rather
+    // than performing filesystem/config work inside every route quote.
+    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
+        .risk
+        .max_price_impact_bps;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -624,7 +802,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Some(damm) = &damm {
         adapters.push(Arc::new(damm.clone()));
     }
-    let dex_router = MultiDexRouter::new(adapters)?;
+    let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
     // the only total bound. Startup quotes and subsequent refreshes use the
@@ -737,6 +915,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
+    let quote_workers = start_quote_workers(
+        parallel_reeval_workers,
+        rpc_urls.clone(),
+        Arc::clone(&dex_router),
+        Arc::new(flash_source.clone()),
+        max_price_impact_limit_bps,
+    )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
     let initial_candidate_materialization_started_at = Instant::now();
@@ -1052,8 +1237,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
-    let mut dirty_routes: HashSet<usize> = (0..candidates.len()).collect();
+    let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
+    let mut route_revisions = vec![0u64; candidates.len()];
+    let mut in_flight_routes = HashSet::<usize>::new();
+    let mut stale_quote_results = 0usize;
+    let mut quote_jobs_submitted = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
@@ -1295,6 +1484,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &evaluation,
                 );
                 candidates.push(candidate);
+                route_revisions.push(0);
                 exact_evaluations.push(evaluation);
                 schedulable_route_count = candidates.len();
                 let (marked, _) = mark_routes_dirty(
@@ -1325,7 +1515,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut events = Vec::with_capacity(512);
         for (shard_index, feed) in feeds.iter_mut().enumerate() {
             let timeout = if shard_index == 0 {
-                Duration::from_millis(50)
+                // Poll worker completions frequently while quotes are running;
+                // otherwise retain the lower-CPU idle wait.
+                Duration::from_millis(if in_flight_routes.is_empty() { 50 } else { 3 })
             } else {
                 Duration::ZERO
             };
@@ -1408,6 +1600,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(routes) = account_routes.get(&update.pubkey) {
                         ws_dependency_account_notifications += 1;
                         ws_route_trigger_events += routes.len();
+                        bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             routes.iter().copied(),
                             &mut dirty_routes,
@@ -1456,6 +1649,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(routes) = account_routes.get(&update.pubkey) {
                             ws_dependency_account_notifications += 1;
                             ws_route_trigger_events += routes.len();
+                            // Every account mutation invalidates any quote
+                            // already running against an older route revision.
+                            bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                             let (marked, coalesced) = mark_routes_dirty(
                                 routes.iter().copied(),
                                 &mut dirty_routes,
@@ -1489,6 +1685,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
                         let quoteable_route_count = exact_evaluations.len();
+                        bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             0..quoteable_route_count,
                             &mut dirty_routes,
@@ -1514,6 +1711,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         if all_feeds_healthy && !feed_healthy {
             let quoteable_route_count = exact_evaluations.len();
+            bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
             let (marked, coalesced) = mark_routes_dirty(
                 0..quoteable_route_count,
                 &mut dirty_routes,
@@ -1562,6 +1760,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
                     "dirty_routes": dirty_routes.len(),
+                    "quote_worker_in_flight_routes": in_flight_routes.len(),
+                    "quote_worker_queued_jobs": quote_workers.queued_jobs(),
+                    "quote_worker_queued_results": quote_workers.queued_results(),
+                    "stale_quote_results_discarded": stale_quote_results,
                     "deferred_route_queue_depth_accumulator": deferred_route_queue_depth_accumulator,
                     "exact_route_reevaluations": exact_route_reevaluations,
                     "queued_exact_quotes": queued_exact_quotes,
@@ -1581,52 +1783,33 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             );
             last_health_log = Instant::now();
         }
-        if dirty_routes.is_empty() {
-            // Avoid a busy loop while waiting for a new WS update or inventory
-            // rescan. The pause does not affect the latency of queued quotes.
+        if dirty_routes.is_empty() && in_flight_routes.is_empty() {
+            // No queued or running work; avoid a busy loop while waiting for WS.
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        // Every route evaluation and every WebSocket-triggered refresh uses
-        // the same fair queue and the same evaluate_candidate quote pipeline.
-        // HTTP snapshot quoting remains available while WebSocket is degraded;
-        // only dependency subscription expansion is gated by feed health.
-        let dirty = take_dirty_budget(
-            &mut dirty_routes,
-            max_reevals_per_tick,
-            &mut next_dirty_route_cursor,
-        );
-        if dirty.is_empty() {
-            // Avoid spinning when the unified route queue is empty.
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        deferred_route_queue_depth_accumulator =
-            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
-        for &route_index in &dirty {
-            let was_awaiting_exact_quote = exact_evaluations
-                .get(route_index)
-                .and_then(|evaluation| evaluation.get("status"))
-                .and_then(Value::as_str)
-                == Some("awaiting_exact_quote");
-            if was_awaiting_exact_quote {
-                queued_exact_quotes += 1;
+        // Drain completed quotes without waiting. An account update increments
+        // its route revision; results computed against an earlier revision are
+        // discarded and the route remains queued for a fresh quote.
+        let mut evaluated_batch = Vec::new();
+        while let Ok(result) = quote_workers.try_result() {
+            in_flight_routes.remove(&result.route_index);
+            if quote_result_is_current(&route_revisions, result.route_index, result.revision) {
+                evaluated_batch.push((result.route_index, result.evaluation, result.duration_us));
             } else {
-                websocket_triggered_route_refreshes += 1;
+                stale_quote_results = stale_quote_results.saturating_add(1);
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(result.route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                if marked > 0 {
+                    ws_routes_marked_dirty = ws_routes_marked_dirty.saturating_add(marked);
+                }
             }
         }
-
-        // Exact RPC quoting is the only parallel section. Results are sorted
-        // back into queue order before any route-monitor or WS state mutates.
-        let evaluated_batch = evaluate_candidate_batch(
-            &dirty,
-            &candidates,
-            &rpc_urls,
-            &dex_router,
-            &flash_source,
-            parallel_reeval_workers,
-        );
         for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
@@ -1734,6 +1917,62 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
             exact_route_reevaluations += 1;
+        }
+
+        // Submit only work that is not already queued or executing. Submission
+        // is non-blocking; full queues put the route back into the fair dirty set.
+        let dirty = take_dirty_budget_excluding(
+            &mut dirty_routes,
+            &in_flight_routes,
+            max_reevals_per_tick,
+            &mut next_dirty_route_cursor,
+        );
+        deferred_route_queue_depth_accumulator =
+            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
+        for (position, route_index) in dirty.iter().copied().enumerate() {
+            let Some(candidate) = candidates.get(route_index).cloned() else {
+                continue;
+            };
+            let revision = route_revisions.get(route_index).copied().unwrap_or(0);
+            let was_awaiting_exact_quote = exact_evaluations
+                .get(route_index)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote");
+
+            let task = QuoteTask {
+                route_index,
+                revision,
+                candidate,
+            };
+            match quote_workers.try_submit(task) {
+                Ok(()) => {
+                    in_flight_routes.insert(route_index);
+                    quote_jobs_submitted = quote_jobs_submitted.saturating_add(1);
+                    if was_awaiting_exact_quote {
+                        queued_exact_quotes = queued_exact_quotes.saturating_add(1);
+                    } else {
+                        websocket_triggered_route_refreshes =
+                            websocket_triggered_route_refreshes.saturating_add(1);
+                    }
+                }
+                Err(crossbeam_channel::TrySendError::Full(task)) => {
+                    // Restore the failed task and every not-yet-submitted route;
+                    // taking a bounded batch must never silently drop its tail.
+                    dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
+                    break;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(task)) => {
+                    dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
+                    return Err("quote worker pool disconnected unexpectedly".into());
+                }
+            }
         }
     }
 
@@ -2211,13 +2450,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "route_quote_scheduling",
         serde_json::json!({
-            "mode": "single_fair_dirty_route_queue",
+            "mode": "persistent_bounded_workers_nonblocking_ws_event_loop",
             "total_exact_quote_quota": null,
             "candidate_universe_limit": max_route_candidates,
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
             "max_parallel_reeval_workers": 4,
+            "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
+            "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
+            "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
@@ -2360,6 +2602,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_route_trigger_events", ws_route_trigger_events);
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!("quote_jobs_submitted", quote_jobs_submitted);
+    put!("stale_quote_results_discarded", stale_quote_results);
+    put!(
+        "quote_worker_in_flight_routes_at_shutdown",
+        in_flight_routes.len()
+    );
+    put!(
+        "quote_worker_queued_jobs_at_shutdown",
+        quote_workers.queued_jobs()
+    );
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!(
