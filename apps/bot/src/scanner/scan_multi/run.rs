@@ -423,22 +423,43 @@ fn try_subscribe_ws_account_keys(
 /// Drain accountSubscribe ACKs without blocking WS event ingestion. Successful
 /// ACKs invalidate affected route quotes once more so the first quote after
 /// subscription closes the snapshot-to-subscription race.
-fn poll_ws_subscription_acks(
-    feeds: &mut [SolanaWebSocketProvider],
-    pending_subscriptions: &mut Vec<PendingWsSubscription>,
-    feed_shard_pending_sizes: &mut [usize],
-    feed_shard_sizes: &mut [usize],
-    ws_account_keys: &mut Vec<Pubkey>,
-    subscribed_keys: &mut HashSet<Pubkey>,
-    ws_subscription_keys_skipped: &mut HashSet<Pubkey>,
-    pending_ws_subscription_keys: &mut HashSet<Pubkey>,
-    account_routes: &mut HashMap<Pubkey, Vec<usize>>,
-    route_monitor_complete: &mut [bool],
-    route_monitor_accounts: &[HashSet<Pubkey>],
-    route_revisions: &mut [u64],
-    dirty_routes: &mut BTreeSet<usize>,
-    dirty_since: &mut HashMap<usize, Instant>,
-) -> (usize, usize, usize) {
+struct WsSubscriptionAckState<'a> {
+    feeds: &'a mut [SolanaWebSocketProvider],
+    pending_subscriptions: &'a mut Vec<PendingWsSubscription>,
+    feed_shard_pending_sizes: &'a mut [usize],
+    feed_shard_sizes: &'a mut [usize],
+    ws_account_keys: &'a mut Vec<Pubkey>,
+    subscribed_keys: &'a mut HashSet<Pubkey>,
+    ws_subscription_keys_skipped: &'a mut HashSet<Pubkey>,
+    pending_ws_subscription_keys: &'a mut HashSet<Pubkey>,
+    account_routes: &'a mut HashMap<Pubkey, Vec<usize>>,
+    route_monitor_complete: &'a mut [bool],
+    route_monitor_accounts: &'a [HashSet<Pubkey>],
+    route_revisions: &'a mut [u64],
+    dirty_routes: &'a mut BTreeSet<usize>,
+    dirty_since: &'a mut HashMap<usize, Instant>,
+}
+
+impl WsSubscriptionAckState<'_> {
+    fn poll(self) -> (usize, usize, usize) {
+        let Self {
+            feeds,
+            pending_subscriptions,
+            feed_shard_pending_sizes,
+            feed_shard_sizes,
+            ws_account_keys,
+            subscribed_keys,
+            ws_subscription_keys_skipped,
+            pending_ws_subscription_keys,
+            account_routes,
+            route_monitor_complete,
+            route_monitor_accounts,
+            route_revisions,
+            dirty_routes,
+            dirty_since,
+        } = self;
+
+
     let mut successful_keys = 0usize;
     let mut failed_keys = 0usize;
     let mut marked_dirty = 0usize;
@@ -508,6 +529,7 @@ fn poll_ws_subscription_acks(
     }
 
     (successful_keys, failed_keys, marked_dirty)
+    }
 }
 
 type RescanCandidateIdentity = (
@@ -1402,22 +1424,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
 
-        let (ack_successes, ack_failures, ack_marked_dirty) = poll_ws_subscription_acks(
-            &mut feeds,
-            &mut pending_ws_subscriptions,
-            &mut feed_shard_pending_sizes,
-            &mut feed_shard_sizes,
-            &mut ws_account_keys,
-            &mut subscribed_keys,
-            &mut ws_subscription_keys_skipped,
-            &mut pending_ws_subscription_keys,
-            &mut account_routes,
-            &mut route_monitor_complete,
-            &route_monitor_accounts,
-            &mut route_revisions,
-            &mut dirty_routes,
-            &mut dirty_since,
-        );
+        let (ack_successes, ack_failures, ack_marked_dirty) = WsSubscriptionAckState {
+            feeds: &mut feeds,
+            pending_subscriptions: &mut pending_ws_subscriptions,
+            feed_shard_pending_sizes: &mut feed_shard_pending_sizes,
+            feed_shard_sizes: &mut feed_shard_sizes,
+            ws_account_keys: &mut ws_account_keys,
+            subscribed_keys: &mut subscribed_keys,
+            ws_subscription_keys_skipped: &mut ws_subscription_keys_skipped,
+            pending_ws_subscription_keys: &mut pending_ws_subscription_keys,
+            account_routes: &mut account_routes,
+            route_monitor_complete: &mut route_monitor_complete,
+            route_monitor_accounts: &route_monitor_accounts,
+            route_revisions: &mut route_revisions,
+            dirty_routes: &mut dirty_routes,
+            dirty_since: &mut dirty_since,
+        }
+        .poll();
         ws_async_subscription_ack_successes =
             ws_async_subscription_ack_successes.saturating_add(ack_successes);
         ws_async_subscription_ack_failures =
