@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(Default)]
 struct SharedRpcClientCacheState {
     entries: std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>,
     insertion_order: std::collections::VecDeque<(String, u64)>,
