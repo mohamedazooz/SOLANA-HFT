@@ -459,76 +459,75 @@ impl WsSubscriptionAckState<'_> {
             dirty_since,
         } = self;
 
+        let mut successful_keys = 0usize;
+        let mut failed_keys = 0usize;
+        let mut marked_dirty = 0usize;
+        let mut index = 0usize;
 
-    let mut successful_keys = 0usize;
-    let mut failed_keys = 0usize;
-    let mut marked_dirty = 0usize;
-    let mut index = 0usize;
+        while index < pending_subscriptions.len() {
+            let result = match pending_subscriptions[index].request.try_result() {
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Err(error) => Err(format!("subscription ACK channel closed: {error}")),
+            };
 
-    while index < pending_subscriptions.len() {
-        let result = match pending_subscriptions[index].request.try_result() {
-            Ok(Some(result)) => result,
-            Ok(None) => {
-                index += 1;
-                continue;
+            let pending = pending_subscriptions.swap_remove(index);
+            let shard_index = pending.shard_index;
+            let acknowledged = result.is_ok();
+            let keys = match feeds.get_mut(shard_index) {
+                Some(feed) => feed.finish_subscription_request(pending.request, acknowledged),
+                None => Vec::new(),
+            };
+            if let Some(pending_count) = feed_shard_pending_sizes.get_mut(shard_index) {
+                *pending_count = pending_count.saturating_sub(keys.len());
             }
-            Err(error) => Err(format!("subscription ACK channel closed: {error}")),
-        };
 
-        let pending = pending_subscriptions.swap_remove(index);
-        let shard_index = pending.shard_index;
-        let acknowledged = result.is_ok();
-        let keys = match feeds.get_mut(shard_index) {
-            Some(feed) => feed.finish_subscription_request(pending.request, acknowledged),
-            None => Vec::new(),
-        };
-        if let Some(pending_count) = feed_shard_pending_sizes.get_mut(shard_index) {
-            *pending_count = pending_count.saturating_sub(keys.len());
-        }
-
-        if acknowledged {
-            if let Some(shard_count) = feed_shard_sizes.get_mut(shard_index) {
-                *shard_count = shard_count.saturating_add(keys.len());
-            }
-            let mut affected_routes = HashSet::new();
-            for key in &keys {
-                pending_ws_subscription_keys.remove(key);
-                ws_subscription_keys_skipped.remove(key);
-                if let Some(routes) = account_routes.get(key) {
-                    affected_routes.extend(routes.iter().copied());
+            if acknowledged {
+                if let Some(shard_count) = feed_shard_sizes.get_mut(shard_index) {
+                    *shard_count = shard_count.saturating_add(keys.len());
+                }
+                let mut affected_routes = HashSet::new();
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.remove(key);
+                    if let Some(routes) = account_routes.get(key) {
+                        affected_routes.extend(routes.iter().copied());
+                    }
+                }
+                bump_route_revisions(affected_routes.iter().copied(), route_revisions);
+                let (marked, _) =
+                    mark_routes_dirty(affected_routes, dirty_routes, dirty_since, Instant::now());
+                marked_dirty = marked_dirty.saturating_add(marked);
+                successful_keys = successful_keys.saturating_add(keys.len());
+            } else {
+                let failed = keys.iter().copied().collect::<HashSet<_>>();
+                subscribed_keys.retain(|key| !failed.contains(key));
+                ws_account_keys.retain(|key| !failed.contains(key));
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.insert(*key);
+                    account_routes.remove(key);
+                }
+                failed_keys = failed_keys.saturating_add(keys.len());
+                if let Err(reason) = result {
+                    eprintln!("WebSocket account subscription ACK failed: {reason}");
                 }
             }
-            bump_route_revisions(affected_routes.iter().copied(), route_revisions);
-            let (marked, _) =
-                mark_routes_dirty(affected_routes, dirty_routes, dirty_since, Instant::now());
-            marked_dirty = marked_dirty.saturating_add(marked);
-            successful_keys = successful_keys.saturating_add(keys.len());
-        } else {
-            let failed = keys.iter().copied().collect::<HashSet<_>>();
-            subscribed_keys.retain(|key| !failed.contains(key));
-            ws_account_keys.retain(|key| !failed.contains(key));
-            for key in &keys {
-                pending_ws_subscription_keys.remove(key);
-                ws_subscription_keys_skipped.insert(*key);
-                account_routes.remove(key);
-            }
-            failed_keys = failed_keys.saturating_add(keys.len());
-            if let Err(reason) = result {
-                eprintln!("WebSocket account subscription ACK failed: {reason}");
-            }
         }
-    }
 
-    for (complete, required_keys) in route_monitor_complete
-        .iter_mut()
-        .zip(route_monitor_accounts.iter())
-    {
-        *complete = required_keys.iter().all(|key| {
-            subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
-        });
-    }
+        for (complete, required_keys) in route_monitor_complete
+            .iter_mut()
+            .zip(route_monitor_accounts.iter())
+        {
+            *complete = required_keys.iter().all(|key| {
+                subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
+            });
+        }
 
-    (successful_keys, failed_keys, marked_dirty)
+        (successful_keys, failed_keys, marked_dirty)
     }
 }
 
