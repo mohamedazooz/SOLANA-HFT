@@ -42,6 +42,17 @@ type RouteDependencyCache = std::sync::Mutex<RouteDependencyCacheState>;
 static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
     std::sync::OnceLock::new();
 
+fn evict_oldest_route_cache_entry(
+    state: &mut RouteDependencyCacheState,
+) -> bool {
+    while let Some(oldest_key) = state.insertion_order.pop_front() {
+        if state.entries.remove(&oldest_key).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
     (
         candidate.flash_reserve,
@@ -90,10 +101,9 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
     // FIFO eviction is O(1) and avoids scanning the full cache while holding
     // the global quote-path mutex. Cache hits do not mutate insertion order.
     while state.entries.len() >= MAX_CACHED_ROUTES {
-        let Some(oldest_key) = state.insertion_order.pop_front() else {
+        if !evict_oldest_route_cache_entry(&mut state) {
             break;
-        };
-        state.entries.remove(&oldest_key);
+        }
     }
 
     state.insertion_order.push_back(key.clone());
@@ -1600,3 +1610,27 @@ mod evaluation_helper_tests {
         assert!(validate_candidate_route(&valid_three_hop).is_ok());
     }
 }
+
+#[cfg(test)]
+mod route_dependency_cache_eviction_tests {
+    use super::{evict_oldest_route_cache_entry, RouteDependencyCacheState};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn route_cache_evicts_one_oldest_entry_without_scanning_the_map() {
+        let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let mut state = RouteDependencyCacheState::default();
+        state.entries.insert(first, super::RouteDependencyCacheEntry { keys: vec![] });
+        state.entries.insert(second, super::RouteDependencyCacheEntry { keys: vec![] });
+        state.insertion_order.push_back(first);
+        state.insertion_order.push_back(second);
+
+        assert!(evict_oldest_route_cache_entry(&mut state));
+
+        assert!(!state.entries.contains_key(&first));
+        assert!(state.entries.contains_key(&second));
+        assert_eq!(state.insertion_order.front(), Some(&second));
+    }
+}
+
