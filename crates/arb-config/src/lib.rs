@@ -2595,5 +2595,4 @@ mod tests {
         assert!(sf * 100_000 >= denominator);
         assert!((sf - 1) * 100_000 < denominator);
     }
-
 }
