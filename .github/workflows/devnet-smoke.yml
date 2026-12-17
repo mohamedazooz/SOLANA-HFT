@@ -127,6 +127,7 @@ jobs:
           SCAN_WS_SHARD_SIZE: "1000"
           # Keep inventory discovery complete, then quote a bounded 50-route sample.
           SCAN_MAX_ROUTE_CANDIDATES: "50"
+          MAX_PRICE_IMPACT_BPS: "50"
           SCAN_PARALLEL_REEVAL_WORKERS: "4"
           SCAN_MAX_REEVALS_PER_TICK: "4"
           SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
@@ -155,6 +156,7 @@ jobs:
           # Keep all discovered subscriptions, but consolidate them into fewer connections.
           SCAN_WS_SHARD_SIZE: "1000"
           SCAN_MAX_ROUTE_CANDIDATES: "50"
+          MAX_PRICE_IMPACT_BPS: "50"
           SCAN_PARALLEL_REEVAL_WORKERS: "4"
           SCAN_MAX_REEVALS_PER_TICK: "4"
           SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
