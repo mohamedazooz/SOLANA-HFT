@@ -1203,6 +1203,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    let mut feed_shard_keys: Vec<Vec<Pubkey>> = Vec::new();
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
@@ -1247,7 +1248,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
+        feed_shard_keys.push(chunk.to_vec());
     }
+    // Keep account keys grouped by their original shard. Filtering unhealthy
+    // shards in-place would shift offsets and misattribute keys from later,
+    // healthy shards when computing server-confirmed coverage.
+    ws_account_keys = feed_shard_keys.into_iter().flatten().collect();
     let shard_confirmation = feeds
         .iter()
         .zip(feed_shard_sizes.iter())
@@ -1258,30 +1264,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
         &shard_confirmation,
     );
-    // Keep only keys belonging to acknowledged healthy shards. This also lets
-    // a later inventory refresh retry keys left behind by a failed WS shard.
-    ws_account_keys.retain(|key| confirmed_keys.contains(key));
-    subscribed_keys = confirmed_keys;
+    // Keep the local request-accepted set separate from the server-confirmed
+    // keys used for coverage. Preserve the shard-contiguous key order above.
+    subscribed_keys = ws_account_keys.iter().copied().collect();
     for (complete, required_keys) in route_monitor_complete
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
         *complete = required_keys
             .iter()
-            .all(|key| subscribed_keys.contains(key));
+            .all(|key| confirmed_keys.contains(key));
     }
     if feeds.len() != expected_ws_shards || feeds.is_empty() {
         eprintln!(
             "WebSocket coverage degraded: confirmed_shards={}/{}, confirmed_accounts={}; RPC exact quotes remain enabled for {} queued routes",
             feeds.len(),
             expected_ws_shards,
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             candidates.len()
         );
     } else {
         eprintln!(
             "WebSocket service ready: confirmed_accounts={}, connected_shards={}, shard_size={}, cluster={}",
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             feeds.len(),
             ws_shard_size,
             cluster
