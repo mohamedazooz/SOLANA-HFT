@@ -184,7 +184,7 @@ fn start_quote_workers(
     flash_source: Arc<KaminoKlendAdapter>,
     max_price_impact_limit_bps: u32,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
-    let worker_count = worker_count.clamp(1, 4);
+    let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
         crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
     let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
