@@ -11,10 +11,7 @@ static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
 /// every account batch. The cache is bounded; in-flight callers keep their
 /// Arc even when old entries are evicted.
 pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<RpcClient> {
-    let timeout_ns = match u64::try_from(timeout.as_nanos()) {
-        Ok(value) => value,
-        Err(_) => u64::MAX,
-    };
+    let timeout_ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
     let key = (url.to_owned(), timeout_ns);
     let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
 
