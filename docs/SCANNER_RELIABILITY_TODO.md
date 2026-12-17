@@ -19,15 +19,19 @@ also passes.
 - [x] Add focused regression tests for both bounded cache eviction policies.
 - [x] Keep fresh account bytes and same-slot snapshot validation on every quote; only dependency-key closures are cached.
 - [x] Keep execution, signing, and transaction submission outside this scanner change.
-- [x] Batch dynamic route, pool-universe, and retry WebSocket dependency subscriptions by shard instead of issuing one synchronous subscribe/ACK per account.
+- [x] Batch dynamic route, pool-universe, and retry WebSocket dependency subscriptions by shard.
+- [x] Enqueue dynamic account subscriptions without blocking the scanner event loop; poll server ACKs asynchronously.
+- [x] Track pending subscription keys separately from locally accepted and server-acknowledged keys; only ACK-complete shard ranges count as confirmed coverage.
+- [x] Re-queue affected route quotes after an ACK to close the snapshot-to-subscription race.
 - [x] Enforce the configured WebSocket account budget before issuing provider-side subscription batches.
-- [x] Emit dirty-to-completed-quote latency samples and count refreshes exceeding the 200,000 µs target; this is instrumentation, not a passing latency benchmark.
+- [x] Keep dynamic subscription requests on already-open shards; do not create a new WebSocket connection from the latency-sensitive event loop. Requests that exceed pre-opened shard capacity remain deferred and must be covered by the startup budget or a future connection manager.
+- [x] Emit dirty-to-completed-quote latency samples and count refreshes exceeding the 200,000 µs target. This measures scanner quote-decision latency, not transaction submission or landing, and is not a passing latency benchmark.
 
 ## Validation gates
 
 - [ ] `cargo fmt --all -- --check` passes on the final PR head.
 - [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes.
-- [ ] `cargo test --workspace --locked` passes, including the new cache-eviction tests.
+- [ ] `cargo test --workspace --locked` passes, including cache-eviction and nonblocking subscription-ACK tests.
 - [ ] Workspace build passes.
 - [ ] Security and dependency policy workflows pass.
 - [ ] Devnet Scanner Smoke completes on the final PR head.
@@ -48,9 +52,9 @@ The following remain open until a new Devnet artifact proves otherwise:
 - [ ] Re-run bounded Devnet discovery and report inventory counts by DEX and pool state.
 - [ ] Report route funnel counts separately: discovered, schedulable, hydrated, queued, in-flight, quoted, cost-complete, positive, rejected, deferred.
 - [ ] Explain every route not reaching exact quote with a stable reason code and count.
-- [ ] Confirm actual pool, BinArray, TickArray, vault, and reserve subscription coverage; Clock/slot notifications alone do not satisfy this gate.
+- [ ] Confirm actual pool, BinArray, TickArray, vault, and reserve subscription coverage; Clock/slot notifications alone do not satisfy this gate. Include pending/deferred keys and pre-opened-shard capacity.
 - [ ] Confirm that dependency updates increment route revisions and cause fresh quotes.
-- [ ] Measure queue age, queue depth, in-flight jobs, stale completions, quote p50/p95/p99, and update-to-decision latency.
+- [ ] Measure queue age, queue depth, in-flight jobs, stale completions, subscription ACK delay, quote p50/p95/p99, and update-to-decision latency.
 - [ ] Ensure the scanner drains or explicitly reports its remaining backlog before the measurement window ends.
 - [ ] Reconcile the number of Meteora DLMM pools discovered, selected, hydrated, and quoted.
 - [ ] Audit DAMM V2 discovery separately; do not infer support from DLMM counts.
