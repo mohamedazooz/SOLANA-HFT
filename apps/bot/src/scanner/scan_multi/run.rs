@@ -2576,7 +2576,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
-            "max_parallel_reeval_workers": 4,
+            "max_parallel_reeval_workers": 8,
             "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
             "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
             "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
