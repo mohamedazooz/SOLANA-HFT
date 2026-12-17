@@ -1415,3 +1415,43 @@ mod url_redaction_tests {
         assert_eq!(provider_name(url), "ws:stream.example");
     }
 }
+
+
+#[cfg(test)]
+mod pending_subscription_ack_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn account_subscription_ack_can_be_polled_without_waiting() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let key = Pubkey::new_unique();
+        let request = PendingAccountSubscription {
+            keys: vec![key],
+            ack_rx,
+        };
+
+        assert_eq!(request.keys(), &[key]);
+        assert!(matches!(request.try_result(), Ok(None)));
+
+        ack_tx.send(Ok(())).unwrap();
+        assert!(matches!(request.try_result(), Ok(Some(Ok(())))));
+    }
+
+    #[test]
+    fn account_subscription_rejection_is_reported_by_polling() {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let request = PendingAccountSubscription {
+            keys: vec![Pubkey::new_unique()],
+            ack_rx,
+        };
+
+        ack_tx
+            .send(Err("accountSubscribe rejected".to_string()))
+            .unwrap();
+        assert!(matches!(
+            request.try_result(),
+            Ok(Some(Err(reason))) if reason == "accountSubscribe rejected"
+        ));
+    }
+}
