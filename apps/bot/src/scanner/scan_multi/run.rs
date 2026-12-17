@@ -391,7 +391,10 @@ fn try_subscribe_ws_account_keys(
         let Some(shard_index) = feeds.len().checked_sub(1) else {
             break;
         };
-        let current = feed_shard_sizes.get(shard_index).copied().unwrap_or(shard_size);
+        let current = feed_shard_sizes
+            .get(shard_index)
+            .copied()
+            .unwrap_or(shard_size);
         let capacity = shard_size.saturating_sub(current);
         if capacity == 0 {
             break;
@@ -1306,7 +1309,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if Instant::now() >= next_subscription_retry {
             if feed_healthy {
                 for route_index in 0..route_monitor_accounts.len() {
-                    if route_monitor_complete.get(route_index).copied().unwrap_or(false) {
+                    if route_monitor_complete
+                        .get(route_index)
+                        .copied()
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let Some(required_keys) = route_monitor_accounts.get(route_index) else {
@@ -1368,7 +1375,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                     if let Some(complete) = route_monitor_complete.get_mut(route_index) {
-                        *complete = required_keys.iter().all(|key| subscribed_keys.contains(key));
+                        *complete = required_keys
+                            .iter()
+                            .all(|key| subscribed_keys.contains(key));
                     }
                 }
             }
