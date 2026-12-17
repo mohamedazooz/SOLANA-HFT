@@ -42,9 +42,7 @@ type RouteDependencyCache = std::sync::Mutex<RouteDependencyCacheState>;
 static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
     std::sync::OnceLock::new();
 
-fn evict_oldest_route_cache_entry(
-    state: &mut RouteDependencyCacheState,
-) -> bool {
+fn evict_oldest_route_cache_entry(state: &mut RouteDependencyCacheState) -> bool {
     while let Some(oldest_key) = state.insertion_order.pop_front() {
         if state.entries.remove(&oldest_key).is_some() {
             return true;
@@ -77,7 +75,9 @@ fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
     let mut state = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = state.entries.get_mut(&route_dependency_cache_key(candidate))?;
+    let entry = state
+        .entries
+        .get_mut(&route_dependency_cache_key(candidate))?;
     Some(entry.keys.clone())
 }
 
@@ -107,7 +107,9 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
     }
 
     state.insertion_order.push_back(key.clone());
-    state.entries.insert(key, RouteDependencyCacheEntry { keys: normalized });
+    state
+        .entries
+        .insert(key, RouteDependencyCacheEntry { keys: normalized });
 }
 
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
