@@ -11,9 +11,15 @@ type SharedRpcClientCache = std::sync::Mutex<SharedRpcClientCacheState>;
 static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
     std::sync::OnceLock::new();
 
-fn evict_oldest_cache_entry(state: &mut SharedRpcClientCacheState) -> bool {
-    while let Some(oldest_key) = state.insertion_order.pop_front() {
-        if state.entries.remove(&oldest_key).is_some() {
+fn evict_oldest_cache_entry<K, V>(
+    entries: &mut std::collections::HashMap<K, V>,
+    insertion_order: &mut std::collections::VecDeque<K>,
+) -> bool
+where
+    K: Eq + std::hash::Hash,
+{
+    while let Some(oldest_key) = insertion_order.pop_front() {
+        if entries.remove(&oldest_key).is_some() {
             return true;
         }
     }
@@ -53,7 +59,11 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<
         return std::sync::Arc::clone(existing);
     }
     if state.entries.len() >= 32 {
-        let _ = evict_oldest_cache_entry(&mut state);
+        let SharedRpcClientCacheState {
+            entries,
+            insertion_order,
+        } = &mut *state;
+        let _ = evict_oldest_cache_entry(entries, insertion_order);
     }
     state.insertion_order.push_back(key.clone());
     state.entries.insert(key, std::sync::Arc::clone(&client));
@@ -267,21 +277,19 @@ mod rpc_client_cache_tests {
 
 #[cfg(test)]
 mod rpc_client_cache_eviction_tests {
-    use super::{evict_oldest_cache_entry, SharedRpcClientCacheState};
+    use super::evict_oldest_cache_entry;
     use std::collections::{HashMap, VecDeque};
 
     #[test]
     fn cache_capacity_evicts_only_the_oldest_entry() {
-        let mut state = SharedRpcClientCacheState {
-            entries: HashMap::from([(1usize, "old"), (2usize, "new")]),
-            insertion_order: VecDeque::from([1usize, 2]),
-        };
+        let mut entries = HashMap::from([(1usize, "old"), (2usize, "new")]);
+        let mut insertion_order = VecDeque::from([1usize, 2]);
 
-        assert!(evict_oldest_cache_entry(&mut state));
+        assert!(evict_oldest_cache_entry(&mut entries, &mut insertion_order));
 
-        assert!(!state.entries.contains_key(&1));
-        assert_eq!(state.entries.get(&2), Some(&"new"));
-        assert_eq!(state.insertion_order, VecDeque::from([2usize]));
+        assert!(!entries.contains_key(&1));
+        assert_eq!(entries.get(&2), Some(&"new"));
+        assert_eq!(insertion_order, VecDeque::from([2usize]));
     }
 }
 
