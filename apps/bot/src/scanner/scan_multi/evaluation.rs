@@ -1638,4 +1638,4 @@ mod route_dependency_cache_eviction_tests {
         assert!(state.entries.contains_key(&second));
         assert_eq!(state.insertion_order.front(), Some(&second));
     }
-}
+} // route dependency cache eviction tests
