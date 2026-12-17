@@ -318,6 +318,7 @@ impl Drop for SolanaWebSocketProvider {
     }
 }
 
+#[cfg(test)]
 fn fresh_unique_subscription_keys(existing: &BTreeSet<Pubkey>, keys: &[Pubkey]) -> Vec<Pubkey> {
     let mut seen = BTreeSet::new();
     keys.iter()
