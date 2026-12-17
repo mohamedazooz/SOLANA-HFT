@@ -423,6 +423,34 @@ fn try_subscribe_ws_account_keys(
 /// Drain accountSubscribe ACKs without blocking WS event ingestion. Successful
 /// ACKs invalidate affected route quotes once more so the first quote after
 /// subscription closes the snapshot-to-subscription race.
+/// A route is complete only when every required key is locally tracked and
+/// the server has acknowledged it. Pending requests must never inflate coverage.
+fn route_monitor_is_complete(
+    required_keys: &[Pubkey],
+    subscribed_keys: &HashSet<Pubkey>,
+    pending_ws_subscription_keys: &HashSet<Pubkey>,
+) -> bool {
+    required_keys.iter().all(|key| {
+        subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
+    })
+}
+
+/// Return only keys that have not already been accepted locally. A key awaiting
+/// ACK is already in subscribed_keys; it must not block requesting other
+/// missing dependencies for the same route.
+fn missing_route_monitor_keys(
+    required_keys: &[Pubkey],
+    subscribed_keys: &HashSet<Pubkey>,
+) -> Vec<Pubkey> {
+    let mut missing = required_keys
+        .iter()
+        .filter(|key| !subscribed_keys.contains(*key))
+        .copied()
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    missing
+}
+
 struct WsSubscriptionAckState<'a> {
     feeds: &'a mut [SolanaWebSocketProvider],
     pending_subscriptions: &'a mut Vec<PendingWsSubscription>,
@@ -522,9 +550,11 @@ impl WsSubscriptionAckState<'_> {
             .iter_mut()
             .zip(route_monitor_accounts.iter())
         {
-            *complete = required_keys.iter().all(|key| {
-                subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
-            });
+            *complete = route_monitor_is_complete(
+                required_keys,
+                subscribed_keys,
+                pending_ws_subscription_keys,
+            );
         }
 
         (successful_keys, failed_keys, marked_dirty)
@@ -1460,21 +1490,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     let Some(required_keys) = route_monitor_accounts.get(route_index) else {
                         continue;
                     };
-                    let mut missing = required_keys
-                        .iter()
-                        .filter(|key| !subscribed_keys.contains(*key))
-                        .copied()
-                        .collect::<Vec<_>>();
-                    missing.sort_unstable();
-                    if required_keys
-                        .iter()
-                        .any(|key| pending_ws_subscription_keys.contains(key))
-                    {
-                        continue;
-                    }
+                    let missing =
+                        missing_route_monitor_keys(required_keys, &subscribed_keys);
                     if missing.is_empty() {
                         if let Some(complete) = route_monitor_complete.get_mut(route_index) {
-                            *complete = true;
+                            *complete = route_monitor_is_complete(
+                                required_keys,
+                                &subscribed_keys,
+                                &pending_ws_subscription_keys,
+                            );
                         }
                         continue;
                     }
@@ -1522,9 +1546,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         }
                     }
                     if let Some(complete) = route_monitor_complete.get_mut(route_index) {
-                        *complete = required_keys
-                            .iter()
-                            .all(|key| subscribed_keys.contains(key));
+                        *complete = route_monitor_is_complete(
+                            required_keys,
+                            &subscribed_keys,
+                            &pending_ws_subscription_keys,
+                        );
                     }
                 }
             }
@@ -3179,5 +3205,45 @@ mod route_queue_tests {
         assert!(!confirmed.contains(&keys[2]));
         assert!(!confirmed.contains(&keys[3]));
         assert!(confirmed.contains(&keys[4]));
+    }
+}
+
+#[cfg(test)]
+mod route_monitor_subscription_tests {
+    use super::{missing_route_monitor_keys, route_monitor_is_complete, Pubkey};
+    use std::collections::HashSet;
+
+    #[test]
+    fn pending_ack_does_not_block_retry_of_other_missing_route_dependencies() {
+        let pending_key = Pubkey::new_unique();
+        let missing_key = Pubkey::new_unique();
+        let required = [pending_key, missing_key];
+        let subscribed = HashSet::from([pending_key]);
+
+        assert_eq!(
+            missing_route_monitor_keys(&required, &subscribed),
+            vec![missing_key]
+        );
+    }
+
+    #[test]
+    fn pending_or_unrequested_keys_never_mark_a_route_complete() {
+        let acknowledged_key = Pubkey::new_unique();
+        let pending_key = Pubkey::new_unique();
+        let required = [acknowledged_key, pending_key];
+        let subscribed = HashSet::from([acknowledged_key, pending_key]);
+        let pending = HashSet::from([pending_key]);
+
+        assert!(!route_monitor_is_complete(&required, &subscribed, &pending));
+        assert!(route_monitor_is_complete(
+            &required,
+            &subscribed,
+            &HashSet::new()
+        ));
+        assert!(!route_monitor_is_complete(
+            &required,
+            &HashSet::from([acknowledged_key]),
+            &HashSet::new()
+        ));
     }
 }
