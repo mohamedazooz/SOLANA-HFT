@@ -78,6 +78,30 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .clamp(1, 4)
 }
 
+/// Count positive exact evaluations by whether every modeled cost input is complete.
+fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) {
+    let mut fully_costed = 0usize;
+    let mut costs_incomplete = 0usize;
+
+    for item in exact_evaluations {
+        let is_positive = item
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|status| status.starts_with("positive_"));
+        if !is_positive {
+            continue;
+        }
+
+        if item.get("costs_complete").and_then(Value::as_bool) == Some(true) {
+            fully_costed = fully_costed.saturating_add(1);
+        } else {
+            costs_incomplete = costs_incomplete.saturating_add(1);
+        }
+    }
+
+    (fully_costed, costs_incomplete)
+}
+
 fn order_candidate_batch_results(
     mut results: Vec<(usize, usize, Value, u64)>,
 ) -> Vec<(usize, Value, u64)> {
@@ -1726,19 +1750,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .is_some_and(|status| status.starts_with("positive_"))
         })
         .count();
-    let fully_costed_candidate_count = exact_evaluations
-        .iter()
-        .filter(|item| {
-            item.get("status").and_then(Value::as_str)
-                == Some("positive_candidate_requires_simulation")
-        })
-        .count();
-    let positive_estimate_count = exact_evaluations
-        .iter()
-        .filter(|item| {
-            item.get("status").and_then(Value::as_str) == Some("positive_estimate_costs_incomplete")
-        })
-        .count();
+    let (fully_costed_candidate_count, positive_estimate_count) =
+        positive_cost_coverage_counts(&exact_evaluations);
     let unquoted_candidate_route_count = exact_evaluations
         .iter()
         .filter(|item| item.get("status").and_then(Value::as_str) == Some("awaiting_exact_quote"))
@@ -2412,6 +2425,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "positive_selected_route_identity_count": "unique ordered optimizer-selected routes after grouping by flash reserve, loan mint, ordered pools, and directions",
             "positive_selected_route_duplicate_candidate_count": "extra positive candidate evaluations that map to an already-counted optimizer-selected route",
             "positive_route_measurements": "one row per unique optimizer-selected route; candidate provenance is retained in candidate_route_indices and candidate_route_references",
+            "fully_costed_candidate_count": "positive exact candidate evaluations whose modeled cost inputs are complete",
+            "positive_estimate_costs_incomplete_count": "positive exact candidate evaluations whose modeled cost inputs are incomplete or unavailable",
             "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
             "unquoted": "every discovered candidate is scheduled in one fair route queue; routes awaiting a quote are not counted as profitable or unprofitable",
             "no_live_execution": true
@@ -2505,10 +2520,36 @@ mod route_queue_tests {
     use super::{
         configured_parallel_reeval_workers, configured_ws_subscription_limit,
         confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
-        order_candidate_batch_results, try_queue_ws_account_key, ws_feed_set_is_healthy,
+        order_candidate_batch_results, positive_cost_coverage_counts, try_queue_ws_account_key,
+        ws_feed_set_is_healthy,
     };
     use solana_sdk::pubkey::Pubkey;
     use std::collections::HashSet;
+
+    #[test]
+    fn positive_cost_metrics_use_current_status_and_cost_completeness() {
+        let evaluations = vec![
+            serde_json::json!({
+                "status": "positive_candidate_bounded_exact_search_not_global_proof",
+                "costs_complete": true
+            }),
+            serde_json::json!({
+                "status": "positive_candidate_bounded_exact_search_not_global_proof",
+                "costs_complete": false
+            }),
+            serde_json::json!({
+                "status": "positive_legacy_status",
+                "costs_complete": true
+            }),
+            serde_json::json!({
+                "status": "no_positive_size_after_modeled_costs",
+                "costs_complete": true
+            }),
+            serde_json::json!({"status": "awaiting_exact_quote"}),
+        ];
+
+        assert_eq!(positive_cost_coverage_counts(&evaluations), (2, 1));
+    }
 
     #[test]
     fn parallel_reevaluation_workers_are_bounded_and_default_to_two() {
