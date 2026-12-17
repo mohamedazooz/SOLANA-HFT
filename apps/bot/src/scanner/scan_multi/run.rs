@@ -478,12 +478,8 @@ fn poll_ws_subscription_acks(
                 }
             }
             bump_route_revisions(affected_routes.iter().copied(), route_revisions);
-            let (marked, _) = mark_routes_dirty(
-                affected_routes,
-                dirty_routes,
-                dirty_since,
-                Instant::now(),
-            );
+            let (marked, _) =
+                mark_routes_dirty(affected_routes, dirty_routes, dirty_since, Instant::now());
             marked_dirty = marked_dirty.saturating_add(marked);
             successful_keys = successful_keys.saturating_add(keys.len());
         } else {
@@ -2890,9 +2886,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "ws_reevaluation_duration_p95_us",
         latency_percentile_us(&reevaluation_duration_samples_us, 95)
     );
-    put!("ws_async_subscription_ack_successes", ws_async_subscription_ack_successes);
-    put!("ws_async_subscription_ack_failures", ws_async_subscription_ack_failures);
-    put!("ws_pending_subscription_ack_batches_at_shutdown", pending_ws_subscriptions.len());
+    put!(
+        "ws_async_subscription_ack_successes",
+        ws_async_subscription_ack_successes
+    );
+    put!(
+        "ws_async_subscription_ack_failures",
+        ws_async_subscription_ack_failures
+    );
+    put!(
+        "ws_pending_subscription_ack_batches_at_shutdown",
+        pending_ws_subscriptions.len()
+    );
     put!("ws_pending_subscription_keys_at_shutdown", pending_ws_subscription_keys.len());
     put!("ws_subscription_shard_count", feeds.len());
     put!("ws_shard_size", ws_shard_size);
