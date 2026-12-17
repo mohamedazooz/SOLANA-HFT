@@ -426,20 +426,20 @@ fn try_subscribe_ws_account_keys(
 /// A route is complete only when every required key is locally tracked and
 /// the server has acknowledged it. Pending requests must never inflate coverage.
 fn route_monitor_is_complete(
-    required_keys: &[Pubkey],
+    required_keys: &HashSet<Pubkey>,
     subscribed_keys: &HashSet<Pubkey>,
     pending_ws_subscription_keys: &HashSet<Pubkey>,
 ) -> bool {
-    required_keys.iter().all(|key| {
-        subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key)
-    })
+    required_keys
+        .iter()
+        .all(|key| subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key))
 }
 
 /// Return only keys that have not already been accepted locally. A key awaiting
 /// ACK is already in subscribed_keys; it must not block requesting other
 /// missing dependencies for the same route.
 fn missing_route_monitor_keys(
-    required_keys: &[Pubkey],
+    required_keys: &HashSet<Pubkey>,
     subscribed_keys: &HashSet<Pubkey>,
 ) -> Vec<Pubkey> {
     let mut missing = required_keys
@@ -1490,8 +1490,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     let Some(required_keys) = route_monitor_accounts.get(route_index) else {
                         continue;
                     };
-                    let missing =
-                        missing_route_monitor_keys(required_keys, &subscribed_keys);
+                    let missing = missing_route_monitor_keys(required_keys, &subscribed_keys);
                     if missing.is_empty() {
                         if let Some(complete) = route_monitor_complete.get_mut(route_index) {
                             *complete = route_monitor_is_complete(
@@ -3217,7 +3216,7 @@ mod route_monitor_subscription_tests {
     fn pending_ack_does_not_block_retry_of_other_missing_route_dependencies() {
         let pending_key = Pubkey::new_unique();
         let missing_key = Pubkey::new_unique();
-        let required = [pending_key, missing_key];
+        let required = HashSet::from([pending_key, missing_key]);
         let subscribed = HashSet::from([pending_key]);
 
         assert_eq!(
@@ -3230,7 +3229,7 @@ mod route_monitor_subscription_tests {
     fn pending_or_unrequested_keys_never_mark_a_route_complete() {
         let acknowledged_key = Pubkey::new_unique();
         let pending_key = Pubkey::new_unique();
-        let required = [acknowledged_key, pending_key];
+        let required = HashSet::from([acknowledged_key, pending_key]);
         let subscribed = HashSet::from([acknowledged_key, pending_key]);
         let pending = HashSet::from([pending_key]);
 
