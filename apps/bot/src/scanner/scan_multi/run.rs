@@ -344,66 +344,6 @@ fn try_queue_ws_account_key(
     true
 }
 
-/// Best-effort live monitoring for an already-schedulable route dependency.
-/// A WS failure must never abort the RPC-based exact-quote queue.
-fn try_subscribe_ws_account_key(
-    key: Pubkey,
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
-    shard_size: usize,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
-) -> bool {
-    if feeds.is_empty() {
-        return false;
-    }
-
-    let safe_error = |error: String| {
-        let mut safe = error;
-        for endpoint in ws_urls {
-            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-        }
-        safe
-    };
-
-    if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
-        let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
-            Ok(feed) => feed,
-            Err(error) => {
-                eprintln!(
-                    "WebSocket dependency connection skipped (account={key}): {}",
-                    safe_error(error.to_string())
-                );
-                return false;
-            }
-        };
-        if let Err(error) = feed.subscribe(&[key]) {
-            eprintln!(
-                "WebSocket dependency subscription skipped (account={key}): {}",
-                safe_error(error.to_string())
-            );
-            return false;
-        }
-        feeds.push(feed);
-        feed_shard_sizes.push(1);
-        return true;
-    }
-
-    let Some(shard) = feeds.len().checked_sub(1) else {
-        return false;
-    };
-    if let Err(error) = feeds[shard].subscribe(&[key]) {
-        eprintln!(
-            "WebSocket dependency subscription skipped (account={key}): {}",
-            safe_error(error.to_string())
-        );
-        return false;
-    }
-    feed_shard_sizes[shard] += 1;
-    true
-}
-
 /// Subscribe a dependency set in bounded batches instead of blocking the scanner
 /// once per account. The feed owns ACK tracking; callers publish only keys whose
 /// batch was accepted, preserving the route-to-account reverse index.
@@ -1288,6 +1228,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Queue wait and actual quote duration are separate metrics. The old
     // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
+    let mut reevaluation_latency_over_200ms_count = 0usize;
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = ws_feed_set_is_healthy(
         feeds.len(),
@@ -1940,6 +1881,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
                     "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
                     "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "reevaluation_latency_over_200ms_count": reevaluation_latency_over_200ms_count,
+                    "reevaluation_latency_slo_target_us": 200_000,
                     "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
                     "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
                     "head_slot": ws_head_slot
@@ -1988,6 +1931,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     reevaluation_latency_samples_us.drain(..2_048);
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
+                if elapsed_us > 200_000 {
+                    reevaluation_latency_over_200ms_count =
+                        reevaluation_latency_over_200ms_count.saturating_add(1);
+                }
             }
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
