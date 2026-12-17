@@ -1621,8 +1621,14 @@ mod route_dependency_cache_eviction_tests {
         let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
         let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
         let mut state = RouteDependencyCacheState::default();
-        state.entries.insert(first.clone(), super::RouteDependencyCacheEntry { keys: vec![] });
-        state.entries.insert(second.clone(), super::RouteDependencyCacheEntry { keys: vec![] });
+        state.entries.insert(
+            first.clone(),
+            super::RouteDependencyCacheEntry { keys: vec![] },
+        );
+        state.entries.insert(
+            second.clone(),
+            super::RouteDependencyCacheEntry { keys: vec![] },
+        );
         state.insertion_order.push_back(first.clone());
         state.insertion_order.push_back(second.clone());
 
