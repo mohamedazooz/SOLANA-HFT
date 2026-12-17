@@ -36,7 +36,7 @@ second time.
 
 `MIN_FLASH_LOAN_FEE_SF` is a local conservative modelling floor only. The
 adapter models `max(on-chain flash_loan_fee_sf, MIN_FLASH_LOAN_FEE_SF)` for sizing
-and profitability; the default is `1152921504607` (0.0001%, SF60). Setting
+and profitability; the default is `11529215046069` (0.001%, SF60). Setting
 it to zero disables the local floor. It never mutates Reserve state and never
 replaces the fee calculated by KLend on-chain. The runtime, scanner, and CU
 probe must all use the same configured floor.
