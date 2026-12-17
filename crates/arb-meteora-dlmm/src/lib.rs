@@ -228,7 +228,7 @@ fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
     ArbError::Protocol(format!("{context}: {e}"))
 }
 
-/// Adapter for the Meteora DLMM program. [`DexAdapter`] implementation.
+/// Select the next directional BinArray window without exceeding the risk cap.
 fn next_bin_array_take_count(current: u8, max_bin_arrays: usize) -> Option<u8> {
     let max_take = u8::try_from(max_bin_arrays).unwrap_or(u8::MAX);
     if current >= max_take {
@@ -242,6 +242,7 @@ fn next_bin_array_take_count(current: u8, max_bin_arrays: usize) -> Option<u8> {
     )
 }
 
+/// Adapter for the Meteora DLMM program. [`DexAdapter`] implementation.
 #[derive(Debug, Clone)]
 pub struct MeteoraDlmmAdapter {
     program_id: Pubkey,
@@ -517,7 +518,7 @@ impl MeteoraDlmmAdapter {
                 Some(next_take) => current_take = next_take,
                 None => {
                     return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "pool {pool}: no bin array with liquidity after expanding take range                          from {take_count} to {current_take} (cap {})",
+                        "pool {pool}: no bin array with liquidity after expanding take range from {take_count} to {current_take} (cap {})",
                         self.max_bin_arrays
                     ))));
                 }
