@@ -92,11 +92,33 @@ enum FeedCommand {
     Shutdown,
 }
 
+/// A server-acknowledged account subscription request that can be polled
+/// without blocking the caller's WebSocket event loop.
+pub struct PendingAccountSubscription {
+    keys: Vec<Pubkey>,
+    ack_rx: mpsc::Receiver<Result<(), String>>,
+}
+
+impl PendingAccountSubscription {
+    pub fn keys(&self) -> &[Pubkey] {
+        &self.keys
+    }
+
+    pub fn try_result(&self) -> Result<Option<Result<(), String>>, mpsc::TryRecvError> {
+        match self.ack_rx.try_recv() {
+            Ok(result) => Ok(Some(result)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// A single WebSocket PubSub connection with ordered endpoint failover.
 pub struct SolanaWebSocketProvider {
     command_tx: tokio_mpsc::Sender<FeedCommand>,
     events: Receiver<ArbResult<FeedEvent>>,
     subscribed: BTreeSet<Pubkey>,
+    pending_subscribed: BTreeSet<Pubkey>,
     log_programs: BTreeSet<Pubkey>,
     active_endpoint: Arc<Mutex<String>>,
     healthy: Arc<std::sync::atomic::AtomicBool>,
@@ -164,6 +186,7 @@ impl SolanaWebSocketProvider {
                 command_tx,
                 events: event_rx,
                 subscribed: BTreeSet::new(),
+                pending_subscribed: BTreeSet::new(),
                 log_programs: BTreeSet::new(),
                 active_endpoint,
                 healthy,
@@ -180,6 +203,54 @@ impl SolanaWebSocketProvider {
                 Err(transport_error("WebSocket worker exited before connecting"))
             }
         }
+    }
+
+    /// Queue account subscriptions and return immediately. The acknowledgement
+    /// is completed by the feed worker after every requested accountSubscribe
+    /// request in the batch has been acknowledged or rejected.
+    pub fn request_subscribe(
+        &mut self,
+        keys: &[Pubkey],
+    ) -> ArbResult<Option<PendingAccountSubscription>> {
+        let mut seen = BTreeSet::new();
+        let fresh = keys
+            .iter()
+            .copied()
+            .filter(|key| {
+                !self.subscribed.contains(key)
+                    && !self.pending_subscribed.contains(key)
+                    && seen.insert(*key)
+            })
+            .collect::<Vec<_>>();
+        if fresh.is_empty() {
+            return Ok(None);
+        }
+
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        self.command_tx
+            .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
+            .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
+        self.pending_subscribed.extend(fresh.iter().copied());
+        Ok(Some(PendingAccountSubscription {
+            keys: fresh,
+            ack_rx,
+        }))
+    }
+
+    /// Finalize the local subscription index after polling the request ACK.
+    /// A failed batch is removed from the pending set so it can be retried.
+    pub fn finish_subscription_request(
+        &mut self,
+        request: PendingAccountSubscription,
+        acknowledged: bool,
+    ) -> Vec<Pubkey> {
+        for key in &request.keys {
+            self.pending_subscribed.remove(key);
+        }
+        if acknowledged {
+            self.subscribed.extend(request.keys.iter().copied());
+        }
+        request.keys
     }
 
     /// Returns false as soon as the worker detects a socket or subscription gap.
@@ -257,26 +328,27 @@ fn fresh_unique_subscription_keys(existing: &BTreeSet<Pubkey>, keys: &[Pubkey]) 
 
 impl DataFeedProvider for SolanaWebSocketProvider {
     fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()> {
-        let fresh = fresh_unique_subscription_keys(&self.subscribed, keys);
-        if fresh.is_empty() {
+        let Some(request) = self.request_subscribe(keys)? else {
             return Ok(());
-        }
+        };
 
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.command_tx
-            .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
-            .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
-
-        match ack_rx.recv_timeout(Duration::from_secs(180)) {
+        match request.ack_rx.recv_timeout(Duration::from_secs(180)) {
             Ok(Ok(())) => {
-                self.subscribed.extend(fresh);
+                self.finish_subscription_request(request, true);
                 Ok(())
             }
-            Ok(Err(reason)) => Err(transport_error(reason)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
-                "timed out waiting for accountSubscribe acknowledgements (180 seconds)",
-            )),
+            Ok(Err(reason)) => {
+                self.finish_subscription_request(request, false);
+                Err(transport_error(reason))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.finish_subscription_request(request, false);
+                Err(transport_error(
+                    "timed out waiting for accountSubscribe acknowledgements (180 seconds)",
+                ))
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.finish_subscription_request(request, false);
                 Err(transport_error("WebSocket subscription worker stopped"))
             }
         }
