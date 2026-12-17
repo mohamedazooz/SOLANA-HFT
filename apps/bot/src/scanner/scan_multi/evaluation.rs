@@ -31,6 +31,7 @@ struct RouteDependencyCacheEntry {
     keys: Vec<Pubkey>,
 }
 
+#[derive(Default)]
 struct RouteDependencyCacheState {
     entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
     insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
