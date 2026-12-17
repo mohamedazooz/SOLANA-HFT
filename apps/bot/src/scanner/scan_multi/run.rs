@@ -1470,7 +1470,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &feed_shard_sizes,
                         &mut feed_shard_pending_sizes,
                         &mut pending_ws_subscriptions,
-                    &mut pending_ws_subscription_keys,
+                        &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -1668,7 +1668,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &feed_shard_sizes,
                         &mut feed_shard_pending_sizes,
                         &mut pending_ws_subscriptions,
-                    &mut pending_ws_subscription_keys,
+                        &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -2898,7 +2898,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "ws_pending_subscription_ack_batches_at_shutdown",
         pending_ws_subscriptions.len()
     );
-    put!("ws_pending_subscription_keys_at_shutdown", pending_ws_subscription_keys.len());
+    put!(
+        "ws_pending_subscription_keys_at_shutdown",
+        pending_ws_subscription_keys.len()
+    );
     put!("ws_subscription_shard_count", feeds.len());
     put!("ws_shard_size", ws_shard_size);
     put!("ws_head_slot", ws_head_slot);
