@@ -1,137 +1,133 @@
-# SOLANA-HFT — Solana Atomic Arbitrage Engine
+# SOLANA-HFT
 
-Rust workspace implementing atomic two-pool Solana arbitrage, including Meteora
-DLMM <-> Raydium CPMM/CLMM routes funded by a Kamino KLend flash loan. The
-repository includes protocol adapters, integer quote/math paths, bounded
-sizing, transaction composition, ingestion/state, and bot operations.
+**A Rust-based Solana atomic-arbitrage research and execution system.**
 
-**Scope:** Borrow token A -> DEX pool 1 swaps A->B -> DEX pool 2 swaps B->A -> repay A, all in one Solana Transaction v1 (up to 4,096 bytes), subject to the exact current protocol instruction rules.
+SOLANA-HFT evaluates cross-DEX swap routes, sizes flash-loan candidates, models protocol and network costs, and composes atomic Solana transactions. It is an engineering project with strict safety gates; it is **not** certified production trading software and does not guarantee profitable execution.
 
-This repository is not certified production-ready trading software and makes
-no profitability guarantee. `Config::default` is fail-closed:
-`AppMode::Shadow`, `enable_live_submit=false`, and
-`SignerBackend::Disabled`. Selecting `MainnetBeta` only selects the cluster;
-it does not authorize transaction submission. Live submission requires all
-explicit authorization gates described below.
+> **Default safety posture:** Shadow mode, live submission disabled, and signer disabled. Selecting Mainnet Beta only selects the RPC cluster; it does not authorize signing or submission.
 
-## Documentation (start here)
+## Capabilities
 
-**Index:** [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) — single map for specs, audit (2026-12), protocols, and ops.
+- **Pool and reserve adapters:** Meteora DLMM and DAMM v2, Raydium CPMM and CLMM, and Kamino kLend flash-loan reserves.
+- **Off-chain scanner:** WebSocket account notifications trigger bounded route refresh work. HTTP RPC is used for on-demand account hydration and coherent same-slot quote snapshots; notifications are triggers, not quote data.
+- **Quote and sizing engine:** Integer-unit quote math, depth-aware candidate sizing, explicit bin/tick boundaries, and multi-hop route evaluation.
+- **Cost and risk accounting:** DEX fees, supported Token-2022 transfer effects, Kamino origination fees, base/priority network fees, and Jito tips are modeled before admission.
+- **Transaction composition:** Atomic flash-borrow, swap, and repayment instruction construction, with Transaction V1 and account/compute/size constraints.
+- **Operations and diagnostics:** Funnel/rejection telemetry, WebSocket subscription acknowledgement tracking, simulation tooling, and realized-settlement accounting.
 
-The canonical specification set lives in `docs/`:
-1. `docs/PLAN.md` — master roadmap, phase ordering + gates, target crate layout
-2. `docs/REQUIREMENTS.md` — business analysis, roles, user stories, acceptance criteria (Given/When/Then), open decisions
-3. `docs/ARCHITECTURE.md` — C4 model (Context / Containers / Components) in Mermaid
-4. `docs/TASKS.md` — granular task tracker (mapped to audit IDs)
-5. `docs/DECISIONS.md` — ADRs with research justification
-6. `docs/API_DOCS.md` — interfaces, standardized result contract, config schema, error codes
-7. `CHANGELOG.md` — chronological change log
+Protocol support is adapter- and instruction-specific. Pool discovery or a positive optimizer quote does not prove a route is executable.
 
-Current code audit (discovery / hot path / profit): [`docs/audit/`](docs/audit/README.md). Historical plans: [`docs/archive/`](docs/archive/README.md).
+## Architecture
 
-## Read in this order
-1. `AGENTS.md`
-2. `docs/00-project-overview-ar.md`
-3. `docs/01-architecture.md`
-4. `docs/02-workspace-and-crate-ownership.md`
-5. `docs/meteora/00-index.md` and the verified protocol KB `docs/knowledge/protocols/meteora-dlmm/README.md`
-6. `docs/kamino/00-index.md`
-7. `docs/11-single-bin-flash-loan-sizing.md` (single-bin flash-loan sizing model: `Δ*`)
-8. `docs/12-cross-dex-opportunity-evaluation.md` (4-stage opportunity funnel: marginal filter, absolute-profit sizing, net-profit hurdle with dynamic Jito tip, EV ranking)
-9. `docs/agents/multi-agent-plan.md`
-10. `docs/14-dlmm-raydium-cpmm-route.md` (cross-DEX DLMM <-> Raydium CPMM route)
-11. `docs/15-execution-best-practices.md` (execution best practices from Jito/Solana sources, mapped to code status)
-12. `docs/16-boundary-aware-sizing.md` (BAMOS boundary-aware candidate generation and validation)
-13. `docs/17-amm-models-and-fee-accounting.md` (separate DLMM/CPMM/CLMM/DAMM v2 curve and fee semantics)
-14. `docs/20-phase-e-performance-engineering.md` (measured hot-path optimization and Phase E gates)
-15. `docs/21-meteora-bin-array-engineering.md` (BinArray geometry, active-bin direction, bitmap and hash-index policy)
-16. `docs/reports/HANDOFF.md` (current VPS setup, safety posture and next-agent contract)
-17. `docs/roadmap/phase-plan.md`
-18. `docs/adr/0002-landing-aware-ranking-and-feed-batching.md` (landing-aware sizing + bounded WebSocket batches)
-19. `docs/agents/layering-execution/` (plan + agents L1–L4) + `docs/adr/0004-multi-source-write-version-and-feed-merge.md` (gRPC/WS layering)
+| Area | Responsibility |
+|---|---|
+| `apps/bot` | Runtime orchestration, scanner, configuration bootstrap, operations and alerts |
+| `crates/arb-ingestion` | WebSocket feed lifecycle, subscriptions and account notifications |
+| `crates/arb-provider` | RPC transports, endpoint selection and provider failover |
+| `crates/arb-protocol-interface` | Common protocol contracts and quote interfaces |
+| `crates/arb-meteora-dlmm`, `arb-damm-v2`, `arb-raydium` | Venue-specific state decoding and quote behavior |
+| `crates/arb-kamino-klend` | Flash-loan reserve validation, terms and fee modeling |
+| `crates/arb-strategy`, `arb-math` | Route search, analytical curves, sizing, risk and integer math |
+| `crates/arb-tx`, `arb-executor` | Atomic instruction composition, transaction constraints and execution policy |
+| `docs/` | Architecture, protocol research, decisions, audits and runbooks |
 
-## Latest implementation work
+Protocol crates are kept independent of network I/O. Scanner scheduling, RPC hydration, quote evaluation, transaction construction, and signing/submission are separate boundaries.
 
-See [`docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`](docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md) for the institutional transformation summary, updated environment contract (`.env.example`), Devnet setup fixes, and verified Devnet flash-loan execution proof (`+2,958,935 lamports` net realized profit). See [`docs/runbooks/institutional-ops.md`](docs/runbooks/institutional-ops.md) and [`docs/adr/0003-institutional-architecture.md`](docs/adr/0003-institutional-architecture.md) for operational runbooks and architectural decisions. For earlier milestone history, see `docs/reports/PHASE-ABC-IMPLEMENTATION-REPORT.md`, `docs/reports/PHASE-E-IMPLEMENTATION-REPORT.md`, `docs/reports/PHASE-F-IMPLEMENTATION-REPORT.md`, and `docs/reports/HANDOFF.md`.
+## Candidate evaluation flow
 
-## Running the bot
+1. Discover pools and active lending reserves for the selected cluster.
+2. Validate account ownership, layouts, mints, token programs, vault relationships and protocol state.
+3. Hydrate quote dependencies and require coherent snapshots. Multi-batch snapshots are rejected when context slots disagree.
+4. Quote each hop using the pool model and current fee/token semantics.
+5. Search borrow sizes around liquidity and price-curve boundaries; do not assume a smooth or unimodal profit curve.
+6. Subtract the flash-loan fee and all modeled external costs in the borrowed asset's units. Unknown or unvalued costs fail closed.
+7. Apply price-impact, liquidity, freshness, account, compute-unit, transaction-size and repayment constraints.
+8. Simulate the complete composed transaction before any separately authorized execution stage.
+
+A positive analytical quote is only a candidate. It is not proof of successful simulation, transaction landing, or realized net profit.
+
+## Safety and live-execution policy
+
+The default configuration is fail-closed:
+
+- `AppMode::Shadow`
+- `enable_live_submit = false`
+- `SignerBackend::Disabled`
+
+Live mainnet submission requires every explicit authorization gate: production/canary mode, `ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and `I_UNDERSTAND_LIVE_TRADING=1`. Configuration validation rejects incomplete combinations. Legacy live aliases do not grant execution authority.
+
+Never commit RPC credentials, wallet keypairs, private environment files, or generated secret material. Use `.env.example` as a template and keep your local `.env` outside version control. Do not enable live submission to validate scanner or quote changes.
+
+## Prerequisites
+
+- Rust toolchain pinned by `rust-toolchain.toml`
+- Cargo and Git
+- A Solana RPC/WebSocket provider for runtime or Devnet checks
+
+Some integration and Devnet checks require provider access and may be rate-limited. Run unit tests and offline checks first.
+
+## Local development
+
+```bash
+git clone https://github.com/mohamedazooz/SOLANA-HFT.git
+cd SOLANA-HFT
+cp .env.example .env
+```
+
+Edit the local `.env` with your own development endpoints. Do not commit it.
+
+Run baseline checks:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+```
+
+Build the bot:
 
 ```bash
 cargo build --release -p bot
+```
+
+Run a one-cycle Shadow/read-only workflow with a local configuration file:
+
+```bash
 RUST_LOG=info ./target/release/bot --config config.json --once
 ```
 
-The binary is a thin transport layer over the library crates: read-only and
-shadow modes never hold signing material and never submit. Full operational
-detail (modes, error classification, kill-switch behavior, known scope
-limits): `docs/10-bot-operations.md`.
+On Windows, use `target\release\bot.exe` and PowerShell environment syntax. Verify the selected configuration and cluster before starting the runtime.
 
-## Production operations layer
+## CI and validation
 
-The library + bot now include the operational loop required by the production
-gates, without moving I/O into protocol crates:
+Pull requests should pass the applicable GitHub Actions checks, including Rust formatting/build/test/Clippy, security and dependency policy, architecture boundaries, arbitrage-economics invariants, transaction compatibility, and DLMM quote tests. Devnet scanner smoke tests are separate evidence gates and must be evaluated on the exact tested commit.
 
-- **Dynamic priority fee** from `getRecentPrioritizationFees` (percentile,
-  micro-lamports/CU → v1 total lamports, hard-capped).
-- **Measured landing probability** as a fee-bucketed EWMA from
-  `getSignatureStatuses` / `getBundleStatuses`; the configurable
-  `landing_prior_bps` (default 2,500 bps) is used until enough finalized
-  observations exist. EV influences sizing order only; the risk gate remains
-  the admission authority.
-- **Daily-loss and rolling trade-rate limits** (`RiskLedger`) composed with
-  the stateless risk gate. Both must be positive for live mainnet-beta.
-- **Finalized-RPC reconciliation** every N cycles; a divergence invalidates
-  the local view and rebuilds it before quoting resumes.
-- **Prometheus metrics** at an optional `host:port`
-  (`METRICS_BIND`), covering cycles, opportunities, simulations,
-  submissions/bundles, landings/failures, risk rejections, state uncertainty,
-  reconciliation mismatches, priority fee and net profit.
+The [scanner reliability checklist](docs/SCANNER_RELIABILITY_TODO.md) distinguishes implemented code from behavior proven by a fresh Devnet artifact. Route discovery, subscription acknowledgements, account notifications, exact quotes, simulations and landed transactions are separate stages and must not be conflated.
 
-See `docs/adr/0001-production-ops-layer.md` for the interfaces and exact
-defaults. These features do **not** replace the production gates: shadow soak,
-provider fault-injection, independent review and human approval are still
-required. **The code default is fail-closed:** `AppMode::Shadow` with
-`enable_live_submit=false` and `SignerBackend::Disabled` (`Config::default`
-in `crates/arb-config`). Live mainnet submission is impossible without ALL
-of: `APP_MODE=production` (or canary), `ENABLE_LIVE_SUBMIT=true`, an enabled
-signer backend, and the explicit `I_UNDERSTAND_LIVE_TRADING=1`
-acknowledgment — any one missing is a hard config-validation error.
-Legacy live aliases (`DRY_RUN=false`, `LIVE`, `EXECUTE_LIVE`,
-`SOLANA_LIVE_EXECUTION`, `ARB_LIVE`, `ARB_MODE=live`) are inert: they never
-escalate the mode or grant submission authority. `APP_MODE=shadow` or
-`APP_MODE=read-only` stays simulation-only. `ENABLE_LIVE_SUBMIT=false`
-also keeps submission off. `CONFIG_PROFILE=shadow` changes the mode to
-Shadow and sets `enable_live_submit=false`.
+## Documentation
 
-## Ubuntu 24.04 VPS handoff
+Start with [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md), the documentation index.
 
-The supported shadow deployment starter lives in `deploy/vps/`. Run
-`sudo deploy/vps/bootstrap-ubuntu-24.04.sh`, edit `/etc/solana-hft/config.json`
-and `/etc/solana-hft/bot.env`, then run `deploy/vps/build-release.sh` as the
-non-root build user. Only after fmt/check/clippy/test/build all pass, install
-with `sudo deploy/vps/install-binary.sh`. The systemd unit runs with a dedicated
-user and durable state under `/var/lib/solana-hft`. See `docs/reports/HANDOFF.md`.
+Recommended reading order:
 
-The VPS template is shadow-only: `APP_MODE=shadow`, `SIGNER_BACKEND=disabled`,
-`ENABLE_LIVE_SUBMIT=false`. Do not place RPC credentials or keypairs in Git.
+1. [`AGENTS.md`](AGENTS.md) — repository engineering constraints.
+2. [`docs/00-project-overview-ar.md`](docs/00-project-overview-ar.md) and [`docs/01-architecture.md`](docs/01-architecture.md) — overview and architecture.
+3. [`docs/02-workspace-and-crate-ownership.md`](docs/02-workspace-and-crate-ownership.md) — crate ownership and boundaries.
+4. [`docs/14-multi-dex-scanner.md`](docs/14-multi-dex-scanner.md) and [`docs/SCANNER_RELIABILITY_TODO.md`](docs/SCANNER_RELIABILITY_TODO.md) — scanner operation and outstanding reliability gates.
+5. [`docs/04-arbitrage-math-and-sizing.md`](docs/04-arbitrage-math-and-sizing.md), [`docs/16-boundary-aware-sizing.md`](docs/16-boundary-aware-sizing.md), and [`docs/17-amm-models-and-fee-accounting.md`](docs/17-amm-models-and-fee-accounting.md) — quote math, sizing and fee accounting.
+6. [`docs/FLASH_LOAN_EXECUTION.md`](docs/FLASH_LOAN_EXECUTION.md) — Kamino terms and atomic repayment invariants.
+7. [`docs/10-bot-operations.md`](docs/10-bot-operations.md), [`docs/runbooks/institutional-ops.md`](docs/runbooks/institutional-ops.md), and [`docs/runbooks/canary-mainnet.md`](docs/runbooks/canary-mainnet.md) — operating modes and release gates.
 
-## Non-negotiable principles
-- Raw integer token units only in financial paths; no floating point.
-- DLMM quotes must traverse bins and apply current fee/token semantics.
-- One ingestion/state layer; protocol adapters do not open RPC or WebSocket connections.
-- No stale-state fallback, guessed account metas, hard-coded dynamic fees, or silent Token-2022 assumptions.
-- Every quote carries slot/provenance, traversed bins, required accounts and fee breakdown.
-- Simulate the final compiled transaction; a quote simulation is not a guarantee of landing.
-- Live submit is off by default: `AppMode::Shadow` with `enable_live_submit=false` and a disabled signer. Submission requires Production/canary mode, `ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and `I_UNDERSTAND_LIVE_TRADING=1`. Shadow and read-only modes do not submit.
+## Important limitations
 
-## Important protocol caveat
-Meteora's public developer documentation describes the DLMM account model and SDK integrations, but the on-chain program source is not publicly open-sourced in the developer guide. Pin and verify the deployed program ID, IDL and SDK commit. Do not assume off-chain Rust helpers are suitable for on-chain CPI.
+- Pool discovery does not prove that every route dependency is hydrated or subscribed.
+- A WebSocket subscription acknowledgement does not prove an account notification was received.
+- A quote snapshot does not guarantee state validity when a transaction lands.
+- Simulation does not guarantee inclusion, confirmation, or positive realized PnL.
+- Token-2022 extensions, dynamic protocol fees and unsupported account layouts must fail closed unless modeled exactly.
+- Historical Devnet/Mainnet measurements are not current performance guarantees.
 
+## License and protocol references
 
-## Submission journal and realized accounting status
-
-The bot now persists signed Transaction V1 signatures before network dispatch, correlates Jito bundles to the locally extracted signature, waits for finalized signature status, fetches `getTransaction` with V1 support, reconciles exact loan-ATA token deltas plus actual fees/tips and wallet SOL balance movements, and writes an idempotent signature-keyed realized-PnL ledger. See [`docs/19-finalized-transaction-reconciliation.md`](docs/19-finalized-transaction-reconciliation.md) for the accounting invariants and remaining safety gates. The configured loan-mint valuation still needs a freshness-bounded oracle for non-WSOL assets. With the default disabled signer, a live policy fails closed: dispatch reports that no submitter is configured.
-
-## Discovery and Flash Sizing guide
-
-See [`docs/audit/dalil.md`](docs/audit/dalil.md) (English) and [`docs/guides/dalil-ar.md`](docs/guides/dalil-ar.md) (Arabic) for discovery, snapshots, flash sizing, and funnel stages.
+Check the repository license and dependency-policy files before redistributing or modifying integrations. Verify deployed program IDs, IDLs, SDK revisions and instruction account requirements against authoritative protocol sources whenever an adapter changes.
