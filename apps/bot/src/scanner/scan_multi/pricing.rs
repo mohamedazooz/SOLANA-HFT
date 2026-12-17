@@ -91,11 +91,7 @@ fn cached_priority_fee_samples(
 
     let mut errors = Vec::new();
     for url in rpc_urls {
-        let rpc = RpcClient::new_with_timeout_and_commitment(
-            url.clone(),
-            Duration::from_secs(4),
-            CommitmentConfig::confirmed(),
-        );
+        let rpc = shared_rpc_client(url, Duration::from_secs(4));
         match rpc.get_recent_prioritization_fees(&accounts) {
             Ok(entries) => {
                 let samples = entries

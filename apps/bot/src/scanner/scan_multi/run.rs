@@ -74,8 +74,8 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
     configured
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 4)
+        .unwrap_or(4)
+        .clamp(1, 8)
 }
 
 /// Count positive exact evaluations by whether every modeled cost input is complete.
@@ -102,6 +102,7 @@ fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) 
     (fully_costed, costs_incomplete)
 }
 
+#[cfg(test)]
 fn order_candidate_batch_results(
     mut results: Vec<(usize, usize, Value, u64)>,
 ) -> Vec<(usize, Value, u64)> {
@@ -112,72 +113,218 @@ fn order_candidate_batch_results(
         .collect()
 }
 
-/// Quote a bounded wave concurrently, then return results in dirty-queue order.
-/// All scanner/WebSocket state remains owned by the caller and is updated only
-/// after this function returns.
-fn evaluate_candidate_batch(
-    dirty_route_indices: &[usize],
-    candidates: &[Candidate],
-    rpc_urls: &[String],
-    dex_router: &MultiDexRouter,
-    flash_source: &KaminoKlendAdapter,
-    worker_count: usize,
-) -> Vec<(usize, Value, u64)> {
-    let jobs = dirty_route_indices
-        .iter()
-        .enumerate()
-        .filter_map(|(position, route_index)| {
-            candidates
-                .get(*route_index)
-                .map(|_| (position, *route_index))
+#[derive(Clone)]
+struct QuoteTask {
+    route_index: usize,
+    revision: u64,
+    candidate: Candidate,
+}
+
+enum QuoteSubmitError {
+    Full(Box<QuoteTask>),
+    Disconnected(Box<QuoteTask>),
+}
+
+struct QuoteResult {
+    route_index: usize,
+    revision: u64,
+    evaluation: Value,
+    duration_us: u64,
+}
+
+struct QuoteWorkerPool {
+    jobs: crossbeam_channel::Sender<QuoteTask>,
+    results: crossbeam_channel::Receiver<QuoteResult>,
+    _workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl QuoteWorkerPool {
+    fn try_submit(&self, task: QuoteTask) -> Result<(), QuoteSubmitError> {
+        self.jobs.try_send(task).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(task) => QuoteSubmitError::Full(Box::new(task)),
+            crossbeam_channel::TrySendError::Disconnected(task) => {
+                QuoteSubmitError::Disconnected(Box::new(task))
+            }
         })
-        .collect::<Vec<_>>();
-    if jobs.is_empty() {
-        return Vec::new();
     }
 
-    let worker_count = worker_count.clamp(1, 4).min(jobs.len());
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let (sender, receiver) = std::sync::mpsc::channel();
-        for _ in 0..worker_count {
-            let sender = sender.clone();
-            let jobs = &jobs;
-            let next_job = &next_job;
-            scope.spawn(move || loop {
-                let job_index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some((position, route_index)) = jobs.get(job_index).copied() else {
-                    break;
-                };
-                let Some(candidate) = candidates.get(route_index) else {
-                    continue;
-                };
-                let evaluation_started = Instant::now();
-                let evaluation = evaluate_candidate(rpc_urls, candidate, dex_router, flash_source)
-                    .unwrap_or_else(|err| {
-                        serde_json::json!({
+    fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
+        self.results.try_recv()
+    }
+
+    fn queued_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    fn queued_results(&self) -> usize {
+        self.results.len()
+    }
+}
+
+/// Isolate a route evaluation panic so one malformed or unexpected pool
+/// state cannot kill a persistent worker and strand the route in-flight.
+fn evaluate_quote_safely<F>(evaluate: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<Value, Box<dyn Error>>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(evaluate)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("quote evaluator panicked; persistent worker recovered".to_string()),
+    }
+}
+
+/// Long-lived bounded workers keep HTTP and optimizer work off the WS event
+/// loop. Every job owns its candidate and revision; no mutable scanner state is
+/// shared with the worker thread.
+fn start_quote_workers(
+    worker_count: usize,
+    rpc_urls: Vec<String>,
+    dex_router: Arc<MultiDexRouter>,
+    flash_source: Arc<KaminoKlendAdapter>,
+    max_price_impact_limit_bps: u32,
+) -> Result<QuoteWorkerPool, Box<dyn Error>> {
+    let worker_count = worker_count.clamp(1, 8);
+    let (job_sender, job_receiver) =
+        crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
+    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    let mut workers = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let jobs = job_receiver.clone();
+        let results = result_sender.clone();
+        let rpc_urls = rpc_urls.clone();
+        let dex_router = Arc::clone(&dex_router);
+        let flash_source = Arc::clone(&flash_source);
+        let worker = std::thread::Builder::new()
+            .name(format!("solana-hft-quote-{worker_index}"))
+            .spawn(move || {
+                while let Ok(task) = jobs.recv() {
+                    let started_at = Instant::now();
+                    let evaluation = match evaluate_quote_safely(|| {
+                        evaluate_candidate(
+                            &rpc_urls,
+                            &task.candidate,
+                            dex_router.as_ref(),
+                            flash_source.as_ref(),
+                            max_price_impact_limit_bps,
+                        )
+                    }) {
+                        Ok(evaluation) => evaluation,
+                        Err(reason) => serde_json::json!({
                             "status": "quote_rejected",
-                            "loan_mint": candidate.loan_mint,
-                            "pool_a": candidate.pool_a,
-                            "pool_b": candidate.pool_b,
-                            "reason": err.to_string()
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": reason
+                        }),
+                    };
+                    let duration_us =
+                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    if results
+                        .send(QuoteResult {
+                            route_index: task.route_index,
+                            revision: task.revision,
+                            evaluation,
+                            duration_us,
                         })
-                    });
-                let evaluation_duration_us = evaluation_started
-                    .elapsed()
-                    .as_micros()
-                    .min(u128::from(u64::MAX)) as u64;
-                if sender
-                    .send((position, route_index, evaluation, evaluation_duration_us))
-                    .is_err()
-                {
-                    break;
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            });
-        }
-        drop(sender);
-        order_candidate_batch_results(receiver.into_iter().collect())
+            })?;
+        workers.push(worker);
+    }
+    drop(job_receiver);
+    drop(result_sender);
+
+    Ok(QuoteWorkerPool {
+        jobs: job_sender,
+        results: result_receiver,
+        _workers: workers,
     })
+}
+
+fn bump_route_revisions<I>(routes: I, revisions: &mut [u64])
+where
+    I: IntoIterator<Item = usize>,
+{
+    for route in routes {
+        if let Some(revision) = revisions.get_mut(route) {
+            *revision = revision.saturating_add(1);
+        }
+    }
+}
+
+fn quote_result_is_current(
+    route_revisions: &[u64],
+    route_index: usize,
+    result_revision: u64,
+) -> bool {
+    route_revisions.get(route_index).copied() == Some(result_revision)
+}
+
+#[cfg(test)]
+mod quote_revision_tests {
+    use super::{bump_route_revisions, evaluate_quote_safely, quote_result_is_current};
+
+    #[test]
+    fn quote_worker_converts_panics_to_rejections_without_unwinding() {
+        let result = evaluate_quote_safely(
+            || -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+                panic!("simulated adapter panic");
+            },
+        );
+        assert_eq!(
+            result,
+            Err("quote evaluator panicked; persistent worker recovered".to_string())
+        );
+        let later =
+            evaluate_quote_safely(|| Ok(serde_json::json!({"status": "positive_candidate"})));
+        assert_eq!(
+            later,
+            Ok(serde_json::json!({"status": "positive_candidate"}))
+        );
+    }
+
+    #[test]
+    fn quote_worker_preserves_regular_evaluation_errors() {
+        let result = evaluate_quote_safely(|| {
+            Err(Box::new(std::io::Error::other("snapshot unavailable"))
+                as Box<dyn std::error::Error>)
+        });
+        assert_eq!(result, Err("snapshot unavailable".to_string()));
+    }
+
+    #[test]
+    fn quote_results_are_accepted_only_for_the_current_route_revision() {
+        let revisions = [4u64, 9, 12];
+        assert!(quote_result_is_current(&revisions, 1, 9));
+        assert!(!quote_result_is_current(&revisions, 1, 8));
+        assert!(!quote_result_is_current(&revisions, 3, 0));
+    }
+
+    #[test]
+    fn updates_invalidate_only_the_affected_route_revisions() {
+        let mut revisions = vec![0u64; 4];
+        bump_route_revisions([1usize, 3, 3], &mut revisions);
+        assert_eq!(revisions, vec![0, 1, 0, 2]);
+    }
+
+    #[test]
+    fn route_revisions_saturate_without_wrapping_to_a_valid_old_revision() {
+        let mut revisions = vec![u64::MAX];
+        bump_route_revisions([0usize], &mut revisions);
+        assert_eq!(revisions, vec![u64::MAX]);
+    }
+
+    #[test]
+    fn out_of_range_routes_do_not_panic_or_mutate_other_revisions() {
+        let mut revisions = vec![4u64, 8];
+        bump_route_revisions([usize::MAX, 1], &mut revisions);
+        assert_eq!(revisions, vec![4, 9]);
+    }
 }
 
 fn try_queue_ws_account_key(
@@ -197,64 +344,221 @@ fn try_queue_ws_account_key(
     true
 }
 
-/// Best-effort live monitoring for an already-schedulable route dependency.
-/// A WS failure must never abort the RPC-based exact-quote queue.
-fn try_subscribe_ws_account_key(
-    key: Pubkey,
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
+/// One asynchronous account-subscription request, owned by its shard until ACK.
+struct PendingWsSubscription {
+    shard_index: usize,
+    request: arb_ingestion::PendingAccountSubscription,
+}
+
+/// Enqueue dependency subscriptions without waiting for server ACKs on the
+/// scanner thread. Dynamic subscriptions use only the final pre-opened shard:
+/// opening another socket is a connection operation and must not block the
+/// latency-sensitive event loop.
+fn try_subscribe_ws_account_keys(
+    keys: &[Pubkey],
     shard_size: usize,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
-) -> bool {
-    if feeds.is_empty() {
-        return false;
+    feeds: &mut [SolanaWebSocketProvider],
+    feed_shard_sizes: &[usize],
+    feed_shard_pending_sizes: &mut [usize],
+    pending_subscriptions: &mut Vec<PendingWsSubscription>,
+    pending_ws_subscription_keys: &mut HashSet<Pubkey>,
+) -> Vec<Pubkey> {
+    if feeds.is_empty() || shard_size == 0 {
+        return Vec::new();
     }
 
-    let safe_error = |error: String| {
-        let mut safe = error;
-        for endpoint in ws_urls {
-            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-        }
-        safe
-    };
+    let mut seen = HashSet::with_capacity(keys.len());
+    let mut pending = keys
+        .iter()
+        .copied()
+        .filter(|key| seen.insert(*key))
+        .collect::<Vec<_>>();
+    let mut accepted = Vec::with_capacity(pending.len());
 
-    if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
-        let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
-            Ok(feed) => feed,
-            Err(error) => {
-                eprintln!(
-                    "WebSocket dependency connection skipped (account={key}): {}",
-                    safe_error(error.to_string())
-                );
-                return false;
-            }
+    while !pending.is_empty() {
+        let Some(shard_index) = feeds.len().checked_sub(1) else {
+            break;
         };
-        if let Err(error) = feed.subscribe(&[key]) {
-            eprintln!(
-                "WebSocket dependency subscription skipped (account={key}): {}",
-                safe_error(error.to_string())
-            );
-            return false;
+        let confirmed = feed_shard_sizes.get(shard_index).copied().unwrap_or(0);
+        let in_flight = feed_shard_pending_sizes
+            .get(shard_index)
+            .copied()
+            .unwrap_or(0);
+        let capacity = shard_size.saturating_sub(confirmed.saturating_add(in_flight));
+        if capacity == 0 {
+            // Do not open a new socket from the hot event loop. The startup
+            // shard/account budget must be configured for the required universe.
+            break;
         }
-        feeds.push(feed);
-        feed_shard_sizes.push(1);
-        return true;
+
+        let take = capacity.min(pending.len());
+        let batch = pending.drain(..take).collect::<Vec<_>>();
+        match feeds[shard_index].request_subscribe(&batch) {
+            Ok(Some(request)) => {
+                feed_shard_pending_sizes[shard_index] =
+                    feed_shard_pending_sizes[shard_index].saturating_add(batch.len());
+                pending_subscriptions.push(PendingWsSubscription {
+                    shard_index,
+                    request,
+                });
+                pending_ws_subscription_keys.extend(batch.iter().copied());
+                accepted.extend(batch);
+            }
+            Ok(None) => {
+                // The provider already owns an active or pending request but
+                // this scanner has no matching local ACK record. Do not report
+                // it as newly subscribed; a later reconciliation can retry.
+                break;
+            }
+            Err(error) => {
+                eprintln!("WebSocket async subscription enqueue failed: {error}");
+                break;
+            }
+        }
     }
 
-    let Some(shard) = feeds.len().checked_sub(1) else {
-        return false;
-    };
-    if let Err(error) = feeds[shard].subscribe(&[key]) {
-        eprintln!(
-            "WebSocket dependency subscription skipped (account={key}): {}",
-            safe_error(error.to_string())
-        );
-        return false;
+    accepted
+}
+
+/// Drain accountSubscribe ACKs without blocking WS event ingestion. Successful
+/// ACKs invalidate affected route quotes once more so the first quote after
+/// subscription closes the snapshot-to-subscription race.
+/// A route is complete only when every required key is locally tracked and
+/// the server has acknowledged it. Pending requests must never inflate coverage.
+fn route_monitor_is_complete(
+    required_keys: &HashSet<Pubkey>,
+    subscribed_keys: &HashSet<Pubkey>,
+    pending_ws_subscription_keys: &HashSet<Pubkey>,
+) -> bool {
+    required_keys
+        .iter()
+        .all(|key| subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key))
+}
+
+/// Return only keys that have not already been accepted locally. A key awaiting
+/// ACK is already in subscribed_keys; it must not block requesting other
+/// missing dependencies for the same route.
+fn missing_route_monitor_keys(
+    required_keys: &HashSet<Pubkey>,
+    subscribed_keys: &HashSet<Pubkey>,
+) -> Vec<Pubkey> {
+    let mut missing = required_keys
+        .iter()
+        .filter(|key| !subscribed_keys.contains(*key))
+        .copied()
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    missing
+}
+
+struct WsSubscriptionAckState<'a> {
+    feeds: &'a mut [SolanaWebSocketProvider],
+    pending_subscriptions: &'a mut Vec<PendingWsSubscription>,
+    feed_shard_pending_sizes: &'a mut [usize],
+    feed_shard_sizes: &'a mut [usize],
+    ws_account_keys: &'a mut Vec<Pubkey>,
+    subscribed_keys: &'a mut HashSet<Pubkey>,
+    ws_subscription_keys_skipped: &'a mut HashSet<Pubkey>,
+    pending_ws_subscription_keys: &'a mut HashSet<Pubkey>,
+    account_routes: &'a mut HashMap<Pubkey, Vec<usize>>,
+    route_monitor_complete: &'a mut [bool],
+    route_monitor_accounts: &'a [HashSet<Pubkey>],
+    route_revisions: &'a mut [u64],
+    dirty_routes: &'a mut BTreeSet<usize>,
+    dirty_since: &'a mut HashMap<usize, Instant>,
+}
+
+impl WsSubscriptionAckState<'_> {
+    fn poll(self) -> (usize, usize, usize) {
+        let Self {
+            feeds,
+            pending_subscriptions,
+            feed_shard_pending_sizes,
+            feed_shard_sizes,
+            ws_account_keys,
+            subscribed_keys,
+            ws_subscription_keys_skipped,
+            pending_ws_subscription_keys,
+            account_routes,
+            route_monitor_complete,
+            route_monitor_accounts,
+            route_revisions,
+            dirty_routes,
+            dirty_since,
+        } = self;
+
+        let mut successful_keys = 0usize;
+        let mut failed_keys = 0usize;
+        let mut marked_dirty = 0usize;
+        let mut index = 0usize;
+
+        while index < pending_subscriptions.len() {
+            let result = match pending_subscriptions[index].request.try_result() {
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Err(error) => Err(format!("subscription ACK channel closed: {error}")),
+            };
+
+            let pending = pending_subscriptions.swap_remove(index);
+            let shard_index = pending.shard_index;
+            let acknowledged = result.is_ok();
+            let keys = match feeds.get_mut(shard_index) {
+                Some(feed) => feed.finish_subscription_request(pending.request, acknowledged),
+                None => Vec::new(),
+            };
+            if let Some(pending_count) = feed_shard_pending_sizes.get_mut(shard_index) {
+                *pending_count = pending_count.saturating_sub(keys.len());
+            }
+
+            if acknowledged {
+                if let Some(shard_count) = feed_shard_sizes.get_mut(shard_index) {
+                    *shard_count = shard_count.saturating_add(keys.len());
+                }
+                let mut affected_routes = HashSet::new();
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.remove(key);
+                    if let Some(routes) = account_routes.get(key) {
+                        affected_routes.extend(routes.iter().copied());
+                    }
+                }
+                bump_route_revisions(affected_routes.iter().copied(), route_revisions);
+                let (marked, _) =
+                    mark_routes_dirty(affected_routes, dirty_routes, dirty_since, Instant::now());
+                marked_dirty = marked_dirty.saturating_add(marked);
+                successful_keys = successful_keys.saturating_add(keys.len());
+            } else {
+                let failed = keys.iter().copied().collect::<HashSet<_>>();
+                subscribed_keys.retain(|key| !failed.contains(key));
+                ws_account_keys.retain(|key| !failed.contains(key));
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.insert(*key);
+                    account_routes.remove(key);
+                }
+                failed_keys = failed_keys.saturating_add(keys.len());
+                if let Err(reason) = result {
+                    eprintln!("WebSocket account subscription ACK failed: {reason}");
+                }
+            }
+        }
+
+        for (complete, required_keys) in route_monitor_complete
+            .iter_mut()
+            .zip(route_monitor_accounts.iter())
+        {
+            *complete = route_monitor_is_complete(
+                required_keys,
+                subscribed_keys,
+                pending_ws_subscription_keys,
+            );
+        }
+
+        (successful_keys, failed_keys, marked_dirty)
     }
-    feed_shard_sizes[shard] += 1;
-    true
 }
 
 type RescanCandidateIdentity = (
@@ -427,6 +731,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Risk configuration is process-static for this scan. Load it once rather
+    // than performing filesystem/config work inside every route quote.
+    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
+        .risk
+        .max_price_impact_bps;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -624,7 +933,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     if let Some(damm) = &damm {
         adapters.push(Arc::new(damm.clone()));
     }
-    let dex_router = MultiDexRouter::new(adapters)?;
+    let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
     // the only total bound. Startup quotes and subsequent refreshes use the
@@ -719,6 +1028,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(30, 3_600);
+    // Retry incomplete account subscriptions independently of inventory rescans.
+    // PubSub is best-effort; a transient subscribe failure must not permanently
+    // leave an otherwise quoteable route without live dependency updates.
+    let ws_subscription_retry_ms = std::env::var("SCAN_WS_SUBSCRIPTION_RETRY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(5_000)
+        .clamp(1_000, 60_000);
     let parallel_reeval_workers = configured_parallel_reeval_workers(
         std::env::var("SCAN_PARALLEL_REEVAL_WORKERS")
             .ok()
@@ -729,7 +1046,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(parallel_reeval_workers)
-        .clamp(1, 4);
+        .clamp(1, 8);
     // One bounded quote wave per event-loop turn. The smaller of the
     // configured queue budget and worker count keeps WS draining responsive.
     let max_reevals_per_tick = requested_max_reevals_per_tick.min(parallel_reeval_workers);
@@ -737,6 +1054,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
+    let quote_workers = start_quote_workers(
+        parallel_reeval_workers,
+        rpc_urls.clone(),
+        Arc::clone(&dex_router),
+        Arc::new(flash_source.clone()),
+        max_price_impact_limit_bps,
+    )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
     let initial_candidate_materialization_started_at = Instant::now();
@@ -930,6 +1254,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    let mut feed_shard_keys: Vec<Vec<Pubkey>> = Vec::new();
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
@@ -974,7 +1299,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
+        feed_shard_keys.push(chunk.to_vec());
     }
+    // Keep account keys grouped by their original shard. Filtering unhealthy
+    // shards in-place would shift offsets and misattribute keys from later,
+    // healthy shards when computing server-confirmed coverage.
+    ws_account_keys = feed_shard_keys.into_iter().flatten().collect();
     let shard_confirmation = feeds
         .iter()
         .zip(feed_shard_sizes.iter())
@@ -985,36 +1315,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
         &shard_confirmation,
     );
-    // Keep only keys belonging to acknowledged healthy shards. This also lets
-    // a later inventory refresh retry keys left behind by a failed WS shard.
-    ws_account_keys.retain(|key| confirmed_keys.contains(key));
-    subscribed_keys = confirmed_keys;
+    // Keep the local request-accepted set separate from the server-confirmed
+    // keys used for coverage. Preserve the shard-contiguous key order above.
+    subscribed_keys = ws_account_keys.iter().copied().collect();
     for (complete, required_keys) in route_monitor_complete
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
-        *complete = required_keys
-            .iter()
-            .all(|key| subscribed_keys.contains(key));
+        *complete = required_keys.iter().all(|key| confirmed_keys.contains(key));
     }
     if feeds.len() != expected_ws_shards || feeds.is_empty() {
         eprintln!(
             "WebSocket coverage degraded: confirmed_shards={}/{}, confirmed_accounts={}; RPC exact quotes remain enabled for {} queued routes",
             feeds.len(),
             expected_ws_shards,
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             candidates.len()
         );
     } else {
         eprintln!(
             "WebSocket service ready: confirmed_accounts={}, connected_shards={}, shard_size={}, cluster={}",
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             feeds.len(),
             ws_shard_size,
             cluster
         );
     }
 
+    let mut feed_shard_pending_sizes = vec![0usize; feeds.len()];
+    let mut pending_ws_subscriptions = Vec::<PendingWsSubscription>::new();
+    let mut pending_ws_subscription_keys = HashSet::<Pubkey>::new();
+    let mut ws_async_subscription_ack_successes = 0usize;
+    let mut ws_async_subscription_ack_failures = 0usize;
     let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
@@ -1047,13 +1379,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Queue wait and actual quote duration are separate metrics. The old
     // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
+    let mut reevaluation_latency_over_200ms_count = 0usize;
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = ws_feed_set_is_healthy(
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
-    let mut dirty_routes: HashSet<usize> = (0..candidates.len()).collect();
+    let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
+    let mut route_revisions = vec![0u64; candidates.len()];
+    let mut in_flight_routes = HashSet::<usize>::new();
+    let mut stale_quote_results = 0usize;
+    let mut quote_jobs_submitted = 0usize;
     let startup_dirty_at = Instant::now();
     let mut dirty_since: HashMap<usize, Instant> = dirty_routes
         .iter()
@@ -1104,10 +1441,122 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
+    let mut next_subscription_retry =
+        Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
+    let mut ws_subscription_retry_attempts = 0usize;
+    let mut ws_subscription_retry_requests_accepted = 0usize;
+    let mut ws_subscription_retry_requests_not_queued = 0usize;
     let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
+
+        let (ack_successes, ack_failures, ack_marked_dirty) = WsSubscriptionAckState {
+            feeds: &mut feeds,
+            pending_subscriptions: &mut pending_ws_subscriptions,
+            feed_shard_pending_sizes: &mut feed_shard_pending_sizes,
+            feed_shard_sizes: &mut feed_shard_sizes,
+            ws_account_keys: &mut ws_account_keys,
+            subscribed_keys: &mut subscribed_keys,
+            ws_subscription_keys_skipped: &mut ws_subscription_keys_skipped,
+            pending_ws_subscription_keys: &mut pending_ws_subscription_keys,
+            account_routes: &mut account_routes,
+            route_monitor_complete: &mut route_monitor_complete,
+            route_monitor_accounts: &route_monitor_accounts,
+            route_revisions: &mut route_revisions,
+            dirty_routes: &mut dirty_routes,
+            dirty_since: &mut dirty_since,
+        }
+        .poll();
+        ws_async_subscription_ack_successes =
+            ws_async_subscription_ack_successes.saturating_add(ack_successes);
+        ws_async_subscription_ack_failures =
+            ws_async_subscription_ack_failures.saturating_add(ack_failures);
+        ws_routes_marked_dirty = ws_routes_marked_dirty.saturating_add(ack_marked_dirty);
+
+        // Retry only incomplete route dependency sets, at a bounded cadence.
+        // This repairs transient accountSubscribe failures without polling account
+        // state and without exceeding the operator's explicit WS subscription cap.
+        if Instant::now() >= next_subscription_retry {
+            if feed_healthy {
+                for route_index in 0..route_monitor_accounts.len() {
+                    if route_monitor_complete
+                        .get(route_index)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let Some(required_keys) = route_monitor_accounts.get(route_index) else {
+                        continue;
+                    };
+                    let missing = missing_route_monitor_keys(required_keys, &subscribed_keys);
+                    if missing.is_empty() {
+                        if let Some(complete) = route_monitor_complete.get_mut(route_index) {
+                            *complete = route_monitor_is_complete(
+                                required_keys,
+                                &subscribed_keys,
+                                &pending_ws_subscription_keys,
+                            );
+                        }
+                        continue;
+                    }
+                    // Admit a route's missing dependency set atomically. Partial
+                    // admission would inflate apparent coverage without a usable feed.
+                    if ws_account_keys.len().saturating_add(missing.len())
+                        > effective_ws_subscription_limit
+                    {
+                        ws_subscription_keys_skipped.extend(missing);
+                        continue;
+                    }
+                    ws_subscription_retry_attempts =
+                        ws_subscription_retry_attempts.saturating_add(missing.len());
+                    let accepted = try_subscribe_ws_account_keys(
+                        &missing,
+                        ws_shard_size,
+                        &mut feeds,
+                        &feed_shard_sizes,
+                        &mut feed_shard_pending_sizes,
+                        &mut pending_ws_subscriptions,
+                        &mut pending_ws_subscription_keys,
+                    )
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                    for key in missing {
+                        if accepted.contains(&key)
+                            && try_queue_ws_account_key(
+                                key,
+                                &mut ws_account_keys,
+                                &mut subscribed_keys,
+                                effective_ws_subscription_limit,
+                            )
+                        {
+                            ws_subscription_retry_requests_accepted =
+                                ws_subscription_retry_requests_accepted.saturating_add(1);
+                            ws_subscription_keys_skipped.remove(&key);
+                            let routes = account_routes.entry(key).or_default();
+                            if !routes.contains(&route_index) {
+                                routes.push(route_index);
+                            }
+                        } else {
+                            ws_subscription_retry_requests_not_queued =
+                                ws_subscription_retry_requests_not_queued.saturating_add(1);
+                            ws_subscription_keys_skipped.insert(key);
+                        }
+                    }
+                    if let Some(complete) = route_monitor_complete.get_mut(route_index) {
+                        *complete = route_monitor_is_complete(
+                            required_keys,
+                            &subscribed_keys,
+                            &pending_ws_subscription_keys,
+                        );
+                    }
+                }
+            }
+            next_subscription_retry =
+                Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
+        }
+
         if Instant::now() >= next_rescan {
             let (mut fresh_pools, fresh_reserves) = if cluster == "devnet" {
                 discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
@@ -1156,44 +1605,64 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             // Expand the live pool-state watch set on every successful
             // inventory refresh, independently from RPC route quote eligibility.
+            let mut fresh_pool_watch_keys = Vec::new();
             for pool in &fresh_pools {
                 pool_keys.insert(pool.key);
                 pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
                 for key in [pool.key, pool.vault_x, pool.vault_y] {
-                    if key == Pubkey::default() {
-                        continue;
+                    if key != Pubkey::default() {
+                        pool_universe_watch_keys.insert(key);
+                        if !subscribed_keys.contains(&key) {
+                            fresh_pool_watch_keys.push(key);
+                        }
                     }
-                    pool_universe_watch_keys.insert(key);
-                    if subscribed_keys.contains(&key) {
-                        continue;
-                    }
-                    if !feed_healthy {
-                        ws_subscription_keys_skipped.insert(key);
-                        continue;
-                    }
-                    if !try_queue_ws_account_key(
-                        key,
-                        &mut ws_account_keys,
-                        &mut subscribed_keys,
-                        effective_ws_subscription_limit,
-                    ) {
-                        ws_subscription_keys_skipped.insert(key);
-                        continue;
-                    }
-                    if !try_subscribe_ws_account_key(
-                        key,
-                        &ws_urls,
-                        weighted_sharding,
-                        &mut ws_rotation,
-                        ws_shard_size,
-                        &mut feeds,
-                        &mut feed_shard_sizes,
-                    ) {
-                        subscribed_keys.remove(&key);
-                        ws_account_keys.retain(|queued| *queued != key);
+                }
+            }
+            fresh_pool_watch_keys.sort_unstable();
+            fresh_pool_watch_keys.dedup();
+            if feed_healthy {
+                // Enforce the configured account budget before sending subscribe
+                // requests; never create provider-side subscriptions that the
+                // scanner cannot track in its reverse dependency index.
+                let remaining_budget = if effective_ws_subscription_limit == 0 {
+                    fresh_pool_watch_keys.len()
+                } else {
+                    effective_ws_subscription_limit.saturating_sub(ws_account_keys.len())
+                };
+                let admitted = fresh_pool_watch_keys
+                    .iter()
+                    .take(remaining_budget)
+                    .copied()
+                    .collect::<Vec<_>>();
+                let admitted_set = admitted.iter().copied().collect::<HashSet<_>>();
+                let accepted = try_subscribe_ws_account_keys(
+                    &admitted,
+                    ws_shard_size,
+                    &mut feeds,
+                    &feed_shard_sizes,
+                    &mut feed_shard_pending_sizes,
+                    &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
+                )
+                .into_iter()
+                .collect::<HashSet<_>>();
+                for key in fresh_pool_watch_keys {
+                    if admitted_set.contains(&key)
+                        && accepted.contains(&key)
+                        && try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        )
+                    {
+                        ws_subscription_keys_skipped.remove(&key);
+                    } else {
                         ws_subscription_keys_skipped.insert(key);
                     }
                 }
+            } else {
+                ws_subscription_keys_skipped.extend(fresh_pool_watch_keys);
             }
 
             let mut known_candidate_identities = candidates
@@ -1237,33 +1706,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     && ws_account_keys.len().saturating_add(additional)
                         <= effective_ws_subscription_limit;
                 if can_subscribe_route {
-                    for key in &ordered_monitored_keys {
-                        if subscribed_keys.contains(key) {
-                            continue;
-                        }
-                        if !try_queue_ws_account_key(
-                            *key,
-                            &mut ws_account_keys,
-                            &mut subscribed_keys,
-                            effective_ws_subscription_limit,
-                        ) {
+                    let pending_keys = ordered_monitored_keys
+                        .iter()
+                        .filter(|key| !subscribed_keys.contains(*key))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    let accepted = try_subscribe_ws_account_keys(
+                        &pending_keys,
+                        ws_shard_size,
+                        &mut feeds,
+                        &feed_shard_sizes,
+                        &mut feed_shard_pending_sizes,
+                        &mut pending_ws_subscriptions,
+                        &mut pending_ws_subscription_keys,
+                    )
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                    for key in pending_keys {
+                        if accepted.contains(&key)
+                            && try_queue_ws_account_key(
+                                key,
+                                &mut ws_account_keys,
+                                &mut subscribed_keys,
+                                effective_ws_subscription_limit,
+                            )
+                        {
+                            ws_subscription_keys_skipped.remove(&key);
+                        } else {
                             candidate_monitor_complete = false;
-                            ws_subscription_keys_skipped.insert(*key);
-                            continue;
-                        }
-                        if !try_subscribe_ws_account_key(
-                            *key,
-                            &ws_urls,
-                            weighted_sharding,
-                            &mut ws_rotation,
-                            ws_shard_size,
-                            &mut feeds,
-                            &mut feed_shard_sizes,
-                        ) {
-                            subscribed_keys.remove(key);
-                            ws_account_keys.retain(|queued| queued != key);
-                            candidate_monitor_complete = false;
-                            ws_subscription_keys_skipped.insert(*key);
+                            ws_subscription_keys_skipped.insert(key);
                         }
                     }
                 } else {
@@ -1295,6 +1766,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     &evaluation,
                 );
                 candidates.push(candidate);
+                route_revisions.push(0);
                 exact_evaluations.push(evaluation);
                 schedulable_route_count = candidates.len();
                 let (marked, _) = mark_routes_dirty(
@@ -1325,7 +1797,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut events = Vec::with_capacity(512);
         for (shard_index, feed) in feeds.iter_mut().enumerate() {
             let timeout = if shard_index == 0 {
-                Duration::from_millis(50)
+                // Poll worker completions frequently while quotes are running;
+                // otherwise retain the lower-CPU idle wait.
+                Duration::from_millis(if in_flight_routes.is_empty() { 50 } else { 3 })
             } else {
                 Duration::ZERO
             };
@@ -1408,6 +1882,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if let Some(routes) = account_routes.get(&update.pubkey) {
                         ws_dependency_account_notifications += 1;
                         ws_route_trigger_events += routes.len();
+                        bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             routes.iter().copied(),
                             &mut dirty_routes,
@@ -1456,6 +1931,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         if let Some(routes) = account_routes.get(&update.pubkey) {
                             ws_dependency_account_notifications += 1;
                             ws_route_trigger_events += routes.len();
+                            // Every account mutation invalidates any quote
+                            // already running against an older route revision.
+                            bump_route_revisions(routes.iter().copied(), &mut route_revisions);
                             let (marked, coalesced) = mark_routes_dirty(
                                 routes.iter().copied(),
                                 &mut dirty_routes,
@@ -1489,6 +1967,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // only after a real disconnect/reconnect gap.
                     if ws_reconnect_pending {
                         let quoteable_route_count = exact_evaluations.len();
+                        bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
                         let (marked, coalesced) = mark_routes_dirty(
                             0..quoteable_route_count,
                             &mut dirty_routes,
@@ -1514,6 +1993,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
         if all_feeds_healthy && !feed_healthy {
             let quoteable_route_count = exact_evaluations.len();
+            bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
             let (marked, coalesced) = mark_routes_dirty(
                 0..quoteable_route_count,
                 &mut dirty_routes,
@@ -1558,10 +2038,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .iter()
                         .map(SolanaWebSocketProvider::confirmed_subscription_count)
                         .sum::<usize>(),
+                    "ws_subscription_retry_interval_ms": ws_subscription_retry_ms,
+                    "ws_subscription_retry_attempts": ws_subscription_retry_attempts,
+                    "ws_subscription_retry_requests_accepted": ws_subscription_retry_requests_accepted,
+                    "ws_subscription_retry_requests_not_queued": ws_subscription_retry_requests_not_queued,
+                    "ws_async_subscription_ack_successes": ws_async_subscription_ack_successes,
+                    "ws_async_subscription_ack_failures": ws_async_subscription_ack_failures,
+                    "ws_pending_subscription_ack_batches": pending_ws_subscriptions.len(),
+                    "ws_pending_subscription_keys": pending_ws_subscription_keys.len(),
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
                     "dirty_routes": dirty_routes.len(),
+                    "quote_worker_in_flight_routes": in_flight_routes.len(),
+                    "quote_worker_queued_jobs": quote_workers.queued_jobs(),
+                    "quote_worker_queued_results": quote_workers.queued_results(),
+                    "stale_quote_results_discarded": stale_quote_results,
                     "deferred_route_queue_depth_accumulator": deferred_route_queue_depth_accumulator,
                     "exact_route_reevaluations": exact_route_reevaluations,
                     "queued_exact_quotes": queued_exact_quotes,
@@ -1574,6 +2066,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
                     "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
                     "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "reevaluation_latency_over_200ms_count": reevaluation_latency_over_200ms_count,
+                    "reevaluation_latency_slo_target_us": 200_000,
                     "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
                     "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
                     "head_slot": ws_head_slot
@@ -1581,52 +2075,33 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             );
             last_health_log = Instant::now();
         }
-        if dirty_routes.is_empty() {
-            // Avoid a busy loop while waiting for a new WS update or inventory
-            // rescan. The pause does not affect the latency of queued quotes.
+        if dirty_routes.is_empty() && in_flight_routes.is_empty() {
+            // No queued or running work; avoid a busy loop while waiting for WS.
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
 
-        // Every route evaluation and every WebSocket-triggered refresh uses
-        // the same fair queue and the same evaluate_candidate quote pipeline.
-        // HTTP snapshot quoting remains available while WebSocket is degraded;
-        // only dependency subscription expansion is gated by feed health.
-        let dirty = take_dirty_budget(
-            &mut dirty_routes,
-            max_reevals_per_tick,
-            &mut next_dirty_route_cursor,
-        );
-        if dirty.is_empty() {
-            // Avoid spinning when the unified route queue is empty.
-            std::thread::sleep(Duration::from_millis(25));
-            continue;
-        }
-        deferred_route_queue_depth_accumulator =
-            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
-        for &route_index in &dirty {
-            let was_awaiting_exact_quote = exact_evaluations
-                .get(route_index)
-                .and_then(|evaluation| evaluation.get("status"))
-                .and_then(Value::as_str)
-                == Some("awaiting_exact_quote");
-            if was_awaiting_exact_quote {
-                queued_exact_quotes += 1;
+        // Drain completed quotes without waiting. An account update increments
+        // its route revision; results computed against an earlier revision are
+        // discarded and the route remains queued for a fresh quote.
+        let mut evaluated_batch = Vec::new();
+        while let Ok(result) = quote_workers.try_result() {
+            in_flight_routes.remove(&result.route_index);
+            if quote_result_is_current(&route_revisions, result.route_index, result.revision) {
+                evaluated_batch.push((result.route_index, result.evaluation, result.duration_us));
             } else {
-                websocket_triggered_route_refreshes += 1;
+                stale_quote_results = stale_quote_results.saturating_add(1);
+                let (marked, _) = mark_routes_dirty(
+                    std::iter::once(result.route_index),
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                if marked > 0 {
+                    ws_routes_marked_dirty = ws_routes_marked_dirty.saturating_add(marked);
+                }
             }
         }
-
-        // Exact RPC quoting is the only parallel section. Results are sorted
-        // back into queue order before any route-monitor or WS state mutates.
-        let evaluated_batch = evaluate_candidate_batch(
-            &dirty,
-            &candidates,
-            &rpc_urls,
-            &dex_router,
-            &flash_source,
-            parallel_reeval_workers,
-        );
         for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
@@ -1641,6 +2116,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     reevaluation_latency_samples_us.drain(..2_048);
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
+                if elapsed_us > 200_000 {
+                    reevaluation_latency_over_200ms_count =
+                        reevaluation_latency_over_200ms_count.saturating_add(1);
+                }
             }
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
@@ -1695,45 +2174,101 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if let Some(route_keys) = route_monitor_accounts.get_mut(route_index) {
                 *route_keys = monitored;
             }
-            for key in newly_discovered {
-                if subscribed_keys.contains(&key) {
-                    continue;
-                }
-                if !feed_healthy
-                    || !try_queue_ws_account_key(
-                        key,
-                        &mut ws_account_keys,
-                        &mut subscribed_keys,
-                        effective_ws_subscription_limit,
-                    )
-                {
-                    route_monitor_complete[route_index] = false;
-                    ws_subscription_keys_skipped.insert(key);
-                    continue;
-                }
-                if !try_subscribe_ws_account_key(
-                    key,
-                    &ws_urls,
-                    weighted_sharding,
-                    &mut ws_rotation,
+            if !newly_discovered.is_empty() && feed_healthy {
+                let accepted = try_subscribe_ws_account_keys(
+                    &newly_discovered,
                     ws_shard_size,
                     &mut feeds,
-                    &mut feed_shard_sizes,
-                ) {
-                    subscribed_keys.remove(&key);
-                    ws_account_keys.retain(|queued| *queued != key);
-                    route_monitor_complete[route_index] = false;
-                    ws_subscription_keys_skipped.insert(key);
-                    continue;
+                    &feed_shard_sizes,
+                    &mut feed_shard_pending_sizes,
+                    &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
+                )
+                .into_iter()
+                .collect::<HashSet<_>>();
+
+                for key in newly_discovered {
+                    if accepted.contains(&key)
+                        && try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        )
+                    {
+                        let routes = account_routes.entry(key).or_default();
+                        if !routes.contains(&route_index) {
+                            routes.push(route_index);
+                        }
+                        ws_subscription_keys_skipped.remove(&key);
+                    } else {
+                        route_monitor_complete[route_index] = false;
+                        ws_subscription_keys_skipped.insert(key);
+                    }
                 }
-                let routes = account_routes.entry(key).or_default();
-                if !routes.contains(&route_index) {
-                    routes.push(route_index);
-                }
+            } else if !newly_discovered.is_empty() {
+                route_monitor_complete[route_index] = false;
+                ws_subscription_keys_skipped.extend(newly_discovered);
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
             exact_route_reevaluations += 1;
+        }
+
+        // Submit only work that is not already queued or executing. Submission
+        // is non-blocking; full queues put the route back into the fair dirty set.
+        let dirty = take_dirty_budget_excluding(
+            &mut dirty_routes,
+            &in_flight_routes,
+            max_reevals_per_tick,
+            &mut next_dirty_route_cursor,
+        );
+        deferred_route_queue_depth_accumulator =
+            deferred_route_queue_depth_accumulator.saturating_add(dirty_routes.len());
+        for (position, route_index) in dirty.iter().copied().enumerate() {
+            let Some(candidate) = candidates.get(route_index).cloned() else {
+                continue;
+            };
+            let revision = route_revisions.get(route_index).copied().unwrap_or(0);
+            let was_awaiting_exact_quote = exact_evaluations
+                .get(route_index)
+                .and_then(|evaluation| evaluation.get("status"))
+                .and_then(Value::as_str)
+                == Some("awaiting_exact_quote");
+
+            let task = QuoteTask {
+                route_index,
+                revision,
+                candidate,
+            };
+            match quote_workers.try_submit(task) {
+                Ok(()) => {
+                    in_flight_routes.insert(route_index);
+                    quote_jobs_submitted = quote_jobs_submitted.saturating_add(1);
+                    if was_awaiting_exact_quote {
+                        queued_exact_quotes = queued_exact_quotes.saturating_add(1);
+                    } else {
+                        websocket_triggered_route_refreshes =
+                            websocket_triggered_route_refreshes.saturating_add(1);
+                    }
+                }
+                Err(QuoteSubmitError::Full(task)) => {
+                    // Restore the failed task and every not-yet-submitted route;
+                    // taking a bounded batch must never silently drop its tail.
+                    dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
+                    break;
+                }
+                Err(QuoteSubmitError::Disconnected(task)) => {
+                    dirty_routes.insert(task.route_index);
+                    for pending_route in dirty.iter().skip(position + 1) {
+                        dirty_routes.insert(*pending_route);
+                    }
+                    return Err("quote worker pool disconnected unexpectedly".into());
+                }
+            }
         }
     }
 
@@ -2211,13 +2746,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "route_quote_scheduling",
         serde_json::json!({
-            "mode": "single_fair_dirty_route_queue",
+            "mode": "persistent_bounded_workers_nonblocking_ws_event_loop",
             "total_exact_quote_quota": null,
             "candidate_universe_limit": max_route_candidates,
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
-            "max_parallel_reeval_workers": 4,
+            "max_parallel_reeval_workers": 8,
+            "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
+            "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
+            "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
@@ -2360,6 +2898,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_route_trigger_events", ws_route_trigger_events);
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!("quote_jobs_submitted", quote_jobs_submitted);
+    put!("stale_quote_results_discarded", stale_quote_results);
+    put!(
+        "quote_worker_in_flight_routes_at_shutdown",
+        in_flight_routes.len()
+    );
+    put!(
+        "quote_worker_queued_jobs_at_shutdown",
+        quote_workers.queued_jobs()
+    );
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!(
@@ -2387,6 +2935,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "ws_reevaluation_duration_p95_us",
         latency_percentile_us(&reevaluation_duration_samples_us, 95)
+    );
+    put!(
+        "ws_async_subscription_ack_successes",
+        ws_async_subscription_ack_successes
+    );
+    put!(
+        "ws_async_subscription_ack_failures",
+        ws_async_subscription_ack_failures
+    );
+    put!(
+        "ws_pending_subscription_ack_batches_at_shutdown",
+        pending_ws_subscriptions.len()
+    );
+    put!(
+        "ws_pending_subscription_keys_at_shutdown",
+        pending_ws_subscription_keys.len()
     );
     put!("ws_subscription_shard_count", feeds.len());
     put!("ws_shard_size", ws_shard_size);
@@ -2552,13 +3116,13 @@ mod route_queue_tests {
     }
 
     #[test]
-    fn parallel_reevaluation_workers_are_bounded_and_default_to_two() {
-        assert_eq!(configured_parallel_reeval_workers(None), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("")), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 2);
+    fn parallel_reevaluation_workers_are_bounded_and_default_to_four() {
+        assert_eq!(configured_parallel_reeval_workers(None), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("")), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 4);
         assert_eq!(configured_parallel_reeval_workers(Some("0")), 1);
         assert_eq!(configured_parallel_reeval_workers(Some("3")), 3);
-        assert_eq!(configured_parallel_reeval_workers(Some("99")), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("99")), 8);
     }
 
     #[test]
@@ -2640,5 +3204,45 @@ mod route_queue_tests {
         assert!(!confirmed.contains(&keys[2]));
         assert!(!confirmed.contains(&keys[3]));
         assert!(confirmed.contains(&keys[4]));
+    }
+}
+
+#[cfg(test)]
+mod route_monitor_subscription_tests {
+    use super::{missing_route_monitor_keys, route_monitor_is_complete, Pubkey};
+    use std::collections::HashSet;
+
+    #[test]
+    fn pending_ack_does_not_block_retry_of_other_missing_route_dependencies() {
+        let pending_key = Pubkey::new_unique();
+        let missing_key = Pubkey::new_unique();
+        let required = HashSet::from([pending_key, missing_key]);
+        let subscribed = HashSet::from([pending_key]);
+
+        assert_eq!(
+            missing_route_monitor_keys(&required, &subscribed),
+            vec![missing_key]
+        );
+    }
+
+    #[test]
+    fn pending_or_unrequested_keys_never_mark_a_route_complete() {
+        let acknowledged_key = Pubkey::new_unique();
+        let pending_key = Pubkey::new_unique();
+        let required = HashSet::from([acknowledged_key, pending_key]);
+        let subscribed = HashSet::from([acknowledged_key, pending_key]);
+        let pending = HashSet::from([pending_key]);
+
+        assert!(!route_monitor_is_complete(&required, &subscribed, &pending));
+        assert!(route_monitor_is_complete(
+            &required,
+            &subscribed,
+            &HashSet::new()
+        ));
+        assert!(!route_monitor_is_complete(
+            &required,
+            &HashSet::from([acknowledged_key]),
+            &HashSet::new()
+        ));
     }
 }

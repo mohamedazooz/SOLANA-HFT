@@ -20,18 +20,124 @@ impl BoundedExactSizingReport {
     }
 }
 
+type RouteDependencyCacheKey = (
+    Pubkey,
+    Pubkey,
+    Option<Pubkey>,
+    Vec<(Pubkey, Pubkey, Pubkey)>,
+);
+
+struct RouteDependencyCacheEntry {
+    keys: Vec<Pubkey>,
+}
+
+#[derive(Default)]
+struct RouteDependencyCacheState {
+    entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
+    insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
+}
+
+type RouteDependencyCache = std::sync::Mutex<RouteDependencyCacheState>;
+
+static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
+    std::sync::OnceLock::new();
+
+fn evict_oldest_route_cache_entry(state: &mut RouteDependencyCacheState) -> bool {
+    while let Some(oldest_key) = state.insertion_order.pop_front() {
+        if state.entries.remove(&oldest_key).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
+    (
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.wsol_reserve,
+        candidate
+            .route_hops
+            .iter()
+            .map(|hop| {
+                (
+                    hop.pool,
+                    hop.direction.input_mint,
+                    hop.direction.output_mint,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut state = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = state
+        .entries
+        .get_mut(&route_dependency_cache_key(candidate))?;
+    Some(entry.keys.clone())
+}
+
+fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
+    const MAX_CACHED_ROUTES: usize = 16_384;
+
+    let mut normalized = keys.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut state = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = route_dependency_cache_key(candidate);
+
+    if let Some(existing) = state.entries.get_mut(&key) {
+        existing.keys = normalized;
+        return;
+    }
+
+    // FIFO eviction is O(1) and avoids scanning the full cache while holding
+    // the global quote-path mutex. Cache hits do not mutate insertion order.
+    while state.entries.len() >= MAX_CACHED_ROUTES {
+        if !evict_oldest_route_cache_entry(&mut state) {
+            break;
+        }
+    }
+
+    state.insertion_order.push_back(key.clone());
+    state
+        .entries
+        .insert(key, RouteDependencyCacheEntry { keys: normalized });
+}
+
+fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
+    requested
+        .iter()
+        .all(|key| available.binary_search(key).is_ok())
+}
+
 pub(super) fn evaluate_candidate(
     urls: &[String],
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u32,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
         let mut attempt_keys = HashSet::new();
-        match evaluate_candidate_inner(urls, candidate, dex, flash, &mut attempt_keys) {
+        match evaluate_candidate_inner(
+            urls,
+            candidate,
+            dex,
+            flash,
+            max_price_impact_limit_bps,
+            &mut attempt_keys,
+        ) {
             Ok(mut evaluation) => {
                 monitored_keys.extend(attempt_keys);
                 let mut keys = monitored_keys
@@ -172,6 +278,7 @@ fn evaluate_candidate_inner(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u32,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -198,8 +305,19 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    // Cache the dependency *keys*, never the account bytes. Each quote still
+    // fetches fresh data from one coherent RPC context slot.
+    let cached_dependencies = cached_route_dependencies(candidate);
+    let warm_dependency_cache_hit = cached_dependencies
+        .as_ref()
+        .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
+    let bootstrap_keys = if warm_dependency_cache_hit {
+        cached_dependencies.unwrap_or_else(|| base_keys.clone())
+    } else {
+        base_keys.clone()
+    };
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -226,12 +344,26 @@ fn evaluate_candidate_inner(
         }
         let reverse_input = hop.direction.output_mint;
         let reverse = swap_for_input(pair, reverse_input)?;
-        initial_sets.push(dex.discover_account_keys(
-            &hop.pool,
-            &bootstrap,
-            hop.direction.swap_for_y,
-        )?);
-        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
+        initial_sets.push(
+            dex.discover_account_keys(&hop.pool, &bootstrap, hop.direction.swap_for_y)
+                .map_err(|error| {
+                    format!(
+                        "initial_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
+        initial_sets.push(
+            dex.discover_account_keys(&hop.pool, &bootstrap, reverse)
+                .map_err(|error| {
+                    format!(
+                        "initial_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
     }
     let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
@@ -248,10 +380,23 @@ fn evaluate_candidate_inner(
     );
     let initial_account_discovery_elapsed_us =
         u64::try_from(initial_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view_reused_bootstrap = contains_all_sorted(&bootstrap_keys, &first_keys);
     let discovery_snapshot_started_at = Instant::now();
-    let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
-    let discovery_snapshot_elapsed_us =
-        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view = if discovery_view_reused_bootstrap {
+        bootstrap.clone()
+    } else {
+        fetch_snapshot_view(urls, &first_keys)?
+    };
+    let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
+        0
+    } else {
+        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    };
+    let discovery_view_keys = if discovery_view_reused_bootstrap {
+        bootstrap_keys.as_slice()
+    } else {
+        first_keys.as_slice()
+    };
     // Pools can legitimately move between the bootstrap read and dependency
     // hydration. The discovery_view is a newer coherent same-slot snapshot;
     // re-discover every direction from that state below. Only require the
@@ -264,12 +409,26 @@ fn evaluate_candidate_inner(
     for hop in &candidate.route_hops {
         let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
         let reverse = swap_for_input(pair, hop.direction.output_mint)?;
-        refined_sets.push(dex.discover_account_keys(
-            &hop.pool,
-            &discovery_view,
-            hop.direction.swap_for_y,
-        )?);
-        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
+        refined_sets.push(
+            dex.discover_account_keys(&hop.pool, &discovery_view, hop.direction.swap_for_y)
+                .map_err(|error| {
+                    format!(
+                        "refined_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
+        refined_sets.push(
+            dex.discover_account_keys(&hop.pool, &discovery_view, reverse)
+                .map_err(|error| {
+                    format!(
+                        "refined_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
     }
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
@@ -282,7 +441,8 @@ fn evaluate_candidate_inner(
     );
     let refined_account_discovery_elapsed_us =
         u64::try_from(refined_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let final_snapshot_reused_discovery_view = final_keys == first_keys;
+    let final_snapshot_reused_discovery_view =
+        contains_all_sorted(discovery_view_keys, &final_keys);
     let final_snapshot_started_at = Instant::now();
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
@@ -294,11 +454,9 @@ fn evaluate_candidate_inner(
     } else {
         u64::try_from(final_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     };
-    let snapshot_fetch_calls = if final_snapshot_reused_discovery_view {
-        2usize
-    } else {
-        3usize
-    };
+    let snapshot_fetch_calls = 1usize
+        + usize::from(!discovery_view_reused_bootstrap)
+        + usize::from(!final_snapshot_reused_discovery_view);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
@@ -311,6 +469,9 @@ fn evaluate_candidate_inner(
             );
         }
     }
+    // Persist only a fully hydrated and validated dependency closure. A later
+    // quote must rediscover it from fresh pool state before skipping hydration.
+    store_route_dependencies(candidate, &final_keys);
 
     let first_pool = candidate
         .route_hops
@@ -423,7 +584,7 @@ fn evaluate_candidate_inner(
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
+            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={} bootstrap_snapshot_us={} initial_account_discovery_us={} discovery_snapshot_us={} refined_account_discovery_us={} final_snapshot_us={} external_costs_us={} optimizer_us={} snapshot_fetch_calls={} discovery_reused_bootstrap={} final_reused_discovery={}",
             cost_quote.priority_fee_source,
             cost_quote.priority_fee_sample_count,
             cost_quote.priority_fee_percentile_bps,
@@ -435,7 +596,17 @@ fn evaluate_candidate_inner(
             cost_quote.costs.network_fee_lamports,
             cost_quote.costs.priority_fee_lamports,
             cost_quote.costs.tip_lamports,
-            cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
+            cost_quote.costs.total_lamports().unwrap_or(u64::MAX),
+            bootstrap_snapshot_elapsed_us,
+            initial_account_discovery_elapsed_us,
+            discovery_snapshot_elapsed_us,
+            refined_account_discovery_elapsed_us,
+            final_snapshot_elapsed_us,
+            external_costs_elapsed_us,
+            u64::try_from(optimizer_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            snapshot_fetch_calls,
+            discovery_view_reused_bootstrap,
+            final_snapshot_reused_discovery_view
         )
         .into()
     })?;
@@ -451,8 +622,6 @@ fn evaluate_candidate_inner(
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
-    let risk_config = arb_config::Config::load_or_default(None)?;
-    let max_price_impact_limit_bps = risk_config.risk.max_price_impact_bps;
     let price_impact_observations = bounded
         .plan
         .legs
@@ -1054,6 +1223,7 @@ fn evaluate_candidate_inner(
     put!(
         "evaluation_timings_us",
         serde_json::json!({
+            "warm_dependency_cache_hit": warm_dependency_cache_hit,
             "bootstrap_snapshot": bootstrap_snapshot_elapsed_us,
             "initial_account_discovery": initial_account_discovery_elapsed_us,
             "discovery_snapshot": discovery_snapshot_elapsed_us,
@@ -1480,3 +1650,32 @@ mod evaluation_helper_tests {
         assert!(validate_candidate_route(&valid_three_hop).is_ok());
     }
 }
+
+#[cfg(test)]
+mod route_dependency_cache_eviction_tests {
+    use super::{evict_oldest_route_cache_entry, RouteDependencyCacheState};
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn route_cache_evicts_one_oldest_entry_without_scanning_the_map() {
+        let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let mut state = RouteDependencyCacheState::default();
+        state.entries.insert(
+            first.clone(),
+            super::RouteDependencyCacheEntry { keys: vec![] },
+        );
+        state.entries.insert(
+            second.clone(),
+            super::RouteDependencyCacheEntry { keys: vec![] },
+        );
+        state.insertion_order.push_back(first.clone());
+        state.insertion_order.push_back(second.clone());
+
+        assert!(evict_oldest_route_cache_entry(&mut state));
+
+        assert!(!state.entries.contains_key(&first));
+        assert!(state.entries.contains_key(&second));
+        assert_eq!(state.insertion_order.front(), Some(&second));
+    }
+} // route dependency cache eviction tests

@@ -1672,6 +1672,41 @@ pub fn optimize_multi_hop_loan_amount(
     )
 }
 
+fn compact_multi_hop_quote_failure(error: &ArbError) -> String {
+    error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or("unknown exact quote failure")
+        .chars()
+        .take(240)
+        .collect()
+}
+
+fn summarize_multi_hop_infeasible_failures(
+    first_failure: Option<&(u64, String)>,
+    reason_counts: &HashMap<String, usize>,
+) -> String {
+    let first = first_failure
+        .map(|(amount, reason)| format!("amount {amount}: {reason}"))
+        .unwrap_or_else(|| "none captured".to_string());
+
+    let mut reasons = reason_counts.iter().collect::<Vec<_>>();
+    reasons.sort_unstable_by(|(left_reason, left_count), (right_reason, right_count)| {
+        right_count
+            .cmp(left_count)
+            .then_with(|| left_reason.cmp(right_reason))
+    });
+    let histogram = reasons
+        .into_iter()
+        .take(5)
+        .map(|(reason, count)| format!("{count}x {reason}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    format!("first_failure={first}; failure_histogram=[{histogram}]")
+}
+
 /// Legacy bounded multi-hop sizing with a deterministic score. Retained for
 /// compatibility/tests; production uses converge_multi_hop_tip_analytical.
 /// The default API above remains max-net-profit compatible for existing callers.
@@ -1752,13 +1787,20 @@ where
         budget: budget_total,
     };
 
+    let mut first_infeasible_reason: Option<(u64, String)> = None;
+    let mut infeasible_reason_counts = HashMap::<String, usize>::new();
     let topology_valid = validate_multi_hop_route_topology(route, dex, view).is_ok();
-    let probe = |amount: u64, st: &mut SearchState| {
+    let mut probe = |amount: u64, st: &mut SearchState| {
         if st.budget == 0 || st.memo.contains_key(&amount) {
             return;
         }
         st.budget -= 1;
         if !topology_valid {
+            let reason = "route topology validation failed".to_string();
+            if first_infeasible_reason.is_none() {
+                first_infeasible_reason = Some((amount, reason.clone()));
+            }
+            *infeasible_reason_counts.entry(reason).or_default() += 1;
             st.budget = 0;
             st.infeasible += 1;
             st.memo.insert(amount, None);
@@ -1791,7 +1833,12 @@ where
                 }
                 st.memo.insert(amount, Some(plan));
             }
-            Err(_) => {
+            Err(error) => {
+                let reason = compact_multi_hop_quote_failure(&error);
+                if first_infeasible_reason.is_none() {
+                    first_infeasible_reason = Some((amount, reason.clone()));
+                }
+                *infeasible_reason_counts.entry(reason).or_default() += 1;
                 st.infeasible += 1;
                 st.memo.insert(amount, None);
             }
@@ -1821,10 +1868,18 @@ where
         }
     }
 
+    let failure_summary = summarize_multi_hop_infeasible_failures(
+        first_infeasible_reason.as_ref(),
+        &infeasible_reason_counts,
+    );
     let chosen = state.best_amount.ok_or_else(|| {
         ArbError::Optimizer(format!(
-            "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}",
-            bounds.min_loan_amount, bounds.max_loan_amount, state.evaluated, state.infeasible
+            "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}; {}",
+            bounds.min_loan_amount,
+            bounds.max_loan_amount,
+            state.evaluated,
+            state.infeasible,
+            failure_summary
         ))
     })?;
     let plan = state.memo.remove(&chosen).flatten().ok_or_else(|| {
@@ -3305,5 +3360,21 @@ mod tests {
         assert_eq!(shim.cost_lamports, 50);
         assert_eq!(shim.gross_profit_raw, 49);
         assert_eq!(shim.net_profit_raw, 20);
+    }
+    #[test]
+    fn multi_hop_failure_summary_keeps_first_failure_and_top_reasons() {
+        let first = Some((1_000, "active bin array missing".to_string()));
+        let counts = HashMap::from([
+            ("missing bin array".to_string(), 4usize),
+            ("tick array decode".to_string(), 2usize),
+            ("zero swap output".to_string(), 1usize),
+        ]);
+
+        let summary = summarize_multi_hop_infeasible_failures(first.as_ref(), &counts);
+
+        assert!(summary.contains("first_failure=amount 1000: active bin array missing"));
+        assert!(summary.contains("4x missing bin array"));
+        assert!(summary.contains("2x tick array decode"));
+        assert!(summary.contains("1x zero swap output"));
     }
 }
