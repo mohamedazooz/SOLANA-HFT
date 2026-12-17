@@ -56,14 +56,15 @@ mod pool_layout {
     pub const CREATOR_FEES_TOKEN_1: usize = 405;
 }
 
-/// CPMM `AmmConfig` payload-relative offsets (deployed layout: rates are u64,
-/// `creator_fee_rate` at 108; the deployed program has no
-/// `creator_fee_share_rate` field — it is carved out of padding in master).
+/// CPMM `AmmConfig` byte offsets in the full account data (including the
+/// 8-byte Anchor discriminator). The first three fee rates follow bump,
+/// disable_create_pool, and index; create_pool_fee follows them at byte 36.
+/// The deployed creator_fee_rate is at byte 108.
 mod config_layout {
-    pub const TRADE_FEE_RATE: usize = 8 + 12;
-    pub const PROTOCOL_FEE_RATE: usize = 8 + 20;
-    pub const FUND_FEE_RATE: usize = 8 + 28;
-    pub const CREATOR_FEE_RATE: usize = 8 + 108;
+    pub const TRADE_FEE_RATE: usize = 12;
+    pub const PROTOCOL_FEE_RATE: usize = 20;
+    pub const FUND_FEE_RATE: usize = 28;
+    pub const CREATOR_FEE_RATE: usize = 108;
 }
 
 /// Fee-rate denominator of the cp-swap program (`FEE_RATE_DENOMINATOR_VALUE`).
@@ -1042,23 +1043,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn amm_config_decoder_checks_anchor_discriminator() {
-        let mut data = vec![0u8; 8 + 116];
+    fn amm_config_decoder_uses_full_account_offsets_not_payload_relative_offsets() {
+        let mut data = vec![0u8; 236];
         data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
-        data[config_layout::TRADE_FEE_RATE..config_layout::TRADE_FEE_RATE + 8]
-            .copy_from_slice(&10_000u64.to_le_bytes());
-        data[config_layout::PROTOCOL_FEE_RATE..config_layout::PROTOCOL_FEE_RATE + 8]
-            .copy_from_slice(&500_000u64.to_le_bytes());
-        data[config_layout::FUND_FEE_RATE..config_layout::FUND_FEE_RATE + 8]
-            .copy_from_slice(&100_000u64.to_le_bytes());
-        data[config_layout::CREATOR_FEE_RATE..config_layout::CREATOR_FEE_RATE + 8]
-            .copy_from_slice(&2_500u64.to_le_bytes());
+
+        // Anchor account layout: discriminator (8), bump (1), disable flag (1),
+        // index (2), then trade/protocol/fund rates. create_pool_fee starts at 36.
+        data[12..20].copy_from_slice(&10_000u64.to_le_bytes());
+        data[20..28].copy_from_slice(&500_000u64.to_le_bytes());
+        data[28..36].copy_from_slice(&100_000u64.to_le_bytes());
+        data[36..44].copy_from_slice(&150_000_000u64.to_le_bytes());
+        data[108..116].copy_from_slice(&2_500u64.to_le_bytes());
 
         let decoded = CpmmAmmConfig::decode(&data).expect("valid AmmConfig");
         assert_eq!(decoded.trade_fee_rate, 10_000);
         assert_eq!(decoded.protocol_fee_rate, 500_000);
         assert_eq!(decoded.fund_fee_rate, 100_000);
         assert_eq!(decoded.creator_fee_rate, 2_500);
+        assert!(
+            decoded.protocol_fee_rate + decoded.fund_fee_rate <= 1_000_000,
+            "protocol/fund fee shares must be fractions of trade_fee, not create_pool_fee"
+        );
 
         data[0] ^= 0xff;
         assert!(CpmmAmmConfig::decode(&data).is_err());
