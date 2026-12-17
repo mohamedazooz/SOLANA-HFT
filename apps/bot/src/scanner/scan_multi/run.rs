@@ -1391,29 +1391,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_subscription_keys_skipped.extend(missing);
                         continue;
                     }
+                    ws_subscription_retry_attempts =
+                        ws_subscription_retry_attempts.saturating_add(missing.len());
+                    let accepted = try_subscribe_ws_account_keys(
+                        &missing,
+                        &ws_urls,
+                        weighted_sharding,
+                        &mut ws_rotation,
+                        ws_shard_size,
+                        &mut feeds,
+                        &mut feed_shard_sizes,
+                    )
+                    .into_iter()
+                    .collect::<HashSet<_>>();
                     for key in missing {
-                        ws_subscription_retry_attempts =
-                            ws_subscription_retry_attempts.saturating_add(1);
-                        if !try_queue_ws_account_key(
-                            key,
-                            &mut ws_account_keys,
-                            &mut subscribed_keys,
-                            effective_ws_subscription_limit,
-                        ) {
-                            ws_subscription_retry_failures =
-                                ws_subscription_retry_failures.saturating_add(1);
-                            ws_subscription_keys_skipped.insert(key);
-                            continue;
-                        }
-                        if try_subscribe_ws_account_key(
-                            key,
-                            &ws_urls,
-                            weighted_sharding,
-                            &mut ws_rotation,
-                            ws_shard_size,
-                            &mut feeds,
-                            &mut feed_shard_sizes,
-                        ) {
+                        if accepted.contains(&key)
+                            && try_queue_ws_account_key(
+                                key,
+                                &mut ws_account_keys,
+                                &mut subscribed_keys,
+                                effective_ws_subscription_limit,
+                            )
+                        {
                             ws_subscription_retry_successes =
                                 ws_subscription_retry_successes.saturating_add(1);
                             ws_subscription_keys_skipped.remove(&key);
@@ -1422,8 +1421,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 routes.push(route_index);
                             }
                         } else {
-                            subscribed_keys.remove(&key);
-                            ws_account_keys.retain(|queued| *queued != key);
                             ws_subscription_retry_failures =
                                 ws_subscription_retry_failures.saturating_add(1);
                             ws_subscription_keys_skipped.insert(key);
@@ -1486,44 +1483,49 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
             // Expand the live pool-state watch set on every successful
             // inventory refresh, independently from RPC route quote eligibility.
+            let mut fresh_pool_watch_keys = Vec::new();
             for pool in &fresh_pools {
                 pool_keys.insert(pool.key);
                 pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
                 for key in [pool.key, pool.vault_x, pool.vault_y] {
-                    if key == Pubkey::default() {
-                        continue;
+                    if key != Pubkey::default() {
+                        pool_universe_watch_keys.insert(key);
+                        if !subscribed_keys.contains(&key) {
+                            fresh_pool_watch_keys.push(key);
+                        }
                     }
-                    pool_universe_watch_keys.insert(key);
-                    if subscribed_keys.contains(&key) {
-                        continue;
-                    }
-                    if !feed_healthy {
-                        ws_subscription_keys_skipped.insert(key);
-                        continue;
-                    }
-                    if !try_queue_ws_account_key(
-                        key,
-                        &mut ws_account_keys,
-                        &mut subscribed_keys,
-                        effective_ws_subscription_limit,
-                    ) {
-                        ws_subscription_keys_skipped.insert(key);
-                        continue;
-                    }
-                    if !try_subscribe_ws_account_key(
-                        key,
-                        &ws_urls,
-                        weighted_sharding,
-                        &mut ws_rotation,
-                        ws_shard_size,
-                        &mut feeds,
-                        &mut feed_shard_sizes,
-                    ) {
-                        subscribed_keys.remove(&key);
-                        ws_account_keys.retain(|queued| *queued != key);
+                }
+            }
+            fresh_pool_watch_keys.sort_unstable();
+            fresh_pool_watch_keys.dedup();
+            if feed_healthy {
+                let accepted = try_subscribe_ws_account_keys(
+                    &fresh_pool_watch_keys,
+                    &ws_urls,
+                    weighted_sharding,
+                    &mut ws_rotation,
+                    ws_shard_size,
+                    &mut feeds,
+                    &mut feed_shard_sizes,
+                )
+                .into_iter()
+                .collect::<HashSet<_>>();
+                for key in fresh_pool_watch_keys {
+                    if accepted.contains(&key)
+                        && try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        )
+                    {
+                        ws_subscription_keys_skipped.remove(&key);
+                    } else {
                         ws_subscription_keys_skipped.insert(key);
                     }
                 }
+            } else {
+                ws_subscription_keys_skipped.extend(fresh_pool_watch_keys);
             }
 
             let mut known_candidate_identities = candidates
@@ -1567,33 +1569,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     && ws_account_keys.len().saturating_add(additional)
                         <= effective_ws_subscription_limit;
                 if can_subscribe_route {
-                    for key in &ordered_monitored_keys {
-                        if subscribed_keys.contains(key) {
-                            continue;
-                        }
-                        if !try_queue_ws_account_key(
-                            *key,
-                            &mut ws_account_keys,
-                            &mut subscribed_keys,
-                            effective_ws_subscription_limit,
-                        ) {
+                    let pending_keys = ordered_monitored_keys
+                        .iter()
+                        .filter(|key| !subscribed_keys.contains(*key))
+                        .copied()
+                        .collect::<Vec<_>>();
+                    let accepted = try_subscribe_ws_account_keys(
+                        &pending_keys,
+                        &ws_urls,
+                        weighted_sharding,
+                        &mut ws_rotation,
+                        ws_shard_size,
+                        &mut feeds,
+                        &mut feed_shard_sizes,
+                    )
+                    .into_iter()
+                    .collect::<HashSet<_>>();
+                    for key in pending_keys {
+                        if accepted.contains(&key)
+                            && try_queue_ws_account_key(
+                                key,
+                                &mut ws_account_keys,
+                                &mut subscribed_keys,
+                                effective_ws_subscription_limit,
+                            )
+                        {
+                            ws_subscription_keys_skipped.remove(&key);
+                        } else {
                             candidate_monitor_complete = false;
-                            ws_subscription_keys_skipped.insert(*key);
-                            continue;
-                        }
-                        if !try_subscribe_ws_account_key(
-                            *key,
-                            &ws_urls,
-                            weighted_sharding,
-                            &mut ws_rotation,
-                            ws_shard_size,
-                            &mut feeds,
-                            &mut feed_shard_sizes,
-                        ) {
-                            subscribed_keys.remove(key);
-                            ws_account_keys.retain(|queued| queued != key);
-                            candidate_monitor_complete = false;
-                            ws_subscription_keys_skipped.insert(*key);
+                            ws_subscription_keys_skipped.insert(key);
                         }
                     }
                 } else {
