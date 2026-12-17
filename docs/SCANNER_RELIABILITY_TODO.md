@@ -19,6 +19,9 @@ also passes.
 - [x] Add focused regression tests for both bounded cache eviction policies.
 - [x] Keep fresh account bytes and same-slot snapshot validation on every quote; only dependency-key closures are cached.
 - [x] Keep execution, signing, and transaction submission outside this scanner change.
+- [x] Batch dynamic route, pool-universe, and retry WebSocket dependency subscriptions by shard instead of issuing one synchronous subscribe/ACK per account.
+- [x] Enforce the configured WebSocket account budget before issuing provider-side subscription batches.
+- [x] Emit dirty-to-completed-quote latency samples and count refreshes exceeding the 200,000 µs target; this is instrumentation, not a passing latency benchmark.
 
 ## Validation gates
 
