@@ -1390,8 +1390,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut next_subscription_retry =
         Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
     let mut ws_subscription_retry_attempts = 0usize;
-    let mut ws_subscription_retry_successes = 0usize;
-    let mut ws_subscription_retry_failures = 0usize;
+    let mut ws_subscription_retry_requests_accepted = 0usize;
+    let mut ws_subscription_retry_requests_not_queued = 0usize;
     let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
@@ -1483,16 +1483,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 effective_ws_subscription_limit,
                             )
                         {
-                            ws_subscription_retry_successes =
-                                ws_subscription_retry_successes.saturating_add(1);
+                            ws_subscription_retry_requests_accepted =
+                                ws_subscription_retry_requests_accepted.saturating_add(1);
                             ws_subscription_keys_skipped.remove(&key);
                             let routes = account_routes.entry(key).or_default();
                             if !routes.contains(&route_index) {
                                 routes.push(route_index);
                             }
                         } else {
-                            ws_subscription_retry_failures =
-                                ws_subscription_retry_failures.saturating_add(1);
+                            ws_subscription_retry_requests_not_queued =
+                                ws_subscription_retry_requests_not_queued.saturating_add(1);
                             ws_subscription_keys_skipped.insert(key);
                         }
                     }
@@ -1990,8 +1990,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .sum::<usize>(),
                     "ws_subscription_retry_interval_ms": ws_subscription_retry_ms,
                     "ws_subscription_retry_attempts": ws_subscription_retry_attempts,
-                    "ws_subscription_retry_successes": ws_subscription_retry_successes,
-                    "ws_subscription_retry_failures": ws_subscription_retry_failures,
+                    "ws_subscription_retry_requests_accepted": ws_subscription_retry_requests_accepted,
+                    "ws_subscription_retry_requests_not_queued": ws_subscription_retry_requests_not_queued,
                     "ws_async_subscription_ack_successes": ws_async_subscription_ack_successes,
                     "ws_async_subscription_ack_failures": ws_async_subscription_ack_failures,
                     "ws_pending_subscription_ack_batches": pending_ws_subscriptions.len(),
