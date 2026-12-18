@@ -166,8 +166,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &loop_def, &flash, &router, &view, bounds, 8, 10_000, 10_000, &costs, None,
     ) {
         Ok(report) => println!(
-            "sizing loan {} net {} evaluated {} infeasible {} refined {} segment_candidates {}",
+            "sizing loan {} flash_fee {} repayment {} gross {} external_cost_lamports {} net {} evaluated {} infeasible {} refined {} segment_candidates {}",
             report.plan.loan_amount,
+            report.plan.flash_terms.origination_fee,
+            report.plan.total_repayment,
+            report.plan.gross_profit_raw,
+            report.plan.cost_lamports,
             report.plan.net_profit_raw,
             report.evaluated,
             report.infeasible,
