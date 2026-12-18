@@ -429,7 +429,7 @@ fn build_fixture_with_reserve(
     reserve_available: u64,
 ) -> StrategyFixture {
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
 
     let loan_mint = Pubkey::new_unique();
     let mid_mint = Pubkey::new_unique();
@@ -1531,7 +1531,7 @@ fn multi_hop_tip_convergence_converges_on_real_adapters() {
     use arb_strategy::{converge_multi_hop_tip_with_sizing, RouteGraph};
 
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
 
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
