@@ -1087,11 +1087,18 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
+        // Raydium SDK V2 defines CLMM price impact from the terminal pool
+        // price (the swap walk's ending sqrt price), not the average
+        // amount_out / amount_in execution price. Keep the average execution
+        // price for routing/accounting, but compare terminal vs initial spot
+        // using exact integer math for SDK parity.
         let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
         let spot_price_x64 = clmm_spot_price_x64(loaded.pool.sqrt_price_x64, zero_for_one);
-        let price_impact_bps = execution_price_x64
-            .zip(spot_price_x64)
-            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+        let price_impact_bps = clmm_price_impact_bps(
+            loaded.pool.sqrt_price_x64,
+            outcome.sqrt_price_end_x64,
+            zero_for_one,
+        );
 
         Ok(ProtocolQuote {
             amount_out,
@@ -1471,7 +1478,6 @@ fn clmm_spot_price_x64(initial_sqrt_price_x64: u128, zero_for_one: bool) -> Opti
 
 /// Exact integer price impact in basis points (`|(P_end - P_0) / P_0| * 10_000`,
 /// rounded half-up) from initial and terminal Q64.64 sqrt prices.
-#[cfg(test)]
 fn clmm_price_impact_bps(
     initial_sqrt_price_x64: u128,
     terminal_sqrt_price_x64: u128,
