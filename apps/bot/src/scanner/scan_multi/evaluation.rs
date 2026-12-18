@@ -344,12 +344,26 @@ fn evaluate_candidate_inner(
         }
         let reverse_input = hop.direction.output_mint;
         let reverse = swap_for_input(pair, reverse_input)?;
-        initial_sets.push(dex.discover_account_keys(
-            &hop.pool,
-            &bootstrap,
-            hop.direction.swap_for_y,
-        )?);
-        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
+        initial_sets.push(
+            dex.discover_account_keys(&hop.pool, &bootstrap, hop.direction.swap_for_y)
+                .map_err(|error| {
+                    format!(
+                        "initial_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
+        initial_sets.push(
+            dex.discover_account_keys(&hop.pool, &bootstrap, reverse)
+                .map_err(|error| {
+                    format!(
+                        "initial_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
     }
     let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
@@ -395,12 +409,26 @@ fn evaluate_candidate_inner(
     for hop in &candidate.route_hops {
         let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
         let reverse = swap_for_input(pair, hop.direction.output_mint)?;
-        refined_sets.push(dex.discover_account_keys(
-            &hop.pool,
-            &discovery_view,
-            hop.direction.swap_for_y,
-        )?);
-        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
+        refined_sets.push(
+            dex.discover_account_keys(&hop.pool, &discovery_view, hop.direction.swap_for_y)
+                .map_err(|error| {
+                    format!(
+                        "refined_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
+        refined_sets.push(
+            dex.discover_account_keys(&hop.pool, &discovery_view, reverse)
+                .map_err(|error| {
+                    format!(
+                        "refined_account_discovery_elapsed_us={}: {error}",
+                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
+                            .unwrap_or(u64::MAX)
+                    )
+                })?,
+        );
     }
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
@@ -556,7 +584,7 @@ fn evaluate_candidate_inner(
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
+            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={} bootstrap_snapshot_us={} initial_account_discovery_us={} discovery_snapshot_us={} refined_account_discovery_us={} final_snapshot_us={} external_costs_us={} optimizer_us={} snapshot_fetch_calls={} discovery_reused_bootstrap={} final_reused_discovery={}",
             cost_quote.priority_fee_source,
             cost_quote.priority_fee_sample_count,
             cost_quote.priority_fee_percentile_bps,
@@ -568,7 +596,17 @@ fn evaluate_candidate_inner(
             cost_quote.costs.network_fee_lamports,
             cost_quote.costs.priority_fee_lamports,
             cost_quote.costs.tip_lamports,
-            cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
+            cost_quote.costs.total_lamports().unwrap_or(u64::MAX),
+            bootstrap_snapshot_elapsed_us,
+            initial_account_discovery_elapsed_us,
+            discovery_snapshot_elapsed_us,
+            refined_account_discovery_elapsed_us,
+            final_snapshot_elapsed_us,
+            external_costs_elapsed_us,
+            u64::try_from(optimizer_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+            snapshot_fetch_calls,
+            discovery_view_reused_bootstrap,
+            final_snapshot_reused_discovery_view
         )
         .into()
     })?;

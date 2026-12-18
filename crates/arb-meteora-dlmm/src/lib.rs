@@ -228,6 +228,20 @@ fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
     ArbError::Protocol(format!("{context}: {e}"))
 }
 
+/// Select the next directional BinArray window without exceeding the risk cap.
+fn next_bin_array_take_count(current: u8, max_bin_arrays: usize) -> Option<u8> {
+    let max_take = u8::try_from(max_bin_arrays).unwrap_or(u8::MAX);
+    if current >= max_take {
+        return None;
+    }
+    Some(
+        current
+            .saturating_mul(2)
+            .max(current.saturating_add(1))
+            .min(max_take),
+    )
+}
+
 /// Adapter for the Meteora DLMM program. [`DexAdapter`] implementation.
 #[derive(Debug, Clone)]
 pub struct MeteoraDlmmAdapter {
@@ -457,47 +471,59 @@ impl MeteoraDlmmAdapter {
         let active_array_idx = BinArray::bin_id_to_bin_array_index(lb_pair.active_id)
             .map_err(|e| protocol_err("active bin array index", e))?;
         let active_needs_ext = !(-512..=511).contains(&active_array_idx);
+        let max_take = u8::try_from(self.max_bin_arrays).unwrap_or(u8::MAX);
+        let mut current_take = take_count.max(1).min(max_take);
 
-        let keys = match get_bin_array_pubkeys_for_swap(
-            *pool,
-            lb_pair,
-            bitmap_ext,
-            swap_for_y.0,
-            take_count,
-        ) {
-            Ok(keys) => keys,
-            Err(e) => {
-                let msg = e.to_string();
-                if bitmap_ext.is_none()
-                    && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
-                {
-                    let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
-                    return Err(ArbError::Risk(RiskRejection::MissingAccount(
-                        ext_key.to_string(),
-                    )));
+        loop {
+            let keys = match get_bin_array_pubkeys_for_swap(
+                *pool,
+                lb_pair,
+                bitmap_ext,
+                swap_for_y.0,
+                current_take,
+            ) {
+                Ok(keys) => keys,
+                Err(error) => {
+                    let message = error.to_string();
+                    if bitmap_ext.is_none()
+                        && (message.contains("BitmapExtensionAccountIsNotProvided")
+                            || active_needs_ext)
+                    {
+                        let extension_key = self.pda_deriver.bitmap_extension(*pool).address;
+                        return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                            extension_key.to_string(),
+                        )));
+                    }
+                    return Err(protocol_err("bin array derivation", error));
                 }
-                return Err(protocol_err("bin array derivation", e));
-            }
-        };
+            };
 
-        if keys.len() > self.max_bin_arrays {
-            return Err(ArbError::Risk(RiskRejection::BinArrayBound {
-                need: keys.len(),
-                max: self.max_bin_arrays,
-            }));
-        }
-        if keys.is_empty() {
+            if keys.len() > self.max_bin_arrays {
+                return Err(ArbError::Risk(RiskRejection::BinArrayBound {
+                    need: keys.len(),
+                    max: self.max_bin_arrays,
+                }));
+            }
+            if !keys.is_empty() {
+                return Ok(keys);
+            }
             if bitmap_ext.is_none() && active_needs_ext {
-                let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
+                let extension_key = self.pda_deriver.bitmap_extension(*pool).address;
                 return Err(ArbError::Risk(RiskRejection::MissingAccount(
-                    ext_key.to_string(),
+                    extension_key.to_string(),
                 )));
             }
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "pool {pool}: no bin array with liquidity within take range {take_count}"
-            ))));
+
+            match next_bin_array_take_count(current_take, self.max_bin_arrays) {
+                Some(next_take) => current_take = next_take,
+                None => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "pool {pool}: no bin array with liquidity after expanding take range from {take_count} to {current_take} (cap {})",
+                        self.max_bin_arrays
+                    ))));
+                }
+            }
         }
-        Ok(keys)
     }
 
     fn required_bin_array_keys(
@@ -1876,6 +1902,26 @@ impl DexAdapter for MeteoraDlmmAdapter {
             accounts,
             data,
         })
+    }
+}
+
+#[cfg(test)]
+mod adaptive_bin_array_discovery_tests {
+    use super::next_bin_array_take_count;
+
+    #[test]
+    fn empty_bin_array_discovery_expands_geometrically_within_the_risk_cap() {
+        assert_eq!(next_bin_array_take_count(6, 8), Some(8));
+        assert_eq!(next_bin_array_take_count(3, 8), Some(6));
+        assert_eq!(next_bin_array_take_count(7, 8), Some(8));
+        assert_eq!(next_bin_array_take_count(8, 8), None);
+    }
+
+    #[test]
+    fn bin_array_discovery_does_not_exceed_u8_or_operator_cap() {
+        assert_eq!(next_bin_array_take_count(250, 255), Some(255));
+        assert_eq!(next_bin_array_take_count(255, 300), None);
+        assert_eq!(next_bin_array_take_count(4, 4), None);
     }
 }
 

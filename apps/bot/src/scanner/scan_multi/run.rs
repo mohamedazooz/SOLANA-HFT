@@ -344,77 +344,24 @@ fn try_queue_ws_account_key(
     true
 }
 
-/// Best-effort live monitoring for an already-schedulable route dependency.
-/// A WS failure must never abort the RPC-based exact-quote queue.
-fn try_subscribe_ws_account_key(
-    key: Pubkey,
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
-    shard_size: usize,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
-) -> bool {
-    if feeds.is_empty() {
-        return false;
-    }
-
-    let safe_error = |error: String| {
-        let mut safe = error;
-        for endpoint in ws_urls {
-            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-        }
-        safe
-    };
-
-    if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
-        let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
-            Ok(feed) => feed,
-            Err(error) => {
-                eprintln!(
-                    "WebSocket dependency connection skipped (account={key}): {}",
-                    safe_error(error.to_string())
-                );
-                return false;
-            }
-        };
-        if let Err(error) = feed.subscribe(&[key]) {
-            eprintln!(
-                "WebSocket dependency subscription skipped (account={key}): {}",
-                safe_error(error.to_string())
-            );
-            return false;
-        }
-        feeds.push(feed);
-        feed_shard_sizes.push(1);
-        return true;
-    }
-
-    let Some(shard) = feeds.len().checked_sub(1) else {
-        return false;
-    };
-    if let Err(error) = feeds[shard].subscribe(&[key]) {
-        eprintln!(
-            "WebSocket dependency subscription skipped (account={key}): {}",
-            safe_error(error.to_string())
-        );
-        return false;
-    }
-    feed_shard_sizes[shard] += 1;
-    true
+/// One asynchronous account-subscription request, owned by its shard until ACK.
+struct PendingWsSubscription {
+    shard_index: usize,
+    request: arb_ingestion::PendingAccountSubscription,
 }
 
-/// Subscribe a dependency set in bounded batches instead of blocking the scanner
-/// once per account. The feed owns ACK tracking; callers publish only keys whose
-/// batch was accepted, preserving the route-to-account reverse index.
+/// Enqueue dependency subscriptions without waiting for server ACKs on the
+/// scanner thread. Dynamic subscriptions use only the final pre-opened shard:
+/// opening another socket is a connection operation and must not block the
+/// latency-sensitive event loop.
 fn try_subscribe_ws_account_keys(
     keys: &[Pubkey],
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
     shard_size: usize,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
+    feeds: &mut [SolanaWebSocketProvider],
+    feed_shard_sizes: &[usize],
+    feed_shard_pending_sizes: &mut [usize],
+    pending_subscriptions: &mut Vec<PendingWsSubscription>,
+    pending_ws_subscription_keys: &mut HashSet<Pubkey>,
 ) -> Vec<Pubkey> {
     if feeds.is_empty() || shard_size == 0 {
         return Vec::new();
@@ -429,53 +376,189 @@ fn try_subscribe_ws_account_keys(
     let mut accepted = Vec::with_capacity(pending.len());
 
     while !pending.is_empty() {
-        if feed_shard_sizes.last().copied().unwrap_or(shard_size) >= shard_size {
-            match connect_ws_shard(ws_urls, weighted, rotation) {
-                Ok(feed) => {
-                    feeds.push(feed);
-                    feed_shard_sizes.push(0);
-                }
-                Err(error) => {
-                    eprintln!("WebSocket dependency shard creation failed: {}", {
-                        let mut safe = error.to_string();
-                        for endpoint in ws_urls {
-                            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-                        }
-                        safe
-                    });
-                    break;
-                }
-            }
-        }
-
         let Some(shard_index) = feeds.len().checked_sub(1) else {
             break;
         };
-        let current = feed_shard_sizes.get(shard_index).copied().unwrap_or(shard_size);
-        let capacity = shard_size.saturating_sub(current);
+        let confirmed = feed_shard_sizes.get(shard_index).copied().unwrap_or(0);
+        let in_flight = feed_shard_pending_sizes
+            .get(shard_index)
+            .copied()
+            .unwrap_or(0);
+        let capacity = shard_size.saturating_sub(confirmed.saturating_add(in_flight));
         if capacity == 0 {
+            // Do not open a new socket from the hot event loop. The startup
+            // shard/account budget must be configured for the required universe.
             break;
         }
+
         let take = capacity.min(pending.len());
         let batch = pending.drain(..take).collect::<Vec<_>>();
-        match feeds[shard_index].subscribe(&batch) {
-            Ok(()) => {
-                feed_shard_sizes[shard_index] =
-                    feed_shard_sizes[shard_index].saturating_add(batch.len());
+        match feeds[shard_index].request_subscribe(&batch) {
+            Ok(Some(request)) => {
+                feed_shard_pending_sizes[shard_index] =
+                    feed_shard_pending_sizes[shard_index].saturating_add(batch.len());
+                pending_subscriptions.push(PendingWsSubscription {
+                    shard_index,
+                    request,
+                });
+                pending_ws_subscription_keys.extend(batch.iter().copied());
                 accepted.extend(batch);
             }
+            Ok(None) => {
+                // The provider already owns an active or pending request but
+                // this scanner has no matching local ACK record. Do not report
+                // it as newly subscribed; a later reconciliation can retry.
+                break;
+            }
             Err(error) => {
-                let mut safe = error.to_string();
-                for endpoint in ws_urls {
-                    safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-                }
-                eprintln!("WebSocket dependency batch subscription failed: {safe}");
+                eprintln!("WebSocket async subscription enqueue failed: {error}");
                 break;
             }
         }
     }
 
     accepted
+}
+
+/// Drain accountSubscribe ACKs without blocking WS event ingestion. Successful
+/// ACKs invalidate affected route quotes once more so the first quote after
+/// subscription closes the snapshot-to-subscription race.
+/// A route is complete only when every required key is locally tracked and
+/// the server has acknowledged it. Pending requests must never inflate coverage.
+fn route_monitor_is_complete(
+    required_keys: &HashSet<Pubkey>,
+    subscribed_keys: &HashSet<Pubkey>,
+    pending_ws_subscription_keys: &HashSet<Pubkey>,
+) -> bool {
+    required_keys
+        .iter()
+        .all(|key| subscribed_keys.contains(key) && !pending_ws_subscription_keys.contains(key))
+}
+
+/// Return only keys that have not already been accepted locally. A key awaiting
+/// ACK is already in subscribed_keys; it must not block requesting other
+/// missing dependencies for the same route.
+fn missing_route_monitor_keys(
+    required_keys: &HashSet<Pubkey>,
+    subscribed_keys: &HashSet<Pubkey>,
+) -> Vec<Pubkey> {
+    let mut missing = required_keys
+        .iter()
+        .filter(|key| !subscribed_keys.contains(*key))
+        .copied()
+        .collect::<Vec<_>>();
+    missing.sort_unstable();
+    missing
+}
+
+struct WsSubscriptionAckState<'a> {
+    feeds: &'a mut [SolanaWebSocketProvider],
+    pending_subscriptions: &'a mut Vec<PendingWsSubscription>,
+    feed_shard_pending_sizes: &'a mut [usize],
+    feed_shard_sizes: &'a mut [usize],
+    ws_account_keys: &'a mut Vec<Pubkey>,
+    subscribed_keys: &'a mut HashSet<Pubkey>,
+    ws_subscription_keys_skipped: &'a mut HashSet<Pubkey>,
+    pending_ws_subscription_keys: &'a mut HashSet<Pubkey>,
+    account_routes: &'a mut HashMap<Pubkey, Vec<usize>>,
+    route_monitor_complete: &'a mut [bool],
+    route_monitor_accounts: &'a [HashSet<Pubkey>],
+    route_revisions: &'a mut [u64],
+    dirty_routes: &'a mut BTreeSet<usize>,
+    dirty_since: &'a mut HashMap<usize, Instant>,
+}
+
+impl WsSubscriptionAckState<'_> {
+    fn poll(self) -> (usize, usize, usize) {
+        let Self {
+            feeds,
+            pending_subscriptions,
+            feed_shard_pending_sizes,
+            feed_shard_sizes,
+            ws_account_keys,
+            subscribed_keys,
+            ws_subscription_keys_skipped,
+            pending_ws_subscription_keys,
+            account_routes,
+            route_monitor_complete,
+            route_monitor_accounts,
+            route_revisions,
+            dirty_routes,
+            dirty_since,
+        } = self;
+
+        let mut successful_keys = 0usize;
+        let mut failed_keys = 0usize;
+        let mut marked_dirty = 0usize;
+        let mut index = 0usize;
+
+        while index < pending_subscriptions.len() {
+            let result = match pending_subscriptions[index].request.try_result() {
+                Ok(Some(result)) => result,
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Err(error) => Err(format!("subscription ACK channel closed: {error}")),
+            };
+
+            let pending = pending_subscriptions.swap_remove(index);
+            let shard_index = pending.shard_index;
+            let acknowledged = result.is_ok();
+            let keys = match feeds.get_mut(shard_index) {
+                Some(feed) => feed.finish_subscription_request(pending.request, acknowledged),
+                None => Vec::new(),
+            };
+            if let Some(pending_count) = feed_shard_pending_sizes.get_mut(shard_index) {
+                *pending_count = pending_count.saturating_sub(keys.len());
+            }
+
+            if acknowledged {
+                if let Some(shard_count) = feed_shard_sizes.get_mut(shard_index) {
+                    *shard_count = shard_count.saturating_add(keys.len());
+                }
+                let mut affected_routes = HashSet::new();
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.remove(key);
+                    if let Some(routes) = account_routes.get(key) {
+                        affected_routes.extend(routes.iter().copied());
+                    }
+                }
+                bump_route_revisions(affected_routes.iter().copied(), route_revisions);
+                let (marked, _) =
+                    mark_routes_dirty(affected_routes, dirty_routes, dirty_since, Instant::now());
+                marked_dirty = marked_dirty.saturating_add(marked);
+                successful_keys = successful_keys.saturating_add(keys.len());
+            } else {
+                let failed = keys.iter().copied().collect::<HashSet<_>>();
+                subscribed_keys.retain(|key| !failed.contains(key));
+                ws_account_keys.retain(|key| !failed.contains(key));
+                for key in &keys {
+                    pending_ws_subscription_keys.remove(key);
+                    ws_subscription_keys_skipped.insert(*key);
+                    account_routes.remove(key);
+                }
+                failed_keys = failed_keys.saturating_add(keys.len());
+                if let Err(reason) = result {
+                    eprintln!("WebSocket account subscription ACK failed: {reason}");
+                }
+            }
+        }
+
+        for (complete, required_keys) in route_monitor_complete
+            .iter_mut()
+            .zip(route_monitor_accounts.iter())
+        {
+            *complete = route_monitor_is_complete(
+                required_keys,
+                subscribed_keys,
+                pending_ws_subscription_keys,
+            );
+        }
+
+        (successful_keys, failed_keys, marked_dirty)
+    }
 }
 
 type RescanCandidateIdentity = (
@@ -1171,6 +1254,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    let mut feed_shard_keys: Vec<Vec<Pubkey>> = Vec::new();
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
@@ -1215,7 +1299,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         feeds.push(feed);
         feed_shard_sizes.push(chunk.len());
+        feed_shard_keys.push(chunk.to_vec());
     }
+    // Keep account keys grouped by their original shard. Filtering unhealthy
+    // shards in-place would shift offsets and misattribute keys from later,
+    // healthy shards when computing server-confirmed coverage.
+    ws_account_keys = feed_shard_keys.into_iter().flatten().collect();
     let shard_confirmation = feeds
         .iter()
         .zip(feed_shard_sizes.iter())
@@ -1226,36 +1315,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
         &shard_confirmation,
     );
-    // Keep only keys belonging to acknowledged healthy shards. This also lets
-    // a later inventory refresh retry keys left behind by a failed WS shard.
-    ws_account_keys.retain(|key| confirmed_keys.contains(key));
-    subscribed_keys = confirmed_keys;
+    // Keep the local request-accepted set separate from the server-confirmed
+    // keys used for coverage. Preserve the shard-contiguous key order above.
+    subscribed_keys = ws_account_keys.iter().copied().collect();
     for (complete, required_keys) in route_monitor_complete
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
-        *complete = required_keys
-            .iter()
-            .all(|key| subscribed_keys.contains(key));
+        *complete = required_keys.iter().all(|key| confirmed_keys.contains(key));
     }
     if feeds.len() != expected_ws_shards || feeds.is_empty() {
         eprintln!(
             "WebSocket coverage degraded: confirmed_shards={}/{}, confirmed_accounts={}; RPC exact quotes remain enabled for {} queued routes",
             feeds.len(),
             expected_ws_shards,
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             candidates.len()
         );
     } else {
         eprintln!(
             "WebSocket service ready: confirmed_accounts={}, connected_shards={}, shard_size={}, cluster={}",
-            ws_account_keys.len(),
+            confirmed_keys.len(),
             feeds.len(),
             ws_shard_size,
             cluster
         );
     }
 
+    let mut feed_shard_pending_sizes = vec![0usize; feeds.len()];
+    let mut pending_ws_subscriptions = Vec::<PendingWsSubscription>::new();
+    let mut pending_ws_subscription_keys = HashSet::<Pubkey>::new();
+    let mut ws_async_subscription_ack_successes = 0usize;
+    let mut ws_async_subscription_ack_failures = 0usize;
     let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
@@ -1288,6 +1379,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // Queue wait and actual quote duration are separate metrics. The old
     // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
+    let mut reevaluation_latency_over_200ms_count = 0usize;
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = ws_feed_set_is_healthy(
         feeds.len(),
@@ -1352,12 +1444,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut next_subscription_retry =
         Instant::now() + Duration::from_millis(ws_subscription_retry_ms);
     let mut ws_subscription_retry_attempts = 0usize;
-    let mut ws_subscription_retry_successes = 0usize;
-    let mut ws_subscription_retry_failures = 0usize;
+    let mut ws_subscription_retry_requests_accepted = 0usize;
+    let mut ws_subscription_retry_requests_not_queued = 0usize;
     let websocket_watch_started_at = Instant::now();
 
     while watch_seconds == 0 || Instant::now() < deadline {
         ws_loop_iterations += 1;
+
+        let (ack_successes, ack_failures, ack_marked_dirty) = WsSubscriptionAckState {
+            feeds: &mut feeds,
+            pending_subscriptions: &mut pending_ws_subscriptions,
+            feed_shard_pending_sizes: &mut feed_shard_pending_sizes,
+            feed_shard_sizes: &mut feed_shard_sizes,
+            ws_account_keys: &mut ws_account_keys,
+            subscribed_keys: &mut subscribed_keys,
+            ws_subscription_keys_skipped: &mut ws_subscription_keys_skipped,
+            pending_ws_subscription_keys: &mut pending_ws_subscription_keys,
+            account_routes: &mut account_routes,
+            route_monitor_complete: &mut route_monitor_complete,
+            route_monitor_accounts: &route_monitor_accounts,
+            route_revisions: &mut route_revisions,
+            dirty_routes: &mut dirty_routes,
+            dirty_since: &mut dirty_since,
+        }
+        .poll();
+        ws_async_subscription_ack_successes =
+            ws_async_subscription_ack_successes.saturating_add(ack_successes);
+        ws_async_subscription_ack_failures =
+            ws_async_subscription_ack_failures.saturating_add(ack_failures);
+        ws_routes_marked_dirty = ws_routes_marked_dirty.saturating_add(ack_marked_dirty);
 
         // Retry only incomplete route dependency sets, at a bounded cadence.
         // This repairs transient accountSubscribe failures without polling account
@@ -1365,21 +1480,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if Instant::now() >= next_subscription_retry {
             if feed_healthy {
                 for route_index in 0..route_monitor_accounts.len() {
-                    if route_monitor_complete.get(route_index).copied().unwrap_or(false) {
+                    if route_monitor_complete
+                        .get(route_index)
+                        .copied()
+                        .unwrap_or(false)
+                    {
                         continue;
                     }
                     let Some(required_keys) = route_monitor_accounts.get(route_index) else {
                         continue;
                     };
-                    let mut missing = required_keys
-                        .iter()
-                        .filter(|key| !subscribed_keys.contains(*key))
-                        .copied()
-                        .collect::<Vec<_>>();
-                    missing.sort_unstable();
+                    let missing = missing_route_monitor_keys(required_keys, &subscribed_keys);
                     if missing.is_empty() {
                         if let Some(complete) = route_monitor_complete.get_mut(route_index) {
-                            *complete = true;
+                            *complete = route_monitor_is_complete(
+                                required_keys,
+                                &subscribed_keys,
+                                &pending_ws_subscription_keys,
+                            );
                         }
                         continue;
                     }
@@ -1395,12 +1513,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_subscription_retry_attempts.saturating_add(missing.len());
                     let accepted = try_subscribe_ws_account_keys(
                         &missing,
-                        &ws_urls,
-                        weighted_sharding,
-                        &mut ws_rotation,
                         ws_shard_size,
                         &mut feeds,
-                        &mut feed_shard_sizes,
+                        &feed_shard_sizes,
+                        &mut feed_shard_pending_sizes,
+                        &mut pending_ws_subscriptions,
+                        &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -1413,21 +1531,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 effective_ws_subscription_limit,
                             )
                         {
-                            ws_subscription_retry_successes =
-                                ws_subscription_retry_successes.saturating_add(1);
+                            ws_subscription_retry_requests_accepted =
+                                ws_subscription_retry_requests_accepted.saturating_add(1);
                             ws_subscription_keys_skipped.remove(&key);
                             let routes = account_routes.entry(key).or_default();
                             if !routes.contains(&route_index) {
                                 routes.push(route_index);
                             }
                         } else {
-                            ws_subscription_retry_failures =
-                                ws_subscription_retry_failures.saturating_add(1);
+                            ws_subscription_retry_requests_not_queued =
+                                ws_subscription_retry_requests_not_queued.saturating_add(1);
                             ws_subscription_keys_skipped.insert(key);
                         }
                     }
                     if let Some(complete) = route_monitor_complete.get_mut(route_index) {
-                        *complete = required_keys.iter().all(|key| subscribed_keys.contains(key));
+                        *complete = route_monitor_is_complete(
+                            required_keys,
+                            &subscribed_keys,
+                            &pending_ws_subscription_keys,
+                        );
                     }
                 }
             }
@@ -1515,12 +1637,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let admitted_set = admitted.iter().copied().collect::<HashSet<_>>();
                 let accepted = try_subscribe_ws_account_keys(
                     &admitted,
-                    &ws_urls,
-                    weighted_sharding,
-                    &mut ws_rotation,
                     ws_shard_size,
                     &mut feeds,
-                    &mut feed_shard_sizes,
+                    &feed_shard_sizes,
+                    &mut feed_shard_pending_sizes,
+                    &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                 )
                 .into_iter()
                 .collect::<HashSet<_>>();
@@ -1591,12 +1713,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .collect::<Vec<_>>();
                     let accepted = try_subscribe_ws_account_keys(
                         &pending_keys,
-                        &ws_urls,
-                        weighted_sharding,
-                        &mut ws_rotation,
                         ws_shard_size,
                         &mut feeds,
-                        &mut feed_shard_sizes,
+                        &feed_shard_sizes,
+                        &mut feed_shard_pending_sizes,
+                        &mut pending_ws_subscriptions,
+                        &mut pending_ws_subscription_keys,
                     )
                     .into_iter()
                     .collect::<HashSet<_>>();
@@ -1918,8 +2040,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .sum::<usize>(),
                     "ws_subscription_retry_interval_ms": ws_subscription_retry_ms,
                     "ws_subscription_retry_attempts": ws_subscription_retry_attempts,
-                    "ws_subscription_retry_successes": ws_subscription_retry_successes,
-                    "ws_subscription_retry_failures": ws_subscription_retry_failures,
+                    "ws_subscription_retry_requests_accepted": ws_subscription_retry_requests_accepted,
+                    "ws_subscription_retry_requests_not_queued": ws_subscription_retry_requests_not_queued,
+                    "ws_async_subscription_ack_successes": ws_async_subscription_ack_successes,
+                    "ws_async_subscription_ack_failures": ws_async_subscription_ack_failures,
+                    "ws_pending_subscription_ack_batches": pending_ws_subscriptions.len(),
+                    "ws_pending_subscription_keys": pending_ws_subscription_keys.len(),
                     "ws_route_trigger_events": ws_route_trigger_events,
                     "routes_marked_dirty": ws_routes_marked_dirty,
                     "coalesced_dirty_marks": ws_coalesced_dirty_marks,
@@ -1940,6 +2066,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
                     "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
                     "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
+                    "reevaluation_latency_over_200ms_count": reevaluation_latency_over_200ms_count,
+                    "reevaluation_latency_slo_target_us": 200_000,
                     "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
                     "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
                     "head_slot": ws_head_slot
@@ -1988,6 +2116,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     reevaluation_latency_samples_us.drain(..2_048);
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
+                if elapsed_us > 200_000 {
+                    reevaluation_latency_over_200ms_count =
+                        reevaluation_latency_over_200ms_count.saturating_add(1);
+                }
             }
 
             // Keep old keys (safe, sometimes noisy) and add newly selected
@@ -2045,12 +2177,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             if !newly_discovered.is_empty() && feed_healthy {
                 let accepted = try_subscribe_ws_account_keys(
                     &newly_discovered,
-                    &ws_urls,
-                    weighted_sharding,
-                    &mut ws_rotation,
                     ws_shard_size,
                     &mut feeds,
-                    &mut feed_shard_sizes,
+                    &feed_shard_sizes,
+                    &mut feed_shard_pending_sizes,
+                    &mut pending_ws_subscriptions,
+                    &mut pending_ws_subscription_keys,
                 )
                 .into_iter()
                 .collect::<HashSet<_>>();
@@ -2620,7 +2752,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
-            "max_parallel_reeval_workers": 4,
+            "max_parallel_reeval_workers": 8,
             "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
             "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
             "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
@@ -2803,6 +2935,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "ws_reevaluation_duration_p95_us",
         latency_percentile_us(&reevaluation_duration_samples_us, 95)
+    );
+    put!(
+        "ws_async_subscription_ack_successes",
+        ws_async_subscription_ack_successes
+    );
+    put!(
+        "ws_async_subscription_ack_failures",
+        ws_async_subscription_ack_failures
+    );
+    put!(
+        "ws_pending_subscription_ack_batches_at_shutdown",
+        pending_ws_subscriptions.len()
+    );
+    put!(
+        "ws_pending_subscription_keys_at_shutdown",
+        pending_ws_subscription_keys.len()
     );
     put!("ws_subscription_shard_count", feeds.len());
     put!("ws_shard_size", ws_shard_size);
@@ -3056,5 +3204,45 @@ mod route_queue_tests {
         assert!(!confirmed.contains(&keys[2]));
         assert!(!confirmed.contains(&keys[3]));
         assert!(confirmed.contains(&keys[4]));
+    }
+}
+
+#[cfg(test)]
+mod route_monitor_subscription_tests {
+    use super::{missing_route_monitor_keys, route_monitor_is_complete, Pubkey};
+    use std::collections::HashSet;
+
+    #[test]
+    fn pending_ack_does_not_block_retry_of_other_missing_route_dependencies() {
+        let pending_key = Pubkey::new_unique();
+        let missing_key = Pubkey::new_unique();
+        let required = HashSet::from([pending_key, missing_key]);
+        let subscribed = HashSet::from([pending_key]);
+
+        assert_eq!(
+            missing_route_monitor_keys(&required, &subscribed),
+            vec![missing_key]
+        );
+    }
+
+    #[test]
+    fn pending_or_unrequested_keys_never_mark_a_route_complete() {
+        let acknowledged_key = Pubkey::new_unique();
+        let pending_key = Pubkey::new_unique();
+        let required = HashSet::from([acknowledged_key, pending_key]);
+        let subscribed = HashSet::from([acknowledged_key, pending_key]);
+        let pending = HashSet::from([pending_key]);
+
+        assert!(!route_monitor_is_complete(&required, &subscribed, &pending));
+        assert!(route_monitor_is_complete(
+            &required,
+            &subscribed,
+            &HashSet::new()
+        ));
+        assert!(!route_monitor_is_complete(
+            &required,
+            &HashSet::from([acknowledged_key]),
+            &HashSet::new()
+        ));
     }
 }
