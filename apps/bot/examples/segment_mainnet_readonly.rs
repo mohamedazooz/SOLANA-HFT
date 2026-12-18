@@ -3,7 +3,7 @@
 //! Fetches accounts and quotes only. It never signs, simulates a submission,
 //! or sends a transaction.
 
-use arb_kamino_klend::KaminoKlendAdapter;
+use arb_kamino_klend::{KaminoKlendAdapter, DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF};
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, MultiDexRouter};
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID};
@@ -64,7 +64,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let dlmm = MeteoraDlmmAdapter::new(MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID, 4, 8, slot_skew)?;
     let clmm = RaydiumClmmAdapter::mainnet(slot_skew)?;
     let cpmm = RaydiumCpmmAdapter::mainnet(slot_skew)?;
-    let flash = KaminoKlendAdapter::mainnet(slot_skew);
+    let minimum_flash_loan_fee_sf = match std::env::var("MIN_FLASH_LOAN_FEE_SF") {
+        Ok(raw) => raw.parse::<u64>()?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF,
+        Err(error) => return Err(error.into()),
+    };
+    let flash = KaminoKlendAdapter::mainnet(slot_skew)
+        .with_minimum_flash_loan_fee_sf(minimum_flash_loan_fee_sf)?;
+    println!("Kamino minimum modeled fee sf={minimum_flash_loan_fee_sf}");
     let router = MultiDexRouter::new(vec![
         Arc::new(dlmm) as Arc<dyn DexAdapter>,
         Arc::new(clmm),
