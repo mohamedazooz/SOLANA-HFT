@@ -152,10 +152,16 @@ fn parse_simulation_units_consumed(value: &serde_json::Value) -> ArbResult<u64> 
 }
 
 /// RPC blockhash transport with short TTL caching (B1) and immediate
+#[derive(Default)]
+pub(crate) struct BlockhashCache {
+    pub(crate) blockhash: Option<(Instant, BlockhashContext)>,
+    pub(crate) height: Option<(Instant, u64)>,
+}
+
 /// pooled failover across all configured RPC endpoints on 429 or transport error.
 pub(crate) struct RpcBlockhashSource {
     pub(crate) transport: Arc<PooledRpcTransport>,
-    pub(crate) cache: Mutex<Option<(Instant, BlockhashContext, u64)>>,
+    pub(crate) cache: Mutex<BlockhashCache>,
     pub(crate) ttl: Duration,
 }
 
@@ -163,7 +169,7 @@ impl RpcBlockhashSource {
     pub(crate) fn new(transport: Arc<PooledRpcTransport>) -> Self {
         Self {
             transport,
-            cache: Mutex::new(None),
+            cache: Mutex::new(BlockhashCache::default()),
             ttl: Duration::from_millis(400),
         }
     }
@@ -172,7 +178,7 @@ impl RpcBlockhashSource {
 impl BlockhashSource for RpcBlockhashSource {
     fn latest_blockhash(&self) -> ArbResult<BlockhashContext> {
         if let Ok(guard) = self.cache.lock() {
-            if let Some((fetched_at, ctx, _)) = guard.as_ref() {
+            if let Some((fetched_at, ctx)) = guard.blockhash.as_ref() {
                 if fetched_at.elapsed() < self.ttl {
                     return Ok(*ctx);
                 }
@@ -211,14 +217,16 @@ impl BlockhashSource for RpcBlockhashSource {
             hash,
             last_valid_block_height,
         };
-        if let Ok(height_val) = self
+        let fetched_at = Instant::now();
+        let height = self
             .transport
             .call_with_failover("getBlockHeight", json!([{"commitment": "confirmed"}]))
-        {
-            if let Some(height) = height_val.as_u64() {
-                if let Ok(mut guard) = self.cache.lock() {
-                    *guard = Some((Instant::now(), ctx, height));
-                }
+            .ok()
+            .and_then(|val| val.as_u64());
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.blockhash = Some((fetched_at, ctx));
+            if let Some(h) = height {
+                guard.height = Some((Instant::now(), h));
             }
         }
         Ok(ctx)
@@ -226,7 +234,7 @@ impl BlockhashSource for RpcBlockhashSource {
 
     fn block_height(&self) -> ArbResult<u64> {
         if let Ok(guard) = self.cache.lock() {
-            if let Some((fetched_at, _, height)) = guard.as_ref() {
+            if let Some((fetched_at, height)) = guard.height.as_ref() {
                 if fetched_at.elapsed() < self.ttl {
                     return Ok(*height);
                 }
@@ -235,11 +243,15 @@ impl BlockhashSource for RpcBlockhashSource {
         let val = self
             .transport
             .call_with_failover("getBlockHeight", json!([{"commitment": "confirmed"}]))?;
-        val.as_u64().ok_or_else(|| {
+        let height = val.as_u64().ok_or_else(|| {
             ArbError::Provider(arb_errors::ProviderError::Transport(
                 "getBlockHeight: response is not u64".into(),
             ))
-        })
+        })?;
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.height = Some((Instant::now(), height));
+        }
+        Ok(height)
     }
 }
 
@@ -275,26 +287,39 @@ impl Submitter for KeypairSubmitter {
         _sealed: &SealedV1,
         wire_b64: &str,
     ) -> ArbResult<Signature> {
-        let result = self.transport.call_url(
+        send_signed_wire(
+            &self.transport,
             &self.rpc_url,
-            "sendTransaction",
-            json!([
-                wire_b64,
-                {
-                    "encoding": "base64",
-                    "skipPreflight": self.skip_preflight,
-                    "preflightCommitment": "confirmed"
-                }
-            ]),
-        )?;
-        result
-            .as_str()
-            .ok_or_else(|| {
-                ArbError::Executor("sendTransaction: result is not a signature string".to_string())
-            })?
-            .parse::<Signature>()
-            .map_err(|e| ArbError::Executor(format!("sendTransaction: bad signature: {e}")))
+            wire_b64,
+            self.skip_preflight,
+        )
     }
+}
+
+fn send_signed_wire(
+    transport: &PooledRpcTransport,
+    rpc_url: &str,
+    wire_b64: &str,
+    skip_preflight: bool,
+) -> ArbResult<Signature> {
+    let mut options = serde_json::Map::new();
+    options.insert("encoding".into(), json!("base64"));
+    options.insert("skipPreflight".into(), json!(skip_preflight));
+    options.insert("preflightCommitment".into(), json!("confirmed"));
+    if skip_preflight {
+        options.insert("maxRetries".into(), json!(0));
+    }
+    let params = json!([wire_b64, serde_json::Value::Object(options)]);
+    let result = transport
+        .call_with_failover("sendTransaction", params.clone())
+        .or_else(|_| transport.call_url(rpc_url, "sendTransaction", params))?;
+    result
+        .as_str()
+        .ok_or_else(|| {
+            ArbError::Executor("sendTransaction: result is not a signature string".to_string())
+        })?
+        .parse::<Signature>()
+        .map_err(|e| ArbError::Executor(format!("sendTransaction: bad signature: {e}")))
 }
 
 /// SPL Associated Token Account program (verified against the SPL
@@ -325,5 +350,161 @@ mod simulation_cu_tests {
         );
         assert!(parse_simulation_units_consumed(&json!({"logs": []})).is_err());
         assert!(parse_simulation_units_consumed(&json!({"unitsConsumed": null})).is_err());
+    }
+
+    fn drain_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if let Some(headers_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if request.len() >= headers_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[test]
+    fn block_height_populates_cache_on_miss() {
+        use arb_executor::BlockhashSource;
+        use arb_provider::{PooledRpcTransport, RpcTransportPolicy};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = drain_http_request(&mut stream);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let body = json!({"jsonrpc":"2.0","id":1,"result":987_654u64}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+
+        let transport = Arc::new(
+            PooledRpcTransport::new(
+                vec![format!("http://{addr}")],
+                RpcTransportPolicy::default(),
+            )
+            .expect("transport"),
+        );
+        let source = super::RpcBlockhashSource::new(transport);
+        assert_eq!(source.block_height().expect("first height"), 987_654);
+        assert_eq!(source.block_height().expect("cached height"), 987_654);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn keypair_submitter_uses_failover_and_sets_max_retries_zero_on_skip_preflight() {
+        use arb_provider::{PooledRpcTransport, RpcTransportPolicy};
+        use solana_sdk::signature::Signature;
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+
+        let bad_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind bad rpc");
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let bad_handle = std::thread::spawn(move || {
+            let (mut stream, _) = bad_listener.accept().unwrap();
+            let _ = drain_http_request(&mut stream);
+            let body = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"busy"}})
+                .to_string();
+            let resp = format!(
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+
+        let expected_sig = Signature::from([7u8; 64]);
+        let good_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind good rpc");
+        let good_addr = good_listener.local_addr().unwrap();
+        let expected_sig_str = expected_sig.to_string();
+        let good_handle = std::thread::spawn(move || {
+            let (mut stream, _) = good_listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            let body_start = loop {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..body_start]).unwrap();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap();
+            while request.len() < body_start + content_length {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
+            assert_eq!(parsed["method"], "sendTransaction");
+            assert_eq!(parsed["params"][1]["encoding"], "base64");
+            assert_eq!(parsed["params"][1]["skipPreflight"], true);
+            assert_eq!(parsed["params"][1]["maxRetries"], 0);
+            let body = json!({"jsonrpc":"2.0","id":1,"result":expected_sig_str}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let transport = Arc::new(
+            PooledRpcTransport::new(
+                vec![format!("http://{bad_addr}"), format!("http://{good_addr}")],
+                RpcTransportPolicy::default(),
+            )
+            .expect("transport"),
+        );
+        let sig = super::send_signed_wire(&transport, &format!("http://{bad_addr}"), "AQID", true)
+            .expect("failover sendTransaction succeeds");
+        assert_eq!(sig, expected_sig);
+        bad_handle.join().unwrap();
+        good_handle.join().unwrap();
     }
 }

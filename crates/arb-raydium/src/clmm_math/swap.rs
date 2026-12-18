@@ -63,6 +63,26 @@ impl From<ClmmWalkError> for ArbError {
     }
 }
 
+/// Cumulative pool-input consumed to reach the next initialized ticks.
+///
+/// The quote walk fills this only when the caller asks for breakpoints.
+/// Amounts are the walk's own consumed input (after the adapter has removed
+/// an input transfer fee). They are not a second fee model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoundaryRecord {
+    pub capacities: [u128; 4],
+    pub len: usize,
+}
+
+impl BoundaryRecord {
+    pub fn new() -> Self {
+        Self {
+            capacities: [0; 4],
+            len: 0,
+        }
+    }
+}
+
 /// Aggregated result of a full base-input walk, per `SwapInternalResult` +
 /// `settle_amounts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +119,11 @@ pub struct ClmmSwapContext<'a> {
     /// failing (the walk then measures absorbable depth with the accounts
     /// actually available).
     pub depth_mode: bool,
+    /// When set, record the cumulative input that reaches each of the next
+    /// four initialized ticks, then stop. Quote callers leave this `None`.
+    /// A limit-order tick ends the recording without failing the walk, so
+    /// ticks already crossed remain usable breakpoints.
+    pub boundaries: Option<&'a mut BoundaryRecord>,
 }
 
 /// Load a tick array through the context and verify pool ownership and the
@@ -476,6 +501,31 @@ pub fn clmm_swap_exact_base_input_with_limits(
             .map_err(ClmmWalkError::Fatal)?;
 
             if step.sqrt_price_next_x64 == sqrt_price_next_tick {
+                // The amount consumed so far is the gross pool input that
+                // reaches this initialized tick, including every dynamic-fee
+                // substep inside the same tick interval.
+                let mut stop_for_boundaries = false;
+                if ctx.boundaries.is_some() {
+                    let consumed = amount_specified.checked_sub(remaining);
+                    if let (Some(consumed), Some(boundaries)) = (consumed, ctx.boundaries.as_mut())
+                    {
+                        if consumed > 0 {
+                            let cumulative = u128::from(consumed);
+                            let grows = boundaries.len == 0
+                                || cumulative > boundaries.capacities[boundaries.len - 1];
+                            if grows && boundaries.len < 4 {
+                                boundaries.capacities[boundaries.len] = cumulative;
+                                boundaries.len += 1;
+                            }
+                        }
+                        if boundaries.len == 4 || next_initialized_tick.has_limit_orders() {
+                            stop_for_boundaries = true;
+                        }
+                    }
+                }
+                if stop_for_boundaries {
+                    break 'walk;
+                }
                 // Crossed the initialized tick. Limit-order ticks remain
                 // unsupported and are rejected conservatively.
                 if next_initialized_tick.has_limit_orders() {

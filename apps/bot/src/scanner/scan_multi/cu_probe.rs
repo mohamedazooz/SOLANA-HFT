@@ -75,14 +75,10 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
     };
     let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     let wsol_reserve = best_reserve
-        .get(&WSOL_MINT)
-        .map(|reserve| reserve.key)
-        .or_else(|| {
-            reserves
-                .iter()
-                .find(|reserve| reserve.mint == WSOL_MINT)
-                .map(|r| r.key)
-        });
+        .values()
+        .filter(|reserve| reserve.mint == WSOL_MINT)
+        .max_by_key(|reserve| reserve.available_liquidity)
+        .map(|reserve| reserve.key);
     let candidates = build_candidates(&pools, &best_reserve, wsol_reserve);
     eprintln!(
         "cu_probe: {} two-pool candidates available",

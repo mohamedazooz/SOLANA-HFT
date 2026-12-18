@@ -468,15 +468,17 @@ impl ShardedAccountFeed {
                 }
             };
             let room = WS_SHARD_SIZE.saturating_sub(self.counts[index]);
-            // Acknowledge a small batch. One accountSubscribe per key inside a
-            // 60-second ack, so a full shard of 100 keys can time out.
-            let take = rest.len().min(room.max(1)).min(20);
+            // Acknowledge a small batch paced under 10 req/s (e.g. Helius free/basic tier).
+            let take = rest.len().min(room.max(1)).min(8);
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
             for key in chunk {
                 self.subscribed.insert(*key);
                 self.shard_by_key.insert(*key, index);
+            }
+            if !tail.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(1050));
             }
             rest = tail;
         }

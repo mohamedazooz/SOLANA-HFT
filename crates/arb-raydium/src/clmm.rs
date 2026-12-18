@@ -30,9 +30,9 @@ use solana_pubkey::Pubkey;
 use crate::clmm_math::{
     clmm_swap_exact_base_input_with_limits, derive_bitmap_extension_pda, derive_tick_array_pda,
     first_initialized_tick_array_start_with_ext, get_delta_amounts_for_swap,
-    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext_cap, ClmmAmmConfig,
-    ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState, EXTENSION_NAV_CAP,
-    MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
+    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext_cap, BoundaryRecord,
+    ClmmAmmConfig, ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState,
+    EXTENSION_NAV_CAP, MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
 };
 use crate::u256::{wide_div_rem, wide_mul, U256};
 use crate::{decode_mint, token_account_details, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
@@ -455,6 +455,63 @@ fn digest_keys(pool: &Pubkey, state: &ClmmPoolState) -> Vec<Pubkey> {
         state.token_vault_0,
         state.token_vault_1,
     ]
+}
+
+impl RaydiumClmmAdapter {
+    fn record_tick_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        state: &ClmmPoolState,
+        extension: Option<&ClmmBitmapExtension>,
+        zero_for_one: bool,
+        out: &mut [u128; 4],
+    ) -> usize {
+        let Ok(config) = self
+            .load_quote_state(pool, view)
+            .map(|loaded| loaded.config)
+        else {
+            return 0;
+        };
+        let mut record = BoundaryRecord::new();
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(pool, start, &self.program_id);
+            self.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: state,
+            pool_key: pool,
+            config,
+            extension,
+            load_tick_array: &mut loader,
+            max_tick_arrays: self.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
+            depth_mode: true,
+            boundaries: Some(&mut record),
+        };
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64 + 1
+        } else {
+            MAX_SQRT_PRICE_X64 - 1
+        };
+        let probe = u64::MAX / 4;
+        if clmm_swap_exact_base_input_with_limits(
+            &mut ctx,
+            probe,
+            sqrt_price_limit,
+            zero_for_one,
+            self.max_walk_steps,
+            self.extension_nav_cap,
+        )
+        .is_err()
+            && record.len == 0
+        {
+            return 0;
+        }
+        let count = record.len.min(4);
+        out[..count].copy_from_slice(&record.capacities[..count]);
+        count
+    }
 }
 
 impl DexAdapter for RaydiumClmmAdapter {
@@ -970,6 +1027,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             max_tick_arrays: self.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: false,
+            boundaries: None,
         };
         let sqrt_price_limit = if zero_for_one {
             MIN_SQRT_PRICE_X64 + 1
@@ -1029,20 +1087,11 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let execution_price_x64 = if amount_in == 0 {
-            None
-        } else {
-            Some(((u128::from(amount_out)) << 64) / u128::from(amount_in))
-        };
-        // Raydium SDK V2 defines CLMM price impact from the pool's terminal
-        // sqrt price versus its initial spot price, not from average amountOut/amountIn.
-        // Compute |(terminal_sqrt^2 - init_sqrt^2) / init_sqrt^2| in exact U256 integer
-        // math (with 1/P inversion when !zero_for_one, so denominator is terminal_sqrt^2).
-        let price_impact_bps = clmm_price_impact_bps(
-            loaded.pool.sqrt_price_x64,
-            outcome.sqrt_price_end_x64,
-            zero_for_one,
-        );
+        let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
+        let spot_price_x64 = clmm_spot_price_x64(loaded.pool.sqrt_price_x64, zero_for_one);
+        let price_impact_bps = execution_price_x64
+            .zip(spot_price_x64)
+            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
 
         Ok(ProtocolQuote {
             amount_out,
@@ -1056,6 +1105,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: outcome.next_initialized_tick,
             swap_for_y,
@@ -1146,6 +1196,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             max_tick_arrays: self.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: true,
+            boundaries: None,
         };
         let sqrt_price_limit = if zero_for_one {
             MIN_SQRT_PRICE_X64 + 1
@@ -1205,6 +1256,50 @@ impl DexAdapter for RaydiumClmmAdapter {
             segment_output,
             marginal_rate: (rate_num, rate_den),
         }])
+    }
+
+    /// Nearest initialized-tick capacities from the quote walk.
+    ///
+    /// Fixed-fee pools that the analytical curve can represent use that
+    /// curve's cumulative segment ends, which are the same initialized-tick
+    /// steps. Every other pool (dynamic fee, or a walk the curve refuses)
+    /// records the quote walk directly. Neither path doubles
+    /// `first_step_depth`.
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        if let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) {
+            return fill_boundary_capacities(
+                profile
+                    .segments
+                    .iter()
+                    .filter_map(|segment| segment.input_start.checked_add(segment.input_capacity)),
+                out,
+            );
+        }
+        let Ok(loaded) = self.load_quote_state(pool, view) else {
+            return 0;
+        };
+        if loaded.pool.liquidity == 0 {
+            return 0;
+        }
+        let extension = match self.bitmap_extension(pool, view) {
+            Ok(extension) => extension,
+            Err(_) => return 0,
+        };
+        self.record_tick_capacities(
+            pool,
+            view,
+            &loaded.pool,
+            extension.as_ref().map(|(_, extension)| extension),
+            swap_for_y.0,
+            out,
+        )
     }
 
     fn build_swap_instruction(
@@ -1307,6 +1402,21 @@ impl DexAdapter for RaydiumClmmAdapter {
     }
 }
 
+fn fill_boundary_capacities(ends: impl Iterator<Item = u128>, out: &mut [u128; 4]) -> usize {
+    let mut count = 0usize;
+    for end in ends {
+        if count == 4 {
+            break;
+        }
+        if end == 0 || (count > 0 && end <= out[count - 1]) {
+            continue;
+        }
+        out[count] = end;
+        count += 1;
+    }
+    count
+}
+
 fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
     if numerator == 0 || denominator == 0 {
         return None;
@@ -1338,8 +1448,30 @@ fn gcd(a: u128, b: u128) -> u128 {
     }
 }
 
+/// Pre-swap marginal output/input price in Q64.64 from the initial sqrt price.
+fn clmm_spot_price_x64(initial_sqrt_price_x64: u128, zero_for_one: bool) -> Option<u128> {
+    if initial_sqrt_price_x64 == 0 {
+        return None;
+    }
+    let squared =
+        U256::from_u128(initial_sqrt_price_x64).checked_mul_u128(initial_sqrt_price_x64)?;
+    if zero_for_one {
+        let shifted = squared.checked_shr(64)?;
+        (shifted.hi == 0).then_some(shifted.lo)
+    } else {
+        let two_pow_192 = U256 {
+            lo: 0,
+            hi: 1u128 << 64,
+        };
+        two_pow_192
+            .checked_div_rem(squared)
+            .and_then(|(quotient, _)| (quotient.hi == 0).then_some(quotient.lo))
+    }
+}
+
 /// Exact integer price impact in basis points (`|(P_end - P_0) / P_0| * 10_000`,
 /// rounded half-up) from initial and terminal Q64.64 sqrt prices.
+#[cfg(test)]
 fn clmm_price_impact_bps(
     initial_sqrt_price_x64: u128,
     terminal_sqrt_price_x64: u128,
@@ -1835,6 +1967,15 @@ mod tests {
     }
 
     #[test]
+    fn clmm_spot_price_is_directional_and_uses_initial_sqrt_price() {
+        const Q64: u128 = 1u128 << 64;
+        assert_eq!(clmm_spot_price_x64(Q64, true), Some(Q64));
+        assert_eq!(clmm_spot_price_x64(2 * Q64, true), Some(4 * Q64));
+        assert_eq!(clmm_spot_price_x64(2 * Q64, false), Some(Q64 / 4));
+        assert_eq!(clmm_spot_price_x64(0, true), None);
+    }
+
+    #[test]
     fn quote_end_to_end_matches_direct_walk() {
         for (zero_for_one, fee_on) in [(true, 0u8), (false, 0u8), (true, 1u8), (false, 2u8)] {
             let (fx, entries) = fixture(zero_for_one, fee_on);
@@ -1848,6 +1989,9 @@ mod tests {
             assert_eq!(quote.consumed_input, amount_in);
             assert!(quote.amount_out > 0);
             assert!(quote.fee > 0);
+            assert!(quote.execution_price_x64.is_some());
+            assert!(quote.spot_price_x64.is_some());
+            assert!(quote.price_impact_bps.is_some());
             assert_eq!(quote.swap_for_y, swap_for_y);
             assert_eq!(quote.end_bin, None);
             assert!(!quote.traversed_aux_accounts.is_empty());
@@ -2230,6 +2374,62 @@ mod tests {
         assert_eq!(
             depth.marginal_rate,
             (u128::from(out_one) / g, u128::from(in_one) / g)
+        );
+    }
+
+    #[test]
+    fn swap_boundary_capacities_match_initialized_tick_walk() {
+        let (fx, entries) = fixture(true, 0);
+        let view = view_of(&entries);
+        let adapter = adapter();
+        let mut capacities = [0u128; 4];
+        let count =
+            adapter.swap_boundary_capacities(&fx.pool_key, &view, SwapForY(true), &mut capacities);
+        let loaded = adapter
+            .load_quote_state(&fx.pool_key, &view)
+            .expect("quote state");
+        let extension = adapter
+            .bitmap_extension(&fx.pool_key, &view)
+            .expect("bitmap extension");
+        let mut record = BoundaryRecord::new();
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(&fx.pool_key, start, &crate::CLMM_PROGRAM_ID);
+            adapter.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: &loaded.pool,
+            pool_key: &fx.pool_key,
+            config: loaded.config,
+            extension: extension.as_ref().map(|(_, extension)| extension),
+            load_tick_array: &mut loader,
+            max_tick_arrays: adapter.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
+            depth_mode: true,
+            boundaries: Some(&mut record),
+        };
+        let _ = clmm_swap_exact_base_input_with_limits(
+            &mut ctx,
+            u64::MAX / 4,
+            MIN_SQRT_PRICE_X64 + 1,
+            true,
+            adapter.max_walk_steps,
+            adapter.extension_nav_cap,
+        );
+        assert!(
+            record.len >= 2,
+            "the quote walk crosses more than one initialized tick"
+        );
+        assert_eq!(count, record.len.min(4));
+        assert_eq!(&capacities[..count], &record.capacities[..count]);
+        assert!(capacities[..count].windows(2).all(|pair| pair[0] < pair[1]));
+        let depth = adapter
+            .depth_profile(&fx.pool_key, &view, SwapForY(true))
+            .expect("depth");
+        let first = u128::from(depth.first_step_depth);
+        assert!(capacities[0] > first);
+        assert_ne!(
+            &capacities[..count.min(3)],
+            &[first, first.saturating_mul(2), first.saturating_mul(4)][..count.min(3)]
         );
     }
 

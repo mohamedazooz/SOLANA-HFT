@@ -227,6 +227,11 @@ pub struct RiskConfig {
     /// coverage: a plan still needs to repay principal plus every modeled
     /// fee to be admitted. Live mainnet-beta requires a positive value.
     pub min_net_profit_raw: i128,
+    /// Minimum net-profit floor in WSOL raw units (1 lamport = 1 WSOL raw unit).
+    /// Converted conservatively into the current loan mint using the same
+    /// fresh raw-per-lamport valuation used for network costs. Zero disables
+    /// this reference floor; the effective floor is max(raw floor, converted floor).
+    pub min_net_profit_lamports: u64,
     /// Maximum borrowed principal per transaction (raw units of the loan
     /// asset). `0` (default) means no additional application-level cap:
     /// sizing is bounded by measured executable route depth. Live
@@ -283,6 +288,7 @@ impl Default for RiskConfig {
     fn default() -> Self {
         Self {
             min_net_profit_raw: 0,
+            min_net_profit_lamports: 0,
             max_notional_raw: UNLIMITED_CAP,
             max_priority_fee_lamports: 100_000,
             max_tip_lamports: 500_000,
@@ -1108,6 +1114,7 @@ mod tests {
         assert_eq!(cfg.signer_backend, SignerBackend::Disabled);
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
+        assert_eq!(cfg.risk.min_net_profit_lamports, 0);
         assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
         assert_eq!(cfg.risk.max_slippage_bps, 30);
         assert_eq!(cfg.risk.max_priority_fee_lamports, 100_000);
@@ -1140,6 +1147,7 @@ mod tests {
             "SIGNER_BACKEND",
             "KEYPAIR_PATH",
             "MIN_NET_PROFIT_RAW",
+            "MIN_NET_PROFIT_LAMPORTS",
             "MAX_NOTIONAL_RAW",
             "MAX_SLIPPAGE_BPS",
             "MAX_STALENESS_SLOTS",
@@ -1173,6 +1181,7 @@ mod tests {
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
             std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
             std::env::set_var("MIN_NET_PROFIT_RAW", "123456789");
+            std::env::set_var("MIN_NET_PROFIT_LAMPORTS", "10000");
             std::env::set_var("MAX_NOTIONAL_RAW", "42000000000");
             std::env::set_var("MAX_SLIPPAGE_BPS", "120");
             std::env::set_var("MAX_STALENESS_SLOTS", "4");
@@ -1195,6 +1204,7 @@ mod tests {
         assert_eq!(cfg.app_mode, AppMode::Production, "APP_MODE=live alias");
         assert!(cfg.enable_live_submit);
         assert_eq!(cfg.risk.min_net_profit_raw, 123_456_789);
+        assert_eq!(cfg.risk.min_net_profit_lamports, 10_000);
         assert_eq!(cfg.risk.max_notional_raw, 42_000_000_000);
         assert_eq!(cfg.risk.max_slippage_bps, 120);
         assert_eq!(cfg.risk.max_staleness_slots, 4);
@@ -2594,5 +2604,15 @@ mod tests {
         // the modeled minimum can never be below the configured percentage.
         assert!(sf * 100_000 >= denominator);
         assert!((sf - 1) * 100_000 < denominator);
+    }
+}
+
+#[cfg(test)]
+mod default_kamino_flash_fee_tests {
+    #[test]
+    fn default_flash_loan_fee_is_a_conservative_zero_point_zero_zero_one_percent_floor() {
+        const SF_ONE: u128 = 1u128 << 60;
+        let expected_ceil = SF_ONE.div_ceil(100_000);
+        assert_eq!(super::DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
     }
 }

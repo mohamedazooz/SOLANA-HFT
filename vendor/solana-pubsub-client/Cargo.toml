@@ -40,9 +40,6 @@ version = "0.5.15"
 [dependencies.futures-util]
 version = "0.3.29"
 
-[dependencies.http]
-version = "0.2.12"
-
 [dependencies.log]
 version = "0.4.27"
 
@@ -86,12 +83,12 @@ features = ["full"]
 version = "0.1.17"
 
 [dependencies.tokio-tungstenite]
-version = "0.20.1"
-features = ["rustls-tls-webpki-roots"]
+version = "0.30.0"
+features = ["rustls-tls-native-roots", "url"]
 
 [dependencies.tungstenite]
-version = "0.20.1"
-features = ["rustls-tls-webpki-roots"]
+version = "0.30.0"
+features = ["rustls-tls-native-roots", "url"]
 
 [dependencies.url]
 version = "2.5.4"

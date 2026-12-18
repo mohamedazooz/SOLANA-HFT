@@ -182,9 +182,11 @@ impl ClmmDynamicFeeInfo {
             .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rounding overflow".into()))?
             / denominator;
         let surcharge = u32::try_from(surcharge.min(100_000)).unwrap_or(100_000);
-        // Checked addition: a corrupt `base_fee_rate` above the cap must be
-        // rejected explicitly, not silently clamped by saturation. The
-        // on-chain cap of 100_000 still applies to the summed rate.
+        if base_fee_rate > 100_000 {
+            return Err(ArbError::Protocol(format!(
+                "clmm: base fee rate {base_fee_rate} exceeds 100_000 cap"
+            )));
+        }
         let total = base_fee_rate
             .checked_add(surcharge)
             .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rate overflow".into()))?;
@@ -328,5 +330,29 @@ impl ClmmAmmConfig {
             trade_fee_rate: rate(47)?,
             fund_fee_rate: rate(53)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fee_rate_rejects_corrupt_base_fee_above_cap() {
+        let info = ClmmDynamicFeeInfo {
+            volatility_accumulator: 0,
+            filter_period: 1,
+            decay_period: 10,
+            reduction_factor: 5000,
+            dynamic_fee_control: 1000,
+            max_volatility_accumulator: 100_000,
+            last_update_timestamp: 0,
+            tick_spacing_index_reference: 0,
+            volatility_reference: 0,
+        };
+        assert_eq!(info.fee_rate(10, 2_500).unwrap(), 2_500);
+        assert_eq!(info.fee_rate(10, 100_000).unwrap(), 100_000);
+        let err = info.fee_rate(10, 100_001).unwrap_err();
+        assert!(err.to_string().contains("exceeds 100_000 cap"), "{err}");
     }
 }

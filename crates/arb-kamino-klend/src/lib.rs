@@ -24,8 +24,10 @@ use klend_interface::Fraction;
 use klend_interface::KLEND_PROGRAM_ID;
 use solana_instruction::Instruction;
 use solana_pubkey::Pubkey;
-use spl_token_2022::extension::StateWithExtensions;
-use spl_token_2022::state::Account as TokenAccountState;
+use spl_token_2022::extension::{
+    transfer_fee::TransferFeeConfig, BaseStateWithExtensions, ExtensionType, StateWithExtensions,
+};
+use spl_token_2022::state::{Account as TokenAccountState, Mint};
 
 /// u64::MAX flash-loan fee marks the reserve as flash-loan disabled on chain.
 const FLASH_LOAN_DISABLED_SENTINEL: u64 = u64::MAX;
@@ -112,13 +114,17 @@ impl KaminoKlendAdapter {
         let reserve = from_account_data::<Reserve>(&snap.data)
             .copied()
             .map_err(|e| protocol_err("reserve decode", e))?;
-        // The liquidity token program must be Tokenkeg or Token-2022.
-        if reserve.liquidity.token_program != spl_token::ID
-            && reserve.liquidity.token_program != spl_token_2022::ID
+        // Token program was added inside the old ReserveLiquidity padding.
+        // Legacy reserves created before that layout change retain Pubkey::default();
+        // the flash-borrow instruction validates the supplied program against the
+        // mint owner, so resolve that legacy case from the mint snapshot below.
+        let stored_token_program = reserve.liquidity.token_program;
+        if stored_token_program != Pubkey::default()
+            && stored_token_program != spl_token::ID
+            && stored_token_program != spl_token_2022::ID
         {
             return Err(ArbError::Protocol(format!(
-                "reserve liquidity token program {} is not spl_token or spl_token_2022",
-                reserve.liquidity.token_program
+                "reserve liquidity token program {stored_token_program} is not spl_token or spl_token_2022"
             )));
         }
         Ok(reserve)
@@ -194,6 +200,169 @@ impl KaminoKlendAdapter {
         Some((sf, 1u64 << 60))
     }
 
+    /// Mirror the liquidity-mint extension allowlist enforced by KLend.
+    /// Unsupported or behavior-changing extensions fail closed before route sizing.
+    fn validate_liquidity_mint_extensions(snapshot: &AccountSnapshot) -> ArbResult<()> {
+        if snapshot.owner == spl_token::ID {
+            return Ok(());
+        }
+        if snapshot.owner != spl_token_2022::ID {
+            return Err(ArbError::Protocol(format!(
+                "Kamino liquidity mint {} has unsupported token program {}",
+                snapshot.pubkey, snapshot.owner
+            )));
+        }
+
+        let mint = StateWithExtensions::<Mint>::unpack(&snapshot.data)
+            .map_err(|error| protocol_err("Kamino Token-2022 liquidity mint decode", error))?;
+        let extensions = mint
+            .get_extension_types()
+            .map_err(|error| protocol_err("Kamino Token-2022 mint extension decode", error))?;
+
+        for extension in extensions {
+            let supported = matches!(
+                extension,
+                ExtensionType::ConfidentialTransferFeeConfig
+                    | ExtensionType::ConfidentialTransferMint
+                    | ExtensionType::MintCloseAuthority
+                    | ExtensionType::MetadataPointer
+                    | ExtensionType::PermanentDelegate
+                    | ExtensionType::TransferFeeConfig
+                    | ExtensionType::TokenMetadata
+                    | ExtensionType::TransferHook
+                    | ExtensionType::DefaultAccountState
+            );
+            if !supported {
+                return Err(ArbError::Protocol(format!(
+                    "Kamino liquidity mint {} has unsupported Token-2022 extension {:?}",
+                    snapshot.pubkey, extension
+                )));
+            }
+
+            match extension {
+                ExtensionType::TransferFeeConfig => {
+                    let fee = mint
+                        .get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>()
+                        .map_err(|error| protocol_err("Kamino transfer-fee extension decode", error))?;
+                    let older_bps = u16::from(fee.older_transfer_fee.transfer_fee_basis_points);
+                    let newer_bps = u16::from(fee.newer_transfer_fee.transfer_fee_basis_points);
+                    if older_bps != 0 || newer_bps != 0 {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} has non-zero Token-2022 transfer fees (older_bps={older_bps}, newer_bps={newer_bps})",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                ExtensionType::PermanentDelegate => {
+                    let permanent_delegate = mint
+                        .get_extension::<spl_token_2022::extension::permanent_delegate::PermanentDelegate>()
+                        .map_err(|error| {
+                            protocol_err("Kamino permanent-delegate extension decode", error)
+                        })?;
+                    let delegate: Option<Pubkey> = permanent_delegate.delegate.into();
+                    if delegate.is_some() {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} has a Token-2022 permanent delegate; refusing an externally seizeable loan asset",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                ExtensionType::TransferHook => {
+                    let hook = mint
+                        .get_extension::<spl_token_2022::extension::transfer_hook::TransferHook>()
+                        .map_err(|error| {
+                            protocol_err("Kamino transfer-hook extension decode", error)
+                        })?;
+                    let authority: Option<Pubkey> = hook.authority.into();
+                    let program_id: Option<Pubkey> = hook.program_id.into();
+                    if authority.is_some() || program_id.is_some() {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} has an active or still-authorized Token-2022 transfer hook",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                ExtensionType::ConfidentialTransferMint => {
+                    let confidential = mint
+                        .get_extension::<spl_token_2022::extension::confidential_transfer::ConfidentialTransferMint>()
+                        .map_err(|error| protocol_err("Kamino confidential-transfer mint extension decode", error))?;
+                    if bool::from(confidential.auto_approve_new_accounts) {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} auto-approves confidential accounts",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                ExtensionType::DefaultAccountState => {
+                    let default_state = mint
+                        .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
+                        .map_err(|error| protocol_err("Kamino default-account-state extension decode", error))?;
+                    let state = default_state.state;
+                    if state != spl_token_2022::state::AccountState::Initialized as u8 {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} creates non-initialized token accounts by default (state={state}); flash-borrow ATAs cannot be safely thawed by this adapter",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirror KLend's accepted Token-2022 token-account extension set and
+    /// confidential-transfer invariants for Reserve vaults.
+    fn validate_liquidity_token_account_extensions(snapshot: &AccountSnapshot) -> ArbResult<()> {
+        if snapshot.owner == spl_token::ID {
+            return Ok(());
+        }
+        if snapshot.owner != spl_token_2022::ID {
+            return Err(ArbError::Protocol(format!(
+                "Kamino liquidity token account {} has unsupported token program {}",
+                snapshot.pubkey, snapshot.owner
+            )));
+        }
+
+        let account = StateWithExtensions::<TokenAccountState>::unpack(&snapshot.data)
+            .map_err(|error| protocol_err("Kamino Token-2022 liquidity account decode", error))?;
+        let extensions = account
+            .get_extension_types()
+            .map_err(|error| protocol_err("Kamino Token-2022 account extension decode", error))?;
+        for extension in extensions {
+            let supported = matches!(
+                extension,
+                ExtensionType::ConfidentialTransferFeeAmount
+                    | ExtensionType::ConfidentialTransferAccount
+                    | ExtensionType::TransferFeeAmount
+                    | ExtensionType::TransferHookAccount
+                    | ExtensionType::ImmutableOwner
+            );
+            if !supported {
+                return Err(ArbError::Protocol(format!(
+                    "Kamino liquidity token account {} has unsupported Token-2022 extension {:?}",
+                    snapshot.pubkey, extension
+                )));
+            }
+
+            if extension == ExtensionType::ConfidentialTransferAccount {
+                let confidential = account
+                    .get_extension::<spl_token_2022::extension::confidential_transfer::ConfidentialTransferAccount>()
+                    .map_err(|error| protocol_err("Kamino confidential-transfer account extension decode", error))?;
+                if bool::from(confidential.allow_confidential_credits)
+                    || !bool::from(confidential.allow_non_confidential_credits)
+                    || confidential.closable().is_err()
+                {
+                    return Err(ArbError::Protocol(format!(
+                        "Kamino liquidity token account {} has unsupported confidential-transfer state",
+                        snapshot.pubkey
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_liquidity_vault_account(
         view: &SnapshotView,
         vault_key: &Pubkey,
@@ -229,7 +398,39 @@ impl KaminoKlendAdapter {
                 "reserve {label} vault {vault_key} is not initialized"
             )));
         }
+        Self::validate_liquidity_token_account_extensions(snapshot)?;
         Ok(())
+    }
+
+    /// Resolve the token program from the mint owner when reading a legacy
+    /// reserve whose token_program field still occupies zeroed historical padding.
+    /// KLend's flash-borrow account constraints validate this explicit program
+    /// against the mint owner; the two Reserve vaults are independently checked
+    /// below against the same program, mint and lending-market authority.
+    fn resolve_liquidity_token_program(
+        decoded: &Reserve,
+        view: &SnapshotView,
+    ) -> ArbResult<Pubkey> {
+        let mint_snapshot = view.require(&decoded.liquidity.mint_pubkey)?;
+        let actual_program = mint_snapshot.owner;
+        if actual_program != spl_token::ID && actual_program != spl_token_2022::ID {
+            return Err(ArbError::Protocol(format!(
+                "Kamino liquidity mint {} is owned by unsupported token program {actual_program}",
+                decoded.liquidity.mint_pubkey
+            )));
+        }
+
+        let stored_program = decoded.liquidity.token_program;
+        if stored_program != Pubkey::default() && stored_program != actual_program {
+            return Err(DecodeError::Owner {
+                expected: stored_program.to_string(),
+                actual: actual_program.to_string(),
+            }
+            .into());
+        }
+
+        Self::validate_liquidity_mint_extensions(mint_snapshot)?;
+        Ok(actual_program)
     }
 
     /// Existing deployed reserves carry their vault addresses in the Reserve
@@ -240,7 +441,8 @@ impl KaminoKlendAdapter {
         program_id: &Pubkey,
         view: &SnapshotView,
         decoded: &Reserve,
-    ) -> ArbResult<()> {
+    ) -> ArbResult<Pubkey> {
+        let token_program = Self::resolve_liquidity_token_program(decoded, view)?;
         let (market_authority, _) =
             pda::lending_market_authority(program_id, &decoded.lending_market);
         Self::validate_liquidity_vault_account(
@@ -248,7 +450,7 @@ impl KaminoKlendAdapter {
             &decoded.liquidity.supply_vault,
             &decoded.liquidity.mint_pubkey,
             &market_authority,
-            &decoded.liquidity.token_program,
+            &token_program,
             "supply",
         )?;
         Self::validate_liquidity_vault_account(
@@ -256,10 +458,10 @@ impl KaminoKlendAdapter {
             &decoded.liquidity.fee_vault,
             &decoded.liquidity.mint_pubkey,
             &market_authority,
-            &decoded.liquidity.token_program,
+            &token_program,
             "fee",
         )?;
-        Ok(())
+        Ok(token_program)
     }
 
     fn validate_flash_loanable(reserve: &Reserve) -> ArbResult<()> {
@@ -309,22 +511,43 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 have: available,
             }));
         }
-        Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
-
-        let origination_fee =
-            Self::calculate_origination_fee(&decoded, amount, self.minimum_flash_loan_fee_sf)?;
-        let snapshot_refs: Vec<&AccountSnapshot> = self
-            .required_account_list(reserve, &decoded)
+        let token_program =
+            Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
+        let required_accounts = self.required_account_list(reserve, &decoded);
+        let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
+
+        if token_program == spl_token_2022::ID {
+            let mint_snap = view.require(&decoded.liquidity.mint_pubkey)?;
+            let unpacked = StateWithExtensions::<Mint>::unpack(&mint_snap.data)
+                .map_err(|error| protocol_err("reserve mint decode", error))?;
+            if let Ok(config) = unpacked.get_extension::<TransferFeeConfig>() {
+                let epoch_fee = config.get_epoch_fee(view.clock.epoch);
+                let fee_amount = epoch_fee.calculate_fee(amount).ok_or_else(|| {
+                    ArbError::FlashLoan(FlashLoanError::Decode(
+                        "flash-loaned mint Token-2022 transfer fee overflow".into(),
+                    ))
+                })?;
+                if fee_amount > 0 {
+                    return Err(ArbError::FlashLoan(FlashLoanError::Decode(format!(
+                        "flash-loaned mint {} has non-zero Token-2022 transfer fee ({fee_amount}); unsupported for flash borrow/repay",
+                        decoded.liquidity.mint_pubkey
+                    ))));
+                }
+            }
+        }
+
+        let origination_fee =
+            Self::calculate_origination_fee(&decoded, amount, self.minimum_flash_loan_fee_sf)?;
 
         Ok(FlashLoanTerms {
             principal: amount,
             repay_amount: amount,
             origination_fee,
             mint: decoded.liquidity.mint_pubkey,
-            required_accounts: self.required_account_list(reserve, &decoded),
+            required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
     }
@@ -391,7 +614,8 @@ impl FlashLoanSource for KaminoKlendAdapter {
             ));
         }
 
-        Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
+        let token_program =
+            Self::validate_reserve_liquidity_vaults(&self.program_id, view, &decoded)?;
         let (lending_market_authority, _bump) =
             pda::lending_market_authority(&self.program_id, &decoded.lending_market);
 
@@ -409,7 +633,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 reserve_liquidity_fee_receiver: decoded.liquidity.fee_vault,
                 referrer_token_state: None,
                 referrer_account: None,
-                token_program: decoded.liquidity.token_program,
+                token_program,
             },
             amount,
         );
@@ -426,7 +650,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
                 reserve_liquidity_fee_receiver: decoded.liquidity.fee_vault,
                 referrer_token_state: None,
                 referrer_account: None,
-                token_program: decoded.liquidity.token_program,
+                token_program,
             },
             amount,
             borrow_instruction_index,
@@ -540,6 +764,29 @@ pub fn reserve_market_price_is_fresh(
     now.saturating_sub(updated_at) < effective_max_age_secs
 }
 
+/// Conservative local guard on top of Kamino's exact saturating-age behavior.
+/// A future timestamp may be accepted by the on-chain arithmetic as age zero,
+/// but is rejected by the scanner/executor as a clock or snapshot inconsistency.
+pub fn reserve_market_price_is_locally_fresh(
+    price: u128,
+    updated_at: u64,
+    now_unix: i64,
+    protocol_max_age_secs: u64,
+    local_max_age_secs: u64,
+) -> bool {
+    let Ok(now) = u64::try_from(now_unix) else {
+        return false;
+    };
+    updated_at <= now
+        && reserve_market_price_is_fresh(
+            price,
+            updated_at,
+            now_unix,
+            protocol_max_age_secs,
+            local_max_age_secs,
+        )
+}
+
 fn fresh_price(reserve: &Reserve, now_unix: i64, local_max_age_secs: u64) -> ArbResult<()> {
     let price = reserve.market_price();
     let updated_at = reserve.liquidity.market_price_last_updated_ts;
@@ -564,20 +811,27 @@ fn fresh_price(reserve: &Reserve, now_unix: i64, local_max_age_secs: u64) -> Arb
             "kamino reserve max_age_price_seconds is zero".into(),
         ));
     }
+    let now = u64::try_from(now_unix)
+        .map_err(|_| ArbError::Protocol("kamino snapshot unix timestamp is invalid".into()))?;
+    if updated_at > now {
+        return Err(ArbError::Protocol(format!(
+            "kamino reserve market price timestamp is in the future by {}s",
+            updated_at.saturating_sub(now)
+        )));
+    }
 
     let effective_max_age_secs = if local_max_age_secs == 0 {
         protocol_max_age_secs
     } else {
         protocol_max_age_secs.min(local_max_age_secs)
     };
-    if !reserve_market_price_is_fresh(
+    if !reserve_market_price_is_locally_fresh(
         price,
         updated_at,
         now_unix,
         protocol_max_age_secs,
         local_max_age_secs,
     ) {
-        let now = u64::try_from(now_unix).unwrap_or(0);
         let age_secs = now.saturating_sub(updated_at);
         return Err(ArbError::Protocol(format!(
             "kamino reserve market price age {age_secs}s exceeds effective limit {effective_max_age_secs}s (protocol={}s, local_cap={}s)",
@@ -755,6 +1009,7 @@ impl DexAdapter for KaminoKlendAdapter {
 mod ratio_tests {
     use super::{
         compare_positive_fractions, fit_ratio, market_price_ratio, reserve_market_price_is_fresh,
+        reserve_market_price_is_locally_fresh,
     };
 
     #[test]
@@ -820,6 +1075,28 @@ mod ratio_tests {
     }
 
     #[test]
+    fn local_price_guard_rejects_future_timestamps_without_changing_protocol_parity() {
+        let now = 1_700_000_100i64;
+        let future = (now + 1) as u64;
+
+        assert!(
+            reserve_market_price_is_fresh(1_000, future, now, 60, 30),
+            "protocol parity keeps Kamino's saturating-sub age semantics"
+        );
+        assert!(
+            !reserve_market_price_is_locally_fresh(1_000, future, now, 60, 30),
+            "local scanner/executor must reject a future oracle timestamp"
+        );
+        assert!(reserve_market_price_is_locally_fresh(
+            1_000,
+            (now - 1) as u64,
+            now,
+            60,
+            30
+        ));
+    }
+
+    #[test]
     fn fit_ratio_preserves_small_exact_fractions() {
         assert_eq!(fit_ratio(3, 10).unwrap(), (3, 10));
         assert_eq!(fit_ratio(15, 5).unwrap(), (3, 1));
@@ -864,5 +1141,232 @@ mod ratio_tests {
         assert!(market_price_ratio(0, 1, 6).is_err());
         assert!(market_price_ratio(1, 0, 6).is_err());
         assert!(market_price_ratio(1, 1, 19).is_err());
+    }
+
+    #[test]
+    fn flash_loan_terms_rejects_nonzero_token2022_transfer_fee_mint() {
+        use super::*;
+        use arb_types::{ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use solana_program_pack::Pack;
+        use spl_token_2022::extension::{
+            transfer_fee::{TransferFee, TransferFeeConfig},
+            BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::AccountState;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let adapter = KaminoKlendAdapter::mainnet(10);
+        let reserve_key = Pubkey::new_unique();
+        let market_key = Pubkey::new_unique();
+        let mint_key = Pubkey::new_unique();
+        let supply_vault = Pubkey::new_unique();
+        let fee_vault = Pubkey::new_unique();
+        let (market_authority, _) =
+            pda::lending_market_authority(&adapter.program_id(), &market_key);
+
+        let mut reserve: Reserve = bytemuck::Zeroable::zeroed();
+        reserve.lending_market = market_key;
+        reserve.liquidity.mint_pubkey = mint_key;
+        reserve.liquidity.supply_vault = supply_vault;
+        reserve.liquidity.fee_vault = fee_vault;
+        reserve.liquidity.token_program = spl_token_2022::ID;
+        reserve.liquidity.total_available_amount = 1_000_000_000;
+        reserve.config.status = RESERVE_STATUS_ACTIVE;
+
+        let mut reserve_bytes = vec![0u8; 8 + std::mem::size_of::<Reserve>()];
+        reserve_bytes[..8].copy_from_slice(&[43, 242, 204, 202, 26, 247, 59, 127]);
+        let reserve_raw = bytemuck::bytes_of(&reserve);
+        reserve_bytes[8..8 + reserve_raw.len()].copy_from_slice(reserve_raw);
+
+        let mint_len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::TransferFeeConfig])
+                .expect("mint len");
+        let mut mint_bytes = vec![0u8; mint_len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut mint_bytes)
+                .expect("mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("type");
+            let cfg = state
+                .init_extension::<TransferFeeConfig>(true)
+                .expect("fee cfg");
+            let active_fee = TransferFee {
+                epoch: 0.into(),
+                maximum_fee: 100_000.into(),
+                transfer_fee_basis_points: 100.into(),
+            };
+            cfg.older_transfer_fee = active_fee;
+            cfg.newer_transfer_fee = active_fee;
+        }
+
+        let mut vault_bytes = vec![0u8; TokenAccountState::LEN];
+        TokenAccountState {
+            mint: mint_key,
+            owner: market_authority,
+            amount: 1_000_000_000,
+            state: AccountState::Initialized,
+            ..TokenAccountState::default()
+        }
+        .pack_into_slice(&mut vault_bytes);
+
+        let pid = ProviderId::new("test");
+        let mut entries = HashMap::new();
+        let snap = |pubkey: Pubkey, owner: Pubkey, data: Vec<u8>| AccountSnapshot {
+            pubkey,
+            owner,
+            data: Arc::from(data),
+            slot: Slot(10),
+            write_version: WriteVersion(1),
+            provider: pid.clone(),
+            received_at_ns: UnixTimestampNs(0),
+        };
+        entries.insert(
+            reserve_key,
+            snap(reserve_key, adapter.program_id(), reserve_bytes),
+        );
+        entries.insert(
+            market_key,
+            snap(market_key, adapter.program_id(), vec![0u8; 64]),
+        );
+        entries.insert(mint_key, snap(mint_key, spl_token_2022::ID, mint_bytes));
+        entries.insert(
+            supply_vault,
+            snap(supply_vault, spl_token_2022::ID, vault_bytes.clone()),
+        );
+        entries.insert(fee_vault, snap(fee_vault, spl_token_2022::ID, vault_bytes));
+
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(10),
+                epoch: 1,
+                unix_timestamp: 1_700_000_000,
+            },
+            entries,
+        );
+
+        let err = adapter
+            .flash_loan_terms(&reserve_key, &view, 1_000_000)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("non-zero Token-2022 transfer fee"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn klend_rejects_seizable_mints_unrevoked_hooks_and_frozen_default_accounts() {
+        use super::*;
+        use arb_types::{ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use spl_token_2022::extension::{
+            default_account_state::DefaultAccountState, permanent_delegate::PermanentDelegate,
+            transfer_hook::TransferHook, BaseStateWithExtensionsMut, ExtensionType,
+            StateWithExtensionsMut,
+        };
+        use std::sync::Arc;
+
+        fn mint_snapshot(
+            extension_type: ExtensionType,
+            delegate: Option<Pubkey>,
+            hook_authority: Option<Pubkey>,
+            hook_program_id: Option<Pubkey>,
+            default_state: Option<u8>,
+        ) -> AccountSnapshot {
+            let len = ExtensionType::try_calculate_account_len::<Mint>(&[extension_type])
+                .expect("mint extension length");
+            let mut data = vec![0u8; len];
+            {
+                let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                    .expect("uninitialized Token-2022 mint");
+                state.base.is_initialized = true;
+                state.base.decimals = 6;
+                state.pack_base();
+                state.init_account_type().expect("account type");
+                match extension_type {
+                    ExtensionType::PermanentDelegate => {
+                        let extension = state
+                            .init_extension::<PermanentDelegate>(true)
+                            .expect("permanent delegate");
+                        extension.delegate = delegate.try_into().expect("optional delegate");
+                    }
+                    ExtensionType::TransferHook => {
+                        let extension = state
+                            .init_extension::<TransferHook>(true)
+                            .expect("transfer hook");
+                        extension.authority =
+                            hook_authority.try_into().expect("optional hook authority");
+                        extension.program_id =
+                            hook_program_id.try_into().expect("optional hook program");
+                    }
+                    ExtensionType::DefaultAccountState => {
+                        let extension = state
+                            .init_extension::<DefaultAccountState>(true)
+                            .expect("default account state");
+                        extension.state = default_state.expect("default state provided");
+                    }
+                    _ => panic!("unsupported test extension"),
+                }
+            }
+            AccountSnapshot {
+                pubkey: Pubkey::new_unique(),
+                owner: spl_token_2022::ID,
+                data: Arc::from(data),
+                slot: Slot(10),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            }
+        }
+
+        let permanent_delegate = mint_snapshot(
+            ExtensionType::PermanentDelegate,
+            Some(Pubkey::new_unique()),
+            None,
+            None,
+            None,
+        );
+        let permanent_error =
+            KaminoKlendAdapter::validate_liquidity_mint_extensions(&permanent_delegate)
+                .expect_err("permanent delegate is externally seizeable");
+        assert!(permanent_error.to_string().contains("permanent delegate"));
+
+        let revoked_hook = mint_snapshot(ExtensionType::TransferHook, None, None, None, None);
+        assert!(KaminoKlendAdapter::validate_liquidity_mint_extensions(&revoked_hook).is_ok());
+
+        let authority_only_hook = mint_snapshot(
+            ExtensionType::TransferHook,
+            None,
+            Some(Pubkey::new_unique()),
+            None,
+            None,
+        );
+        let hook_error =
+            KaminoKlendAdapter::validate_liquidity_mint_extensions(&authority_only_hook)
+                .expect_err("hook authority can still activate a hook program");
+        assert!(hook_error.to_string().contains("still-authorized"));
+
+        let frozen_default = mint_snapshot(
+            ExtensionType::DefaultAccountState,
+            None,
+            None,
+            None,
+            Some(spl_token_2022::state::AccountState::Frozen as u8),
+        );
+        let frozen_error = KaminoKlendAdapter::validate_liquidity_mint_extensions(&frozen_default)
+            .expect_err("new flash-borrow ATA would be frozen");
+        assert!(frozen_error.to_string().contains("cannot be safely thawed"));
+
+        let initialized_default = mint_snapshot(
+            ExtensionType::DefaultAccountState,
+            None,
+            None,
+            None,
+            Some(spl_token_2022::state::AccountState::Initialized as u8),
+        );
+        assert!(
+            KaminoKlendAdapter::validate_liquidity_mint_extensions(&initialized_default).is_ok()
+        );
     }
 }

@@ -134,6 +134,10 @@ pub fn run_devnet_kamino_probe() -> Result<(), Box<dyn Error>> {
 
     let mut eligible = Vec::new();
     let mut decode_failed = 0usize;
+    let mut legacy_token_program_fields = 0usize;
+    let mut decode_failure_reasons: HashMap<String, usize> = HashMap::new();
+    let mut decode_failure_layouts: HashMap<String, usize> = HashMap::new();
+    let mut decode_failure_samples = Vec::new();
     let mut inactive_or_disabled = 0usize;
     let mut missing_reserves = 0usize;
 
@@ -152,11 +156,47 @@ pub fn run_devnet_kamino_probe() -> Result<(), Box<dyn Error>> {
             };
             let state = match flash.decode_reserve(snapshot) {
                 Ok(state) => state,
-                Err(_) => {
+                Err(error) => {
                     decode_failed += 1;
+                    *decode_failure_reasons.entry(error.to_string()).or_default() += 1;
+                    if let Ok(raw_reserve) = klend_interface::state::from_account_data::<
+                        klend_interface::state::Reserve,
+                    >(&snapshot.data)
+                    {
+                        let initialized_fields = [
+                            raw_reserve.lending_market != Pubkey::default(),
+                            raw_reserve.liquidity.mint_pubkey != Pubkey::default(),
+                            raw_reserve.liquidity.supply_vault != Pubkey::default(),
+                            raw_reserve.liquidity.fee_vault != Pubkey::default(),
+                        ];
+                        let layout = format!(
+                            "version={};status={};stale={};token_program_zero={};market_set={};mint_set={};supply_vault_set={};fee_vault_set={};available_liquidity={}",
+                            raw_reserve.version,
+                            raw_reserve.config.status,
+                            raw_reserve.last_update.stale,
+                            raw_reserve.liquidity.token_program == Pubkey::default(),
+                            initialized_fields[0],
+                            initialized_fields[1],
+                            initialized_fields[2],
+                            initialized_fields[3],
+                            raw_reserve.liquidity.total_available_amount,
+                        );
+                        *decode_failure_layouts.entry(layout.clone()).or_default() += 1;
+                        if decode_failure_samples.len() < 5 {
+                            decode_failure_samples.push(serde_json::json!({
+                                "reserve": key,
+                                "layout": layout,
+                                "mint": raw_reserve.liquidity.mint_pubkey,
+                                "token_program": raw_reserve.liquidity.token_program,
+                            }));
+                        }
+                    }
                     continue;
                 }
             };
+            if state.liquidity.token_program == Pubkey::default() {
+                legacy_token_program_fields += 1;
+            }
             if state.status() != 0
                 || state.is_emergency_mode()
                 || state.config.fees.flash_loan_fee_sf == u64::MAX
@@ -185,6 +225,7 @@ pub fn run_devnet_kamino_probe() -> Result<(), Box<dyn Error>> {
     let mut fee_mismatches = 0usize;
     let mut instruction_mismatches = 0usize;
     let mut quote_rejections = 0usize;
+    let mut quote_rejection_reasons: HashMap<String, usize> = HashMap::new();
 
     // Five required accounts per Reserve, plus Clock: 16 reserves per
     // request group stays comfortably below getMultipleAccounts' 100-key cap.
@@ -291,6 +332,9 @@ pub fn run_devnet_kamino_probe() -> Result<(), Box<dyn Error>> {
 
             if let Err(error) = result {
                 quote_rejections += 1;
+                *quote_rejection_reasons
+                    .entry(error.to_string())
+                    .or_default() += 1;
                 eprintln!(
                     "Kamino Devnet reserve {} probe rejected: {error}",
                     reserve.key
@@ -307,9 +351,14 @@ pub fn run_devnet_kamino_probe() -> Result<(), Box<dyn Error>> {
             "eligible_reserves": eligible.len(),
             "quoted_reserves": quoted,
             "decode_failed": decode_failed,
+            "legacy_token_program_fields_inferred_from_mint_owner": legacy_token_program_fields,
+            "decode_failure_reasons": decode_failure_reasons,
+            "decode_failure_layouts": decode_failure_layouts,
+            "decode_failure_samples": decode_failure_samples,
             "inactive_disabled_or_low_liquidity": inactive_or_disabled,
             "missing_reserves": missing_reserves,
             "quote_rejections": quote_rejections,
+            "quote_rejection_reasons": quote_rejection_reasons,
             "fee_mismatches": fee_mismatches,
             "instruction_mismatches": instruction_mismatches,
             "elapsed_ms": discovery_started_at.elapsed().as_millis(),

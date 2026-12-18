@@ -1,72 +1,44 @@
 use super::*;
 
-#[derive(Default)]
-struct SharedRpcClientCacheState {
-    entries: std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>,
-    insertion_order: std::collections::VecDeque<(String, u64)>,
-}
-
-type SharedRpcClientCache = std::sync::Mutex<SharedRpcClientCacheState>;
+type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClient>>>;
 
 static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
     std::sync::OnceLock::new();
 
-fn evict_oldest_cache_entry<K, V>(
-    entries: &mut std::collections::HashMap<K, V>,
-    insertion_order: &mut std::collections::VecDeque<K>,
-) -> bool
-where
-    K: Eq + std::hash::Hash,
-{
-    while let Some(oldest_key) = insertion_order.pop_front() {
-        if entries.remove(&oldest_key).is_some() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Reuse one HTTP transport per endpoint/timeout so sequential route quotes
-/// retain the underlying HTTP connection pool instead of rebuilding it for
-/// every account batch. The cache is bounded; in-flight callers keep their
-/// Arc even when old entries are evicted.
-pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<RpcClient> {
-    let timeout_ns = timeout
-        .as_secs()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(u64::from(timeout.subsec_nanos()));
+/// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
+/// requests retain the underlying connection pool. Only clients are cached;
+/// account bytes and quote snapshots are always fetched fresh.
+pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> {
+    let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
     let key = (url.to_owned(), timeout_ns);
     let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
 
     {
-        let state = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(client) = state.entries.get(&key) {
-            return std::sync::Arc::clone(client);
+        let entries = match cache.lock() {
+            Ok(entries) => entries,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(client) = entries.get(&key) {
+            return Arc::clone(client);
         }
     }
 
-    let client = std::sync::Arc::new(RpcClient::new_with_timeout_and_commitment(
+    let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
         url.to_owned(),
         timeout,
         CommitmentConfig::confirmed(),
     ));
-    let mut state = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = state.entries.get(&key) {
-        return std::sync::Arc::clone(existing);
+    let mut entries = match cache.lock() {
+        Ok(entries) => entries,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(existing) = entries.get(&key) {
+        return Arc::clone(existing);
     }
-    if state.entries.len() >= 32 {
-        let SharedRpcClientCacheState {
-            entries,
-            insertion_order,
-        } = &mut *state;
-        let _ = evict_oldest_cache_entry(entries, insertion_order);
+    if entries.len() >= 32 {
+        entries.clear();
     }
-    state.insertion_order.push_back(key.clone());
-    state.entries.insert(key, std::sync::Arc::clone(&client));
+    entries.insert(key, Arc::clone(&client));
     client
 }
 
@@ -257,6 +229,19 @@ pub(super) fn merge_discovered_keys(
     keys
 }
 
+pub(super) fn ensure_pool_unchanged(
+    before: &SnapshotView,
+    after: &SnapshotView,
+    pool: &Pubkey,
+) -> Result<(), Box<dyn Error>> {
+    let before_digest = before.get(pool).map(AccountSnapshot::data_digest);
+    let after_digest = after.get(pool).map(AccountSnapshot::data_digest);
+    if before_digest.is_none() || before_digest != after_digest {
+        return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod rpc_client_cache_tests {
     use super::shared_rpc_client;
@@ -273,35 +258,4 @@ mod rpc_client_cache_tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &priority_fee));
     }
-}
-
-#[cfg(test)]
-mod rpc_client_cache_eviction_tests {
-    use super::evict_oldest_cache_entry;
-    use std::collections::{HashMap, VecDeque};
-
-    #[test]
-    fn cache_capacity_evicts_only_the_oldest_entry() {
-        let mut entries = HashMap::from([(1usize, "old"), (2usize, "new")]);
-        let mut insertion_order = VecDeque::from([1usize, 2]);
-
-        assert!(evict_oldest_cache_entry(&mut entries, &mut insertion_order));
-
-        assert!(!entries.contains_key(&1));
-        assert_eq!(entries.get(&2), Some(&"new"));
-        assert_eq!(insertion_order, VecDeque::from([2usize]));
-    }
-}
-
-pub(super) fn ensure_pool_unchanged(
-    before: &SnapshotView,
-    after: &SnapshotView,
-    pool: &Pubkey,
-) -> Result<(), Box<dyn Error>> {
-    let before_digest = before.get(pool).map(AccountSnapshot::data_digest);
-    let after_digest = after.get(pool).map(AccountSnapshot::data_digest);
-    if before_digest.is_none() || before_digest != after_digest {
-        return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
-    }
-    Ok(())
 }

@@ -3,7 +3,8 @@
 //! Every hop exposes a monotone, concave curve segment. The optimizer composes
 //! those segments as Mobius transforms, partitions the loan-input domain at the
 //! exact preimages of pool boundaries, and solves the derivative equation.
-//! It never quotes candidate loan amounts. The selected amount is quoted once
+//! A two-hop linear-then-hyperbolic route can take the allocation-free
+//! marginal stepper instead. Either way the selected amount is quoted once
 //! by the normal protocol path before admission.
 
 use arb_errors::{ArbError, ArbResult};
@@ -537,15 +538,14 @@ pub fn optimize_analytical_route(
     }
     let fee_rate = Rat::new(BigInt::from(flash_fee_num), BigInt::from(flash_fee_den));
     let proportional_slope = Rat::one() + &fee_rate;
-    let minimum_flash_fee = integer(u128::from(
-        flash_source
-            .flash_fee_minimum_raw(flash_reserve, view)
-            .ok_or_else(|| {
-                ArbError::Optimizer(
-                    "flash-loan minimum fee is not known; refusing analytical sizing".into(),
-                )
-            })?,
-    ));
+    let minimum_raw = flash_source
+        .flash_fee_minimum_raw(flash_reserve, view)
+        .ok_or_else(|| {
+            ArbError::Optimizer(
+                "flash-loan minimum fee is not known; refusing analytical sizing".into(),
+            )
+        })?;
+    let minimum_flash_fee = integer(u128::from(minimum_raw));
     let fixed_external_cost = integer(fixed_external_cost_raw);
     let tip_thresholds = match tip_policy {
         Some(policy) if policy.profit_bps > 0 => {
@@ -1098,5 +1098,241 @@ mod tests {
             ),
             Some(integer(45))
         );
+    }
+
+    fn u512_to_bigint(value: arb_math::U512) -> BigInt {
+        value
+            .limbs()
+            .into_iter()
+            .rev()
+            .fold(BigInt::from(0), |acc, limb| {
+                (acc << 128) + BigInt::from(limb)
+            })
+    }
+
+    #[test]
+    fn sqrt_ratio_q256_matches_sqrt_fixed_within_one_unit() {
+        let samples = [
+            (1u128, 1u128),
+            (2, 1),
+            (4, 1),
+            (1, 4),
+            (2, 3),
+            (10u128.pow(18), 7),
+        ];
+        for (numer, denom) in samples {
+            assert_sqrt_match(
+                arb_math::U512::from_u128(numer),
+                arb_math::U512::from_u128(denom),
+            );
+        }
+        let wide_numer = arb_math::U512::from_u128(1_000_000_000_000_000_003)
+            .checked_mul_u128(17)
+            .unwrap();
+        let wide_denom = arb_math::U512::from_u128(1_000_000_000_000_000_019);
+        assert_sqrt_match(wide_numer, wide_denom);
+    }
+
+    fn assert_sqrt_match(numer: arb_math::U512, denom: arb_math::U512) {
+        let got = arb_math::sqrt_ratio_q256(numer, denom).unwrap();
+        let rat = sqrt_fixed(&Rat::new(u512_to_bigint(numer), u512_to_bigint(denom))).unwrap();
+        let scaled = &rat * Rat::from_integer(BigInt::one() << 256);
+        let got_rat = Rat::from_integer(u512_to_bigint(got));
+        let diff = if scaled >= got_rat {
+            &scaled - &got_rat
+        } else {
+            &got_rat - &scaled
+        };
+        assert!(diff < Rat::one(), "sqrt mismatch numer/denom diff={diff}");
+    }
+
+    #[test]
+    fn optimize_keeps_the_rational_solver_for_two_hyperbolic_legs() {
+        let left = Pubkey::new_unique();
+        let right = Pubkey::new_unique();
+        let dex = RouteDex {
+            linear_pool: left,
+            hyperbolic_pool: right,
+            linear: vec![cp_segment(1_000, 2_000)],
+            hyperbolic: vec![cp_segment(2_000, 1_200)],
+        };
+        let flash = FlatFlash {
+            fee_num: 0,
+            fee_den: 1,
+            minimum: 0,
+            max_amount: 10_000,
+        };
+        let sizing = optimize_analytical_route(AnalyticalRouteRequest {
+            hops: &[
+                AnalyticalHop {
+                    pool: left,
+                    swap_for_y: SwapForY::X_TO_Y,
+                },
+                AnalyticalHop {
+                    pool: right,
+                    swap_for_y: SwapForY::X_TO_Y,
+                },
+            ],
+            flash_reserve: &Pubkey::new_unique(),
+            flash_source: &flash,
+            dex: &dex,
+            view: &empty_view(),
+            min_loan_amount: 1,
+            max_loan_amount: 10_000,
+            fixed_external_cost_raw: 0,
+            tip_policy: None,
+        })
+        .unwrap();
+        assert!(
+            (47..=48).contains(&sizing.loan_amount),
+            "{}",
+            sizing.loan_amount
+        );
+    }
+
+    struct RouteDex {
+        linear_pool: Pubkey,
+        hyperbolic_pool: Pubkey,
+        linear: Vec<AnalyticCurveSegment>,
+        hyperbolic: Vec<AnalyticCurveSegment>,
+    }
+
+    struct FlatFlash {
+        fee_num: u64,
+        fee_den: u64,
+        minimum: u64,
+        max_amount: u64,
+    }
+
+    fn empty_view() -> SnapshotView {
+        SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            std::collections::HashMap::new(),
+        )
+    }
+
+    impl DexAdapter for RouteDex {
+        fn program_id(&self) -> Pubkey {
+            Pubkey::default()
+        }
+
+        fn pool_mints(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<arb_types::TokenPair> {
+            Err(ArbError::Protocol("unused".into()))
+        }
+
+        fn discover_account_keys(
+            &self,
+            _pool: &Pubkey,
+            _bootstrap: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<arb_protocol_interface::DiscoveredKeys> {
+            Err(ArbError::Protocol("unused".into()))
+        }
+
+        fn quote_exact_in(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _amount_in: u64,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<arb_protocol_interface::ProtocolQuote> {
+            Err(ArbError::Protocol("unused".into()))
+        }
+
+        fn build_swap_instruction(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &arb_protocol_interface::ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _user_token_in: &Pubkey,
+            _user_token_out: &Pubkey,
+        ) -> ArbResult<solana_instruction::Instruction> {
+            Err(ArbError::Protocol("unused".into()))
+        }
+
+        fn analytic_curve_profile(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> Option<AnalyticCurveProfile> {
+            let segments = if pool == &self.linear_pool {
+                self.linear.clone()
+            } else if pool == &self.hyperbolic_pool {
+                self.hyperbolic.clone()
+            } else {
+                return None;
+            };
+            Some(AnalyticCurveProfile {
+                segments,
+                monotone_concave: true,
+                complete: false,
+            })
+        }
+    }
+
+    impl FlashLoanSource for FlatFlash {
+        fn program_id(&self) -> Pubkey {
+            Pubkey::default()
+        }
+
+        fn flash_loan_terms(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _amount: u64,
+        ) -> ArbResult<arb_protocol_interface::FlashLoanTerms> {
+            Err(ArbError::Optimizer("unused".into()))
+        }
+
+        fn build_flash_instructions(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _terms: &arb_protocol_interface::FlashLoanTerms,
+            _user: &Pubkey,
+            _user_destination_liquidity: &Pubkey,
+            _repay_source_liquidity: &Pubkey,
+            _borrow_instruction_index: u8,
+        ) -> ArbResult<(
+            solana_instruction::Instruction,
+            solana_instruction::Instruction,
+        )> {
+            Err(ArbError::Optimizer("unused".into()))
+        }
+
+        fn required_accounts(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<Vec<Pubkey>> {
+            Err(ArbError::Optimizer("unused".into()))
+        }
+
+        fn flash_fee_fraction(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> Option<(u64, u64)> {
+            Some((self.fee_num, self.fee_den))
+        }
+
+        fn flash_fee_minimum_raw(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<u64> {
+            Some(self.minimum)
+        }
+
+        fn flash_loan_max_amount(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<u64> {
+            Some(self.max_amount)
+        }
     }
 }

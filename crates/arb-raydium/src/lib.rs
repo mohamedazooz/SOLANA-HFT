@@ -30,10 +30,10 @@ pub use clmm::RaydiumClmmAdapter;
 pub use cpmm::RaydiumCpmmAdapter;
 
 use arb_errors::{ArbError, ArbResult, DecodeError, MathError};
+use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
-use spl_token_2022::solana_program::program_pack::Pack;
 use spl_token_2022::state::{Account as TokenAccountState, AccountState, Mint};
 
 /// Raydium CPMM (`cp-swap`) program, mainnet.
@@ -146,14 +146,13 @@ fn too_short(need: usize, got: usize) -> ArbError {
 
 /// Ensures `data` starts with the 8-byte anchor discriminator `expected`.
 pub(crate) fn require_discriminator(data: &[u8], expected: [u8; 8]) -> ArbResult<()> {
-    let actual: Vec<u8> = data.iter().take(8).copied().collect();
-    if actual.len() < 8 || actual[..8] != expected {
-        return Err(ArbError::Decode(DecodeError::Discriminator {
-            expected,
-            actual,
-        }));
+    if data.get(..8) == Some(&expected) {
+        return Ok(());
     }
-    Ok(())
+    Err(ArbError::Decode(DecodeError::Discriminator {
+        expected,
+        actual: data.iter().take(8).copied().collect(),
+    }))
 }
 
 fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
@@ -186,6 +185,34 @@ pub(crate) fn decode_mint<'a>(
                 reason: format!("{}: {error}", snap.pubkey),
             })
         })?;
+        if extension_types.contains(&ExtensionType::NonTransferable) {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has NonTransferable extension; unsupported by Raydium pools",
+                snap.pubkey
+            )));
+        }
+        if extension_types.contains(&ExtensionType::ConfidentialTransferMint)
+            || extension_types.contains(&ExtensionType::ConfidentialTransferFeeConfig)
+        {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has ConfidentialTransfer extension; unsupported by Raydium pools",
+                snap.pubkey
+            )));
+        }
+        if extension_types.contains(&ExtensionType::PermanentDelegate) {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has PermanentDelegate extension; unsupported by Raydium pools",
+                snap.pubkey
+            )));
+        }
+        if extension_types.contains(&ExtensionType::Pausable)
+            || extension_types.contains(&ExtensionType::ScaledUiAmount)
+        {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has Pausable or ScaledUiAmount extension; unsupported by Raydium pools",
+                snap.pubkey
+            )));
+        }
         if extension_types.contains(&ExtensionType::TransferHook) {
             let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
                 ArbError::Decode(DecodeError::Malformed {
@@ -342,5 +369,89 @@ mod transfer_hook_revocation_tests {
             ..TransferHook::default()
         };
         assert!(!transfer_hook_is_fully_revoked(&active_authority));
+    }
+
+    #[test]
+    fn decode_mint_rejects_disallowed_token2022_extensions() {
+        use crate::decode_mint;
+        use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use spl_token_2022::extension::{
+            confidential_transfer::ConfidentialTransferMint, non_transferable::NonTransferable,
+            pausable::PausableConfig, permanent_delegate::PermanentDelegate,
+            scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensionsMut, ExtensionType,
+            StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::Mint;
+        use std::sync::Arc;
+
+        let mint = Pubkey::new_unique();
+        for ext in [
+            ExtensionType::NonTransferable,
+            ExtensionType::ConfidentialTransferMint,
+            ExtensionType::PermanentDelegate,
+            ExtensionType::Pausable,
+            ExtensionType::ScaledUiAmount,
+        ] {
+            let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext]).expect("len");
+            let mut data = vec![0u8; len];
+            {
+                let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                    .expect("uninit");
+                state.base.is_initialized = true;
+                state.base.decimals = 6;
+                state.pack_base();
+                state.init_account_type().expect("type");
+                match ext {
+                    ExtensionType::NonTransferable => {
+                        state.init_extension::<NonTransferable>(true).expect("ext");
+                    }
+                    ExtensionType::ConfidentialTransferMint => {
+                        state
+                            .init_extension::<ConfidentialTransferMint>(true)
+                            .expect("ext");
+                    }
+                    ExtensionType::PermanentDelegate => {
+                        state
+                            .init_extension::<PermanentDelegate>(true)
+                            .expect("ext");
+                    }
+                    ExtensionType::Pausable => {
+                        state.init_extension::<PausableConfig>(true).expect("ext");
+                    }
+                    ExtensionType::ScaledUiAmount => {
+                        state
+                            .init_extension::<ScaledUiAmountConfig>(true)
+                            .expect("ext");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let snap = AccountSnapshot {
+                pubkey: mint,
+                owner: spl_token_2022::ID,
+                data: Arc::from(data),
+                slot: Slot(1),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            };
+            assert!(
+                decode_mint(&snap, &spl_token_2022::ID).is_err(),
+                "expected {ext:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn require_discriminator_checks_prefix_without_alloc_on_match() {
+        use crate::require_discriminator;
+        let expected = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut data = expected.to_vec();
+        data.extend_from_slice(&[9, 10]);
+        assert!(require_discriminator(&data, expected).is_ok());
+        assert!(require_discriminator(&data[..7], expected).is_err());
+        let mut wrong = data;
+        wrong[0] = 99;
+        assert!(require_discriminator(&wrong, expected).is_err());
     }
 }
