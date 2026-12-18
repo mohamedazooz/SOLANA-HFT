@@ -30,6 +30,10 @@ use spl_token_2022::extension::{
 use spl_token_2022::state::{Account as TokenAccountState, Mint};
 
 /// u64::MAX flash-loan fee marks the reserve as flash-loan disabled on chain.
+/// Conservative mainnet modeling floor: 0.001% in U68F60 (2^60 = 1).
+/// The reserve's on-chain fee remains authoritative when it is higher.
+pub const DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
+
 const FLASH_LOAN_DISABLED_SENTINEL: u64 = u64::MAX;
 
 /// Kamino kLend reserve status: 0 = Active.
@@ -93,7 +97,11 @@ impl KaminoKlendAdapter {
 
     /// Mainnet adapter.
     pub fn mainnet(max_slot_skew: u64) -> Self {
-        Self::new(KLEND_PROGRAM_ID, max_slot_skew)
+        Self {
+            program_id: KLEND_PROGRAM_ID,
+            max_slot_skew,
+            minimum_flash_loan_fee_sf: DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF,
+        }
     }
 
     /// Devnet adapter. KLend deploys at the same program address on devnet.
@@ -1368,5 +1376,20 @@ mod ratio_tests {
         assert!(
             KaminoKlendAdapter::validate_liquidity_mint_extensions(&initialized_default).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod mainnet_fee_floor_tests {
+    use super::{KaminoKlendAdapter, DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF};
+
+    #[test]
+    fn mainnet_constructor_defaults_to_conservative_0_001_percent_fee_floor() {
+        let adapter = KaminoKlendAdapter::mainnet(0);
+        assert_eq!(
+            adapter.minimum_flash_loan_fee_sf(),
+            DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF
+        );
+        assert_eq!(DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF, 11_529_215_046_069);
     }
 }
