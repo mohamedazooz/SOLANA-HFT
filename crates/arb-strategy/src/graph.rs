@@ -155,17 +155,22 @@ impl RouteGraph {
         let mut visited_mints: HashSet<Pubkey> = HashSet::with_capacity(bounded_hops);
         visited_mints.insert(loan_mint);
 
-        self.dfs_cycles(
-            flash_reserve,
-            loan_mint,
-            loan_mint,
-            bounded_hops,
-            max_routes,
-            &mut path,
-            &mut used_pools,
-            &mut visited_mints,
-            &mut out,
-        );
+        for exact_hops in 2..=bounded_hops {
+            if out.len() >= max_routes {
+                break;
+            }
+            self.dfs_cycles(
+                flash_reserve,
+                loan_mint,
+                loan_mint,
+                exact_hops,
+                max_routes,
+                &mut path,
+                &mut used_pools,
+                &mut visited_mints,
+                &mut out,
+            );
+        }
         out
     }
 
@@ -175,7 +180,7 @@ impl RouteGraph {
         flash_reserve: Pubkey,
         loan_mint: Pubkey,
         current_mint: Pubkey,
-        max_hops: usize,
+        exact_hops: usize,
         max_routes: usize,
         path: &mut Vec<RouteHop>,
         used_pools: &mut HashSet<Pubkey>,
@@ -202,7 +207,7 @@ impl RouteGraph {
             };
 
             if edge.output_mint == loan_mint {
-                if !path.is_empty() {
+                if path.len() + 1 == exact_hops {
                     let mut hops = path.clone();
                     hops.push(hop);
                     out.push(MultiHopRoute {
@@ -214,7 +219,7 @@ impl RouteGraph {
                 continue;
             }
 
-            if path.len() + 1 >= max_hops || visited_mints.contains(&edge.output_mint) {
+            if path.len() + 1 >= exact_hops || visited_mints.contains(&edge.output_mint) {
                 continue;
             }
 
@@ -225,7 +230,7 @@ impl RouteGraph {
                 flash_reserve,
                 loan_mint,
                 edge.output_mint,
-                max_hops,
+                exact_hops,
                 max_routes,
                 path,
                 used_pools,
