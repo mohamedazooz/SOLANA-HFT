@@ -106,7 +106,7 @@ fn build_token_2022_fixture_with_stored_program(
     available: u64,
     stored_token_program: Pubkey,
 ) -> Fixture {
-    let adapter = KaminoKlendAdapter::mainnet(0);
+    let adapter = KaminoKlendAdapter::devnet(0);
     let reserve_key = Pubkey::new_unique();
     let lending_market = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
@@ -186,7 +186,7 @@ fn build_fixture_with_stored_token_program(
     available: u64,
     stored_token_program: Pubkey,
 ) -> Fixture {
-    let adapter = KaminoKlendAdapter::mainnet(0);
+    let adapter = KaminoKlendAdapter::devnet(0);
     let reserve_key = Pubkey::new_unique();
     let lending_market = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
