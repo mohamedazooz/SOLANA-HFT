@@ -308,17 +308,37 @@ impl DammV2Adapter {
                 ))));
             }
         }
-        if extension_types.contains(&ExtensionType::NonTransferable) {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} is non-transferable; cannot be swapped"
-            ))));
-        }
-        if extension_types.contains(&ExtensionType::Pausable)
-            || extension_types.contains(&ExtensionType::ScaledUiAmount)
-        {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
-            ))));
+        for extension in &extension_types {
+            match extension {
+                ExtensionType::Uninitialized
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::MintCloseAuthority
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+                | ExtensionType::GroupPointer
+                | ExtensionType::TokenGroup
+                | ExtensionType::GroupMemberPointer
+                | ExtensionType::TokenGroupMember
+                | ExtensionType::InterestBearingConfig
+                | ExtensionType::TransferHook
+                | ExtensionType::PermanentDelegate
+                | ExtensionType::DefaultAccountState => {}
+                ExtensionType::NonTransferable => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} is non-transferable; cannot be swapped"
+                    ))));
+                }
+                ExtensionType::Pausable | ExtensionType::ScaledUiAmount => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
+                    ))));
+                }
+                other => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has unsupported Token-2022 extension {other:?}; unsupported by DAMM v2"
+                    ))));
+                }
+            }
         }
         let transfer_fee = if extension_types.contains(&ExtensionType::TransferFeeConfig) {
             let config = unpacked

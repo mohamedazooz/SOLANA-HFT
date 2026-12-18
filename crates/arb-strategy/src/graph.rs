@@ -2555,6 +2555,35 @@ mod tests {
     }
 
     #[test]
+    fn discover_cycles_prefers_shorter_hops_when_budget_is_bounded() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let p_ab_1 = Pubkey::new_unique();
+        let p_ab_2 = Pubkey::new_unique();
+        let p_bc = Pubkey::new_unique();
+        let p_ca = Pubkey::new_unique();
+
+        let mut graph = RouteGraph::new();
+        for (pool, x, y) in [
+            (p_ab_1, mint_a, mint_b),
+            (p_ab_2, mint_a, mint_b),
+            (p_bc, mint_b, mint_c),
+            (p_ca, mint_c, mint_a),
+        ] {
+            graph.add_bidirectional_pool(pool, x, y, PoolMechanism::SingleBinLadder, None, None);
+        }
+
+        let bounded = graph.discover_cycles(reserve, mint_a, 3, 2);
+        assert_eq!(bounded.len(), 2);
+        assert!(
+            bounded.iter().all(|r| r.hops.len() == 2),
+            "2-hop cycles must be discovered before 3-hop cycles when max_routes=2"
+        );
+    }
+
+    #[test]
     fn duplicate_pool_registration_keeps_graph_pool_count_and_edges_idempotent() {
         let mint_x = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();

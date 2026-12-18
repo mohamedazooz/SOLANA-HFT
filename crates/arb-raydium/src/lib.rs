@@ -185,46 +185,55 @@ pub(crate) fn decode_mint<'a>(
                 reason: format!("{}: {error}", snap.pubkey),
             })
         })?;
-        if extension_types.contains(&ExtensionType::NonTransferable) {
-            return Err(ArbError::Protocol(format!(
-                "mint {} has NonTransferable extension; unsupported by Raydium pools",
-                snap.pubkey
-            )));
-        }
-        if extension_types.contains(&ExtensionType::ConfidentialTransferMint)
-            || extension_types.contains(&ExtensionType::ConfidentialTransferFeeConfig)
-        {
-            return Err(ArbError::Protocol(format!(
-                "mint {} has ConfidentialTransfer extension; unsupported by Raydium pools",
-                snap.pubkey
-            )));
-        }
-        if extension_types.contains(&ExtensionType::PermanentDelegate) {
-            return Err(ArbError::Protocol(format!(
-                "mint {} has PermanentDelegate extension; unsupported by Raydium pools",
-                snap.pubkey
-            )));
-        }
-        if extension_types.contains(&ExtensionType::Pausable)
-            || extension_types.contains(&ExtensionType::ScaledUiAmount)
-        {
-            return Err(ArbError::Protocol(format!(
-                "mint {} has Pausable or ScaledUiAmount extension; unsupported by Raydium pools",
-                snap.pubkey
-            )));
-        }
-        if extension_types.contains(&ExtensionType::TransferHook) {
-            let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
-                ArbError::Decode(DecodeError::Malformed {
-                    field: "mint_transfer_hook",
-                    reason: format!("{}: {error}", snap.pubkey),
-                })
-            })?;
-            if !transfer_hook_is_fully_revoked(hook) {
-                return Err(ArbError::Protocol(format!(
-                    "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
-                    snap.pubkey
-                )));
+        for extension in extension_types {
+            match extension {
+                ExtensionType::Uninitialized
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::MintCloseAuthority
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+                | ExtensionType::GroupPointer
+                | ExtensionType::TokenGroup
+                | ExtensionType::GroupMemberPointer
+                | ExtensionType::TokenGroupMember
+                | ExtensionType::InterestBearingConfig => {}
+                ExtensionType::DefaultAccountState => {
+                    let default_state = unpacked
+                        .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
+                        .map_err(|error| {
+                            ArbError::Decode(DecodeError::Malformed {
+                                field: "mint_default_account_state",
+                                reason: format!("{}: {error}", snap.pubkey),
+                            })
+                        })?;
+                    if default_state.state != spl_token_2022::state::AccountState::Initialized as u8
+                    {
+                        return Err(ArbError::Protocol(format!(
+                            "mint {} has non-initialized DefaultAccountState; unsupported by Raydium pools",
+                            snap.pubkey
+                        )));
+                    }
+                }
+                ExtensionType::TransferHook => {
+                    let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+                        ArbError::Decode(DecodeError::Malformed {
+                            field: "mint_transfer_hook",
+                            reason: format!("{}: {error}", snap.pubkey),
+                        })
+                    })?;
+                    if !transfer_hook_is_fully_revoked(hook) {
+                        return Err(ArbError::Protocol(format!(
+                            "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                            snap.pubkey
+                        )));
+                    }
+                }
+                other => {
+                    return Err(ArbError::Protocol(format!(
+                        "mint {} has unsupported Token-2022 extension {other:?}; unsupported by Raydium pools",
+                        snap.pubkey
+                    )));
+                }
             }
         }
     }
