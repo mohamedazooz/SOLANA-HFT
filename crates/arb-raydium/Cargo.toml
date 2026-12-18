@@ -9,8 +9,10 @@ description = "Raydium adapters: CPMM (cp-swap) and CLMM (AMM v3) pure interface
 [dependencies]
 arb-types = { workspace = true }
 arb-errors = { workspace = true }
+arb-math = { workspace = true }
 arb-protocol-interface = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-instruction = { workspace = true }
+solana-program-pack = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }

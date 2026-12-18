@@ -33,7 +33,7 @@ mod traversal;
 pub(crate) use bitmap::ClmmBitmapExtension;
 pub(crate) use liquidity::get_delta_amounts_for_swap;
 pub(crate) use pool_state::{ClmmAmmConfig, ClmmPoolState};
-pub(crate) use swap::{clmm_swap_exact_base_input_with_limits, ClmmSwapContext};
+pub(crate) use swap::{clmm_swap_exact_base_input_with_limits, BoundaryRecord, ClmmSwapContext};
 pub(crate) use tick_array::{
     derive_bitmap_extension_pda, derive_tick_array_pda, ClmmTickArrayState,
 };

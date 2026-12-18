@@ -66,8 +66,19 @@ pub(super) fn build_candidates_bounded(
         .iter()
         .map(|pool| (pool.key, pool))
         .collect::<HashMap<_, _>>();
-    let inventory_reserves = reserves
-        .values()
+    let mut ordered_reserves = reserves.values().cloned().collect::<Vec<_>>();
+    // Apply the fee/liquidity preference before bounded loop materialization;
+    // sorting after the route cap would already have discarded alternatives.
+    ordered_reserves.sort_by(|a, b| {
+        a.mint
+            .cmp(&b.mint)
+            .then(b.price_fresh.cmp(&a.price_fresh))
+            .then(a.flash_fee_sf.cmp(&b.flash_fee_sf))
+            .then(b.available_liquidity.cmp(&a.available_liquidity))
+            .then(a.key.cmp(&b.key))
+    });
+    let inventory_reserves = ordered_reserves
+        .iter()
         .map(|reserve| crate::universe::InventoryReserve {
             key: reserve.key,
             mint: reserve.mint,
@@ -143,18 +154,22 @@ pub(super) fn build_candidates_bounded(
     (candidates, limit_reached)
 }
 
-/// Construct globally connected WSOL cycles from every retained pool. Pools
-/// without a direct WSOL pair are deliberately included: they can be
-/// intermediate edges in a 3..=6 hop cycle.
+/// Build bounded arbitrage cycles for every loan mint whose lamport-cost
+/// conversion is available. WSOL uses an exact 1:1 lamport identity and does
+/// not require a Kamino USD oracle; other loan mints require both a fresh
+/// reserve price and a fresh WSOL price anchor.
 pub(super) fn build_global_candidates(
     pools: &[Pool],
     reserves: &HashMap<Pubkey, LoanReserve>,
+    wsol_reserve: Option<Pubkey>,
     max_hops: usize,
     max_routes: usize,
-) -> Vec<Candidate> {
-    if max_routes == 0 {
-        return Vec::new();
+    max_cycles_per_reserve: usize,
+) -> (Vec<Candidate>, bool) {
+    if max_routes == 0 || max_cycles_per_reserve == 0 {
+        return (Vec::new(), false);
     }
+
     let mut graph = RouteGraph::new();
     let mut pool_by_key = HashMap::with_capacity(pools.len());
     for pool in pools {
@@ -173,18 +188,38 @@ pub(super) fn build_global_candidates(
 
     let mut loan_reserves = reserves
         .values()
-        .filter(|reserve| reserve.mint == WSOL_MINT)
+        .filter(|reserve| {
+            reserve.mint == WSOL_MINT || (wsol_reserve.is_some() && reserve.price_fresh)
+        })
         .cloned()
         .collect::<Vec<_>>();
-    loan_reserves.sort_by_key(|reserve| reserve.key);
+    loan_reserves.sort_by(|a, b| {
+        let a_cost_ready = a.mint == WSOL_MINT || a.price_fresh;
+        let b_cost_ready = b.mint == WSOL_MINT || b.price_fresh;
+        b_cost_ready
+            .cmp(&a_cost_ready)
+            .then(a.flash_fee_sf.cmp(&b.flash_fee_sf))
+            .then(b.available_liquidity.cmp(&a.available_liquidity))
+            .then(a.mint.cmp(&b.mint))
+            .then(a.key.cmp(&b.key))
+    });
 
-    let mut candidates = Vec::new();
+    // Generate a small, deterministic route set for each reserve first, then
+    // merge those sets round-robin. This prevents the first loan mint/reserve
+    // with many graph cycles from consuming the entire global route budget.
+    let per_reserve_budget = max_routes.min(max_cycles_per_reserve);
+    let mut reserve_candidates = Vec::with_capacity(loan_reserves.len());
+    let mut seen_routes = HashSet::new();
+    let mut reserve_search_truncated = false;
+
     for reserve in loan_reserves {
-        let remaining = max_routes.saturating_sub(candidates.len());
-        if remaining == 0 {
-            break;
+        let routes = graph.discover_cycles(reserve.key, reserve.mint, max_hops, per_reserve_budget);
+        if routes.len() >= per_reserve_budget {
+            reserve_search_truncated = true;
         }
-        for route in graph.discover_cycles(reserve.key, WSOL_MINT, max_hops, remaining) {
+
+        let mut candidates_for_reserve = Vec::with_capacity(routes.len());
+        for route in routes {
             let Some(first) = route.hops.first() else {
                 continue;
             };
@@ -197,10 +232,31 @@ pub(super) fn build_global_candidates(
             let Some(last_pool) = pool_by_key.get(&last.pool) else {
                 continue;
             };
-            candidates.push(Candidate {
+            let route_identity = route
+                .hops
+                .iter()
+                .map(|hop| (hop.pool, hop.direction.swap_for_y.0))
+                .collect::<Vec<_>>();
+            if !seen_routes.insert((reserve.key, reserve.mint, route_identity)) {
+                continue;
+            }
+            let route_dexes = route
+                .hops
+                .iter()
+                .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.dex))
+                .collect::<Vec<_>>();
+            let route_ranks = route
+                .hops
+                .iter()
+                .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.rank))
+                .collect::<Vec<_>>();
+            if route_dexes.len() != route.hops.len() || route_ranks.len() != route.hops.len() {
+                continue;
+            }
+            candidates_for_reserve.push(Candidate {
                 flash_reserve: reserve.key,
-                wsol_reserve: None,
-                loan_mint: WSOL_MINT,
+                wsol_reserve,
+                loan_mint: reserve.mint,
                 mid_mint: first.direction.output_mint,
                 pool_a: first.pool,
                 pool_a_dex: first_pool.dex,
@@ -208,21 +264,41 @@ pub(super) fn build_global_candidates(
                 pool_b: last.pool,
                 pool_b_dex: last_pool.dex,
                 pool_b_rank: last_pool.rank,
-                route_dexes: route
-                    .hops
-                    .iter()
-                    .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.dex))
-                    .collect(),
-                route_ranks: route
-                    .hops
-                    .iter()
-                    .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.rank))
-                    .collect(),
+                route_dexes,
+                route_ranks,
                 route_hops: route.hops,
             });
         }
+        reserve_candidates.push(candidates_for_reserve);
     }
-    candidates
+
+    let mut cursors = vec![0usize; reserve_candidates.len()];
+    let mut candidates = Vec::with_capacity(max_routes.min(reserve_candidates.len() * 2));
+    loop {
+        let mut appended = false;
+        for (index, reserve_routes) in reserve_candidates.iter().enumerate() {
+            if candidates.len() >= max_routes {
+                break;
+            }
+            if let Some(candidate) = reserve_routes.get(cursors[index]) {
+                candidates.push(candidate.clone());
+                cursors[index] = cursors[index].saturating_add(1);
+                appended = true;
+            }
+        }
+        if !appended || candidates.len() >= max_routes {
+            break;
+        }
+    }
+
+    let candidates_skipped_by_global_budget = reserve_candidates
+        .iter()
+        .enumerate()
+        .any(|(index, routes)| cursors[index] < routes.len());
+    let limit_reached = reserve_search_truncated
+        || candidates_skipped_by_global_budget
+        || candidates.len() >= max_routes;
+    (candidates, limit_reached)
 }
 
 fn direction_for_pool(pool: &Pool, input: Pubkey, output: Pubkey) -> Option<LegDirection> {
@@ -243,11 +319,20 @@ fn direction_for_pool(pool: &Pool, input: Pubkey, output: Pubkey) -> Option<LegD
 /// Spread exact-quote work fairly across directional DEX pairs. Within each
 /// pair, prefer routes whose weaker pool has the highest inventory liquidity
 /// proxy. This is a discovery priority, not a price-spread/profit estimate.
+#[cfg(test)]
 pub(super) fn prioritize_candidates(candidates: &mut Vec<Candidate>) {
+    prioritize_candidates_with_reserves(candidates, &HashMap::new());
+}
+
+/// Within each DEX path, evaluate the lowest-fee Reserve alternatives first.
+/// Exact sizing still decides the winner; this only prevents the candidate cap
+/// from discarding cheaper Reserve variants before they reach the optimizer.
+pub(super) fn prioritize_candidates_with_reserves(
+    candidates: &mut Vec<Candidate>,
+    reserves: &HashMap<Pubkey, LoanReserve>,
+) {
     let mut buckets: BTreeMap<String, Vec<Candidate>> = BTreeMap::new();
     for candidate in candidates.drain(..) {
-        // Group the complete venue path, not only the first and last hops, so
-        // a capped exact-quote batch fairly samples distinct multi-DEX paths.
         let route_family = candidate.route_dexes.join("->");
         buckets.entry(route_family).or_default().push(candidate);
     }
@@ -255,8 +340,31 @@ pub(super) fn prioritize_candidates(candidates: &mut Vec<Candidate>) {
         .into_values()
         .map(|mut bucket| {
             bucket.sort_by(|a, b| {
-                candidate_liquidity_score(b)
-                    .cmp(&candidate_liquidity_score(a))
+                let a_reserve = reserves.get(&a.flash_reserve);
+                let b_reserve = reserves.get(&b.flash_reserve);
+                let a_fee = a_reserve
+                    .map(|reserve| reserve.flash_fee_sf)
+                    .unwrap_or(u64::MAX);
+                let b_fee = b_reserve
+                    .map(|reserve| reserve.flash_fee_sf)
+                    .unwrap_or(u64::MAX);
+                let a_available = a_reserve
+                    .map(|reserve| reserve.available_liquidity)
+                    .unwrap_or(0);
+                let b_available = b_reserve
+                    .map(|reserve| reserve.available_liquidity)
+                    .unwrap_or(0);
+                let a_price_fresh = a_reserve
+                    .map(|reserve| reserve.price_fresh)
+                    .unwrap_or(false);
+                let b_price_fresh = b_reserve
+                    .map(|reserve| reserve.price_fresh)
+                    .unwrap_or(false);
+                b_price_fresh
+                    .cmp(&a_price_fresh)
+                    .then(a_fee.cmp(&b_fee))
+                    .then_with(|| candidate_liquidity_score(b).cmp(&candidate_liquidity_score(a)))
+                    .then_with(|| b_available.cmp(&a_available))
                     .then_with(|| a.loan_mint.cmp(&b.loan_mint))
                     .then_with(|| a.flash_reserve.cmp(&b.flash_reserve))
                     .then_with(|| a.pool_a.cmp(&b.pool_a))

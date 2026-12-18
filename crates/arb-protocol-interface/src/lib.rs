@@ -71,6 +71,8 @@ pub struct ProtocolQuote {
     pub output_transfer_fee: u64,
     /// Raw output/input execution price encoded as Q64.64 when supported.
     pub execution_price_x64: Option<u128>,
+    /// Pre-trade marginal output/input spot price in Q64.64, raw units.
+    pub spot_price_x64: Option<u128>,
     /// Signed price impact in basis points when supported (diagnostic only).
     pub price_impact_bps: Option<i32>,
     /// First initialized tick selected by the quote walk when supported.
@@ -460,6 +462,30 @@ pub trait DexAdapter: Send + Sync {
         None
     }
 
+    /// Cumulative gross input that reaches the next swap-direction liquidity
+    /// boundaries, nearest first.
+    ///
+    /// Writes at most four ascending raw-input capacities into `out` and
+    /// returns how many were written. `0` means this pool has no certified
+    /// interior breakpoint (constant product, an unbounded range, or a walk
+    /// that could not certify a boundary). Slots at and after the count are
+    /// zero. A constant-product reserve scale is not a breakpoint and must
+    /// not be written here.
+    ///
+    /// Capacities come from the same walk and fee state as
+    /// [`DexAdapter::quote_exact_in`]. They are sizing hints. The exact quote
+    /// remains the admission number.
+    fn swap_boundary_capacities(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        0
+    }
+
     /// Exact piecewise rational curve for analytical loan sizing. None means
     /// fees, transfer fees, liquidity transitions or rounding cannot be
     /// represented faithfully by this adapter.
@@ -608,6 +634,7 @@ mod tests {
                     input_transfer_fee: 0,
                     output_transfer_fee: 0,
                     execution_price_x64: None,
+                    spot_price_x64: None,
                     price_impact_bps: None,
                     next_initialized_tick: None,
                     swap_for_y: SwapForY::X_TO_Y,
@@ -629,6 +656,20 @@ mod tests {
     }
 
     #[test]
+    fn default_swap_boundary_capacities_are_zero() {
+        let adapter = RejectingAdapter;
+        let mut out = [7u128; 4];
+        let count = adapter.swap_boundary_capacities(
+            &Pubkey::new_unique(),
+            &view(),
+            SwapForY::X_TO_Y,
+            &mut out,
+        );
+        assert_eq!(count, 0);
+        assert_eq!(out, [0; 4]);
+    }
+
+    #[test]
     fn gross_input_debit_reports_consumed_input() {
         let q = ProtocolQuote {
             amount_out: 90,
@@ -642,6 +683,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: None,
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
@@ -669,6 +711,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 10,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: None,
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,

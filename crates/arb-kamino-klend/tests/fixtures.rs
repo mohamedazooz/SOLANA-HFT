@@ -9,8 +9,13 @@ use arb_types::{
     WriteVersion,
 };
 use klend_interface::state::{Reserve, SplDiscriminate};
+use solana_program_option::COption;
 use solana_pubkey::Pubkey;
-use spl_token_2022::state::AccountState;
+use spl_token_2022::extension::{
+    transfer_fee::{TransferFee, TransferFeeConfig},
+    BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+};
+use spl_token_2022::state::{AccountState, Mint as MintState};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,8 +67,126 @@ struct Fixture {
 }
 
 /// `flash_loan_fee_sf`: 0 = free, `Some(bits)` = explicit rate, `None` = u64::MAX (disabled).
+fn token_2022_mint_bytes(transfer_fee_bps: u16) -> Vec<u8> {
+    let mut buffer = vec![
+        0u8;
+        ExtensionType::try_calculate_account_len::<MintState>(&[
+            ExtensionType::TransferFeeConfig,
+        ])
+        .expect("Token-2022 mint account length")
+    ];
+    let mut state =
+        StateWithExtensionsMut::<MintState>::unpack_uninitialized(&mut buffer).expect("unpack");
+    state.base.mint_authority = COption::Some(Pubkey::new_unique());
+    state.base.supply = 1_000_000_000;
+    state.base.decimals = 6;
+    state.base.is_initialized = true;
+    let extension = state
+        .init_extension::<TransferFeeConfig>(true)
+        .expect("init transfer fee config");
+    let fee = TransferFee {
+        epoch: 0u64.into(),
+        maximum_fee: 0u64.into(),
+        transfer_fee_basis_points: transfer_fee_bps.into(),
+    };
+    extension.older_transfer_fee = fee;
+    extension.newer_transfer_fee = fee;
+    state.pack_base();
+    spl_token_2022::extension::set_account_type::<MintState>(&mut buffer)
+        .expect("set Token-2022 mint account type");
+    buffer
+}
+
+fn build_token_2022_fixture(transfer_fee_bps: u16, available: u64) -> Fixture {
+    build_token_2022_fixture_with_stored_program(transfer_fee_bps, available, spl_token_2022::ID)
+}
+
+fn build_token_2022_fixture_with_stored_program(
+    transfer_fee_bps: u16,
+    available: u64,
+    stored_token_program: Pubkey,
+) -> Fixture {
+    let adapter = KaminoKlendAdapter::devnet(0);
+    let reserve_key = Pubkey::new_unique();
+    let lending_market = Pubkey::new_unique();
+    let mint = Pubkey::new_unique();
+    let supply_vault = Pubkey::new_unique();
+    let fee_vault = Pubkey::new_unique();
+
+    let mut reserve: Reserve = zeroed_reserve();
+    reserve.last_update.slot = 199;
+    reserve.last_update.stale = 0;
+    reserve.lending_market = lending_market;
+    reserve.liquidity.mint_pubkey = mint;
+    reserve.liquidity.supply_vault = supply_vault;
+    reserve.liquidity.fee_vault = fee_vault;
+    reserve.liquidity.total_available_amount = available;
+    reserve.liquidity.token_program = stored_token_program;
+    reserve.config.status = 0;
+    reserve.config.fees.flash_loan_fee_sf = 0;
+
+    let market_authority =
+        klend_interface::pda::lending_market_authority(&adapter.program_id(), &lending_market).0;
+    let view = SnapshotView::new(
+        ClockContext {
+            slot: Slot(200),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        },
+        HashMap::from([
+            (
+                reserve_key,
+                snap(&reserve_key, &adapter.program_id(), reserve_bytes(&reserve)),
+            ),
+            (
+                lending_market,
+                snap(&lending_market, &adapter.program_id(), vec![0u8; 8 + 256]),
+            ),
+            (
+                mint,
+                snap(
+                    &mint,
+                    &spl_token_2022::ID,
+                    token_2022_mint_bytes(transfer_fee_bps),
+                ),
+            ),
+            (
+                supply_vault,
+                snap(
+                    &supply_vault,
+                    &spl_token_2022::ID,
+                    token_account_bytes(mint, market_authority, available),
+                ),
+            ),
+            (
+                fee_vault,
+                snap(
+                    &fee_vault,
+                    &spl_token_2022::ID,
+                    token_account_bytes(mint, market_authority, 0),
+                ),
+            ),
+        ]),
+    );
+
+    Fixture {
+        adapter,
+        reserve_key,
+        reserve,
+        view,
+    }
+}
+
 fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixture {
-    let adapter = KaminoKlendAdapter::mainnet(0);
+    build_fixture_with_stored_token_program(flash_loan_fee, available, spl_token::ID)
+}
+
+fn build_fixture_with_stored_token_program(
+    flash_loan_fee: Option<Option<u128>>,
+    available: u64,
+    stored_token_program: Pubkey,
+) -> Fixture {
+    let adapter = KaminoKlendAdapter::devnet(0);
     let reserve_key = Pubkey::new_unique();
     let lending_market = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
@@ -82,7 +205,7 @@ fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixtur
     reserve.collateral.mint_pubkey = Pubkey::new_unique();
     reserve.collateral.supply_vault = Pubkey::new_unique();
     reserve.liquidity.total_available_amount = available;
-    reserve.liquidity.token_program = spl_token::ID;
+    reserve.liquidity.token_program = stored_token_program;
     let market_authority =
         klend_interface::pda::lending_market_authority(&adapter.program_id(), &lending_market).0;
     reserve.config.status = 0;
@@ -133,6 +256,86 @@ fn build_fixture(flash_loan_fee: Option<Option<u128>>, available: u64) -> Fixtur
         reserve,
         view,
     }
+}
+
+#[test]
+fn kamino_token_2022_transfer_fee_must_be_zero_before_flash_loan_quote() {
+    let supported = build_token_2022_fixture(0, 10_000_000);
+    let terms = supported
+        .adapter
+        .flash_loan_terms(&supported.reserve_key, &supported.view, 1_000_000)
+        .expect("zero transfer-fee Token-2022 liquidity mint is accepted");
+    assert_eq!(terms.origination_fee, 0);
+
+    let legacy = build_token_2022_fixture_with_stored_program(0, 10_000_000, Pubkey::default());
+    let legacy_terms = legacy
+        .adapter
+        .flash_loan_terms(&legacy.reserve_key, &legacy.view, 1_000_000)
+        .expect("legacy Token-2022 reserve resolves its token program from the mint owner");
+    let (legacy_borrow, legacy_repay) = legacy
+        .adapter
+        .build_flash_instructions(
+            &legacy.reserve_key,
+            &legacy.view,
+            &legacy_terms,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            0,
+        )
+        .expect("legacy Token-2022 borrow/repay instructions");
+    assert!(legacy_borrow
+        .accounts
+        .iter()
+        .any(|account| account.pubkey == spl_token_2022::ID));
+    assert!(legacy_repay
+        .accounts
+        .iter()
+        .any(|account| account.pubkey == spl_token_2022::ID));
+
+    let unsupported = build_token_2022_fixture(25, 10_000_000);
+    let error = unsupported
+        .adapter
+        .flash_loan_terms(&unsupported.reserve_key, &unsupported.view, 1_000_000)
+        .expect_err("non-zero Token-2022 transfer fee must fail closed");
+    assert!(
+        error
+            .to_string()
+            .contains("non-zero Token-2022 transfer fees"),
+        "unexpected Token-2022 rejection: {error}"
+    );
+}
+
+#[test]
+fn legacy_reserve_infers_classic_token_program_from_mint_and_vault_owners() {
+    let fixture =
+        build_fixture_with_stored_token_program(Some(None), 10_000_000, Pubkey::default());
+    let terms = fixture
+        .adapter
+        .flash_loan_terms(&fixture.reserve_key, &fixture.view, 1_000_000)
+        .expect("legacy reserve with zeroed token_program padding is resolved from mint owner");
+
+    let (borrow, repay) = fixture
+        .adapter
+        .build_flash_instructions(
+            &fixture.reserve_key,
+            &fixture.view,
+            &terms,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+            0,
+        )
+        .expect("legacy reserve borrow/repay instructions");
+
+    assert!(borrow
+        .accounts
+        .iter()
+        .any(|account| account.pubkey == spl_token::ID));
+    assert!(repay
+        .accounts
+        .iter()
+        .any(|account| account.pubkey == spl_token::ID));
 }
 
 #[test]
@@ -488,10 +691,10 @@ fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
     let cases = [
         (1u64 << 59, 1_000_001u64, 500_001u64),
         ((SF_ONE / 1_000) as u64, 1_000_000, 1_000),
-        // 0.0001% = 1e-6. The live reserve fee is rounded to raw units
+        // 0.001% = 1e-5. The live reserve fee is rounded to raw units
         // and still applies the protocol's minimum-one-unit rule.
-        ((SF_ONE / 1_000_000) as u64, 1_000_000, 1),
-        ((SF_ONE / 1_000_000) as u64, 10_000_000, 10),
+        ((SF_ONE / 100_000) as u64, 1_000_000, 10),
+        ((SF_ONE / 100_000) as u64, 10_000_000, 100),
         (1, 2, 1),
     ];
     for (sf, amount, expected) in cases {
@@ -556,23 +759,23 @@ fn configured_local_fee_floor_is_applied_but_never_replaces_higher_reserve_fee()
     let mut floor_fixture = build_fixture(Some(None), 1_000_000_000);
     floor_fixture.adapter = floor_fixture
         .adapter
-        .with_minimum_flash_loan_fee_sf((SF_ONE / 1_000_000) as u64)
+        .with_minimum_flash_loan_fee_sf((SF_ONE / 100_000) as u64)
         .expect("valid conservative fee floor");
 
     let floor_terms = floor_fixture
         .adapter
         .flash_loan_terms(&floor_fixture.reserve_key, &floor_fixture.view, 10_000_000)
         .expect("zero-fee reserve with configured model floor");
-    assert_eq!(floor_terms.origination_fee, 10);
+    assert_eq!(floor_terms.origination_fee, 100);
     assert_eq!(
         floor_terms.total_repayment().expect("repayment sum"),
-        10_000_010
+        10_000_100
     );
 
     let mut higher_reserve_fee = build_fixture(Some(Some(SF_ONE / 1_000)), 1_000_000_000);
     higher_reserve_fee.adapter = higher_reserve_fee
         .adapter
-        .with_minimum_flash_loan_fee_sf((SF_ONE / 1_000_000) as u64)
+        .with_minimum_flash_loan_fee_sf((SF_ONE / 100_000) as u64)
         .expect("valid conservative fee floor");
     let live_terms = higher_reserve_fee
         .adapter

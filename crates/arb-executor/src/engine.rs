@@ -21,7 +21,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing_scored_and_impact_limit, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -202,6 +202,8 @@ pub struct CycleReport {
     pub hop_quotes: Vec<HopQuoteReport>,
     pub net_profit_raw: i128,
     pub gross_profit_raw: i128,
+    /// Effective profit floor in raw loan-mint units after WSOL-equivalent conversion.
+    pub min_required_profit_raw: i128,
     pub cost_lamports: u64,
     pub priority_fee_lamports: u64,
     pub tip_lamports: u64,
@@ -411,6 +413,54 @@ impl Engine {
         loop_def: &ArbLoop,
         bootstrap: &SnapshotView,
     ) -> ArbResult<DiscoveredKeys> {
+        let mut keys = self.discover_keys_once(loop_def, bootstrap)?;
+        let max_rounds = bounded_discovery_rounds(self.strategy.max_discovery_rounds);
+
+        // Expand the bootstrap view with every dependency already present in
+        // AccountStore, then re-run protocol discovery. This is essential for
+        // adapters whose first pass returns a bitmap/extension account as
+        // optional: once hydrated, that account reveals the directional
+        // TickArrays required by the exact quote.
+        for _ in 0..max_rounds {
+            let mut available_keys = vec![
+                loop_def.flash_reserve,
+                loop_def.loan_mint,
+                loop_def.pool_a,
+                loop_def.pool_b,
+            ];
+            available_keys.extend(
+                keys.required
+                    .iter()
+                    .chain(keys.optional.iter())
+                    .filter(|key| self.store.get(key).is_some())
+                    .copied(),
+            );
+            available_keys.sort_unstable();
+            available_keys.dedup();
+            let view = self.store.bundle(
+                &available_keys,
+                bootstrap.clock,
+                self.risk.max_slot_skew,
+                self.effective_max_staleness_slots(),
+            )?;
+            let next_keys = self.discover_keys_once(loop_def, &view)?;
+            if next_keys == keys {
+                return Ok(keys);
+            }
+            keys = next_keys;
+        }
+
+        Err(ArbError::Protocol(format!(
+            "account discovery did not converge within {max_rounds} rounds for loop (pools {}, {}); refusing to quote partial dependencies",
+            loop_def.pool_a, loop_def.pool_b
+        )))
+    }
+
+    fn discover_keys_once(
+        &self,
+        loop_def: &ArbLoop,
+        bootstrap: &SnapshotView,
+    ) -> ArbResult<DiscoveredKeys> {
         let mut merged = DiscoveredKeys {
             required: self
                 .flash
@@ -464,7 +514,6 @@ impl Engine {
         merged.optional.dedup();
         Ok(merged)
     }
-
     fn bundle_with_optionals(
         &self,
         keys: &DiscoveredKeys,
@@ -589,6 +638,7 @@ impl Engine {
             priority_fee_samples,
             tip_lamports,
             raw_per_lamport,
+            min_required_profit_raw,
             oracle_quote,
             sizing: report,
             mut min_out_a,
@@ -601,7 +651,9 @@ impl Engine {
             max_tip_lamports: self.risk.max_tip_lamports,
             max_message_size: self.risk.max_message_size.min(TX_V1_MAX_SIZE),
         };
-        let limits = TxExecutionLimits::from(&self.risk);
+        let mut effective_risk = self.risk.clone();
+        effective_risk.min_net_profit_raw = min_required_profit_raw;
+        let limits = TxExecutionLimits::from(&effective_risk);
         let effective_staleness = self.effective_max_staleness_slots();
 
         let tip = if tip_lamports > 0 {
@@ -643,7 +695,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
+        let (mut sealed, mut execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -651,6 +703,7 @@ impl Engine {
             &constraints,
             effective_staleness,
         )?;
+        execution_risk.min_net_profit_raw = min_required_profit_raw;
 
         if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
             && measured_simulation.is_some()
@@ -669,19 +722,19 @@ impl Engine {
             };
             plan.reprice_external_costs(&measured_costs)?;
 
-            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+            if plan.net_profit_raw < min_required_profit_raw {
                 evaluation.stage = OpportunityStage::ProfitCalculated;
                 evaluation.breakdown = breakdown_from_plan(
                     &plan,
                     self.lamports_per_signature,
                     priority_fee_lamports,
                     tip_lamports,
-                    self.risk.min_net_profit_raw,
+                    min_required_profit_raw,
                     plan.provenance.slot.0,
                     "below_min_profit_after_measured_cu_reprice",
                     Some(format!(
                         "measured-CU net profit {} below threshold {}",
-                        plan.net_profit_raw, self.risk.min_net_profit_raw
+                        plan.net_profit_raw, min_required_profit_raw
                     )),
                 );
                 return Ok(RunOnceResult {
@@ -733,7 +786,7 @@ impl Engine {
                 self.lamports_per_signature,
                 priority_fee_lamports,
                 tip_lamports,
-                self.risk.min_net_profit_raw,
+                min_required_profit_raw,
                 plan.provenance.slot.0,
                 if priority_fee_changed {
                     "execution_ready_after_measured_cu_reprice"
@@ -807,6 +860,7 @@ impl Engine {
                 ],
                 net_profit_raw: plan.net_profit_raw,
                 gross_profit_raw: plan.gross_profit_raw,
+                min_required_profit_raw,
                 cost_lamports: plan.cost_lamports,
                 priority_fee_lamports,
                 tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),
@@ -1123,6 +1177,20 @@ impl Engine {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             };
+            let min_required_profit_raw = match arb_strategy::effective_min_net_profit_raw(
+                self.risk.min_net_profit_raw,
+                self.risk.min_net_profit_lamports,
+                &route.loan_mint,
+                Some(raw_per_lamport),
+            ) {
+                Ok(value) => value,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_oracle_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+            };
 
             let mut unique_pools = Vec::with_capacity(route.hops.len());
             for hop in &route.hops {
@@ -1170,7 +1238,7 @@ impl Engine {
                 Ok(tip)
             };
 
-            let convergence = match converge_multi_hop_tip_with_sizing_scored(
+            let convergence = match converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
                 route,
                 self.flash.as_ref(),
                 self.dex.as_ref(),
@@ -1180,6 +1248,7 @@ impl Engine {
                 &mut costs,
                 compute_tip,
                 MAX_DYNAMIC_TIP_SIZING_PASSES,
+                Some(self.risk.max_price_impact_bps),
                 |candidate, modeled_tip_lamports| {
                     landing_ev_score_parts(
                         candidate.gross_profit_raw,
@@ -1235,7 +1304,7 @@ impl Engine {
 
             // Route selection is only a ranking stage. The full execution
             // sizing pass and independent RiskGate remain authoritative.
-            if plan.net_profit_raw > 0 && score.1 > 0 && score.1 >= self.risk.min_net_profit_raw {
+            if plan.net_profit_raw > 0 && score.1 > 0 && score.1 >= min_required_profit_raw {
                 if best.as_ref().is_none_or(|(current, _)| score > *current) {
                     best = Some((score, route));
                 }
@@ -1295,6 +1364,14 @@ impl Engine {
         )?;
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
+        let min_required_profit_raw = arb_strategy::effective_min_net_profit_raw(
+            self.risk.min_net_profit_raw,
+            self.risk.min_net_profit_lamports,
+            &route.loan_mint,
+            raw_per_lamport,
+        )?;
+        let mut effective_risk = self.risk.clone();
+        effective_risk.min_net_profit_raw = min_required_profit_raw;
 
         let constraints = TxConstraints {
             max_priority_fee_lamports: self.risk.max_priority_fee_lamports,
@@ -1351,7 +1428,7 @@ impl Engine {
             )?;
             Ok(clamp_tip_to_floor(tip, tip_floor, tip_cap))
         };
-        let convergence = converge_multi_hop_tip_with_sizing_scored(
+        let convergence = converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
             route,
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -1361,6 +1438,7 @@ impl Engine {
             &mut costs,
             compute_tip,
             MAX_DYNAMIC_TIP_SIZING_PASSES,
+            Some(self.risk.max_price_impact_bps),
             |candidate, modeled_tip_lamports| {
                 landing_ev_score_parts(
                     candidate.gross_profit_raw,
@@ -1381,7 +1459,7 @@ impl Engine {
         let optimization_elapsed_ns =
             u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
-        let limits = TxExecutionLimits::from(&self.risk);
+        let limits = TxExecutionLimits::from(&effective_risk);
         let mut min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
         for pool in &unique_pools {
@@ -1389,7 +1467,7 @@ impl Engine {
                 exposure.check(pool, plan.loan_amount, self.risk.max_pool_exposure_raw)?;
             }
         }
-        RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+        RiskGate::new(&effective_risk, &self.executor.kill_switch).admit_multi_hop(
             &plan,
             &view,
             clock.slot.0,
@@ -1450,7 +1528,7 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
-        let (mut sealed, execution_risk, mut measured_simulation) = self.seal_for_execution(
+        let (mut sealed, mut execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
             &mut budget,
@@ -1458,6 +1536,7 @@ impl Engine {
             &constraints,
             self.effective_max_staleness_slots(),
         )?;
+        execution_risk.min_net_profit_raw = min_required_profit_raw;
 
         if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
             && measured_simulation.is_some()
@@ -1476,7 +1555,7 @@ impl Engine {
             };
             plan.reprice_external_costs(&measured_costs)?;
 
-            if plan.net_profit_raw < self.risk.min_net_profit_raw {
+            if plan.net_profit_raw < min_required_profit_raw {
                 self.funnel
                     .multi_hop_post_measured_profit_reject
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1487,13 +1566,13 @@ impl Engine {
                     net_profit_after_measured_fee_raw = plan.net_profit_raw,
                     measured_priority_fee_lamports = priority_fee_lamports,
                     tip_lamports,
-                    min_net_profit_raw = self.risk.min_net_profit_raw,
+                    min_net_profit_raw = min_required_profit_raw,
                     "multi-hop route rejected after measured-CU priority-fee repricing; no transaction submitted"
                 );
                 return Ok(None);
             }
 
-            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_multi_hop(
+            RiskGate::new(&effective_risk, &self.executor.kill_switch).admit_multi_hop(
                 &plan,
                 &view,
                 clock.slot.0,
@@ -1599,6 +1678,7 @@ impl Engine {
                 .collect(),
             net_profit_raw: plan.net_profit_raw,
             gross_profit_raw: plan.gross_profit_raw,
+            min_required_profit_raw,
             cost_lamports: plan.cost_lamports,
             priority_fee_lamports,
             tip_lamports: tip.map(|t| t.lamports).unwrap_or(0),

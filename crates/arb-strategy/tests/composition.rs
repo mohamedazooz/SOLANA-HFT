@@ -245,6 +245,7 @@ impl DexAdapter for FeeBearingDex {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: None,
             next_initialized_tick: None,
             swap_for_y,
@@ -376,6 +377,7 @@ impl DexAdapter for ConstantProductSizingDex {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: None,
             next_initialized_tick: None,
             swap_for_y,
@@ -427,7 +429,7 @@ fn build_fixture_with_reserve(
     reserve_available: u64,
 ) -> StrategyFixture {
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
 
     let loan_mint = Pubkey::new_unique();
     let mid_mint = Pubkey::new_unique();
@@ -1529,7 +1531,7 @@ fn multi_hop_tip_convergence_converges_on_real_adapters() {
     use arb_strategy::{converge_multi_hop_tip_with_sizing, RouteGraph};
 
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
 
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();

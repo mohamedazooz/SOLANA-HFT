@@ -7,25 +7,59 @@
 //! refinement, and depth-derived candidate ceilings. This module keeps the
 //! shared boundary-generation helpers; there are no competing search engines
 //! and no placeholder entry points.
+//!
+//! Real swap-direction capacities replace the geometric ladder. The ladder
+//! remains only as a discrete-bin fallback when the caller passes an empty
+//! capacity slice.
 
-/// Phase 2.3 — DLMM boundary generation.
+use arb_protocol_interface::PoolDepth;
+
+/// Keep real cumulative capacities that fit the loan window.
 ///
-/// For each direction, walk the ordered bin ladders and derive the cumulative
-/// input required to exhaust the usable liquidity of each bin. Around every
-/// meaningful boundary `A` we probe `A - eps`, `A`, `A + eps` using raw token
-/// units and checked integer arithmetic (never floating-point epsilon).
-///
-/// The input is the binding leg's `PoolDepth` profile: `absorbable_input` is
-/// the total usable input and `first_step_depth` the input that drains the
-/// first non-empty bin. Intermediate boundaries are reconstructed by walking
-/// the ladder in `bin_step` increments; callers that need exact per-bin
-/// boundaries should use the protocol adapter's own traversal.
-pub fn dlmm_boundary_candidates(
-    depth: &arb_protocol_interface::PoolDepth,
+/// An empty `real_capacities` slice means the adapter reported no interior
+/// breakpoint. A non-empty slice suppresses the geometric ladder even when
+/// every value falls outside `[lo, hi]`.
+fn real_capacity_candidates(
+    real_capacities: &[u128],
     lo: u64,
     hi: u64,
     max_boundaries: usize,
 ) -> Vec<u64> {
+    let mut out = Vec::new();
+    if max_boundaries == 0 {
+        return out;
+    }
+    for capacity in real_capacities {
+        let Ok(amount) = u64::try_from(*capacity) else {
+            continue;
+        };
+        if amount > 0 && amount >= lo && amount <= hi {
+            out.push(amount);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > max_boundaries {
+        out.truncate(max_boundaries);
+    }
+    out
+}
+
+/// Phase 2.3 — DLMM boundary generation.
+///
+/// When `real_capacities` is non-empty, those cumulative inputs are the
+/// candidate set. The geometric doubling of `first_step_depth` runs only for
+/// a PoolDepth-only discrete ladder whose adapter reported no real boundary.
+pub fn dlmm_boundary_candidates(
+    depth: &PoolDepth,
+    real_capacities: &[u128],
+    lo: u64,
+    hi: u64,
+    max_boundaries: usize,
+) -> Vec<u64> {
+    if !real_capacities.is_empty() {
+        return real_capacity_candidates(real_capacities, lo, hi, max_boundaries);
+    }
     let mut out = Vec::new();
     if depth.absorbable_input == 0 || max_boundaries == 0 {
         return out;
@@ -36,7 +70,8 @@ pub fn dlmm_boundary_candidates(
         return out;
     }
     // Geometric ladder of cumulative boundaries between the first step and the
-    // total absorbable input, capped at `max_boundaries`.
+    // total absorbable input, capped at `max_boundaries`. This is a discrete
+    // ladder fallback, not a tick model.
     let mut boundary = first;
     let mut guard = 0usize;
     while boundary <= total && guard < max_boundaries {
@@ -58,30 +93,27 @@ pub fn dlmm_boundary_candidates(
 
 /// Phase 2.4 — CLMM boundary generation.
 ///
-/// For every relevant initialized tick we need the exact input required to
-/// reach the next initialized tick, the corresponding output, the protocol's
-/// exact fee/rounding, and the liquidity-net sign update. The adapter's
-/// `depth_profile` already collapses the tick walk into an absorbable-input
-/// bound plus a first-step depth; this helper turns that profile into boundary
-/// candidates around each cumulative transition, using raw units and checked
-/// integer arithmetic. Callers that need per-tick exactness must use the
-/// Raydium adapter's own tick traversal (never a single constant-liquidity
-/// approximation across multiple ticks).
+/// Initialized-tick capacities come from the Raydium walk. This helper does
+/// not invent a geometric tick ladder when that walk returns no capacities.
 pub fn clmm_boundary_candidates(
-    depth: &arb_protocol_interface::PoolDepth,
+    _depth: &PoolDepth,
+    real_capacities: &[u128],
     lo: u64,
     hi: u64,
     max_boundaries: usize,
 ) -> Vec<u64> {
-    dlmm_boundary_candidates(depth, lo, hi, max_boundaries)
+    if real_capacities.is_empty() {
+        return Vec::new();
+    }
+    real_capacity_candidates(real_capacities, lo, hi, max_boundaries)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn depth(absorbable: u128, first_step: u64) -> arb_protocol_interface::PoolDepth {
-        arb_protocol_interface::PoolDepth {
+    fn depth(absorbable: u128, first_step: u64) -> PoolDepth {
+        PoolDepth {
             absorbable_input: absorbable,
             marginal_rate: (1, 1),
             first_step_depth: first_step,
@@ -91,45 +123,54 @@ mod tests {
 
     #[test]
     fn dlmm_boundaries_empty_when_no_absorbable_input() {
-        assert!(dlmm_boundary_candidates(&depth(0, 100), 0, u64::MAX, 4).is_empty());
+        assert!(dlmm_boundary_candidates(&depth(0, 100), &[], 0, u64::MAX, 4).is_empty());
     }
 
     #[test]
     fn dlmm_boundaries_empty_when_first_step_is_zero() {
-        assert!(dlmm_boundary_candidates(&depth(1_000, 0), 0, u64::MAX, 4).is_empty());
+        assert!(dlmm_boundary_candidates(&depth(1_000, 0), &[], 0, u64::MAX, 4).is_empty());
     }
 
     #[test]
     fn dlmm_boundaries_empty_when_first_step_exceeds_total() {
-        assert!(dlmm_boundary_candidates(&depth(1_000, 2_000), 0, u64::MAX, 4).is_empty());
+        assert!(dlmm_boundary_candidates(&depth(1_000, 2_000), &[], 0, u64::MAX, 4).is_empty());
     }
 
     #[test]
-    fn dlmm_boundaries_geometric_ladder() {
-        let out = dlmm_boundary_candidates(&depth(1_000, 100), 0, 10_000, 3);
+    fn dlmm_boundaries_geometric_ladder_only_without_real_capacities() {
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), &[], 0, 10_000, 3);
         assert_eq!(out, vec![100, 200, 400]);
     }
 
     #[test]
+    fn real_capacities_replace_the_geometric_ladder() {
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), &[30, 90, 140], 0, 10_000, 4);
+        assert_eq!(out, vec![30, 90, 140]);
+        let outside = dlmm_boundary_candidates(&depth(1_000, 100), &[5_000], 0, 100, 4);
+        assert!(outside.is_empty());
+    }
+
+    #[test]
     fn dlmm_boundaries_filter_to_lo_hi() {
-        let out = dlmm_boundary_candidates(&depth(1_000, 100), 250, 500, 16);
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), &[], 250, 500, 16);
         assert_eq!(out, vec![400]);
-        let out = dlmm_boundary_candidates(&depth(1_000, 100), 1_500, 2_000, 16);
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), &[], 1_500, 2_000, 16);
         assert!(out.is_empty());
     }
 
     #[test]
     fn dlmm_boundaries_cap_at_max_boundaries() {
-        let out = dlmm_boundary_candidates(&depth(1_000, 100), 0, 10_000, 1);
+        let out = dlmm_boundary_candidates(&depth(1_000, 100), &[], 0, 10_000, 1);
         assert_eq!(out, vec![100]);
     }
 
     #[test]
-    fn clmm_boundaries_match_dlmm_boundaries() {
+    fn clmm_does_not_invent_geometric_ticks() {
         let d = depth(64_000, 800);
+        assert!(clmm_boundary_candidates(&d, &[], 0, u64::MAX, 8).is_empty());
         assert_eq!(
-            clmm_boundary_candidates(&d, 0, u64::MAX, 8),
-            dlmm_boundary_candidates(&d, 0, u64::MAX, 8)
+            clmm_boundary_candidates(&d, &[800, 1_600, 3_200], 0, u64::MAX, 8),
+            vec![800, 1_600, 3_200]
         );
     }
 }

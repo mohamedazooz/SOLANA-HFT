@@ -5,13 +5,18 @@ pub(super) fn select_active_kamino_reserves(
     reserves: &[LoanReserve],
     flash: &KaminoKlendAdapter,
 ) -> Result<HashMap<Pubkey, LoanReserve>, Box<dyn Error>> {
-    // When multiple active Kamino reserves exist for one mint, prefer one
-    // whose oracle price is usable at the configured age bound. Liquidity is
-    // the tie-breaker, not a reason to select an unusable price snapshot.
+    // Retain every usable Reserve for a mint. Choosing one Reserve here used
+    // to discard cheaper/smaller alternatives before exact sizing could compare
+    // their fees and liquidity. Candidate identity now includes reserve pubkey.
     let max_price_age_secs = configured_price_age_seconds()?;
-    let mut best: HashMap<Pubkey, (LoanReserve, u64, bool)> = HashMap::new();
+    let minimum_loan_amount = configured_min_loan_amount()?;
+    let minimum_fee_sf = flash.minimum_flash_loan_fee_sf();
+    let mut active: HashMap<Pubkey, LoanReserve> = HashMap::new();
+    let mut fresh_mints = HashSet::new();
     let mut inactive = 0usize;
+    let mut below_minimum_liquidity = 0usize;
     let mut decode_failed = 0usize;
+    let mut decode_failure_reasons: HashMap<String, usize> = HashMap::new();
     let mut stale_or_zero_price = 0usize;
     let mut future_price_timestamps = 0usize;
     let mut missing = 0usize;
@@ -35,25 +40,29 @@ pub(super) fn select_active_kamino_reserves(
             };
             let state = match flash.decode_reserve(snapshot) {
                 Ok(state) => state,
-                Err(_) => {
+                Err(error) => {
                     decode_failed += 1;
+                    *decode_failure_reasons.entry(error.to_string()).or_default() += 1;
                     continue;
                 }
             };
             let available = state.available_liquidity();
-            let fee_sf = state.config.fees.flash_loan_fee_sf;
+            let on_chain_fee_sf = state.config.fees.flash_loan_fee_sf;
             if state.status() != 0
                 || state.is_emergency_mode()
-                || fee_sf == u64::MAX
+                || on_chain_fee_sf == u64::MAX
                 || available == 0
             {
                 inactive += 1;
                 continue;
             }
+            if available < minimum_loan_amount {
+                below_minimum_liquidity += 1;
+                continue;
+            }
 
-            // The reserve stores the oracle's Unix timestamp. Kamino validates
-            // it against Clock using saturating_sub and the reserve's own
-            // max_age_price_seconds; apply the stricter local cap as an extra guard.
+            // Keep all otherwise-valid reserves; exact quote evaluates the
+            // reserve-specific oracle timestamp and fee against one snapshot.
             let updated_at = state.liquidity.market_price_last_updated_ts;
             if state.market_price() > 0
                 && updated_at > 0
@@ -61,50 +70,74 @@ pub(super) fn select_active_kamino_reserves(
             {
                 future_price_timestamps += 1;
             }
-            let price_fresh = reserve_price_is_fresh(
-                state.market_price(),
-                updated_at,
-                view.clock.unix_timestamp,
-                state.config.token_info.max_age_price_seconds,
-                max_price_age_secs,
-            );
-            if !price_fresh {
+            // WSOL is the transaction-cost numeraire: one lamport is
+            // exactly one WSOL raw unit. Its loan-cost conversion does not
+            // depend on the reserve's USD oracle timestamp.
+            let price_fresh = state.liquidity.mint_pubkey == WSOL_MINT
+                || reserve_price_is_fresh(
+                    state.market_price(),
+                    updated_at,
+                    view.clock.unix_timestamp,
+                    state.config.token_info.max_age_price_seconds,
+                    max_price_age_secs,
+                );
+            if price_fresh {
+                fresh_mints.insert(state.liquidity.mint_pubkey);
+            } else {
                 stale_or_zero_price += 1;
             }
-            let replace = best
-                .get(&reserve.mint)
-                .map(|(_, current_available, current_price_fresh)| {
-                    reserve_candidate_is_better(
-                        price_fresh,
-                        available,
-                        *current_price_fresh,
-                        *current_available,
-                    )
-                })
-                .unwrap_or(true);
-            if replace {
-                best.insert(reserve.mint, (reserve.clone(), available, price_fresh));
-            }
+
+            active.insert(
+                reserve.key,
+                LoanReserve {
+                    key: reserve.key,
+                    mint: state.liquidity.mint_pubkey,
+                    flash_fee_sf: on_chain_fee_sf.max(minimum_fee_sf),
+                    available_liquidity: available,
+                    price_fresh,
+                },
+            );
         }
     }
 
-    let price_ready_mints = best.values().filter(|(_, _, fresh)| *fresh).count();
+    let active_mints = active
+        .values()
+        .map(|reserve| reserve.mint)
+        .collect::<HashSet<_>>()
+        .len();
     eprintln!(
-        "Kamino on-chain filter: active_mints={}, price_ready_mints={}, stale_or_zero_price_reserves={}, future_price_timestamps={}, inactive_or_disabled={}, decode_failed={}, missing={}, rpc_batch_failed={}, local_max_price_age_secs={}, freshness_clock=solana_snapshot_clock",
-        best.len(), price_ready_mints, stale_or_zero_price, future_price_timestamps, inactive, decode_failed, missing, batch_failed, max_price_age_secs
+        "Kamino on-chain filter: active_reserves={}, active_mints={}, price_ready_mints={}, stale_or_zero_price_reserves={}, future_price_timestamps={}, inactive_or_disabled={}, below_minimum_liquidity={}, decode_failed={}, decode_failure_reasons={:?}, missing={}, rpc_batch_failed={}, minimum_loan_raw={}, local_max_price_age_secs={}, freshness_clock=solana_snapshot_clock",
+        active.len(),
+        active_mints,
+        fresh_mints.len(),
+        stale_or_zero_price,
+        future_price_timestamps,
+        inactive,
+        below_minimum_liquidity,
+        decode_failed,
+        decode_failure_reasons,
+        missing,
+        batch_failed,
+        minimum_loan_amount,
+        max_price_age_secs
     );
-    if best.is_empty() {
+    if active.is_empty() {
         return Err(format!(
-            "no flash-loanable Kamino reserves found across {} inventory entries",
+            "no flash-loanable Kamino reserves with at least {minimum_loan_amount} raw units found across {} inventory entries",
             reserves.len()
         )
         .into());
     }
 
-    Ok(best
-        .into_iter()
-        .map(|(mint, (reserve, _, _))| (mint, reserve))
-        .collect())
+    Ok(active)
+}
+
+pub(super) fn unique_loanable_mint_count(reserves: &HashMap<Pubkey, LoanReserve>) -> usize {
+    reserves
+        .values()
+        .map(|reserve| reserve.mint)
+        .collect::<HashSet<_>>()
+        .len()
 }
 
 /// Select a WSOL reserve specifically as a price source. It does not need to
@@ -205,7 +238,7 @@ fn reserve_price_is_fresh(
     protocol_max_age_secs: u64,
     local_max_age_secs: u64,
 ) -> bool {
-    arb_kamino_klend::reserve_market_price_is_fresh(
+    arb_kamino_klend::reserve_market_price_is_locally_fresh(
         price,
         updated_at,
         now,
@@ -214,6 +247,7 @@ fn reserve_price_is_fresh(
     )
 }
 
+#[cfg(test)]
 fn reserve_candidate_is_better(
     candidate_price_fresh: bool,
     candidate_available: u64,
@@ -252,7 +286,10 @@ mod tests {
             10,
             30
         ));
-        assert!(reserve_price_is_fresh(1_000, (now + 1) as u64, now, 60, 30));
+        assert!(
+            !reserve_price_is_fresh(1_000, (now + 1) as u64, now, 60, 30),
+            "local reserve selection rejects future oracle timestamps"
+        );
         assert!(reserve_price_is_fresh(1_000, (now - 59) as u64, now, 60, 0));
         assert!(!reserve_price_is_fresh(
             1_000,

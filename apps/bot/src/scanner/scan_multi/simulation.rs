@@ -281,7 +281,10 @@ pub(super) fn ensure_multi_hop_simulation_prerequisites(
     Ok(accounts)
 }
 
-fn simulation_limits() -> Result<arb_strategy::tx_limits::TxExecutionLimits, Box<dyn Error>> {
+fn simulation_limits(
+    loan_mint: &Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<arb_strategy::tx_limits::TxExecutionLimits, Box<dyn Error>> {
     let mut limits = arb_strategy::tx_limits::TxExecutionLimits::scanner_defaults();
     if let Some(value) = std::env::var("SCAN_SIMULATION_SLIPPAGE_BPS")
         .ok()
@@ -289,12 +292,8 @@ fn simulation_limits() -> Result<arb_strategy::tx_limits::TxExecutionLimits, Box
     {
         limits.max_slippage_bps = value.clamp(0, 5_000);
     }
-    if let Some(value) = std::env::var("SCAN_MIN_NET_PROFIT_RAW")
-        .ok()
-        .and_then(|value| value.parse::<i128>().ok())
-    {
-        limits.min_net_profit_raw = value;
-    }
+    limits.min_net_profit_raw =
+        super::pricing::configured_minimum_profit_raw(*loan_mint, raw_per_lamport)?;
     Ok(limits)
 }
 
@@ -440,7 +439,7 @@ pub(super) fn simulate_flash_plan(
     // Mirror the live engine's constraints exactly: same slippage floor
     // default, same on-chain net-profit floor, same budgets. A scanner
     // simulation must exercise the transaction the engine would submit.
-    let limits = simulation_limits()?;
+    let limits = simulation_limits(&plan.loop_def.loan_mint, costs.raw_per_lamport)?;
     let (min_out_a, min_out_b) = limits.closing_min_outputs(plan)?;
     let tip = simulation_tip(costs)?;
     let constraints = simulation_constraints(costs)?;
@@ -492,7 +491,7 @@ pub(super) fn simulate_multi_hop_plan(
     plan: &arb_strategy::MultiHopArbPlan,
     costs: &ExternalCosts,
 ) -> Result<Value, Box<dyn Error>> {
-    let limits = simulation_limits()?;
+    let limits = simulation_limits(&plan.route.loan_mint, costs.raw_per_lamport)?;
     let min_amounts_out = limits.multi_hop_min_outputs(plan)?;
     let tip = simulation_tip(costs)?;
     let constraints = simulation_constraints(costs)?;

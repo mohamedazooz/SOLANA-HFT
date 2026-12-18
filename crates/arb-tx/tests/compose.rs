@@ -143,7 +143,7 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
 
     let loan_mint = Pubkey::new_unique();
     let mid_mint = Pubkey::new_unique();
@@ -684,7 +684,7 @@ fn seal_enforces_v1_size_cap_and_unique_static_keys() {
         "envelope = 0x81-prefixed message + signature slots"
     );
 
-    seal_message_v1(
+    let err = seal_message_v1(
         &Pubkey::new_unique(),
         &composed.instructions,
         &budget(),
@@ -694,7 +694,17 @@ fn seal_enforces_v1_size_cap_and_unique_static_keys() {
             ..constraints()
         },
     )
-    .expect("configured message cap below the chain limit no longer blocks sealing");
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            arb_errors::ArbError::Transaction(arb_errors::TransactionError::TooLarge {
+                max: 200,
+                ..
+            })
+        ),
+        "expected TooLarge for max_message_size=200, got: {err}"
+    );
 }
 
 #[test]
@@ -780,7 +790,7 @@ fn build_three_hop_fixture() -> ThreeHopFixture {
     use arb_types::SwapForY;
 
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
-    let flash = KaminoKlendAdapter::mainnet(0);
+    let flash = KaminoKlendAdapter::devnet(0);
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
     let mint_c = Pubkey::new_unique();

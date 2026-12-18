@@ -125,6 +125,9 @@ pub(super) fn discover_devnet_inventory(
             reserves.push(LoanReserve {
                 key,
                 mint: state.liquidity.mint_pubkey,
+                flash_fee_sf: state.config.fees.flash_loan_fee_sf,
+                available_liquidity: state.available_liquidity(),
+                price_fresh: false,
             });
         }
     }
@@ -546,60 +549,17 @@ pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (
     (kept, dropped)
 }
 
-/// Filters the raw inventory down to pools whose normalized mint pair appears in
-/// at least two pools and touches at least one active flash-loanable reserve,
-/// then keeps the top `per_dex_limit` pools per DEX sorted by liquidity rank.
-/// This prevents unroutable singletons from starving valid multi-pool token
-/// pairs before the per-DEX cap is applied.
+/// Keep the complete connected-graph input for route discovery. A pool
+/// whose mint pair appears only once can still be an essential intermediate
+/// edge in a 3..=6-hop cycle, so eligibility must not be based on duplicate
+/// mint pairs or direct contact with a loan mint. The explicit per-DEX limit
+/// is the only supported universe cut; zero retains every discovered pool.
 pub(super) fn select_monitored_pools(
     pools: Vec<Pool>,
-    reserves: &HashMap<Pubkey, LoanReserve>,
+    _reserves: &HashMap<Pubkey, LoanReserve>,
     per_dex_limit: usize,
 ) -> (Vec<Pool>, usize) {
-    let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
-    for pool in &pools {
-        let pair = if pool.mint_x < pool.mint_y {
-            (pool.mint_x, pool.mint_y)
-        } else {
-            (pool.mint_y, pool.mint_x)
-        };
-        *pair_counts.entry(pair).or_default() += 1;
-    }
-
-    let mut routable = Vec::new();
-    let mut unroutable = 0usize;
-    for pool in &pools {
-        let pair = if pool.mint_x < pool.mint_y {
-            (pool.mint_x, pool.mint_y)
-        } else {
-            (pool.mint_y, pool.mint_x)
-        };
-        let has_reserve =
-            reserves.contains_key(&pool.mint_x) || reserves.contains_key(&pool.mint_y);
-        if pair_counts.get(&pair).copied().unwrap_or(0) > 1 && has_reserve {
-            routable.push(pool.clone());
-        } else {
-            unroutable += 1;
-        }
-    }
-
-    // If no pair currently touches an active flash reserve, retain the full
-    // graph as a fallback: singleton pools may still be intermediate hops in
-    // longer cycles. Do not report those retained pools as dropped.
-    let (candidate_pools, eligibility_dropped) = if routable.is_empty() {
-        (pools, 0)
-    } else {
-        (routable, unroutable)
-    };
-
-    // Zero is the documented "unlimited" setting. The generic cap helper
-    // treats zero as a literal zero-cap, so bypass it explicitly here.
-    if per_dex_limit == 0 {
-        return (candidate_pools, eligibility_dropped);
-    }
-
-    let (kept, cap_dropped) = keep_most_liquid_per_dex(candidate_pools, per_dex_limit);
-    (kept, eligibility_dropped.saturating_add(cap_dropped))
+    select_route_universe(pools, per_dex_limit)
 }
 
 pub(super) fn discovery_snapshot(
@@ -707,6 +667,9 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
         .map(|reserve| LoanReserve {
             key: reserve.key,
             mint: reserve.mint,
+            flash_fee_sf: 0,
+            available_liquidity: 0,
+            price_fresh: false,
         })
         .collect();
     Ok((pools, reserves))
@@ -750,11 +713,7 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
     monitored
 }
 
-/// Select a bounded, round-robin slice of dirty routes.
-///
-/// Keeping the dirty set ordered avoids draining and sorting every pending
-/// route on each loop iteration. Selection is O(log N + budget), followed by
-/// O(budget log N) removals, instead of O(N log N) work for a tiny budget.
+/// Test helper for selecting a dirty-route budget without in-flight workers.
 #[cfg(test)]
 pub(super) fn take_dirty_budget(
     dirty_routes: &mut BTreeSet<usize>,
@@ -764,9 +723,8 @@ pub(super) fn take_dirty_budget(
     take_dirty_budget_excluding(dirty_routes, &HashSet::new(), budget, next_route_cursor)
 }
 
-/// Select routes that are dirty but not already queued or executing. In-flight
-/// routes remain dirty so an update received during a quote schedules one fresh
-/// evaluation after the current result is discarded.
+/// Select dirty routes that are not already queued or executing. An update to
+/// an in-flight route keeps it dirty; its old result is discarded by revision.
 pub(super) fn take_dirty_budget_excluding(
     dirty_routes: &mut BTreeSet<usize>,
     in_flight_routes: &HashSet<usize>,
