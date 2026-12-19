@@ -9,7 +9,9 @@
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
-use arb_strategy::optimizer::{optimize_loan_amount, SizingBounds};
+use arb_strategy::optimizer::{
+    optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
+};
 use arb_strategy::{evaluate_loop, evaluate_multi_hop_route, ArbLoop, ExternalCosts, RouteGraph};
 use arb_tx::{
     compose_flash_arb, seal_message_v1, FlashArbAccounts, KeypairSignerTrait, KeypairV1, SealedV1,
@@ -277,20 +279,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         min_loan_amount: 1_000,
         max_loan_amount: 100_000_000,
     };
-    // Measure repeated optimizer calls rather than one cold sample. The
-    // benchmark reports the per-call average and the exact quote count from
-    // the final run so breakpoint sizing can be compared with the old 32-point
-    // global search without hiding a reduced search budget.
+    // Compare the original bounded 32-point exact search with the
+    // breakpoint-first path on the same immutable snapshot and the same
+    // number of repeated runs. Both paths still use exact protocol quotes.
     let sizing_iters = iters.clamp(1, 50);
-    let t3 = Instant::now();
-    let mut sizing = None;
+    let global_started = Instant::now();
+    let mut global_sizing = None;
+    for _ in 0..sizing_iters {
+        let report = optimize_loan_amount_scored(
+            &loop_def,
+            &flash,
+            &dex,
+            &view,
+            ScoredSizingOptions {
+                bounds,
+                max_candidates: 32,
+                depth_utilization_bps: 10_000,
+                depth_safety_bps: 10_000,
+                costs: &costs,
+                score: |plan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
+            },
+        )?;
+        std::hint::black_box(&report);
+        global_sizing = Some(report);
+    }
+    let global_us = global_started.elapsed().as_micros() / sizing_iters as u128;
+    let global_sizing = global_sizing.ok_or("global optimizer benchmark produced no result")?;
+
+    let breakpoint_started = Instant::now();
+    let mut breakpoint_sizing = None;
     for _ in 0..sizing_iters {
         let report = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
         std::hint::black_box(&report);
-        sizing = Some(report);
+        breakpoint_sizing = Some(report);
     }
-    let opt_us = t3.elapsed().as_micros() / sizing_iters as u128;
-    let sizing = sizing.ok_or("optimizer benchmark produced no result")?;
+    let breakpoint_us = breakpoint_started.elapsed().as_micros() / sizing_iters as u128;
+    let sizing =
+        breakpoint_sizing.ok_or("breakpoint optimizer benchmark produced no result")?;
+    let same_winner = global_sizing.plan.loan_amount == sizing.plan.loan_amount;
 
     let plan = evaluate_loop(
         &loop_def,
@@ -350,8 +376,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  three_hop_eval_us={tri_us}");
     println!(
-        "  sizing_optimizer_us={opt_us} (iterations={sizing_iters}, exact_evaluations_last={})",
+        "  sizing_global_grid_us={global_us} (iterations={sizing_iters}, exact_evaluations_last={})",
+        global_sizing.evaluated
+    );
+    println!(
+        "  sizing_breakpoint_us={breakpoint_us} (iterations={sizing_iters}, exact_evaluations_last={}, same_winner={same_winner})",
         sizing.evaluated
+    );
+    println!(
+        "  sizing_breakpoint_speedup_x={:.2}",
+        global_us as f64 / breakpoint_us.max(1) as f64
     );
     println!("  v1_compose_seal_sign_roundtrip_us={tx_us}");
     Ok(())
