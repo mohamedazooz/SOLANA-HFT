@@ -2571,22 +2571,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &pool_universe_watch_keys,
             );
             for key in releasable_dependencies {
-                if subscribed_keys.contains(&key) {
-                    if !try_unsubscribe_ws_account_key(
+                if subscribed_keys.contains(&key)
+                    && !try_unsubscribe_ws_account_key(
                         key,
                         &mut feeds,
                         &mut feed_shard_sizes,
                         &mut ws_account_keys,
                         &mut subscribed_keys,
                         &mut ws_shard_by_key,
-                    ) {
-                        // Failed unsubscriptions remain monitored: retaining the
-                        // old route reference is safer than silently losing updates.
-                        monitored.insert(key);
-                        let routes = account_routes.entry(key).or_default();
-                        if !routes.contains(&route_index) {
-                            routes.push(route_index);
-                        }
+                    )
+                {
+                    // Failed unsubscriptions remain monitored: retaining the
+                    // old route reference is safer than silently losing updates.
+                    monitored.insert(key);
+                    let routes = account_routes.entry(key).or_default();
+                    if !routes.contains(&route_index) {
+                        routes.push(route_index);
                     }
                 }
             }
