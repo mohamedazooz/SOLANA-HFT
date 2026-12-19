@@ -317,8 +317,9 @@ enum QuoteResultFreshness {
     NewerCoherentSnapshot,
 }
 
-/// Accept a changed-revision quote only if it uses one coherent HTTP snapshot
-/// strictly newer than every WebSocket update observed for that route.
+/// Accept a successful quote only if it uses one coherent HTTP snapshot
+/// strictly newer than every WebSocket update observed for that route. A matching
+/// route revision alone is not proof that the HTTP provider has caught up.
 fn quote_result_freshness(
     route_revisions: &[u64],
     latest_update_slots: &[u64],
