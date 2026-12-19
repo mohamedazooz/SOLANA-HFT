@@ -29,14 +29,27 @@ type RouteDependencyCacheKey = (
 
 struct RouteDependencyCacheEntry {
     keys: Vec<Pubkey>,
-    last_used: Instant,
 }
 
-type RouteDependencyCache =
-    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
+#[derive(Default)]
+struct RouteDependencyCacheState {
+    entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
+    insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
+}
+
+type RouteDependencyCache = std::sync::Mutex<RouteDependencyCacheState>;
 
 static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
     std::sync::OnceLock::new();
+
+fn evict_oldest_route_cache_entry(state: &mut RouteDependencyCacheState) -> bool {
+    while let Some(oldest_key) = state.insertion_order.pop_front() {
+        if state.entries.remove(&oldest_key).is_some() {
+            return true;
+        }
+    }
+    false
+}
 
 fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
     (
@@ -59,13 +72,14 @@ fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey 
 
 fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
+    let state = match cache.lock() {
+        Ok(state) => state,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
-    entry.last_used = Instant::now();
-    Some(entry.keys.clone())
+    state
+        .entries
+        .get(&route_dependency_cache_key(candidate))
+        .map(|entry| entry.keys.clone())
 }
 
 fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
@@ -75,29 +89,29 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
     normalized.sort_unstable();
     normalized.dedup();
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
+    let mut state = match cache.lock() {
+        Ok(state) => state,
         Err(poisoned) => poisoned.into_inner(),
     };
     let key = route_dependency_cache_key(candidate);
 
-    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
-        if let Some(oldest_key) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest_key);
+    if let Some(existing) = state.entries.get_mut(&key) {
+        existing.keys = normalized;
+        return;
+    }
+
+    // FIFO eviction is O(1); do not scan the full cache while holding the
+    // global dependency-cache mutex on the quote hot path.
+    while state.entries.len() >= MAX_CACHED_ROUTES {
+        if !evict_oldest_route_cache_entry(&mut state) {
+            break;
         }
     }
 
-    entries.insert(
-        key,
-        RouteDependencyCacheEntry {
-            keys: normalized,
-            last_used: Instant::now(),
-        },
-    );
+    state.insertion_order.push_back(key.clone());
+    state
+        .entries
+        .insert(key, RouteDependencyCacheEntry { keys: normalized });
 }
 
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
@@ -1498,8 +1512,9 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        contains_all_sorted, edge_bps, parse_scan_simulate_flag, resolve_dynamic_tip,
-        score_with_price_impact_guard, validate_candidate_route,
+        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry,
+        parse_scan_simulate_flag, resolve_dynamic_tip, score_with_price_impact_guard,
+        validate_candidate_route, RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
@@ -1562,6 +1577,38 @@ mod evaluation_helper_tests {
         assert!(contains_all_sorted(&available, &requested));
         assert!(!contains_all_sorted(&available, &[missing]));
         assert!(contains_all_sorted(&available, &[]));
+    }
+
+    #[test]
+    fn route_dependency_cache_evicts_fifo_without_scanning_entries() {
+        let first = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            None,
+            Vec::new(),
+        );
+        let second = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            None,
+            Vec::new(),
+        );
+        let mut state = RouteDependencyCacheState::default();
+        state.insertion_order.push_back(first.clone());
+        state.insertion_order.push_back(second.clone());
+        state.entries.insert(
+            first.clone(),
+            RouteDependencyCacheEntry { keys: Vec::new() },
+        );
+        state.entries.insert(
+            second.clone(),
+            RouteDependencyCacheEntry { keys: Vec::new() },
+        );
+
+        assert!(evict_oldest_route_cache_entry(&mut state));
+        assert!(!state.entries.contains_key(&first));
+        assert!(state.entries.contains_key(&second));
+        assert!(!evict_oldest_route_cache_entry(&mut state));
     }
 
     #[test]
