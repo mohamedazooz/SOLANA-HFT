@@ -10,7 +10,7 @@
 ## 1. الخلاصة التنفيذية والأولويات
 
 - **لا توجد فجوات P0 (حرجة) في صيغ التسعير الأساسية**: كل مسارات التسعير الحالية في Raydium CPMM/CLMM وMeteora DLMM/DAMM v2 وKamino KLend واستراتيجية التوجيه تعتمد على حسابات أعداد صحيحة محكومة (`checked` / `u128` / `U256`) دون `f32`/`f64` في قرارات التنفيذ.
-- **فجوات P1 (مهمة — صحة وأمان التنفيذ)**: `6` فجوات في Token-2022 TLV/extensions، وتطبيق قيود `seal_message_v1`، و`jitodontfront`، و`sendTransaction` fallback/70-30 split، وحدود معدل طلبات Jito.
+- **فجوات P1 (مهمة — صحة وأمان التنفيذ)**: ملاحظات تاريخية حول Token-2022 TLV/extensions، وقيود `seal_message_v1`، و`jitodontfront`، وحدود معدل طلبات Jito. ملاحظة `sendTransaction`/70-30 الواردة في نسخة سابقة صُححت أدناه: مسار RPC العادي ليس Jito Block Engine.
 - **فرص P2 (تحسين أداء وتطابق أدق)**: `11` نقطة تشمل إزالة تخصيصات متكررة في `require_discriminator` و`analytical.rs` و`flash_loan_terms`، وتخزين متغيرات البيئة وPDAs، وتحسينات حزم Jito و`RpcBlockhashSource`.
 
 ---
