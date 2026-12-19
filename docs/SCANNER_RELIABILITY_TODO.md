@@ -10,6 +10,7 @@ also passes.
 - [x] Preserve the fully-costed positive-candidate counter correction merged by PR #107.
 - [x] Move exact route quote work onto bounded, persistent workers.
 - [x] Carry route revisions with quote tasks and reject stale completions.
+- [x] Require every successful exact quote to use a coherent HTTP snapshot strictly newer than the latest WebSocket dependency update, even when its route revision matches; slotless updates invalidate slot certainty until a later slotted update arrives.
 - [x] Keep routes dirty when they are already in flight so a later fresh quote is scheduled.
 - [x] Restore tasks that cannot be submitted because the bounded worker queue is full.
 - [x] Convert route-evaluation panics into diagnostic failures without killing the worker.
