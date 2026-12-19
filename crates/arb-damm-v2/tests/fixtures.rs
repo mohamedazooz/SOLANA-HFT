@@ -67,11 +67,7 @@ fn classic_mint_bytes() -> Vec<u8> {
     data
 }
 
-fn pool_vault_bytes_for_program(
-    mint: &Pubkey,
-    amount: u64,
-    program_id: &Pubkey,
-) -> Vec<u8> {
+fn pool_vault_bytes_for_program(mint: &Pubkey, amount: u64, program_id: &Pubkey) -> Vec<u8> {
     let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], program_id);
     let mut data = vec![0u8; 165];
     data[..32].copy_from_slice(mint.as_ref());
