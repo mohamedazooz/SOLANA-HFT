@@ -682,6 +682,27 @@ mod quote_revision_tests {
     }
 }
 
+fn pool_universe_subscription_limit(effective_limit: usize) -> usize {
+    if effective_limit == 0 {
+        0
+    } else {
+        effective_limit.div_ceil(4)
+    }
+}
+
+#[cfg(test)]
+mod pool_universe_subscription_budget_tests {
+    use super::pool_universe_subscription_limit;
+
+    #[test]
+    fn reserves_three_quarters_of_bounded_ws_budget_for_route_dependencies() {
+        assert_eq!(pool_universe_subscription_limit(0), 0);
+        assert_eq!(pool_universe_subscription_limit(1), 1);
+        assert_eq!(pool_universe_subscription_limit(100), 25);
+        assert_eq!(pool_universe_subscription_limit(320), 80);
+    }
+}
+
 fn try_queue_ws_account_key(
     key: Pubkey,
     ws_account_keys: &mut Vec<Pubkey>,
@@ -1473,6 +1494,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     }
+    // Exact quotes expand each route's dependency closure with active
+    // DLMM bins / CLMM tick arrays. Reserve 75% of the bounded WS budget for
+    // that post-quote expansion; broad pool-universe watching is best-effort.
+    let pool_universe_watch_limit =
+        pool_universe_subscription_limit(effective_ws_subscription_limit);
     let mut ranked_pools = pools.iter().collect::<Vec<_>>();
     ranked_pools.sort_by(|a, b| {
         b.rank
@@ -1494,7 +1520,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        if ws_account_keys.len().saturating_add(additional) > effective_ws_subscription_limit {
+        if pool_universe_watch_limit > 0
+            && ws_account_keys.len().saturating_add(additional) > pool_universe_watch_limit
+        {
             for key in group {
                 if !subscribed_keys.contains(&key) {
                     ws_subscription_keys_skipped.insert(key);
@@ -1508,7 +1536,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     key,
                     &mut ws_account_keys,
                     &mut subscribed_keys,
-                    effective_ws_subscription_limit,
+                    pool_universe_watch_limit,
                 )
             {
                 ws_subscription_keys_skipped.insert(key);
@@ -2381,6 +2409,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
+        // Dependency expansion consumes the reserved route budget. Process
+        // completed results in candidate-priority order so faster low-priority
+        // routes cannot starve the best-ranked routes of live monitoring.
+        evaluated_batch.sort_unstable_by_key(|(route_index, _, _)| *route_index);
         for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
