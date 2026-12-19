@@ -10,8 +10,7 @@ use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
 use arb_strategy::optimizer::{
-    optimize_loan_amount, optimize_loan_amount_scored, optimize_loan_amount_with_tip,
-    ScoredSizingOptions, SizingBounds,
+    optimize_loan_amount_scored, optimize_loan_amount_with_tip, ScoredSizingOptions, SizingBounds,
 };
 use arb_strategy::{evaluate_loop, evaluate_multi_hop_route, ArbLoop, ExternalCosts, RouteGraph};
 use arb_tx::{
