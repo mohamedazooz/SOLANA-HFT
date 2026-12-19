@@ -2577,24 +2577,33 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
             }
-            if let Some(started) = ws_dirty_since.remove(&route_index) {
-                let is_coherent_exact_quote = evaluation
-                    .get("quote_slot")
-                    .and_then(Value::as_u64)
-                    .is_some()
-                    && evaluation
-                        .get("all_quote_accounts_same_slot")
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                    && evaluation.get("status").and_then(Value::as_str) != Some("quote_rejected");
-                if is_coherent_exact_quote {
-                    let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    if ws_reevaluation_latency_samples_us.len() >= 4_096 {
-                        ws_reevaluation_latency_samples_us.drain(..2_048);
-                        ws_reevaluation_duration_samples_us.drain(..2_048);
+            let is_retryable_quote_rejection = evaluation
+                .get("status")
+                .and_then(Value::as_str)
+                == Some("quote_rejected")
+                && evaluation.get("retryable").and_then(Value::as_bool) == Some(true);
+            if !is_retryable_quote_rejection {
+                if let Some(started) = ws_dirty_since.remove(&route_index) {
+                    let is_coherent_exact_quote = evaluation
+                        .get("quote_slot")
+                        .and_then(Value::as_u64)
+                        .is_some()
+                        && evaluation
+                            .get("all_quote_accounts_same_slot")
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                        && evaluation.get("status").and_then(Value::as_str)
+                            != Some("quote_rejected");
+                    if is_coherent_exact_quote {
+                        let elapsed_us =
+                            started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        if ws_reevaluation_latency_samples_us.len() >= 4_096 {
+                            ws_reevaluation_latency_samples_us.drain(..2_048);
+                            ws_reevaluation_duration_samples_us.drain(..2_048);
+                        }
+                        ws_reevaluation_latency_samples_us.push(elapsed_us);
+                        ws_reevaluation_duration_samples_us.push(evaluation_duration_us);
                     }
-                    ws_reevaluation_latency_samples_us.push(elapsed_us);
-                    ws_reevaluation_duration_samples_us.push(evaluation_duration_us);
                 }
             }
 
@@ -2726,6 +2735,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 route_monitor_accounts.get(route_index),
             ) {
                 *complete = route_monitor_is_complete(route_keys, &subscribed_keys);
+            }
+            if is_retryable_quote_rejection {
+                if take_quote_rejection_retry(&mut quote_rejection_retry_attempts, route_index) {
+                    dirty_routes.insert(route_index);
+                    dirty_since.insert(route_index, Instant::now());
+                } else {
+                    evaluation["status"] = serde_json::json!("quote_rejected_retry_exhausted");
+                    evaluation["reason"] = serde_json::json!(
+                        "transient quote failure persisted after one bounded retry; route parked until the next account update or inventory refresh"
+                    );
+                    ws_dirty_since.remove(&route_index);
+                    quote_rejection_retry_attempts.remove(&route_index);
+                }
+            } else {
+                quote_rejection_retry_attempts.remove(&route_index);
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
