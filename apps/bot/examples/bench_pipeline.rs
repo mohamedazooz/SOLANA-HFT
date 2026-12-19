@@ -281,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // benchmark reports the per-call average and the exact quote count from
     // the final run so breakpoint sizing can be compared with the old 32-point
     // global search without hiding a reduced search budget.
-    let sizing_iters = iters.min(50).max(1);
+    let sizing_iters = iters.clamp(1, 50);
     let t3 = Instant::now();
     let mut sizing = None;
     for _ in 0..sizing_iters {
