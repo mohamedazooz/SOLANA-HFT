@@ -95,6 +95,49 @@ mod route_monitor_coverage_tests {
     }
 }
 
+fn mark_ws_routes_dirty<I>(
+    routes: I,
+    dirty_routes: &mut BTreeSet<usize>,
+    dirty_since: &mut HashMap<usize, Instant>,
+    ws_dirty_since: &mut HashMap<usize, Instant>,
+    now: Instant,
+) -> (usize, usize)
+where
+    I: IntoIterator<Item = usize>,
+{
+    let routes = routes.into_iter().collect::<Vec<_>>();
+    for route in &routes {
+        ws_dirty_since.entry(*route).or_insert(now);
+    }
+    mark_routes_dirty(routes, dirty_routes, dirty_since, now)
+}
+
+#[cfg(test)]
+mod ws_dirty_latency_tests {
+    use super::mark_ws_routes_dirty;
+    use std::collections::{BTreeSet, HashMap};
+    use std::time::Instant;
+
+    #[test]
+    fn websocket_update_timestamp_is_recorded_even_for_an_already_dirty_route() {
+        let now = Instant::now();
+        let mut dirty_routes = BTreeSet::from([3usize]);
+        let mut dirty_since = HashMap::from([(3usize, now)]);
+        let mut ws_dirty_since = HashMap::new();
+
+        let (newly_dirty, coalesced) = mark_ws_routes_dirty(
+            [3usize],
+            &mut dirty_routes,
+            &mut dirty_since,
+            &mut ws_dirty_since,
+            now,
+        );
+
+        assert_eq!((newly_dirty, coalesced), (0, 1));
+        assert_eq!(ws_dirty_since.get(&3), Some(&now));
+    }
+}
+
 fn confirmed_pool_universe_watch_key_count(
     pool_universe_watch_keys: &HashSet<Pubkey>,
     healthy_subscribed_keys: &HashSet<Pubkey>,
@@ -1759,6 +1802,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // latency metric measured dirty-queue age, not the quote's execution time.
     let mut reevaluation_latency_samples_us = Vec::new();
     let mut reevaluation_duration_samples_us = Vec::new();
+    let mut ws_dirty_since = HashMap::<usize, Instant>::new();
+    let mut ws_reevaluation_latency_samples_us = Vec::new();
+    let mut ws_reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = ws_feed_set_is_healthy(
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
@@ -2155,10 +2201,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &mut route_latest_update_slots,
                         );
                         bump_route_revisions(routes.iter().copied(), &mut route_revisions);
-                        let (marked, coalesced) = mark_routes_dirty(
+                        let (marked, coalesced) = mark_ws_routes_dirty(
                             routes_to_refresh,
                             &mut dirty_routes,
                             &mut dirty_since,
+                            &mut ws_dirty_since,
                             Instant::now(),
                         );
                         ws_routes_marked_dirty += marked;
@@ -2215,10 +2262,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 &mut route_latest_update_slots,
                             );
                             bump_route_revisions(routes.iter().copied(), &mut route_revisions);
-                            let (marked, coalesced) = mark_routes_dirty(
+                            let (marked, coalesced) = mark_ws_routes_dirty(
                                 routes_to_refresh,
                                 &mut dirty_routes,
                                 &mut dirty_since,
+                                &mut ws_dirty_since,
                                 Instant::now(),
                             );
                             ws_routes_marked_dirty += marked;
@@ -2359,13 +2407,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "incomplete_route_monitor_count": route_monitor_complete.iter().filter(|complete| !**complete).count(),
                     "max_event_batch": ws_max_event_batch,
                     "loop_iterations": ws_loop_iterations,
-                    "reevaluation_latency_sample_count": reevaluation_latency_samples_us.len(),
-                    "reevaluation_latency_sample_window": "last_up_to_4096_route_evaluations",
-                    "reevaluation_latency_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
-                    "reevaluation_latency_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
-                    "reevaluation_latency_p99_us": latency_percentile_us(&reevaluation_latency_samples_us, 99),
-                    "reevaluation_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
-                    "reevaluation_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
+                    "dirty_queue_wait_sample_count": reevaluation_latency_samples_us.len(),
+                    "dirty_queue_wait_p50_us": latency_percentile_us(&reevaluation_latency_samples_us, 50),
+                    "dirty_queue_wait_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
+                    "ws_event_to_quote_sample_count": ws_reevaluation_latency_samples_us.len(),
+                    "ws_event_to_quote_p50_us": latency_percentile_us(&ws_reevaluation_latency_samples_us, 50),
+                    "ws_event_to_quote_p95_us": latency_percentile_us(&ws_reevaluation_latency_samples_us, 95),
+                    "quote_execution_duration_p50_us": latency_percentile_us(&reevaluation_duration_samples_us, 50),
+                    "quote_execution_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
                     "head_slot": ws_head_slot
                 })
             );
@@ -2475,6 +2524,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     reevaluation_latency_samples_us.drain(..2_048);
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
+            }
+            if let Some(started) = ws_dirty_since.remove(&route_index) {
+                let is_coherent_exact_quote = result_quote_slot.is_some()
+                    && result_accounts_same_slot == Some(true)
+                    && result.evaluation.get("status").and_then(Value::as_str)
+                        != Some("quote_rejected");
+                if is_coherent_exact_quote {
+                    let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    if ws_reevaluation_latency_samples_us.len() >= 4_096 {
+                        ws_reevaluation_latency_samples_us.drain(..2_048);
+                        ws_reevaluation_duration_samples_us.drain(..2_048);
+                    }
+                    ws_reevaluation_latency_samples_us.push(elapsed_us);
+                    ws_reevaluation_duration_samples_us.push(evaluation_duration_us);
+                }
             }
 
             // Reconcile this route's live dependency set. Shared accounts and
@@ -3428,23 +3492,47 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_max_event_batch", ws_max_event_batch);
     put!("ws_loop_iterations", ws_loop_iterations);
     put!(
+        "ws_reevaluation_latency_sample_count",
+        ws_reevaluation_latency_samples_us.len()
+    );
+    put!(
+        "ws_reevaluation_latency_pending_routes",
+        ws_dirty_since.len()
+    );
+    put!(
         "ws_reevaluation_latency_p50_us",
-        latency_percentile_us(&reevaluation_latency_samples_us, 50)
+        latency_percentile_us(&ws_reevaluation_latency_samples_us, 50)
     );
     put!(
         "ws_reevaluation_latency_p95_us",
-        latency_percentile_us(&reevaluation_latency_samples_us, 95)
+        latency_percentile_us(&ws_reevaluation_latency_samples_us, 95)
     );
     put!(
         "ws_reevaluation_latency_p99_us",
-        latency_percentile_us(&reevaluation_latency_samples_us, 99)
+        latency_percentile_us(&ws_reevaluation_latency_samples_us, 99)
     );
     put!(
         "ws_reevaluation_duration_p50_us",
-        latency_percentile_us(&reevaluation_duration_samples_us, 50)
+        latency_percentile_us(&ws_reevaluation_duration_samples_us, 50)
     );
     put!(
         "ws_reevaluation_duration_p95_us",
+        latency_percentile_us(&ws_reevaluation_duration_samples_us, 95)
+    );
+    put!(
+        "route_dirty_queue_wait_p50_us",
+        latency_percentile_us(&reevaluation_latency_samples_us, 50)
+    );
+    put!(
+        "route_dirty_queue_wait_p95_us",
+        latency_percentile_us(&reevaluation_latency_samples_us, 95)
+    );
+    put!(
+        "quote_execution_duration_p50_us",
+        latency_percentile_us(&reevaluation_duration_samples_us, 50)
+    );
+    put!(
+        "quote_execution_duration_p95_us",
         latency_percentile_us(&reevaluation_duration_samples_us, 95)
     );
     put!("ws_subscription_shard_count", feeds.len());
