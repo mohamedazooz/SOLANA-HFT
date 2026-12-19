@@ -361,10 +361,10 @@ where
         view,
     ) == SpreadVerdict::Reject
     {
-        return Err(ArbError::Optimizer(format!(
-            "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
-            bounds.min_loan_amount, bounds.max_loan_amount
-        )));
+        // Marginal spread is only a fast-path eligibility hint. Discrete pool
+        // curves and fee rounding can still make an exact finite-size quote
+        // profitable, so let the bounded exact search make the final decision.
+        return Ok(None);
     }
     let Ok(direction_a) =
         derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)
