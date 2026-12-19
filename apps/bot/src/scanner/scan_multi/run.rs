@@ -44,6 +44,57 @@ fn confirmed_ws_subscription_keys(
     confirmed
 }
 
+fn confirmed_keys_for_healthy_shards(
+    shard_by_key: &HashMap<Pubkey, usize>,
+    healthy_shards: &HashSet<usize>,
+) -> HashSet<Pubkey> {
+    shard_by_key
+        .iter()
+        .filter_map(|(key, shard)| healthy_shards.contains(shard).then_some(*key))
+        .collect()
+}
+
+fn route_monitor_is_complete(
+    route_keys: &HashSet<Pubkey>,
+    subscribed_keys: &HashSet<Pubkey>,
+) -> bool {
+    !route_keys.is_empty() && route_keys.iter().all(|key| subscribed_keys.contains(key))
+}
+
+#[cfg(test)]
+mod route_monitor_coverage_tests {
+    use super::{confirmed_keys_for_healthy_shards, route_monitor_is_complete};
+    use solana_sdk::pubkey::Pubkey;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn dynamic_subscriptions_on_healthy_shards_are_counted() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let third = Pubkey::new_unique();
+        let shard_by_key = HashMap::from([(first, 0usize), (second, 1usize), (third, 2usize)]);
+        let healthy_shards = HashSet::from([0usize, 2usize]);
+
+        assert_eq!(
+            confirmed_keys_for_healthy_shards(&shard_by_key, &healthy_shards),
+            HashSet::from([first, third])
+        );
+    }
+
+    #[test]
+    fn route_monitor_becomes_complete_after_all_dependencies_are_subscribed() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let required = HashSet::from([first, second]);
+        let mut subscribed = HashSet::from([first]);
+
+        assert!(!route_monitor_is_complete(&required, &subscribed));
+        subscribed.insert(second);
+        assert!(route_monitor_is_complete(&required, &subscribed));
+        assert!(!route_monitor_is_complete(&HashSet::new(), &subscribed));
+    }
+}
+
 fn confirmed_pool_universe_watch_key_count(
     pool_universe_watch_keys: &HashSet<Pubkey>,
     healthy_subscribed_keys: &HashSet<Pubkey>,
@@ -1553,9 +1604,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     for route_index in 0..route_monitor_complete.len().min(schedulable_route_count) {
-        route_monitor_complete[route_index] = route_monitor_accounts[route_index]
-            .iter()
-            .all(|key| subscribed_keys.contains(key));
+        route_monitor_complete[route_index] =
+            route_monitor_is_complete(&route_monitor_accounts[route_index], &subscribed_keys);
     }
 
     let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
@@ -1656,9 +1706,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .iter_mut()
         .zip(route_monitor_accounts.iter())
     {
-        *complete = required_keys
-            .iter()
-            .all(|key| subscribed_keys.contains(key));
+        *complete = route_monitor_is_complete(required_keys, &subscribed_keys);
     }
     if feeds.len() != expected_ws_shards || feeds.is_empty() {
         eprintln!(
@@ -2454,22 +2502,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &pool_universe_watch_keys,
             );
             for key in releasable_dependencies {
-                if subscribed_keys.contains(&key)
-                    && !try_unsubscribe_ws_account_key(
+                if subscribed_keys.contains(&key) {
+                    if !try_unsubscribe_ws_account_key(
                         key,
                         &mut feeds,
                         &mut feed_shard_sizes,
                         &mut ws_account_keys,
                         &mut subscribed_keys,
                         &mut ws_shard_by_key,
-                    )
-                {
-                    // Failed unsubscriptions remain monitored: retaining the
-                    // old route reference is safer than silently losing updates.
-                    monitored.insert(key);
-                    let routes = account_routes.entry(key).or_default();
-                    if !routes.contains(&route_index) {
-                        routes.push(route_index);
+                    ) {
+                        // Failed unsubscriptions remain monitored: retaining the
+                        // old route reference is safer than silently losing updates.
+                        monitored.insert(key);
+                        let routes = account_routes.entry(key).or_default();
+                        if !routes.contains(&route_index) {
+                            routes.push(route_index);
+                        }
                     }
                 }
             }
@@ -2515,6 +2563,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             for key in newly_discovered {
                 if subscribed_keys.contains(&key) {
+                    ws_subscription_keys_skipped.remove(&key);
                     continue;
                 }
                 if !feed_healthy
@@ -2545,10 +2594,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     continue;
                 };
                 ws_shard_by_key.insert(key, shard_index);
+                ws_subscription_keys_skipped.remove(&key);
                 let routes = account_routes.entry(key).or_default();
                 if !routes.contains(&route_index) {
                     routes.push(route_index);
                 }
+            }
+            if let (Some(complete), Some(route_keys)) = (
+                route_monitor_complete.get_mut(route_index),
+                route_monitor_accounts.get(route_index),
+            ) {
+                *complete = route_monitor_is_complete(route_keys, &subscribed_keys);
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
             exact_evaluations[route_index] = evaluation;
@@ -2900,18 +2956,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // The feed worker marks a shard healthy only after restoring every retained
     // account subscription. Map that confirmed shard state back to the exact
     // contiguous account ranges used when the shards were built.
-    let shard_confirmation = feeds
+    let healthy_shards = feeds
         .iter()
-        .zip(feed_shard_sizes.iter())
-        .map(|(feed, shard_size)| {
-            (
-                feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
-                *shard_size,
-            )
+        .enumerate()
+        .filter_map(|(shard_index, feed)| {
+            let expected_count = feed_shard_sizes.get(shard_index).copied().unwrap_or(0);
+            (feed.is_healthy() && feed.confirmed_subscription_count() == expected_count)
+                .then_some(shard_index)
         })
-        .collect::<Vec<_>>();
+        .collect::<HashSet<_>>();
     let healthy_subscribed_keys =
-        confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+        confirmed_keys_for_healthy_shards(&ws_shard_by_key, &healthy_shards);
 
     let report_routes: Vec<serde_json::Value> = candidates
         .iter()
@@ -3108,6 +3163,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "pool_universe_watch_keys_skipped_by_limit",
         pool_universe_watch_keys
             .intersection(&ws_subscription_keys_skipped)
+            .filter(|key| !subscribed_keys.contains(*key))
             .count()
     );
     put!(
@@ -3116,7 +3172,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!(
         "ws_subscription_keys_skipped_by_limit",
-        ws_subscription_keys_skipped.len()
+        ws_subscription_keys_skipped
+            .iter()
+            .filter(|key| !subscribed_keys.contains(*key))
+            .count()
     );
     put!("monitor_dropped_pool_count", monitor_dropped);
     put!("configured_per_dex_pool_cap", per_dex_limit);
