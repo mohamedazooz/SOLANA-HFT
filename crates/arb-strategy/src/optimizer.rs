@@ -414,9 +414,7 @@ where
     );
     let search = match searched {
         Ok(search) => search,
-        Err(ArbError::Optimizer(message)) if message.contains("segment breakpoints") => {
-            return Ok(None);
-        }
+        Err(ArbError::NoFeasibleSegmentBreakpoints { .. }) => return Ok(None),
         Err(error) => return Err(error),
     };
     Ok(Some(SizingReport {
