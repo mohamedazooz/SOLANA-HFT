@@ -67,14 +67,22 @@ fn classic_mint_bytes() -> Vec<u8> {
     data
 }
 
-fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
-    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID);
+fn pool_vault_bytes_for_program(
+    mint: &Pubkey,
+    amount: u64,
+    program_id: &Pubkey,
+) -> Vec<u8> {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], program_id);
     let mut data = vec![0u8; 165];
     data[..32].copy_from_slice(mint.as_ref());
     data[32..64].copy_from_slice(authority.as_ref());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
     data[108] = 1; // Initialized; not frozen.
     data
+}
+
+fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
+    pool_vault_bytes_for_program(mint, amount, &DAMM_V2_PROGRAM_ID)
 }
 
 /// Token-2022 mint carrying an active transfer-fee extension.
@@ -194,18 +202,25 @@ fn pool_bytes(
 }
 
 fn fixture(collect_fee_mode: u8) -> (DammV2Adapter, PoolFixture, SnapshotView) {
-    let adapter = DammV2Adapter::mainnet(0).expect("adapter config");
+    fixture_for_program(DAMM_V2_PROGRAM_ID, collect_fee_mode)
+}
+
+fn fixture_for_program(
+    program_id: Pubkey,
+    collect_fee_mode: u8,
+) -> (DammV2Adapter, PoolFixture, SnapshotView) {
+    let adapter = DammV2Adapter::new(program_id, 0, 25).expect("adapter config");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
     let pool = Pubkey::new_unique();
     let vault_a = Pubkey::find_program_address(
         &[b"token_vault", mint_a.as_ref(), pool.as_ref()],
-        &DAMM_V2_PROGRAM_ID,
+        &program_id,
     )
     .0;
     let vault_b = Pubkey::find_program_address(
         &[b"token_vault", mint_b.as_ref(), pool.as_ref()],
-        &DAMM_V2_PROGRAM_ID,
+        &program_id,
     )
     .0;
     let fixture = PoolFixture {
@@ -217,18 +232,18 @@ fn fixture(collect_fee_mode: u8) -> (DammV2Adapter, PoolFixture, SnapshotView) {
         bytes: pool_bytes(collect_fee_mode, &mint_a, &mint_b, &vault_a, &vault_b),
     };
     let view = view_from(vec![
-        snap(&pool, &DAMM_V2_PROGRAM_ID, fixture.bytes.clone()),
+        snap(&pool, &program_id, fixture.bytes.clone()),
         snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
         snap(
             &vault_a,
             &spl_token::ID,
-            pool_vault_bytes(&mint_a, 1_000_000),
+            pool_vault_bytes_for_program(&mint_a, 1_000_000, &program_id),
         ),
         snap(
             &vault_b,
             &spl_token::ID,
-            pool_vault_bytes(&mint_b, 1_000_000),
+            pool_vault_bytes_for_program(&mint_b, 1_000_000, &program_id),
         ),
     ]);
     (adapter, fixture, view)
@@ -596,6 +611,37 @@ fn build_swap_instruction_shape_and_encoding() {
 
 fn adapter_pool_authority(_adapter: &DammV2Adapter) -> Pubkey {
     Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID).0
+}
+
+#[test]
+fn custom_program_id_is_used_for_referral_none_sentinel() {
+    let custom_program = Pubkey::new_unique();
+    let (adapter, f, view) = fixture_for_program(custom_program, 0);
+    let quote = adapter
+        .quote_exact_in(&f.pool, &view, TRADE_AMOUNT, SwapForY(true))
+        .expect("quote");
+    let user = Pubkey::new_unique();
+    let ix = adapter
+        .build_swap_instruction(
+            &f.pool,
+            &view,
+            &quote,
+            1,
+            &user,
+            &Pubkey::new_unique(),
+            &Pubkey::new_unique(),
+        )
+        .expect("instruction");
+
+    assert_eq!(ix.program_id, custom_program);
+    // Account 12 (zero-based 11) is the referral-none sentinel.
+    assert_eq!(ix.accounts[11].pubkey, custom_program);
+    // Account 14 (zero-based 13) is the program account required by event CPI.
+    assert_eq!(ix.accounts[13].pubkey, custom_program);
+    assert_eq!(
+        ix.accounts[12].pubkey,
+        Pubkey::find_program_address(&[b"__event_authority"], &custom_program).0
+    );
 }
 
 #[test]
