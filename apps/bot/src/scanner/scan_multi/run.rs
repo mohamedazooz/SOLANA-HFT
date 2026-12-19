@@ -1638,7 +1638,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // remaining 50% for post-quote DLMM bin / CLMM tick-array dependencies.
     let pool_universe_watch_limit =
         pool_universe_subscription_limit(effective_ws_subscription_limit);
-    let pool_universe_watch_start_count = ws_account_keys.len();
+    let mut pool_universe_budget_keys = HashSet::new();
     let mut ranked_pools = pools.iter().collect::<Vec<_>>();
     ranked_pools.sort_by(|a, b| {
         b.rank
@@ -1660,10 +1660,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        let pool_universe_keys_added =
-            ws_account_keys.len().saturating_sub(pool_universe_watch_start_count);
         if (pool_universe_watch_limit > 0
-            && pool_universe_keys_added.saturating_add(additional) > pool_universe_watch_limit)
+            && pool_universe_budget_keys.len().saturating_add(additional)
+                > pool_universe_watch_limit)
             || (effective_ws_subscription_limit > 0
                 && ws_account_keys.len().saturating_add(additional)
                     > effective_ws_subscription_limit)
@@ -1676,16 +1675,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             continue;
         }
         for key in group {
-            if !subscribed_keys.contains(&key)
-                && !try_queue_ws_account_key(
+            if !subscribed_keys.contains(&key) {
+                if !try_queue_ws_account_key(
                     key,
                     &mut ws_account_keys,
                     &mut subscribed_keys,
                     effective_ws_subscription_limit,
-                )
-            {
-                ws_subscription_keys_skipped.insert(key);
-                continue;
+                ) {
+                    ws_subscription_keys_skipped.insert(key);
+                    continue;
+                }
+                pool_universe_budget_keys.insert(key);
             }
             if let Some(routes) = route_indices_by_pool.get(&pool.key) {
                 for route_index in routes {
@@ -1987,16 +1987,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if subscribed_keys.contains(&key) {
                         continue;
                     }
-                    if !feed_healthy {
+                    if (pool_universe_watch_limit > 0
+                        && pool_universe_budget_keys.len() >= pool_universe_watch_limit)
+                        || (effective_ws_subscription_limit > 0
+                            && ws_account_keys.len() >= effective_ws_subscription_limit)
+                    {
                         ws_subscription_keys_skipped.insert(key);
                         continue;
                     }
-                    if !try_queue_ws_account_key(
-                        key,
-                        &mut ws_account_keys,
-                        &mut subscribed_keys,
-                        effective_ws_subscription_limit,
-                    ) {
+                    if !feed_healthy
+                        || !try_queue_ws_account_key(
+                            key,
+                            &mut ws_account_keys,
+                            &mut subscribed_keys,
+                            effective_ws_subscription_limit,
+                        )
+                    {
                         ws_subscription_keys_skipped.insert(key);
                         continue;
                     }
@@ -2010,6 +2016,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         &mut feed_shard_sizes,
                     ) {
                         ws_shard_by_key.insert(key, shard_index);
+                        pool_universe_budget_keys.insert(key);
                     } else {
                         subscribed_keys.remove(&key);
                         ws_account_keys.retain(|queued| *queued != key);
