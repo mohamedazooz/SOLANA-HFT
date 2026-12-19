@@ -1527,6 +1527,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     subscribed_keys.insert(CLOCK_SYSVAR_ID);
     ws_account_keys.push(CLOCK_SYSVAR_ID);
     let mut route_monitor_complete = vec![false; route_monitor_accounts.len()];
+    let route_initial_subscription_limit =
+        pool_universe_subscription_limit(effective_ws_subscription_limit);
     for (route_index, keys) in route_monitor_accounts
         .iter()
         .enumerate()
@@ -1538,7 +1540,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        if ws_account_keys.len().saturating_add(additional) > effective_ws_subscription_limit {
+        if route_initial_subscription_limit > 0
+            && ws_account_keys.len().saturating_add(additional) > route_initial_subscription_limit
+        {
             for key in &ordered_route_keys {
                 if !subscribed_keys.contains(key) {
                     ws_subscription_keys_skipped.insert(*key);
@@ -1551,7 +1555,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 *key,
                 &mut ws_account_keys,
                 &mut subscribed_keys,
-                effective_ws_subscription_limit,
+                route_initial_subscription_limit,
             ) {
                 let routes = account_routes.entry(*key).or_default();
                 if !routes.contains(&route_index) {
@@ -1588,11 +1592,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    // Exact quotes expand each route's dependency closure with active
-    // DLMM bins / CLMM tick arrays. Reserve 75% of the bounded WS budget for
-    // that post-quote expansion; broad pool-universe watching is best-effort.
+    // Allocate a bounded WS budget in three stages: 25% for initial
+    // pool/vault route keys, 25% for broad pool-universe discovery, and the
+    // remaining 50% for post-quote DLMM bin / CLMM tick-array dependencies.
     let pool_universe_watch_limit =
         pool_universe_subscription_limit(effective_ws_subscription_limit);
+    let pool_universe_watch_start_count = ws_account_keys.len();
     let mut ranked_pools = pools.iter().collect::<Vec<_>>();
     ranked_pools.sort_by(|a, b| {
         b.rank
@@ -1614,8 +1619,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        if pool_universe_watch_limit > 0
-            && ws_account_keys.len().saturating_add(additional) > pool_universe_watch_limit
+        let pool_universe_keys_added =
+            ws_account_keys.len().saturating_sub(pool_universe_watch_start_count);
+        if (pool_universe_watch_limit > 0
+            && pool_universe_keys_added.saturating_add(additional) > pool_universe_watch_limit)
+            || (effective_ws_subscription_limit > 0
+                && ws_account_keys.len().saturating_add(additional)
+                    > effective_ws_subscription_limit)
         {
             for key in group {
                 if !subscribed_keys.contains(&key) {
@@ -1630,7 +1640,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     key,
                     &mut ws_account_keys,
                     &mut subscribed_keys,
-                    pool_universe_watch_limit,
+                    effective_ws_subscription_limit,
                 )
             {
                 ws_subscription_keys_skipped.insert(key);
