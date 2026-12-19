@@ -1,5 +1,5 @@
 use super::*;
-use arb_errors::{ArbError, ProviderError, RiskRejection};
+use arb_errors::{ArbError, RiskRejection};
 use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
@@ -1547,8 +1547,9 @@ mod evaluation_helper_tests {
     use super::{
         contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, parse_scan_simulate_flag,
         resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
-        RouteDependencyCacheEntry, RouteDependencyCacheState,
+        is_retryable_route_error, RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
+    use arb_errors::{ArbError, ProviderError};
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
     use solana_pubkey::Pubkey;
