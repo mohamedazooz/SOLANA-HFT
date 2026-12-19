@@ -825,9 +825,29 @@ fn pool_universe_subscription_limit(effective_limit: usize) -> usize {
     }
 }
 
+fn pool_universe_group_fits(
+    pool_budget_used: usize,
+    pool_budget_limit: usize,
+    total_used: usize,
+    additional: usize,
+    total_limit: usize,
+) -> bool {
+    (pool_budget_limit == 0
+        || pool_budget_used.saturating_add(additional) <= pool_budget_limit)
+        && (total_limit == 0 || total_used.saturating_add(additional) <= total_limit)
+}
+
 #[cfg(test)]
 mod pool_universe_subscription_budget_tests {
     use super::pool_universe_subscription_limit;
+
+    #[test]
+    fn pool_universe_budget_is_independent_of_route_dependencies() {
+        assert!(pool_universe_group_fits(0, 80, 240, 80, 320));
+        assert!(!pool_universe_group_fits(80, 80, 320, 1, 320));
+        assert!(!pool_universe_group_fits(70, 80, 319, 2, 320));
+        assert!(pool_universe_group_fits(0, 0, 319, 1, 0));
+    }
 
     #[test]
     fn reserves_three_quarters_of_bounded_ws_budget_for_route_dependencies() {
@@ -1660,13 +1680,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        if (pool_universe_watch_limit > 0
-            && pool_universe_budget_keys.len().saturating_add(additional)
-                > pool_universe_watch_limit)
-            || (effective_ws_subscription_limit > 0
-                && ws_account_keys.len().saturating_add(additional)
-                    > effective_ws_subscription_limit)
-        {
+        if !pool_universe_group_fits(
+            pool_universe_budget_keys.len(),
+            pool_universe_watch_limit,
+            ws_account_keys.len(),
+            additional,
+            effective_ws_subscription_limit,
+        ) {
             for key in group {
                 if !subscribed_keys.contains(&key) {
                     ws_subscription_keys_skipped.insert(key);
@@ -1987,11 +2007,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     if subscribed_keys.contains(&key) {
                         continue;
                     }
-                    if (pool_universe_watch_limit > 0
-                        && pool_universe_budget_keys.len() >= pool_universe_watch_limit)
-                        || (effective_ws_subscription_limit > 0
-                            && ws_account_keys.len() >= effective_ws_subscription_limit)
-                    {
+                    if !pool_universe_group_fits(
+                        pool_universe_budget_keys.len(),
+                        pool_universe_watch_limit,
+                        ws_account_keys.len(),
+                        1,
+                        effective_ws_subscription_limit,
+                    ) {
                         ws_subscription_keys_skipped.insert(key);
                         continue;
                     }
