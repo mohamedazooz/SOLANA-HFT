@@ -1598,6 +1598,8 @@ mod evaluation_helper_tests {
         assert!(evict_oldest_route_cache_entry(&mut state));
         assert!(!state.entries.contains_key(&first));
         assert!(state.entries.contains_key(&second));
+        assert!(evict_oldest_route_cache_entry(&mut state));
+        assert!(!state.entries.contains_key(&second));
         assert!(!evict_oldest_route_cache_entry(&mut state));
     }
 
