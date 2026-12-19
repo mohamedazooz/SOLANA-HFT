@@ -10,7 +10,8 @@ use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::DexAdapter;
 use arb_strategy::optimizer::{
-    optimize_loan_amount, optimize_loan_amount_scored, ScoredSizingOptions, SizingBounds,
+    optimize_loan_amount, optimize_loan_amount_scored, optimize_loan_amount_with_tip,
+    ScoredSizingOptions, SizingBounds,
 };
 use arb_strategy::{evaluate_loop, evaluate_multi_hop_route, ArbLoop, ExternalCosts, RouteGraph};
 use arb_tx::{
@@ -311,7 +312,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let breakpoint_started = Instant::now();
     let mut breakpoint_sizing = None;
     for _ in 0..sizing_iters {
-        let report = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
+        let report = optimize_loan_amount_with_tip(
+            &loop_def,
+            &flash,
+            &dex,
+            &view,
+            bounds,
+            32,
+            10_000,
+            10_000,
+            &costs,
+            None,
+        )?;
         std::hint::black_box(&report);
         breakpoint_sizing = Some(report);
     }
@@ -381,8 +393,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         global_sizing.evaluated
     );
     println!(
-        "  sizing_breakpoint_us={breakpoint_us} (iterations={sizing_iters}, exact_evaluations_last={}, same_winner={same_winner})",
-        sizing.evaluated
+        "  sizing_breakpoint_us={breakpoint_us} (iterations={sizing_iters}, exact_evaluations_last={}, refined={}, same_winner={same_winner})",
+        sizing.evaluated,
+        sizing.refined
     );
     println!(
         "  sizing_breakpoint_speedup_x={:.2}",
