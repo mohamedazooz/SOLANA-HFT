@@ -2534,8 +2534,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         .get("all_quote_accounts_same_slot")
                         .and_then(Value::as_bool)
                         == Some(true)
-                    && evaluation.get("status").and_then(Value::as_str)
-                        != Some("quote_rejected");
+                    && evaluation.get("status").and_then(Value::as_str) != Some("quote_rejected");
                 if is_coherent_exact_quote {
                     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                     if ws_reevaluation_latency_samples_us.len() >= 4_096 {
