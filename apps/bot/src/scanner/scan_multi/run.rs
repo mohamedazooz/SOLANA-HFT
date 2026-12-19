@@ -324,19 +324,36 @@ fn quote_result_freshness(
     latest_update_slots: &[u64],
     route_index: usize,
     result_revision: u64,
+    result_status: Option<&str>,
     result_quote_slot: Option<u64>,
     all_quote_accounts_same_slot: Option<bool>,
 ) -> Option<QuoteResultFreshness> {
-    if quote_result_is_current(route_revisions, route_index, result_revision) {
+    let current_revision = quote_result_is_current(route_revisions, route_index, result_revision);
+
+    // A worker-level quote rejection has no executable quote to admit. Preserve
+    // the current-revision diagnostic rather than retrying an identical failure
+    // indefinitely; every successful/non-rejected quote must prove slot freshness.
+    if current_revision && result_status == Some("quote_rejected") {
         return Some(QuoteResultFreshness::CurrentRevision);
     }
 
     let latest_update_slot = latest_update_slots.get(route_index).copied()?;
     let quote_slot = result_quote_slot?;
-    if all_quote_accounts_same_slot == Some(true) && quote_slot > latest_update_slot {
-        Some(QuoteResultFreshness::NewerCoherentSnapshot)
+    let route_revision = route_revisions.get(route_index).copied()?;
+
+    // A slotless WebSocket update cannot certify that an HTTP snapshot contains
+    // the changed account state. Wait for a later update with a usable slot.
+    if route_revision > 0 && latest_update_slot == 0 {
+        return None;
+    }
+    if all_quote_accounts_same_slot != Some(true) || quote_slot <= latest_update_slot {
+        return None;
+    }
+
+    if current_revision {
+        Some(QuoteResultFreshness::CurrentRevision)
     } else {
-        None
+        Some(QuoteResultFreshness::NewerCoherentSnapshot)
     }
 }
 
@@ -344,12 +361,17 @@ fn record_route_update_slots<I>(routes: I, update_slot: u64, latest_update_slots
 where
     I: IntoIterator<Item = usize>,
 {
-    if update_slot == 0 {
-        return;
-    }
     for route in routes {
         if let Some(slot) = latest_update_slots.get_mut(route) {
-            *slot = (*slot).max(update_slot);
+            // A later slotless notification invalidates prior slot certainty.
+            // The next usable notification establishes a new monotonic floor.
+            *slot = if update_slot == 0 {
+                0
+            } else if *slot == 0 {
+                update_slot
+            } else {
+                (*slot).max(update_slot)
+            };
         }
     }
 }
@@ -404,6 +426,7 @@ mod quote_revision_tests {
                 &latest_slots,
                 0,
                 3,
+                Some("positive_after_all_costs"),
                 Some(482_500_021),
                 Some(true)
             ),
@@ -417,7 +440,15 @@ mod quote_revision_tests {
             (Some(482_500_021), None),
         ] {
             assert_eq!(
-                quote_result_freshness(&revisions, &latest_slots, 0, 3, slot, coherent),
+                quote_result_freshness(
+                    &revisions,
+                    &latest_slots,
+                    0,
+                    3,
+                    Some("positive_after_all_costs"),
+                    slot,
+                    coherent,
+                ),
                 None
             );
         }
@@ -428,8 +459,73 @@ mod quote_revision_tests {
         let revisions = [4u64];
         let latest_slots = [482_500_020u64];
         assert_eq!(
-            quote_result_freshness(&revisions, &latest_slots, 0, 4, None, None),
+            quote_result_freshness(
+                &revisions,
+                &latest_slots,
+                0,
+                4,
+                Some("quote_rejected"),
+                None,
+                None,
+            ),
             Some(QuoteResultFreshness::CurrentRevision)
+        );
+    }
+
+    #[test]
+    fn current_revision_does_not_accept_a_snapshot_older_than_its_ws_update() {
+        let revisions = [5u64];
+        let latest_slots = [482_500_020u64];
+
+        assert_eq!(
+            quote_result_freshness(
+                &revisions,
+                &latest_slots,
+                0,
+                5,
+                Some("positive_after_all_costs"),
+                Some(482_500_021),
+                Some(true),
+            ),
+            Some(QuoteResultFreshness::CurrentRevision)
+        );
+
+        for (slot, coherent) in [
+            (Some(482_500_020), Some(true)),
+            (Some(482_500_019), Some(true)),
+            (Some(482_500_021), Some(false)),
+            (None, Some(true)),
+        ] {
+            assert_eq!(
+                quote_result_freshness(
+                    &revisions,
+                    &latest_slots,
+                    0,
+                    5,
+                    Some("positive_after_all_costs"),
+                    slot,
+                    coherent,
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn slotless_update_cannot_be_certified_by_an_unrelated_http_slot() {
+        let revisions = [1u64];
+        let latest_slots = [0u64];
+        assert_eq!(
+            quote_result_freshness(
+                &revisions,
+                &latest_slots,
+                0,
+                1,
+                Some("positive_after_all_costs"),
+                Some(482_500_021),
+                Some(true),
+            ),
+            None
         );
     }
 
@@ -439,7 +535,10 @@ mod quote_revision_tests {
         record_route_update_slots([1usize, 3, 3], 482_500_020, &mut slots);
         record_route_update_slots([1usize, 2], 482_500_018, &mut slots);
         record_route_update_slots([3usize], 482_500_025, &mut slots);
-        assert_eq!(slots, vec![0, 482_500_020, 482_500_018, 482_500_025]);
+        record_route_update_slots([3usize], 0, &mut slots);
+        assert_eq!(slots, vec![0, 482_500_020, 482_500_018, 0]);
+        record_route_update_slots([3usize], 482_500_030, &mut slots);
+        assert_eq!(slots, vec![0, 482_500_020, 482_500_018, 482_500_030]);
     }
 
     #[test]
@@ -2211,6 +2310,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 &route_latest_update_slots,
                 result.route_index,
                 result.revision,
+                result.evaluation.get("status").and_then(Value::as_str),
                 result_quote_slot,
                 result_accounts_same_slot,
             );
