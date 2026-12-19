@@ -97,10 +97,7 @@ mod route_monitor_coverage_tests {
 
 const MAX_QUOTE_REJECTION_RETRIES: u8 = 1;
 
-fn take_quote_rejection_retry(
-    attempts: &mut HashMap<usize, u8>,
-    route_index: usize,
-) -> bool {
+fn take_quote_rejection_retry(attempts: &mut HashMap<usize, u8>, route_index: usize) -> bool {
     let attempt = attempts.entry(route_index).or_default();
     if *attempt >= MAX_QUOTE_REJECTION_RETRIES {
         false
@@ -832,8 +829,7 @@ fn pool_universe_group_fits(
     additional: usize,
     total_limit: usize,
 ) -> bool {
-    (pool_budget_limit == 0
-        || pool_budget_used.saturating_add(additional) <= pool_budget_limit)
+    (pool_budget_limit == 0 || pool_budget_used.saturating_add(additional) <= pool_budget_limit)
         && (total_limit == 0 || total_used.saturating_add(additional) <= total_limit)
 }
 
@@ -2608,9 +2604,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
                 reevaluation_latency_samples_us.push(elapsed_us);
             }
-            let is_retryable_quote_rejection = evaluation
-                .get("status")
-                .and_then(Value::as_str)
+            let is_retryable_quote_rejection = evaluation.get("status").and_then(Value::as_str)
                 == Some("quote_rejected")
                 && evaluation.get("retryable").and_then(Value::as_bool) == Some(true);
             if !is_retryable_quote_rejection {
