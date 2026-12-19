@@ -632,6 +632,28 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    #[test]
+    fn all_infeasible_breakpoints_return_a_typed_fallback_error() {
+        let result = search_breakpoints(
+            &[10, 20],
+            |_amount| Err(ArbError::Protocol("fixture has no executable quote".into())),
+            |_value: &u64| {
+                Ok(Objective {
+                    key: (0, 0, 0),
+                    profitable: false,
+                })
+            },
+        );
+
+        assert!(matches!(
+            result,
+            Err(ArbError::NoFeasibleSegmentBreakpoints {
+                evaluated: 0,
+                infeasible: 2
+            })
+        ));
+    }
+
     struct LadderDex {
         program: Pubkey,
         pool_a: Pubkey,
