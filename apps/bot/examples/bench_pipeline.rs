@@ -297,7 +297,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 depth_utilization_bps: 10_000,
                 depth_safety_bps: 10_000,
                 costs: &costs,
-                score: |plan: &arb_strategy::ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
+                score: |plan: &arb_strategy::ArbPlan| {
+                    Ok((plan.net_profit_raw, plan.net_profit_raw))
+                },
             },
         )?;
         std::hint::black_box(&report);
