@@ -1485,7 +1485,8 @@ mod event_slot_tests {
     #[test]
     fn provider_and_snapshot_failures_are_retryable() {
         let provider_error = ArbError::Provider(ProviderError::Transport("timeout".into()));
-        let snapshot_error = ArbError::Snapshot(arb_types::SnapshotRejection::Stale { age_slots: 2 });
+        let snapshot_error =
+            ArbError::Snapshot(arb_types::SnapshotRejection::Stale { age_slots: 2 });
         assert!(is_retryable_route_error(&provider_error));
         assert!(is_retryable_route_error(&snapshot_error));
     }
