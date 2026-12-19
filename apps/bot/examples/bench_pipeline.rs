@@ -277,9 +277,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         min_loan_amount: 1_000,
         max_loan_amount: 100_000_000,
     };
+    // Measure repeated optimizer calls rather than one cold sample. The
+    // benchmark reports the per-call average and the exact quote count from
+    // the final run so breakpoint sizing can be compared with the old 32-point
+    // global search without hiding a reduced search budget.
+    let sizing_iters = iters.min(50).max(1);
     let t3 = Instant::now();
-    let sizing = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
-    let opt_us = t3.elapsed().as_micros();
+    let mut sizing = None;
+    for _ in 0..sizing_iters {
+        let report =
+            optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
+        std::hint::black_box(&report);
+        sizing = Some(report);
+    }
+    let opt_us = t3.elapsed().as_micros() / sizing_iters as u128;
+    let sizing = sizing.ok_or("optimizer benchmark produced no result")?;
 
     let plan = evaluate_loop(
         &loop_def,
@@ -339,7 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     println!("  three_hop_eval_us={tri_us}");
     println!(
-        "  sizing_optimizer_32_cands_us={opt_us} (evaluated={})",
+        "  sizing_optimizer_us={opt_us} (iterations={sizing_iters}, exact_evaluations_last={})",
         sizing.evaluated
     );
     println!("  v1_compose_seal_sign_roundtrip_us={tx_us}");
