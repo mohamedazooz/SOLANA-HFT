@@ -1,5 +1,5 @@
 use super::*;
-use arb_errors::RiskRejection;
+use arb_errors::{ArbError, ProviderError, RiskRejection};
 use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
@@ -18,6 +18,20 @@ impl BoundedExactSizingReport {
     fn selected_profitable_loan_amount(&self) -> Option<u64> {
         (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
     }
+}
+
+fn is_retryable_route_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<ArbError>(),
+        Some(
+            ArbError::Provider(_)
+                | ArbError::Snapshot(_)
+                | ArbError::State(_)
+                | ArbError::Ingestion(_)
+                | ArbError::Io(_)
+                | ArbError::Json(_)
+        )
+    )
 }
 
 type RouteDependencyCacheKey = (
@@ -168,6 +182,7 @@ pub(super) fn evaluate_candidate(
             }
             Err(error) => {
                 monitored_keys.extend(attempt_keys);
+                let retryable = is_retryable_route_error(error.as_ref());
                 let reason = error.to_string();
                 let snapshot_drift =
                     reason.contains("changed while discovering its quote account set");
@@ -199,6 +214,7 @@ pub(super) fn evaluate_candidate(
                     "pool_a": candidate.pool_a,
                     "pool_b": candidate.pool_b,
                     "reason": reason,
+                    "retryable": retryable,
                     "monitored_account_keys": keys,
                     "evaluation_timings_us": {
                         "total": total_elapsed_us,
@@ -1464,6 +1480,22 @@ mod event_slot_tests {
     fn missing_slot_is_null_instead_of_a_fake_zero() {
         let evaluation = serde_json::json!({ "status": "quote_rejected" });
         assert_eq!(route_event_slot(0, &evaluation), None);
+    }
+
+    #[test]
+    fn provider_and_snapshot_failures_are_retryable() {
+        let provider_error = ArbError::Provider(ProviderError::Transport("timeout".into()));
+        let snapshot_error = ArbError::Snapshot(arb_types::SnapshotRejection::Uncertain);
+        assert!(is_retryable_route_error(&provider_error));
+        assert!(is_retryable_route_error(&snapshot_error));
+    }
+
+    #[test]
+    fn protocol_and_optimizer_rejections_are_not_retryable() {
+        let protocol_error = ArbError::Protocol("unsupported account layout".into());
+        let optimizer_error = ArbError::Optimizer("no feasible size".into());
+        assert!(!is_retryable_route_error(&protocol_error));
+        assert!(!is_retryable_route_error(&optimizer_error));
     }
 
     #[test]
