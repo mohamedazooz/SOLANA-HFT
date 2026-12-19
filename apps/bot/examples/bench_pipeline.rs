@@ -313,16 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut breakpoint_sizing = None;
     for _ in 0..sizing_iters {
         let report = optimize_loan_amount_with_tip(
-            &loop_def,
-            &flash,
-            &dex,
-            &view,
-            bounds,
-            32,
-            10_000,
-            10_000,
-            &costs,
-            None,
+            &loop_def, &flash, &dex, &view, bounds, 32, 10_000, 10_000, &costs, None,
         )?;
         std::hint::black_box(&report);
         breakpoint_sizing = Some(report);
