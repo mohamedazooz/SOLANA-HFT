@@ -141,12 +141,14 @@ mod ws_dirty_latency_tests {
         let mut dirty_routes = BTreeSet::from([3usize]);
         let mut dirty_since = HashMap::from([(3usize, now)]);
         let mut ws_dirty_since = HashMap::new();
+        let mut retry_attempts = HashMap::new();
 
         let (newly_dirty, coalesced) = mark_ws_routes_dirty(
             [3usize],
             &mut dirty_routes,
             &mut dirty_since,
             &mut ws_dirty_since,
+            &mut retry_attempts,
             now,
         );
 
