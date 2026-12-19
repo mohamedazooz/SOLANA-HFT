@@ -224,13 +224,12 @@ struct SizingHint {
     segment_analytic_candidates: Vec<u64>,
 }
 
-/// Public max-net-profit wrapper over the exact-quote sizing pipeline.
+/// Public max-net-profit wrapper over the bounded exact-quote candidate search.
+/// Production callers that enable dynamic Jito tips use
+/// optimize_loan_amount_with_tip so tip cost participates in candidate ranking.
 ///
-/// Prefer hydrated discrete liquidity breakpoints and bounded in-segment
-/// refinement when the adapters expose a usable breakpoint ladder. Fall back
-/// to the global bounded candidate search when the ladder is unavailable or
-/// every breakpoint is infeasible. Every admitted amount is still re-quoted
-/// with the protocol adapters and ranked by conservative net profit.
+/// The evaluation is memoized per loan amount: the same view is reused for the
+/// whole search, so a candidate's net profit is a pure function of its size.
 pub fn optimize_loan_amount(
     loop_def: &ArbLoop,
     flash_source: &dyn FlashLoanSource,
@@ -240,12 +239,6 @@ pub fn optimize_loan_amount(
     max_candidates: usize,
     costs: &ExternalCosts,
 ) -> ArbResult<SizingReport> {
-    let score = |plan: &ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw));
-    if let Some(report) =
-        segment_breakpoint_report(loop_def, flash_source, dex, view, bounds, costs, &score)?
-    {
-        return Ok(report);
-    }
     optimize_loan_amount_scored(
         loop_def,
         flash_source,
@@ -257,7 +250,7 @@ pub fn optimize_loan_amount(
             depth_utilization_bps: 10_000,
             depth_safety_bps: 10_000,
             costs,
-            score,
+            score: |plan: &ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
         },
     )
 }
@@ -338,8 +331,8 @@ pub fn optimize_loan_amount_with_tip(
 
 /// Real liquidity breakpoints, then at most eight integer steps, then one
 /// confirming exact quote. No breakpoints (or none that quote) leaves the
-/// existing candidate search in place. A marginal `Reject` aborts before any
-/// profit quote. `Unknown` is not treated as a profitable pass.
+/// existing candidate search in place. A marginal `Reject` only disables this
+/// fast path; bounded exact search still decides finite-size profitability.
 fn segment_breakpoint_report<F>(
     loop_def: &ArbLoop,
     flash_source: &dyn FlashLoanSource,
