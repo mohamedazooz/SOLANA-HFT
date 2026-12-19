@@ -2589,7 +2589,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // completed results in candidate-priority order so faster low-priority
         // routes cannot starve the best-ranked routes of live monitoring.
         evaluated_batch.sort_unstable_by_key(|(route_index, _, _)| *route_index);
-        for (route_index, evaluation, evaluation_duration_us) in evaluated_batch {
+        for (route_index, mut evaluation, evaluation_duration_us) in evaluated_batch {
             let Some(candidate) = candidates.get(route_index) else {
                 continue;
             };
