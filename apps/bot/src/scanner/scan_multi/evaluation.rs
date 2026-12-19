@@ -1457,7 +1457,10 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
 
 #[cfg(test)]
 mod event_slot_tests {
-    use super::{combine_discovered_keys, route_event_slot, safe_route_reason};
+    use super::{
+        combine_discovered_keys, is_retryable_route_error, route_event_slot, safe_route_reason,
+    };
+    use arb_errors::{ArbError, ProviderError};
     use arb_protocol_interface::DiscoveredKeys;
     use solana_pubkey::Pubkey;
 
@@ -1545,11 +1548,10 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, is_retryable_route_error,
-        parse_scan_simulate_flag, resolve_dynamic_tip, score_with_price_impact_guard,
-        validate_candidate_route, RouteDependencyCacheEntry, RouteDependencyCacheState,
+        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, parse_scan_simulate_flag,
+        resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
+        RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
-    use arb_errors::{ArbError, ProviderError};
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
     use solana_pubkey::Pubkey;
