@@ -1545,9 +1545,9 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, parse_scan_simulate_flag,
-        resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
-        is_retryable_route_error, RouteDependencyCacheEntry, RouteDependencyCacheState,
+        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, is_retryable_route_error,
+        parse_scan_simulate_flag, resolve_dynamic_tip, score_with_price_impact_guard,
+        validate_candidate_route, RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
     use arb_errors::{ArbError, ProviderError};
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
