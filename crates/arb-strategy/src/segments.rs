@@ -392,9 +392,10 @@ where
         }
     }
     if scored_len == 0 {
-        return Err(ArbError::Optimizer(format!(
-            "no feasible loan amount from segment breakpoints: evaluated {evaluated}, infeasible {infeasible}"
-        )));
+        return Err(ArbError::NoFeasibleSegmentBreakpoints {
+            evaluated,
+            infeasible,
+        });
     }
     let mut best_index = 0usize;
     for index in 1..scored_len {
