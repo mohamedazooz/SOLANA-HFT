@@ -285,8 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t3 = Instant::now();
     let mut sizing = None;
     for _ in 0..sizing_iters {
-        let report =
-            optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
+        let report = optimize_loan_amount(&loop_def, &flash, &dex, &view, bounds, 32, &costs)?;
         std::hint::black_box(&report);
         sizing = Some(report);
     }
