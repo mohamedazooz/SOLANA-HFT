@@ -1512,9 +1512,9 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry,
-        parse_scan_simulate_flag, resolve_dynamic_tip, score_with_price_impact_guard,
-        validate_candidate_route, RouteDependencyCacheEntry, RouteDependencyCacheState,
+        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, parse_scan_simulate_flag,
+        resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
+        RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
@@ -1581,18 +1581,8 @@ mod evaluation_helper_tests {
 
     #[test]
     fn route_dependency_cache_evicts_fifo_without_scanning_entries() {
-        let first = (
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            None,
-            Vec::new(),
-        );
-        let second = (
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            None,
-            Vec::new(),
-        );
+        let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
         let mut state = RouteDependencyCacheState::default();
         state.insertion_order.push_back(first.clone());
         state.insertion_order.push_back(second.clone());
