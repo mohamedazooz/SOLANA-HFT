@@ -835,7 +835,7 @@ fn pool_universe_group_fits(
 
 #[cfg(test)]
 mod pool_universe_subscription_budget_tests {
-    use super::pool_universe_subscription_limit;
+    use super::{pool_universe_group_fits, pool_universe_subscription_limit};
 
     #[test]
     fn pool_universe_budget_is_independent_of_route_dependencies() {
