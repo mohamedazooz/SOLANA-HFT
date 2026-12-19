@@ -2526,9 +2526,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 reevaluation_latency_samples_us.push(elapsed_us);
             }
             if let Some(started) = ws_dirty_since.remove(&route_index) {
-                let is_coherent_exact_quote = result_quote_slot.is_some()
-                    && result_accounts_same_slot == Some(true)
-                    && result.evaluation.get("status").and_then(Value::as_str)
+                let is_coherent_exact_quote = evaluation
+                    .get("quote_slot")
+                    .and_then(Value::as_u64)
+                    .is_some()
+                    && evaluation
+                        .get("all_quote_accounts_same_slot")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    && evaluation.get("status").and_then(Value::as_str)
                         != Some("quote_rejected");
                 if is_coherent_exact_quote {
                     let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
