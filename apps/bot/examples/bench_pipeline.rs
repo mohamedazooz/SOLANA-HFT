@@ -314,8 +314,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         breakpoint_sizing = Some(report);
     }
     let breakpoint_us = breakpoint_started.elapsed().as_micros() / sizing_iters as u128;
-    let sizing =
-        breakpoint_sizing.ok_or("breakpoint optimizer benchmark produced no result")?;
+    let sizing = breakpoint_sizing.ok_or("breakpoint optimizer benchmark produced no result")?;
     let same_winner = global_sizing.plan.loan_amount == sizing.plan.loan_amount;
 
     let plan = evaluate_loop(
