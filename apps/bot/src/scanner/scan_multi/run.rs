@@ -95,11 +95,27 @@ mod route_monitor_coverage_tests {
     }
 }
 
+const MAX_QUOTE_REJECTION_RETRIES: u8 = 1;
+
+fn take_quote_rejection_retry(
+    attempts: &mut HashMap<usize, u8>,
+    route_index: usize,
+) -> bool {
+    let attempt = attempts.entry(route_index).or_default();
+    if *attempt >= MAX_QUOTE_REJECTION_RETRIES {
+        false
+    } else {
+        *attempt += 1;
+        true
+    }
+}
+
 fn mark_ws_routes_dirty<I>(
     routes: I,
     dirty_routes: &mut BTreeSet<usize>,
     dirty_since: &mut HashMap<usize, Instant>,
     ws_dirty_since: &mut HashMap<usize, Instant>,
+    quote_rejection_retry_attempts: &mut HashMap<usize, u8>,
     now: Instant,
 ) -> (usize, usize)
 where
@@ -108,13 +124,14 @@ where
     let routes = routes.into_iter().collect::<Vec<_>>();
     for route in &routes {
         ws_dirty_since.entry(*route).or_insert(now);
+        quote_rejection_retry_attempts.remove(route);
     }
     mark_routes_dirty(routes, dirty_routes, dirty_since, now)
 }
 
 #[cfg(test)]
 mod ws_dirty_latency_tests {
-    use super::mark_ws_routes_dirty;
+    use super::{mark_ws_routes_dirty, take_quote_rejection_retry};
     use std::collections::{BTreeSet, HashMap};
     use std::time::Instant;
 
@@ -135,6 +152,28 @@ mod ws_dirty_latency_tests {
 
         assert_eq!((newly_dirty, coalesced), (0, 1));
         assert_eq!(ws_dirty_since.get(&3), Some(&now));
+    }
+
+    #[test]
+    fn transient_quote_rejection_gets_one_retry_and_ws_update_resets_budget() {
+        let mut attempts = HashMap::new();
+        assert!(take_quote_rejection_retry(&mut attempts, 7));
+        assert!(!take_quote_rejection_retry(&mut attempts, 7));
+
+        let now = Instant::now();
+        let mut dirty_routes = BTreeSet::new();
+        let mut dirty_since = HashMap::new();
+        let mut ws_dirty_since = HashMap::new();
+        mark_ws_routes_dirty(
+            [7usize],
+            &mut dirty_routes,
+            &mut dirty_since,
+            &mut ws_dirty_since,
+            &mut attempts,
+            now,
+        );
+
+        assert!(take_quote_rejection_retry(&mut attempts, 7));
     }
 }
 
@@ -1813,6 +1852,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut reevaluation_latency_samples_us = Vec::new();
     let mut reevaluation_duration_samples_us = Vec::new();
     let mut ws_dirty_since = HashMap::<usize, Instant>::new();
+    let mut quote_rejection_retry_attempts = HashMap::<usize, u8>::new();
     let mut ws_reevaluation_latency_samples_us = Vec::new();
     let mut ws_reevaluation_duration_samples_us = Vec::new();
     let mut feed_healthy = ws_feed_set_is_healthy(
@@ -2216,6 +2256,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             &mut dirty_routes,
                             &mut dirty_since,
                             &mut ws_dirty_since,
+                            &mut quote_rejection_retry_attempts,
                             Instant::now(),
                         );
                         ws_routes_marked_dirty += marked;
@@ -2277,6 +2318,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                                 &mut dirty_routes,
                                 &mut dirty_since,
                                 &mut ws_dirty_since,
+                                &mut quote_rejection_retry_attempts,
                                 Instant::now(),
                             );
                             ws_routes_marked_dirty += marked;
