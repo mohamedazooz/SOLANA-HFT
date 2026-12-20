@@ -1134,6 +1134,255 @@ fn bin_rate_and_input(
     Some(((num, den), input))
 }
 
+impl MeteoraDlmmAdapter {
+    /// Cumulative gross inputs of the first four non-empty bins, including
+    /// limit-order liquidity when the pool mode prices it.
+    ///
+    /// The analytical curve returns nothing as soon as it sees a limit order,
+    /// which dropped every earlier bin. This walk uses the same reference
+    /// update, per-bin volatility update, and fee inclusion as
+    /// `commons::quote_exact_in`. It stops at a missing array instead of
+    /// jumping the gap. Amount-dependent Token-2022 fees still produce no
+    /// boundary, because those fees are not a fixed bin edge.
+    fn limit_order_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        let Ok(state) = self.load_quote_state(pool, view, swap_for_y) else {
+            return 0;
+        };
+        let epoch = view.clock.epoch;
+        let (input_mint, output_mint, input_key, output_key) = if swap_for_y.0 {
+            (
+                &state.mint_x,
+                &state.mint_y,
+                &state.lb_pair.token_x_mint,
+                &state.lb_pair.token_y_mint,
+            )
+        } else {
+            (
+                &state.mint_y,
+                &state.mint_x,
+                &state.lb_pair.token_y_mint,
+                &state.lb_pair.token_x_mint,
+            )
+        };
+        if token_2022_fee_schedule_reason(input_mint, input_key, epoch, "input")
+            .ok()
+            .and_then(|reason| reason)
+            .is_some()
+            || token_2022_fee_schedule_reason(output_mint, output_key, epoch, "output")
+                .ok()
+                .and_then(|reason| reason)
+                .is_some()
+        {
+            return 0;
+        }
+
+        let mut fee_pair = state.lb_pair;
+        if fee_pair
+            .update_references(view.clock.unix_timestamp)
+            .is_err()
+        {
+            return 0;
+        }
+        let support_limit_order = fee_pair.is_support_limit_order();
+        let fee_on_input = fee_pair.fee_on_input(swap_for_y.0);
+        let active_id = state.lb_pair.active_id;
+        let bin_step = state.lb_pair.bin_step;
+        let Ok(active_array_index) = BinArray::bin_id_to_bin_array_index(active_id) else {
+            return 0;
+        };
+        let active_array_index = i64::from(active_array_index);
+        if state.bin_arrays.is_empty() {
+            return 0;
+        }
+        let mut ordered: Vec<&BinArray> = state
+            .bin_arrays
+            .values()
+            .filter(|array| {
+                if swap_for_y.0 {
+                    array.index <= active_array_index
+                } else {
+                    array.index >= active_array_index
+                }
+            })
+            .collect();
+        if swap_for_y.0 {
+            ordered.sort_unstable_by_key(|array| std::cmp::Reverse(array.index));
+        } else {
+            ordered.sort_unstable_by_key(|array| array.index);
+        }
+        if ordered
+            .first()
+            .is_none_or(|array| array.index != active_array_index)
+        {
+            return 0;
+        }
+
+        let Ok(bins_per_array) = i32::try_from(MAX_BIN_PER_ARRAY) else {
+            return 0;
+        };
+        let mut cumulative = 0u128;
+        let mut count = 0usize;
+        let array_direction = if swap_for_y.0 { -1i64 } else { 1i64 };
+        let mut expected_array_index = active_array_index;
+        let ordered_len = ordered.len();
+        for (array_position, array) in ordered.into_iter().enumerate() {
+            if array.index != expected_array_index {
+                break;
+            }
+            let Some(next_expected) = expected_array_index.checked_add(array_direction) else {
+                break;
+            };
+            expected_array_index = next_expected;
+            let Ok(array_index) = i32::try_from(array.index) else {
+                break;
+            };
+            let Some(lower_bin) = array_index.checked_mul(bins_per_array) else {
+                break;
+            };
+            let Some(upper_bin) = lower_bin.checked_add(bins_per_array - 1) else {
+                break;
+            };
+            let (mut bin_id, end_bin, step) = if swap_for_y.0 {
+                (
+                    if array.index == active_array_index {
+                        active_id.min(upper_bin)
+                    } else {
+                        upper_bin
+                    },
+                    lower_bin,
+                    -1i32,
+                )
+            } else {
+                (
+                    if array.index == active_array_index {
+                        active_id.max(lower_bin)
+                    } else {
+                        lower_bin
+                    },
+                    upper_bin,
+                    1i32,
+                )
+            };
+            loop {
+                let Ok(bin) = array.get_bin(bin_id) else {
+                    break;
+                };
+                let price = if bin.price == 0 {
+                    get_price_from_id(bin_id, bin_step).unwrap_or(0)
+                } else {
+                    bin.price
+                };
+                let mm_out = bin.get_max_amount_out(swap_for_y.0);
+                let (open_order, processed_order) = if support_limit_order {
+                    bin.get_limit_order_amounts_by_direction(swap_for_y.0)
+                } else {
+                    (0, 0)
+                };
+                if (mm_out > 0 || open_order > 0 || processed_order > 0) && price > 0 {
+                    if fee_pair.update_volatility_accumulator().is_err() {
+                        return count;
+                    }
+                    let Some(net_input) = limit_order_net_input(
+                        bin,
+                        price,
+                        swap_for_y.0,
+                        mm_out,
+                        processed_order,
+                        open_order,
+                    ) else {
+                        return count;
+                    };
+                    let gross_input = if fee_on_input {
+                        let Ok(net_u64) = u64::try_from(net_input) else {
+                            return count;
+                        };
+                        let Ok(fee) = fee_pair.compute_fee(net_u64) else {
+                            return count;
+                        };
+                        net_input.saturating_add(u128::from(fee))
+                    } else {
+                        net_input
+                    };
+                    if gross_input > 0 {
+                        let Some(next) = cumulative.checked_add(gross_input) else {
+                            return count;
+                        };
+                        if count == 0 || next > out[count - 1] {
+                            cumulative = next;
+                            out[count] = cumulative;
+                            count += 1;
+                            if count == 4 {
+                                return count;
+                            }
+                        }
+                    }
+                }
+                if bin_id == end_bin {
+                    break;
+                }
+                if fee_pair.advance_active_bin(swap_for_y.0).is_err() {
+                    return count;
+                }
+                let Some(next_bin) = bin_id.checked_add(step) else {
+                    return count;
+                };
+                bin_id = next_bin;
+            }
+            if array_position + 1 < ordered_len
+                && fee_pair.advance_active_bin(swap_for_y.0).is_err()
+            {
+                return count;
+            }
+        }
+        count
+    }
+}
+
+/// Net input that exhausts one bin: market-maker inventory, then the
+/// processed limit order, then the open limit order. Each piece uses the
+/// SDK ceiling. Summing the three ceilings matches `get_amount_in` in the
+/// pinned quote, rather than ceiling the combined output once.
+fn limit_order_net_input(
+    bin: &commons::dlmm::types::Bin,
+    price: u128,
+    swap_for_y: bool,
+    mm_out: u64,
+    processed_order: u64,
+    open_order: u64,
+) -> Option<u128> {
+    let mut net = 0u128;
+    if mm_out > 0 {
+        net = net.checked_add(u128::from(bin.get_max_amount_in(price, swap_for_y).ok()?))?;
+    }
+    for amount in [processed_order, open_order] {
+        if amount == 0 {
+            continue;
+        }
+        net = net.checked_add(u128::from(amount_in_for_out(amount, price, swap_for_y)?))?;
+    }
+    Some(net)
+}
+
+fn amount_in_for_out(amount_out: u64, price: u128, swap_for_y: bool) -> Option<u64> {
+    if amount_out == 0 || price == 0 {
+        return Some(0);
+    }
+    let scale = 1u128 << 64;
+    let raw = if swap_for_y {
+        arb_math::mul_div_ceil(u128::from(amount_out), scale, price).ok()?
+    } else {
+        arb_math::mul_div_ceil(u128::from(amount_out), price, scale).ok()?
+    };
+    u64::try_from(raw).ok()
+}
+
 impl DexAdapter for MeteoraDlmmAdapter {
     fn analytic_curve_profile_rejection_reason(
         &self,
@@ -1522,6 +1771,43 @@ impl DexAdapter for MeteoraDlmmAdapter {
         self.bin_ladder_boundaries(pool, view, swap_for_y)
     }
 
+    /// Active bin, then the next bins, using the per-bin volatility update
+    /// from the analytical walk. That walk applies `update_references` once
+    /// and `update_volatility_accumulator` before each non-empty bin, which
+    /// is the fee state `commons::quote_exact_in` uses (dlmm-sdk `1532e540`).
+    /// A single active-bin fee stretched across later bins is not used here.
+    ///
+    /// When the analytical curve refuses a limit order, the capacities still
+    /// come from that same fee schedule and include the order liquidity.
+    /// Returning zero there made a pool with live bins look empty.
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) else {
+            return self.limit_order_boundary_capacities(pool, view, swap_for_y, out);
+        };
+        let mut count = 0usize;
+        for segment in &profile.segments {
+            if count == 4 {
+                break;
+            }
+            let Some(end) = segment.input_start.checked_add(segment.input_capacity) else {
+                break;
+            };
+            if end == 0 || (count > 0 && end <= out[count - 1]) {
+                continue;
+            }
+            out[count] = end;
+            count += 1;
+        }
+        count
+    }
+
     fn discover_account_keys(
         &self,
         pool: &Pubkey,
@@ -1561,19 +1847,45 @@ impl DexAdapter for MeteoraDlmmAdapter {
         ];
         let mut optional = Vec::new();
         match self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y) {
-            Ok(bin_array_keys) => {
+            Ok(initial_bin_array_keys) => {
                 if bitmap_ext.is_some() {
                     required.push(bitmap_ext_key);
                 } else {
                     optional.push(bitmap_ext_key);
                 }
-                // Cross-check each derived bin-array key against the
-                // bootstrap view: required iff present, else optional.
-                for key in &bin_array_keys {
-                    if bootstrap.get(key).is_some() {
-                        required.push(*key);
-                    } else {
-                        optional.push(*key);
+
+                // The initial take range is consumed by every exact quote, so
+                // its BinArrays are required even when they have not reached
+                // AccountStore yet. Missing-from-bootstrap is not the same as
+                // absent-on-chain; the bot must HTTP-hydrate these keys first.
+                required.extend(initial_bin_array_keys.iter().copied());
+
+                // Exact quotes may expand take_count when the input walks past
+                // the initially loaded arrays. Discover the configured maximum
+                // envelope as optional dependencies so the bot can prefetch
+                // any already-initialized arrays before the optimizer probes
+                // larger principals. They remain optional because DLMM may
+                // legitimately have no account allocated at a farther PDA.
+                // Keep the checked conversion explicit; Clippy's suggestion
+                // would introduce an unwrap API, which this codebase avoids.
+                #[allow(clippy::manual_unwrap_or)]
+                let max_take = match u8::try_from(self.max_bin_arrays) {
+                    Ok(value) => value,
+                    Err(_) => u8::MAX,
+                };
+                if max_take > self.bin_array_take_count {
+                    if let Ok(expanded_bin_array_keys) = self.required_bin_array_keys_with_take(
+                        pool,
+                        &lb_pair,
+                        bitmap_ext.as_ref(),
+                        swap_for_y,
+                        max_take,
+                    ) {
+                        for key in expanded_bin_array_keys {
+                            if !initial_bin_array_keys.contains(&key) {
+                                optional.push(key);
+                            }
+                        }
                     }
                 }
             }
@@ -1700,27 +2012,10 @@ impl DexAdapter for MeteoraDlmmAdapter {
         };
         let _ = bitmap_ext;
 
-        let execution_price_x64 = arb_math::mul_div_floor(
-            u128::from(quote.amount_out),
-            1u128 << 64,
-            u128::from(amount_in),
-        )
-        .ok();
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 => {
-                let diff = exec.abs_diff(spot);
-                let num = diff
-                    .checked_mul(10_000)
-                    .and_then(|v| v.checked_add(spot / 2));
-                match num {
-                    Some(n) => i32::try_from(n / spot).ok(),
-                    None => arb_math::mul_div_floor(diff, 10_000, spot)
-                        .ok()
-                        .and_then(|v| i32::try_from(v).ok()),
-                }
-            }
-            _ => None,
-        };
+        let execution_price_x64 = arb_math::execution_price_x64(quote.amount_out, amount_in);
+        let price_impact_bps = execution_price_x64
+            .zip(spot_price_x64)
+            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
 
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
             (lb_pair.token_x_mint, lb_pair.token_y_mint, &mint_x, &mint_y)
@@ -1765,6 +2060,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,

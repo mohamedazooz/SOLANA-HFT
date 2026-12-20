@@ -23,7 +23,7 @@ use std::{
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
@@ -44,6 +44,25 @@ fn configured_account_subscribe_pacing_ms(configured: Option<&str>) -> u64 {
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(25)
         .min(5_000)
+}
+
+static WS_SUBSCRIBE_CONCURRENCY: OnceLock<usize> = OnceLock::new();
+static WS_SUBSCRIBE_PACING_MS: OnceLock<u64> = OnceLock::new();
+
+fn account_subscribe_concurrency() -> usize {
+    *WS_SUBSCRIBE_CONCURRENCY.get_or_init(|| {
+        configured_account_subscribe_concurrency(
+            std::env::var("WS_SUBSCRIBE_CONCURRENCY").ok().as_deref(),
+        )
+    })
+}
+
+fn account_subscribe_pacing_ms() -> u64 {
+    *WS_SUBSCRIBE_PACING_MS.get_or_init(|| {
+        configured_account_subscribe_pacing_ms(
+            std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
+        )
+    })
 }
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -862,12 +881,8 @@ async fn start_account_subscriptions(
     let mut seen = BTreeSet::new();
     let pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
     let mut terminal_failures = Vec::new();
-    let concurrency = configured_account_subscribe_concurrency(
-        std::env::var("WS_SUBSCRIBE_CONCURRENCY").ok().as_deref(),
-    );
-    let pacing_ms = configured_account_subscribe_pacing_ms(
-        std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
-    );
+    let concurrency = account_subscribe_concurrency();
+    let pacing_ms = account_subscribe_pacing_ms();
 
     for window in pending_keys.chunks(concurrency) {
         let requests = window
@@ -1285,6 +1300,8 @@ mod batch_tests {
         assert_eq!(configured_account_subscribe_pacing_ms(Some("250")), 250);
         assert_eq!(configured_account_subscribe_pacing_ms(Some("9000")), 5_000);
         assert_eq!(configured_account_subscribe_pacing_ms(Some("invalid")), 25);
+        assert!((1..=MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY).contains(&account_subscribe_concurrency()));
+        assert!(account_subscribe_pacing_ms() <= 5_000);
     }
 
     #[test]

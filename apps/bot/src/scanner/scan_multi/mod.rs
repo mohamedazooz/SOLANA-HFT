@@ -183,10 +183,16 @@ struct Pool {
     rank: u128,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct LoanReserve {
     key: Pubkey,
     mint: Pubkey,
+    /// Effective SF60 fee rate (on-chain rate raised only by the local floor).
+    flash_fee_sf: u64,
+    /// Current freely available liquidity from the same Reserve snapshot.
+    available_liquidity: u64,
+    /// Reserve oracle price passed both protocol and local freshness bounds.
+    price_fresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -252,13 +258,13 @@ pub use run::run;
 #[allow(unused_imports)]
 pub use smoke::run_devnet_kamino_probe;
 
-#[cfg(test)]
-use candidates::route_kind;
 use candidates::{
-    build_candidates, build_candidates_bounded, build_global_candidates, count_multi_pool_pairs,
-    prioritize_candidates, route_bottleneck_liquidity_rank, route_kind_for_dexes,
+    build_candidates, build_global_candidates, count_multi_pool_pairs,
+    prioritize_candidates_with_reserves, route_bottleneck_liquidity_rank, route_kind_for_dexes,
     two_leg_candidate_identity,
 };
+#[cfg(test)]
+use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};
 #[cfg(test)]
 use discovery::take_dirty_budget;
 use discovery::{
@@ -271,7 +277,9 @@ use env::{
     websocket_to_http,
 };
 use evaluation::{evaluate_candidate, log_route_event};
-use kamino::{select_active_kamino_reserves, select_wsol_price_reserve};
+use kamino::{
+    select_active_kamino_reserves, select_wsol_price_reserve, unique_loanable_mint_count,
+};
 use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{
     associated_token_address, ensure_multi_hop_simulation_prerequisites,

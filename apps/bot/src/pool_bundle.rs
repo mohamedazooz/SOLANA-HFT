@@ -37,6 +37,10 @@ impl PoolBundleCache {
         self.entries
             .insert(key, DiscoveryCacheEntry { keys, fingerprint });
     }
+
+    pub fn invalidate(&mut self, key: &PoolBundleCacheKey) -> bool {
+        self.entries.remove(key).is_some()
+    }
 }
 
 pub(crate) fn mix_fingerprint(mut h: u64, value: u64) -> u64 {

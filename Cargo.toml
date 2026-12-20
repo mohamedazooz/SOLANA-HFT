@@ -13,6 +13,8 @@ members = [
     "crates/arb-meteora-dlmm",
     "crates/arb-damm-v2",
     "crates/arb-raydium",
+    "crates/arb-orca-whirlpool",
+    "crates/arb-pump",
     "crates/arb-kamino-klend",
     "crates/arb-strategy",
     "crates/arb-tx",
@@ -49,6 +51,8 @@ solana-sdk = "2.1"
 solana-client = "2.1"
 solana-account-decoder-client-types = "2.3"
 solana-instruction = "2.1"
+solana-program-pack = "2.2.1"
+solana-program-option = "2.2.1"
 solana-system-interface = { version = "1", features = ["bincode"] }
 # Solana 4.x line (SIMD-0385 Transaction v1). The runtime requires >= 4.2.2
 # semantics; the 4.x crates coexist with the 2.x line that the pinned upstream
@@ -58,8 +62,12 @@ solana-message-4 = { package = "solana-message", version = "4.6.0", features = [
 solana-transaction-4 = { package = "solana-transaction", version = "4.3.0", features = ["wincode"] }
 solana-keypair-4 = { package = "solana-keypair", version = "3.1.2" }
 solana-instruction-3 = { package = "solana-instruction", version = "3.5.1" }
-spl-token = "7"
-spl-token-2022 = "6"
+# SDK-only dependencies: the bot does not deploy these programs, so disable
+# their entrypoints to avoid duplicate program symbols when both crates link.
+spl-token = { version = "7", features = ["no-entrypoint"] }
+# Keep Token-2022 TLV decoding aligned with solana-account-decoder's
+# 8.0.1 parser so current Pausable / ScaledUiAmount extensions are recognized.
+spl-token-2022 = { version = "8.0.1", features = ["no-entrypoint"] }
 base64 = "0.23.1"
 ureq = { version = "3.5.2", features = ["json"] }
 tokio = "1.47"

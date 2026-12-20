@@ -16,6 +16,6 @@ Optimize:
 `A* = argmax_A net_X(A)`
 subject to reserve liquidity, pool depth, available bin arrays, max impact, token compatibility, transaction account/CU/size limits and repayment.
 
-Do not assume smoothness or unimodality: bin boundaries and dynamic fees create discontinuities. Use bounded candidate search with bin-boundary candidates and compare against exhaustive reference search on small test domains.
+Do not assume smoothness or unimodality: bin boundaries and dynamic fees create discontinuities. When an adapter reports real swap-direction capacities, size at those inverted breakpoints and refine with at most eight integer quotes inside one certified neighbor interval. Exact `quote_exact_in` remains the admission number. A constant-product reserve is not an interior breakpoint and is not a loan cap. Compare candidate search against exhaustive reference search on small test domains.
 
 All values are raw integer units with checked/wide intermediates and protocol-exact rounding. No floating point in execution decisions.

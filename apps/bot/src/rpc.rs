@@ -6,6 +6,7 @@ use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError};
 use arb_executor::landing::{LandingStatus, LandingStatusSource, SubmissionRef};
 use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::tip_floor::TipFloorSource;
+use arb_executor::{JitoRateLimiter, MAX_JITO_STATUS_BUNDLE_IDS};
 use arb_provider::{AccountFetcher, PooledRpcTransport, ProviderRegistry, RpcTransportPolicy};
 use arb_tx::{keypair_v1_from_bytes, KeypairV1};
 use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, WriteVersion};
@@ -276,6 +277,20 @@ impl PriorityFeeSource for RpcPriorityFeeSource {
 pub(crate) struct RpcLandingStatusSource {
     pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) bundle_engine_url: Option<String>,
+    pub(crate) rate_limiter: JitoRateLimiter,
+}
+
+impl RpcLandingStatusSource {
+    pub(crate) fn new(
+        transport: Arc<PooledRpcTransport>,
+        bundle_engine_url: Option<String>,
+    ) -> Self {
+        Self {
+            transport,
+            bundle_engine_url,
+            rate_limiter: JitoRateLimiter::block_engine_default(),
+        }
+    }
 }
 
 impl LandingStatusSource for RpcLandingStatusSource {
@@ -295,25 +310,43 @@ impl RpcLandingStatusSource {
         let url = self.bundle_engine_url.as_deref().ok_or_else(|| {
             ArbError::Executor("Jito bundle status endpoint is not configured".into())
         })?;
-        // Check inflight bundle status first for recent (<5m) dispatches (Plan §2.1 / §10.1),
-        // then finalized bundle status.
-        if let Ok(inflight) =
-            self.transport
-                .call_url(url, "getInflightBundleStatuses", json!([[bundle_id]]))
+        self.rate_limiter.acquire(url)?;
+        // Query `getInflightBundleStatuses` first (covers recent <5m bundles in
+        // a single request); only fall back to `getBundleStatuses` when the
+        // bundle has aged out ("Invalid") or inflight lookup fails.
+        match self
+            .transport
+            .call_url(url, "getInflightBundleStatuses", json!([[bundle_id]]))
         {
-            if let Some(entry) = inflight
-                .get("value")
-                .and_then(Value::as_array)
-                .and_then(|items| items.first())
-            {
-                if entry.get("status").and_then(Value::as_str) == Some("Failed") {
-                    return Ok(LandingStatus::Failed);
+            Ok(inflight) => {
+                if let Some(entry) = inflight
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+                {
+                    match entry.get("status").and_then(Value::as_str) {
+                        Some("Failed") => return Ok(LandingStatus::Failed),
+                        Some("Pending") | Some("Landed") => return Ok(LandingStatus::Pending),
+                        _ => {}
+                    }
+                }
+            }
+            Err(err) => {
+                if err.to_string().contains("429") {
+                    self.rate_limiter.record_rate_limited(url);
+                    return Err(err);
                 }
             }
         }
+        self.rate_limiter.acquire(url)?;
         let result = self
             .transport
-            .call_url(url, "getBundleStatuses", json!([[bundle_id]]))?;
+            .call_url(url, "getBundleStatuses", json!([[bundle_id]]))
+            .inspect_err(|err| {
+                if err.to_string().contains("429") {
+                    self.rate_limiter.record_rate_limited(url);
+                }
+            })?;
         let Some(entry) = result
             .get("value")
             .and_then(Value::as_array)
@@ -334,7 +367,6 @@ impl RpcLandingStatusSource {
         &self,
         bundle_ids: &[&str],
     ) -> ArbResult<Vec<Option<Vec<String>>>> {
-        const MAX_BUNDLE_STATUS_BATCH: usize = 5;
         if bundle_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -342,10 +374,16 @@ impl RpcLandingStatusSource {
             ArbError::Executor("Jito bundle status endpoint is not configured".into())
         })?;
         let mut all_signatures = Vec::with_capacity(bundle_ids.len());
-        for chunk in bundle_ids.chunks(MAX_BUNDLE_STATUS_BATCH) {
+        for chunk in bundle_ids.chunks(MAX_JITO_STATUS_BUNDLE_IDS) {
+            self.rate_limiter.acquire(url)?;
             let result = self
                 .transport
-                .call_url(url, "getBundleStatuses", json!([chunk]))?;
+                .call_url(url, "getBundleStatuses", json!([chunk]))
+                .inspect_err(|err| {
+                    if err.to_string().contains("429") {
+                        self.rate_limiter.record_rate_limited(url);
+                    }
+                })?;
             let entries = result.get("value").and_then(Value::as_array);
             for idx in 0..chunk.len() {
                 let Some(entry) = entries.and_then(|items| items.get(idx)) else {

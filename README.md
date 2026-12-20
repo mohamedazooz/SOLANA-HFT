@@ -1,133 +1,60 @@
-# SOLANA-HFT
+﻿# SOLANA-HFT
 
-**A Rust-based Solana atomic-arbitrage research and execution system.**
+Rust-based Solana atomic arbitrage research and execution workspace. The engine discovers candidate cycles, models pool-specific liquidity and fees, sizes flash-loan routes, composes atomic transactions, and evaluates execution risk.
 
-SOLANA-HFT evaluates cross-DEX swap routes, sizes flash-loan candidates, models protocol and network costs, and composes atomic Solana transactions. It is an engineering project with strict safety gates; it is **not** certified production trading software and does not guarantee profitable execution.
+> **Safety status:** this repository is not a profitability guarantee or a certification of production readiness. Mainnet selection does not authorize signing or submission. Defaults remain fail-closed; use read-only or Shadow mode for research and validation.
 
-> **Default safety posture:** Shadow mode, live submission disabled, and signer disabled. Selecting Mainnet Beta only selects the RPC cluster; it does not authorize signing or submission.
+## Workspace overview
 
-## Capabilities
+- **Bot/runtime** (`apps/bot`): scanner lifecycle, RPC/WebSocket ingestion, route evaluation, operational controls and reporting.
+- **Protocol adapters** (`crates/arb-*`): Meteora DLMM and DAMM v2, Raydium CPMM/CLMM, Kamino KLend flash-loan interfaces, and additional Orca Whirlpool/Pump adapter work.
+- **Math and strategy** (`arb-math`, `arb-strategy`, `arb-executor`): integer arithmetic, analytical curve profiles, boundary-aware sizing, route validation, profit/cost accounting and opportunity funnel.
+- **Transactions** (`arb-tx`): account preparation, instruction composition and transaction-size/compute constraints.
+- **Ingestion** (`arb-ingestion`): shared account state and WebSocket subscription lifecycle. Protocol crates do not own network transports.
 
-- **Pool and reserve adapters:** Meteora DLMM and DAMM v2, Raydium CPMM and CLMM, and Kamino kLend flash-loan reserves.
-- **Off-chain scanner:** WebSocket account notifications trigger bounded route refresh work. HTTP RPC is used for on-demand account hydration and coherent same-slot quote snapshots; notifications are triggers, not quote data.
-- **Quote and sizing engine:** Integer-unit quote math, depth-aware candidate sizing, explicit bin/tick boundaries, and multi-hop route evaluation.
-- **Cost and risk accounting:** DEX fees, supported Token-2022 transfer effects, Kamino origination fees, base/priority network fees, and Jito tips are modeled before admission.
-- **Transaction composition:** Atomic flash-borrow, swap, and repayment instruction construction, with Transaction V1 and account/compute/size constraints.
-- **Operations and diagnostics:** Funnel/rejection telemetry, WebSocket subscription acknowledgement tracking, simulation tooling, and realized-settlement accounting.
+The intended atomic flow is: borrow loan asset -> execute route legs -> repay the flash loan -> retain positive residual, all in one transaction. Exact protocol account metas, fees, token extensions, compute and transaction limits must be validated against current on-chain state.
 
-Protocol support is adapter- and instruction-specific. Pool discovery or a positive optimizer quote does not prove a route is executable.
+## Start here
 
-## Architecture
+1. [`AGENTS.md`](AGENTS.md) — repository-wide engineering rules.
+2. [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md) — documentation index.
+3. [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — system boundaries and crate ownership.
+4. [`docs/14-multi-dex-scanner.md`](docs/14-multi-dex-scanner.md) — scanner and multi-DEX route flow.
+5. [`docs/04-arbitrage-math-and-sizing.md`](docs/04-arbitrage-math-and-sizing.md) and [`docs/16-boundary-aware-sizing.md`](docs/16-boundary-aware-sizing.md) — sizing model and boundaries.
+6. [`docs/FLASH_LOAN_EXECUTION.md`](docs/FLASH_LOAN_EXECUTION.md) — flash-loan execution order and fee model.
+7. [`docs/audit/README.md`](docs/audit/README.md) — current audit material and known gaps.
+8. [`docs/runbooks/institutional-ops.md`](docs/runbooks/institutional-ops.md) — operational runbook.
 
-| Area | Responsibility |
-|---|---|
-| `apps/bot` | Runtime orchestration, scanner, configuration bootstrap, operations and alerts |
-| `crates/arb-ingestion` | WebSocket feed lifecycle, subscriptions and account notifications |
-| `crates/arb-provider` | RPC transports, endpoint selection and provider failover |
-| `crates/arb-protocol-interface` | Common protocol contracts and quote interfaces |
-| `crates/arb-meteora-dlmm`, `arb-damm-v2`, `arb-raydium` | Venue-specific state decoding and quote behavior |
-| `crates/arb-kamino-klend` | Flash-loan reserve validation, terms and fee modeling |
-| `crates/arb-strategy`, `arb-math` | Route search, analytical curves, sizing, risk and integer math |
-| `crates/arb-tx`, `arb-executor` | Atomic instruction composition, transaction constraints and execution policy |
-| `docs/` | Architecture, protocol research, decisions, audits and runbooks |
+Protocol references are maintained under [`docs/knowledge/protocols`](docs/knowledge/protocols). Treat deployed program IDs, IDLs, SDK revisions and fee layouts as versioned inputs; re-verify them before relying on an adapter for execution.
 
-Protocol crates are kept independent of network I/O. Scanner scheduling, RPC hydration, quote evaluation, transaction construction, and signing/submission are separate boundaries.
+## Build and validate
 
-## Candidate evaluation flow
+Use a pinned Rust toolchain and the committed lockfile. From the repository root:
 
-1. Discover pools and active lending reserves for the selected cluster.
-2. Validate account ownership, layouts, mints, token programs, vault relationships and protocol state.
-3. Hydrate quote dependencies and require coherent snapshots. Multi-batch snapshots are rejected when context slots disagree.
-4. Quote each hop using the pool model and current fee/token semantics.
-5. Search borrow sizes around liquidity and price-curve boundaries; do not assume a smooth or unimodal profit curve.
-6. Subtract the flash-loan fee and all modeled external costs in the borrowed asset's units. Unknown or unvalued costs fail closed.
-7. Apply price-impact, liquidity, freshness, account, compute-unit, transaction-size and repayment constraints.
-8. Simulate the complete composed transaction before any separately authorized execution stage.
-
-A positive analytical quote is only a candidate. It is not proof of successful simulation, transaction landing, or realized net profit.
-
-## Safety and live-execution policy
-
-The default configuration is fail-closed:
-
-- `AppMode::Shadow`
-- `enable_live_submit = false`
-- `SignerBackend::Disabled`
-
-Live mainnet submission requires every explicit authorization gate: production/canary mode, `ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and `I_UNDERSTAND_LIVE_TRADING=1`. Configuration validation rejects incomplete combinations. Legacy live aliases do not grant execution authority.
-
-Never commit RPC credentials, wallet keypairs, private environment files, or generated secret material. Use `.env.example` as a template and keep your local `.env` outside version control. Do not enable live submission to validate scanner or quote changes.
-
-## Prerequisites
-
-- Rust toolchain pinned by `rust-toolchain.toml`
-- Cargo and Git
-- A Solana RPC/WebSocket provider for runtime or Devnet checks
-
-Some integration and Devnet checks require provider access and may be rate-limited. Run unit tests and offline checks first.
-
-## Local development
-
-```bash
-git clone https://github.com/mohamedazooz/SOLANA-HFT.git
-cd SOLANA-HFT
-cp .env.example .env
-```
-
-Edit the local `.env` with your own development endpoints. Do not commit it.
-
-Run baseline checks:
-
-```bash
+```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo build --workspace --locked
+cargo build --workspace --release --locked
 ```
 
-Build the bot:
+For a focused package check, add `-p <package>` to the Cargo command. A successful local build does not replace CI, Devnet simulation, protocol-state freshness checks or independent review.
 
-```bash
-cargo build --release -p bot
-```
+## Runtime configuration and safety
 
-Run a one-cycle Shadow/read-only workflow with a local configuration file:
+Start from [`.env.example`](.env.example); never commit RPC credentials, private keys, signer files or production `.env` values. Keep `APP_MODE=shadow` or `read-only`, `ENABLE_LIVE_SUBMIT=false`, and the signer disabled during development. Mainnet submission requires every explicit authorization gate documented in [`docs/10-bot-operations.md`](docs/10-bot-operations.md) and [`docs/FLASH_LOAN_EXECUTION.md`](docs/FLASH_LOAN_EXECUTION.md).
 
-```bash
-RUST_LOG=info ./target/release/bot --config config.json --once
-```
+Profitability must be computed in the loan mint's raw integer units and include both DEX legs, flash-loan fee, network/priority fees, Jito tip, token transfer fees and other supported protocol charges. Unknown or unsupported fee/state semantics must cause a safe rejection or a clearly identified fallback—not a zero-cost assumption.
 
-On Windows, use `target\release\bot.exe` and PowerShell environment syntax. Verify the selected configuration and cluster before starting the runtime.
+## Engineering rules
 
-## CI and validation
+- No floating-point arithmetic in financial paths.
+- No `unwrap()`/`expect()` in production paths; propagate or classify errors.
+- Keep RPC/WebSocket I/O outside protocol math/adapters.
+- Require slot/provenance and freshness for quote inputs.
+- Treat analytical sizing as a candidate generator; exact quote and final transaction simulation remain admission checks.
+- Do not infer live readiness or profitability from a positive analytical estimate or a Devnet-only result.
 
-Pull requests should pass the applicable GitHub Actions checks, including Rust formatting/build/test/Clippy, security and dependency policy, architecture boundaries, arbitrage-economics invariants, transaction compatibility, and DLMM quote tests. Devnet scanner smoke tests are separate evidence gates and must be evaluated on the exact tested commit.
+## Contributing
 
-The [scanner reliability checklist](docs/SCANNER_RELIABILITY_TODO.md) distinguishes implemented code from behavior proven by a fresh Devnet artifact. Route discovery, subscription acknowledgements, account notifications, exact quotes, simulations and landed transactions are separate stages and must not be conflated.
-
-## Documentation
-
-Start with [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md), the documentation index.
-
-Recommended reading order:
-
-1. [`AGENTS.md`](AGENTS.md) — repository engineering constraints.
-2. [`docs/00-project-overview-ar.md`](docs/00-project-overview-ar.md) and [`docs/01-architecture.md`](docs/01-architecture.md) — overview and architecture.
-3. [`docs/02-workspace-and-crate-ownership.md`](docs/02-workspace-and-crate-ownership.md) — crate ownership and boundaries.
-4. [`docs/14-multi-dex-scanner.md`](docs/14-multi-dex-scanner.md) and [`docs/SCANNER_RELIABILITY_TODO.md`](docs/SCANNER_RELIABILITY_TODO.md) — scanner operation and outstanding reliability gates.
-5. [`docs/04-arbitrage-math-and-sizing.md`](docs/04-arbitrage-math-and-sizing.md), [`docs/16-boundary-aware-sizing.md`](docs/16-boundary-aware-sizing.md), and [`docs/17-amm-models-and-fee-accounting.md`](docs/17-amm-models-and-fee-accounting.md) — quote math, sizing and fee accounting.
-6. [`docs/FLASH_LOAN_EXECUTION.md`](docs/FLASH_LOAN_EXECUTION.md) — Kamino terms and atomic repayment invariants.
-7. [`docs/10-bot-operations.md`](docs/10-bot-operations.md), [`docs/runbooks/institutional-ops.md`](docs/runbooks/institutional-ops.md), and [`docs/runbooks/canary-mainnet.md`](docs/runbooks/canary-mainnet.md) — operating modes and release gates.
-
-## Important limitations
-
-- Pool discovery does not prove that every route dependency is hydrated or subscribed.
-- A WebSocket subscription acknowledgement does not prove an account notification was received.
-- A quote snapshot does not guarantee state validity when a transaction lands.
-- Simulation does not guarantee inclusion, confirmation, or positive realized PnL.
-- Token-2022 extensions, dynamic protocol fees and unsupported account layouts must fail closed unless modeled exactly.
-- Historical Devnet/Mainnet measurements are not current performance guarantees.
-
-## License and protocol references
-
-Check the repository license and dependency-policy files before redistributing or modifying integrations. Verify deployed program IDs, IDLs, SDK revisions and instruction account requirements against authoritative protocol sources whenever an adapter changes.
+Make changes on a focused branch, add regression tests for the affected protocol/math path, run formatting, Clippy and workspace tests, then open a pull request against `main`. Report measured results with the exact cluster, slot/state source, route, loan mint/amount, modeled costs and simulation/submission mode.

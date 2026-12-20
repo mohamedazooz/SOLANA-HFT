@@ -1,4 +1,4 @@
-> **Superseded for production principal selection (2026-12-15):** the candidate-grid/BAMOS workflow below is retained as historical design and compatibility API context only. Production two-pool, scanner, and multi-hop execution now use the analytical solver and one selected-size exact quote. Do not re-enable grid, binary-search, or local-refinement sizing in production. See docs/12-analytical-dynamic-loan-sizing.md.
+> **Production principal selection:** when `DexAdapter::swap_boundary_capacities` reports real breakpoints, `optimize_loan_amount_with_tip` and `optimize_multi_hop_loan_amount_scored` invert them with `quote_exact_in`, reject a fee-adjusted marginal rate at or below par before any profit quote, evaluate those points, and run at most eight integer golden-section quotes inside one certified neighbor interval. The winner is quoted again. `Unknown` is not a profitable marginal pass. Routes with no real interior breakpoint keep the existing bounded exact-quote search. This is not a latency guarantee, and the hop limit stays `MAX_ROUTE_HOPS` (6). Orca Whirlpools and Pump.fun are not registered: their program math is not pinned to a differential test in this tree. See docs/12-analytical-dynamic-loan-sizing.md for the continuous-curve solver that still runs when no interior breakpoint exists.
 
 # Boundary-Aware Sizing (BAMOS)
 
@@ -42,9 +42,15 @@ boundary ladder; it does not reject the pool or disable exact quoting.
 ### Meteora DLMM
 
 The adapter walks the already hydrated `BinArray` set from the active bin in
-the swap direction. For each non-empty bin it derives the fee-free input needed
-to consume that bin's output-side liquidity, using checked integer arithmetic
-and ceiling division, then emits the cumulative input threshold.
+the swap direction. `swap_boundary_capacities` returns the cumulative gross
+input of the active bin and the next bins, using the same per-bin volatility
+update as `commons::quote_exact_in` (dlmm-sdk rev `1532e540`). A limit-order
+bin does not erase the bins before it. When the analytical curve refuses the
+pool because order liquidity is present, the boundary walk still prices each
+bin with that fee schedule: market-maker inventory, then the processed order,
+then the open order, each rounded up the way the pinned quote rounds. The
+analytical curve itself stays fail-closed for that pool. The older
+`depth_boundaries` ladder remains a hint and is not the four-boundary source.
 
 The existing SDK remains authoritative for:
 - exact-in output and protocol fees;
@@ -58,12 +64,12 @@ discovery/convergence must hydrate the required working set before quoting.
 
 ### Raydium CLMM
 
-The adapter currently exposes the first adjacent tick transition (not necessarily a liquidity-changing initialized tick) using its
-existing exact tick math and `PoolDepth::first_step_depth`. It deliberately does
-not synthesize deeper tick boundaries. Extending this to every initialized tick
-requires exposing each transition from the existing swap-step walker with
-quote-parity tests; until then the global grid and exact quote remain the
-fallback.
+`swap_boundary_capacities` returns the cumulative input of the next four
+initialized-tick steps. Fixed-fee pools use the analytical tick walk's segment
+ends. Dynamic-fee pools, which that curve refuses, record the same totals from
+the quote walk and stop at a limit-order tick instead of failing the whole
+hint. `depth_boundaries` still exposes only the first adjacent step. The exact
+quote remains authoritative.
 
 ### Concentrated-range pools (Meteora DAMM v2)
 
@@ -107,16 +113,30 @@ Before enabling any live path, run:
 
 This change does not establish profitability or mainnet landing performance.
 
-## Production status (2026-12-15)
+## Production status
 
-The BAMOS candidate-grid design below is now historical/compatibility context.
-Production two-pool, scanner, and multi-hop principal selection call
-crates/arb-strategy/src/analytical.rs through the engine and graph entry points.
-The current path composes exact adapter-provided rational segments, solves the
-derivative and cost-regime boundaries, and obtains one selected-size quote.
-The older bounded candidate APIs and BAMOS helpers remain for tests and
-backward compatibility only; they must not be reintroduced into production
-principal selection.
+When adapters report real capacities, production two-pool sizing
+(`optimize_loan_amount_with_tip`) and multi-hop sizing
+(`optimize_multi_hop_loan_amount_scored`, used by the scanner) select the
+principal from those inverted breakpoints, then at most eight integer
+golden-section quotes inside the open interval between the best point's
+evaluated neighbors. Real breakpoints are the discontinuities: refinement does
+not require `analytic_curve_profile` to exist or to be marked complete.
+The selected amount is quoted again with
+`quote_exact_in`. Tip sizing stays `dynamic_tip_lamports` plus
+`clamp_tip_to_floor` on the executor admission path; the strategy score uses
+the same profit-share bps, floor, and cap already configured for dynamic tips.
+
+Routes with no real interior breakpoint, including CPMM and DAMM v2 compounding,
+still use the existing bounded exact-quote search. The analytical solver remains
+available for callers that ask for it directly. A marginal `Reject` aborts
+before profit quotes. `Unknown` does not increment the marginal-pass counter
+and does not by itself authorize a profit claim.
+
+Orca Whirlpools and Pump.fun are not registered in `apps/bot/src/universe.rs`.
+This tree does not pin their program or SDK at a revision with a differential
+quote test, so neither adapter quotes. No mainnet transaction is submitted by
+this sizing layer.
 
 A route is not declared globally optimized outside the hydrated curve domain.
 Missing or unsupported fee/liquidity state fails closed. Final selected-size

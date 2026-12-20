@@ -15,7 +15,6 @@ targets = ["x86_64-unknown-linux-gnu"]
 [dependencies]
 crossbeam-channel = { workspace = true }
 futures-util = { workspace = true }
-http = { workspace = true }
 log = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
@@ -29,8 +28,8 @@ solana-signature = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-stream = { workspace = true }
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "url"] }
+tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "url"] }
 url = { workspace = true }
 
 [dev-dependencies]

@@ -9,6 +9,8 @@
 //! counted and recorded, never silently dropped. The total number of
 //! evaluations is capped by the caller's budget.
 
+use crate::evaluation::{marginal_spread_filter, SpreadVerdict};
+use crate::segments::{collect_stack_breakpoints, search_breakpoints, Objective, SegmentHop};
 use crate::single_bin::{
     optimal_single_bin_borrow, AmmLeg, Fraction, SingleBinLeg, SingleBinModel,
 };
@@ -100,6 +102,9 @@ pub struct SizingReport {
     pub max_safe_input: u64,
     /// End-to-end optimizer wall time, including depth hints and exact quotes.
     pub elapsed_ns: u64,
+    /// True when the winning amount came from an interior exact-quote probe
+    /// between two neighboring real breakpoints.
+    pub refined: bool,
 }
 
 impl SizingReport {
@@ -202,6 +207,7 @@ pub fn optimize_loan_amount_analytical(
         min_profitable_input: net_positive.then_some(analytic.loan_amount),
         max_safe_input: analytic.loan_amount,
         elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        refined: false,
     })
 }
 
@@ -268,6 +274,45 @@ pub fn optimize_loan_amount_with_tip(
     costs: &ExternalCosts,
     tip_policy: Option<crate::analytical::ProfitSharePolicy>,
 ) -> ArbResult<SizingReport> {
+    let score = |plan: &ArbPlan| -> ArbResult<(i128, i128)> {
+        let Some(policy) = tip_policy else {
+            return Ok((plan.net_profit_raw, plan.net_profit_raw));
+        };
+        if policy.max_tip_lamports < policy.min_tip_lamports {
+            return Err(ArbError::Optimizer(
+                "dynamic tip cap is below the configured minimum".into(),
+            ));
+        }
+        let tip = crate::evaluation::dynamic_tip_lamports(
+            plan.gross_profit_raw,
+            policy.profit_bps,
+            Some(policy.raw_per_lamport),
+            policy.max_tip_lamports,
+        )?;
+        let tip = if tip == 0 {
+            0
+        } else {
+            tip.max(policy.min_tip_lamports)
+                .min(policy.max_tip_lamports)
+        };
+        let tip_raw = convert_costs_conservative(
+            tip,
+            &plan.loop_def.loan_mint,
+            Some(policy.raw_per_lamport),
+        )?;
+        let tip_raw = i128::try_from(tip_raw).map_err(|_| {
+            ArbError::Optimizer("dynamic tip cost exceeds the signed profit domain".into())
+        })?;
+        let net_after_tip = plan.net_profit_raw.checked_sub(tip_raw).ok_or_else(|| {
+            ArbError::Optimizer("net profit underflow while scoring dynamic tip".into())
+        })?;
+        Ok((net_after_tip, net_after_tip))
+    };
+    if let Some(report) =
+        segment_breakpoint_report(loop_def, flash_source, dex, view, bounds, costs, &score)?
+    {
+        return Ok(report);
+    }
     optimize_loan_amount_scored(
         loop_def,
         flash_source,
@@ -279,42 +324,105 @@ pub fn optimize_loan_amount_with_tip(
             depth_utilization_bps,
             depth_safety_bps,
             costs,
-            score: |plan: &ArbPlan| {
-                let Some(policy) = tip_policy else {
-                    return Ok((plan.net_profit_raw, plan.net_profit_raw));
-                };
-                if policy.max_tip_lamports < policy.min_tip_lamports {
-                    return Err(ArbError::Optimizer(
-                        "dynamic tip cap is below the configured minimum".into(),
-                    ));
-                }
-                let tip = crate::evaluation::dynamic_tip_lamports(
-                    plan.gross_profit_raw,
-                    policy.profit_bps,
-                    Some(policy.raw_per_lamport),
-                    policy.max_tip_lamports,
-                )?;
-                let tip = if tip == 0 {
-                    0
-                } else {
-                    tip.max(policy.min_tip_lamports)
-                        .min(policy.max_tip_lamports)
-                };
-                let tip_raw = convert_costs_conservative(
-                    tip,
-                    &plan.loop_def.loan_mint,
-                    Some(policy.raw_per_lamport),
-                )?;
-                let tip_raw = i128::try_from(tip_raw).map_err(|_| {
-                    ArbError::Optimizer("dynamic tip cost exceeds the signed profit domain".into())
-                })?;
-                let net_after_tip = plan.net_profit_raw.checked_sub(tip_raw).ok_or_else(|| {
-                    ArbError::Optimizer("net profit underflow while scoring dynamic tip".into())
-                })?;
-                Ok((net_after_tip, net_after_tip))
-            },
+            score,
         },
     )
+}
+
+/// Real liquidity breakpoints, then at most eight integer steps, then one
+/// confirming exact quote. No breakpoints (or none that quote) leaves the
+/// existing candidate search in place. A marginal `Reject` only disables this
+/// fast path; bounded exact search still decides finite-size profitability.
+fn segment_breakpoint_report<F>(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    costs: &ExternalCosts,
+    score: &F,
+) -> ArbResult<Option<SizingReport>>
+where
+    F: Fn(&ArbPlan) -> ArbResult<(i128, i128)>,
+{
+    let started = Instant::now();
+    if marginal_spread_filter(
+        loop_def,
+        dex,
+        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view),
+        0,
+        view,
+    ) == SpreadVerdict::Reject
+    {
+        // Marginal spread is only a fast-path eligibility hint. Discrete pool
+        // curves and fee rounding can still make an exact finite-size quote
+        // profitable, so let the bounded exact search make the final decision.
+        return Ok(None);
+    }
+    let Ok(direction_a) =
+        derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)
+    else {
+        return Ok(None);
+    };
+    if direction_a.output_mint == loop_def.loan_mint {
+        return Ok(None);
+    }
+    let Ok(direction_b) = derive_leg_direction(
+        dex,
+        &loop_def.pool_b,
+        view,
+        &direction_a.output_mint,
+        Some(&loop_def.loan_mint),
+    ) else {
+        return Ok(None);
+    };
+    let hops = [
+        SegmentHop {
+            pool: loop_def.pool_a,
+            swap_for_y: direction_a.swap_for_y,
+        },
+        SegmentHop {
+            pool: loop_def.pool_b,
+            swap_for_y: direction_b.swap_for_y,
+        },
+    ];
+    let available = flash_source
+        .flash_loan_max_amount(&loop_def.flash_reserve, view)
+        .unwrap_or(bounds.max_loan_amount)
+        .min(bounds.max_loan_amount);
+    let stack = collect_stack_breakpoints(dex, view, &hops, bounds.min_loan_amount, available);
+    if stack.len == 0 {
+        return Ok(None);
+    }
+    let searched = search_breakpoints(
+        stack.as_slice(),
+        |amount| evaluate_loop(loop_def, flash_source, dex, view, amount, costs),
+        |plan| {
+            let (primary, tie) = score(plan)?;
+            Ok(Objective {
+                key: (primary, tie, 0),
+                profitable: primary > 0,
+            })
+        },
+    );
+    let search = match searched {
+        Ok(search) => search,
+        Err(ArbError::NoFeasibleSegmentBreakpoints { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(Some(SizingReport {
+        plan: search.value,
+        evaluated: search.evaluated,
+        infeasible: search.infeasible,
+        skipped_by_budget: 0,
+        total_candidates: stack.len.saturating_add(search.evaluated),
+        depth_capped_max: None,
+        analytic_estimate: None,
+        min_profitable_input: search.min_profitable_input,
+        max_safe_input: search.max_safe_input,
+        elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        refined: search.refined,
+    }))
 }
 
 /// Scored candidate search over the same bounded, depth-aware candidate set.
@@ -595,6 +703,7 @@ where
         min_profitable_input,
         max_safe_input: max_safe_input.min(head_hi),
         elapsed_ns: u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
+        refined: false,
     })
 }
 

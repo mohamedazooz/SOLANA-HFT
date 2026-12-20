@@ -845,18 +845,31 @@ impl Bot {
                 }
             };
             let mut has_fresh_keys = false;
+            let mut has_missing_required_snapshots = false;
             for key in &discovered_keys_all {
-                if !self.is_tracked_key(key) {
-                    has_fresh_keys = true;
-                    if pending_subscribe_set.insert(*key) {
-                        pending_subscribe.push(*key);
-                    }
+                let is_tracked = self.is_tracked_key(key);
+                let missing_from_store = self.store.get(key).is_none();
+                let is_optional = self.optional_keys.contains(key);
+
+                // A WebSocket subscription is only a future update stream; it
+                // does not prove that the first account value reached the
+                // AccountStore. Re-hydrate every missing required dependency
+                // even when the key is already tracked/subscribed. Newly
+                // discovered optional PDAs are also fetched once on admission.
+                if missing_from_store && (!is_tracked || !is_optional) {
+                    has_missing_required_snapshots |= !is_optional;
                     if pending_hydrate_set.insert(*key) {
                         pending_hydrate.push(*key);
                     }
                 }
+                if !is_tracked {
+                    has_fresh_keys = true;
+                    if pending_subscribe_set.insert(*key) {
+                        pending_subscribe.push(*key);
+                    }
+                }
             }
-            if has_fresh_keys {
+            if has_fresh_keys || has_missing_required_snapshots {
                 deferred_loop_indices.push(loop_idx);
                 continue;
             }
@@ -939,6 +952,14 @@ impl Bot {
                         hydrated = hydrated_count,
                         "batch-hydrated newly discovered loop dependencies"
                     );
+                    if hydrated_count > 0 {
+                        for loop_idx in &deferred_loop_indices {
+                            if let Some(loop_def) = loops.get(*loop_idx) {
+                                let cache_key = pool_bundle_cache_key(loop_def);
+                                self.pool_bundle_cache.invalidate(&cache_key);
+                            }
+                        }
+                    }
                     for loop_idx in deferred_loop_indices {
                         let loop_def = &loops[loop_idx];
                         match self.build_loop_accounts(loop_def, clock, wallet) {
@@ -1164,7 +1185,7 @@ impl Bot {
                                 swap2_fee: Some(bd.swap2_fee),
                                 gross_profit_raw: Some(report.gross_profit_raw),
                                 net_profit_raw: Some(report.net_profit_raw),
-                                min_required_profit_raw: self.risk.min_net_profit_raw,
+                                min_required_profit_raw: report.min_required_profit_raw,
                                 network_fee_lamports: bd.network_fee_lamports,
                                 priority_fee_lamports: report.priority_fee_lamports,
                                 tip_lamports: report.tip_lamports,
@@ -1191,6 +1212,7 @@ impl Bot {
                             pool_b = %loop_def.pool_b,
                             stage = ?run.discovery.stage,
                             decision = %run.discovery.breakdown.decision,
+                            rejection_reason = ?run.discovery.breakdown.rejection_reason,
                             "loop evaluated without execution"
                         );
                         continue;
@@ -1267,6 +1289,9 @@ impl Bot {
             marginal_pass,
             marginal_reject = funnel.marginal_reject,
             exact_priced,
+            candidate_quotes_evaluated = funnel.candidate_quotes_evaluated,
+            candidate_quotes_failed = funnel.candidate_quotes_failed,
+            sizing_infeasible = funnel.sizing_infeasible,
             quote_failed = funnel.quote_failed,
             profit_calculated = funnel.profit_calculated,
             above_min_profit,
@@ -1597,6 +1622,18 @@ impl Bot {
         routes: &[MultiHopRoute],
         clock: ClockContext,
     ) -> Vec<MultiHopRoute> {
+        self.hydrate_multi_hop_routes_pass(routes, clock, true)
+    }
+
+    /// One bounded discovery pass. The first pass may fill missing accounts
+    /// through HTTP and retry once; the retry never performs another HTTP
+    /// round, so unavailable/uninitialized PDAs cannot create a fetch loop.
+    fn hydrate_multi_hop_routes_pass(
+        &mut self,
+        routes: &[MultiHopRoute],
+        clock: ClockContext,
+        allow_http_hydration: bool,
+    ) -> Vec<MultiHopRoute> {
         if routes.is_empty() {
             return Vec::new();
         }
@@ -1609,6 +1646,9 @@ impl Bot {
         let mut scanned_routes = 0usize;
         let mut required_subscriptions = std::collections::BTreeSet::new();
         let mut optional_subscriptions = std::collections::BTreeSet::new();
+        // Missing account bytes are hydrated independently from the WS
+        // subscription set. A subscribed key may still have no initial value.
+        let mut missing_hydration_keys = std::collections::BTreeSet::new();
         let mut ready = Vec::with_capacity(MAX_MULTI_HOP_READY_PER_CYCLE);
 
         for offset in 0..scan_count {
@@ -1639,6 +1679,7 @@ impl Bot {
                 }
             }
             if !missing_base.is_empty() {
+                missing_hydration_keys.extend(missing_base.iter().copied());
                 continue;
             }
 
@@ -1665,6 +1706,15 @@ impl Bot {
                     self.subscription_last_used_cycle.insert(*key, cycle);
                 }
             }
+            // Prefetch optional dependencies when they are already allocated
+            // on-chain (e.g. wider DLMM BinArrays); absence remains optional.
+            missing_hydration_keys.extend(
+                discovered
+                    .optional
+                    .iter()
+                    .filter(|key| self.store.get(key).is_none())
+                    .copied(),
+            );
             let max_rounds = self
                 .engine
                 .strategy
@@ -1695,6 +1745,7 @@ impl Bot {
                     }
                 }
                 if !missing_required.is_empty() {
+                    missing_hydration_keys.extend(missing_required.iter().copied());
                     break;
                 }
 
@@ -1777,7 +1828,7 @@ impl Bot {
                         tracked_accounts = self.tracked_keys.len(),
                         ws_subscriptions = self.feed.account_subscription_count(),
                         ws_subscription_limit = self.feed.max_account_subscriptions(),
-                        "multi-hop dependency subscriptions installed; awaiting WebSocket account notifications"
+                        "multi-hop dependency subscriptions installed; initial account state is HTTP-hydrated"
                     );
                 }
                 Err(err) => warn!(
@@ -1799,6 +1850,66 @@ impl Bot {
                 ws_subscription_limit = self.feed.max_account_subscriptions(),
                 "multi-hop dependency hydration scan complete"
             );
+        }
+
+        // Install new subscriptions and, in parallel with that live stream,
+        // load first account bytes through HTTP. The second pass consumes the
+        // hydrated Store snapshots immediately instead of waiting for a
+        // WebSocket notification that might never arrive for an old account.
+        if allow_http_hydration && !missing_hydration_keys.is_empty() {
+            const MAX_HTTP_HYDRATION_KEYS: usize = 96;
+            let hydrate_keys = missing_hydration_keys
+                .into_iter()
+                .take(MAX_HTTP_HYDRATION_KEYS)
+                .collect::<Vec<_>>();
+            match self.fetcher.fetch_accounts(&hydrate_keys) {
+                Ok(snapshots) => {
+                    let mut hydrated = 0usize;
+                    for snapshot in snapshots {
+                        let update = AccountUpdate {
+                            pubkey: snapshot.pubkey,
+                            owner: snapshot.owner,
+                            data: snapshot.data,
+                            slot: snapshot.slot.0,
+                            write_version: self
+                                .write_version_counter
+                                .fetch_add(1, Ordering::SeqCst)
+                                .saturating_add(1),
+                            provider: snapshot.provider,
+                            received_at_ns: snapshot.received_at_ns,
+                        };
+                        if self.store.apply(update).is_ok() {
+                            hydrated = hydrated.saturating_add(1);
+                        }
+                    }
+                    let still_missing = hydrate_keys
+                        .iter()
+                        .filter(|key| self.store.get(key).is_none())
+                        .count();
+                    if hydrated > 0 {
+                        info!(
+                            requested = hydrate_keys.len(),
+                            hydrated,
+                            still_missing,
+                            "multi-hop HTTP hydration completed; retrying dependency discovery before WS updates"
+                        );
+                        self.multi_hop_route_cursor = start;
+                        return self.hydrate_multi_hop_routes_pass(routes, clock, false);
+                    }
+                    if still_missing > 0 {
+                        warn!(
+                            requested = hydrate_keys.len(),
+                            still_missing,
+                            "multi-hop required/optional dependencies were not returned by HTTP; route remains quote-ineligible"
+                        );
+                    }
+                }
+                Err(err) => warn!(
+                    error = %err,
+                    requested = hydrate_keys.len(),
+                    "multi-hop HTTP hydration failed; route remains quote-ineligible"
+                ),
+            }
         }
         ready
     }
@@ -2144,7 +2255,7 @@ impl Bot {
                         }),
                         gross_profit_raw: Some(report.gross_profit_raw),
                         net_profit_raw: Some(report.net_profit_raw),
-                        min_required_profit_raw: self.risk.min_net_profit_raw,
+                        min_required_profit_raw: report.min_required_profit_raw,
                         network_fee_lamports: report
                             .cost_lamports
                             .saturating_sub(report.priority_fee_lamports)

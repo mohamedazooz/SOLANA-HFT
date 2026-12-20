@@ -31,12 +31,13 @@ use arb_protocol_interface::{
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
+use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use spl_token_2022::extension::{
     transfer_fee::{TransferFee, TransferFeeConfig},
+    transfer_hook::TransferHook,
     BaseStateWithExtensions, ExtensionType, StateWithExtensions,
 };
-use spl_token_2022::solana_program::program_pack::Pack;
 use spl_token_2022::state::{Account as TokenAccountState, AccountState, Mint};
 
 /// Meteora DAMM v2 (`cp-amm`) mainnet program id (`declare_id!` of the
@@ -56,13 +57,8 @@ const TOKEN_VAULT_SEED: &[u8] = b"token_vault";
 /// `const_pda::EVENT_AUTHORITY_SEEDS` (`#[event_cpi]` authority PDA).
 const EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
 
-/// Program-id sentinel for the optional `referral_token_account`: the swap
-/// handler treats `referral == program id` as "no referral" and skips the
-/// referral fee split.
-const REFERRAL_NONE_SENTINEL: Pubkey = DAMM_V2_PROGRAM_ID;
-
 /// The swap instruction's fixed account count: 12 `SwapCtx` accounts (with
-/// the referral account set to the none-sentinel) plus the `#[event_cpi]`
+/// the referral account set to `program_id` when absent) plus the `#[event_cpi]`
 /// authority and program accounts.
 pub const SWAP_INSTRUCTION_ACCOUNTS: usize = 14;
 
@@ -267,14 +263,82 @@ impl DammV2Adapter {
             })
         })?;
         if extension_types.contains(&ExtensionType::TransferHook) {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} has a transfer-hook extension; hooks are not supported"
-            ))));
+            let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "mint_transfer_hook",
+                    reason: format!("{mint}: {error}"),
+                })
+            })?;
+            if Option::<Pubkey>::from(hook.authority).is_some()
+                || Option::<Pubkey>::from(hook.program_id).is_some()
+            {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} has an active transfer-hook extension; hooks are not supported"
+                ))));
+            }
         }
-        if extension_types.contains(&ExtensionType::NonTransferable) {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} is non-transferable; cannot be swapped"
-            ))));
+        if extension_types.contains(&ExtensionType::PermanentDelegate) {
+            let permanent_delegate = unpacked
+                .get_extension::<spl_token_2022::extension::permanent_delegate::PermanentDelegate>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_permanent_delegate",
+                        reason: format!("{mint}: {error}"),
+                    })
+                })?;
+            let delegate: Option<Pubkey> = permanent_delegate.delegate.into();
+            if delegate.is_some() {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} has a Token-2022 permanent delegate that can transfer or burn balances from any token account"
+                ))));
+            }
+        }
+        if extension_types.contains(&ExtensionType::DefaultAccountState) {
+            let default_state = unpacked
+                .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_default_account_state",
+                        reason: format!("{mint}: {error}"),
+                    })
+                })?;
+            if default_state.state != spl_token_2022::state::AccountState::Initialized as u8 {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} creates frozen or otherwise non-initialized Token-2022 accounts; the swap composer cannot thaw the ATA"
+                ))));
+            }
+        }
+        for extension in &extension_types {
+            match extension {
+                ExtensionType::Uninitialized
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::MintCloseAuthority
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+                | ExtensionType::GroupPointer
+                | ExtensionType::TokenGroup
+                | ExtensionType::GroupMemberPointer
+                | ExtensionType::TokenGroupMember
+                | ExtensionType::InterestBearingConfig
+                | ExtensionType::TransferHook
+                | ExtensionType::PermanentDelegate
+                | ExtensionType::DefaultAccountState => {}
+                ExtensionType::NonTransferable => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} is non-transferable; cannot be swapped"
+                    ))));
+                }
+                ExtensionType::Pausable | ExtensionType::ScaledUiAmount => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
+                    ))));
+                }
+                other => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has unsupported Token-2022 extension {other:?}; unsupported by DAMM v2"
+                    ))));
+                }
+            }
         }
         let transfer_fee = if extension_types.contains(&ExtensionType::TransferFeeConfig) {
             let config = unpacked
@@ -901,6 +965,16 @@ impl DexAdapter for DammV2Adapter {
             .checked_sub(amount_out)
             .ok_or_else(|| ArbError::Protocol("output transfer fee underflow".into()))?;
 
+        let marginal_depth = self.depth_from_state(&state, swap_for_y);
+        let spot_price_x64 = arb_math::price_x64_from_ratio(
+            marginal_depth.marginal_rate.0,
+            marginal_depth.marginal_rate.1,
+        );
+        let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
+        let price_impact_bps = execution_price_x64
+            .zip(spot_price_x64)
+            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
@@ -918,8 +992,9 @@ impl DexAdapter for DammV2Adapter {
             creator_fee_on_output: false,
             input_transfer_fee,
             output_transfer_fee,
-            execution_price_x64: None,
-            price_impact_bps: None,
+            execution_price_x64,
+            spot_price_x64,
+            price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
@@ -970,6 +1045,31 @@ impl DexAdapter for DammV2Adapter {
             segment_output: u128::from(quote.amount_out),
             marginal_rate: (rate_num, rate_den),
         }])
+    }
+
+    /// Concentrated mode has one finite range edge. Compounding mode is a
+    /// full-range constant product and has no interior breakpoint. A value
+    /// that saturated at `u64::MAX` is an overflow sentinel, not a measured
+    /// range edge, so it is not reported.
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        if self.mechanism(pool, view) != PoolMechanism::ConcentratedRange {
+            return 0;
+        }
+        let Some(depth) = self.depth_profile(pool, view, swap_for_y) else {
+            return 0;
+        };
+        if depth.absorbable_input == 0 || depth.absorbable_input >= u128::from(u64::MAX) {
+            return 0;
+        }
+        out[0] = depth.absorbable_input;
+        1
     }
 
     fn build_swap_instruction(
@@ -1023,7 +1123,7 @@ impl DexAdapter for DammV2Adapter {
             AccountMeta::new(*user, true),
             AccountMeta::new_readonly(token_a_program, false),
             AccountMeta::new_readonly(token_b_program, false),
-            AccountMeta::new_readonly(REFERRAL_NONE_SENTINEL, false),
+            AccountMeta::new_readonly(self.program_id, false),
             AccountMeta::new_readonly(self.event_authority, false),
             AccountMeta::new_readonly(self.program_id, false),
         ];
@@ -1039,5 +1139,221 @@ impl DexAdapter for DammV2Adapter {
             accounts,
             data,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arb_types::{ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+    use spl_token_2022::extension::{
+        BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn token_2022_mint_with_hook(authority: Option<Pubkey>, program_id: Option<Pubkey>) -> Vec<u8> {
+        let len = ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::TransferHook])
+            .expect("mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                .expect("uninitialized mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("init account type");
+            let hook = state
+                .init_extension::<TransferHook>(true)
+                .expect("init transfer hook");
+            hook.authority = authority.try_into().expect("optional pubkey");
+            hook.program_id = program_id.try_into().expect("optional pubkey");
+        }
+        data
+    }
+
+    fn token_2022_mint_with_permanent_delegate(delegate: Pubkey) -> Vec<u8> {
+        use spl_token_2022::extension::permanent_delegate::PermanentDelegate;
+
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::PermanentDelegate])
+                .expect("permanent-delegate mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                .expect("uninitialized mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("init account type");
+            let extension = state
+                .init_extension::<PermanentDelegate>(true)
+                .expect("init permanent delegate");
+            extension.delegate = Some(delegate).try_into().expect("optional delegate");
+        }
+        data
+    }
+
+    fn token_2022_mint_with_unmodeled_extension(ext: ExtensionType) -> Vec<u8> {
+        use spl_token_2022::extension::{
+            pausable::PausableConfig, scaled_ui_amount::ScaledUiAmountConfig,
+        };
+
+        let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext])
+            .expect("unmodeled extension mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                .expect("uninitialized mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("init account type");
+            match ext {
+                ExtensionType::Pausable => {
+                    state
+                        .init_extension::<PausableConfig>(true)
+                        .expect("pausable");
+                }
+                ExtensionType::ScaledUiAmount => {
+                    state
+                        .init_extension::<ScaledUiAmountConfig>(true)
+                        .expect("scaled UI amount");
+                }
+                _ => panic!("unexpected test extension: {ext:?}"),
+            }
+        }
+        data
+    }
+
+    fn token_2022_mint_with_default_state(state_value: u8) -> Vec<u8> {
+        use spl_token_2022::extension::default_account_state::DefaultAccountState;
+
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::DefaultAccountState])
+                .expect("default-account-state mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                .expect("uninitialized mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("init account type");
+            let extension = state
+                .init_extension::<DefaultAccountState>(true)
+                .expect("init default account state");
+            extension.state = state_value;
+        }
+        data
+    }
+
+    fn view_with_mint(mint: Pubkey, data: Vec<u8>) -> SnapshotView {
+        let mut entries = HashMap::new();
+        entries.insert(
+            mint,
+            AccountSnapshot {
+                pubkey: mint,
+                owner: spl_token_2022::ID,
+                data: Arc::from(data),
+                slot: Slot(100),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            },
+        );
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(100),
+                epoch: 1,
+                unix_timestamp: 1_700_000_000,
+            },
+            entries,
+        )
+    }
+
+    #[test]
+    fn load_mint_allows_revoked_transfer_hook_and_rejects_active_or_malformed() {
+        let adapter = DammV2Adapter::mainnet(10).expect("adapter");
+        let mint = Pubkey::new_unique();
+
+        let revoked = token_2022_mint_with_hook(None, None);
+        let view_revoked = view_with_mint(mint, revoked);
+        assert!(adapter.load_mint(mint, &view_revoked).is_ok());
+
+        let active = token_2022_mint_with_hook(None, Some(Pubkey::new_unique()));
+        let view_active = view_with_mint(mint, active);
+        assert!(adapter.load_mint(mint, &view_active).is_err());
+
+        // Malformed TLV (valid base mint + AccountType::Mint + truncated TLV header)
+        let mut malformed = vec![0u8; 82 + 83 + 1 + 2];
+        Mint {
+            is_initialized: true,
+            decimals: 6,
+            ..Mint::default()
+        }
+        .pack_into_slice(&mut malformed[..82]);
+        malformed[165] = 1; // AccountType::Mint
+        malformed[166] = 255; // invalid/truncated TLV
+        let view_malformed = view_with_mint(mint, malformed);
+        assert!(adapter.load_mint(mint, &view_malformed).is_err());
+    }
+
+    #[test]
+    fn load_mint_recognizes_and_rejects_pausable_and_scaled_ui_extensions() {
+        let adapter = DammV2Adapter::mainnet(10).expect("adapter");
+        let mint = Pubkey::new_unique();
+
+        for extension in [ExtensionType::Pausable, ExtensionType::ScaledUiAmount] {
+            let view = view_with_mint(mint, token_2022_mint_with_unmodeled_extension(extension));
+            let error = adapter
+                .load_mint(mint, &view)
+                .expect_err("extension is not modeled by the DAMM quote path");
+            assert!(
+                error.to_string().contains("Pausable or ScaledUiAmount"),
+                "extension {extension:?} was not recognized explicitly: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_mint_rejects_permanent_delegate_and_frozen_default_accounts() {
+        let adapter = DammV2Adapter::mainnet(10).expect("adapter");
+        let mint = Pubkey::new_unique();
+
+        let permanent_delegate = token_2022_mint_with_permanent_delegate(Pubkey::new_unique());
+        let permanent_view = view_with_mint(mint, permanent_delegate);
+        let permanent_error = adapter
+            .load_mint(mint, &permanent_view)
+            .expect_err("permanent delegate must be rejected");
+        assert!(
+            permanent_error.to_string().contains("permanent delegate"),
+            "unexpected permanent-delegate error: {permanent_error}"
+        );
+
+        let frozen =
+            token_2022_mint_with_default_state(spl_token_2022::state::AccountState::Frozen as u8);
+        let frozen_view = view_with_mint(mint, frozen);
+        let frozen_error = adapter
+            .load_mint(mint, &frozen_view)
+            .expect_err("frozen-by-default token accounts cannot be created by the swap composer");
+        assert!(
+            frozen_error.to_string().contains("cannot thaw the ATA"),
+            "unexpected default-account-state error: {frozen_error}"
+        );
+
+        let initialized = token_2022_mint_with_default_state(
+            spl_token_2022::state::AccountState::Initialized as u8,
+        );
+        let initialized_view = view_with_mint(mint, initialized);
+        assert!(adapter.load_mint(mint, &initialized_view).is_ok());
+    }
+
+    #[test]
+    fn custom_program_id_is_used_for_referral_none_sentinel() {
+        let custom_program = Pubkey::new_unique();
+        let adapter = DammV2Adapter::new(custom_program, 10, 25).expect("adapter");
+        assert_eq!(adapter.program_id, custom_program);
+        assert_ne!(adapter.program_id, DAMM_V2_PROGRAM_ID);
     }
 }

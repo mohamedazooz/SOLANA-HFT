@@ -1,5 +1,5 @@
 use super::*;
-use arb_errors::RiskRejection;
+use arb_errors::{ArbError, RiskRejection};
 use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
@@ -18,6 +18,20 @@ impl BoundedExactSizingReport {
     fn selected_profitable_loan_amount(&self) -> Option<u64> {
         (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
     }
+}
+
+fn is_retryable_route_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<ArbError>(),
+        Some(
+            ArbError::Provider(_)
+                | ArbError::Snapshot(_)
+                | ArbError::State(_)
+                | ArbError::Ingestion(_)
+                | ArbError::Io(_)
+                | ArbError::Json(_)
+        )
+    )
 }
 
 type RouteDependencyCacheKey = (
@@ -72,13 +86,14 @@ fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey 
 
 fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut state = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = state
+    let state = match cache.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    state
         .entries
-        .get_mut(&route_dependency_cache_key(candidate))?;
-    Some(entry.keys.clone())
+        .get(&route_dependency_cache_key(candidate))
+        .map(|entry| entry.keys.clone())
 }
 
 fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
@@ -88,9 +103,10 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
     normalized.sort_unstable();
     normalized.dedup();
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut state = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut state = match cache.lock() {
+        Ok(state) => state,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     let key = route_dependency_cache_key(candidate);
 
     if let Some(existing) = state.entries.get_mut(&key) {
@@ -98,8 +114,8 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
         return;
     }
 
-    // FIFO eviction is O(1) and avoids scanning the full cache while holding
-    // the global quote-path mutex. Cache hits do not mutate insertion order.
+    // FIFO eviction is O(1); do not scan the full cache while holding the
+    // global dependency-cache mutex on the quote hot path.
     while state.entries.len() >= MAX_CACHED_ROUTES {
         if !evict_oldest_route_cache_entry(&mut state) {
             break;
@@ -166,6 +182,7 @@ pub(super) fn evaluate_candidate(
             }
             Err(error) => {
                 monitored_keys.extend(attempt_keys);
+                let retryable = is_retryable_route_error(error.as_ref());
                 let reason = error.to_string();
                 let snapshot_drift =
                     reason.contains("changed while discovering its quote account set");
@@ -197,6 +214,7 @@ pub(super) fn evaluate_candidate(
                     "pool_a": candidate.pool_a,
                     "pool_b": candidate.pool_b,
                     "reason": reason,
+                    "retryable": retryable,
                     "monitored_account_keys": keys,
                     "evaluation_timings_us": {
                         "total": total_elapsed_us,
@@ -305,16 +323,15 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    // Cache the dependency *keys*, never the account bytes. Each quote still
-    // fetches fresh data from one coherent RPC context slot.
+    // Cache dependency keys only, never account bytes. Every evaluation still
+    // fetches a fresh same-slot snapshot before it discovers or quotes a route.
     let cached_dependencies = cached_route_dependencies(candidate);
     let warm_dependency_cache_hit = cached_dependencies
         .as_ref()
         .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
-    let bootstrap_keys = if warm_dependency_cache_hit {
-        cached_dependencies.unwrap_or_else(|| base_keys.clone())
-    } else {
-        base_keys.clone()
+    let bootstrap_keys = match cached_dependencies {
+        Some(keys) if warm_dependency_cache_hit => keys,
+        _ => base_keys.clone(),
     };
     let bootstrap_snapshot_started_at = Instant::now();
     let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
@@ -344,26 +361,12 @@ fn evaluate_candidate_inner(
         }
         let reverse_input = hop.direction.output_mint;
         let reverse = swap_for_input(pair, reverse_input)?;
-        initial_sets.push(
-            dex.discover_account_keys(&hop.pool, &bootstrap, hop.direction.swap_for_y)
-                .map_err(|error| {
-                    format!(
-                        "initial_account_discovery_elapsed_us={}: {error}",
-                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
-                            .unwrap_or(u64::MAX)
-                    )
-                })?,
-        );
-        initial_sets.push(
-            dex.discover_account_keys(&hop.pool, &bootstrap, reverse)
-                .map_err(|error| {
-                    format!(
-                        "initial_account_discovery_elapsed_us={}: {error}",
-                        u64::try_from(initial_discovery_started_at.elapsed().as_micros())
-                            .unwrap_or(u64::MAX)
-                    )
-                })?,
-        );
+        initial_sets.push(dex.discover_account_keys(
+            &hop.pool,
+            &bootstrap,
+            hop.direction.swap_for_y,
+        )?);
+        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
     }
     let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
@@ -409,26 +412,12 @@ fn evaluate_candidate_inner(
     for hop in &candidate.route_hops {
         let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
         let reverse = swap_for_input(pair, hop.direction.output_mint)?;
-        refined_sets.push(
-            dex.discover_account_keys(&hop.pool, &discovery_view, hop.direction.swap_for_y)
-                .map_err(|error| {
-                    format!(
-                        "refined_account_discovery_elapsed_us={}: {error}",
-                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
-                            .unwrap_or(u64::MAX)
-                    )
-                })?,
-        );
-        refined_sets.push(
-            dex.discover_account_keys(&hop.pool, &discovery_view, reverse)
-                .map_err(|error| {
-                    format!(
-                        "refined_account_discovery_elapsed_us={}: {error}",
-                        u64::try_from(refined_discovery_started_at.elapsed().as_micros())
-                            .unwrap_or(u64::MAX)
-                    )
-                })?,
-        );
+        refined_sets.push(dex.discover_account_keys(
+            &hop.pool,
+            &discovery_view,
+            hop.direction.swap_for_y,
+        )?);
+        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
     }
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
@@ -457,9 +446,6 @@ fn evaluate_candidate_inner(
     let snapshot_fetch_calls = 1usize
         + usize::from(!discovery_view_reused_bootstrap)
         + usize::from(!final_snapshot_reused_discovery_view);
-    for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
-    }
     view.coherent(0)?;
 
     for key in refined_all.required.iter().chain(refined_flash.iter()) {
@@ -469,9 +455,13 @@ fn evaluate_candidate_inner(
             );
         }
     }
-    // Persist only a fully hydrated and validated dependency closure. A later
-    // quote must rediscover it from fresh pool state before skipping hydration.
+    // Store the dependency closure before checking pool drift. If the pool
+    // changed during hydration, the retry can still warm its key set; the retry
+    // always re-fetches fresh account bytes and re-discovers current dependencies.
     store_route_dependencies(candidate, &final_keys);
+    for hop in &candidate.route_hops {
+        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
+    }
 
     let first_pool = candidate
         .route_hops
@@ -516,7 +506,22 @@ fn evaluate_candidate_inner(
     if min_loan_amount > reserve_available {
         return Err(format!("configured MIN_LOAN_AMOUNT {min_loan_amount} exceeds Kamino available liquidity {reserve_available}").into());
     }
+    const KAMINO_FEE_SF_ONE: u64 = 1u64 << 60;
+    let reserve_flash_loan_fee_sf = reserve_state.config.fees.flash_loan_fee_sf;
+    let minimum_flash_loan_fee_sf = flash.minimum_flash_loan_fee_sf();
+    let effective_flash_loan_fee_sf = reserve_flash_loan_fee_sf.max(minimum_flash_loan_fee_sf);
+    let flash_loan_fee_source = if reserve_flash_loan_fee_sf >= minimum_flash_loan_fee_sf {
+        "on_chain_reserve"
+    } else {
+        "local_conservative_floor"
+    };
     let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, &view);
+    if flash_fee_fraction != Some((effective_flash_loan_fee_sf, KAMINO_FEE_SF_ONE)) {
+        return Err(format!(
+            "Kamino flash-fee model mismatch: reserve_sf={reserve_flash_loan_fee_sf}, minimum_sf={minimum_flash_loan_fee_sf}, effective_sf={effective_flash_loan_fee_sf}, adapter_fraction={flash_fee_fraction:?}"
+        )
+        .into());
+    }
 
     let route_pool_keys = candidate
         .route_hops
@@ -536,6 +541,10 @@ fn evaluate_candidate_inner(
     )?;
     let external_costs_elapsed_us =
         u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let min_required_profit_raw = super::pricing::configured_minimum_profit_raw(
+        candidate.loan_mint,
+        cost_quote.costs.raw_per_lamport,
+    )?;
     let mut modeled_costs = cost_quote.costs;
 
     // The scanner and live executor both use a bounded exact-quote search.
@@ -572,19 +581,34 @@ fn evaluate_candidate_inner(
         },
         4,
         |plan, modeled_tip_lamports| {
-            score_multi_hop_after_candidate_tip(
-                plan,
-                modeled_tip_lamports,
-                &candidate.loan_mint,
-                tip_bps,
-                fixed_tip_lamports,
-                &cost_quote,
+            let candidate_price_impacts = plan
+                .legs
+                .iter()
+                .map(|leg| leg.price_impact_bps)
+                .collect::<Vec<_>>();
+            // Price impact is a sizing constraint, not a post-selection
+            // filter. The scorer marks unsafe sizes below every profitable
+            // candidate, allowing a smaller in-cap principal to win.
+            score_with_price_impact_guard(
+                &candidate_price_impacts,
+                plan.route.hops.len(),
+                max_price_impact_limit_bps,
+                || {
+                    score_multi_hop_after_candidate_tip(
+                        plan,
+                        modeled_tip_lamports,
+                        &candidate.loan_mint,
+                        tip_bps,
+                        fixed_tip_lamports,
+                        &cost_quote,
+                    )
+                },
             )
         },
     )
     .map_err(|error| -> Box<dyn Error> {
         format!(
-            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={} bootstrap_snapshot_us={} initial_account_discovery_us={} discovery_snapshot_us={} refined_account_discovery_us={} final_snapshot_us={} external_costs_us={} optimizer_us={} snapshot_fetch_calls={} discovery_reused_bootstrap={} final_reused_discovery={}",
+            "{error}; bounded exact multi-hop sizing failed closed; priority_fee_source={} priority_fee_samples={} priority_fee_percentile_bps={} jito_tip_source={} jito_tip_profit_bps={:?} valuation_source={} valuation_fallback_reason={:?} costs_incomplete_reasons={:?} base_network_fee_lamports={} priority_fee_lamports={} configured_jito_tip_lamports={} external_cost_total_lamports={}",
             cost_quote.priority_fee_source,
             cost_quote.priority_fee_sample_count,
             cost_quote.priority_fee_percentile_bps,
@@ -596,17 +620,7 @@ fn evaluate_candidate_inner(
             cost_quote.costs.network_fee_lamports,
             cost_quote.costs.priority_fee_lamports,
             cost_quote.costs.tip_lamports,
-            cost_quote.costs.total_lamports().unwrap_or(u64::MAX),
-            bootstrap_snapshot_elapsed_us,
-            initial_account_discovery_elapsed_us,
-            discovery_snapshot_elapsed_us,
-            refined_account_discovery_elapsed_us,
-            final_snapshot_elapsed_us,
-            external_costs_elapsed_us,
-            u64::try_from(optimizer_started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            snapshot_fetch_calls,
-            discovery_view_reused_bootstrap,
-            final_snapshot_reused_discovery_view
+            cost_quote.costs.total_lamports().unwrap_or(u64::MAX)
         )
         .into()
     })?;
@@ -640,7 +654,10 @@ fn evaluate_candidate_inner(
         Err(_) => "rejected",
     };
     let best_profitable_loan_amount = bounded.selected_profitable_loan_amount();
-    let selected_candidate_loan_amount = if costs_complete && price_impact_guard.is_ok() {
+    let selected_candidate_loan_amount = if costs_complete
+        && price_impact_guard.is_ok()
+        && bounded.plan.net_profit_raw >= min_required_profit_raw
+    {
         best_profitable_loan_amount
     } else {
         None
@@ -777,11 +794,15 @@ fn evaluate_candidate_inner(
     );
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
     if plan.net_profit_raw > 0 && costs_complete {
-        status = match &price_impact_guard {
-            Err(RiskRejection::PriceImpactLimit { .. }) => "price_impact_rejected",
-            Err(RiskRejection::PriceImpactUnavailable { .. }) => "price_impact_unknown",
-            Err(_) => "price_impact_rejected",
-            Ok(_) => "positive_candidate_bounded_exact_search_not_global_proof",
+        status = if plan.net_profit_raw < min_required_profit_raw {
+            "positive_candidate_below_minimum_net_profit_floor"
+        } else {
+            match &price_impact_guard {
+                Err(RiskRejection::PriceImpactLimit { .. }) => "price_impact_rejected",
+                Err(RiskRejection::PriceImpactUnavailable { .. }) => "price_impact_unknown",
+                Err(_) => "price_impact_rejected",
+                Ok(_) => "positive_candidate_bounded_exact_search_not_global_proof",
+            }
         };
     }
     let net_profit = if costs_complete {
@@ -885,7 +906,10 @@ fn evaluate_candidate_inner(
     };
 
     let exact_candidate_search_diagnostics = serde_json::json!({
-        "algorithm": "depth_aware_bounded_exact_quotes",
+        "algorithm": "depth_aware_coarse_grid_boundary_sampling_segment_guarded_golden_refinement",
+        "golden_section_max_iterations": 12,
+        "golden_section_integer_arithmetic": true,
+        "golden_section_requires_stable_tick_bin_signature": true,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
         "tip_convergence_passes": bounded.tip_convergence_passes,
@@ -923,6 +947,10 @@ fn evaluate_candidate_inner(
     }
 
     put!("status", status);
+    put!(
+        "min_net_profit_floor_raw",
+        min_required_profit_raw.to_string()
+    );
     put!("simulation", simulation);
     put!("max_price_impact_bps", bounded.plan.max_price_impact_bps);
     put!("max_price_impact_limit_bps", max_price_impact_limit_bps);
@@ -1127,10 +1155,14 @@ fn evaluate_candidate_inner(
     put!("pool_depths", selected_route_pool_depths);
     put!("optimizer_elapsed_ns", bounded.elapsed_ns);
     put!("flash_reserve_available_raw", reserve_available);
-    put!(
-        "flash_loan_fee_sf",
-        reserve_state.config.fees.flash_loan_fee_sf
-    );
+    // Keep the legacy field as the raw on-chain Reserve value. The explicit
+    // fields below distinguish it from the local conservative modelling floor.
+    put!("flash_loan_fee_sf", reserve_flash_loan_fee_sf);
+    put!("flash_loan_fee_sf_semantics", "on_chain_reserve_raw");
+    put!("reserve_flash_loan_fee_sf", reserve_flash_loan_fee_sf);
+    put!("minimum_flash_loan_fee_sf", minimum_flash_loan_fee_sf);
+    put!("effective_flash_loan_fee_sf", effective_flash_loan_fee_sf);
+    put!("flash_loan_fee_source", flash_loan_fee_source);
     put!("optimal_loan_amount_raw", None::<u64>);
     put!(
         "selected_candidate_loan_amount_raw",
@@ -1223,7 +1255,6 @@ fn evaluate_candidate_inner(
     put!(
         "evaluation_timings_us",
         serde_json::json!({
-            "warm_dependency_cache_hit": warm_dependency_cache_hit,
             "bootstrap_snapshot": bootstrap_snapshot_elapsed_us,
             "initial_account_discovery": initial_account_discovery_elapsed_us,
             "discovery_snapshot": discovery_snapshot_elapsed_us,
@@ -1237,6 +1268,19 @@ fn evaluate_candidate_inner(
     );
 
     Ok(Value::Object(report))
+}
+
+fn score_with_price_impact_guard(
+    impacts: &[Option<i32>],
+    expected_hops: usize,
+    limit_bps: u32,
+    score: impl FnOnce() -> (i128, i128),
+) -> (i128, i128) {
+    if check_price_impact_bps(impacts, expected_hops, limit_bps).is_ok() {
+        score()
+    } else {
+        (i128::MIN, i128::MIN)
+    }
 }
 
 fn score_multi_hop_after_candidate_tip(
@@ -1413,7 +1457,10 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
 
 #[cfg(test)]
 mod event_slot_tests {
-    use super::{combine_discovered_keys, route_event_slot, safe_route_reason};
+    use super::{
+        combine_discovered_keys, is_retryable_route_error, route_event_slot, safe_route_reason,
+    };
+    use arb_errors::{ArbError, ProviderError};
     use arb_protocol_interface::DiscoveredKeys;
     use solana_pubkey::Pubkey;
 
@@ -1436,6 +1483,23 @@ mod event_slot_tests {
     fn missing_slot_is_null_instead_of_a_fake_zero() {
         let evaluation = serde_json::json!({ "status": "quote_rejected" });
         assert_eq!(route_event_slot(0, &evaluation), None);
+    }
+
+    #[test]
+    fn provider_and_snapshot_failures_are_retryable() {
+        let provider_error = ArbError::Provider(ProviderError::Transport("timeout".into()));
+        let snapshot_error =
+            ArbError::Snapshot(arb_types::SnapshotRejection::Stale { age_slots: 2 });
+        assert!(is_retryable_route_error(&provider_error));
+        assert!(is_retryable_route_error(&snapshot_error));
+    }
+
+    #[test]
+    fn protocol_and_optimizer_rejections_are_not_retryable() {
+        let protocol_error = ArbError::Protocol("unsupported account layout".into());
+        let optimizer_error = ArbError::Optimizer("no feasible size".into());
+        assert!(!is_retryable_route_error(&protocol_error));
+        assert!(!is_retryable_route_error(&optimizer_error));
     }
 
     #[test]
@@ -1484,7 +1548,9 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        edge_bps, parse_scan_simulate_flag, resolve_dynamic_tip, validate_candidate_route,
+        contains_all_sorted, edge_bps, evict_oldest_route_cache_entry, parse_scan_simulate_flag,
+        resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
+        RouteDependencyCacheEntry, RouteDependencyCacheState,
     };
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
@@ -1534,11 +1600,76 @@ mod evaluation_helper_tests {
     }
 
     #[test]
+    fn dependency_cache_coverage_requires_every_requested_key() {
+        let mut available = vec![
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        available.sort_unstable();
+        let requested = vec![available[0], available[2]];
+        let missing = Pubkey::new_unique();
+
+        assert!(contains_all_sorted(&available, &requested));
+        assert!(!contains_all_sorted(&available, &[missing]));
+        assert!(contains_all_sorted(&available, &[]));
+    }
+
+    #[test]
+    fn route_dependency_cache_evicts_fifo_without_scanning_entries() {
+        let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
+        let mut state = RouteDependencyCacheState::default();
+        state.insertion_order.push_back(first.clone());
+        state.insertion_order.push_back(second.clone());
+        state.entries.insert(
+            first.clone(),
+            RouteDependencyCacheEntry { keys: Vec::new() },
+        );
+        state.entries.insert(
+            second.clone(),
+            RouteDependencyCacheEntry { keys: Vec::new() },
+        );
+
+        assert!(evict_oldest_route_cache_entry(&mut state));
+        assert!(!state.entries.contains_key(&first));
+        assert!(state.entries.contains_key(&second));
+        assert!(evict_oldest_route_cache_entry(&mut state));
+        assert!(!state.entries.contains_key(&second));
+        assert!(!evict_oldest_route_cache_entry(&mut state));
+    }
+
+    #[test]
     fn edge_bps_guards_against_zero_loan_and_overflow() {
         assert_eq!(edge_bps(100, 10_000), Some(100));
         assert_eq!(edge_bps(-50, 10_000), Some(-50));
         assert_eq!(edge_bps(100, 0), None);
         assert_eq!(edge_bps(i128::MAX, 10_000), None);
+    }
+
+    #[test]
+    fn price_impact_guard_scores_safe_sizes_above_unsafe_or_unknown_sizes() {
+        let safe =
+            score_with_price_impact_guard(&[Some(800), Some(950)], 2, 1_000, || (12_000, 15_000));
+        let over_limit = score_with_price_impact_guard(&[Some(800), Some(1_001)], 2, 1_000, || {
+            panic!("over-limit candidate must not reach the scorer")
+        });
+        let missing_measurement =
+            score_with_price_impact_guard(&[Some(800), None], 2, 1_000, || {
+                panic!("unknown-impact candidate must not reach the scorer")
+            });
+        let truncated_quote = score_with_price_impact_guard(&[Some(800)], 2, 1_000, || {
+            panic!("truncated quote must not reach the scorer")
+        });
+
+        assert_eq!(safe, (12_000, 15_000));
+        assert_eq!(over_limit, (i128::MIN, i128::MIN));
+        assert_eq!(missing_measurement, (i128::MIN, i128::MIN));
+        assert_eq!(truncated_quote, (i128::MIN, i128::MIN));
+        assert!(
+            safe > over_limit,
+            "a valid smaller principal must outrank an unsafe larger principal"
+        );
     }
 
     #[test]
@@ -1650,32 +1781,3 @@ mod evaluation_helper_tests {
         assert!(validate_candidate_route(&valid_three_hop).is_ok());
     }
 }
-
-#[cfg(test)]
-mod route_dependency_cache_eviction_tests {
-    use super::{evict_oldest_route_cache_entry, RouteDependencyCacheState};
-    use solana_pubkey::Pubkey;
-
-    #[test]
-    fn route_cache_evicts_one_oldest_entry_without_scanning_the_map() {
-        let first = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
-        let second = (Pubkey::new_unique(), Pubkey::new_unique(), None, Vec::new());
-        let mut state = RouteDependencyCacheState::default();
-        state.entries.insert(
-            first.clone(),
-            super::RouteDependencyCacheEntry { keys: vec![] },
-        );
-        state.entries.insert(
-            second.clone(),
-            super::RouteDependencyCacheEntry { keys: vec![] },
-        );
-        state.insertion_order.push_back(first.clone());
-        state.insertion_order.push_back(second.clone());
-
-        assert!(evict_oldest_route_cache_entry(&mut state));
-
-        assert!(!state.entries.contains_key(&first));
-        assert!(state.entries.contains_key(&second));
-        assert_eq!(state.insertion_order.front(), Some(&second));
-    }
-} // route dependency cache eviction tests

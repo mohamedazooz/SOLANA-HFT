@@ -122,15 +122,15 @@ jobs:
           SCAN_WATCH_SECONDS: "90"
           # Avoid a second blocking inventory sweep inside this bounded measurement window.
           SCAN_RESCAN_SECONDS: "300"
-          # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
-          # Keep all discovered subscriptions, but consolidate them into fewer connections.
-          SCAN_WS_SHARD_SIZE: "1000"
+          # Public Devnet refused a third WS connection; keep the 320-account
+          # watch budget on one connection and pace accountSubscribe requests.
+          SCAN_WS_SHARD_SIZE: "320"
           # Keep inventory discovery complete, then quote a bounded 50-route sample.
           SCAN_MAX_ROUTE_CANDIDATES: "50"
           MAX_PRICE_IMPACT_BPS: "50"
           SCAN_PARALLEL_REEVAL_WORKERS: "4"
           SCAN_MAX_REEVALS_PER_TICK: "4"
-          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
+          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "320"
           WS_SUBSCRIBE_CONCURRENCY: "1"
           WS_SUBSCRIBE_PACING_MS: "300"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json
@@ -152,14 +152,14 @@ jobs:
           SCAN_DEVNET_SMOKE_ONLY: "0"
           SCAN_WATCH_SECONDS: "90"
           SCAN_RESCAN_SECONDS: "300"
-          # Public Devnet RPC is not sized for dozens of concurrent WS sockets.
-          # Keep all discovered subscriptions, but consolidate them into fewer connections.
-          SCAN_WS_SHARD_SIZE: "1000"
+          # Public Devnet refused a third WS connection; keep the 320-account
+          # watch budget on one connection and pace accountSubscribe requests.
+          SCAN_WS_SHARD_SIZE: "320"
           SCAN_MAX_ROUTE_CANDIDATES: "50"
           MAX_PRICE_IMPACT_BPS: "50"
           SCAN_PARALLEL_REEVAL_WORKERS: "4"
           SCAN_MAX_REEVALS_PER_TICK: "4"
-          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "100"
+          SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS: "320"
           WS_SUBSCRIBE_CONCURRENCY: "1"
           WS_SUBSCRIBE_PACING_MS: "300"
           SCAN_REPORT_FILE: ${{ runner.temp }}/devnet-multi-dex-measurement.json

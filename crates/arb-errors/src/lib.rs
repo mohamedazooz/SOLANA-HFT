@@ -40,6 +40,11 @@ pub enum ArbError {
     #[error("optimizer: {0}")]
     Optimizer(String),
 
+    #[error(
+        "no feasible loan amount from segment breakpoints: evaluated {evaluated}, infeasible {infeasible}"
+    )]
+    NoFeasibleSegmentBreakpoints { evaluated: usize, infeasible: usize },
+
     #[error("flash loan: {0}")]
     FlashLoan(#[from] FlashLoanError),
 
