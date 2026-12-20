@@ -10,6 +10,7 @@ use tracing::warn;
 pub mod capabilities;
 pub mod quota;
 pub mod rpc_transport;
+pub mod simulation;
 pub use rpc_transport::{PooledRpcTransport, RpcTransportPolicy};
 
 /// Fetches account snapshots and cluster clock context.

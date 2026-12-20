@@ -102,53 +102,29 @@ impl Simulator for RpcSimulator {
         let value =
             self.transport
                 .simulate_v1_wire(&sealed.unsigned_wire_base64(), "confirmed", false)?;
-        if let Some(err) = value.get("err") {
-            if !err.is_null() {
-                let logs = value
-                    .get("logs")
-                    .and_then(|l| l.as_array())
-                    .map(|l| {
-                        l.iter()
-                            .filter_map(|entry| entry.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    })
-                    .unwrap_or_default();
-                return Err(ArbError::Simulation(arb_errors::SimulationError::Failed(
-                    if logs.is_empty() {
-                        format!("{err}")
-                    } else {
-                        format!("{err}; logs=[{logs}]")
-                    },
-                )));
-            }
+        // Shared response decoding with the scanner simulation path (route
+        // unification; arb_provider::simulation is the single decoder).
+        let simulated = arb_provider::simulation::decode_simulation_result(&value);
+        if !simulated.err.is_null() {
+            let logs = simulated.logs.join(" | ");
+            return Err(ArbError::Simulation(arb_errors::SimulationError::Failed(
+                if logs.is_empty() {
+                    format!("{}", simulated.err)
+                } else {
+                    format!("{}; logs=[{logs}]", simulated.err)
+                },
+            )));
         }
-        let units_consumed = parse_simulation_units_consumed(&value)?;
-        let logs = value
-            .get("logs")
-            .and_then(|l| l.as_array())
-            .map(|l| {
-                l.iter()
-                    .filter_map(|entry| entry.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(SimulationReport {
-            units_consumed,
-            logs,
-        })
-    }
-}
-
-fn parse_simulation_units_consumed(value: &serde_json::Value) -> ArbResult<u64> {
-    value
-        .get("unitsConsumed")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
+        let units_consumed = simulated.units_consumed.ok_or_else(|| {
             ArbError::Simulation(arb_errors::SimulationError::Failed(
                 "simulateTransaction response is missing a valid unitsConsumed value".into(),
             ))
+        })?;
+        Ok(SimulationReport {
+            units_consumed,
+            logs: simulated.logs,
         })
+    }
 }
 
 /// RPC blockhash transport with short TTL caching (B1) and immediate
@@ -339,17 +315,25 @@ pub(crate) fn derive_ata(wallet: &Pubkey, mint: &Pubkey, token_program: &Pubkey)
 
 #[cfg(test)]
 mod simulation_cu_tests {
-    use super::parse_simulation_units_consumed;
+    use arb_provider::simulation::decode_simulation_result;
     use serde_json::json;
 
     #[test]
     fn simulation_cu_is_required_and_never_defaults_to_zero() {
+        // The shared decoder exposes unitsConsumed as Option; RpcSimulator
+        // fails closed when it is missing (never defaults to zero).
         assert_eq!(
-            parse_simulation_units_consumed(&json!({"unitsConsumed": 123})).unwrap(),
-            123
+            decode_simulation_result(&json!({"unitsConsumed": 123})).units_consumed,
+            Some(123)
         );
-        assert!(parse_simulation_units_consumed(&json!({"logs": []})).is_err());
-        assert!(parse_simulation_units_consumed(&json!({"unitsConsumed": null})).is_err());
+        assert_eq!(
+            decode_simulation_result(&json!({"logs": []})).units_consumed,
+            None
+        );
+        assert_eq!(
+            decode_simulation_result(&json!({"unitsConsumed": null})).units_consumed,
+            None
+        );
     }
 
     fn drain_http_request(stream: &mut std::net::TcpStream) -> String {
