@@ -4,6 +4,43 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `1c11b813`.
 Earlier-session findings (fixed at prior baselines) are kept at the bottom for
 history; their baselines are noted inline.
 
+## Fixed in this session (baseline `31772e3`, 2026-12-20)
+
+### F-004 · S1 · Meteora venue-API pagination silently dropped the terminal page's pools
+- **Where:** `apps/bot/src/universe.rs::fetch_meteora_pages` (helper
+  `process_meteora_page`); secondary: `classify_dex` program-id fallback.
+- **Evidence:** The terminal-page condition (`rows.is_empty() ||
+  body["hasNextPage"] == Some(false) || rows.len() < page_size`) executed
+  `break` BEFORE the page's rows were parsed and pushed into the inventory.
+  Every pool on the final page of the Meteora DLMM and DAMM v2 inventory APIs
+  was silently dropped from the generated inventory file. A single-page result
+  set (≤ `page_size` pools) lost all of its pools. Because
+  `bootstrap.rs` → `loops_from_inventory_file` / `parse_inventory` /
+  `select_route_universe` only ever see the written file, those pools were
+  absent from two-leg loop generation and the multi-hop route universe — no
+  two-pool DLMM loop could be built over them. The Raydium paginator
+  (`fetch_raydium_pages`) parses rows before its terminal check and was not
+  affected; the two implementations had drifted apart.
+- **Fix:** Extracted `process_meteora_page`, which parses the page's rows
+  first and only then evaluates the terminal condition (empty page,
+  `hasNextPage=false`, or short page); `fetch_meteora_pages` delegates to it,
+  matching the Raydium ordering. Also fixed `classify_dex` to recognize the
+  DLMM program id (`MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID`) in its
+  `program_id` fallback chain — previously only Raydium/DAMM ids were
+  recognized and the trailing `hint == "Meteora-DLMM"` branch was dead code —
+  and removed a duplicated doc-comment line on `two_leg_loops`.
+- **Tests:** 9 new regression tests in `apps/bot/src/universe.rs`:
+  `meteora_terminal_page_rows_are_kept`, `meteora_short_page_rows_are_kept`,
+  `meteora_full_page_with_next_is_not_terminal`,
+  `meteora_empty_page_is_terminal_without_rows`,
+  `meteora_pagination_keeps_rows_from_every_page_including_the_last`,
+  `meteora_page_without_data_array_is_an_error`,
+  `classify_dex_falls_back_to_the_dlmm_program_id`,
+  `classify_dex_rejects_an_unknown_program_id`,
+  `classify_dex_prefers_an_explicit_dex_hint`.
+  Workspace: 885 passed / 0 failed (baseline 867 / 0; +9 tests × the two bot
+  test binaries that include `universe.rs`).
+
 ## Fixed in this session
 
 ### F-002 · S2 · multi-hop (N>2) borrow-index instruction ordering was untested
