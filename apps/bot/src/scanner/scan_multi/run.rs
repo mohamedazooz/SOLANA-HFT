@@ -1312,6 +1312,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         crate::universe::write_inventory_snapshot(
             path.trim(),
             &format!("{cluster}-onchain-program-account-discovery"),
+            &cluster,
             &export_pools,
             &export_reserves,
         )?;

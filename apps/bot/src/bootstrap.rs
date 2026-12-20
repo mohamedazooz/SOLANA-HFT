@@ -230,11 +230,14 @@ pub(crate) fn bootstrap(
         .or_else(|| std::env::var("SCAN_INVENTORY_FILE").ok())
         .filter(|path| !path.trim().is_empty())
         .unwrap_or_else(|| "data/discovery-inventory.json".to_string());
+    if config.strategy.loops.is_empty() && !std::path::Path::new(&inv_path).exists() {
+        info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
+        crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages, config.cluster)?;
+    }
+    if std::path::Path::new(&inv_path).exists() {
+        crate::universe::validate_inventory_cluster_file(&inv_path, config.cluster)?;
+    }
     if config.strategy.loops.is_empty() {
-        if !std::path::Path::new(&inv_path).exists() {
-            info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
-            crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages)?;
-        }
         config.strategy.loops = if inventory_has_pools(&inv_path)? {
             crate::universe::loops_from_inventory_file(
                 &inv_path,
@@ -250,7 +253,6 @@ pub(crate) fn bootstrap(
             "built two-leg loops from discovery inventory"
         );
     }
-
     // Load the broader route graph even when two-leg loops were configured by
     // hand. A pool does not need a duplicate pair to be a valid middle hop.
     let route_universe_limit = std::env::var("SCAN_MAX_POOLS_PER_DEX")
