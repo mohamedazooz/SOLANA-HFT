@@ -86,7 +86,8 @@ the cost is actually zero, not when the quote failed.
 
 ## Sizing
 
-`A* = argmax net_X(A)` over a bounded candidate set.
+`A* = argmax net_X(A)` over a bounded candidate set that covers the full
+caller loan domain.
 
 DLMM net profit is not a smooth unimodal function:
 
@@ -99,9 +100,33 @@ DLMM net profit is not a smooth unimodal function:
 
 The adapter's depth boundaries (`bin_rate_and_input`, `lib.rs` lines 846-868)
 are fee-excluded ceilings of input that can be absorbed at the bin price.
-They are candidates for search. The admission quote is still `quote_exact_in`.
-A boundary that ignores the variable fee can sit slightly past the true
-break-even. The exact quote is the check.
+They are candidates for search, together with both integer neighbors and
+interior interval samples at 1/4, 1/2, and 3/4 of each liquidity interval.
+They are not a search ceiling. Depth utilization may shrink a reported depth
+hint, but sizes above that hint are still quoted when they sit inside the
+caller bounds. The admission quote is still `quote_exact_in`. A boundary that
+ignores the variable fee can sit slightly past the true break-even. The exact
+quote is the check. A non-positive scored net is diagnostic only.
+
+A two-hop route whose first profile is a linear bin ladder and whose second
+profile is a hyperbolic tick ladder may skip the `BigRational` composition.
+`marginal_stepper` walks those adapter segments, stops at the first pair
+where the fee-adjusted marginal product meets the flash-loan repayment
+slope, and solves that pair in closed form:
+
+```text
+Y* = Y_tick + R * (sqrt(p_bin * p_tick / repayment_slope) - 1)
+```
+
+`p_bin` and `p_tick` are the segments' own marginal rates. DLMM fees stay in
+`commons::FEE_PRECISION` (`1_000_000_000`) and CLMM fees stay in `1_000_000`.
+The stepper does not merge those denominators. The square root is the
+integer `isqrt(floor(numer * 2^512 / denom))`, not a 32-bit shift of a
+Q64.64 price. A Jito tip kink, an incomplete ladder whose terminal marginal
+is still above the repayment slope, or any overflow falls back to the
+rational solver. The result is a continuous-model candidate. On-chain CLMM
+rounding (input ceiling, output floor) is not claimed to equal this root.
+Admission remains one `quote_exact_in`.
 
 Exact-out is not available on the adapter. Sizing searches exact-in amounts.
 Do not binary-search an inverted exact-in as if it were `quote_exact_out`.

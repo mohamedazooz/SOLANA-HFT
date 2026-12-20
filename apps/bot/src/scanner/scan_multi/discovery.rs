@@ -125,6 +125,9 @@ pub(super) fn discover_devnet_inventory(
             reserves.push(LoanReserve {
                 key,
                 mint: state.liquidity.mint_pubkey,
+                flash_fee_sf: state.config.fees.flash_loan_fee_sf,
+                available_liquidity: state.available_liquidity(),
+                price_fresh: false,
             });
         }
     }
@@ -546,60 +549,17 @@ pub(super) fn select_route_universe(pools: Vec<Pool>, per_dex_limit: usize) -> (
     (kept, dropped)
 }
 
-/// Filters the raw inventory down to pools whose normalized mint pair appears in
-/// at least two pools and touches at least one active flash-loanable reserve,
-/// then keeps the top `per_dex_limit` pools per DEX sorted by liquidity rank.
-/// This prevents unroutable singletons from starving valid multi-pool token
-/// pairs before the per-DEX cap is applied.
+/// Keep the complete connected-graph input for route discovery. A pool
+/// whose mint pair appears only once can still be an essential intermediate
+/// edge in a 3..=6-hop cycle, so eligibility must not be based on duplicate
+/// mint pairs or direct contact with a loan mint. The explicit per-DEX limit
+/// is the only supported universe cut; zero retains every discovered pool.
 pub(super) fn select_monitored_pools(
     pools: Vec<Pool>,
-    reserves: &HashMap<Pubkey, LoanReserve>,
+    _reserves: &HashMap<Pubkey, LoanReserve>,
     per_dex_limit: usize,
 ) -> (Vec<Pool>, usize) {
-    let mut pair_counts: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
-    for pool in &pools {
-        let pair = if pool.mint_x < pool.mint_y {
-            (pool.mint_x, pool.mint_y)
-        } else {
-            (pool.mint_y, pool.mint_x)
-        };
-        *pair_counts.entry(pair).or_default() += 1;
-    }
-
-    let mut routable = Vec::new();
-    let mut unroutable = 0usize;
-    for pool in &pools {
-        let pair = if pool.mint_x < pool.mint_y {
-            (pool.mint_x, pool.mint_y)
-        } else {
-            (pool.mint_y, pool.mint_x)
-        };
-        let has_reserve =
-            reserves.contains_key(&pool.mint_x) || reserves.contains_key(&pool.mint_y);
-        if pair_counts.get(&pair).copied().unwrap_or(0) > 1 && has_reserve {
-            routable.push(pool.clone());
-        } else {
-            unroutable += 1;
-        }
-    }
-
-    // If no pair currently touches an active flash reserve, retain the full
-    // graph as a fallback: singleton pools may still be intermediate hops in
-    // longer cycles. Do not report those retained pools as dropped.
-    let (candidate_pools, eligibility_dropped) = if routable.is_empty() {
-        (pools, 0)
-    } else {
-        (routable, unroutable)
-    };
-
-    // Zero is the documented "unlimited" setting. The generic cap helper
-    // treats zero as a literal zero-cap, so bypass it explicitly here.
-    if per_dex_limit == 0 {
-        return (candidate_pools, eligibility_dropped);
-    }
-
-    let (kept, cap_dropped) = keep_most_liquid_per_dex(candidate_pools, per_dex_limit);
-    (kept, eligibility_dropped.saturating_add(cap_dropped))
+    select_route_universe(pools, per_dex_limit)
 }
 
 pub(super) fn discovery_snapshot(
@@ -707,6 +667,9 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
         .map(|reserve| LoanReserve {
             key: reserve.key,
             mint: reserve.mint,
+            flash_fee_sf: 0,
+            available_liquidity: 0,
+            price_fresh: false,
         })
         .collect();
     Ok((pools, reserves))
@@ -750,11 +713,74 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
     monitored
 }
 
-/// Drain the dirty set for one loop iteration, capped at `budget` routes.
-/// Routes beyond the budget are returned to the set so they are re-evaluated
-/// in a later iteration instead of starving the WebSocket event drain.
+/// Test helper for selecting a dirty-route budget without in-flight workers.
+#[cfg(test)]
 pub(super) fn take_dirty_budget(
-    dirty_routes: &mut HashSet<usize>,
+    dirty_routes: &mut BTreeSet<usize>,
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
+    take_dirty_budget_excluding(dirty_routes, &HashSet::new(), budget, next_route_cursor)
+}
+
+/// Prefer routes dirtied by a live account update, then fill the remaining
+/// budget with the existing round-robin cursor. When both classes are waiting
+/// and the budget is greater than one, one slot stays reserved for older dirty
+/// routes so a burst of updates cannot starve the rest of the universe.
+pub(super) fn take_dirty_budget_preferring_events(
+    dirty_routes: &mut BTreeSet<usize>,
+    event_priority_routes: &mut HashSet<usize>,
+    in_flight_routes: &HashSet<usize>,
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
+    if budget == 0 || dirty_routes.is_empty() {
+        event_priority_routes.retain(|route| dirty_routes.contains(route));
+        return Vec::new();
+    }
+
+    let stale_waiting = dirty_routes
+        .iter()
+        .any(|route| !in_flight_routes.contains(route) && !event_priority_routes.contains(route));
+    let event_budget = if budget > 1 && stale_waiting {
+        budget - 1
+    } else {
+        budget
+    };
+
+    let mut selected = dirty_routes
+        .iter()
+        .copied()
+        .filter(|route| !in_flight_routes.contains(route) && event_priority_routes.contains(route))
+        .take(event_budget)
+        .collect::<Vec<_>>();
+    for route in &selected {
+        dirty_routes.remove(route);
+        event_priority_routes.remove(route);
+    }
+
+    let remaining = budget.saturating_sub(selected.len());
+    if remaining > 0 {
+        let rest = take_dirty_budget_excluding(
+            dirty_routes,
+            in_flight_routes,
+            remaining,
+            next_route_cursor,
+        );
+        for route in &rest {
+            event_priority_routes.remove(route);
+        }
+        selected.extend(rest);
+    }
+    event_priority_routes.retain(|route| dirty_routes.contains(route));
+    selected
+}
+
+/// Select dirty routes that are not already queued or executing. An update to
+/// an in-flight route keeps it dirty; its old result is discarded by revision.
+pub(super) fn take_dirty_budget_excluding(
+    dirty_routes: &mut BTreeSet<usize>,
+    in_flight_routes: &HashSet<usize>,
     budget: usize,
     next_route_cursor: &mut usize,
 ) -> Vec<usize> {
@@ -762,18 +788,16 @@ pub(super) fn take_dirty_budget(
         return Vec::new();
     }
 
-    let mut drained: Vec<usize> = dirty_routes.drain().collect();
-    drained.sort_unstable();
+    let selected = dirty_routes
+        .range(*next_route_cursor..)
+        .chain(dirty_routes.range(..*next_route_cursor))
+        .filter(|route| !in_flight_routes.contains(route))
+        .take(budget)
+        .copied()
+        .collect::<Vec<_>>();
 
-    // Rotate at the next route index so a small per-tick budget cannot keep
-    // selecting the same low indexes while higher indexes remain dirty.
-    let split = drained.partition_point(|route| *route < *next_route_cursor);
-    drained.rotate_left(split);
-
-    let selected_len = budget.min(drained.len());
-    let selected = drained[..selected_len].to_vec();
-    for route in &drained[selected_len..] {
-        dirty_routes.insert(*route);
+    for route in &selected {
+        dirty_routes.remove(route);
     }
 
     if let Some(last_selected) = selected.last() {
@@ -784,7 +808,7 @@ pub(super) fn take_dirty_budget(
 
 pub(super) fn mark_routes_dirty<I>(
     routes: I,
-    dirty_routes: &mut HashSet<usize>,
+    dirty_routes: &mut BTreeSet<usize>,
     dirty_since: &mut HashMap<usize, Instant>,
     now: Instant,
 ) -> (usize, usize)

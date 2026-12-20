@@ -30,10 +30,11 @@ pub use clmm::RaydiumClmmAdapter;
 pub use cpmm::RaydiumCpmmAdapter;
 
 use arb_errors::{ArbError, ArbResult, DecodeError, MathError};
+use arb_types::SnapshotView;
+use solana_program_pack::Pack;
 use solana_pubkey::Pubkey;
 use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
-use spl_token_2022::solana_program::program_pack::Pack;
 use spl_token_2022::state::{Account as TokenAccountState, AccountState, Mint};
 
 /// Raydium CPMM (`cp-swap`) program, mainnet.
@@ -55,6 +56,11 @@ pub const CLMM_SWAP_V2_IX: [u8; 8] = [43, 4, 237, 11, 26, 201, 30, 98];
 pub const CPMM_POOL_STATE_LEN: usize = 637;
 /// CLMM `PoolState` account length, per `PoolState::LEN` in the clmm source.
 pub const CLMM_POOL_STATE_LEN: usize = 1544;
+/// CLMM `ObservationState` account length, per `ObservationState::LEN`.
+pub const CLMM_OBSERVATION_STATE_LEN: usize = 4483;
+/// Byte offset of `ObservationState.pool_id` after discriminator, initialized,
+/// recent_epoch, and observation_index.
+pub const CLMM_OBSERVATION_POOL_ID_OFFSET: usize = 19;
 /// CLMM `TickArrayState` account length.
 pub const CLMM_TICK_ARRAY_LEN: usize = 10240;
 /// CLMM `TickArrayBitmapExtension` account length
@@ -79,6 +85,14 @@ pub const CLMM_BITMAP_EXTENSION_DISC: [u8; 8] = [60, 150, 36, 219, 97, 128, 139,
 /// Anchor discriminator of the CLMM `AmmConfig` account (identical to the
 /// CPMM `AmmConfig` discriminator).
 pub const CLMM_AMM_CONFIG_DISC: [u8; 8] = [218, 244, 33, 104, 203, 203, 43, 111];
+/// Seed of the CPMM/CLMM `SupportMintAssociated` registry PDA.
+pub const SUPPORT_MINT_SEED: &[u8] = b"support_mint";
+/// `SupportMintAssociated::LEN` from the pinned cp-swap source:
+/// discriminator + bump + mint + 8×u64 padding.
+pub const SUPPORT_MINT_ASSOCIATED_LEN: usize = 8 + 1 + 32 + 64;
+/// Anchor discriminator of `SupportMintAssociated`
+/// (`sha256("account:SupportMintAssociated")[..8]`).
+pub const SUPPORT_MINT_ASSOCIATED_DISC: [u8; 8] = [134, 40, 183, 79, 12, 112, 162, 53];
 
 /// Reads a little-endian `u64` at `offset` from packed account bytes.
 pub(crate) fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
@@ -146,14 +160,13 @@ fn too_short(need: usize, got: usize) -> ArbError {
 
 /// Ensures `data` starts with the 8-byte anchor discriminator `expected`.
 pub(crate) fn require_discriminator(data: &[u8], expected: [u8; 8]) -> ArbResult<()> {
-    let actual: Vec<u8> = data.iter().take(8).copied().collect();
-    if actual.len() < 8 || actual[..8] != expected {
-        return Err(ArbError::Decode(DecodeError::Discriminator {
-            expected,
-            actual,
-        }));
+    if data.get(..8) == Some(&expected) {
+        return Ok(());
     }
-    Ok(())
+    Err(ArbError::Decode(DecodeError::Discriminator {
+        expected,
+        actual: data.iter().take(8).copied().collect(),
+    }))
 }
 
 fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
@@ -161,11 +174,69 @@ fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
         && Option::<Pubkey>::from(hook.program_id).is_none()
 }
 
-/// Decodes a mint snapshot (SPL Token or Token-2022), rejecting active transfer
-/// hooks. Returns the borrowed mint bytes plus the decoded base `Mint`.
+fn raydium_mint_extension_allowed(extension: ExtensionType) -> bool {
+    matches!(
+        extension,
+        ExtensionType::TransferFeeConfig
+            | ExtensionType::MetadataPointer
+            | ExtensionType::TokenMetadata
+            | ExtensionType::InterestBearingConfig
+            | ExtensionType::ScaledUiAmount
+    )
+}
+
+/// PDA of the per-mint `SupportMintAssociated` registry account.
+pub(crate) fn support_mint_pda(program_id: &Pubkey, mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(&[SUPPORT_MINT_SEED, mint.as_ref()], program_id).0
+}
+
+/// True when the snapshot holds a program-owned registry account for `mint`.
+pub(crate) fn support_mint_registered(
+    view: &SnapshotView,
+    program_id: &Pubkey,
+    mint: &Pubkey,
+) -> bool {
+    let key = support_mint_pda(program_id, mint);
+    let Some(snap) = view.get(&key) else {
+        return false;
+    };
+    if snap.owner != *program_id || snap.data.len() < SUPPORT_MINT_ASSOCIATED_LEN {
+        return false;
+    }
+    if snap.data.get(..8) != Some(&SUPPORT_MINT_ASSOCIATED_DISC) {
+        return false;
+    }
+    read_pubkey(&snap.data, 9).ok() == Some(*mint)
+}
+
+/// Decodes a mint snapshot (SPL Token or Token-2022). Token-2022 mints must
+/// carry only the Raydium allow-list, unless `registry_ok` records a matching
+/// `SupportMintAssociated` account. Active transfer hooks stay rejected
+/// because this adapter does not supply hook extra accounts.
 pub(crate) fn decode_mint<'a>(
     snap: &'a arb_types::AccountSnapshot,
     expected_owner: &Pubkey,
+) -> ArbResult<(&'a [u8], Mint)> {
+    decode_mint_with_registry(snap, expected_owner, false)
+}
+
+pub(crate) fn decode_mint_for_pool<'a>(
+    snap: &'a arb_types::AccountSnapshot,
+    expected_owner: &Pubkey,
+    program_id: &Pubkey,
+    view: &SnapshotView,
+) -> ArbResult<(&'a [u8], Mint)> {
+    if support_mint_registered(view, program_id, &snap.pubkey) {
+        decode_mint_with_registry(snap, expected_owner, true)
+    } else {
+        decode_mint(snap, expected_owner)
+    }
+}
+
+fn decode_mint_with_registry<'a>(
+    snap: &'a arb_types::AccountSnapshot,
+    expected_owner: &Pubkey,
+    registry_ok: bool,
 ) -> ArbResult<(&'a [u8], Mint)> {
     if snap.owner != *expected_owner {
         return Err(ArbError::Decode(DecodeError::Owner {
@@ -196,6 +267,18 @@ pub(crate) fn decode_mint<'a>(
             if !transfer_hook_is_fully_revoked(hook) {
                 return Err(ArbError::Protocol(format!(
                     "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                    snap.pubkey
+                )));
+            }
+        }
+        if !registry_ok {
+            if let Some(blocked) = extension_types
+                .iter()
+                .copied()
+                .find(|extension| !raydium_mint_extension_allowed(*extension))
+            {
+                return Err(ArbError::Protocol(format!(
+                    "mint {} has unsupported Token-2022 extension {blocked:?}; Raydium allow-list is TransferFeeConfig, MetadataPointer, TokenMetadata, InterestBearingConfig, ScaledUiAmount",
                     snap.pubkey
                 )));
             }
@@ -277,12 +360,23 @@ pub(crate) fn transfer_fee(mint_data: &[u8], epoch: u64, amount: u64) -> ArbResu
             reason: format!("transfer-fee read: {e}"),
         })
     })?;
-    let config = match unpacked
+    let extension_types = unpacked.get_extension_types().map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_extensions",
+            reason: format!("transfer-fee TLV: {e}"),
+        })
+    })?;
+    if !extension_types.contains(&ExtensionType::TransferFeeConfig) {
+        return Ok(0);
+    }
+    let config = unpacked
         .get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(0),
-    };
+        .map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "transfer_fee_config",
+                reason: format!("active schedule decode: {e}"),
+            })
+        })?;
     // `calculate_fee` returns `None` only when the fee computation itself
     // overflows (amount * bps exceeds u64). Reject explicitly with a typed
     // math error instead of substituting u64::MAX and relying on a
@@ -342,5 +436,211 @@ mod transfer_hook_revocation_tests {
             ..TransferHook::default()
         };
         assert!(!transfer_hook_is_fully_revoked(&active_authority));
+    }
+
+    #[test]
+    fn decode_mint_rejects_disallowed_token2022_extensions() {
+        use crate::decode_mint;
+        use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use spl_token_2022::extension::{
+            confidential_transfer::ConfidentialTransferMint, non_transferable::NonTransferable,
+            pausable::PausableConfig, permanent_delegate::PermanentDelegate,
+            BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::Mint;
+        use std::sync::Arc;
+
+        let mint = Pubkey::new_unique();
+        for ext in [
+            ExtensionType::NonTransferable,
+            ExtensionType::ConfidentialTransferMint,
+            ExtensionType::PermanentDelegate,
+            ExtensionType::Pausable,
+        ] {
+            let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext]).expect("len");
+            let mut data = vec![0u8; len];
+            {
+                let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                    .expect("uninit");
+                state.base.is_initialized = true;
+                state.base.decimals = 6;
+                state.pack_base();
+                state.init_account_type().expect("type");
+                match ext {
+                    ExtensionType::NonTransferable => {
+                        state.init_extension::<NonTransferable>(true).expect("ext");
+                    }
+                    ExtensionType::ConfidentialTransferMint => {
+                        state
+                            .init_extension::<ConfidentialTransferMint>(true)
+                            .expect("ext");
+                    }
+                    ExtensionType::PermanentDelegate => {
+                        state
+                            .init_extension::<PermanentDelegate>(true)
+                            .expect("ext");
+                    }
+                    ExtensionType::Pausable => {
+                        state.init_extension::<PausableConfig>(true).expect("ext");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let snap = AccountSnapshot {
+                pubkey: mint,
+                owner: spl_token_2022::ID,
+                data: Arc::from(data),
+                slot: Slot(1),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            };
+            assert!(
+                decode_mint(&snap, &spl_token_2022::ID).is_err(),
+                "expected {ext:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_mint_rejects_default_account_state_without_registry() {
+        use crate::decode_mint;
+        use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use spl_token_2022::extension::{
+            default_account_state::DefaultAccountState, BaseStateWithExtensionsMut, ExtensionType,
+            StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::{AccountState, Mint};
+        use std::sync::Arc;
+
+        let mint = Pubkey::new_unique();
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::DefaultAccountState])
+                .expect("len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state =
+                StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninit");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("type");
+            state
+                .init_extension::<DefaultAccountState>(true)
+                .expect("ext")
+                .state = AccountState::Initialized.into();
+        }
+        let snap = AccountSnapshot {
+            pubkey: mint,
+            owner: spl_token_2022::ID,
+            data: Arc::from(data),
+            slot: Slot(1),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("test"),
+            received_at_ns: UnixTimestampNs(0),
+        };
+        assert!(decode_mint(&snap, &spl_token_2022::ID).is_err());
+
+        let registry_key = crate::support_mint_pda(&crate::CPMM_PROGRAM_ID, &mint);
+        let mut registry = vec![0u8; crate::SUPPORT_MINT_ASSOCIATED_LEN];
+        registry[..8].copy_from_slice(&crate::SUPPORT_MINT_ASSOCIATED_DISC);
+        registry[9..41].copy_from_slice(mint.as_ref());
+        let view = arb_types::SnapshotView::new(
+            arb_types::ClockContext {
+                slot: Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            [(
+                registry_key,
+                AccountSnapshot {
+                    pubkey: registry_key,
+                    owner: crate::CPMM_PROGRAM_ID,
+                    data: Arc::from(registry),
+                    slot: Slot(1),
+                    write_version: WriteVersion(1),
+                    provider: ProviderId::new("test"),
+                    received_at_ns: UnixTimestampNs(0),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(crate::decode_mint_for_pool(
+            &snap,
+            &spl_token_2022::ID,
+            &crate::CPMM_PROGRAM_ID,
+            &view
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn decode_mint_accepts_scaled_ui_amount_allowed_by_raydium() {
+        use crate::decode_mint;
+        use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
+        use spl_token_2022::extension::{
+            scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensionsMut, ExtensionType,
+            StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::Mint;
+        use std::sync::Arc;
+
+        let mint = Pubkey::new_unique();
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::ScaledUiAmount])
+                .expect("len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state =
+                StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninit");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("type");
+            state
+                .init_extension::<ScaledUiAmountConfig>(true)
+                .expect("ext");
+        }
+        let snap = AccountSnapshot {
+            pubkey: mint,
+            owner: spl_token_2022::ID,
+            data: Arc::from(data),
+            slot: Slot(1),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("test"),
+            received_at_ns: UnixTimestampNs(0),
+        };
+        assert!(decode_mint(&snap, &spl_token_2022::ID).is_ok());
+    }
+
+    #[test]
+    fn transfer_fee_is_zero_only_when_the_extension_is_absent() {
+        use crate::transfer_fee;
+        use solana_program_pack::Pack;
+        use spl_token_2022::state::Mint;
+
+        let mut data = vec![0u8; Mint::LEN];
+        let mint = Mint {
+            is_initialized: true,
+            decimals: 6,
+            ..Mint::default()
+        };
+        Mint::pack(mint, &mut data).expect("pack mint");
+        assert_eq!(transfer_fee(&data, 0, 1_000).expect("classic mint"), 0);
+        assert!(transfer_fee(&[1, 2, 3], 0, 1_000).is_err());
+    }
+
+    #[test]
+    fn require_discriminator_checks_prefix_without_alloc_on_match() {
+        use crate::require_discriminator;
+        let expected = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut data = expected.to_vec();
+        data.extend_from_slice(&[9, 10]);
+        assert!(require_discriminator(&data, expected).is_ok());
+        assert!(require_discriminator(&data[..7], expected).is_err());
+        let mut wrong = data;
+        wrong[0] = 99;
+        assert!(require_discriminator(&wrong, expected).is_err());
     }
 }

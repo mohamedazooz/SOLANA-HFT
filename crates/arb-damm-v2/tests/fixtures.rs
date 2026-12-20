@@ -13,12 +13,12 @@ use arb_types::{
     AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, SwapForY, UnixTimestampNs,
     WriteVersion,
 };
+use solana_program_option::COption;
 use solana_pubkey::Pubkey;
 use spl_token_2022::extension::{
     transfer_fee::{TransferFee, TransferFeeConfig},
     BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
 };
-use spl_token_2022::solana_program::program_option::COption;
 use spl_token_2022::state::Mint as MintState;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -316,6 +316,8 @@ fn real_mainnet_pool_decodes_and_quotes() {
         .quote_exact_in(&pool, &view, 1_000_000, SwapForY(true))
         .expect("quote");
     assert!(quote.amount_out > 0);
+    assert!(quote.price_impact_bps.is_some());
+    assert!(quote.execution_price_x64.is_some());
     assert_eq!(quote.consumed_input, 1_000_000);
     assert_eq!(quote.fee + quote.protocol_fee, {
         // 0.04% of the pre-fee output, ceiled; protocol keeps 20%.
@@ -374,6 +376,8 @@ fn compounding_both_token_quote_matches_hand_computation() {
     assert_eq!(quote.amount_out, 90_909 - 37);
     assert_eq!(quote.fee, 30);
     assert_eq!(quote.protocol_fee, 7);
+    assert!(quote.price_impact_bps.is_some());
+    assert!(quote.execution_price_x64.is_some());
 
     let discovered = adapter
         .discover_account_keys(&f.pool, &view, SwapForY(true))

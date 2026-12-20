@@ -580,14 +580,14 @@ pub(crate) fn bootstrap(
         engine = engine.with_tip_floor_source(Arc::new(JitoTipFloorSource::new()));
     }
 
-    let landing_source = RpcLandingStatusSource {
-        transport: Arc::clone(&transport),
-        bundle_engine_url: if config.jito.bundle_enabled {
+    let landing_source = RpcLandingStatusSource::new(
+        Arc::clone(&transport),
+        if config.jito.bundle_enabled {
             Some(config.jito.block_engine_url.clone())
         } else {
             None
         },
-    };
+    );
     if let Some(bind) = &config.strategy.metrics_bind {
         spawn_metrics_server(
             bind,

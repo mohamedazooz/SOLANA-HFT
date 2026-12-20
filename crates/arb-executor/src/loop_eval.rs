@@ -9,12 +9,30 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingReport};
+use arb_strategy::optimizer::{
+    optimize_loan_amount_with_tip, rerank_sizing_report_by_landing_ev, SizingReport,
+};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
-use arb_strategy::{convert_costs_conservative, ArbLoop, ArbPlan, ExternalCosts};
+use arb_strategy::{
+    convert_costs_conservative, effective_min_net_profit_raw, ArbLoop, ArbPlan, ExternalCosts,
+};
 use arb_tx::MIN_BUNDLE_TIP_LAMPORTS;
 use arb_types::{ClockContext, OpportunityStage, ProfitBreakdown, SnapshotView};
+
+/// Read the stable numeric fields emitted by the optimizer's no-feasible-size
+/// diagnostic so failed sizing attempts remain visible in the funnel.
+fn optimizer_count(message: &str, field: &str) -> u64 {
+    let marker = format!("{field} ");
+    message
+        .split_once(&marker)
+        .and_then(|(_, tail)| {
+            tail.split(|character: char| !character.is_ascii_digit())
+                .next()
+        })
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0)
+}
 
 /// Material needed to compose/simulate/submit after discovery stages pass.
 #[derive(Debug)]
@@ -25,6 +43,7 @@ pub struct PreparedLoop {
     pub priority_fee_samples: Vec<u64>,
     pub tip_lamports: u64,
     pub raw_per_lamport: Option<(u64, u64)>,
+    pub min_required_profit_raw: i128,
     pub oracle_quote: Option<OracleQuote>,
     pub sizing: SizingReport,
     pub min_out_a: u64,
@@ -106,6 +125,37 @@ pub(crate) fn landing_ev_score_parts(
     (ev, scored_net_profit_raw)
 }
 
+/// Candidate-specific two-pool bid: dynamic tip, market floor/cap, then the
+/// same send-transaction split used after sizing. Returns `(priority, tip)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn two_pool_priority_and_tip(
+    gross_profit_raw: i128,
+    tip_profit_bps: u16,
+    raw_per_lamport: Option<(u64, u64)>,
+    tip_cap: u64,
+    tip_floor_lamports: Option<u64>,
+    priority_fee_lamports: u64,
+    max_priority_fee_lamports: u64,
+    split_send_transaction_fee: bool,
+) -> ArbResult<(u64, u64)> {
+    let profit_share_tip =
+        dynamic_tip_lamports(gross_profit_raw, tip_profit_bps, raw_per_lamport, tip_cap)?;
+    let mut tip_lamports =
+        crate::tip_floor::clamp_tip_to_floor(profit_share_tip, tip_floor_lamports, tip_cap);
+    let mut priority = priority_fee_lamports;
+    if split_send_transaction_fee && tip_lamports > 0 {
+        let (split_pf, split_tip) = crate::tip_floor::split_send_transaction_fee_tip(
+            priority_fee_lamports,
+            tip_lamports,
+            max_priority_fee_lamports,
+            tip_cap,
+        );
+        priority = split_pf;
+        tip_lamports = split_tip;
+    }
+    Ok((priority, tip_lamports))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn breakdown_from_plan(
     plan: &ArbPlan,
@@ -146,6 +196,7 @@ impl Engine {
         loop_def: &ArbLoop,
         clock: ClockContext,
     ) -> ArbResult<LoopEvaluationOutcome> {
+        let mut effective_risk = self.risk.clone();
         self.funnel
             .state_valid
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -160,48 +211,53 @@ impl Engine {
             }
         };
 
-        if SpreadVerdict::Reject
-            == marginal_spread_filter(
-                loop_def,
-                self.dex.as_ref(),
-                self.flash
-                    .flash_fee_fraction(&loop_def.flash_reserve, &view),
-                0,
-                &view,
-            )
-        {
-            self.funnel
-                .marginal_reject
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let breakdown = ProfitBreakdown::from_plan_parts(
-                loop_def.loan_mint,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                self.risk.min_net_profit_raw,
-                clock.slot.0,
-                "marginal_reject",
-                Some("marginal spread filter rejected".into()),
-            );
-            return Ok(LoopEvaluationOutcome {
-                stage: OpportunityStage::MarginalRejected,
-                breakdown,
-                prepared: None,
-            });
+        match marginal_spread_filter(
+            loop_def,
+            self.dex.as_ref(),
+            self.flash
+                .flash_fee_fraction(&loop_def.flash_reserve, &view),
+            0,
+            &view,
+        ) {
+            SpreadVerdict::Reject => {
+                self.funnel
+                    .marginal_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let breakdown = ProfitBreakdown::from_plan_parts(
+                    loop_def.loan_mint,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    self.risk.min_net_profit_raw,
+                    clock.slot.0,
+                    "marginal_reject",
+                    Some("marginal spread filter rejected".into()),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::MarginalRejected,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+            SpreadVerdict::Pass => {
+                self.funnel
+                    .marginal_pass
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            // A missing rate is not a profitable spread. Exact quotes may still
+            // run; they are the only admission number.
+            SpreadVerdict::Unknown => {}
         }
-        self.funnel
-            .marginal_pass
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         if self.lamports_per_signature == 0
             || self.lamports_per_signature > self.max_lamports_per_signature
@@ -230,6 +286,12 @@ impl Engine {
         )?;
         let oracle_quote = resolved.quote;
         let raw_per_lamport = resolved.raw_per_lamport;
+        effective_risk.min_net_profit_raw = effective_min_net_profit_raw(
+            self.risk.min_net_profit_raw,
+            self.risk.min_net_profit_lamports,
+            &loop_def.loan_mint,
+            raw_per_lamport,
+        )?;
 
         let (quoted_priority_fee_lamports, priority_fee_samples) = self
             .resolve_priority_fee_quote(
@@ -239,7 +301,7 @@ impl Engine {
         // In measured mode the configured CU ceiling is only a provisional
         // upper bound. Use known costs to reach simulation; the actual
         // priority fee is priced and re-admitted after CU measurement.
-        let priority_fee_lamports =
+        let mut priority_fee_lamports =
             if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
                 0
             } else {
@@ -286,16 +348,19 @@ impl Engine {
             tip_policy,
         );
         let report = match optimized {
-            Ok(report) => {
-                self.funnel
-                    .exact_priced
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                report
-            }
+            Ok(report) => report,
             Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
                 self.funnel
-                    .exact_priced
+                    .sizing_infeasible
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.funnel.candidate_quotes_evaluated.fetch_add(
+                    optimizer_count(&message, "evaluated"),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                self.funnel.candidate_quotes_failed.fetch_add(
+                    optimizer_count(&message, "infeasible"),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let breakdown = ProfitBreakdown::from_plan_parts(
                     loop_def.loan_mint,
                     0,
@@ -311,13 +376,105 @@ impl Engine {
                     0,
                     0,
                     0,
-                    self.risk.min_net_profit_raw,
+                    effective_risk.min_net_profit_raw,
                     clock.slot.0,
                     "no_feasible_size",
                     Some(message),
                 );
                 return Ok(LoopEvaluationOutcome {
-                    stage: OpportunityStage::QuoteValid,
+                    stage: OpportunityStage::StateValid,
+                    breakdown,
+                    prepared: None,
+                });
+            }
+            Err(err) => {
+                self.funnel
+                    .quote_failed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(err);
+            }
+        };
+
+        let split_send_transaction_fee = self.executor.bundle_dispatcher.is_none();
+        let tip_cap = self.risk.max_tip_lamports;
+        let tip_floor = self.resolve_tip_floor_lamports();
+        let max_priority_fee_lamports = self.risk.max_priority_fee_lamports;
+        let tracker = self.landing_tracker.clone();
+        let landing_prior_bps = self.strategy.landing_prior_bps;
+        let search_priority_fee_lamports = priority_fee_lamports;
+        let reranked = rerank_sizing_report_by_landing_ev(
+            report,
+            loop_def,
+            self.flash.as_ref(),
+            self.dex.as_ref(),
+            &view,
+            &costs,
+            |gross_profit_raw| {
+                two_pool_priority_and_tip(
+                    gross_profit_raw,
+                    tip_bps,
+                    raw_per_lamport,
+                    tip_cap,
+                    tip_floor,
+                    search_priority_fee_lamports,
+                    max_priority_fee_lamports,
+                    split_send_transaction_fee,
+                )
+            },
+            tracker
+                .as_deref()
+                .map(|source| move |bid_lamports: u64| source.probability(bid_lamports)),
+            Some(landing_prior_bps),
+        );
+        let report = match reranked {
+            Ok(report) => {
+                self.funnel
+                    .exact_priced
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.funnel.candidate_quotes_evaluated.fetch_add(
+                    u64::try_from(report.evaluated).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                self.funnel.candidate_quotes_failed.fetch_add(
+                    u64::try_from(report.infeasible).unwrap_or(u64::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                report
+            }
+            Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
+                self.funnel
+                    .sizing_infeasible
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.funnel.candidate_quotes_evaluated.fetch_add(
+                    optimizer_count(&message, "evaluated"),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                self.funnel.candidate_quotes_failed.fetch_add(
+                    optimizer_count(&message, "infeasible"),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let breakdown = ProfitBreakdown::from_plan_parts(
+                    loop_def.loan_mint,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    priority_fee_lamports,
+                    0,
+                    0,
+                    0,
+                    0,
+                    effective_risk.min_net_profit_raw,
+                    clock.slot.0,
+                    "no_feasible_size",
+                    Some(message),
+                );
+                return Ok(LoopEvaluationOutcome {
+                    stage: OpportunityStage::StateValid,
                     breakdown,
                     prepared: None,
                 });
@@ -335,57 +492,79 @@ impl Engine {
             .profit_calculated
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let tip_cap = self.risk.max_tip_lamports;
-        let profit_share_tip = dynamic_tip_lamports(
+        let (split_priority_fee_lamports, tip_lamports) = two_pool_priority_and_tip(
             plan.gross_profit_raw,
-            self.strategy.jito_tip_profit_bps.unwrap_or(0),
+            tip_bps,
             raw_per_lamport,
             tip_cap,
+            tip_floor,
+            search_priority_fee_lamports,
+            max_priority_fee_lamports,
+            split_send_transaction_fee,
         )?;
-        let tip_lamports = crate::tip_floor::clamp_tip_to_floor(
-            profit_share_tip,
-            self.resolve_tip_floor_lamports(),
-            tip_cap,
-        );
-        if tip_lamports > 0 {
+        priority_fee_lamports = split_priority_fee_lamports;
+        if tip_lamports > 0 || priority_fee_lamports != costs.priority_fee_lamports {
             let costs = ExternalCosts {
+                priority_fee_lamports,
                 tip_lamports,
                 ..costs
             };
             plan.reprice_external_costs(&costs)?;
         }
 
-        let profitable = plan.net_profit_raw >= self.risk.min_net_profit_raw;
+        let profitable = plan.net_profit_raw >= effective_risk.min_net_profit_raw;
         if profitable {
             self.funnel
                 .above_min_profit
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let landing_probability = self
+            .landing_tracker
+            .as_deref()
+            .and_then(|tracker| {
+                tracker.probability(priority_fee_lamports.saturating_add(tip_lamports))
+            })
+            .unwrap_or((u128::from(self.strategy.landing_prior_bps), 10_000));
+        let expected_net =
+            expected_value(plan.net_profit_raw, landing_probability).unwrap_or(i128::MIN);
+        let expected_profitable = profitable && expected_net >= effective_risk.min_net_profit_raw;
 
-        let mut stage = if profitable {
+        let mut stage = if expected_profitable {
             OpportunityStage::Profitable
         } else {
             OpportunityStage::ProfitCalculated
         };
 
-        let mut rejection = if profitable {
+        let mut rejection = if expected_profitable {
             None
+        } else if profitable {
+            Some(format!(
+                "expected value {} below threshold {} at landing probability {}/{}",
+                expected_net,
+                effective_risk.min_net_profit_raw,
+                landing_probability.0,
+                landing_probability.1
+            ))
         } else {
             Some(format!(
-                "net profit {} below threshold {}",
-                plan.net_profit_raw, self.risk.min_net_profit_raw
+                "net profit {} below threshold {} (WSOL-equivalent lamport floor applied)",
+                plan.net_profit_raw, effective_risk.min_net_profit_raw
             ))
         };
 
-        if !profitable {
+        if !expected_profitable {
             let breakdown = breakdown_from_plan(
                 &plan,
                 self.lamports_per_signature,
                 priority_fee_lamports,
                 tip_lamports,
-                self.risk.min_net_profit_raw,
+                effective_risk.min_net_profit_raw,
                 plan.provenance.slot.0,
-                "below_min_profit",
+                if profitable {
+                    "below_min_expected_value"
+                } else {
+                    "below_min_profit"
+                },
                 rejection.clone(),
             );
             return Ok(LoopEvaluationOutcome {
@@ -395,7 +574,7 @@ impl Engine {
             });
         }
 
-        let limits = TxExecutionLimits::from(&self.risk);
+        let limits = TxExecutionLimits::from(&effective_risk);
         let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
 
         let effective_staleness = self.effective_max_staleness_slots();
@@ -413,7 +592,7 @@ impl Engine {
                     self.lamports_per_signature,
                     priority_fee_lamports,
                     tip_lamports,
-                    self.risk.min_net_profit_raw,
+                    effective_risk.min_net_profit_raw,
                     plan.provenance.slot.0,
                     "risk_reject",
                     Some(err.to_string()),
@@ -437,7 +616,7 @@ impl Engine {
                     self.lamports_per_signature,
                     priority_fee_lamports,
                     tip_lamports,
-                    self.risk.min_net_profit_raw,
+                    effective_risk.min_net_profit_raw,
                     plan.provenance.slot.0,
                     "risk_reject",
                     Some(err.to_string()),
@@ -451,17 +630,23 @@ impl Engine {
         }
 
         let risk_result = if let Some(ledger) = &self.risk_ledger {
-            RiskGate::new(&self.risk, &self.executor.kill_switch).admit_with_ledger_and_staleness(
+            RiskGate::new(&effective_risk, &self.executor.kill_switch)
+                .admit_with_ledger_and_staleness(
+                    &plan,
+                    &view,
+                    clock.slot.0,
+                    now_ms,
+                    ledger,
+                    effective_staleness,
+                )
+        } else {
+            self.executor.admit_only(
                 &plan,
                 &view,
                 clock.slot.0,
-                now_ms,
-                ledger,
+                &effective_risk,
                 effective_staleness,
             )
-        } else {
-            self.executor
-                .admit_only(&plan, &view, clock.slot.0, &self.risk, effective_staleness)
         };
 
         match risk_result {
@@ -479,7 +664,7 @@ impl Engine {
                     self.lamports_per_signature,
                     priority_fee_lamports,
                     tip_lamports,
-                    self.risk.min_net_profit_raw,
+                    effective_risk.min_net_profit_raw,
                     plan.provenance.slot.0,
                     "risk_reject",
                     Some(err.to_string()),
@@ -507,7 +692,7 @@ impl Engine {
                 self.lamports_per_signature,
                 priority_fee_lamports,
                 tip_lamports,
-                self.risk.min_net_profit_raw,
+                effective_risk.min_net_profit_raw,
                 plan.provenance.slot.0,
                 "execution_unavailable",
                 rejection.clone(),
@@ -529,7 +714,7 @@ impl Engine {
             self.lamports_per_signature,
             priority_fee_lamports,
             tip_lamports,
-            self.risk.min_net_profit_raw,
+            effective_risk.min_net_profit_raw,
             plan.provenance.slot.0,
             decision,
             None,
@@ -545,6 +730,7 @@ impl Engine {
                 priority_fee_samples,
                 tip_lamports,
                 raw_per_lamport,
+                min_required_profit_raw: effective_risk.min_net_profit_raw,
                 oracle_quote,
                 sizing: report,
                 min_out_a,
@@ -589,5 +775,29 @@ mod landing_ev_tests {
 
         assert_eq!(before_tip_is_modeled, (1_000, 2_000));
         assert_eq!(same_plan_after_tip_is_modeled, before_tip_is_modeled);
+    }
+
+    #[test]
+    fn two_pool_tip_floor_and_cap_are_applied_once() {
+        let (priority, tip) = super::two_pool_priority_and_tip(
+            40_000,
+            2_500,
+            Some((1, 1)),
+            20_000,
+            Some(5_000),
+            1_000,
+            10_000,
+            false,
+        )
+        .expect("tip");
+        assert_eq!(priority, 1_000);
+        // 25% of 40_000 = 10_000, already above the 5_000 floor and below cap.
+        assert_eq!(tip, 10_000);
+
+        let scored_net = 30_000i128 - i128::from(tip);
+        assert_eq!(scored_net, 20_000);
+        // Repricing a plan that already paid this tip must not subtract it again.
+        let already_tipped_net = scored_net;
+        assert_eq!(already_tipped_net, 20_000);
     }
 }

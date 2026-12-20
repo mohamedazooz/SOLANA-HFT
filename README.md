@@ -58,7 +58,10 @@ See [`docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md`](docs/reports/DEVNET-E
 
 ```bash
 cargo build --release -p bot
-RUST_LOG=info ./target/release/bot --config config.json --once
+# Omit --config to use the built-in safe defaults. There is no repo-root config.json.
+# Shadow example, if a file is required: deploy/vps/config.shadow.example.json
+# (replace the wallet placeholder before use).
+RUST_LOG=info ./target/release/bot --once
 ```
 
 The binary is a thin transport layer over the library crates: read-only and

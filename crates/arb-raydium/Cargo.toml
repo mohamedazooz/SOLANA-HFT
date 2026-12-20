@@ -12,5 +12,6 @@ arb-errors = { workspace = true }
 arb-protocol-interface = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-instruction = { workspace = true }
+solana-program-pack = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }

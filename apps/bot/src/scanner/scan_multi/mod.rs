@@ -9,9 +9,11 @@ use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_orca_whirlpool::OrcaWhirlpoolAdapter;
 use arb_protocol_interface::{
     DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
 };
+use arb_pump::PumpFunAdapter;
 use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
@@ -43,7 +45,7 @@ use solana_sdk::{
     commitment_config::CommitmentConfig, hash::Hash, sysvar::clock::ID as CLOCK_SYSVAR_ID,
 };
 use spl_discriminator::SplDiscriminate;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -183,10 +185,16 @@ struct Pool {
     rank: u128,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct LoanReserve {
     key: Pubkey,
     mint: Pubkey,
+    /// Effective SF60 fee rate (on-chain rate raised only by the local floor).
+    flash_fee_sf: u64,
+    /// Current freely available liquidity from the same Reserve snapshot.
+    available_liquidity: u64,
+    /// Reserve oracle price passed both protocol and local freshness bounds.
+    price_fresh: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -252,31 +260,38 @@ pub use run::run;
 #[allow(unused_imports)]
 pub use smoke::run_devnet_kamino_probe;
 
-#[cfg(test)]
-use candidates::route_kind;
 use candidates::{
-    build_candidates, build_candidates_bounded, build_global_candidates, count_multi_pool_pairs,
-    prioritize_candidates, route_bottleneck_liquidity_rank, route_kind_for_dexes,
+    build_candidates, build_global_candidates, count_multi_pool_pairs,
+    prioritize_candidates_with_reserves, route_bottleneck_liquidity_rank, route_kind_for_dexes,
     two_leg_candidate_identity,
 };
+#[cfg(test)]
+use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};
+#[cfg(test)]
+use discovery::take_dirty_budget;
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget,
-    validate_cached_devnet_inventory,
+    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget_excluding,
+    take_dirty_budget_preferring_events, validate_cached_devnet_inventory,
 };
 use env::{
-    env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,
-    websocket_to_http,
+    configured_clmm_tick_arrays, env_urls, env_urls_or_default, execution_quote_depth,
+    latency_percentile_us, load_dotenv, websocket_to_http,
 };
 use evaluation::{evaluate_candidate, log_route_event};
-use kamino::{select_active_kamino_reserves, select_wsol_price_reserve};
+use kamino::{
+    select_active_kamino_reserves, select_wsol_price_reserve, unique_loanable_mint_count,
+};
 use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{
     associated_token_address, ensure_multi_hop_simulation_prerequisites,
     ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
+    simulation_limits,
 };
 use smoke::run_devnet_smoke;
-use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};
+use snapshot::{
+    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys, shared_rpc_client,
+};
 
 #[cfg(test)]
 mod tests;

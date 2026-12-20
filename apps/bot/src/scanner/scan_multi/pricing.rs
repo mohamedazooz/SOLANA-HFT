@@ -59,6 +59,49 @@ impl ExternalCostQuote {
     }
 }
 
+/// Return the same effective profit floor used by the live engine. The
+/// scanner-specific raw floor may tighten, but never weaken, the global floor.
+pub(super) fn configured_minimum_profit_raw(
+    loan_mint: Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<i128, Box<dyn Error>> {
+    let read_raw_floor = |name: &str| -> Result<i128, Box<dyn Error>> {
+        match std::env::var(name) {
+            Ok(value) => {
+                let parsed = value.parse::<i128>().map_err(|error| {
+                    format!("{name} must be a non-negative integer raw amount: {error}")
+                })?;
+                if parsed < 0 || parsed > i128::from(u64::MAX) {
+                    return Err(format!("{name} must be within 0..=u64::MAX").into());
+                }
+                Ok(parsed)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let read_lamport_floor = || -> Result<u64, Box<dyn Error>> {
+        match std::env::var("MIN_NET_PROFIT_LAMPORTS") {
+            Ok(value) => value.parse::<u64>().map_err(|error| {
+                format!("MIN_NET_PROFIT_LAMPORTS must be a non-negative integer: {error}").into()
+            }),
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let raw_floor =
+        read_raw_floor("MIN_NET_PROFIT_RAW")?.max(read_raw_floor("SCAN_MIN_NET_PROFIT_RAW")?);
+    let lamport_floor = read_lamport_floor()?;
+    arb_strategy::effective_min_net_profit_raw(
+        raw_floor,
+        lamport_floor,
+        &loan_mint,
+        raw_per_lamport,
+    )
+    .map_err(Into::into)
+}
+
 type PriorityFeeCacheEntry = (Instant, Result<Vec<u64>, String>);
 type PriorityFeeSampleCache = std::sync::Mutex<HashMap<Vec<Pubkey>, PriorityFeeCacheEntry>>;
 
@@ -69,6 +112,8 @@ fn cached_priority_fee_samples(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
     refresh_ms: u64,
+    max_providers: usize,
+    timeout_ms: u64,
 ) -> Result<Vec<u64>, String> {
     let mut accounts = writable_accounts.to_vec();
     accounts.sort_unstable();
@@ -90,18 +135,21 @@ fn cached_priority_fee_samples(
     }
 
     let mut errors = Vec::new();
-    for url in rpc_urls {
-        let rpc = RpcClient::new_with_timeout_and_commitment(
-            url.clone(),
-            Duration::from_secs(4),
-            CommitmentConfig::confirmed(),
-        );
+    for (provider_index, url) in rpc_urls.iter().take(max_providers).enumerate() {
+        let rpc = shared_rpc_client(url, Duration::from_millis(timeout_ms));
         match rpc.get_recent_prioritization_fees(&accounts) {
             Ok(entries) => {
                 let samples = entries
                     .into_iter()
                     .map(|entry| entry.prioritization_fee)
                     .collect::<Vec<_>>();
+                if samples.is_empty() {
+                    errors.push(format!(
+                        "provider #{} returned no recent prioritization-fee samples",
+                        provider_index + 1
+                    ));
+                    continue;
+                }
                 if let Ok(mut guard) = cache.lock() {
                     if guard.len() >= 1_024 {
                         guard.clear();
@@ -110,14 +158,18 @@ fn cached_priority_fee_samples(
                 }
                 return Ok(samples);
             }
-            Err(error) => errors.push(error.to_string()),
+            Err(error) => errors.push(format!(
+                "provider #{}: {}",
+                provider_index + 1,
+                error.to_string().replace(url, "<redacted-rpc-endpoint>")
+            )),
         }
     }
     let error = if errors.is_empty() {
         "no HTTP RPC endpoint is configured for priority-fee sampling".to_string()
     } else {
         format!(
-            "all configured RPC endpoints failed priority-fee sampling: {}",
+            "priority-fee sampling failed across the bounded provider set: {}",
             errors.join("; ")
         )
     };
@@ -152,6 +204,21 @@ fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
     }
 }
 
+fn validate_priority_fee_rpc_policy(
+    max_providers_raw: u64,
+    timeout_ms: u64,
+) -> Result<(usize, u64), &'static str> {
+    let max_providers =
+        usize::try_from(max_providers_raw).map_err(|_| "provider limit exceeds usize")?;
+    if !(1..=8).contains(&max_providers) {
+        return Err("PRIORITY_FEE_MAX_PROVIDERS must be in 1..=8");
+    }
+    if !(250..=10_000).contains(&timeout_ms) {
+        return Err("PRIORITY_FEE_RPC_TIMEOUT_MS must be in 250..=10000");
+    }
+    Ok((max_providers, timeout_ms))
+}
+
 fn priority_fee_quote(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -170,6 +237,10 @@ fn priority_fee_quote(
         return Err("PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000".into());
     }
     let (refresh_ms, _) = configured_lamports("PRIORITY_FEE_REFRESH_MS", 1_000)?;
+    let (max_providers_raw, _) = configured_lamports("PRIORITY_FEE_MAX_PROVIDERS", 2)?;
+    let (timeout_raw, _) = configured_lamports("PRIORITY_FEE_RPC_TIMEOUT_MS", 2_000)?;
+    let (max_providers, timeout_ms) =
+        validate_priority_fee_rpc_policy(max_providers_raw, timeout_raw)?;
     let conservative_cap = arb_executor::priority_fee::priority_fee_total_lamports(
         max_cu_price,
         cu_limit,
@@ -188,7 +259,13 @@ fn priority_fee_quote(
         ));
     }
 
-    match cached_priority_fee_samples(rpc_urls, writable_accounts, refresh_ms) {
+    match cached_priority_fee_samples(
+        rpc_urls,
+        writable_accounts,
+        refresh_ms,
+        max_providers,
+        timeout_ms,
+    ) {
         Ok(samples) if !samples.is_empty() => {
             let fee = arb_executor::priority_fee::estimate_priority_fee(
                 &samples,
@@ -348,8 +425,12 @@ pub(super) fn external_costs(
     } else if let Some(wsol_reserve) = wsol_reserve {
         match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
             Ok(ratio) => (Some(ratio), "kamino-reserve"),
-            Err(_) if mid_mint == WSOL_MINT => {
-                if let Some(ratio) = infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+            Err(_) => {
+                if let Some(ratio) =
+                    infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT).or_else(|| {
+                        quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts)
+                    })
+                {
                     valuation_fallback_reason =
                         Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
                     (Some(ratio), "route-wsol-bridge-fallback")
@@ -360,10 +441,11 @@ pub(super) fn external_costs(
                     ).into());
                 }
             }
-            Err(error) => return Err(error),
         }
-    } else if mid_mint == WSOL_MINT {
-        match infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+    } else if mid_mint == WSOL_MINT || loop_def.loan_mint != WSOL_MINT {
+        match infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT)
+            .or_else(|| quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts))
+        {
             Some(ratio) => (Some(ratio), "route-wsol-bridge"),
             None => (None, "route-wsol-bridge-unavailable"),
         }
@@ -532,6 +614,54 @@ fn infer_non_wsol_ratio(
     reduce_fraction(conservative.0, conservative.1)
 }
 
+/// Conservative loan-mint raw units per lamport from an exact WSOL quote on
+/// whichever route pool actually trades the loan mint against WSOL.
+fn quote_wsol_bridge_ratio(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loop_def: &ArbLoop,
+    route_pools: &[Pubkey],
+) -> Option<(u64, u64)> {
+    const PROBE_LAMPORTS: u64 = 1_000_000_000;
+    let mut pools = Vec::with_capacity(route_pools.len().saturating_add(2));
+    pools.extend(route_pools.iter().copied());
+    pools.push(loop_def.pool_a);
+    pools.push(loop_def.pool_b);
+    pools.sort_unstable();
+    pools.dedup();
+    for pool in pools {
+        let Ok(pair) = dex.pool_mints(&pool, view) else {
+            continue;
+        };
+        if pair.other(&WSOL_MINT) != Some(loop_def.loan_mint) {
+            continue;
+        }
+        if let Ok(direction) = swap_for_input(pair, WSOL_MINT) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    return reduce_fraction(
+                        u128::from(quote.amount_out),
+                        u128::from(PROBE_LAMPORTS),
+                    );
+                }
+            }
+        }
+        // The probe snapshot is discovered in the loan-input direction, so the
+        // reverse WSOL quote can miss tick arrays. Invert a loan->WSOL quote.
+        let Ok(direction) = swap_for_input(pair, loop_def.loan_mint) else {
+            continue;
+        };
+        let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) else {
+            continue;
+        };
+        if quote.amount_out == 0 {
+            continue;
+        }
+        return reduce_fraction(u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out));
+    }
+    None
+}
+
 pub(super) fn configured_lamports(name: &str, default: u64) -> Result<(u64, bool), Box<dyn Error>> {
     match std::env::var(name) {
         Ok(value) => Ok((value.parse::<u64>()?, true)),
@@ -620,6 +750,16 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounds_priority_fee_rpc_provider_fanout_and_timeout() {
+        assert_eq!(validate_priority_fee_rpc_policy(2, 2_000), Ok((2, 2_000)));
+        assert_eq!(validate_priority_fee_rpc_policy(1, 250), Ok((1, 250)));
+        assert!(validate_priority_fee_rpc_policy(0, 2_000).is_err());
+        assert!(validate_priority_fee_rpc_policy(9, 2_000).is_err());
+        assert!(validate_priority_fee_rpc_policy(2, 249).is_err());
+        assert!(validate_priority_fee_rpc_policy(2, 10_001).is_err());
+    }
 
     #[test]
     fn parses_and_reduces_configured_loan_mint_ratio() {

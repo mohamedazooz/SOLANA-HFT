@@ -153,6 +153,22 @@ impl DexAdapter for MultiDexRouter {
             .and_then(|a| a.depth_boundaries(pool, view, swap_for_y))
     }
 
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        match self.select(pool, view) {
+            Ok(adapter) => adapter.swap_boundary_capacities(pool, view, swap_for_y, out),
+            Err(_) => {
+                out.fill(0);
+                0
+            }
+        }
+    }
+
     fn analytic_curve_profile(
         &self,
         pool: &Pubkey,
@@ -252,7 +268,7 @@ mod tests {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: None,
-                price_impact_bps: None,
+                price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y,
                 end_bin: None,

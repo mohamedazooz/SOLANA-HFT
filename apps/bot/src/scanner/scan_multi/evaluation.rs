@@ -20,18 +20,112 @@ impl BoundedExactSizingReport {
     }
 }
 
+type RouteDependencyCacheKey = (
+    Pubkey,
+    Pubkey,
+    Option<Pubkey>,
+    Vec<(Pubkey, Pubkey, Pubkey)>,
+);
+
+struct RouteDependencyCacheEntry {
+    keys: Vec<Pubkey>,
+    last_used: Instant,
+}
+
+type RouteDependencyCache =
+    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
+
+static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
+    std::sync::OnceLock::new();
+
+fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
+    (
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        candidate.wsol_reserve,
+        candidate
+            .route_hops
+            .iter()
+            .map(|hop| {
+                (
+                    hop.pool,
+                    hop.direction.input_mint,
+                    hop.direction.output_mint,
+                )
+            })
+            .collect(),
+    )
+}
+
+fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut entries = match cache.lock() {
+        Ok(entries) => entries,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
+    entry.last_used = Instant::now();
+    Some(entry.keys.clone())
+}
+
+fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
+    const MAX_CACHED_ROUTES: usize = 16_384;
+
+    let mut normalized = keys.to_vec();
+    normalized.sort_unstable();
+    normalized.dedup();
+    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
+    let mut entries = match cache.lock() {
+        Ok(entries) => entries,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let key = route_dependency_cache_key(candidate);
+
+    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
+        if let Some(oldest_key) = entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest_key);
+        }
+    }
+
+    entries.insert(
+        key,
+        RouteDependencyCacheEntry {
+            keys: normalized,
+            last_used: Instant::now(),
+        },
+    );
+}
+
+fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
+    requested
+        .iter()
+        .all(|key| available.binary_search(key).is_ok())
+}
+
 pub(super) fn evaluate_candidate(
     urls: &[String],
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u32,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
         let mut attempt_keys = HashSet::new();
-        match evaluate_candidate_inner(urls, candidate, dex, flash, &mut attempt_keys) {
+        match evaluate_candidate_inner(
+            urls,
+            candidate,
+            dex,
+            flash,
+            max_price_impact_limit_bps,
+            &mut attempt_keys,
+        ) {
             Ok(mut evaluation) => {
                 monitored_keys.extend(attempt_keys);
                 let mut keys = monitored_keys
@@ -63,11 +157,21 @@ pub(super) fn evaluate_candidate(
                 let reason = error.to_string();
                 let snapshot_drift =
                     reason.contains("changed while discovering its quote account set");
-                if snapshot_drift && drift_retries < 1 {
+                let snapshot_transport_failed =
+                    reason.contains("coherent same-slot route snapshot failed");
+                if (snapshot_drift || snapshot_transport_failed) && drift_retries < 1 {
                     drift_retries += 1;
                     eprintln!(
-                        "route snapshot drift detected; retrying account discovery ({drift_retries}/1)"
+                        "route snapshot retry ({drift_retries}/1): {}",
+                        if snapshot_drift {
+                            "account set changed during discovery"
+                        } else {
+                            "coherent snapshot transport failed"
+                        }
                     );
+                    if snapshot_transport_failed {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
                     continue;
                 }
                 let reason = if snapshot_drift {
@@ -172,6 +276,7 @@ fn evaluate_candidate_inner(
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u32,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -198,8 +303,18 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
+    // Cache dependency keys only, never account bytes. Every evaluation still
+    // fetches a fresh same-slot snapshot before it discovers or quotes a route.
+    let cached_dependencies = cached_route_dependencies(candidate);
+    let warm_dependency_cache_hit = cached_dependencies
+        .as_ref()
+        .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
+    let bootstrap_keys = match cached_dependencies {
+        Some(keys) if warm_dependency_cache_hit => keys,
+        _ => base_keys.clone(),
+    };
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = fetch_snapshot_view(urls, &base_keys)?;
+    let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -248,10 +363,23 @@ fn evaluate_candidate_inner(
     );
     let initial_account_discovery_elapsed_us =
         u64::try_from(initial_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view_reused_bootstrap = contains_all_sorted(&bootstrap_keys, &first_keys);
     let discovery_snapshot_started_at = Instant::now();
-    let discovery_view = fetch_snapshot_view(urls, &first_keys)?;
-    let discovery_snapshot_elapsed_us =
-        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let discovery_view = if discovery_view_reused_bootstrap {
+        bootstrap.clone()
+    } else {
+        fetch_snapshot_view(urls, &first_keys)?
+    };
+    let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
+        0
+    } else {
+        u64::try_from(discovery_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+    };
+    let discovery_view_keys = if discovery_view_reused_bootstrap {
+        bootstrap_keys.as_slice()
+    } else {
+        first_keys.as_slice()
+    };
     // Pools can legitimately move between the bootstrap read and dependency
     // hydration. The discovery_view is a newer coherent same-slot snapshot;
     // re-discover every direction from that state below. Only require the
@@ -282,7 +410,8 @@ fn evaluate_candidate_inner(
     );
     let refined_account_discovery_elapsed_us =
         u64::try_from(refined_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let final_snapshot_reused_discovery_view = final_keys == first_keys;
+    let final_snapshot_reused_discovery_view =
+        contains_all_sorted(discovery_view_keys, &final_keys);
     let final_snapshot_started_at = Instant::now();
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
@@ -294,14 +423,9 @@ fn evaluate_candidate_inner(
     } else {
         u64::try_from(final_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
     };
-    let snapshot_fetch_calls = if final_snapshot_reused_discovery_view {
-        2usize
-    } else {
-        3usize
-    };
-    for hop in &candidate.route_hops {
-        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
-    }
+    let snapshot_fetch_calls = 1usize
+        + usize::from(!discovery_view_reused_bootstrap)
+        + usize::from(!final_snapshot_reused_discovery_view);
     view.coherent(0)?;
 
     for key in refined_all.required.iter().chain(refined_flash.iter()) {
@@ -310,6 +434,13 @@ fn evaluate_candidate_inner(
                 format!("required quote account missing from coherent snapshot: {key}").into(),
             );
         }
+    }
+    // Store the dependency closure before checking pool drift. If the pool
+    // changed during hydration, the retry can still warm its key set; the retry
+    // always re-fetches fresh account bytes and re-discovers current dependencies.
+    store_route_dependencies(candidate, &final_keys);
+    for hop in &candidate.route_hops {
+        ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
 
     let first_pool = candidate
@@ -355,7 +486,22 @@ fn evaluate_candidate_inner(
     if min_loan_amount > reserve_available {
         return Err(format!("configured MIN_LOAN_AMOUNT {min_loan_amount} exceeds Kamino available liquidity {reserve_available}").into());
     }
+    const KAMINO_FEE_SF_ONE: u64 = 1u64 << 60;
+    let reserve_flash_loan_fee_sf = reserve_state.config.fees.flash_loan_fee_sf;
+    let minimum_flash_loan_fee_sf = flash.minimum_flash_loan_fee_sf();
+    let effective_flash_loan_fee_sf = reserve_flash_loan_fee_sf.max(minimum_flash_loan_fee_sf);
+    let flash_loan_fee_source = if reserve_flash_loan_fee_sf >= minimum_flash_loan_fee_sf {
+        "on_chain_reserve"
+    } else {
+        "local_conservative_floor"
+    };
     let flash_fee_fraction = flash.flash_fee_fraction(&candidate.flash_reserve, &view);
+    if flash_fee_fraction != Some((effective_flash_loan_fee_sf, KAMINO_FEE_SF_ONE)) {
+        return Err(format!(
+            "Kamino flash-fee model mismatch: reserve_sf={reserve_flash_loan_fee_sf}, minimum_sf={minimum_flash_loan_fee_sf}, effective_sf={effective_flash_loan_fee_sf}, adapter_fraction={flash_fee_fraction:?}"
+        )
+        .into());
+    }
 
     let route_pool_keys = candidate
         .route_hops
@@ -375,6 +521,10 @@ fn evaluate_candidate_inner(
     )?;
     let external_costs_elapsed_us =
         u64::try_from(external_costs_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let min_required_profit_raw = super::pricing::configured_minimum_profit_raw(
+        candidate.loan_mint,
+        cost_quote.costs.raw_per_lamport,
+    )?;
     let mut modeled_costs = cost_quote.costs;
 
     // The scanner and live executor both use a bounded exact-quote search.
@@ -411,13 +561,28 @@ fn evaluate_candidate_inner(
         },
         4,
         |plan, modeled_tip_lamports| {
-            score_multi_hop_after_candidate_tip(
-                plan,
-                modeled_tip_lamports,
-                &candidate.loan_mint,
-                tip_bps,
-                fixed_tip_lamports,
-                &cost_quote,
+            let candidate_price_impacts = plan
+                .legs
+                .iter()
+                .map(|leg| leg.price_impact_bps)
+                .collect::<Vec<_>>();
+            // Price impact is a sizing constraint, not a post-selection
+            // filter. The scorer marks unsafe sizes below every profitable
+            // candidate, allowing a smaller in-cap principal to win.
+            score_with_price_impact_guard(
+                &candidate_price_impacts,
+                plan.route.hops.len(),
+                max_price_impact_limit_bps,
+                || {
+                    score_multi_hop_after_candidate_tip(
+                        plan,
+                        modeled_tip_lamports,
+                        &candidate.loan_mint,
+                        tip_bps,
+                        fixed_tip_lamports,
+                        &cost_quote,
+                    )
+                },
             )
         },
     )
@@ -451,8 +616,6 @@ fn evaluate_candidate_inner(
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
-    let risk_config = arb_config::Config::load_or_default(None)?;
-    let max_price_impact_limit_bps = risk_config.risk.max_price_impact_bps;
     let price_impact_observations = bounded
         .plan
         .legs
@@ -471,7 +634,11 @@ fn evaluate_candidate_inner(
         Err(_) => "rejected",
     };
     let best_profitable_loan_amount = bounded.selected_profitable_loan_amount();
-    let selected_candidate_loan_amount = if costs_complete && price_impact_guard.is_ok() {
+    let selected_candidate_loan_amount = if costs_complete
+        && price_impact_guard.is_ok()
+        && bounded.plan.net_profit_raw > 0
+        && bounded.plan.net_profit_raw >= min_required_profit_raw
+    {
         best_profitable_loan_amount
     } else {
         None
@@ -608,11 +775,15 @@ fn evaluate_candidate_inner(
     );
     let mut status = classify_profit(plan.net_profit_raw, costs_complete);
     if plan.net_profit_raw > 0 && costs_complete {
-        status = match &price_impact_guard {
-            Err(RiskRejection::PriceImpactLimit { .. }) => "price_impact_rejected",
-            Err(RiskRejection::PriceImpactUnavailable { .. }) => "price_impact_unknown",
-            Err(_) => "price_impact_rejected",
-            Ok(_) => "positive_candidate_bounded_exact_search_not_global_proof",
+        status = if plan.net_profit_raw < min_required_profit_raw {
+            "positive_candidate_below_minimum_net_profit_floor"
+        } else {
+            match &price_impact_guard {
+                Err(RiskRejection::PriceImpactLimit { .. }) => "price_impact_rejected",
+                Err(RiskRejection::PriceImpactUnavailable { .. }) => "price_impact_unknown",
+                Err(_) => "price_impact_rejected",
+                Ok(_) => "positive_candidate_bounded_exact_search_not_global_proof",
+            }
         };
     }
     let net_profit = if costs_complete {
@@ -716,7 +887,10 @@ fn evaluate_candidate_inner(
     };
 
     let exact_candidate_search_diagnostics = serde_json::json!({
-        "algorithm": "depth_aware_bounded_exact_quotes",
+        "algorithm": "depth_aware_coarse_grid_boundary_sampling_segment_guarded_golden_refinement",
+        "golden_section_max_iterations": 12,
+        "golden_section_integer_arithmetic": true,
+        "golden_section_requires_stable_tick_bin_signature": true,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
         "tip_convergence_passes": bounded.tip_convergence_passes,
@@ -754,6 +928,10 @@ fn evaluate_candidate_inner(
     }
 
     put!("status", status);
+    put!(
+        "min_net_profit_floor_raw",
+        min_required_profit_raw.to_string()
+    );
     put!("simulation", simulation);
     put!("max_price_impact_bps", bounded.plan.max_price_impact_bps);
     put!("max_price_impact_limit_bps", max_price_impact_limit_bps);
@@ -958,10 +1136,14 @@ fn evaluate_candidate_inner(
     put!("pool_depths", selected_route_pool_depths);
     put!("optimizer_elapsed_ns", bounded.elapsed_ns);
     put!("flash_reserve_available_raw", reserve_available);
-    put!(
-        "flash_loan_fee_sf",
-        reserve_state.config.fees.flash_loan_fee_sf
-    );
+    // Keep the legacy field as the raw on-chain Reserve value. The explicit
+    // fields below distinguish it from the local conservative modelling floor.
+    put!("flash_loan_fee_sf", reserve_flash_loan_fee_sf);
+    put!("flash_loan_fee_sf_semantics", "on_chain_reserve_raw");
+    put!("reserve_flash_loan_fee_sf", reserve_flash_loan_fee_sf);
+    put!("minimum_flash_loan_fee_sf", minimum_flash_loan_fee_sf);
+    put!("effective_flash_loan_fee_sf", effective_flash_loan_fee_sf);
+    put!("flash_loan_fee_source", flash_loan_fee_source);
     put!("optimal_loan_amount_raw", None::<u64>);
     put!(
         "selected_candidate_loan_amount_raw",
@@ -1067,6 +1249,19 @@ fn evaluate_candidate_inner(
     );
 
     Ok(Value::Object(report))
+}
+
+fn score_with_price_impact_guard(
+    impacts: &[Option<i32>],
+    expected_hops: usize,
+    limit_bps: u32,
+    score: impl FnOnce() -> (i128, i128),
+) -> (i128, i128) {
+    if check_price_impact_bps(impacts, expected_hops, limit_bps).is_ok() {
+        score()
+    } else {
+        (i128::MIN, i128::MIN)
+    }
 }
 
 fn score_multi_hop_after_candidate_tip(
@@ -1314,7 +1509,8 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        edge_bps, parse_scan_simulate_flag, resolve_dynamic_tip, validate_candidate_route,
+        contains_all_sorted, edge_bps, parse_scan_simulate_flag, resolve_dynamic_tip,
+        score_with_price_impact_guard, validate_candidate_route,
     };
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
@@ -1364,11 +1560,52 @@ mod evaluation_helper_tests {
     }
 
     #[test]
+    fn dependency_cache_coverage_requires_every_requested_key() {
+        let mut available = vec![
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        ];
+        available.sort_unstable();
+        let requested = vec![available[0], available[2]];
+        let missing = Pubkey::new_unique();
+
+        assert!(contains_all_sorted(&available, &requested));
+        assert!(!contains_all_sorted(&available, &[missing]));
+        assert!(contains_all_sorted(&available, &[]));
+    }
+
+    #[test]
     fn edge_bps_guards_against_zero_loan_and_overflow() {
         assert_eq!(edge_bps(100, 10_000), Some(100));
         assert_eq!(edge_bps(-50, 10_000), Some(-50));
         assert_eq!(edge_bps(100, 0), None);
         assert_eq!(edge_bps(i128::MAX, 10_000), None);
+    }
+
+    #[test]
+    fn price_impact_guard_scores_safe_sizes_above_unsafe_or_unknown_sizes() {
+        let safe =
+            score_with_price_impact_guard(&[Some(800), Some(950)], 2, 1_000, || (12_000, 15_000));
+        let over_limit = score_with_price_impact_guard(&[Some(800), Some(1_001)], 2, 1_000, || {
+            panic!("over-limit candidate must not reach the scorer")
+        });
+        let missing_measurement =
+            score_with_price_impact_guard(&[Some(800), None], 2, 1_000, || {
+                panic!("unknown-impact candidate must not reach the scorer")
+            });
+        let truncated_quote = score_with_price_impact_guard(&[Some(800)], 2, 1_000, || {
+            panic!("truncated quote must not reach the scorer")
+        });
+
+        assert_eq!(safe, (12_000, 15_000));
+        assert_eq!(over_limit, (i128::MIN, i128::MIN));
+        assert_eq!(missing_measurement, (i128::MIN, i128::MIN));
+        assert_eq!(truncated_quote, (i128::MIN, i128::MIN));
+        assert!(
+            safe > over_limit,
+            "a valid smaller principal must outrank an unsafe larger principal"
+        );
     }
 
     #[test]

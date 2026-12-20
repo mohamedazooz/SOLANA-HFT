@@ -1,5 +1,47 @@
 use super::*;
 
+type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClient>>>;
+
+static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
+    std::sync::OnceLock::new();
+
+/// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
+/// requests retain the underlying connection pool. Only clients are cached;
+/// account bytes and quote snapshots are always fetched fresh.
+pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> {
+    let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
+    let key = (url.to_owned(), timeout_ns);
+    let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
+
+    {
+        let entries = match cache.lock() {
+            Ok(entries) => entries,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(client) = entries.get(&key) {
+            return Arc::clone(client);
+        }
+    }
+
+    let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
+        url.to_owned(),
+        timeout,
+        CommitmentConfig::confirmed(),
+    ));
+    let mut entries = match cache.lock() {
+        Ok(entries) => entries,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(existing) = entries.get(&key) {
+        return Arc::clone(existing);
+    }
+    if entries.len() >= 32 {
+        entries.clear();
+    }
+    entries.insert(key, Arc::clone(&client));
+    client
+}
+
 pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     let mut keys = requested_keys
         .iter()
@@ -40,11 +82,7 @@ pub(super) fn fetch_snapshot_view(
                         let batch = batch.clone();
                         let url = url.clone();
                         scope.spawn(move || {
-                            let rpc = RpcClient::new_with_timeout_and_commitment(
-                                url,
-                                Duration::from_secs(12),
-                                CommitmentConfig::confirmed(),
-                            );
+                            let rpc = shared_rpc_client(&url, Duration::from_secs(12));
                             rpc.get_multiple_accounts_with_commitment(
                                 &batch,
                                 CommitmentConfig::confirmed(),
@@ -67,7 +105,7 @@ pub(super) fn fetch_snapshot_view(
             let responses = match responses {
                 Ok(responses) => responses,
                 Err(error) => {
-                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                    let safe_error = redact_snapshot_error(&error.to_string(), url);
                     failures.push(format!(
                         "provider #{} attempt {}: {safe_error}",
                         provider_index + 1,
@@ -175,6 +213,42 @@ pub(super) fn fetch_snapshot_view(
     .into())
 }
 
+/// RPC clients can rewrite a configured URL before it appears in the error
+/// text, for example by inserting `/` before `?`. Exact replacement is not
+/// enough: strip every URL so query-string API keys cannot reach logs.
+pub(super) fn redact_snapshot_error(error: &str, configured_url: &str) -> String {
+    let safe = if configured_url.is_empty() {
+        error.to_string()
+    } else {
+        error.replace(configured_url, "<redacted-rpc-endpoint>")
+    };
+    redact_urls_in_text(&safe)
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        output.push_str(&rest[..start]);
+        output.push_str("<redacted-rpc-endpoint>");
+        let after = &rest[start..];
+        let end = after
+            .char_indices()
+            .find(|(_, character)| {
+                character.is_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}' | '|')
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
 pub(super) fn merge_discovered_keys(
     base: &[Pubkey],
     a: &DiscoveredKeys,
@@ -202,4 +276,32 @@ pub(super) fn ensure_pool_unchanged(
         return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod rpc_client_cache_tests {
+    use super::shared_rpc_client;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn http_clients_are_reused_per_endpoint_and_timeout_policy() {
+        let endpoint = "http://127.0.0.1:18899";
+        let first = shared_rpc_client(endpoint, Duration::from_secs(12));
+        let second = shared_rpc_client(endpoint, Duration::from_secs(12));
+        let priority_fee = shared_rpc_client(endpoint, Duration::from_secs(4));
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!Arc::ptr_eq(&first, &priority_fee));
+    }
+
+    #[test]
+    fn snapshot_errors_redact_rewritten_rpc_urls_and_query_keys() {
+        let configured = "https://rpc.example?api_key=super-secret";
+        let error = "error sending request for url (https://rpc.example/?api_key=super-secret)";
+        let redacted = super::redact_snapshot_error(error, configured);
+        assert!(redacted.contains("<redacted-rpc-endpoint>"));
+        assert!(!redacted.contains("super-secret"));
+        assert!(!redacted.contains("rpc.example"));
+    }
 }

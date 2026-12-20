@@ -83,7 +83,7 @@ pub fn two_leg_loops_bounded(
         return Vec::new();
     }
 
-    let reserve_by_mint = first_reserve_by_mint(reserves);
+    let reserve_by_mint = reserves_by_mint(reserves);
     let mut groups: HashMap<(Pubkey, Pubkey), Vec<&InventoryPool>> = HashMap::new();
     let mut seen_pool_keys = HashSet::new();
     for pool in pools {
@@ -114,7 +114,7 @@ pub fn two_leg_loops_bounded(
     ordered_groups.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
 
     let mut out = Vec::with_capacity(max_loops.min(pools.len().saturating_mul(2)));
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(Pubkey, Pubkey, Pubkey, Pubkey)> = HashSet::new();
     for ((mint_x, mint_y), group, _) in ordered_groups {
         if out.len() >= max_loops {
             break;
@@ -130,24 +130,28 @@ pub fn two_leg_loops_bounded(
                     if (a.dex != b.dex) != cross_dex_only {
                         continue;
                     }
-                    if let Some(reserve) = reserve_by_mint.get(&mint_x) {
-                        push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, a, b);
-                        if out.len() >= max_loops {
-                            return out;
-                        }
-                        push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, b, a);
-                        if out.len() >= max_loops {
-                            return out;
+                    if let Some(mint_reserves) = reserve_by_mint.get(&mint_x) {
+                        for reserve in mint_reserves {
+                            push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, a, b);
+                            if out.len() >= max_loops {
+                                return out;
+                            }
+                            push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, b, a);
+                            if out.len() >= max_loops {
+                                return out;
+                            }
                         }
                     }
-                    if let Some(reserve) = reserve_by_mint.get(&mint_y) {
-                        push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, a, b);
-                        if out.len() >= max_loops {
-                            return out;
-                        }
-                        push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, b, a);
-                        if out.len() >= max_loops {
-                            return out;
+                    if let Some(mint_reserves) = reserve_by_mint.get(&mint_y) {
+                        for reserve in mint_reserves {
+                            push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, a, b);
+                            if out.len() >= max_loops {
+                                return out;
+                            }
+                            push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, b, a);
+                            if out.len() >= max_loops {
+                                return out;
+                            }
                         }
                     }
                 }
@@ -530,26 +534,28 @@ fn ordered_pair(left: Pubkey, right: Pubkey) -> (Pubkey, Pubkey) {
     }
 }
 
-fn first_reserve_by_mint(reserves: &[InventoryReserve]) -> HashMap<Pubkey, InventoryReserve> {
+fn reserves_by_mint(reserves: &[InventoryReserve]) -> HashMap<Pubkey, Vec<InventoryReserve>> {
     let mut ordered = reserves.to_vec();
-    ordered.sort_by_key(|reserve| (reserve.mint, reserve.key));
-    let mut out = HashMap::new();
+    // Stable sort by mint only: callers may pre-order same-mint reserves by
+    // fee and liquidity before applying a bounded candidate budget.
+    ordered.sort_by_key(|reserve| reserve.mint);
+    let mut out: HashMap<Pubkey, Vec<InventoryReserve>> = HashMap::new();
     for reserve in ordered {
-        out.entry(reserve.mint).or_insert(reserve);
+        out.entry(reserve.mint).or_default().push(reserve);
     }
     out
 }
 
 fn push_loop(
     out: &mut Vec<TwoLegLoop>,
-    seen: &mut HashSet<(Pubkey, Pubkey, Pubkey)>,
+    seen: &mut HashSet<(Pubkey, Pubkey, Pubkey, Pubkey)>,
     reserve: &InventoryReserve,
     loan_mint: Pubkey,
     mid_mint: Pubkey,
     pool_a: &InventoryPool,
     pool_b: &InventoryPool,
 ) {
-    if !seen.insert((loan_mint, pool_a.key, pool_b.key)) {
+    if !seen.insert((reserve.key, loan_mint, pool_a.key, pool_b.key)) {
         return;
     }
     out.push(TwoLegLoop {
@@ -589,6 +595,8 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "DAMM-V2"
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
+        || hint == "Pump"
+        || hint == "Orca-Whirlpool"
     {
         return Some(hint.to_string());
     }
@@ -601,6 +609,10 @@ fn classify_dex(row: &Value) -> Option<String> {
         Some("Raydium-CPMM".to_string())
     } else if program == DammV2Adapter::DEFAULT_PROGRAM_ID {
         Some("DAMM-V2".to_string())
+    } else if program == arb_pump::PUMP_PROGRAM_ID {
+        Some("Pump".to_string())
+    } else if program == arb_orca_whirlpool::WHIRLPOOL_PROGRAM_ID {
+        Some("Orca-Whirlpool".to_string())
     } else if hint == "Meteora-DLMM" {
         Some(hint.to_string())
     } else {
@@ -650,6 +662,7 @@ fn fetch_meteora_pages(
     page_size: u32,
     out: &mut Vec<InventoryPool>,
 ) -> ArbResult<()> {
+    let mut reached_terminal_page = false;
     for page in 1..=pages {
         let url = format!("{base}?page={page}&page_size={page_size}");
         // Never return a "successful" inventory after silently skipping a
@@ -662,7 +675,11 @@ fn fetch_meteora_pages(
                 reason: format!("{dex} page {page} did not contain a data array"),
             })
         })?;
-        if rows.is_empty() {
+        if rows.is_empty()
+            || body["hasNextPage"].as_bool() == Some(false)
+            || rows.len() < page_size as usize
+        {
+            reached_terminal_page = true;
             break;
         }
         for row in rows {
@@ -674,6 +691,14 @@ fn fetch_meteora_pages(
             };
             out.push(pool);
         }
+    }
+    if !reached_terminal_page {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!(
+                "{dex} page cap {pages} reached before pagination ended; increase max_pages or set it to 0 for exhaustive discovery"
+            ),
+        }));
     }
     Ok(())
 }
@@ -700,12 +725,13 @@ fn fetch_raydium_pages(
     pages: u32,
     out: &mut Vec<InventoryPool>,
 ) -> ArbResult<()> {
+    let mut reached_terminal_page = false;
     for page in 1..=pages {
         let url = format!(
             "https://api-v3.raydium.io/pools/info/list?poolType={pool_type}&poolSortField=liquidity&sortType=desc&pageSize=100&page={page}"
         );
-        // Pagination failures are fatal for this refresh; do not mark a
-        // truncated Raydium universe as a successful discovery snapshot.
+        // Pagination failures and a configured page cap reached before the
+        // upstream terminal marker are fatal; never export truncated coverage.
         let body = get_json(agent, &url)?;
         let rows = body["data"]["data"].as_array().ok_or_else(|| {
             ArbError::Config(ConfigError::InvalidValue {
@@ -714,6 +740,7 @@ fn fetch_raydium_pages(
             })
         })?;
         if rows.is_empty() {
+            reached_terminal_page = true;
             break;
         }
         for row in rows {
@@ -721,9 +748,18 @@ fn fetch_raydium_pages(
                 out.push(pool);
             }
         }
-        if body["data"]["hasNextPage"].as_bool() == Some(false) {
+        if body["data"]["hasNextPage"].as_bool() == Some(false) || rows.len() < 100 {
+            reached_terminal_page = true;
             break;
         }
+    }
+    if !reached_terminal_page {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!(
+                "Raydium {pool_type} page cap {pages} reached before hasNextPage=false; increase max_pages or set it to 0 for exhaustive discovery"
+            ),
+        }));
     }
     Ok(())
 }
@@ -768,28 +804,73 @@ fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>
         })?;
     let mut reserves = Vec::new();
     let mut seen = HashSet::new();
-    for market in rows {
-        let Some(market_id) = market["lendingMarket"].as_str() else {
-            continue;
-        };
+    for (market_index, market) in rows.iter().enumerate() {
+        let market_id = market["lendingMarket"].as_str().ok_or_else(|| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("Kamino market row {market_index} has no lendingMarket address"),
+            })
+        })?;
         let url = format!(
             "https://api.kamino.finance/kamino-market/{market_id}/reserves/metrics?env=mainnet-beta"
         );
-        let Ok(body) = get_json(agent, &url) else {
-            continue;
-        };
-        let Some(reserve_rows) = body.as_array().or_else(|| body["data"].as_array()) else {
-            continue;
-        };
-        for row in reserve_rows {
-            let (Some(key), Some(mint)) =
-                (row["reserve"].as_str(), row["liquidityTokenMint"].as_str())
-            else {
-                continue;
-            };
-            let (Ok(key), Ok(mint)) = (Pubkey::from_str(key), Pubkey::from_str(mint)) else {
-                continue;
-            };
+        // Do not silently skip a market: fetch_and_write labels the inventory
+        // complete, so every market discovered above must be represented or
+        // the whole refresh fails and the previous inventory is retained.
+        let body = get_json(agent, &url).map_err(|error| {
+            ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("failed to fetch Kamino reserves for market {market_id}: {error}"),
+            })
+        })?;
+        let reserve_rows = body
+            .as_array()
+            .or_else(|| body["data"].as_array())
+            .ok_or_else(|| {
+                ArbError::Config(ConfigError::InvalidValue {
+                    field: "DISCOVERY_INVENTORY_FILE",
+                    reason: format!(
+                        "Kamino reserve-metrics response for market {market_id} was not an array"
+                    ),
+                })
+            })?;
+        for (reserve_index, row) in reserve_rows.iter().enumerate() {
+            let (key, mint) = (
+                row["reserve"].as_str().ok_or_else(|| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: format!(
+                            "Kamino reserve row {reserve_index} in market {market_id} has no reserve address"
+                        ),
+                    })
+                })?,
+                row["liquidityTokenMint"].as_str().ok_or_else(|| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: format!(
+                            "Kamino reserve row {reserve_index} in market {market_id} has no liquidity token mint"
+                        ),
+                    })
+                })?,
+            );
+            let (key, mint) = (
+                Pubkey::from_str(key).map_err(|error| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: format!(
+                            "Kamino reserve row {reserve_index} in market {market_id} has invalid reserve address: {error}"
+                        ),
+                    })
+                })?,
+                Pubkey::from_str(mint).map_err(|error| {
+                    ArbError::Config(ConfigError::InvalidValue {
+                        field: "DISCOVERY_INVENTORY_FILE",
+                        reason: format!(
+                            "Kamino reserve row {reserve_index} in market {market_id} has invalid liquidity token mint: {error}"
+                        ),
+                    })
+                })?,
+            );
             if seen.insert(key) {
                 reserves.push(InventoryReserve { key, mint });
             }
@@ -836,6 +917,37 @@ mod tests {
                 && loop_def.pool_a == pool_b.key
                 && loop_def.pool_b == pool_a.key
         }));
+    }
+
+    #[test]
+    fn two_leg_generation_keeps_every_distinct_reserve_for_the_same_loan_mint() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let pool_a = pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM");
+        let pool_b = pool(Pubkey::new_unique(), mint_x, mint_y, "Raydium-CLMM");
+        let reserve_a = InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: mint_x,
+        };
+        let reserve_b = InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: mint_x,
+        };
+
+        let loops = two_leg_loops(&[pool_a, pool_b], &[reserve_a.clone(), reserve_b.clone()]);
+
+        assert_eq!(
+            loops.len(),
+            4,
+            "two pool directions for each Reserve must be retained"
+        );
+        for reserve in [&reserve_a, &reserve_b] {
+            let reserve_loops = loops
+                .iter()
+                .filter(|loop_def| loop_def.flash_reserve == reserve.key)
+                .count();
+            assert_eq!(reserve_loops, 2);
+        }
     }
 
     #[test]

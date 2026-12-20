@@ -59,6 +59,41 @@ fn classic_mint_bytes(supply: u64, decimals: u8) -> Vec<u8> {
     data
 }
 
+fn token_2022_mint_bytes_with_unmodeled_extension(
+    ext: spl_token_2022::extension::ExtensionType,
+) -> Vec<u8> {
+    use spl_token_2022::extension::{
+        pausable::PausableConfig, scaled_ui_amount::ScaledUiAmountConfig,
+        BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use spl_token_2022::state::Mint;
+
+    let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext]).expect("mint len");
+    let mut data = vec![0u8; len];
+    {
+        let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+            .expect("uninitialized mint");
+        state.base.is_initialized = true;
+        state.base.decimals = 6;
+        state.pack_base();
+        state.init_account_type().expect("account type");
+        match ext {
+            ExtensionType::Pausable => {
+                state
+                    .init_extension::<PausableConfig>(true)
+                    .expect("pausable");
+            }
+            ExtensionType::ScaledUiAmount => {
+                state
+                    .init_extension::<ScaledUiAmountConfig>(true)
+                    .expect("scaled UI amount");
+            }
+            _ => panic!("unexpected extension {ext:?}"),
+        }
+    }
+    data
+}
+
 fn token_2022_mint_bytes_with_transfer_hook(supply: u64, decimals: u8) -> Vec<u8> {
     let mut data = classic_mint_bytes(supply, decimals);
     data.extend_from_slice(&[0u8; 83]);
@@ -1433,6 +1468,28 @@ fn adapter_quote_matches_independent_sdk_math_with_fees_across_bins() {
         second_fee_rate > first_fee_rate,
         "per-bin fee metadata must preserve the volatility increase"
     );
+
+    let mut capacities = [0u128; 4];
+    let count =
+        f.adapter
+            .swap_boundary_capacities(&f.pool, &f.view, SwapForY::X_TO_Y, &mut capacities);
+    assert_eq!(count, 2, "active bin and the next non-empty bin");
+    assert_eq!(
+        capacities[0],
+        first
+            .input_start
+            .checked_add(first.input_capacity)
+            .expect("first bin end")
+    );
+    assert_eq!(
+        capacities[1],
+        second
+            .input_start
+            .checked_add(second.input_capacity)
+            .expect("second bin end")
+    );
+    assert_eq!(capacities[2], 0);
+    assert_eq!(capacities[3], 0);
 }
 
 #[test]
@@ -1627,6 +1684,51 @@ fn token_2022_unsupported_extensions_and_malformed_tlv_are_rejected() {
         err.to_string().contains("unsupported Token-2022 extension"),
         "{err}"
     );
+}
+
+#[test]
+fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
+    let f = build_fixture(false);
+    let lb_pair = f
+        .adapter
+        .decode_lb_pair(f.view.get(&f.pool).unwrap())
+        .unwrap();
+    let mut lb_pair_mod = lb_pair;
+    lb_pair_mod.token_mint_x_program_flag = 1;
+    let mut lb_data = LB_PAIR_DISC.to_vec();
+    lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair_mod));
+
+    for ext in [
+        spl_token_2022::extension::ExtensionType::Pausable,
+        spl_token_2022::extension::ExtensionType::ScaledUiAmount,
+    ] {
+        let mint_data = token_2022_mint_bytes_with_unmodeled_extension(ext);
+        let mut snaps = f
+            .view
+            .keys()
+            .map(|key| f.view.get(key).unwrap().clone())
+            .collect::<Vec<_>>();
+        for snapshot in &mut snaps {
+            if snapshot.pubkey == f.pool {
+                snapshot.data = Arc::from(lb_data.clone());
+            } else if snapshot.pubkey == lb_pair.token_x_mint {
+                snapshot.owner = spl_token_2022::ID;
+                snapshot.data = Arc::from(mint_data.clone());
+            } else if snapshot.pubkey == lb_pair.reserve_x {
+                snapshot.owner = spl_token_2022::ID;
+            }
+        }
+
+        let error = f
+            .adapter
+            .quote_exact_in(&f.pool, &view_from(snaps), 1_000, SwapForY::X_TO_Y)
+            .expect_err("unmodeled Token-2022 extensions must fail closed");
+        let message = error.to_string();
+        assert!(
+            message.contains("unsupported Token-2022 extension") && message.contains(&format!("{ext:?}")),
+            "extension must be decoded and rejected by name, not treated as malformed TLV: {message}"
+        );
+    }
 }
 
 #[test]
@@ -2155,4 +2257,123 @@ fn standard_dlmm_limit_orders_are_directional_and_pool_function_type_gated() {
         .expect("MM-only depth for non-LO pair");
     assert_eq!(disabled_depth.first_step_depth, 20);
     assert_eq!(disabled_depth.absorbable_input, 20);
+}
+
+#[test]
+fn limit_order_does_not_erase_preceding_bin_breakpoints() {
+    let arrays = [
+        (0i64, vec![(0, 0, 500, Q64_64_ONE)]),
+        (-1, vec![(-1, 0, 400, Q64_64_ONE)]),
+    ];
+    let plain = custom_fixture(0, &arrays, |_| {}, None, None);
+    let plain_profile = plain
+        .adapter
+        .analytic_curve_profile(&plain.pool, &plain.view, SwapForY::X_TO_Y)
+        .expect("ordinary bins have an analytical curve");
+    let expected_first = plain_profile.segments[0]
+        .input_start
+        .checked_add(plain_profile.segments[0].input_capacity)
+        .expect("first ordinary bin end");
+
+    let with_order = custom_fixture_with_limit_order(
+        0,
+        &arrays,
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: -1,
+            bin_id: -1,
+            open_order_amount: 80,
+            processed_order_remaining_amount: 20,
+            ask_side: 0,
+        },
+    );
+    assert!(
+        with_order
+            .adapter
+            .analytic_curve_profile(&with_order.pool, &with_order.view, SwapForY::X_TO_Y)
+            .is_none(),
+        "the analytical curve stays fail-closed once a later bin has order liquidity"
+    );
+    let mut capacities = [0u128; 4];
+    let count = with_order.adapter.swap_boundary_capacities(
+        &with_order.pool,
+        &with_order.view,
+        SwapForY::X_TO_Y,
+        &mut capacities,
+    );
+    assert_eq!(
+        count, 2,
+        "active ordinary bin and the following limit-order bin"
+    );
+    assert_eq!(capacities[0], expected_first);
+    assert!(capacities[1] > capacities[0]);
+
+    let first = u64::try_from(capacities[0]).expect("first boundary fits u64");
+    let at_edge = with_order
+        .adapter
+        .quote_exact_in(&with_order.pool, &with_order.view, first, SwapForY::X_TO_Y)
+        .expect("quote at the ordinary bin edge");
+    let before_edge = with_order
+        .adapter
+        .quote_exact_in(
+            &with_order.pool,
+            &with_order.view,
+            first - 1,
+            SwapForY::X_TO_Y,
+        )
+        .expect("quote one unit before the ordinary bin edge");
+    assert!(
+        at_edge.amount_out > before_edge.amount_out,
+        "quote({})={} did not pass quote({})={}",
+        first,
+        at_edge.amount_out,
+        first - 1,
+        before_edge.amount_out
+    );
+}
+
+#[test]
+fn active_limit_order_bin_is_reported_as_a_breakpoint() {
+    let fixture = custom_fixture_with_limit_order(
+        0,
+        &[
+            (0, vec![(0, 0, 0, Q64_64_ONE)]),
+            (-1, vec![(-1, 0, 100, Q64_64_ONE)]),
+        ],
+        LimitOrderFixtureSpec {
+            function_type: 2,
+            bin_array_index: 0,
+            bin_id: 0,
+            open_order_amount: 40,
+            processed_order_remaining_amount: 60,
+            ask_side: 0,
+        },
+    );
+    assert!(fixture
+        .adapter
+        .analytic_curve_profile(&fixture.pool, &fixture.view, SwapForY::X_TO_Y)
+        .is_none());
+    let mut capacities = [0u128; 4];
+    let count = fixture.adapter.swap_boundary_capacities(
+        &fixture.pool,
+        &fixture.view,
+        SwapForY::X_TO_Y,
+        &mut capacities,
+    );
+    assert!(
+        count >= 1,
+        "order liquidity in the active bin is a real bin edge"
+    );
+    assert!(capacities[0] > 0);
+    assert!(count == 1 || capacities[1] > capacities[0]);
+    let edge = u64::try_from(capacities[0]).expect("boundary fits u64");
+    let at_edge = fixture
+        .adapter
+        .quote_exact_in(&fixture.pool, &fixture.view, edge, SwapForY::X_TO_Y)
+        .expect("quote at the limit-order bin edge");
+    let before_edge = fixture
+        .adapter
+        .quote_exact_in(&fixture.pool, &fixture.view, edge - 1, SwapForY::X_TO_Y)
+        .expect("quote one unit before the limit-order bin edge");
+    assert!(at_edge.amount_out > before_edge.amount_out);
 }

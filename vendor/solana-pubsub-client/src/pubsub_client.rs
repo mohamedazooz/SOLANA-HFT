@@ -121,7 +121,12 @@ use {
         thread::{sleep, JoinHandle},
         time::Duration,
     },
-    tungstenite::{connect, stream::MaybeTlsStream, Message, WebSocket},
+    tungstenite::{
+        connect,
+        http::{header, StatusCode},
+        stream::MaybeTlsStream,
+        Message, WebSocket,
+    },
     url::Url,
 };
 
@@ -175,7 +180,7 @@ where
         let mut socket = writable_socket.write().map_err(|error| {
             PubsubClientError::RequestError(format!("websocket lock poisoned: {error}"))
         })?;
-        socket.send(Message::Text(body))?;
+        socket.send(Message::Text(body.into()))?;
         let message = socket.read()?;
         Self::extract_subscription_id(message)
     }
@@ -214,7 +219,8 @@ where
                 json!({
                 "jsonrpc":"2.0","id":1,"method":method,"params":[self.subscription_id]
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ))
             .map_err(Into::into)
     }
@@ -325,9 +331,9 @@ fn connect_with_retry(
     loop {
         let result = connect(url.clone()).map(|(socket, _)| socket);
         if let Err(tungstenite::Error::Http(response)) = &result {
-            if response.status() == http::StatusCode::TOO_MANY_REQUESTS && connection_retries > 0 {
+            if response.status() == StatusCode::TOO_MANY_REQUESTS && connection_retries > 0 {
                 let mut duration = Duration::from_millis(500);
-                if let Some(retry_after) = response.headers().get(http::header::RETRY_AFTER) {
+                if let Some(retry_after) = response.headers().get(header::RETRY_AFTER) {
                     if let Ok(retry_after) = retry_after.to_str() {
                         if let Ok(retry_after) = retry_after.parse::<u64>() {
                             if retry_after < 120 {

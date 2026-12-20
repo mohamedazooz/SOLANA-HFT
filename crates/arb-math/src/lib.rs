@@ -7,6 +7,10 @@
 
 use arb_errors::MathError;
 
+mod wide;
+
+pub use wide::{sqrt_ratio_q256, U1024, U512};
+
 pub type MathResult<T> = Result<T, MathError>;
 
 /// 1.0 in SF60 fixed point.
@@ -161,6 +165,18 @@ pub struct U256 {
     pub lo: u128,
 }
 
+impl PartialOrd for U256 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for U256 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hi.cmp(&other.hi).then_with(|| self.lo.cmp(&other.lo))
+    }
+}
+
 impl U256 {
     pub const fn is_zero(&self) -> bool {
         self.hi == 0 && self.lo == 0
@@ -174,6 +190,25 @@ impl U256 {
             .checked_add(other.hi)?
             .checked_add(u128::from(carry))?;
         Some(U256 { hi, lo })
+    }
+
+    /// Checked 256-bit subtraction; None when `other > self`.
+    pub fn checked_sub(self, other: U256) -> Option<U256> {
+        let (lo, borrow) = self.lo.overflowing_sub(other.lo);
+        let hi = self
+            .hi
+            .checked_sub(other.hi)?
+            .checked_sub(u128::from(borrow))?;
+        Some(U256 { hi, lo })
+    }
+
+    /// Narrow to `u128` when the high limb is zero.
+    pub const fn try_to_u128(self) -> Option<u128> {
+        if self.hi == 0 {
+            Some(self.lo)
+        } else {
+            None
+        }
     }
 }
 
@@ -459,7 +494,8 @@ mod tests {
 
     #[test]
     fn kamino_fee_matches_reference_examples() {
-        // fee_sf for 0.001% (1e-5): bits = 1e-5 * 2^60
+        // Fixture rate only: 0.001% (1e-5) is a USDC / SOL-BTC market example,
+        // not a global Kamino fee. Live fee is reserve flash_loan_fee_sf.
         let sf = ((1e-5f64 * (1u128 << 60) as f64) as u128) as u64;
         // 10_000 USDC -> exactly 0.1? reference: fee = round(10000 * 1e-5) = 0.1 -> 0 -> min 1
         assert_eq!(kamino_flash_loan_fee(10_000, sf).unwrap(), 1);

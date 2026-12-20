@@ -95,6 +95,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "MAX_TRADES_PER_MINUTE",
     "MAX_POOL_EXPOSURE_RAW",
     "MIN_NET_PROFIT_RAW",
+    "MIN_NET_PROFIT_LAMPORTS",
     "MAX_NOTIONAL_RAW",
     "MAX_SLIPPAGE_BPS",
     "MAX_PRICE_IMPACT_BPS",
@@ -787,6 +788,11 @@ fn apply_risk_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.risk.min_net_profit_raw = v;
         cfg.origins
             .insert("risk.min_net_profit_raw", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("MIN_NET_PROFIT_LAMPORTS", "MIN_NET_PROFIT_LAMPORTS")? {
+        cfg.risk.min_net_profit_lamports = v;
+        cfg.origins
+            .insert("risk.min_net_profit_lamports", ConfigOrigin::Env);
     }
     if let Some(v) = parse_cap_u64("MAX_NOTIONAL_RAW", "MAX_NOTIONAL_RAW")? {
         cfg.risk.max_notional_raw = v;

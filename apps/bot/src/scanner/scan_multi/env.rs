@@ -47,6 +47,14 @@ pub(super) fn execution_quote_depth() -> (u8, usize, u64) {
     (take, max_bins, slot_skew)
 }
 
+pub(super) fn configured_clmm_tick_arrays() -> usize {
+    std::env::var("RAYDIUM_CLMM_TICK_ARRAYS_PER_QUOTE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(8)
+}
+
 pub(super) fn env_urls(primary: &str, fallbacks: &[&str]) -> Result<Vec<String>, Box<dyn Error>> {
     let mut urls = Vec::new();
     if let Ok(value) = std::env::var(primary) {

@@ -79,6 +79,19 @@ impl U256 {
         Some(U256 { lo, hi })
     }
 
+    pub fn checked_mul_u64(self, other: u64) -> Option<U256> {
+        let rhs = u128::from(other);
+        if self.hi != 0 && rhs != 0 {
+            let product = mul_u128(self.hi, rhs);
+            if product.hi != 0 {
+                return None;
+            }
+        }
+        let lo_prod = mul_u128(self.lo, rhs);
+        let hi = self.hi.checked_mul(rhs)?.checked_add(lo_prod.hi)?;
+        Some(U256 { lo: lo_prod.lo, hi })
+    }
+
     /// Value >> 128, i.e. the high half (exact floor shift by 128 bits).
     pub const fn high_half(self) -> u128 {
         self.hi

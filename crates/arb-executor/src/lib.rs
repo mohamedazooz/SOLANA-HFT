@@ -111,6 +111,96 @@ pub trait BundleDispatcher: Send + Sync {
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
 }
 
+/// Maximum bundle IDs accepted by Jito `getBundleStatuses` / `getInflightBundleStatuses`.
+pub const MAX_JITO_STATUS_BUNDLE_IDS: usize = 5;
+
+/// Default minimum interval between Jito Block Engine requests per region/URL
+/// (Jito's default limit is 1 request/second/IP/region).
+const DEFAULT_JITO_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Cooldown applied to a Jito endpoint after an HTTP 429 response.
+const DEFAULT_JITO_429_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Shared per-endpoint rate limiter and 429 cooldown tracker for Jito
+/// Block Engine requests (`sendBundle`, `getBundleStatuses`, `getInflightBundleStatuses`).
+#[derive(Debug)]
+pub struct JitoRateLimiter {
+    min_interval: std::time::Duration,
+    cooldown_on_429: std::time::Duration,
+    skip_loopback: bool,
+    next_allowed_at: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+impl JitoRateLimiter {
+    pub fn new(min_interval: std::time::Duration, cooldown_on_429: std::time::Duration) -> Self {
+        Self {
+            min_interval,
+            cooldown_on_429,
+            skip_loopback: false,
+            next_allowed_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn block_engine_default() -> Self {
+        Self {
+            min_interval: DEFAULT_JITO_MIN_INTERVAL,
+            cooldown_on_429: DEFAULT_JITO_429_COOLDOWN,
+            skip_loopback: true,
+            next_allowed_at: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn endpoint_key(url: &str) -> String {
+        redacted_endpoint(url)
+    }
+
+    fn is_loopback(url: &str) -> bool {
+        let endpoint = Self::endpoint_key(url);
+        endpoint.contains("127.0.0.1") || endpoint.contains("localhost")
+    }
+
+    /// Checks whether a request to `url` is allowed right now and reserves the
+    /// next `min_interval` slot if so. Fails closed with a rate-limit error if
+    /// called before the window expires.
+    pub fn acquire(&self, url: &str) -> ArbResult<()> {
+        if self.skip_loopback && Self::is_loopback(url) {
+            return Ok(());
+        }
+        let key = Self::endpoint_key(url);
+        let now = std::time::Instant::now();
+        let mut guard = self
+            .next_allowed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&allowed_at) = guard.get(&key) {
+            if now < allowed_at {
+                let remaining_ms = allowed_at.saturating_duration_since(now).as_millis();
+                return Err(ArbError::Executor(format!(
+                    "Jito rate limit active for {key}: retry after {remaining_ms}ms"
+                )));
+            }
+        }
+        guard.insert(key, now + self.min_interval);
+        Ok(())
+    }
+
+    /// Applies a 429 cooldown to `url` so subsequent calls back off cleanly.
+    pub fn record_rate_limited(&self, url: &str) {
+        if self.skip_loopback && Self::is_loopback(url) {
+            return;
+        }
+        let key = Self::endpoint_key(url);
+        let until = std::time::Instant::now() + self.cooldown_on_429;
+        let mut guard = self
+            .next_allowed_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(key).or_insert(until);
+        if *entry < until {
+            *entry = until;
+        }
+    }
+}
+
 /// Jito bundle dispatcher with V1-only routing:
 /// - V1 <= 1,232 bytes: established Block Engine path.
 /// - V1 > 1,232 and <= 4,096 bytes: allowlisted BAM DBI JSON-RPC path.
@@ -118,8 +208,10 @@ pub trait BundleDispatcher: Send + Sync {
 pub struct JitoBundleDispatcher {
     block_engine_url: String,
     fallback_block_engine_urls: Vec<String>,
+    block_engine_auth_uuid: Option<String>,
     dbi: Option<JitoDbiEndpoint>,
     agent: ureq::Agent,
+    rate_limiter: JitoRateLimiter,
 }
 
 struct JitoDbiEndpoint {
@@ -182,9 +274,20 @@ impl JitoBundleDispatcher {
         Self {
             block_engine_url,
             fallback_block_engine_urls: Vec::new(),
+            block_engine_auth_uuid: None,
             dbi: None,
             agent,
+            rate_limiter: JitoRateLimiter::block_engine_default(),
         }
+    }
+
+    /// Configures an optional `x-jito-auth` UUID header for Block Engine requests.
+    pub fn with_block_engine_auth(mut self, auth_uuid: impl Into<String>) -> Self {
+        let uuid = auth_uuid.into();
+        if !uuid.trim().is_empty() {
+            self.block_engine_auth_uuid = Some(uuid);
+        }
+        self
     }
 
     /// Configures ordered regional fallback Jito Block Engine URLs (Phase 5 §10.1).
@@ -209,6 +312,7 @@ impl JitoBundleDispatcher {
         txs_b64: &[&str],
         auth_uuid: Option<&str>,
     ) -> ArbResult<String> {
+        self.rate_limiter.acquire(url)?;
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -223,11 +327,18 @@ impl JitoBundleDispatcher {
             request = request.header("x-jito-auth", uuid);
         }
         let response = request.send_json(&body).map_err(|e| {
-            ArbError::Executor(format!(
-                "Jito sendBundle transport error: {}",
-                redacted_transport_error(url, e)
-            ))
+            let msg = redacted_transport_error(url, e);
+            if msg.contains("429") {
+                self.rate_limiter.record_rate_limited(url);
+            }
+            ArbError::Executor(format!("Jito sendBundle transport error: {msg}"))
         })?;
+        if response.status().as_u16() == 429 {
+            self.rate_limiter.record_rate_limited(url);
+            return Err(ArbError::Executor(
+                "Jito sendBundle HTTP status 429 (rate limited)".into(),
+            ));
+        }
         if !response.status().is_success() {
             return Err(ArbError::Executor(format!(
                 "Jito sendBundle HTTP status {}",
@@ -258,6 +369,7 @@ impl JitoBundleDispatcher {
         auth_uuid: Option<&str>,
         method: &str,
     ) -> ArbResult<serde_json::Value> {
+        self.rate_limiter.acquire(url)?;
         let mut request = self
             .agent
             .post(url)
@@ -266,11 +378,18 @@ impl JitoBundleDispatcher {
             request = request.header("x-jito-auth", uuid);
         }
         let response = request.send_json(body).map_err(|e| {
-            ArbError::Executor(format!(
-                "Jito {method} transport error: {}",
-                redacted_transport_error(url, e)
-            ))
+            let msg = redacted_transport_error(url, e);
+            if msg.contains("429") {
+                self.rate_limiter.record_rate_limited(url);
+            }
+            ArbError::Executor(format!("Jito {method} transport error: {msg}"))
         })?;
+        if response.status().as_u16() == 429 {
+            self.rate_limiter.record_rate_limited(url);
+            return Err(ArbError::Executor(format!(
+                "Jito {method} HTTP status 429 (rate limited)"
+            )));
+        }
         if !response.status().is_success() {
             return Err(ArbError::Executor(format!(
                 "Jito {method} HTTP status {}",
@@ -316,12 +435,13 @@ impl JitoBundleDispatcher {
         }
         match route {
             JitoBundleRoute::BlockEngine => {
-                let mut last_err = self.send_bundle(&self.block_engine_url, txs_b64, None);
+                let auth = self.block_engine_auth_uuid.as_deref();
+                let mut last_err = self.send_bundle(&self.block_engine_url, txs_b64, auth);
                 if last_err.is_ok() {
                     return last_err;
                 }
                 for fallback in &self.fallback_block_engine_urls {
-                    match self.send_bundle(fallback, txs_b64, None) {
+                    match self.send_bundle(fallback, txs_b64, auth) {
                         Ok(id) => return Ok(id),
                         Err(err) => last_err = Err(err),
                     }
@@ -349,7 +469,12 @@ impl JitoBundleDispatcher {
         urls.extend(self.fallback_block_engine_urls.iter().map(String::as_str));
         let mut last_err = None;
         for url in urls {
-            match self.post_jito_json(url, &body, None, "getTipAccounts") {
+            match self.post_jito_json(
+                url,
+                &body,
+                self.block_engine_auth_uuid.as_deref(),
+                "getTipAccounts",
+            ) {
                 Ok(val) => {
                     let arr = val
                         .get("result")
@@ -398,53 +523,60 @@ impl JitoBundleDispatcher {
         if bundle_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": [bundle_ids]
-        });
-        let val = self.post_jito_json(&self.block_engine_url, &body, None, method)?;
-        let entries = val
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                ArbError::Executor(format!("Jito {method} missing result.value array"))
-            })?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let bundle_id = entry
-                .get("bundle_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_owned();
-            let confirmation_status = entry
-                .get("confirmation_status")
-                .or_else(|| entry.get("status"))
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            let slot = entry
-                .get("slot")
-                .or_else(|| entry.get("landed_slot"))
-                .and_then(|v| v.as_u64());
-            let err = entry.get("err").filter(|v| !v.is_null()).cloned();
-            let transactions = entry
-                .get("transactions")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            out.push(JitoBundleStatus {
-                bundle_id,
-                confirmation_status,
-                slot,
-                err,
-                transactions,
+        let mut out = Vec::with_capacity(bundle_ids.len());
+        for chunk in bundle_ids.chunks(MAX_JITO_STATUS_BUNDLE_IDS) {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [chunk]
             });
+            let val = self.post_jito_json(
+                &self.block_engine_url,
+                &body,
+                self.block_engine_auth_uuid.as_deref(),
+                method,
+            )?;
+            let entries = val
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    ArbError::Executor(format!("Jito {method} missing result.value array"))
+                })?;
+            for entry in entries {
+                let bundle_id = entry
+                    .get("bundle_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                let confirmation_status = entry
+                    .get("confirmation_status")
+                    .or_else(|| entry.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let slot = entry
+                    .get("slot")
+                    .or_else(|| entry.get("landed_slot"))
+                    .and_then(|v| v.as_u64());
+                let err = entry.get("err").filter(|v| !v.is_null()).cloned();
+                let transactions = entry
+                    .get("transactions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(JitoBundleStatus {
+                    bundle_id,
+                    confirmation_status,
+                    slot,
+                    err,
+                    transactions,
+                });
+            }
         }
         Ok(out)
     }
@@ -1703,6 +1835,150 @@ mod tests {
             Some("finalized")
         );
         assert_eq!(statuses[0].slot, Some(42));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn jito_rate_limiter_enforces_min_interval_and_429_cooldown() {
+        let limiter = JitoRateLimiter::new(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+        );
+        let ny = "https://ny.mainnet.block-engine.jito.wtf/api/v1/bundles";
+        let ams = "https://amsterdam.mainnet.block-engine.jito.wtf/api/v1/bundles";
+
+        limiter.acquire(ny).expect("first NY call succeeds");
+        let err = limiter
+            .acquire(ny)
+            .expect_err("immediate second NY call must be rate-limited");
+        assert!(err.to_string().contains("rate limit"), "{err}");
+
+        limiter
+            .acquire(ams)
+            .expect("different region has independent 1 req/s budget");
+        limiter.record_rate_limited(ams);
+        assert!(limiter.acquire(ams).is_err());
+    }
+
+    #[test]
+    fn jito_query_bundle_statuses_chunks_more_than_five_ids() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock jito");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for expected_len in [5usize, 2usize] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                let body_start = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&request[..body_start]).unwrap();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap();
+                while request.len() < body_start + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&request[body_start..]).unwrap();
+                let ids = parsed["params"][0].as_array().unwrap();
+                assert_eq!(ids.len(), expected_len);
+                let values: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| {
+                        json!({
+                            "bundle_id": id.as_str().unwrap(),
+                            "confirmation_status": "confirmed",
+                            "slot": 100,
+                            "err": null,
+                            "transactions": ["sig"]
+                        })
+                    })
+                    .collect();
+                let body = json!({"jsonrpc":"2.0","id":1,"result":{"value":values}}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let live = JitoBundleDispatcher::new(format!("http://{addr}"));
+        let ids = ["b1", "b2", "b3", "b4", "b5", "b6", "b7"];
+        let statuses = live.get_bundle_statuses(&ids).expect("chunked statuses");
+        assert_eq!(statuses.len(), 7);
+        assert_eq!(statuses[6].bundle_id, "b7");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn block_engine_dispatch_sends_optional_x_jito_auth_header() {
+        let tx_b64 = BASE64.encode([0x81u8; 100]);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock jito");
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            let body_start = loop {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..body_start])
+                .unwrap()
+                .to_ascii_lowercase();
+            let content_length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name.trim() == "content-length")
+                        .then(|| value.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while request.len() < body_start + content_length {
+                let read = stream.read(&mut buffer).unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            assert!(
+                headers.contains("x-jito-auth: be-secret-uuid"),
+                "missing x-jito-auth header: {headers}"
+            );
+            let body = json!({"jsonrpc":"2.0","id":1,"result":"bundle-auth-ok"}).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let live = JitoBundleDispatcher::new(format!("http://{addr}"))
+            .with_block_engine_auth("be-secret-uuid");
+        let id = live.dispatch(&tx_b64).expect("authenticated dispatch");
+        assert_eq!(id, "bundle-auth-ok");
         handle.join().unwrap();
     }
 }

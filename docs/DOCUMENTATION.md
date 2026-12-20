@@ -49,6 +49,7 @@ Use this file as the single entry point. Older scattered audits at the repo root
 | Meteora DLMM | [`meteora/00-index.md`](meteora/00-index.md). Verified protocol KB: [`knowledge/protocols/meteora-dlmm/README.md`](knowledge/protocols/meteora-dlmm/README.md) |
 | Kamino kLend | [`kamino/00-index.md`](kamino/00-index.md) |
 | Opportunity funnel | [`12-cross-dex-opportunity-evaluation.md`](12-cross-dex-opportunity-evaluation.md) |
+| Opportunity discovery plan | [`23-opportunity-discovery-and-execution-plan.md`](23-opportunity-discovery-and-execution-plan.md) |
 | Risk policy | [`07-risk-rejection-policy.md`](07-risk-rejection-policy.md) |
 | WebSocket / snapshot | [`03-live-data-and-websocket.md`](03-live-data-and-websocket.md), [`WEBSOCKET_SNAPSHOT_ARCHITECTURE.md`](WEBSOCKET_SNAPSHOT_ARCHITECTURE.md) |
 | Dysnix / RPC Fast research | [`knowledge/dysnix/README.md`](knowledge/dysnix/README.md) — vendor claims only; WebSocket stays the production feed |
