@@ -1,47 +1,5 @@
 use super::*;
 
-type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClient>>>;
-
-static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
-    std::sync::OnceLock::new();
-
-/// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
-/// requests retain the underlying connection pool. Only clients are cached;
-/// account bytes and quote snapshots are always fetched fresh.
-pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> {
-    let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
-    let key = (url.to_owned(), timeout_ns);
-    let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
-
-    {
-        let entries = match cache.lock() {
-            Ok(entries) => entries,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(client) = entries.get(&key) {
-            return Arc::clone(client);
-        }
-    }
-
-    let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
-        url.to_owned(),
-        timeout,
-        CommitmentConfig::confirmed(),
-    ));
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    if let Some(existing) = entries.get(&key) {
-        return Arc::clone(existing);
-    }
-    if entries.len() >= 32 {
-        entries.clear();
-    }
-    entries.insert(key, Arc::clone(&client));
-    client
-}
-
 pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
     let mut keys = requested_keys
         .iter()
@@ -68,143 +26,120 @@ pub(super) fn fetch_snapshot_view(
     requested_keys: &[Pubkey],
 ) -> Result<SnapshotView, Box<dyn Error>> {
     // Each getMultipleAccounts request is <=100 accounts (including Clock).
-    // Requests are issued concurrently and accepted only if every response
-    // reports the exact same context.slot. Different slots are retried, never
-    // merged into a synthetic "coherent" view.
+    // All batches go through one shared quota-managed transport, so failover,
+    // cooldowns and quota enforcement are centralized (ADR 0007). Responses
+    // are accepted only if every batch reports the exact same context.slot.
+    // Different slots are retried, never merged into a synthetic "coherent"
+    // view.
+    let transport = shared_scanner_transport(urls, Duration::from_secs(12))?;
     let batches = snapshot_batches(requested_keys);
     let mut failures = Vec::new();
-    for (provider_index, url) in urls.iter().enumerate() {
-        for attempt in 0..3u32 {
-            let responses = std::thread::scope(|scope| {
-                let handles = batches
-                    .iter()
-                    .map(|batch| {
-                        let batch = batch.clone();
-                        let url = url.clone();
-                        scope.spawn(move || {
-                            let rpc = shared_rpc_client(&url, Duration::from_secs(12));
-                            rpc.get_multiple_accounts_with_commitment(
-                                &batch,
-                                CommitmentConfig::confirmed(),
-                            )
-                            .map(|response| (batch, response))
-                            .map_err(|error| error.to_string())
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .map_err(|_| "snapshot batch worker panicked".to_string())?
-                    })
-                    .collect::<Result<Vec<_>, String>>()
-            });
-
-            let responses = match responses {
-                Ok(responses) => responses,
-                Err(error) => {
-                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
-                    failures.push(format!(
-                        "provider #{} attempt {}: {safe_error}",
-                        provider_index + 1,
-                        attempt + 1
-                    ));
-                    continue;
-                }
-            };
-            let Some((_, first_response)) = responses.first() else {
-                failures.push(format!(
-                    "provider #{} returned no snapshot batches",
-                    provider_index + 1
-                ));
-                continue;
-            };
-            let context_slot = first_response.context.slot;
-            if responses
+    for attempt in 0..3u32 {
+        let responses = std::thread::scope(|scope| {
+            let handles = batches
                 .iter()
-                .any(|(_, response)| response.context.slot != context_slot)
-            {
-                failures.push(format!(
-                    "provider #{} attempt {} returned mixed context slots across {} account batches",
-                    provider_index + 1,
-                    attempt + 1,
-                    responses.len()
-                ));
-                continue;
-            }
+                .map(|batch| {
+                    let transport = Arc::clone(&transport);
+                    scope.spawn(move || {
+                        get_multiple_accounts(&transport, batch)
+                            .map(|(slot, accounts)| (batch.clone(), slot, accounts))
+                            .map_err(|error| error.to_string())
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| "snapshot batch worker panicked".to_string())?
+                })
+                .collect::<Result<Vec<_>, String>>()
+        });
 
-            let mut clock_context: Option<ClockContext> = None;
-            let mut entries = HashMap::new();
-            let received_at_ns = now_unix_ns();
-            let provider = ProviderId::new("scanner-http-snapshot");
-            let mut invalid_batch = None;
-            for (batch, response) in responses {
-                if response.value.len() != batch.len() {
-                    invalid_batch = Some("RPC returned an unexpected account count".to_string());
-                    break;
-                }
-                let Some(clock_index) = batch.iter().position(|key| *key == CLOCK_SYSVAR_ID) else {
-                    invalid_batch = Some("snapshot batch omitted the Clock sysvar key".to_string());
-                    break;
-                };
-                let Some(clock_account) = response.value[clock_index].as_ref() else {
-                    invalid_batch = Some("RPC omitted the Clock sysvar account".to_string());
-                    break;
-                };
-                if clock_account.data.len() < 40 {
-                    invalid_batch = Some("RPC returned a truncated Clock sysvar".to_string());
-                    break;
-                }
-                let epoch = u64::from_le_bytes(clock_account.data[16..24].try_into()?);
-                let unix_timestamp = i64::from_le_bytes(clock_account.data[32..40].try_into()?);
-                let current_clock = ClockContext {
-                    slot: Slot(context_slot),
-                    epoch,
-                    unix_timestamp,
-                };
-                if clock_context.is_some_and(|clock| clock != current_clock) {
-                    invalid_batch =
-                        Some("Clock sysvar differed between same-slot account batches".to_string());
-                    break;
-                }
-                clock_context = Some(current_clock);
-
-                for (key, account) in batch.into_iter().zip(response.value) {
-                    if let Some(account) = account {
-                        entries.insert(
-                            key,
-                            AccountSnapshot {
-                                pubkey: key,
-                                owner: account.owner,
-                                data: account.data.into(),
-                                slot: Slot(context_slot),
-                                write_version: WriteVersion(0),
-                                provider: provider.clone(),
-                                received_at_ns,
-                            },
-                        );
-                    }
-                }
-            }
-            if let Some(error) = invalid_batch {
-                failures.push(format!(
-                    "provider #{} attempt {}: {error}",
-                    provider_index + 1,
-                    attempt + 1
-                ));
+        let responses = match responses {
+            Ok(responses) => responses,
+            Err(error) => {
+                failures.push(format!("snapshot attempt {}: {error}", attempt + 1));
                 continue;
             }
-            let Some(clock) = clock_context else {
-                failures.push(format!(
-                    "provider #{} did not yield a Clock context",
-                    provider_index + 1
-                ));
-                continue;
-            };
-            return Ok(SnapshotView::new(clock, entries));
+        };
+        let Some((_, first_slot, _)) = responses.first() else {
+            failures.push("snapshot returned no account batches".to_string());
+            continue;
+        };
+        let context_slot = *first_slot;
+        if responses.iter().any(|(_, slot, _)| *slot != context_slot) {
+            failures.push(format!(
+                "snapshot attempt {} returned mixed context slots across {} account batches",
+                attempt + 1,
+                responses.len()
+            ));
+            continue;
         }
+
+        let mut clock_context: Option<ClockContext> = None;
+        let mut entries = HashMap::new();
+        let received_at_ns = now_unix_ns();
+        let provider = ProviderId::new("scanner-http-snapshot");
+        let mut invalid_batch = None;
+        for (batch, _slot, accounts) in responses {
+            if accounts.len() != batch.len() {
+                invalid_batch = Some("RPC returned an unexpected account count".to_string());
+                break;
+            }
+            let Some(clock_index) = batch.iter().position(|key| *key == CLOCK_SYSVAR_ID) else {
+                invalid_batch = Some("snapshot batch omitted the Clock sysvar key".to_string());
+                break;
+            };
+            let Some(clock_account) = accounts[clock_index].as_ref() else {
+                invalid_batch = Some("RPC omitted the Clock sysvar account".to_string());
+                break;
+            };
+            if clock_account.data.len() < 40 {
+                invalid_batch = Some("RPC returned a truncated Clock sysvar".to_string());
+                break;
+            }
+            let epoch = u64::from_le_bytes(clock_account.data[16..24].try_into()?);
+            let unix_timestamp = i64::from_le_bytes(clock_account.data[32..40].try_into()?);
+            let current_clock = ClockContext {
+                slot: Slot(context_slot),
+                epoch,
+                unix_timestamp,
+            };
+            if clock_context.is_some_and(|clock| clock != current_clock) {
+                invalid_batch =
+                    Some("Clock sysvar differed between same-slot account batches".to_string());
+                break;
+            }
+            clock_context = Some(current_clock);
+
+            for (key, account) in batch.into_iter().zip(accounts) {
+                if let Some(account) = account {
+                    entries.insert(
+                        key,
+                        AccountSnapshot {
+                            pubkey: key,
+                            owner: account.owner,
+                            data: account.data.into(),
+                            slot: Slot(context_slot),
+                            write_version: WriteVersion(0),
+                            provider: provider.clone(),
+                            received_at_ns,
+                        },
+                    );
+                }
+            }
+        }
+        if let Some(error) = invalid_batch {
+            failures.push(format!("snapshot attempt {}: {error}", attempt + 1));
+            continue;
+        }
+        let Some(clock) = clock_context else {
+            failures.push("snapshot did not yield a Clock context".to_string());
+            continue;
+        };
+        return Ok(SnapshotView::new(clock, entries));
     }
     Err(format!(
         "coherent same-slot route snapshot failed: {}",
@@ -240,22 +175,4 @@ pub(super) fn ensure_pool_unchanged(
         return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod rpc_client_cache_tests {
-    use super::shared_rpc_client;
-    use std::sync::Arc;
-    use std::time::Duration;
-
-    #[test]
-    fn http_clients_are_reused_per_endpoint_and_timeout_policy() {
-        let endpoint = "http://127.0.0.1:18899";
-        let first = shared_rpc_client(endpoint, Duration::from_secs(12));
-        let second = shared_rpc_client(endpoint, Duration::from_secs(12));
-        let priority_fee = shared_rpc_client(endpoint, Duration::from_secs(4));
-
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(!Arc::ptr_eq(&first, &priority_fee));
-    }
 }

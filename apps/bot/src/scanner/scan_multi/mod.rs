@@ -34,14 +34,8 @@ use arb_types::{
 use commons::dlmm::accounts::LbPair;
 use klend_interface::state::Reserve;
 use serde_json::Value;
-use solana_account_decoder_client_types::UiAccountEncoding;
-use solana_client::rpc_client::RpcClient;
-use solana_client::rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig};
-use solana_client::rpc_filter::{Memcmp, RpcFilterType};
 use solana_pubkey::Pubkey;
-use solana_sdk::{
-    commitment_config::CommitmentConfig, hash::Hash, sysvar::clock::ID as CLOCK_SYSVAR_ID,
-};
+use solana_sdk::{hash::Hash, sysvar::clock::ID as CLOCK_SYSVAR_ID};
 use spl_discriminator::SplDiscriminate;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
@@ -248,6 +242,7 @@ mod evaluation;
 mod kamino;
 mod pricing;
 mod providers;
+mod rpc_json;
 mod run;
 mod simulation;
 mod smoke;
@@ -281,14 +276,16 @@ use kamino::{
     select_active_kamino_reserves, select_wsol_price_reserve, unique_loanable_mint_count,
 };
 use pricing::{classify_profit, external_costs, swap_for_input};
+use rpc_json::{
+    get_multiple_accounts, get_program_accounts, get_recent_prioritization_fees,
+    shared_scanner_transport,
+};
 use simulation::{
     associated_token_address, ensure_multi_hop_simulation_prerequisites,
     ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
 };
 use smoke::run_devnet_smoke;
-use snapshot::{
-    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys, shared_rpc_client,
-};
+use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};
 
 #[cfg(test)]
 mod tests;

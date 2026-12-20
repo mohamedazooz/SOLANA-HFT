@@ -173,56 +173,13 @@ pub(super) fn fetch_program_accounts(
     data_size: usize,
     label: &str,
 ) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
-    let config = RpcProgramAccountsConfig {
-        filters: Some(vec![
-            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
-            RpcFilterType::DataSize(data_size as u64),
-        ]),
-        account_config: RpcAccountInfoConfig {
-            encoding: Some(UiAccountEncoding::Base64),
-            data_slice: None,
-            commitment: Some(CommitmentConfig::confirmed()),
-            min_context_slot: None,
-        },
-        with_context: Some(false),
-        sort_results: None,
-    };
-    let mut failures = Vec::new();
-    for (provider_index, url) in rpc_urls.iter().enumerate() {
-        let rpc = RpcClient::new_with_timeout_and_commitment(
-            url.clone(),
-            Duration::from_secs(30),
-            CommitmentConfig::confirmed(),
-        );
-        for attempt in 0..4u32 {
-            match rpc.get_program_accounts_with_config(&program_id, config.clone()) {
-                Ok(accounts) => {
-                    eprintln!(
-                        "{label}: provider #{} returned {} filtered accounts",
-                        provider_index + 1,
-                        accounts.len()
-                    );
-                    return Ok(accounts);
-                }
-                Err(error) => {
-                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
-                    failures.push(format!(
-                        "provider #{} attempt {}: {safe_error}",
-                        provider_index + 1,
-                        attempt + 1
-                    ));
-                    if attempt < 3 {
-                        std::thread::sleep(Duration::from_millis(750 * u64::from(attempt + 1)));
-                    }
-                }
-            }
-        }
-    }
-    Err(format!(
-        "{label} failed across configured RPC providers: {}",
-        failures.join(" | ")
-    )
-    .into())
+    // The scan goes through the shared quota-managed transport: failover,
+    // cooldowns and per-provider quota are centralized (ADR 0007).
+    let transport = shared_scanner_transport(rpc_urls, Duration::from_secs(30))?;
+    let accounts = get_program_accounts(&transport, &program_id, discriminator, data_size)
+        .map_err(|error| format!("{label} failed across configured RPC providers: {error}"))?;
+    eprintln!("{label}: returned {} filtered accounts", accounts.len());
+    Ok(accounts)
 }
 
 fn decode_initialized_token_account_amount(owner: &Pubkey, data: &[u8]) -> Option<u64> {
@@ -248,7 +205,6 @@ pub(super) fn fetch_token_account_amounts(
 ) -> Result<HashMap<Pubkey, Option<u64>>, Box<dyn Error>> {
     const DEFAULT_BATCH: usize = 100;
     const MAX_BATCH: usize = 100;
-    const MAX_ATTEMPTS_PER_PROVIDER: usize = 2;
 
     if keys.is_empty() {
         return Ok(HashMap::new());
@@ -263,6 +219,10 @@ pub(super) fn fetch_token_account_amounts(
         .unwrap_or(DEFAULT_BATCH)
         .clamp(1, MAX_BATCH);
 
+    // Failover, cooldowns and quota enforcement are centralized in the
+    // shared transport (ADR 0007); a missing or malformed account still
+    // maps to `None`, never to a genuine zero balance.
+    let transport = shared_scanner_transport(rpc_urls, Duration::from_secs(20))?;
     let mut amounts = HashMap::with_capacity(keys.len());
     let total_batches = keys.len().div_ceil(batch_size);
     for (batch_index, batch) in keys.chunks(batch_size).enumerate() {
@@ -273,70 +233,21 @@ pub(super) fn fetch_token_account_amounts(
             total_batches,
             batch.len()
         );
-        let mut provider_failures = Vec::new();
-        let mut batch_succeeded = false;
-
-        for url in rpc_urls {
-            let rpc = RpcClient::new_with_timeout_and_commitment(
-                url.clone(),
-                Duration::from_secs(20),
-                CommitmentConfig::confirmed(),
-            );
-
-            let mut last_error = None;
-            for attempt in 0..MAX_ATTEMPTS_PER_PROVIDER {
-                match rpc
-                    .get_multiple_accounts_with_commitment(batch, CommitmentConfig::confirmed())
-                {
-                    Ok(response) => {
-                        for (index, key) in batch.iter().enumerate() {
-                            let amount =
-                                response.value.get(index).and_then(Option::as_ref).and_then(
-                                    |account| {
-                                        decode_initialized_token_account_amount(
-                                            &account.owner,
-                                            &account.data,
-                                        )
-                                    },
-                                );
-                            amounts.insert(*key, amount);
-                        }
-                        batch_succeeded = true;
-                        break;
-                    }
-                    Err(error) => {
-                        last_error = Some(error.to_string());
-                        if attempt + 1 < MAX_ATTEMPTS_PER_PROVIDER {
-                            let delay_ms = 500u64.saturating_mul(1u64 << attempt);
-                            std::thread::sleep(Duration::from_millis(delay_ms));
-                        }
-                    }
-                }
-            }
-
-            if batch_succeeded {
-                break;
-            }
-            if let Some(error) = last_error {
-                // Do not include the full RPC URL: providers may embed API keys in it.
-                let authority = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-                let host = authority
-                    .split(['/', '?', '#'])
-                    .next()
-                    .filter(|host| !host.is_empty())
-                    .unwrap_or("unparseable-provider-url");
-                provider_failures.push(format!("{host}: {error}"));
-            }
-        }
-
-        if !batch_succeeded {
-            return Err(format!(
-                "token account amount batch {} ({} keys) failed across configured RPC providers: {}",
+        let (_slot, accounts) = get_multiple_accounts(&transport, batch).map_err(|error| {
+            format!(
+                "token account amount batch {} ({} keys) failed: {error}",
                 batch_index + 1,
-                batch.len(),
-                provider_failures.join(" | ")
+                batch.len()
             )
-            .into());
+        })?;
+        for (index, key) in batch.iter().enumerate() {
+            let amount = accounts
+                .get(index)
+                .and_then(Option::as_ref)
+                .and_then(|account| {
+                    decode_initialized_token_account_amount(&account.owner, &account.data)
+                });
+            amounts.insert(*key, amount);
         }
         eprintln!(
             "Devnet vault balance batch {}/{} completed: elapsed_ms={}",

@@ -359,15 +359,11 @@ fn simulate_sealed_v1(
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(10_000);
-    let transport = arb_provider::PooledRpcTransport::new(
-        rpc_urls.to_vec(),
-        arb_provider::RpcTransportPolicy {
-            request_timeout: std::time::Duration::from_millis(timeout_ms),
-            max_failures_before_cooldown: 1,
-            cooldown: std::time::Duration::from_millis(500),
-        },
-    )
-    .map_err(|e| format!("init pooled simulation transport: {e}"))?;
+    // Shared quota-managed transport: the connection pool is reused across
+    // simulation calls and failover/cooldown/quota are centralized (ADR 0007).
+    let transport =
+        shared_scanner_transport(rpc_urls, std::time::Duration::from_millis(timeout_ms))
+            .map_err(|e| format!("init pooled simulation transport: {e}"))?;
 
     let account_addresses = [loan_ata.to_string()];
     let (value, account_return_supported) = match transport.simulate_v1_wire_with_accounts(
