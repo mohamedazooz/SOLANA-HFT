@@ -1,8 +1,8 @@
 # Knowledge-driven closed loop — current origin/main
 
-**Date:** 2026-12-20  
-**Pass:** discover → fix → re-verify → close or block.  
-**Tree changed:** detached worktree `C:\Users\azoozz\Projects\SOLANA-HFT\.worktree-closed-loop-03c5fb9` at `03c5fb94cd74e3abd3eda443920eb7e8657eba98`.  
+**Date:** 2026-12-20
+**Pass:** discover → fix → re-verify → close or block.
+**Tree changed:** detached worktree `C:\Users\azoozz\Projects\SOLANA-HFT\.worktree-closed-loop-03c5fb9` at `03c5fb94cd74e3abd3eda443920eb7e8657eba98`.
 **Not in this pass:** live submit, production keys, mainnet canary enablement, commit, PR.
 
 This file does not overwrite `docs/audit/KNOWLEDGE_DRIVEN_LATEST_MAIN.md` or `docs/audit/KNOWLEDGE_DRIVEN_STEP0_STEP1.md`. Those earlier reports remain the read-only baseline.

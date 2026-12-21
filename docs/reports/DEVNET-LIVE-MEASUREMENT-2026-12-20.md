@@ -1,15 +1,15 @@
 # قياس حي على Devnet — 2026-12-20
 
-**النطاق الأول:** قراءة + `simulateTransaction` فقط.  
-**متابعة 2026-12-20 بعد طلب فتح ATA:** Devnet فقط. فُتحت حسابات mintات القياس المحدودة، أُعيدت المحاكاة، أُرسلت صفقة فلاش واحدة، ثم أُغلقت الحسابات التي فُتحت في هذا التمرير. Mainnet مرفوض. فتح كل mintات كل المسارات رُفض لأنه غير محدود.  
-**المجموعة:** Raydium CPMM، Raydium CLMM، Meteora DLMM، Kamino flash.  
-**المصدر:** `SOLANA-HFT` على الشجرة المحلية المتسخة، HEAD `ac23ca362c6c91a155d081fe79569877e780b474`، الفرع `main` متأخر 5 عن `origin/main`. لم يُعمل pull.  
-**RPC:** `DEVNET_RPC_HTTP_URL` على المضيف `devnet.helius-rpc.com` مع fallback عام. المفتاح لم يُطبع.  
-**الدافع العام للمحاكاة:** `2Cby3xFT48ifATWhqDVmpnMCe4tiXvY8MtGFWYDfec7n`  
-**الملفات الخام المحلية (gitignored تحت `/data/`):**  
-`data/measurements/devnet-cu-probe-2026-12-20.json`  
-`data/measurements/devnet-kamino-probe-2026-12-20.jsonl`  
-`data/measurements/devnet-cu-probe-cpmm-2026-12-20.json`  
+**النطاق الأول:** قراءة + `simulateTransaction` فقط.
+**متابعة 2026-12-20 بعد طلب فتح ATA:** Devnet فقط. فُتحت حسابات mintات القياس المحدودة، أُعيدت المحاكاة، أُرسلت صفقة فلاش واحدة، ثم أُغلقت الحسابات التي فُتحت في هذا التمرير. Mainnet مرفوض. فتح كل mintات كل المسارات رُفض لأنه غير محدود.
+**المجموعة:** Raydium CPMM، Raydium CLMM، Meteora DLMM، Kamino flash.
+**المصدر:** `SOLANA-HFT` على الشجرة المحلية المتسخة، HEAD `ac23ca362c6c91a155d081fe79569877e780b474`، الفرع `main` متأخر 5 عن `origin/main`. لم يُعمل pull.
+**RPC:** `DEVNET_RPC_HTTP_URL` على المضيف `devnet.helius-rpc.com` مع fallback عام. المفتاح لم يُطبع.
+**الدافع العام للمحاكاة:** `2Cby3xFT48ifATWhqDVmpnMCe4tiXvY8MtGFWYDfec7n`
+**الملفات الخام المحلية (gitignored تحت `/data/`):**
+`data/measurements/devnet-cu-probe-2026-12-20.json`
+`data/measurements/devnet-kamino-probe-2026-12-20.jsonl`
+`data/measurements/devnet-cu-probe-cpmm-2026-12-20.json`
 `data/measurements/devnet-cu-probe-dlmm-2026-12-20.json`
 
 هذا القياس ليس إثبات ربح، وليس تنفيذًا على السلسلة، وليس قياس mainnet.
@@ -200,7 +200,7 @@ CUPROBE_PAYER=2Cby3xFT48ifATWhqDVmpnMCe4tiXvY8MtGFWYDfec7n
 
 ## 11. متابعة ATA ثم صفقة Devnet واحدة
 
-الشبكة: Devnet. genesis `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`.  
+الشبكة: Devnet. genesis `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG`.
 رصيد البداية لهذا التمرير: `4,997,776,050` lamports.
 
 فُتحت ATA للـ mintات التي ظهرت في ملفات القياس فقط، وليس لكل مسارات الجرد:

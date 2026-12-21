@@ -1,7 +1,7 @@
 # Knowledge-driven audit — Step 0 baseline + Step 1 quote/fee/provenance contract
 
-**Date:** 2026-12-20  
-**Pass:** read-only inspection of the locked committed baseline, plus targeted tests on a detached worktree of that SHA.  
+**Date:** 2026-12-20
+**Pass:** read-only inspection of the locked committed baseline, plus targeted tests on a detached worktree of that SHA.
 **Not in this pass:** DLMM/DAMM/Raydium/Kamino math rewrites, strategy changes, tx/settlement, live submit, signer, mainnet.
 
 This file is a new audit artifact. It does not edit `docs/audit/MAIN_KNOWLEDGE_GAP_REPORT.md` or any other dirty user file.
@@ -189,7 +189,7 @@ Helpers: `output_before_output_transfer_fee` `:111`, `gross_trade_fee` `:125`, `
 | DAMM v2 | `:845` | **always `None`** | **always `None`** | `:921-922` |
 | Kamino | `:726` | n/a | n/a | always `Err`: not a swap venue |
 
-**P1 — CPMM/DAMM quotes are successful with unknown price impact, then admission fail-closes.**  
+**P1 — CPMM/DAMM quotes are successful with unknown price impact, then admission fail-closes.**
 `RiskGate` calls `check_price_impact_bps` on both legs (`arb-strategy/src/risk.rs:543-547`). `check_price_impact_bps` (`:445-469`) rejects `None` as `PriceImpactUnavailable`. Scanner candidate selection also requires the guard (`apps/bot/src/scanner/scan_multi/evaluation.rs:631-643`). Catalog claim that unknown impact is rejected rather than treated as zero is **confirmed**. Consequence: a CPMM or DAMM leg cannot pass the locked-SHA impact gate. Composition tests that admit a plan use real DLMM adapters, which populate impact.
 
 **Fee units:** `amount_out` is documented as net of output-side protocol and Token-2022 fees. `consumed_input` is gross debit. CPMM sets `fee_mint` to the input mint (`cpmm.rs` quote return). DLMM/DAMM/CLMM set `fee_mint` from fee-on-input vs fee-on-output. Creator fee is a separate mint. Residual ambiguity: `ProtocolQuote` itself does not carry input/output mint pubkeys; callers must already know direction.

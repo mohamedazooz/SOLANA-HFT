@@ -1,9 +1,9 @@
 # خطة تصحيح المعرفة ومطابقة النسخ المتداخلة
 
-**التاريخ:** 2026-12-20  
-**الحالة:** نُفذت الخطة، ثم طُلب في المتابعة اعتماد التصحيح في قلب الملفات. المتابعة نُفذت في 2026-12-20.  
-**مساحة العمل:** `C:\Users\azoozz\Projects\solana-info`  
-**الشجرة الاسمية:** `C:\Users\azoozz\Projects\SOLANA-HFT\main-knowledge`  
+**التاريخ:** 2026-12-20
+**الحالة:** نُفذت الخطة، ثم طُلب في المتابعة اعتماد التصحيح في قلب الملفات. المتابعة نُفذت في 2026-12-20.
+**مساحة العمل:** `C:\Users\azoozz\Projects\solana-info`
+**الشجرة الاسمية:** `C:\Users\azoozz\Projects\SOLANA-HFT\main-knowledge`
 **المهارة:** `C:\Users\azoozz\.cursor\skills\main-knowledge-correction\SKILL.md`
 
 هذه الخطة تغطي كل بنود الجرد السابق في `docs/research/MAIN-KNOWLEDGE-ATOMIC-ARBITRAGE-INVENTORY.md`. التنفيذ يبدأ فور حفظ هذا الملف.

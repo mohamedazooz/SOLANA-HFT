@@ -3,7 +3,7 @@
 //! Inventory ranking uses venue-reported liquidity only to choose which pools
 //! are worth subscribing to. Profit, size, and admission stay in the engine.
 
-use arb_config::ArbLoopSpec;
+use arb_config::{ArbLoopSpec, Cluster};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
@@ -340,6 +340,73 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
     Ok((pools, reserves))
 }
 
+/// Canonical cluster tag stored with every generated inventory snapshot.
+pub fn cluster_label(cluster: Cluster) -> &'static str {
+    match cluster {
+        Cluster::MainnetBeta => "mainnet-beta",
+        Cluster::Devnet => "devnet",
+        Cluster::Testnet => "testnet",
+        Cluster::Localnet => "localnet",
+    }
+}
+
+/// Reject inventory snapshots generated for a different Solana cluster.
+/// Untagged legacy files are rejected because their addresses do not prove network identity.
+pub fn validate_inventory_cluster_json(raw: &str, expected: Cluster) -> ArbResult<()> {
+    let root: Value = serde_json::from_str(raw).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("inventory is not JSON: ") + &err.to_string(),
+        })
+    })?;
+    let expected_label = cluster_label(expected);
+    let actual_label = root["coverage"]["cluster"].as_str().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from(
+                "inventory has no coverage.cluster tag; regenerate it from verified on-chain accounts",
+            ),
+        })
+    })?;
+    if actual_label != expected_label {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: [
+                "inventory cluster mismatch: configured ",
+                expected_label,
+                ", file declares ",
+                actual_label,
+                "; refusing cross-cluster pool and reserve addresses",
+            ]
+            .concat(),
+        }));
+    }
+    Ok(())
+}
+
+pub fn validate_inventory_cluster_file(path: &str, expected: Cluster) -> ArbResult<()> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("failed to read inventory: ") + &err.to_string(),
+        })
+    })?;
+    validate_inventory_cluster_json(&raw, expected)
+}
+
+fn validate_cluster_label(cluster: &str) -> ArbResult<&'static str> {
+    match cluster {
+        "mainnet-beta" => Ok("mainnet-beta"),
+        "devnet" => Ok("devnet"),
+        "testnet" => Ok("testnet"),
+        "localnet" => Ok("localnet"),
+        _ => Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SOLANA_CLUSTER",
+            reason: String::from("unsupported cluster label: ") + cluster,
+        })),
+    }
+}
+
 /// Persist an inventory discovered from live on-chain program accounts.
 /// The schema is shared with the bot bootstrap parser; no venue API/mainnet
 /// inventory fallback is involved.
@@ -348,6 +415,7 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
 pub fn write_inventory_snapshot(
     path: &str,
     source: &str,
+    cluster: &str,
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
 ) -> ArbResult<()> {
@@ -364,7 +432,8 @@ pub fn write_inventory_snapshot(
         }));
     }
 
-    let body = inventory_snapshot_value(pools, reserves, source);
+    let cluster = validate_cluster_label(cluster)?;
+    let body = inventory_snapshot_value(pools, reserves, source, cluster);
     if let Some(parent) = Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -403,10 +472,12 @@ fn inventory_snapshot_value(
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
     source: &str,
+    cluster: &str,
 ) -> Value {
     json!({
         "coverage": {
             "complete": true,
+            "cluster": cluster,
             "source": source,
             "pagination": "on-chain program-account discovery; all returned accounts decoded or explicitly rejected"
         },
@@ -430,7 +501,15 @@ fn inventory_snapshot_value(
 
 /// Download the top liquidity pages and write the inventory the bot and the
 /// scanner both read. Page count is the only fetch bound.
-pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
+pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResult<()> {
+    if cluster != Cluster::MainnetBeta {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from(
+                "automatic venue-API inventory fetch is supported only on mainnet-beta; Devnet requires a complete inventory exported from verified on-chain program-account discovery",
+            ),
+        }));
+    }
     let pages = clamp_pages(max_pages);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
@@ -471,6 +550,7 @@ pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
     let body = json!({
         "coverage": {
             "complete": true,
+            "cluster": "mainnet-beta",
             "pagination": "all pages fetched until the upstream API reports an empty page or hasNextPage=false",
             "configured_max_pages": if max_pages == 0 { Value::Null } else { json!(max_pages) }
         },
@@ -1031,7 +1111,8 @@ mod tests {
             key: Pubkey::new_unique(),
             mint: mint_x,
         }];
-        let raw = inventory_snapshot_value(&pools, &reserves, "devnet-onchain").to_string();
+        let raw =
+            inventory_snapshot_value(&pools, &reserves, "devnet-onchain", "devnet").to_string();
         let (parsed_pools, parsed_reserves) = parse_inventory(&raw).expect("bot inventory schema");
         assert_eq!(parsed_pools, pools);
         assert_eq!(parsed_reserves, reserves);
@@ -1135,5 +1216,40 @@ mod tests {
         assert!(starts.iter().any(|reserve| reserve.key == wsol_a));
         assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
         assert!(!starts.iter().any(|reserve| reserve.mint == outside));
+    }
+
+    #[test]
+    fn inventory_cluster_validation_accepts_matching_onchain_snapshot() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "devnet"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_ok());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "mainnet-beta"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_untagged_legacy_snapshot() {
+        let raw = json!({"pools": [], "reserves": []}).to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::MainnetBeta).is_err());
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn automatic_inventory_api_fetch_fails_closed_off_mainnet() {
+        let error = fetch_and_write("unused-inventory.json", 0, Cluster::Devnet);
+        assert!(error.is_err());
     }
 }

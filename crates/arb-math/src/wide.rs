@@ -128,14 +128,12 @@ impl U512 {
     }
 
     /// `ceil(self / 2)`.
-    fn div_ceil_2(self) -> Self {
+    fn div_ceil_2(self) -> Option<Self> {
         let quotient = self.shr1();
         if self.limbs[0] & 1 == 1 {
-            quotient
-                .checked_add(Self::ONE)
-                .expect("ceil(u512 / 2) stays inside u512")
+            quotient.checked_add(Self::ONE)
         } else {
-            quotient
+            Some(quotient)
         }
     }
 }
@@ -415,7 +413,7 @@ fn isqrt_u1024(value: &U1024) -> Option<U512> {
     };
     while lo != hi {
         let span = hi.checked_sub(lo)?;
-        let mid = lo.checked_add(span.div_ceil_2())?;
+        let mid = lo.checked_add(span.div_ceil_2()?)?;
         let square_fits = match square_u512(&mid) {
             Some(square) => square <= *value,
             None => false,

@@ -1,7 +1,7 @@
 # Knowledge-driven audit — re-lock to current origin/main
 
-**Date:** 2026-12-20  
-**Pass:** read-only re-lock of Step 0 + Step 1, then Step 2 DLMM parity audit (report only).  
+**Date:** 2026-12-20
+**Pass:** read-only re-lock of Step 0 + Step 1, then Step 2 DLMM parity audit (report only).
 **Not in this pass:** adapter rewrites, strategy/tx/settlement changes, live submit, signer, mainnet, `.env` secret reads.
 
 This file is a new audit artifact. It does not overwrite `docs/audit/KNOWLEDGE_DRIVEN_STEP0_STEP1.md` or `docs/audit/MAIN_KNOWLEDGE_GAP_REPORT.md`.
