@@ -1,6 +1,6 @@
 # Solana HFT SDK and protocol integration audit
 
-**Audit date:** 2026-12-21  
+**Audit date:** 2026-12-21
 **Repository:** `mohamedazooz/SOLANA-HFT`
 
 ## Policy
