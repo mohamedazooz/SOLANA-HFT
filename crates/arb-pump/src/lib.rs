@@ -321,7 +321,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
 fn pump_fee_bps(
     curve: &BondingCurve,
     global: &GlobalState,
-    fee_config: &PumpFeeConfig,
+    fee_config: Option<&PumpFeeConfig>,
 ) -> ArbResult<(u64, u64)> {
     if curve.virtual_token_reserves == 0 {
         return Err(ArbError::Protocol(
@@ -329,27 +329,33 @@ fn pump_fee_bps(
         ));
     }
     let creator_exists = curve.creator != Pubkey::default();
-    let config = fee_config;
-    let market_cap = u128::from(curve.virtual_quote_reserves)
-        .checked_mul(u128::from(curve.token_total_supply))
-        .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
-        / u128::from(curve.virtual_token_reserves);
-    let first = config
-        .fee_tiers
-        .first()
-        .ok_or_else(|| ArbError::Protocol("pump fee config has no fee tiers".into()))?;
-    let selected = if market_cap < first.market_cap_threshold {
-        first
-    } else {
-        config
+    let (protocol_fee_bps, scheduled_creator_fee_bps) = if let Some(config) = fee_config {
+        let market_cap = u128::from(curve.virtual_quote_reserves)
+            .checked_mul(u128::from(curve.token_total_supply))
+            .ok_or_else(|| {
+                ArbError::Protocol("pump market-cap multiplication overflow".into())
+            })?
+            / u128::from(curve.virtual_token_reserves);
+        let first = config
             .fee_tiers
-            .iter()
-            .rev()
-            .find(|tier| market_cap >= tier.market_cap_threshold)
-            .unwrap_or(first)
+            .first()
+            .ok_or_else(|| ArbError::Protocol("pump fee config has no fee tiers".into()))?;
+        let selected = if market_cap < first.market_cap_threshold {
+            first
+        } else {
+            config
+                .fee_tiers
+                .iter()
+                .rev()
+                .find(|tier| market_cap >= tier.market_cap_threshold)
+                .unwrap_or(first)
+        };
+        (selected.protocol_fee_bps, selected.creator_fee_bps)
+    } else {
+        (global.fee_basis_points, global.creator_fee_basis_points)
     };
-    let scheduled_creator_fee = if creator_exists {
-        selected.creator_fee_bps
+    let scheduled_creator_fee_bps = if creator_exists {
+        scheduled_creator_fee_bps
     } else {
         0
     };
@@ -365,9 +371,9 @@ fn pump_fee_bps(
         }
         curve.creator_fee_bps
     } else {
-        scheduled_creator_fee
+        scheduled_creator_fee_bps
     };
-    Ok((selected.protocol_fee_bps, creator_fee_bps))
+    Ok((protocol_fee_bps, creator_fee_bps))
 }
 
 /// Exact integer quote and fee breakdown for the documented buyExactSolIn path.
@@ -569,11 +575,10 @@ impl DexAdapter for PumpFunAdapter {
         if let Some(mint) = find_mint_for_curve(self, pool, bootstrap) {
             required.push(mint);
         }
-        required.push(self.fee_config_pda());
         Ok(DiscoveredKeys {
             required,
-            // Current buyExactSolIn/sell IDL requires FeeConfig.
-            optional: Vec::new(),
+            // The fee-program docs allow Global bps when FeeConfig is absent.
+            optional: vec![self.fee_config_pda()],
         })
     }
 
@@ -611,12 +616,12 @@ impl DexAdapter for PumpFunAdapter {
             )));
         }
         let fee_config_pda = self.fee_config_pda();
-        // Current buyExactSolIn/sell instructions require the FeeConfig PDA.
-        // Never quote legacy Global fees when the transaction still passes
-        // this required account.
-        let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
+        let fee_config = view
+            .get(&fee_config_pda)
+            .map(decode_fee_config)
+            .transpose()?;
         let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &global, &fee_config)?;
+            pump_fee_bps(&curve, &global, fee_config.as_ref())?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -648,7 +653,9 @@ impl DexAdapter for PumpFunAdapter {
         // Pump create_v2 coins may be Token-2022 rather than classic SPL Token.
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
         let mut required_accounts = vec![*pool, self.global_pda(), mint];
-        required_accounts.push(fee_config_pda);
+        if fee_config.is_some() {
+            required_accounts.push(fee_config_pda);
+        }
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
@@ -684,7 +691,11 @@ impl DexAdapter for PumpFunAdapter {
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
-            traversed_aux_accounts: vec![self.global_pda(), fee_config_pda],
+            traversed_aux_accounts: if fee_config.is_some() {
+                vec![self.global_pda(), fee_config_pda]
+            } else {
+                vec![self.global_pda()]
+            },
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
