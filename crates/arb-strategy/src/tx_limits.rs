@@ -226,12 +226,7 @@ mod tests {
 
     #[test]
     fn multi_hop_closing_floor_reverts_when_profit_floor_is_not_met() {
-        let limits = TxExecutionLimits {
-            max_slippage_bps: 30,
-            min_net_profit_raw: 0,
-            compute_unit_limit: 1_400_000,
-            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
-        };
+        let limits = TxExecutionLimits::scanner_defaults();
         let plan = multi_hop_plan(&[900, 1_000], 1_010, 0, 0);
         let floors = limits.multi_hop_min_outputs(&plan).unwrap();
         assert_eq!(floors[0], 897);

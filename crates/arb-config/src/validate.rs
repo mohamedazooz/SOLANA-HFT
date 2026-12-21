@@ -1,7 +1,7 @@
 use crate::{
     AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
     CANARY_MAX_HOURLY_LOSS_LAMPORTS, CANARY_MAX_NOTIONAL_LAMPORTS, CANARY_MAX_NOTIONAL_RAW,
-    CANARY_MAX_TRADES_PER_MINUTE,
+    CANARY_MAX_TRADES_PER_MINUTE, MAX_BIN_ARRAYS_PER_SWAP_CEILING,
 };
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
@@ -258,7 +258,9 @@ pub(crate) fn validate_config_with_live_authorization(
         }
         .into());
     }
-    if cfg.risk.max_bin_arrays_per_swap == 0 || cfg.risk.max_bin_arrays_per_swap > 32 {
+    if cfg.risk.max_bin_arrays_per_swap == 0
+        || cfg.risk.max_bin_arrays_per_swap > MAX_BIN_ARRAYS_PER_SWAP_CEILING
+    {
         return Err(ConfigError::InvalidValue {
             field: "risk.max_bin_arrays_per_swap",
             reason: "must be in 1..=32".to_string(),

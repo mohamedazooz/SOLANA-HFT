@@ -51,8 +51,8 @@ Historical baseline from the 2026-12-16 Devnet measurement (not a current post-f
 The following remain open until a new Devnet artifact proves otherwise:
 
 - [ ] Re-run bounded Devnet discovery and report inventory counts by DEX and pool state.
-- [ ] Report route funnel counts separately: discovered, schedulable, hydrated, queued, in-flight, quoted, cost-complete, positive, rejected, deferred.
-- [ ] Explain every route not reaching exact quote with a stable reason code and count.
+- [x] Report route funnel counts separately: discovered, schedulable, hydrated, queued, in-flight, quoted, cost-complete, positive, rejected, deferred.
+- [x] Explain every route not reaching exact quote with a stable reason code and count.
 - [ ] Confirm actual pool, BinArray, TickArray, vault, and reserve subscription coverage; Clock/slot notifications alone do not satisfy this gate. Include pending/deferred keys and pre-opened-shard capacity.
 - [ ] Confirm that dependency updates increment route revisions and cause fresh quotes.
 - [ ] Measure queue age, queue depth, in-flight jobs, stale completions, subscription ACK delay, quote p50/p95/p99, and update-to-decision latency.

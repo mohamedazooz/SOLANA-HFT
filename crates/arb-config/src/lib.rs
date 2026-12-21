@@ -36,6 +36,9 @@ pub const MIN_LOAN_AMOUNT: u64 = 2;
 /// in basis points (25% of the outcome probability).
 pub const DEFAULT_LANDING_PRIOR_BPS: u16 = 2_500;
 
+/// Hard ceiling for `risk.max_bin_arrays_per_swap` (the default is 8).
+pub const MAX_BIN_ARRAYS_PER_SWAP_CEILING: usize = 32;
+
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
 /// configuration path (env/profile clamping in `env.rs`), hard rejection in
 /// `validate.rs`), so no profile, JSON file, or override can run canary mode
