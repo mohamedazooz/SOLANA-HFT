@@ -676,7 +676,6 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
         || hint == "Pump"
-        || hint == "Orca-Whirlpool"
     {
         return Some(hint.to_string());
     }
