@@ -1961,7 +1961,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // closes, drain buffered notifications without applying new revisions;
         // the final HTTP quote snapshots must reconcile against the last
         // observed dependency slot instead of chasing a moving WS head forever.
-        if watch_seconds > 0 && Instant::now() >= deadline {
+        let watch_expired = watch_seconds > 0 && Instant::now() >= deadline;
+        if watch_expired {
             // No more WS events are applied after the finite watch window.
             // Disable the live snapshot path before final RPC reconciliation.
             account_store.set_live_feed_active(false);
@@ -2176,11 +2177,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let all_subscriptions_confirmed = confirmed_keys.len() == ws_account_keys.len();
         *confirmed_ws_keys
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = confirmed_keys;
-        let all_feeds_healthy = ws_feed_set_is_healthy(
-            feeds.len(),
-            feeds.iter().all(SolanaWebSocketProvider::is_healthy),
-        ) && all_subscriptions_confirmed;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = if watch_expired {
+            HashSet::new()
+        } else {
+            confirmed_keys
+        };
+        let all_feeds_healthy = !watch_expired
+            && ws_feed_set_is_healthy(
+                feeds.len(),
+                feeds.iter().all(SolanaWebSocketProvider::is_healthy),
+            )
+            && all_subscriptions_confirmed;
 
         if (watch_seconds == 0 || Instant::now() < deadline)
             && all_feeds_healthy
