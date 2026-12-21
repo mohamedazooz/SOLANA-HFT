@@ -910,7 +910,10 @@ mod tests {
         )
     }
 
-    fn fee_config_snapshot(tiers: &[(u128, u64, u64, u64)]) -> AccountSnapshot {
+    fn fee_config_snapshot(
+        pubkey: Pubkey,
+        tiers: &[(u128, u64, u64, u64)],
+    ) -> AccountSnapshot {
         let mut data = vec![0u8; 65];
         data[..8].copy_from_slice(&FEE_CONFIG_DISC);
         data[8] = 1; // bump
@@ -928,7 +931,7 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes()); // stableFeeTiers length
         data.extend_from_slice(&[0u8; 24]); // exoticFlatFees
         AccountSnapshot {
-            pubkey: Pubkey::new_unique(),
+            pubkey,
             owner: FEE_PROGRAM,
             data: Arc::from(data),
             slot: Slot(7),
@@ -940,7 +943,7 @@ mod tests {
 
     #[test]
     fn fee_config_decodes_sorted_tiers_and_selects_market_cap_band() {
-        let snapshot = fee_config_snapshot(&[
+        let snapshot = fee_config_snapshot(Pubkey::new_unique(), &[
             (0, 0, 100, 50),
             (10_000_000_000_000, 0, 80, 20),
         ]);
@@ -974,17 +977,17 @@ mod tests {
 
     #[test]
     fn fee_config_rejects_wrong_owner_and_unsorted_or_invalid_tiers() {
-        let mut wrong_owner = fee_config_snapshot(&[(0, 0, 100, 50)]);
+        let mut wrong_owner = fee_config_snapshot(Pubkey::new_unique(), &[(0, 0, 100, 50)]);
         wrong_owner.owner = PUMP_PROGRAM_ID;
         assert!(decode_fee_config(&wrong_owner).is_err());
 
-        let unsorted = fee_config_snapshot(&[
+        let unsorted = fee_config_snapshot(Pubkey::new_unique(), &[
             (10_000, 0, 100, 50),
             (0, 0, 100, 50),
         ]);
         assert!(decode_fee_config(&unsorted).is_err());
 
-        let invalid_total = fee_config_snapshot(&[(0, 9_000, 1_000, 1)]);
+        let invalid_total = fee_config_snapshot(Pubkey::new_unique(), &[(0, 9_000, 1_000, 1)]);
         assert!(decode_fee_config(&invalid_total).is_err());
     }
 
@@ -1012,6 +1015,11 @@ mod tests {
             provider: ProviderId::new("test"),
             received_at_ns: UnixTimestampNs(0),
         };
+        let fee_config_key = adapter.fee_config_pda();
+        let fee_config = fee_config_snapshot(
+            fee_config_key,
+            &[(0, 0, 100, 50), (10_000_000_000_000, 0, 80, 20)],
+        );
         let view = SnapshotView::new(
             ClockContext {
                 slot: Slot(7),
@@ -1022,6 +1030,7 @@ mod tests {
                 snap(curve_key, curve),
                 snap(global_key, global),
                 (mint, mint_snap),
+                (fee_config_key, fee_config),
             ]),
         );
         let quote = adapter
@@ -1030,5 +1039,9 @@ mod tests {
         assert!(quote.amount_out > 0);
         assert!(quote.price_impact_bps.is_some());
         assert!(quote.execution_price_x64.is_some());
+        assert_eq!(quote.protocol_fee, 8_000_000);
+        assert_eq!(quote.creator_fee, 2_000_000);
+        assert_eq!(quote.fee, quote.protocol_fee + quote.creator_fee);
+        assert!(quote.required_accounts.contains(&fee_config_key));
     }
 }
