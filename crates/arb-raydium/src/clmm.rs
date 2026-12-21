@@ -120,16 +120,20 @@ impl RaydiumClmmAdapter {
         // Raydium CLMM PoolState is a PDA over the config and ordered mint pair.
         // Validate the address against decoded on-chain state; never trust a
         // caller-supplied pool key merely because the account owner is correct.
-        let expected = Pubkey::find_program_address(
-            &[
-                b"pool",
-                state.amm_config.as_ref(),
-                state.token_mint_0.as_ref(),
-                state.token_mint_1.as_ref(),
-            ],
-            &self.program_id,
-        )
-        .0;
+        let seed_index = state.seed_index.to_le_bytes();
+        let mut seeds: Vec<&[u8]> = vec![
+            b"pool",
+            state.amm_config.as_ref(),
+            state.token_mint_0.as_ref(),
+            state.token_mint_1.as_ref(),
+        ];
+        // Legacy pools use the original four seeds. Raydium's
+        // create_customizable_pool_v2 adds a u16 little-endian seed only
+        // when PoolState.seed_index != 0 (see upstream PoolState::seeds()).
+        if state.seed_index != 0 {
+            seeds.push(&seed_index);
+        }
+        let expected = Pubkey::find_program_address(&seeds, &self.program_id).0;
         if snap.pubkey != expected {
             return Err(ArbError::Decode(DecodeError::Malformed {
                 field: "pool_state.pda",
