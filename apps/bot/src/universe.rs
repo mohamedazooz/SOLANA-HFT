@@ -1398,6 +1398,4 @@ mod tests {
         assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
         assert!(!starts.iter().any(|reserve| reserve.mint == outside));
     }
-
-
 }
