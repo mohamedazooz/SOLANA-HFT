@@ -116,7 +116,30 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        ClmmPoolState::decode(&snap.data)
+        let state = ClmmPoolState::decode(&snap.data)?;
+        // Raydium CLMM PoolState is a PDA over the config and ordered mint pair.
+        // Validate the address against decoded on-chain state; never trust a
+        // caller-supplied pool key merely because the account owner is correct.
+        let expected = Pubkey::find_program_address(
+            &[
+                b"pool",
+                state.amm_config.as_ref(),
+                state.token_mint_0.as_ref(),
+                state.token_mint_1.as_ref(),
+            ],
+            &self.program_id,
+        )
+        .0;
+        if snap.pubkey != expected {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "pool_state.pda",
+                reason: format!(
+                    "pool account {} is not the derived PoolState PDA {expected}",
+                    snap.pubkey
+                ),
+            }));
+        }
+        Ok(state)
     }
 
     /// Decode and validate a raw `AmmConfig` snapshot.
@@ -1649,6 +1672,19 @@ mod tests {
         array_keys: Vec<Pubkey>,
     }
 
+    fn pool_pda(amm_config: Pubkey, mint_0: Pubkey, mint_1: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[
+                b"pool",
+                amm_config.as_ref(),
+                mint_0.as_ref(),
+                mint_1.as_ref(),
+            ],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0
+    }
+
     fn bmp1024(bits: &[usize]) -> crate::clmm_math::bitmap::Bitmap1024 {
         let mut limbs = [0u64; 16];
         for &b in bits {
@@ -1765,10 +1801,10 @@ mod tests {
     /// carrying `LIQUIDITY_NET` in the walk direction, matching the
     /// `clmm_math` walk-test geometry.
     fn fixture(zero_for_one: bool, fee_on: u8) -> (PoolFixture, Vec<(Pubkey, AccountSnapshot)>) {
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
@@ -1923,11 +1959,14 @@ mod tests {
         let a = adapter();
         let liquidity: u128 = 10u128.pow(15);
         let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
         let mk = |status: u8, dynamic: bool, open_time: u64| {
             pool_data(
-                Pubkey::new_from_array([2u8; 32]),
-                Pubkey::new_from_array([3u8; 32]),
-                Pubkey::new_from_array([4u8; 32]),
+                config_key,
+                mint_0,
+                mint_1,
                 Pubkey::new_from_array([5u8; 32]),
                 Pubkey::new_from_array([6u8; 32]),
                 Pubkey::new_from_array([7u8; 32]),
@@ -1941,7 +1980,7 @@ mod tests {
                 dynamic,
             )
         };
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         // These gates live in load_quote_state (private), so exercise them
         // through quote_exact_in with a pool-only view: the state gate fires
         // before any config/mint account lookup.
@@ -1967,11 +2006,14 @@ mod tests {
     #[test]
     fn decodes_raydium_dynamic_fee_pool_state() {
         let a = adapter();
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let data = pool_data(
-            Pubkey::new_from_array([2u8; 32]),
-            Pubkey::new_from_array([3u8; 32]),
-            Pubkey::new_from_array([4u8; 32]),
+            config_key,
+            mint_0,
+            mint_1,
             Pubkey::new_from_array([5u8; 32]),
             Pubkey::new_from_array([6u8; 32]),
             Pubkey::new_from_array([7u8; 32]),
@@ -2279,10 +2321,10 @@ mod tests {
             crate::transfer_fee_schedule(&spl_mint_data(6), 0).expect("legacy mint schedule"),
             None
         );
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
@@ -2604,10 +2646,10 @@ mod tests {
     /// tick in the top array, so any further walk — and in the upward
     /// direction even the second array — needs the bitmap extension.
     fn boundary_pool_entries() -> (Pubkey, Vec<(Pubkey, AccountSnapshot)>) {
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
