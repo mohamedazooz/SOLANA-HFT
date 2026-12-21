@@ -398,6 +398,51 @@ impl AccountStore {
         Ok(view)
     }
 
+    /// Reject an RPC snapshot that cannot safely represent the current live
+    /// state. RPC account responses do not expose write_version, so a same-slot
+    /// disagreement with a chain-provider update is ambiguous and must fail
+    /// closed rather than overwrite or quote against the RPC copy.
+    pub fn validate_rpc_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
+        if self.is_uncertain() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let head = self.head_slot();
+        let rpc_slot = view.clock.slot.0;
+        if rpc_slot.saturating_add(Self::RPC_SLOT_LAG_TOLERANCE) < head {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: head.saturating_sub(rpc_slot),
+            }));
+        }
+
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in view.keys() {
+            let Some(rpc_snapshot) = view.get(key) else {
+                continue;
+            };
+            let Some(live_snapshot) = snapshots.get(key) else {
+                continue;
+            };
+            if live_snapshot.slot.0 > rpc_slot {
+                return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                    age_slots: live_snapshot.slot.0.saturating_sub(rpc_slot),
+                }));
+            }
+            if live_snapshot.slot.0 == rpc_slot
+                && live_snapshot.write_version.0 > rpc_snapshot.write_version.0
+                && live_snapshot.data_digest() != rpc_snapshot.data_digest()
+            {
+                return Err(ArbError::State(StateError::Uncertain));
+            }
+        }
+        if self.is_uncertain() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        Ok(())
+    }
+
     /// Cache a coherent RPC snapshot without replacing unrelated routes.
     /// Older snapshots are left out when the live head has advanced beyond the
     /// bounded RPC-lag window; they must never overwrite newer WS state.
@@ -905,6 +950,40 @@ mod tests {
         assert!(store
             .bundle_live(&[clock_key, pool_key], &[], &clock_key, &incomplete)
             .is_err());
+    }
+
+    #[test]
+    fn rpc_snapshot_validation_rejects_old_head_and_same_slot_write_conflict() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store.apply(update_with_provider(key, 100, 5, "ws-shard-0", 7, 10)).unwrap();
+
+        let rpc_snapshot = AccountSnapshot {
+            pubkey: key,
+            owner: Pubkey::default(),
+            data: std::sync::Arc::from(vec![8u8; 8].into_boxed_slice()),
+            slot: Slot(100),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("scanner-http-snapshot"),
+            received_at_ns: UnixTimestampNs(11),
+        };
+        let same_slot = SnapshotView::new(clock(100), HashMap::from([(key, rpc_snapshot)]));
+        assert!(matches!(
+            store.validate_rpc_snapshot_view(&same_slot),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+
+        let stale = SnapshotView::new(clock(70), HashMap::new());
+        assert!(matches!(
+            store.validate_rpc_snapshot_view(&stale),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: 30 }))
+        ));
+
+        store.mark_uncertain_external("feed disconnected");
+        assert!(matches!(
+            store.validate_rpc_snapshot_view(&SnapshotView::new(clock(100), HashMap::new())),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
     }
 
     #[test]
