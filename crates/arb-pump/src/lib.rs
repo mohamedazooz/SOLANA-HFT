@@ -200,7 +200,7 @@ struct PumpFeeTier {
     market_cap_threshold: u128,
     protocol_fee_bps: u64,
     creator_fee_bps: u64,
- }
+}
 
 #[derive(Debug, Clone)]
 struct PumpFeeConfig {
@@ -279,10 +279,9 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
                 "pump fee tier total {total} bps exceeds 10000"
             )));
         }
-        if fee_tiers
-            .last()
-            .is_some_and(|previous: &PumpFeeTier| previous.market_cap_threshold > market_cap_threshold)
-        {
+        if fee_tiers.last().is_some_and(|previous: &PumpFeeTier| {
+            previous.market_cap_threshold > market_cap_threshold
+        }) {
             return Err(ArbError::Protocol(
                 "pump fee tiers are not sorted by market-cap threshold".into(),
             ));
@@ -337,9 +336,7 @@ fn pump_fee_bps(
     let (protocol_fee_bps, scheduled_creator_fee_bps) = if let Some(config) = fee_config {
         let market_cap = u128::from(curve.virtual_quote_reserves)
             .checked_mul(u128::from(curve.token_total_supply))
-            .ok_or_else(|| {
-                ArbError::Protocol("pump market-cap multiplication overflow".into())
-            })?
+            .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
             / u128::from(curve.virtual_token_reserves);
         let first = config
             .fee_tiers
@@ -364,10 +361,8 @@ fn pump_fee_bps(
     } else {
         0
     };
-    let creator_fee_bps = if creator_exists
-        && global.creator_fee_configurable
-        && curve.creator_fee_bps > 0
-    {
+    let creator_fee_bps =
+        if creator_exists && global.creator_fee_configurable && curve.creator_fee_bps > 0 {
         if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
             return Err(ArbError::Protocol(format!(
                 "pump creator fee {} bps exceeds configured maximum {}",
@@ -550,11 +545,7 @@ impl DexAdapter for PumpFunAdapter {
         let token_program = mint_snapshot.owner;
         if token_program != spl_token_program() && token_program != token_2022_program() {
             return Err(ArbError::Decode(DecodeError::Owner {
-                expected: format!(
-                    "{} or {}",
-                    spl_token_program(),
-                    token_2022_program()
-                ),
+                expected: format!("{} or {}", spl_token_program(), token_2022_program()),
                 actual: token_program.to_string(),
             }));
         }
@@ -940,14 +931,11 @@ mod tests {
         )
     }
 
-    fn fee_config_snapshot(
-        pubkey: Pubkey,
-        tiers: &[(u128, u64, u64, u64)],
-    ) -> AccountSnapshot {
+    fn fee_config_snapshot(pubkey: Pubkey, tiers: &[(u128, u64, u64, u64)]) -> AccountSnapshot {
         let mut data = vec![0u8; 65];
         data[..8].copy_from_slice(&FEE_CONFIG_DISC);
         data[8] = 1; // bump
-        // flatFees: lp, protocol, creator bps (not used for bonding curves)
+                     // flatFees: lp, protocol, creator bps (not used for bonding curves)
         data[41..49].copy_from_slice(&0u64.to_le_bytes());
         data[49..57].copy_from_slice(&100u64.to_le_bytes());
         data[57..65].copy_from_slice(&50u64.to_le_bytes());
@@ -973,10 +961,10 @@ mod tests {
 
     #[test]
     fn fee_config_decodes_sorted_tiers_and_selects_market_cap_band() {
-        let snapshot = fee_config_snapshot(Pubkey::new_unique(), &[
-            (0, 0, 100, 50),
-            (10_000_000_000_000, 0, 80, 20),
-        ]);
+        let snapshot = fee_config_snapshot(
+            Pubkey::new_unique(),
+            &[(0, 0, 100, 50), (10_000_000_000_000, 0, 80, 20)],
+        );
         let config = decode_fee_config(&snapshot).expect("fee config decode");
         let curve = BondingCurve {
             virtual_token_reserves: 1_000_000_000_000,
@@ -1003,10 +991,7 @@ mod tests {
             pump_fee_bps(&curve, &global, Some(&config)).unwrap(),
             (80, 20)
         );
-        assert_eq!(
-            pump_fee_bps(&curve, &global, None).unwrap(),
-            (250, 125)
-        );
+        assert_eq!(pump_fee_bps(&curve, &global, None).unwrap(), (250, 125));
         let no_creator = BondingCurve {
             creator: Pubkey::default(),
             ..curve
@@ -1049,10 +1034,10 @@ mod tests {
         wrong_owner.owner = PUMP_PROGRAM_ID;
         assert!(decode_fee_config(&wrong_owner).is_err());
 
-        let unsorted = fee_config_snapshot(Pubkey::new_unique(), &[
-            (10_000, 0, 100, 50),
-            (0, 0, 100, 50),
-        ]);
+        let unsorted = fee_config_snapshot(
+            Pubkey::new_unique(),
+            &[(10_000, 0, 100, 50), (0, 0, 100, 50)],
+        );
         assert!(decode_fee_config(&unsorted).is_err());
 
         let invalid_total = fee_config_snapshot(Pubkey::new_unique(), &[(0, 9_000, 1_000, 1)]);
