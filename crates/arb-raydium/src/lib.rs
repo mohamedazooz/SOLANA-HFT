@@ -7,8 +7,9 @@
 //!   `repr(C, packed)` Anchor `zero_copy` accounts. The layouts were verified
 //!   field-by-field against the deployed IDLs
 //!   (github.com/raydium-io/raydium-idl, cp-swap v0.2.0, clmm v0.1.0) and
-//!   against the program sources at raydium-io/raydium-cp-swap @ `3d691227`
-//!   and raydium-io/raydium-clmm @ `6d7a0f82`. The curve, fee, tick, and
+//!   against the program sources at raydium-io/raydium-cp-swap @
+//!   `3d69122790e97cd6aff24e8ba95940793773f58c` and raydium-io/raydium-clmm @
+//!   `6d7a0f82d2f293c553c69aaf943377367c6c4cc6`. The curve, fee, tick, and
 //!   bitmap math is a byte-exact port of those sources (rounding directions
 //!   included). No floats anywhere; every intermediate is checked.
 //! - Missing, stale, or unsupported state is rejected explicitly as typed
@@ -305,7 +306,9 @@ pub(crate) fn transfer_fee_schedule(
 }
 /// Transfer fee the mint charges on a transfer of `amount` at `epoch`,
 /// ceiling-rounded, exactly as the on-chain `get_transfer_fee` helper of both
-/// Raydium programs. Zero for mints without the `TransferFeeConfig` extension.
+/// Raydium programs. Zero only when `TransferFeeConfig` is absent. Unpack,
+/// TLV, or present-but-undecodable extension state rejects instead of
+/// substituting a zero fee.
 pub(crate) fn transfer_fee(mint_data: &[u8], epoch: u64, amount: u64) -> ArbResult<u64> {
     let unpacked = StateWithExtensions::<Mint>::unpack(mint_data).map_err(|e| {
         ArbError::Decode(DecodeError::Malformed {
@@ -313,12 +316,23 @@ pub(crate) fn transfer_fee(mint_data: &[u8], epoch: u64, amount: u64) -> ArbResu
             reason: format!("transfer-fee read: {e}"),
         })
     })?;
-    let config = match unpacked
+    let extension_types = unpacked.get_extension_types().map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_extensions",
+            reason: format!("transfer-fee TLV: {e}"),
+        })
+    })?;
+    if !extension_types.contains(&ExtensionType::TransferFeeConfig) {
+        return Ok(0);
+    }
+    let config = unpacked
         .get_extension::<spl_token_2022::extension::transfer_fee::TransferFeeConfig>()
-    {
-        Ok(c) => c,
-        Err(_) => return Ok(0),
-    };
+        .map_err(|e| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "transfer_fee_config",
+                reason: format!("active fee decode: {e}"),
+            })
+        })?;
     // `calculate_fee` returns `None` only when the fee computation itself
     // overflows (amount * bps exceeds u64). Reject explicitly with a typed
     // math error instead of substituting u64::MAX and relying on a
@@ -356,7 +370,7 @@ mod tests {
 
 #[cfg(test)]
 mod transfer_hook_revocation_tests {
-    use super::{transfer_hook_is_fully_revoked, TransferHook};
+    use super::{transfer_fee, transfer_hook_is_fully_revoked, ExtensionType, Mint, TransferHook};
     use solana_pubkey::Pubkey;
 
     #[test]
@@ -449,6 +463,72 @@ mod transfer_hook_revocation_tests {
                 "expected {ext:?} to be rejected"
             );
         }
+    }
+
+    fn spl_mint_bytes() -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[44] = 6;
+        data[45] = 1;
+        data
+    }
+
+    fn token_2022_mint_with_transfer_fee(bps: u16) -> Vec<u8> {
+        use spl_token_2022::extension::transfer_fee::{TransferFee, TransferFeeConfig};
+        use spl_token_2022::extension::{BaseStateWithExtensionsMut, StateWithExtensionsMut};
+
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::TransferFeeConfig])
+                .expect("mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state =
+                StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninit");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("type");
+            let config = state
+                .init_extension::<TransferFeeConfig>(true)
+                .expect("transfer fee");
+            let fee = TransferFee {
+                epoch: 0u64.into(),
+                maximum_fee: u64::MAX.into(),
+                transfer_fee_basis_points: bps.into(),
+            };
+            config.older_transfer_fee = fee;
+            config.newer_transfer_fee = fee;
+        }
+        data
+    }
+
+    fn token_2022_mint_with_truncated_transfer_fee() -> Vec<u8> {
+        let mut data = spl_mint_bytes();
+        data.resize(165, 0);
+        data.push(1); // AccountType::Mint
+        let ext_type = u16::from(ExtensionType::TransferFeeConfig);
+        data.extend_from_slice(&ext_type.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&[0u8; 4]);
+        data
+    }
+
+    #[test]
+    fn transfer_fee_is_zero_only_when_transfer_fee_config_is_absent() {
+        assert_eq!(transfer_fee(&spl_mint_bytes(), 0, 10_000).unwrap(), 0);
+
+        let with_fee = token_2022_mint_with_transfer_fee(100);
+        assert_eq!(transfer_fee(&with_fee, 0, 10_000).unwrap(), 100);
+    }
+
+    #[test]
+    fn transfer_fee_rejects_present_but_undecodable_transfer_fee_config() {
+        let truncated = token_2022_mint_with_truncated_transfer_fee();
+        let err = transfer_fee(&truncated, 0, 10_000).expect_err("corrupt fee config must reject");
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("transfer") || msg.contains("tlv") || msg.contains("mint"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

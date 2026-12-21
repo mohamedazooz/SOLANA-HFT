@@ -531,7 +531,13 @@ impl FlashLoanSource for KaminoKlendAdapter {
             let mint_snap = view.require(&decoded.liquidity.mint_pubkey)?;
             let unpacked = StateWithExtensions::<Mint>::unpack(&mint_snap.data)
                 .map_err(|error| protocol_err("reserve mint decode", error))?;
-            if let Ok(config) = unpacked.get_extension::<TransferFeeConfig>() {
+            let extension_types = unpacked
+                .get_extension_types()
+                .map_err(|error| protocol_err("reserve mint extension decode", error))?;
+            if extension_types.contains(&ExtensionType::TransferFeeConfig) {
+                let config = unpacked
+                    .get_extension::<TransferFeeConfig>()
+                    .map_err(|error| protocol_err("reserve mint transfer-fee decode", error))?;
                 let epoch_fee = config.get_epoch_fee(view.clock.epoch);
                 let fee_amount = epoch_fee.calculate_fee(amount).ok_or_else(|| {
                     ArbError::FlashLoan(FlashLoanError::Decode(

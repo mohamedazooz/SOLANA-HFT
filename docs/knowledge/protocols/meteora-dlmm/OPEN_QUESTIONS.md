@@ -60,3 +60,16 @@ formula pages.
 10. **Host fee if `hostFeeIn` is ever a real token account.** Current build
     uses the program-id placeholder. The on-chain host transfer was not
     executed.
+
+11. **`end_bin` on `ProtocolQuote`.** Pinned `commons::quote_exact_in`
+    mutates a copied `LbPair` and returns only `amount_out`, `fee`, and
+    `protocol_fee`. The adapter leaves `end_bin` as `None` rather than
+    copying the depth-walk landing bin. Filling it would require a commons
+    API change or a second walk that is not the quote.
+
+12. **Remaining bin-array accounts versus the commons quote walk.**
+    Quote remaining accounts are now the minimal prefix of
+    `commons::get_bin_array_pubkeys_for_swap` that still lets
+    `commons::quote_exact_in` succeed. Fixture tests cover single-array,
+    two-array, and limit-order crossings. This is quote/SDK account parity,
+    not on-chain `simulateTransaction` evidence.

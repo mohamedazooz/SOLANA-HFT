@@ -3,7 +3,7 @@
 **Target repository:** `mohamedazooz/SOLANA-HFT`  
 **Reference repository:** `mohamedazooz/solana-info`  
 **Baseline branch:** `main`  
-**Baseline commit reviewed:** `9e7238b6e52691cbc787876800f4fae7530fa2b0`  
+**Baseline commit reviewed:** `03c5fb94cd74e3abd3eda443920eb7e8657eba98`  
 **Reference commit reviewed:** `9226d41e98b15421129184dc7956f48fd50c42dd`  
 **Plan status:** implementation plan only. No trading code or live-execution configuration is changed by this document.
 

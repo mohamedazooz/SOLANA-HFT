@@ -297,7 +297,7 @@ Walk loaded bin arrays in swap direction; same gap-skipping intent as commons wa
 | `fee_mint` | input or output mint per `fee_on_input` |
 | `input_transfer_fee` / `output_transfer_fee` | adapter transfer-fee helpers |
 | `execution_price_x64` / `price_impact_bps` | adapter integers |
-| `traversed_aux_accounts` | `traversed_bin_array_keys_for_input` (hint path; may differ from minimal commons path in edge cases — re-quote authoritative) |
+| `traversed_aux_accounts` | minimal prefix of `commons::get_bin_array_pubkeys_for_swap` that still lets `commons::quote_exact_in` succeed |
 | `required_accounts` | pool, reserves, oracle, mints, loaded bin arrays |
 | `provenance` | digests at quote time |
 

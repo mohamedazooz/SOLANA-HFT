@@ -1,7 +1,7 @@
 //! Raydium CLMM (AMM v3) adapter.
 //!
 //! Quote math is the exact port of `raydium-clmm/programs/amm/src`
-//! (rev `6d7a0f82`) in [`crate::clmm_math`]: tick bitmap + extension
+//! (rev `6d7a0f82d2f293c553c69aaf943377367c6c4cc6`) in [`crate::clmm_math`]: tick bitmap + extension
 //! navigation, `swap_internal` base-input walk, `compute_swap_step` rounding
 //! directions, and `spilt_fees` fee splitting. Semantics enforced here mirror
 //! the on-chain `swap_v2` instruction handler:
@@ -1106,6 +1106,9 @@ impl DexAdapter for RaydiumClmmAdapter {
             fee: lp_fee,
             fee_mint,
             protocol_fee,
+            // Raydium CLMM pool state at `6d7a0f82d2f293c553c69aaf943377367c6c4cc6` stores `pool_creator` and
+            // protocol/fund fee buckets. There is no CPMM-style creator-fee
+            // rate, so zero is a known absence.
             creator_fee: 0,
             creator_fee_mint: fee_mint,
             creator_fee_on_output: false,

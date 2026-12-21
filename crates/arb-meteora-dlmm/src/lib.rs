@@ -582,13 +582,20 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroupMember
                 | ExtensionType::InterestBearingConfig => {}
                 ExtensionType::DefaultAccountState => {
-                    if let Ok(state) = unpacked.get_extension::<DefaultAccountState>() {
-                        if state.state == AccountState::Frozen as u8 {
-                            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                                "mint {} has frozen DefaultAccountState extension",
-                                snap.pubkey
-                            ))));
-                        }
+                    let state =
+                        unpacked
+                            .get_extension::<DefaultAccountState>()
+                            .map_err(|error| {
+                                ArbError::Decode(DecodeError::Malformed {
+                                    field: "mint_default_account_state",
+                                    reason: format!("{}: {error}", snap.pubkey),
+                                })
+                            })?;
+                    if state.state == AccountState::Frozen as u8 {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} has frozen DefaultAccountState extension",
+                            snap.pubkey
+                        ))));
                     }
                 }
                 ExtensionType::TransferHook => {
@@ -827,8 +834,58 @@ impl MeteoraDlmmAdapter {
         self.bin_ladder_boundaries_from_state(&state, swap_for_y, view.clock.unix_timestamp)
     }
 
-    /// Bin-array pubkeys the swap walk would touch for `amount_in`, derived from
-    /// the same ladder traversal used for sizing hints (subset of prefetch).
+    /// Minimal bin-array prefix that lets pinned `commons::quote_exact_in`
+    /// succeed for this `amount_in`. The adapter depth walk is a sizing hint
+    /// and is not the quote, so remaining accounts come from commons.
+    #[allow(clippy::too_many_arguments)]
+    fn commons_traversed_bin_arrays(
+        pool: &Pubkey,
+        lb_pair: &LbPair,
+        amount_in: u64,
+        swap_for_y: bool,
+        bin_arrays: &HashMap<Pubkey, BinArray>,
+        bitmap_ext: Option<&BinArrayBitmapExtension>,
+        clock: &Clock,
+        mint_x: &Account,
+        mint_y: &Account,
+        take_count: u8,
+    ) -> ArbResult<Vec<Pubkey>> {
+        let candidates =
+            get_bin_array_pubkeys_for_swap(*pool, lb_pair, bitmap_ext, swap_for_y, take_count)
+                .map_err(|e| protocol_err("dlmm bin arrays for swap", e))?;
+        if candidates.is_empty() {
+            return Err(ArbError::Protocol(
+                "dlmm commons listed no bin arrays for this swap".into(),
+            ));
+        }
+        for count in 1..=candidates.len() {
+            let prefix = &candidates[..count];
+            let mut subset = HashMap::with_capacity(count);
+            for key in prefix {
+                let Some(array) = bin_arrays.get(key) else {
+                    return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                        key.to_string(),
+                    )));
+                };
+                subset.insert(*key, *array);
+            }
+            if quote_exact_in(
+                *pool, lb_pair, amount_in, swap_for_y, subset, bitmap_ext, clock, mint_x, mint_y,
+            )
+            .is_ok()
+            {
+                return Ok(prefix.to_vec());
+            }
+        }
+        Err(ArbError::Protocol(
+            "dlmm quote succeeded with loaded arrays, but no commons bin-array prefix reproduced it"
+                .into(),
+        ))
+    }
+
+    /// Depth-hint walk retained for the calculation-method audit. Quote
+    /// remaining accounts now come from `commons_traversed_bin_arrays`.
+    #[allow(dead_code)]
     fn traversed_bin_array_keys_for_input(
         state: &QuoteState,
         swap_for_y: SwapForY,
@@ -1952,12 +2009,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
             };
 
             let loaded_count = state.bin_array_keys.len();
-            let traversed_aux_accounts = Self::traversed_bin_array_keys_for_input(
-                &state,
-                swap_for_y,
-                amount_in,
-                view.clock.unix_timestamp,
-            );
             let QuoteState {
                 lb_pair,
                 bitmap_ext_key,
@@ -1971,13 +2022,26 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 &lb_pair,
                 amount_in,
                 swap_for_y.0,
-                bin_arrays,
+                bin_arrays.clone(),
                 bitmap_ext.as_ref(),
                 &clock,
                 &mint_x,
                 &mint_y,
             ) {
                 Ok(q) => {
+                    let take = u8::try_from(loaded_count.max(1)).unwrap_or(u8::MAX);
+                    let traversed_aux_accounts = Self::commons_traversed_bin_arrays(
+                        pool,
+                        &lb_pair,
+                        amount_in,
+                        swap_for_y.0,
+                        &bin_arrays,
+                        bitmap_ext.as_ref(),
+                        &clock,
+                        &mint_x,
+                        &mint_y,
+                        take,
+                    )?;
                     break (
                         lb_pair,
                         bitmap_ext_key,
@@ -1988,7 +2052,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
                         traversed_aux_accounts,
                         spot_price_x64,
                         q,
-                    )
+                    );
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -2054,6 +2118,8 @@ impl DexAdapter for MeteoraDlmmAdapter {
             fee: non_protocol_fee,
             fee_mint,
             protocol_fee: quote.protocol_fee,
+            // Pinned commons `SwapExactInQuote` has no creator-fee field.
+            // DLMM trading fees are the protocol/LP split only.
             creator_fee: 0,
             creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
@@ -2064,9 +2130,11 @@ impl DexAdapter for MeteoraDlmmAdapter {
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
-            // `commons::SwapExactInQuote` exposes amount_out, fee, and
-            // protocol_fee only. There is no ending bin on that struct, and
-            // the fee-aware depth walk is not a quote, so this stays unset.
+            // `commons::quote_exact_in` copies `LbPair` internally and
+            // `SwapExactInQuote` returns only amount_out, fee, and
+            // protocol_fee. The ending active bin is not on that struct, and
+            // the fee-aware depth walk is not the commons quote, so this
+            // stays unset rather than inventing a landing bin.
             end_bin: None,
             traversed_aux_accounts,
             required_accounts,

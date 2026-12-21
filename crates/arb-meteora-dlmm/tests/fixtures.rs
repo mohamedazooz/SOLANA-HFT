@@ -353,6 +353,9 @@ fn quote_matches_1_to_1_bin_without_fee() {
     assert_eq!(quote.amount_out, amount_in, "price 1.0 with zero fee");
     assert_eq!(quote.fee, 0);
     assert_eq!(quote.protocol_fee, 0);
+    assert_eq!(quote.creator_fee, 0);
+    // commons::SwapExactInQuote does not expose the ending active bin.
+    assert_eq!(quote.end_bin, None);
     assert_eq!(quote.traversed_aux_accounts, vec![f.bin_array_key]);
     assert!(quote.required_accounts.contains(&f.pool));
     assert_eq!(quote.provenance.slot, Slot(100));
@@ -492,6 +495,111 @@ fn instruction_building_rejects_drifted_state() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("drifted"), "{err}");
+}
+
+fn token_2022_mint_bytes_with_default_account_state(account_state: u8) -> Vec<u8> {
+    use spl_token_2022::extension::default_account_state::DefaultAccountState;
+    use spl_token_2022::extension::{
+        BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use spl_token_2022::state::Mint;
+
+    let len =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::DefaultAccountState])
+            .expect("mint len");
+    let mut data = vec![0u8; len];
+    {
+        let mut state =
+            StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninitialized");
+        state.base.is_initialized = true;
+        state.base.decimals = 6;
+        state.pack_base();
+        state.init_account_type().expect("account type");
+        let ext = state
+            .init_extension::<DefaultAccountState>(true)
+            .expect("default account state");
+        ext.state = account_state;
+    }
+    data
+}
+
+fn token_2022_mint_bytes_with_truncated_default_account_state() -> Vec<u8> {
+    let mut data = classic_mint_bytes(1_000_000_000_000, 6);
+    data.resize(165, 0);
+    data.push(spl_token_2022::extension::AccountType::Mint as u8);
+    let ext_type = spl_token_2022::extension::ExtensionType::DefaultAccountState as u16;
+    data.extend_from_slice(&ext_type.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data
+}
+
+fn view_with_token_2022_x_mint(f: &Fixture, mint_data: Vec<u8>) -> SnapshotView {
+    let mut lb_pair = f.view.get(&f.pool).expect("pool").clone();
+    let mut pair: LbPair = bytemuck::pod_read_unaligned(&lb_pair.data[8..]);
+    pair.token_mint_x_program_flag = 1;
+    let mut pool_data = LB_PAIR_DISC.to_vec();
+    pool_data.extend_from_slice(bytemuck::bytes_of(&pair));
+    lb_pair.data = Arc::from(pool_data);
+
+    let mint_x = pair.token_x_mint;
+    let mut snaps: Vec<AccountSnapshot> = f
+        .view
+        .keys()
+        .map(|k| f.view.get(k).unwrap().clone())
+        .collect();
+    for snap in snaps.iter_mut() {
+        if snap.pubkey == f.pool {
+            *snap = lb_pair.clone();
+        }
+        if snap.pubkey == mint_x {
+            snap.owner = spl_token_2022::ID;
+            snap.data = Arc::from(mint_data.clone());
+        }
+        if snap.pubkey == pair.reserve_x {
+            snap.owner = spl_token_2022::ID;
+        }
+    }
+    view_from(snaps)
+}
+
+#[test]
+fn frozen_default_account_state_mint_is_rejected() {
+    let f = build_fixture(false);
+    let view = view_with_token_2022_x_mint(
+        &f,
+        token_2022_mint_bytes_with_default_account_state(
+            spl_token_2022::state::AccountState::Frozen as u8,
+        ),
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 100_000, SwapForY::X_TO_Y)
+        .expect_err("frozen DefaultAccountState must reject");
+    assert!(
+        err.to_string().contains("DefaultAccountState") || err.to_string().contains("frozen"),
+        "{err}"
+    );
+}
+
+#[test]
+fn undecodable_default_account_state_mint_is_rejected() {
+    let f = build_fixture(false);
+    let view = view_with_token_2022_x_mint(
+        &f,
+        token_2022_mint_bytes_with_truncated_default_account_state(),
+    );
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 100_000, SwapForY::X_TO_Y)
+        .expect_err("undecodable DefaultAccountState must reject");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("default")
+            || msg.contains("mint")
+            || msg.contains("tlv")
+            || msg.contains("extension"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -832,10 +940,12 @@ fn depth_walk_and_quote_cross_bin_array_boundary_downward_into_negative_array() 
     assert_eq!(quote.amount_out, 300);
     assert_eq!(quote.consumed_input, 300);
     assert_eq!(quote.fee, 0);
+    let array_zero = commons::derive_bin_array_pda(f.pool, 0).0;
+    let array_minus_one = commons::derive_bin_array_pda(f.pool, -1).0;
     assert_eq!(
-        quote.traversed_aux_accounts.len(),
-        2,
-        "both arrays traversed"
+        quote.traversed_aux_accounts,
+        vec![array_zero, array_minus_one],
+        "remaining accounts must be the commons swap prefix"
     );
 }
 

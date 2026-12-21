@@ -1,6 +1,8 @@
 //! DAMM v2 fee numerators — exact port of the cp-amm fee pipeline.
 //!
-//! Sources (MeteoraAg/damm-v2 `programs/cp-amm/src`):
+//! Sources (MeteoraAg/damm-v2 `programs/cp-amm/src`). Unique commit pin is
+//! unproven; see the crate-level comment in `lib.rs`.
+//!
 //! - `state/fee.rs`: `get_total_trading_fee_numerator` =
 //!   `min(base_fee_numerator + dynamic_fee, max_fee_numerator)`;
 //!   `get_excluded_fee_amount` rounds the trading fee **up**;
