@@ -910,6 +910,84 @@ mod tests {
         )
     }
 
+    fn fee_config_snapshot(tiers: &[(u128, u64, u64, u64)]) -> AccountSnapshot {
+        let mut data = vec![0u8; 65];
+        data[..8].copy_from_slice(&FEE_CONFIG_DISC);
+        data[8] = 1; // bump
+        // flatFees: lp, protocol, creator bps (not used for bonding curves)
+        data[41..49].copy_from_slice(&0u64.to_le_bytes());
+        data[49..57].copy_from_slice(&100u64.to_le_bytes());
+        data[57..65].copy_from_slice(&50u64.to_le_bytes());
+        data.extend_from_slice(&(tiers.len() as u32).to_le_bytes());
+        for (threshold, lp, protocol, creator) in tiers {
+            data.extend_from_slice(&threshold.to_le_bytes());
+            data.extend_from_slice(&lp.to_le_bytes());
+            data.extend_from_slice(&protocol.to_le_bytes());
+            data.extend_from_slice(&creator.to_le_bytes());
+        }
+        data.extend_from_slice(&0u32.to_le_bytes()); // stableFeeTiers length
+        data.extend_from_slice(&[0u8; 24]); // exoticFlatFees
+        AccountSnapshot {
+            pubkey: Pubkey::new_unique(),
+            owner: FEE_PROGRAM,
+            data: Arc::from(data),
+            slot: Slot(7),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("test"),
+            received_at_ns: UnixTimestampNs(0),
+        }
+    }
+
+    #[test]
+    fn fee_config_decodes_sorted_tiers_and_selects_market_cap_band() {
+        let snapshot = fee_config_snapshot(&[
+            (0, 0, 100, 50),
+            (10_000_000_000_000, 0, 80, 20),
+        ]);
+        let config = decode_fee_config(&snapshot).expect("fee config decode");
+        let curve = BondingCurve {
+            virtual_token_reserves: 1_000_000_000_000,
+            virtual_quote_reserves: 30_000_000_000,
+            complete: false,
+            is_mayhem_mode: false,
+            is_cashback_coin: false,
+            quote_mint: Pubkey::default(),
+            creator: Pubkey::new_unique(),
+            is_holder_reward: false,
+            created_at_slot: 1,
+        };
+        let global = GlobalState {
+            fee_recipient: Pubkey::new_unique(),
+            fee_basis_points: 250,
+            creator_fee_basis_points: 125,
+            block0_tax_bps: 0,
+        };
+        assert_eq!(
+            pump_fee_bps(&curve, &global, Some(&config)).unwrap(),
+            (80, 20)
+        );
+        assert_eq!(
+            pump_fee_bps(&curve, &global, None).unwrap(),
+            (250, 125)
+        );
+    }
+
+    #[test]
+    fn fee_config_rejects_wrong_owner_and_unsorted_or_invalid_tiers() {
+        let mut wrong_owner = fee_config_snapshot(&[(0, 0, 100, 50)]);
+        wrong_owner.owner = PUMP_PROGRAM_ID;
+        assert!(decode_fee_config(&wrong_owner).is_err());
+
+        let unsorted = fee_config_snapshot(&[
+            (10_000, 0, 100, 50),
+            (0, 0, 100, 50),
+        ]);
+        assert!(decode_fee_config(&unsorted).is_err());
+
+        let invalid_total = fee_config_snapshot(&[(0, 9_000, 1_000, 1)]);
+        assert!(decode_fee_config(&invalid_total).is_err());
+    }
+
     #[test]
     fn live_layout_quote_fills_price_impact() {
         let adapter = PumpFunAdapter::new(0);
@@ -923,10 +1001,12 @@ mod tests {
         let mut global = vec![0u8; GLOBAL_LEN];
         global[..8].copy_from_slice(&GLOBAL_DISC);
         global[105..113].copy_from_slice(&100u64.to_le_bytes());
+        let mut mint_data = vec![0u8; 82];
+        mint_data[44] = 6;
         let mint_snap = AccountSnapshot {
             pubkey: mint,
             owner: spl_token_program(),
-            data: Arc::from(vec![0u8; 82]),
+            data: Arc::from(mint_data),
             slot: Slot(7),
             write_version: WriteVersion(1),
             provider: ProviderId::new("test"),
