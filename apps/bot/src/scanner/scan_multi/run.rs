@@ -1962,11 +1962,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // the final HTTP quote snapshots must reconcile against the last
         // observed dependency slot instead of chasing a moving WS head forever.
         if watch_seconds > 0 && Instant::now() >= deadline {
+            // No more WS events are applied after the finite watch window.
+            // Disable the live snapshot path before final RPC reconciliation.
+            account_store.set_live_feed_active(false);
             events.clear();
         }
         for event in events {
             match event {
                 FeedEvent::Account(update) => {
+                    if let Err(error) = account_store.apply(update.clone()) {
+                        account_store.mark_uncertain_external(format!(
+                            "WebSocket account update rejected: {error}"
+                        ));
+                        feed_healthy = false;
+                    }
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     ws_head_slot = ws_head_slot.max(update.slot);
@@ -2027,6 +2036,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::AccountBatch(updates) => {
+                    if let Err(error) = account_store.apply_batch(updates.iter().cloned()) {
+                        account_store.mark_uncertain_external(format!(
+                            "WebSocket account batch rejected: {error}"
+                        ));
+                        feed_healthy = false;
+                    }
                     for update in updates {
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
@@ -2089,10 +2104,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::Slot { slot } => {
+                    account_store.observe_slot(slot);
                     ws_slot_notifications += 1;
                     ws_head_slot = ws_head_slot.max(slot);
                 }
                 FeedEvent::Disconnected { provider, reason } => {
+                    account_store.mark_uncertain_external(format!(
+                        "WebSocket provider {provider} disconnected: {reason}"
+                    ));
+                    feed_healthy = false;
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
                     // A disconnect breaks continuity. Do not compare pre-gap WS
