@@ -253,11 +253,9 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &first, direction)?;
             keys.extend(found.required);
-            // Optional dependencies are not required snapshot entries. The shared
-            // snapshot may legitimately omit an absent bitmap extension, unused
-            // TickArrays, or optional support accounts. They remain available in
-            // the view when present; a quote still fails closed if it actually
-            // needs an omitted account.
+            // Re-fetch every candidate PDA after the first discovery pass. Missing
+            // accounts stay absent; a quote that actually needs one must fail closed.
+            keys.extend(found.optional);
         }
         keys.push(CLOCK_SYSVAR_ID);
         keys.sort();
