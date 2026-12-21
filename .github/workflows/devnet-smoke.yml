@@ -37,7 +37,7 @@ on:
 jobs:
   devnet-smoke:
     name: Devnet RPC + WebSocket + Raydium SDK parity
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       inventory_ready: ${{ steps.validate-inventory.outputs.ready }}
     timeout-minutes: 20
@@ -218,7 +218,7 @@ jobs:
     needs: devnet-smoke
     if: always() && github.event_name == 'workflow_dispatch' && inputs.run_simulation_smoke == true && needs.devnet-smoke.outputs.inventory_ready == 'true'
     environment: devnet
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       RUSTFLAGS: "-D warnings"
