@@ -72,7 +72,9 @@ impl AccountStore {
         self.mark_uncertain(reason.into());
     }
 
-    /// Advance the observed head slot monotonically on WebSocket slot ticks.
+    /// Advance the state watermark only from a slot source whose commitment
+    /// matches the account subscriptions. Do not pass processed `slotSubscribe`
+    /// notifications when account subscriptions use confirmed commitment.
     pub fn observe_slot(&self, slot: u64) {
         self.head_slot.fetch_max(slot, Ordering::AcqRel);
     }
