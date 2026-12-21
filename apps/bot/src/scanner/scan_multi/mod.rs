@@ -8,7 +8,6 @@
 //! This tool never submits transactions.
 
 use arb_damm_v2::DammV2Adapter;
-use arb_state::AccountStore;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
@@ -20,6 +19,7 @@ use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
 };
+use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
