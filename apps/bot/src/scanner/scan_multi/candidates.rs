@@ -143,6 +143,123 @@ pub(super) fn build_candidates_bounded(
     (candidates, limit_reached)
 }
 
+/// Expand economic routes across every active Kamino reserve for the same
+/// loan mint. Primary routes (the preferred reserve per mint) are retained
+/// first; alternate reserves are added round-robin so one mint cannot consume
+/// the whole route budget. The reserve account is part of route identity.
+pub(super) fn expand_candidates_for_active_reserves(
+    candidates: Vec<Candidate>,
+    active_reserves: &[LoanReserve],
+    max_candidates: usize,
+) -> (Vec<Candidate>, bool) {
+    if candidates.is_empty() || max_candidates == 0 {
+        return (Vec::new(), !candidates.is_empty());
+    }
+
+    let mut reserves_by_mint = HashMap::<Pubkey, Vec<Pubkey>>::new();
+    for reserve in active_reserves {
+        let keys = reserves_by_mint.entry(reserve.mint).or_default();
+        if !keys.contains(&reserve.key) {
+            keys.push(reserve.key);
+        }
+    }
+    for keys in reserves_by_mint.values_mut() {
+        keys.sort_unstable();
+    }
+
+    let mut options = Vec::with_capacity(candidates.len());
+    let mut max_alternates = 0usize;
+    for candidate in &candidates {
+        let mut keys = reserves_by_mint
+            .get(&candidate.loan_mint)
+            .cloned()
+            .unwrap_or_default();
+        // Preserve the selected primary reserve at index zero even if it is
+        // absent from a partial inventory list; exact evaluation will fail
+        // closed if its current state cannot be loaded.
+        keys.retain(|key| *key != candidate.flash_reserve);
+        keys.insert(0, candidate.flash_reserve);
+        max_alternates = max_alternates.max(keys.len().saturating_sub(1));
+        options.push(keys);
+    }
+
+    let mut expanded = Vec::with_capacity(
+        max_candidates.min(
+            candidates
+                .len()
+                .saturating_mul(max_alternates.saturating_add(1)),
+        ),
+    );
+    let mut seen = HashSet::new();
+    for candidate in &candidates {
+        let mut primary = candidate.clone();
+        primary.flash_reserve = candidate.flash_reserve;
+        let identity = (
+            primary.flash_reserve,
+            primary.loan_mint,
+            primary
+                .route_hops
+                .iter()
+                .map(|hop| {
+                    (
+                        hop.pool,
+                        hop.direction.input_mint,
+                        hop.direction.output_mint,
+                        hop.direction.swap_for_y.0,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        if seen.insert(identity) && expanded.len() < max_candidates {
+            expanded.push(primary);
+        }
+    }
+
+    let mut limit_reached = false;
+    for alternate_index in 1..=max_alternates {
+        for (candidate, reserve_keys) in candidates.iter().zip(&options) {
+            let Some(reserve_key) = reserve_keys.get(alternate_index).copied() else {
+                continue;
+            };
+            if expanded.len() >= max_candidates {
+                limit_reached = true;
+                break;
+            }
+            let mut alternate = candidate.clone();
+            alternate.flash_reserve = reserve_key;
+            let identity = (
+                alternate.flash_reserve,
+                alternate.loan_mint,
+                alternate
+                    .route_hops
+                    .iter()
+                    .map(|hop| {
+                        (
+                            hop.pool,
+                            hop.direction.input_mint,
+                            hop.direction.output_mint,
+                            hop.direction.swap_for_y.0,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            if seen.insert(identity) {
+                expanded.push(alternate);
+            }
+        }
+        if expanded.len() >= max_candidates {
+            if (alternate_index + 1..=max_alternates)
+                .any(|remaining| options.iter().any(|keys| keys.len() > remaining))
+            {
+                limit_reached = true;
+            }
+            break;
+        }
+    }
+
+    (expanded, limit_reached)
+}
+
 /// Construct globally connected WSOL cycles from every retained pool. Pools
 /// without a direct WSOL pair are deliberately included: they can be
 /// intermediate edges in a 3..=6 hop cycle.
@@ -347,4 +464,77 @@ pub(super) fn count_multi_pool_pairs(pools: &[Pool]) -> usize {
         *counts.entry(pair).or_default() += 1;
     }
     counts.values().filter(|count| **count > 1).count()
+}
+
+#[cfg(test)]
+mod active_reserve_expansion_tests {
+    use super::expand_candidates_for_active_reserves;
+    use crate::scanner::{Candidate, LoanReserve};
+    use arb_strategy::{LegDirection, RouteHop};
+    use arb_types::SwapForY;
+    use solana_pubkey::Pubkey;
+
+    fn candidate(pool_a: Pubkey, pool_b: Pubkey, loan_mint: Pubkey, reserve: Pubkey) -> Candidate {
+        let mid_mint = Pubkey::new_unique();
+        Candidate {
+            flash_reserve: reserve,
+            wsol_reserve: None,
+            loan_mint,
+            mid_mint,
+            pool_a,
+            pool_a_dex: "Raydium-CLMM",
+            pool_a_rank: 10,
+            pool_b,
+            pool_b_dex: "Meteora-DLMM",
+            pool_b_rank: 20,
+            route_hops: vec![
+                RouteHop {
+                    pool: pool_a,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: loan_mint,
+                        output_mint: mid_mint,
+                    },
+                },
+                RouteHop {
+                    pool: pool_b,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid_mint,
+                        output_mint: loan_mint,
+                    },
+                },
+            ],
+            route_dexes: vec!["Raydium-CLMM", "Meteora-DLMM"],
+            route_ranks: vec![10, 20],
+        }
+    }
+
+    #[test]
+    fn expands_candidate_over_every_active_reserve_without_exceeding_budget() {
+        let mint = Pubkey::new_unique();
+        let primary = Pubkey::new_unique();
+        let alternate = Pubkey::new_unique();
+        let candidate = candidate(Pubkey::new_unique(), Pubkey::new_unique(), mint, primary);
+        let reserves = vec![
+            LoanReserve {
+                key: alternate,
+                mint,
+            },
+            LoanReserve { key: primary, mint },
+        ];
+
+        let (expanded, truncated) =
+            expand_candidates_for_active_reserves(vec![candidate.clone()], &reserves, 4);
+        assert!(!truncated);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].flash_reserve, primary);
+        assert_eq!(expanded[1].flash_reserve, alternate);
+
+        let (bounded, truncated) =
+            expand_candidates_for_active_reserves(vec![candidate], &reserves, 1);
+        assert!(truncated);
+        assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].flash_reserve, primary);
+    }
 }

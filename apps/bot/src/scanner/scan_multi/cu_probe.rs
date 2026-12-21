@@ -73,7 +73,8 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
     } else {
         load_inventory()?
     };
-    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let (best_reserve, _active_reserve_accounts) =
+        select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     let wsol_reserve = best_reserve
         .get(&WSOL_MINT)
         .map(|reserve| reserve.key)

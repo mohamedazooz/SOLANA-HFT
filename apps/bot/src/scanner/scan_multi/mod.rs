@@ -5,7 +5,10 @@
 //! account updates dirty only affected routes; exact quotes are refreshed from
 //! a coherent single-context HTTP snapshot. This tool never submits transactions.
 
-use arb_damm_v2::DammV2Adapter;
+use arb_damm_v2::{
+    DammV2Adapter, POOL_ACCOUNT_LEN as DAMM_V2_POOL_ACCOUNT_LEN,
+    POOL_DISCRIMINATOR as DAMM_V2_POOL_DISC,
+};
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
@@ -13,8 +16,8 @@ use arb_protocol_interface::{
     DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
 };
 use arb_raydium::{
-    RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
-    CPMM_POOL_STATE_LEN,
+    RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CLMM_PROGRAM_ID,
+    CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
 };
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
@@ -256,15 +259,15 @@ pub use smoke::run_devnet_kamino_probe;
 use candidates::route_kind;
 use candidates::{
     build_candidates, build_candidates_bounded, build_global_candidates, count_multi_pool_pairs,
-    prioritize_candidates, route_bottleneck_liquidity_rank, route_kind_for_dexes,
-    two_leg_candidate_identity,
+    expand_candidates_for_active_reserves, prioritize_candidates, route_bottleneck_liquidity_rank,
+    route_kind_for_dexes, two_leg_candidate_identity,
 };
 #[cfg(test)]
 use discovery::take_dirty_budget;
 use discovery::{
-    discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget_excluding,
-    validate_cached_devnet_inventory,
+    discover_devnet_inventory, discover_mainnet_inventory, load_inventory, load_targeted_inventory,
+    mark_routes_dirty, monitored_pools_per_dex, route_monitor_keys, select_monitored_pools,
+    select_route_universe, take_dirty_budget_excluding, validate_cached_devnet_inventory,
 };
 use env::{
     env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,

@@ -901,6 +901,16 @@ impl DexAdapter for DammV2Adapter {
             .checked_sub(amount_out)
             .ok_or_else(|| ArbError::Protocol("output transfer fee underflow".into()))?;
 
+        let marginal_depth = self.depth_from_state(&state, swap_for_y);
+        let spot_price_x64 = arb_math::price_x64_from_ratio(
+            marginal_depth.marginal_rate.0,
+            marginal_depth.marginal_rate.1,
+        );
+        let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
+        let price_impact_bps = execution_price_x64
+            .zip(spot_price_x64)
+            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
@@ -918,8 +928,9 @@ impl DexAdapter for DammV2Adapter {
             creator_fee_on_output: false,
             input_transfer_fee,
             output_transfer_fee,
-            execution_price_x64: None,
-            price_impact_bps: None,
+            execution_price_x64,
+            spot_price_x64,
+            price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,

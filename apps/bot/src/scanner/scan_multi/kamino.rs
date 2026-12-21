@@ -4,12 +4,13 @@ pub(super) fn select_active_kamino_reserves(
     rpc_urls: &[String],
     reserves: &[LoanReserve],
     flash: &KaminoKlendAdapter,
-) -> Result<HashMap<Pubkey, LoanReserve>, Box<dyn Error>> {
+) -> Result<(HashMap<Pubkey, LoanReserve>, Vec<LoanReserve>), Box<dyn Error>> {
     // When multiple active Kamino reserves exist for one mint, prefer one
     // whose oracle price is usable at the configured age bound. Liquidity is
     // the tie-breaker, not a reason to select an unusable price snapshot.
     let max_price_age_secs = configured_price_age_seconds()?;
     let mut best: HashMap<Pubkey, (LoanReserve, u64, bool)> = HashMap::new();
+    let mut active_reserves = Vec::new();
     let mut inactive = 0usize;
     let mut decode_failed = 0usize;
     let mut stale_or_zero_price = 0usize;
@@ -71,6 +72,11 @@ pub(super) fn select_active_kamino_reserves(
             if !price_fresh {
                 stale_or_zero_price += 1;
             }
+            // Keep every active on-chain reserve. Multiple reserves for one
+            // mint have independent liquidity and flash-fee schedules and
+            // must remain separate optimizer candidates.
+            active_reserves.push(reserve.clone());
+
             let replace = best
                 .get(&reserve.mint)
                 .map(|(_, current_available, current_price_fresh)| {
@@ -101,10 +107,12 @@ pub(super) fn select_active_kamino_reserves(
         .into());
     }
 
-    Ok(best
+    let best_by_mint = best
         .into_iter()
         .map(|(mint, (reserve, _, _))| (mint, reserve))
-        .collect())
+        .collect();
+    active_reserves.sort_by_key(|reserve| (reserve.mint, reserve.key));
+    Ok((best_by_mint, active_reserves))
 }
 
 /// Select a WSOL reserve specifically as a price source. It does not need to

@@ -317,6 +317,9 @@ fn real_mainnet_pool_decodes_and_quotes() {
         .expect("quote");
     assert!(quote.amount_out > 0);
     assert_eq!(quote.consumed_input, 1_000_000);
+    assert!(quote.execution_price_x64.is_some());
+    assert!(quote.spot_price_x64.is_some());
+    assert!(quote.price_impact_bps.is_some());
     assert_eq!(quote.fee + quote.protocol_fee, {
         // 0.04% of the pre-fee output, ceiled; protocol keeps 20%.
         let out = quote.amount_out + quote.fee + quote.protocol_fee;

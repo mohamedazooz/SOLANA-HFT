@@ -556,6 +556,20 @@ struct QuoteState<'a> {
     zero_for_one: bool,
 }
 
+fn cpmm_execution_metrics(
+    amount_in: u64,
+    amount_out: u64,
+    reserve_in: u128,
+    reserve_out: u128,
+) -> (Option<u128>, Option<u128>, Option<i32>) {
+    let execution = arb_math::execution_price_x64(amount_out, amount_in);
+    let spot = arb_math::price_x64_from_ratio(reserve_out, reserve_in);
+    let impact = execution
+        .zip(spot)
+        .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+    (execution, spot, impact)
+}
+
 impl DexAdapter for RaydiumCpmmAdapter {
     fn analytic_curve_profile_rejection_reason(
         &self,
@@ -828,6 +842,9 @@ impl DexAdapter for RaydiumCpmmAdapter {
             ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
         })?;
 
+        let (execution_price_x64, spot_price_x64, price_impact_bps) =
+            cpmm_execution_metrics(amount_in, amount_out, loaded.in_net, loaded.out_net);
+
         let state = &loaded.state;
         let (input_mint, output_mint) = if loaded.zero_for_one {
             (state.token_0_mint, state.token_1_mint)
@@ -873,8 +890,9 @@ impl DexAdapter for RaydiumCpmmAdapter {
             creator_fee_on_output: !is_creator_fee_on_input,
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
-            execution_price_x64: None,
-            price_impact_bps: None,
+            execution_price_x64,
+            spot_price_x64,
+            price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
@@ -1201,5 +1219,20 @@ mod tests {
         assert_eq!(isqrt_u128(15), Some(3));
         assert_eq!(isqrt_u128(16), Some(4));
         assert_eq!(isqrt_u128(u128::MAX), Some(isqrt_u128(u128::MAX).unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod price_impact_tests {
+    use super::cpmm_execution_metrics;
+
+    const Q64: u128 = 1u128 << 64;
+
+    #[test]
+    fn cpmm_execution_price_is_compared_with_net_reserve_spot() {
+        let (execution, spot, impact) = cpmm_execution_metrics(10, 9, 100, 100);
+        assert_eq!(execution, Some(9 * Q64 / 10));
+        assert_eq!(spot, Some(Q64));
+        assert_eq!(impact, Some(1_000));
     }
 }

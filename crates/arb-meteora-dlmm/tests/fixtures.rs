@@ -1788,6 +1788,7 @@ fn dynamic_fees_cover_power_factor_decay_window_and_collect_only_y() {
     assert_eq!(q_x_to_y.fee_mint, lb.token_y_mint);
     assert!(q_x_to_y.fee > 0);
     assert!(q_x_to_y.execution_price_x64.is_some());
+    assert!(q_x_to_y.spot_price_x64.is_some());
     assert!(q_x_to_y.price_impact_bps.is_some());
 
     // Y -> X with OnlyY mode: fee_mint must still be Y (input mint)
@@ -1797,6 +1798,9 @@ fn dynamic_fees_cover_power_factor_decay_window_and_collect_only_y() {
         .expect("OnlyY Y->X");
     assert_eq!(q_y_to_x.fee_mint, lb.token_y_mint);
     assert!(q_y_to_x.fee > 0);
+    assert!(q_y_to_x.execution_price_x64.is_some());
+    assert!(q_y_to_x.spot_price_x64.is_some());
+    assert!(q_y_to_x.price_impact_bps.is_some());
 }
 
 #[test]
