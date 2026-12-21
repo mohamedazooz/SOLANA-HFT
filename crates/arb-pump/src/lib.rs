@@ -988,15 +988,19 @@ mod tests {
             block0_tax_bps: 0,
         };
         assert_eq!(
-            pump_fee_bps(&curve, &global, &config).unwrap(),
+            pump_fee_bps(&curve, &global, Some(&config)).unwrap(),
             (80, 20)
+        );
+        assert_eq!(
+            pump_fee_bps(&curve, &global, None).unwrap(),
+            (250, 125)
         );
         let no_creator = BondingCurve {
             creator: Pubkey::default(),
             ..curve
         };
         assert_eq!(
-            pump_fee_bps(&no_creator, &global, &config).unwrap(),
+            pump_fee_bps(&no_creator, &global, Some(&config)).unwrap(),
             (80, 0)
         );
         let configured_curve = BondingCurve {
@@ -1009,7 +1013,7 @@ mod tests {
             ..global
         };
         assert_eq!(
-            pump_fee_bps(&configured_curve, &configurable_global, &config).unwrap(),
+            pump_fee_bps(&configured_curve, &configurable_global, Some(&config)).unwrap(),
             (80, 300)
         );
         let disabled_gate = GlobalState {
@@ -1017,14 +1021,14 @@ mod tests {
             ..configurable_global
         };
         assert_eq!(
-            pump_fee_bps(&configured_curve, &disabled_gate, &config).unwrap(),
+            pump_fee_bps(&configured_curve, &disabled_gate, Some(&config)).unwrap(),
             (80, 20)
         );
         let out_of_range_curve = BondingCurve {
             creator_fee_bps: 500,
             ..curve
         };
-        assert!(pump_fee_bps(&out_of_range_curve, &configurable_global, &config).is_err());
+        assert!(pump_fee_bps(&out_of_range_curve, &configurable_global, Some(&config)).is_err());
     }
 
     #[test]
