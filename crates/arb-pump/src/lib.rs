@@ -328,6 +328,11 @@ fn pump_fee_bps(
             "pump market cap cannot be computed with zero virtual token reserves".into(),
         ));
     }
+    if curve.token_total_supply == 0 {
+        return Err(ArbError::Protocol(
+            "pump fee tier market cap cannot use zero token supply".into(),
+        ));
+    }
     let creator_exists = curve.creator != Pubkey::default();
     let (protocol_fee_bps, scheduled_creator_fee_bps) = if let Some(config) = fee_config {
         let market_cap = u128::from(curve.virtual_quote_reserves)
