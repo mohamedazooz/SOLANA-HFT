@@ -36,7 +36,12 @@ fn read_i64(data: &[u8], offset: usize) -> Result<i64, Box<dyn Error>> {
     ))
 }
 
-fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+fn fetch_shared_view(
+    path: &str,
+    keys: &[Pubkey],
+    network: &str,
+    expected_program_id: &Pubkey,
+) -> Result<SnapshotView, Box<dyn Error>> {
     let root: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     let pool_key = keys
         .iter()
@@ -54,6 +59,21 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
                 .find(|pool| pool["poolId"] == pool_key.to_string())
         })
         .ok_or("shared snapshot pool entry missing")?;
+    let expected_cluster = if network == "mainnet-beta" { "mainnet" } else { network };
+    let snapshot_cluster = root["cluster"].as_str().ok_or("shared snapshot cluster missing")?;
+    if snapshot_cluster != expected_cluster {
+        return Err(format!(
+            "shared snapshot cluster {snapshot_cluster} does not match selected cluster {expected_cluster}"
+        ).into());
+    }
+    let snapshot_program = Pubkey::from_str(
+        pool["programId"].as_str().ok_or("shared snapshot programId missing")?
+    )?;
+    if snapshot_program != *expected_program_id {
+        return Err(format!(
+            "shared snapshot program {snapshot_program} does not match selected CLMM program {expected_program_id}"
+        ).into());
+    }
     let snapshot = &pool["sharedSnapshot"];
     if snapshot["format"] != "solana-hft-raydium-snapshot-v1" {
         return Err("unsupported shared snapshot format".into());
@@ -87,7 +107,7 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
                 data: Arc::from(data),
                 slot,
                 write_version: WriteVersion(0),
-                provider: ProviderId::new("shared-devnet-snapshot"),
+                provider: ProviderId::new("shared-raydium-snapshot"),
                 received_at_ns: received,
             },
         );
@@ -107,9 +127,14 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
     Ok(view)
 }
 
-fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+fn fetch_view(
+    rpc: &RpcClient,
+    keys: &[Pubkey],
+    network: &str,
+    program_id: &Pubkey,
+) -> Result<SnapshotView, Box<dyn Error>> {
     if let Ok(path) = std::env::var("RAYDIUM_SHARED_SNAPSHOT") {
-        return fetch_shared_view(&path, keys);
+        return fetch_shared_view(&path, keys, network, program_id);
     }
     let mut unique = keys.to_vec();
     unique.push(CLOCK_SYSVAR_ID);
@@ -243,7 +268,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
             &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
             &program_id,
         );
-        let bootstrap = fetch_view(&rpc, &[pool])?;
+        let bootstrap = fetch_view(&rpc, &[pool], &network, &program_id)?;
         let pair = adapter.pool_mints(&pool, &bootstrap)?;
         let directions = [SwapForY::X_TO_Y, SwapForY::Y_TO_X];
         let mut keys = vec![pool, pair.x, pair.y];
@@ -259,7 +284,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
         keys.sort();
         keys.dedup();
 
-        let first = fetch_view(&rpc, &keys)?;
+        let first = fetch_view(&rpc, &keys, &network, &program_id)?;
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &first, direction)?;
             keys.extend(found.required);
@@ -271,7 +296,7 @@ fn run() -> Result<Value, Box<dyn Error>> {
         keys.sort();
         keys.dedup();
 
-        let view = fetch_view(&rpc, &keys)?;
+        let view = fetch_view(&rpc, &keys, &network, &program_id)?;
         ensure_stable_snapshot(&first, &view, &keys)?;
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &view, direction)?;
