@@ -193,7 +193,13 @@ fn run() -> Result<Value, Box<dyn Error>> {
         .or_else(|_| std::env::var("DEVNET_RPC_HTTP_URL"))
         .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
     let network = std::env::var("RAYDIUM_NETWORK")
-        .unwrap_or_else(|_| if url.contains("devnet") { "devnet".into() } else { "mainnet".into() })
+        .unwrap_or_else(|_| {
+            if url.contains("devnet") {
+                "devnet".into()
+            } else {
+                "mainnet".into()
+            }
+        })
         .trim()
         .to_ascii_lowercase();
     let program_id = match network.as_str() {
