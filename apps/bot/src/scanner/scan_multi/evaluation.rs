@@ -255,9 +255,7 @@ pub(super) fn evaluate_candidate(
                 let retryable = is_retryable_route_error(error.as_ref());
                 if retryable && drift_retries < 1 {
                     drift_retries += 1;
-                    eprintln!(
-                        "retryable route state/provider failure ({drift_retries}/1)"
-                    );
+                    eprintln!("retryable route state/provider failure ({drift_retries}/1)");
                     // Do not sleep in the quote worker: provider backoff and
                     // endpoint rotation belong to the transport layer.
                     continue;
@@ -1968,15 +1966,15 @@ mod retry_classification_tests {
 
     #[test]
     fn provider_transport_errors_are_retryable() {
-        let error: Box<dyn Error> =
-            Box::new(ArbError::Provider(ProviderError::Transport("timeout".into())));
+        let error: Box<dyn Error> = Box::new(ArbError::Provider(ProviderError::Transport(
+            "timeout".into(),
+        )));
         assert!(is_retryable_route_error(error.as_ref()));
     }
 
     #[test]
     fn protocol_rejections_are_not_retried() {
-        let error: Box<dyn Error> =
-            Box::new(ArbError::Protocol("unsupported pool state".into()));
+        let error: Box<dyn Error> = Box::new(ArbError::Protocol("unsupported pool state".into()));
         assert!(!is_retryable_route_error(error.as_ref()));
     }
 }
