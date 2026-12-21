@@ -380,15 +380,20 @@ fn simulate_sealed_v1(
             false,
         ),
     };
-    let error = value.get("err").cloned().unwrap_or(Value::Null);
+    // Shared response decoding with the executor Simulator (route
+    // unification; arb_provider::simulation is the single decoder).
+    let simulated = arb_provider::simulation::decode_simulation_result(&value);
+    let error = simulated.err;
     let status = if error.is_null() { "passed" } else { "failed" };
-    let logs = value["logs"]
-        .as_array()
-        .map(|items| items.iter().take(80).cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let post_balance_raw = value
-        .get("accounts")
-        .and_then(Value::as_array)
+    let logs = simulated
+        .logs
+        .into_iter()
+        .take(80)
+        .map(Value::String)
+        .collect::<Vec<_>>();
+    let post_balance_raw = simulated
+        .accounts
+        .as_ref()
         .and_then(|accounts| accounts.first())
         .filter(|account| !account.is_null())
         .and_then(simulated_token_account_amount_raw);
