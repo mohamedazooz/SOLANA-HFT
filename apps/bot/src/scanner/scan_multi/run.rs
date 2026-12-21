@@ -2104,7 +2104,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::Slot { slot } => {
-                    account_store.observe_slot(slot);
+                    // slotSubscribe reports the processed head, while account
+                    // subscriptions are confirmed. Do not mix these commitment
+                    // levels in AccountStore's confirmed snapshot watermark.
                     ws_slot_notifications += 1;
                     ws_head_slot = ws_head_slot.max(slot);
                 }
