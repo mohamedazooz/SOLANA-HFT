@@ -300,8 +300,8 @@ fn evaluate_candidate_inner(
             urls,
             &first_keys,
             &initial_all.optional,
-            account_store,
-            confirmed_ws_keys,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
         )?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
@@ -364,8 +364,8 @@ fn evaluate_candidate_inner(
             urls,
             &final_keys,
             &final_optional_keys,
-            account_store,
-            confirmed_ws_keys,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
         )?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
