@@ -15,7 +15,7 @@ concurrency:
 jobs:
   layer-boundaries:
     name: Enforce on-chain/off-chain dependency boundaries
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Configure Git default branch for clean runner setup
         run: git config --global init.defaultBranch main

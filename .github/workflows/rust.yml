@@ -1,5 +1,7 @@
 name: Rust CI
 
+# Keep this full-workspace gate on scanner AccountStore, protocol PDA and SDK parity changes.
+
 on:
   push:
     branches: [main, "feat/**", "fix/**"]
