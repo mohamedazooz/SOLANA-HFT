@@ -556,13 +556,19 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroupMember
                 | ExtensionType::InterestBearingConfig => {}
                 ExtensionType::DefaultAccountState => {
-                    if let Ok(state) = unpacked.get_extension::<DefaultAccountState>() {
-                        if state.state == AccountState::Frozen as u8 {
-                            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                                "mint {} has frozen DefaultAccountState extension",
-                                snap.pubkey
-                            ))));
-                        }
+                    let state = unpacked
+                        .get_extension::<DefaultAccountState>()
+                        .map_err(|error| {
+                            ArbError::Decode(DecodeError::Malformed {
+                                field: "mint_default_account_state",
+                                reason: format!("{}: {error}", snap.pubkey),
+                            })
+                        })?;
+                    if state.state != AccountState::Initialized as u8 {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} creates non-initialized Token-2022 accounts; the swap composer cannot thaw the user's token account",
+                            snap.pubkey
+                        ))));
                     }
                 }
                 ExtensionType::TransferHook => {
@@ -786,6 +792,57 @@ impl MeteoraDlmmAdapter {
             first_step_depth: u64::try_from(first.segment_input).ok()?,
             step_bps: state.lb_pair.bin_step,
         })
+    }
+
+    /// Return the shortest commons bin-array prefix that fully consumes the
+    /// input. A successful Result alone is insufficient: commons deliberately
+    /// returns a partial quote with amount_left > 0 when supplied arrays end
+    /// before the input is consumed, while the on-chain swap rejects that case.
+    #[allow(clippy::too_many_arguments)]
+    fn commons_traversed_bin_arrays(
+        pool: &Pubkey,
+        lb_pair: &LbPair,
+        amount_in: u64,
+        swap_for_y: bool,
+        bin_arrays: &HashMap<Pubkey, BinArray>,
+        bitmap_ext: Option<&BinArrayBitmapExtension>,
+        clock: &Clock,
+        mint_x: &Account,
+        mint_y: &Account,
+        take_count: u8,
+    ) -> ArbResult<Vec<Pubkey>> {
+        let candidates =
+            get_bin_array_pubkeys_for_swap(*pool, lb_pair, bitmap_ext, swap_for_y, take_count)
+                .map_err(|error| protocol_err("dlmm bin arrays for swap", error))?;
+        if candidates.is_empty() {
+            return Err(ArbError::Protocol(
+                "DLMM commons returned no bin arrays for the swap".into(),
+            ));
+        }
+
+        for count in 1..=candidates.len() {
+            let prefix = &candidates[..count];
+            let mut subset = HashMap::with_capacity(count);
+            for key in prefix {
+                let Some(array) = bin_arrays.get(key) else {
+                    return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                        key.to_string(),
+                    )));
+                };
+                subset.insert(*key, *array);
+            }
+            match quote_exact_in(
+                *pool, lb_pair, amount_in, swap_for_y, subset, bitmap_ext, clock, mint_x, mint_y,
+            ) {
+                Ok(quote) if quote.amount_left == 0 => return Ok(prefix.to_vec()),
+                // Partial success is not executable: keep walking the prefix.
+                Ok(_) | Err(_) => continue,
+            }
+        }
+
+        Err(ArbError::Protocol(
+            "no commons bin-array prefix fully consumes the requested input".into(),
+        ))
     }
 
     /// Return cumulative input thresholds after each non-empty bin. These are
@@ -1926,12 +1983,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
             };
 
             let loaded_count = state.bin_array_keys.len();
-            let traversed_aux_accounts = Self::traversed_bin_array_keys_for_input(
-                &state,
-                swap_for_y,
-                amount_in,
-                view.clock.unix_timestamp,
-            );
             let QuoteState {
                 lb_pair,
                 bitmap_ext_key,
@@ -1945,13 +1996,37 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 &lb_pair,
                 amount_in,
                 swap_for_y.0,
-                bin_arrays,
+                bin_arrays.clone(),
                 bitmap_ext.as_ref(),
                 &clock,
                 &mint_x,
                 &mint_y,
             ) {
+                Ok(q) if q.amount_left != 0 => {
+                    // The SDK returns a partial quote when loaded arrays run
+                    // out. The on-chain program rejects NotConsumingFullAmountIn.
+                    if take_count < max_take && loaded_count == usize::from(take_count) {
+                        take_count = take_count.saturating_mul(2).min(max_take);
+                        continue;
+                    }
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "DLMM quote cannot consume the full input: {} raw units remain after {} bin arrays",
+                        q.amount_left, loaded_count
+                    ))));
+                }
                 Ok(q) => {
+                    let traversed_aux_accounts = Self::commons_traversed_bin_arrays(
+                        pool,
+                        &lb_pair,
+                        amount_in,
+                        swap_for_y.0,
+                        &bin_arrays,
+                        bitmap_ext.as_ref(),
+                        &clock,
+                        &mint_x,
+                        &mint_y,
+                        u8::try_from(loaded_count.max(1)).unwrap_or(u8::MAX),
+                    )?;
                     break (
                         lb_pair,
                         bitmap_ext_key,
