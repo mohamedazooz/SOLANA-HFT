@@ -227,7 +227,11 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &bootstrap, direction)?;
             keys.extend(found.required);
-            keys.extend(found.optional);
+        // Optional dependencies are not required snapshot entries. The shared
+        // snapshot may legitimately omit an absent bitmap extension, unused
+        // TickArrays, or optional support accounts. They remain available in
+        // the view when present; a quote still fails closed if it actually
+        // needs an omitted account.
         }
         keys.sort();
         keys.dedup();
@@ -236,7 +240,11 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &first, direction)?;
             keys.extend(found.required);
-            keys.extend(found.optional);
+        // Optional dependencies are not required snapshot entries. The shared
+        // snapshot may legitimately omit an absent bitmap extension, unused
+        // TickArrays, or optional support accounts. They remain available in
+        // the view when present; a quote still fails closed if it actually
+        // needs an omitted account.
         }
         keys.push(CLOCK_SYSVAR_ID);
         keys.sort();
