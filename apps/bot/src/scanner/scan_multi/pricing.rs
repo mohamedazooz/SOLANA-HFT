@@ -192,14 +192,14 @@ fn resolve_jito_tip_policy(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn external_costs(
-    rpc_urls: &[String],
+    _rpc_urls: &[String],
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     view: &SnapshotView,
     loop_def: &ArbLoop,
     mid_mint: Pubkey,
     wsol_reserve: Option<Pubkey>,
-    writable_pool_accounts: &[Pubkey],
+    _writable_pool_accounts: &[Pubkey],
 ) -> Result<ExternalCostQuote, Box<dyn Error>> {
     let (base_fee_lamports, base_fee_configured) = configured_lamports(
         "SCAN_BASE_FEE_LAMPORTS",
