@@ -13,7 +13,9 @@ static SNAPSHOT_PROVIDER_LATENCY: std::sync::OnceLock<SnapshotProviderLatencyCac
 
 fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
     let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
-    let entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut providers = urls.iter().enumerate().collect::<Vec<_>>();
     // Stable ordering preserves configured priority for providers not measured yet.
     providers.sort_by_key(|(_, url)| {
@@ -27,7 +29,9 @@ fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
 
 fn record_snapshot_provider_latency(url: &str, elapsed: Duration, success: bool) {
     let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
-    let mut entries = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sample = if success {
         elapsed.as_nanos()
     } else {
@@ -106,6 +110,47 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
             batch
         })
         .collect()
+}
+
+/// Prefer a confirmed live AccountStore bundle; use HTTP only for bootstrap,
+/// missing dependencies or recovery. RPC snapshots are cached for subsequent
+/// WS-driven quotes, but never overwrite a state already ahead of the RPC head.
+pub(super) fn live_or_rpc_snapshot_view(
+    urls: &[String],
+    requested_keys: &[Pubkey],
+    optional_keys: &[Pubkey],
+    store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+) -> Result<SnapshotView, Box<dyn Error>> {
+    {
+        let confirmed = confirmed_ws_keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(view) =
+            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &confirmed)
+        {
+            return Ok(view);
+        }
+    }
+
+    // A live-feed fault is not a reason to quote from an unrelated HTTP
+    // snapshot. Recovery is performed by the scanner control loop using a
+    // complete snapshot and replace_from_snapshot_view; quote workers fail
+    // closed until that recovery succeeds.
+    if store.is_uncertain() {
+        return Err(
+            "live account state is uncertain; RPC recovery is required before quoting".into(),
+        );
+    }
+
+    let view = fetch_snapshot_view(urls, requested_keys)?;
+    store.validate_rpc_snapshot_view(&view)?;
+    store.cache_snapshot_view(&view)?;
+    // The WS head can advance while the RPC batches are in flight. Recheck
+    // after cache application so a racing fork/disconnect or stale response
+    // cannot escape into exact quote evaluation.
+    store.validate_rpc_snapshot_view(&view)?;
+    Ok(view)
 }
 
 pub(super) fn fetch_snapshot_view(
@@ -350,8 +395,8 @@ mod rpc_client_cache_tests {
         super::record_snapshot_provider_latency(&slow, Duration::from_millis(900), true);
         super::record_snapshot_provider_latency(&fast, Duration::from_millis(40), true);
         let unknown = "http://snapshot-unknown.invalid".to_string();
-        let ordered =
-            super::ordered_snapshot_providers(&[slow.clone(), unknown.clone(), fast.clone()]);
+        let urls = [slow.clone(), unknown.clone(), fast.clone()];
+        let ordered = super::ordered_snapshot_providers(&urls);
         assert_eq!(ordered[0].1, &fast);
         assert_eq!(ordered[1].1, &slow);
         assert_eq!(ordered[2].1, &unknown);

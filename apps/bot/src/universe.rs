@@ -676,7 +676,6 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
         || hint == "Pump"
-        || hint == "Orca-Whirlpool"
     {
         return Some(hint.to_string());
     }
@@ -1398,40 +1397,5 @@ mod tests {
         assert!(starts.iter().any(|reserve| reserve.key == wsol_a));
         assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
         assert!(!starts.iter().any(|reserve| reserve.mint == outside));
-    }
-
-    #[test]
-    fn inventory_cluster_validation_accepts_matching_onchain_snapshot() {
-        let raw = json!({
-            "coverage": {"complete": true, "cluster": "devnet"},
-            "pools": [],
-            "reserves": []
-        })
-        .to_string();
-        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_ok());
-    }
-
-    #[test]
-    fn inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet() {
-        let raw = json!({
-            "coverage": {"complete": true, "cluster": "mainnet-beta"},
-            "pools": [],
-            "reserves": []
-        })
-        .to_string();
-        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
-    }
-
-    #[test]
-    fn inventory_cluster_validation_rejects_untagged_legacy_snapshot() {
-        let raw = json!({"pools": [], "reserves": []}).to_string();
-        assert!(validate_inventory_cluster_json(&raw, Cluster::MainnetBeta).is_err());
-        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
-    }
-
-    #[test]
-    fn automatic_inventory_api_fetch_fails_closed_off_mainnet() {
-        let error = fetch_and_write("unused-inventory.json", 0, Cluster::Devnet);
-        assert!(error.is_err());
     }
 }

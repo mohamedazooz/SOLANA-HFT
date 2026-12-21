@@ -82,3 +82,11 @@ the gap analysis.
 RPC, WebSocket quotas, Jito landing, and vendor streaming products are in
 [`../../dysnix/README.md`](../../dysnix/README.md). Those notes do not change DLMM
 math. Production account ingestion stays WebSocket.
+
+## Exact-in execution admission
+
+A DLMM exact-in quote is executable only when the pinned `commons::quote_exact_in`
+result has `amount_left == 0`. A successful Rust `Result` is not itself enough:
+commons can represent a partial fill when supplied bin arrays run out, while
+the on-chain swap rejects `NotConsumingFullAmountIn`. Keep this gate in the
+adapter and in any future quote worker or sizing wrapper.
