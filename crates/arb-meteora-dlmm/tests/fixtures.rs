@@ -247,6 +247,98 @@ fn view_with_replacement(f: &Fixture, replacement: AccountSnapshot) -> SnapshotV
     SnapshotView::new(fixture_clock(), entries)
 }
 
+fn token_2022_mint_bytes_with_default_account_state(account_state: u8) -> Vec<u8> {
+    use spl_token_2022::extension::default_account_state::DefaultAccountState;
+    use spl_token_2022::extension::{
+        BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use spl_token_2022::state::Mint;
+
+    let len =
+        ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::DefaultAccountState])
+            .expect("mint length");
+    let mut data = vec![0u8; len];
+    {
+        let mut state =
+            StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninitialized");
+        state.base.is_initialized = true;
+        state.base.decimals = 6;
+        state.pack_base();
+        state.init_account_type().expect("account type");
+        state
+            .init_extension::<DefaultAccountState>(true)
+            .expect("default account state")
+            .state = account_state;
+    }
+    data
+}
+
+fn token_2022_mint_bytes_with_truncated_default_account_state() -> Vec<u8> {
+    let mut data = classic_mint_bytes(1_000_000_000_000, 6);
+    data.resize(165, 0);
+    data.push(spl_token_2022::extension::AccountType::Mint as u8);
+    let extension_type = spl_token_2022::extension::ExtensionType::DefaultAccountState as u16;
+    data.extend_from_slice(&extension_type.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    data
+}
+
+fn view_with_token_2022_x_mint(f: &Fixture, mint_data: Vec<u8>) -> SnapshotView {
+    let pool_snapshot = f.view.get(&f.pool).expect("pool snapshot");
+    let lb_pair: LbPair = bytemuck::pod_read_unaligned(&pool_snapshot.data[8..]);
+    let mut snapshots = f
+        .view
+        .keys()
+        .map(|key| f.view.get(key).expect("snapshot").clone())
+        .collect::<Vec<_>>();
+    for snapshot in &mut snapshots {
+        if snapshot.pubkey == lb_pair.token_x_mint {
+            snapshot.owner = spl_token_2022::ID;
+            snapshot.data = Arc::from(mint_data.clone());
+        } else if snapshot.pubkey == lb_pair.reserve_x {
+            snapshot.owner = spl_token_2022::ID;
+        }
+    }
+    view_from(snapshots)
+}
+
+#[test]
+fn frozen_default_account_state_mint_is_rejected() {
+    let f = build_fixture(false);
+    let view = view_with_token_2022_x_mint(
+        &f,
+        token_2022_mint_bytes_with_default_account_state(
+            spl_token_2022::state::AccountState::Frozen as u8,
+        ),
+    );
+    let error = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 100_000, SwapForY::X_TO_Y)
+        .expect_err("frozen default token accounts must reject");
+    assert!(
+        error.to_string().to_lowercase().contains("non-initialized"),
+        "{error}"
+    );
+}
+
+#[test]
+fn truncated_default_account_state_extension_is_rejected() {
+    let f = build_fixture(false);
+    let view =
+        view_with_token_2022_x_mint(&f, token_2022_mint_bytes_with_truncated_default_account_state());
+    let error = f
+        .adapter
+        .quote_exact_in(&f.pool, &view, 100_000, SwapForY::X_TO_Y)
+        .expect_err("malformed DefaultAccountState must reject");
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("default_account_state")
+            || message.contains("extension")
+            || message.contains("mint"),
+        "{error}"
+    );
+}
+
 #[test]
 fn bin_array_index_uses_floor_semantics_for_negative_bin_ids() {
     assert_eq!(BinArray::bin_id_to_bin_array_index(-1).unwrap(), -1);
@@ -832,10 +924,35 @@ fn depth_walk_and_quote_cross_bin_array_boundary_downward_into_negative_array() 
     assert_eq!(quote.amount_out, 300);
     assert_eq!(quote.consumed_input, 300);
     assert_eq!(quote.fee, 0);
+    let array_zero = commons::derive_bin_array_pda(f.pool, 0).0;
+    let array_minus_one = commons::derive_bin_array_pda(f.pool, -1).0;
     assert_eq!(
-        quote.traversed_aux_accounts.len(),
-        2,
-        "both arrays traversed"
+        quote.traversed_aux_accounts,
+        vec![array_zero, array_minus_one],
+        "remaining accounts must be the shortest commons prefix that fully consumes input"
+    );
+}
+
+#[test]
+fn quote_rejects_partial_input_consumption_when_bin_arrays_run_out() {
+    // This pool exposes only 100 raw units in the active bin. The request
+    // deliberately exceeds its liquidity and must not become a profitable
+    // quote merely because commons returns Ok(amount_left > 0).
+    let f = custom_fixture(
+        0,
+        &[(0, vec![(0, 0, 100, Q64_64_ONE)])],
+        |_| {},
+        None,
+        None,
+    );
+    let error = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
+        .expect_err("partial DLMM fill must not be accepted as an exact-in quote");
+    let message = error.to_string().to_lowercase();
+    assert!(
+        message.contains("full input") || message.contains("liquidity"),
+        "{error}"
     );
 }
 
