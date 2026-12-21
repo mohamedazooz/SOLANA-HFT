@@ -238,8 +238,8 @@ fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
 
 /// Decode the fee-program account using the published FeeConfig layout:
 /// discriminator, bump, admin, flat fees, dynamic fee tiers, stable tiers,
-/// and exotic flat fees. The current Pump buyExactSolIn/sell instructions
-/// require this account; malformed or missing data always rejects.
+/// and exotic flat fees. The instruction always passes the FeeConfig PDA;
+/// if the account is absent, the documented Global fee-bps fallback applies.
 fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
     if snap.owner != FEE_PROGRAM {
         return Err(ArbError::Decode(DecodeError::Owner {
