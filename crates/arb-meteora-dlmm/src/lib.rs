@@ -796,9 +796,9 @@ impl MeteoraDlmmAdapter {
     }
 
     /// Return the shortest commons bin-array prefix that fully consumes the
-    /// input. A successful Result alone is insufficient: commons deliberately
-    /// returns a partial quote with amount_left > 0 when supplied arrays end
-    /// before the input is consumed, while the on-chain swap rejects that case.
+    /// input. In the pinned dlmm-sdk revision, amount_left is internal to
+    /// quote_exact_in: it returns Ok only after the loop consumes the input,
+    /// and returns Err when no further bin array can be loaded.
     #[allow(clippy::too_many_arguments)]
     fn commons_traversed_bin_arrays(
         pool: &Pubkey,
