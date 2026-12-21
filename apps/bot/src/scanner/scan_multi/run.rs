@@ -2160,11 +2160,51 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        let shard_confirmation = feeds
+            .iter()
+            .zip(feed_shard_sizes.iter())
+            .map(|(feed, shard_size)| {
+                (
+                    feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
+                    *shard_size,
+                )
+            })
+            .collect::<Vec<_>>();
+        let confirmed_keys = confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+        let all_subscriptions_confirmed = confirmed_keys.len() == ws_account_keys.len();
+        *confirmed_ws_keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = confirmed_keys;
         let all_feeds_healthy = ws_feed_set_is_healthy(
             feeds.len(),
             feeds.iter().all(SolanaWebSocketProvider::is_healthy),
-        );
-        if (watch_seconds == 0 || Instant::now() < deadline) && all_feeds_healthy && !feed_healthy {
+        ) && all_subscriptions_confirmed;
+
+        if (watch_seconds == 0 || Instant::now() < deadline)
+            && all_feeds_healthy
+            && (!feed_healthy || account_store.is_uncertain())
+        {
+            match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
+                Ok(recovery_view) => {
+                    if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
+                        account_store.set_live_feed_active(false);
+                        feed_healthy = false;
+                        eprintln!("live AccountStore recovery rejected: {error}");
+                    } else {
+                        account_store.set_live_feed_active(true);
+                        eprintln!(
+                            "live AccountStore recovered from one coherent RPC snapshot: accounts={}, slot={}",
+                            recovery_view.len(),
+                            recovery_view.clock.slot.0
+                        );
+                    }
+                }
+                Err(error) => {
+                    account_store.set_live_feed_active(false);
+                    feed_healthy = false;
+                    eprintln!("live AccountStore recovery snapshot failed: {error}");
+                }
+            }
             let quoteable_route_count = exact_evaluations.len();
             invalidate_route_evaluations(
                 &mut exact_evaluations,
@@ -2187,7 +2227,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ws_coalesced_dirty_marks += coalesced;
             eprintln!("all WebSocket shards recovered; reconciling every tracked route");
         }
-        feed_healthy = all_feeds_healthy;
+        if all_feeds_healthy && !account_store.is_uncertain() {
+            account_store.set_live_feed_active(true);
+        } else {
+            account_store.set_live_feed_active(false);
+        }
+        feed_healthy = all_feeds_healthy && !account_store.is_uncertain();
         if last_health_log.elapsed() >= Duration::from_secs(30) {
             println!(
                 "{}",
