@@ -1057,6 +1057,8 @@ mod tests {
         curve[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
         curve[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
         curve[40..48].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+        let creator = Pubkey::new_unique();
+        curve[49..81].copy_from_slice(creator.as_ref());
         let mut global = vec![0u8; GLOBAL_LEN];
         global[..8].copy_from_slice(&GLOBAL_DISC);
         global[105..113].copy_from_slice(&100u64.to_le_bytes());
