@@ -1930,6 +1930,34 @@ mod tests {
             vec![0u8; 100],
         );
         assert!(a.decode_pool(&short.1).is_err());
+
+        let config = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let canonical = pool_pda(config, mint_0, mint_1);
+        let data = pool_data(
+            config,
+            mint_0,
+            mint_1,
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            get_sqrt_price_at_tick(5).unwrap(),
+            5,
+            1_000_000,
+            bmp1024(&[512]),
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        let wrong_pda = snap(
+            Pubkey::new_from_array([8u8; 32]),
+            crate::CLMM_PROGRAM_ID,
+            data,
+        );
+        let error = a.decode_pool(&wrong_pda.1).unwrap_err().to_string();
+        assert!(error.contains(&canonical.to_string()) || error.contains("PoolState PDA"));
     }
 
     #[test]
