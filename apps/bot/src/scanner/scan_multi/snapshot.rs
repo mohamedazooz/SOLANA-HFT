@@ -118,6 +118,7 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
 pub(super) fn live_or_rpc_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
+    optional_keys: &[Pubkey],
     store: &AccountStore,
     confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<SnapshotView, Box<dyn Error>> {
@@ -125,7 +126,9 @@ pub(super) fn live_or_rpc_snapshot_view(
         let confirmed = confirmed_ws_keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Ok(view) = store.bundle_live(requested_keys, &CLOCK_SYSVAR_ID, &confirmed) {
+        if let Ok(view) =
+            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &confirmed)
+        {
             return Ok(view);
         }
     }
