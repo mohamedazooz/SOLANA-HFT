@@ -73,6 +73,10 @@ impl PumpFunAdapter {
     fn curve_pda(&self, mint: &Pubkey) -> Pubkey {
         Pubkey::find_program_address(&[BONDING_CURVE_SEED, mint.as_ref()], &self.program_id).0
     }
+
+    fn fee_config_pda(&self) -> Pubkey {
+        Pubkey::find_program_address(&[b"fee_config", &FEE_CONFIG_SEED_KEY], &FEE_PROGRAM).0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -467,9 +471,33 @@ impl DexAdapter for PumpFunAdapter {
                 "pump curve {pool}: mint {mint} is not part of the curve"
             )));
         }
+        if *mint == WSOL_MINT {
+            return Ok(MintIdentity {
+                token_program: spl_token_program(),
+                decimals: 9,
+            });
+        }
+        let mint_snapshot = view.require(mint)?;
+        let token_program = mint_snapshot.owner;
+        if token_program != spl_token_program() && token_program != token_2022_program() {
+            return Err(ArbError::Decode(DecodeError::Owner {
+                expected: format!(
+                    "{} or {}",
+                    spl_token_program(),
+                    token_2022_program()
+                ),
+                actual: token_program.to_string(),
+            }));
+        }
+        let decimals = *mint_snapshot.data.get(44).ok_or_else(|| {
+            ArbError::Decode(DecodeError::TooShort {
+                need: 45,
+                got: mint_snapshot.data.len(),
+            })
+        })?;
         Ok(MintIdentity {
-            token_program: spl_token_program(),
-            decimals: if *mint == WSOL_MINT { 9 } else { 6 },
+            token_program,
+            decimals,
         })
     }
 
@@ -485,7 +513,9 @@ impl DexAdapter for PumpFunAdapter {
         }
         Ok(DiscoveredKeys {
             required,
-            optional: vec![],
+            // FeeConfig is optional in the Pump fee program: absent means use
+            // Global's legacy fee bps; present means dynamic market-cap tiers.
+            optional: vec![self.fee_config_pda()],
         })
     }
 
@@ -642,8 +672,7 @@ impl DexAdapter for PumpFunAdapter {
         .0;
         let event_authority =
             Pubkey::find_program_address(&[b"__event_authority"], &self.program_id).0;
-        let fee_config =
-            Pubkey::find_program_address(&[b"fee_config", &FEE_CONFIG_SEED_KEY], &FEE_PROGRAM).0;
+        let fee_config = self.fee_config_pda();
         let (user_token, user_wsol) = if quote.swap_for_y.0 {
             (user_token_in, user_token_out)
         } else {
