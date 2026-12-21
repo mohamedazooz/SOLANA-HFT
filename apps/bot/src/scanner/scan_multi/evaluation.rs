@@ -20,86 +20,6 @@ impl BoundedExactSizingReport {
     }
 }
 
-type RouteDependencyCacheKey = (
-    Pubkey,
-    Pubkey,
-    Option<Pubkey>,
-    Vec<(Pubkey, Pubkey, Pubkey)>,
-);
-
-struct RouteDependencyCacheEntry {
-    keys: Vec<Pubkey>,
-    last_used: Instant,
-}
-
-type RouteDependencyCache =
-    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
-
-static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
-    std::sync::OnceLock::new();
-
-fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
-    (
-        candidate.flash_reserve,
-        candidate.loan_mint,
-        candidate.wsol_reserve,
-        candidate
-            .route_hops
-            .iter()
-            .map(|hop| {
-                (
-                    hop.pool,
-                    hop.direction.input_mint,
-                    hop.direction.output_mint,
-                )
-            })
-            .collect(),
-    )
-}
-
-fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
-    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
-    entry.last_used = Instant::now();
-    Some(entry.keys.clone())
-}
-
-fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
-    const MAX_CACHED_ROUTES: usize = 16_384;
-
-    let mut normalized = keys.to_vec();
-    normalized.sort_unstable();
-    normalized.dedup();
-    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    let key = route_dependency_cache_key(candidate);
-
-    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
-        if let Some(oldest_key) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest_key);
-        }
-    }
-
-    entries.insert(
-        key,
-        RouteDependencyCacheEntry {
-            keys: normalized,
-            last_used: Instant::now(),
-        },
-    );
-}
-
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
     requested
         .iter()
@@ -463,10 +383,6 @@ fn evaluate_candidate_inner(
             );
         }
     }
-    // Store the dependency closure before checking pool drift. If the pool
-    // changed during hydration, the retry can still warm its key set; the retry
-    // always re-fetches fresh account bytes and re-discovers current dependencies.
-    store_route_dependencies(candidate, &final_keys);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
