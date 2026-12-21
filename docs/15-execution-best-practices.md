@@ -20,12 +20,21 @@ readiness. Live submission stays disabled by default.
 
 ## Findings
 
-### 1. Priority fee is per compute unit, not per transaction
+### 1. Priority fee depends on transaction version
 
-The network charges `micro_lamports_per_cu * compute_unit_limit / 1_000_000`
-lamports. `getRecentPrioritizationFees` returns micro-lamports per CU, so a
-client that forwards the returned number as a lamport total under-tips by
-roughly the CU limit (typically 3–4 orders of magnitude).
+On legacy and v0, the network charges
+`micro_lamports_per_cu * compute_unit_limit / 1_000_000` lamports, and
+`ComputeBudgetProgram` instructions set the CU limit and CU price.
+`getRecentPrioritizationFees` still returns micro-lamports per CU.
+
+On Transaction v1 (SIMD-0385, mainnet 2026-09-15 epoch 1035) the priority fee
+is a **total in lamports** in the message config. ComputeBudget instructions
+are no-ops for v1 resource accounting. Unset v1 CU and loaded-accounts limits
+budget **zero**. This repository is v1-only: it converts the sampled
+micro-lamports-per-CU price into that total with
+`ceil(micro_lamports_per_cu * compute_unit_limit / 1_000_000)` and writes the
+total into `TransactionConfig.priorityFee`. Forwarding the RPC sample as a
+lamport total would under-price by roughly the CU limit.
 
 **Status: implemented.** `arb-executor::priority_fee` takes a configurable
 percentile of the account-scoped samples and converts it to a v1 total lamport

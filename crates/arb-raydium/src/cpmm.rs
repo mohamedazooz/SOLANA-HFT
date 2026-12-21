@@ -12,8 +12,8 @@
 //!   pool's accrued protocol+fund+creator fees on that side
 //!   (`PoolState::vault_amount_without_fee`), never the raw balances.
 //! - token-2022 transfer fees: input fee subtracted before the curve, output
-//!   fee subtracted from the delivered amount. `minAmountOut` is lifted from
-//!   the caller's net receipt floor to the gross the program compares.
+//!   fee subtracted from the delivered amount. Pinned `swap_base_input`
+//!   compares `minimum_amount_out` with the net amount the user receives.
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
@@ -25,10 +25,11 @@ use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 use spl_token_2022::state::Mint;
 
+use crate::u256::U256;
 use crate::{
-    decode_mint, read_pubkey, read_u64, require_discriminator, token_account_details, transfer_fee,
-    CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
-    CPMM_SWAP_BASE_INPUT_IX,
+    decode_mint_for_pool, read_pubkey, read_u64, require_discriminator, support_mint_pda,
+    token_account_details, transfer_fee, CLMM_AMM_CONFIG_DISC, CPMM_POOL_DISC, CPMM_POOL_STATE_LEN,
+    CPMM_PROGRAM_ID, CPMM_SWAP_BASE_INPUT_IX,
 };
 
 /// CPMM `PoolState` payload-relative offsets (`repr(C, packed)`, after the
@@ -56,10 +57,10 @@ mod pool_layout {
     pub const CREATOR_FEES_TOKEN_1: usize = 405;
 }
 
-/// CPMM `AmmConfig` byte offsets in the full account data (including the
-/// 8-byte Anchor discriminator). The first three fee rates follow bump,
-/// disable_create_pool, and index; create_pool_fee follows them at byte 36.
-/// The deployed creator_fee_rate is at byte 108.
+/// CPMM `AmmConfig` absolute offsets in the Anchor account data, including
+/// the 8-byte discriminator. The packed/Borsh layout is bump (8), disable flag
+/// (9), index (10..12), then the four u64 fields begin at 12, 20, 28 and 36;
+/// the creator fee rate is at 108. Do not add the discriminator twice.
 mod config_layout {
     pub const TRADE_FEE_RATE: usize = 12;
     pub const PROTOCOL_FEE_RATE: usize = 20;
@@ -160,9 +161,12 @@ pub struct CpmmAmmConfig {
 
 impl CpmmAmmConfig {
     pub fn decode(data: &[u8]) -> ArbResult<Self> {
-        if data.len() < 8 + 116 {
+        let minimum_len = config_layout::CREATOR_FEE_RATE
+            .checked_add(std::mem::size_of::<u64>())
+            .ok_or_else(|| ArbError::Protocol("cpmm: AmmConfig minimum length overflow".into()))?;
+        if data.len() < minimum_len {
             return Err(ArbError::Decode(DecodeError::TooShort {
-                need: 8 + 116,
+                need: minimum_len,
                 got: data.len(),
             }));
         }
@@ -173,20 +177,22 @@ impl CpmmAmmConfig {
             fund_fee_rate: read_u64(data, config_layout::FUND_FEE_RATE)?,
             creator_fee_rate: read_u64(data, config_layout::CREATOR_FEE_RATE)?,
         };
-        let trade_and_creator = u128::from(config.trade_fee_rate)
-            .checked_add(u128::from(config.creator_fee_rate))
-            .ok_or_else(|| ArbError::Protocol("CPMM trade/creator fee rate overflow".into()))?;
-        let protocol_and_fund = u128::from(config.protocol_fee_rate)
-            .checked_add(u128::from(config.fund_fee_rate))
-            .ok_or_else(|| ArbError::Protocol("CPMM protocol/fund fee rate overflow".into()))?;
-        if trade_and_creator >= FEE_DENOM || protocol_and_fund > FEE_DENOM {
+        let protocol_and_fund_rate = config
+            .protocol_fee_rate
+            .checked_add(config.fund_fee_rate)
+            .ok_or_else(|| ArbError::Protocol("cpmm: protocol/fund fee rate overflow".into()))?;
+        let fee_denom = u64::try_from(FEE_DENOM)
+            .map_err(|_| ArbError::Protocol("cpmm: fee denominator exceeds u64".into()))?;
+        if config.trade_fee_rate > fee_denom
+            || protocol_and_fund_rate > fee_denom
+            || config.creator_fee_rate > fee_denom
+        {
             return Err(ArbError::Protocol(format!(
-                "invalid CPMM AmmConfig fee rates: trade={} creator={} protocol={} fund={} denominator={}",
+                "cpmm: invalid AmmConfig fee rates (trade={}, protocol={}, fund={}, creator={}, denominator={fee_denom})",
                 config.trade_fee_rate,
-                config.creator_fee_rate,
                 config.protocol_fee_rate,
                 config.fund_fee_rate,
-                FEE_DENOM
+                config.creator_fee_rate
             )));
         }
         Ok(config)
@@ -302,6 +308,7 @@ pub fn cpmm_swap_base_input(
 #[derive(Debug, Clone)]
 pub struct RaydiumCpmmAdapter {
     program_id: Pubkey,
+    authority: Pubkey,
     max_slot_skew: u64,
     /// Linearization granularity the sizing hint uses for the continuous
     /// curve (there is no discrete bin step on CPMM). Purely advisory.
@@ -316,8 +323,10 @@ impl RaydiumCpmmAdapter {
         Pubkey::from_str_const("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
 
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> ArbResult<Self> {
+        let (authority, _bump) = Pubkey::find_program_address(&[AUTH_SEED], &program_id);
         Ok(Self {
             program_id,
+            authority,
             max_slot_skew,
             depth_step_bps: 25,
         })
@@ -371,7 +380,7 @@ impl RaydiumCpmmAdapter {
         expected_owner: &Pubkey,
         view: &'a SnapshotView,
     ) -> ArbResult<(&'a [u8], Mint)> {
-        decode_mint(view.require(mint)?, expected_owner)
+        decode_mint_for_pool(view.require(mint)?, expected_owner, &self.program_id, view)
     }
 
     /// `PoolState::vault_amount_without_fee`: the curve operates on vault
@@ -574,20 +583,6 @@ struct QuoteState<'a> {
     zero_for_one: bool,
 }
 
-fn cpmm_execution_metrics(
-    amount_in: u64,
-    amount_out: u64,
-    reserve_in: u128,
-    reserve_out: u128,
-) -> (Option<u128>, Option<u128>, Option<i32>) {
-    let execution = arb_math::execution_price_x64(amount_out, amount_in);
-    let spot = arb_math::price_x64_from_ratio(reserve_out, reserve_in);
-    let impact = execution
-        .zip(spot)
-        .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
-    (execution, spot, impact)
-}
-
 impl DexAdapter for RaydiumCpmmAdapter {
     fn analytic_curve_profile_rejection_reason(
         &self,
@@ -650,27 +645,23 @@ impl DexAdapter for RaydiumCpmmAdapter {
         swap_for_y: SwapForY,
     ) -> Option<AnalyticCurveProfile> {
         let quote = self.load_quote_state(pool, view, swap_for_y).ok()?;
-        let input_transfer_fee = transfer_fee(
-            if quote.zero_for_one {
-                quote.token_0_mint_bytes
-            } else {
-                quote.token_1_mint_bytes
-            },
-            view.clock.epoch,
-            u64::MAX,
-        )
-        .ok()?;
-        let output_transfer_fee = transfer_fee(
-            if quote.zero_for_one {
-                quote.token_1_mint_bytes
-            } else {
-                quote.token_0_mint_bytes
-            },
-            view.clock.epoch,
-            u64::MAX,
-        )
-        .ok()?;
-        if input_transfer_fee != 0 || output_transfer_fee != 0 {
+        let input_bytes = if quote.zero_for_one {
+            quote.token_0_mint_bytes
+        } else {
+            quote.token_1_mint_bytes
+        };
+        let output_bytes = if quote.zero_for_one {
+            quote.token_1_mint_bytes
+        } else {
+            quote.token_0_mint_bytes
+        };
+        if crate::transfer_fee_schedule(input_bytes, view.clock.epoch)
+            .ok()?
+            .is_some_and(|(_, bps, max_fee)| bps > 0 && max_fee > 0)
+            || crate::transfer_fee_schedule(output_bytes, view.clock.epoch)
+                .ok()?
+                .is_some_and(|(_, bps, max_fee)| bps > 0 && max_fee > 0)
+        {
             return None;
         }
 
@@ -787,10 +778,14 @@ impl DexAdapter for RaydiumCpmmAdapter {
             state.token_1_vault,
             state.observation_key,
         ];
-        Ok(DiscoveredKeys {
-            required,
-            optional: vec![],
-        })
+        let mut optional = Vec::new();
+        if state.token_0_program == spl_token_2022::ID {
+            optional.push(support_mint_pda(&self.program_id, &state.token_0_mint));
+        }
+        if state.token_1_program == spl_token_2022::ID {
+            optional.push(support_mint_pda(&self.program_id, &state.token_1_mint));
+        }
+        Ok(DiscoveredKeys { required, optional })
     }
 
     fn quote_exact_in(
@@ -853,15 +848,24 @@ impl DexAdapter for RaydiumCpmmAdapter {
 
         let gross_out = u64::try_from(result.output_amount)
             .map_err(|_| AdapterRejection::PoolState("output overflows u64".into()))?;
+        if gross_out == 0 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: swap rounds to zero output"
+            ))
+            .into());
+        }
 
         // Output-side transfer fee: the swapper receives the net amount.
         let out_transfer_fee = transfer_fee(out_mint_bytes, epoch, gross_out)?;
         let amount_out = gross_out.checked_sub(out_transfer_fee).ok_or_else(|| {
             ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
         })?;
-
-        let (execution_price_x64, spot_price_x64, price_impact_bps) =
-            cpmm_execution_metrics(amount_in, amount_out, loaded.in_net, loaded.out_net);
+        if amount_out == 0 {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: output transfer fee consumes the entire output"
+            ))
+            .into());
+        }
 
         let state = &loaded.state;
         let (input_mint, output_mint) = if loaded.zero_for_one {
@@ -908,9 +912,13 @@ impl DexAdapter for RaydiumCpmmAdapter {
             creator_fee_on_output: !is_creator_fee_on_input,
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
-            execution_price_x64,
-            spot_price_x64,
-            price_impact_bps,
+            execution_price_x64: cpmm_execution_price_x64(amount_in, amount_out),
+            price_impact_bps: cpmm_price_impact_bps(
+                loaded.in_net,
+                loaded.out_net,
+                result.new_input_vault,
+                result.new_output_vault,
+            ),
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
@@ -959,6 +967,19 @@ impl DexAdapter for RaydiumCpmmAdapter {
             first_step_depth,
             step_bps: self.depth_step_bps,
         })
+    }
+
+    /// Constant product has no interior liquidity breakpoint. The reserve
+    /// scale in `PoolDepth::absorbable_input` is not a loan cap.
+    fn swap_boundary_capacities(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        0
     }
 
     fn build_swap_instruction(
@@ -1018,11 +1039,9 @@ impl DexAdapter for RaydiumCpmmAdapter {
                 )
             };
 
-        let (authority, _bump) = Pubkey::find_program_address(&[AUTH_SEED], &self.program_id);
-
         let accounts = vec![
             AccountMeta::new_readonly(*user, true),
-            AccountMeta::new_readonly(authority, false),
+            AccountMeta::new_readonly(self.authority, false),
             AccountMeta::new_readonly(state.amm_config, false),
             AccountMeta::new(*pool, false),
             AccountMeta::new(*user_token_in, false),
@@ -1056,6 +1075,45 @@ fn mul_floor(a: u128, b: u128, d: u128) -> Option<u128> {
     a.checked_mul(b)?.checked_div(d)
 }
 
+/// Net output per gross input, Q64.64. `None` when either side is zero.
+fn cpmm_execution_price_x64(amount_in: u64, amount_out: u64) -> Option<u128> {
+    if amount_in == 0 || amount_out == 0 {
+        return None;
+    }
+    let shifted = U256::from_u128(u128::from(amount_out)).checked_shl(64)?;
+    let price = shifted.checked_div(U256::from_u128(u128::from(amount_in)))?;
+    if price.hi != 0 {
+        return None;
+    }
+    Some(price.lo)
+}
+
+/// Absolute spot-price move in basis points, rounded half-up.
+/// Spot is the fee-excluded vault ratio `out / in` before and after the swap.
+fn cpmm_price_impact_bps(in_net: u128, out_net: u128, new_in: u128, new_out: u128) -> Option<i32> {
+    if in_net == 0 || out_net == 0 || new_in == 0 || new_out == 0 {
+        return None;
+    }
+    let before = U256::from_u128(out_net).checked_mul_u128(new_in)?;
+    let after = U256::from_u128(new_out).checked_mul_u128(in_net)?;
+    let (diff, denom) = if after >= before {
+        (after.checked_sub(before)?, before)
+    } else {
+        (before.checked_sub(after)?, before)
+    };
+    if denom.is_zero() {
+        return None;
+    }
+    let scaled = diff.checked_mul_u64(10_000)?;
+    let half = denom.checked_div(U256::from_u128(2))?;
+    let rounded = scaled.checked_add(half)?;
+    let bps = rounded.checked_div(denom)?;
+    if bps.hi != 0 {
+        return None;
+    }
+    i32::try_from(bps.lo).ok()
+}
+
 /// Exact integer square root (Newton), floor of the true root.
 pub(crate) fn isqrt_u128(n: u128) -> Option<u128> {
     if n == 0 {
@@ -1077,55 +1135,204 @@ pub(crate) fn isqrt_u128(n: u128) -> Option<u128> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn amm_config_decoder_uses_full_account_offsets_not_payload_relative_offsets() {
-        let mut data = vec![0u8; 236];
-        data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+    fn snap(pubkey: Pubkey, owner: Pubkey, data: Vec<u8>) -> (Pubkey, arb_types::AccountSnapshot) {
+        (
+            pubkey,
+            arb_types::AccountSnapshot {
+                pubkey,
+                owner,
+                data: std::sync::Arc::from(data.into_boxed_slice()),
+                slot: arb_types::Slot(7),
+                write_version: arb_types::WriteVersion(1),
+                provider: arb_types::ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(0),
+            },
+        )
+    }
 
-        // Anchor account layout: discriminator (8), bump (1), disable flag (1),
-        // index (2), then trade/protocol/fund rates. create_pool_fee starts at 36.
-        data[12..20].copy_from_slice(&10_000u64.to_le_bytes());
-        data[20..28].copy_from_slice(&500_000u64.to_le_bytes());
-        data[28..36].copy_from_slice(&100_000u64.to_le_bytes());
+    fn spl_mint_data(decimals: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[44] = decimals;
+        data[45] = 1;
+        data
+    }
+
+    fn token_account_data(mint: Pubkey, authority: Pubkey, amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(authority.as_ref());
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data[108] = 1;
+        data
+    }
+
+    fn cpmm_fixture() -> (RaydiumCpmmAdapter, Pubkey, SnapshotView) {
+        let adapter = RaydiumCpmmAdapter::mainnet(0).expect("adapter");
+        let pool = Pubkey::new_unique();
+        let config = Pubkey::new_unique();
+        let mint_0 = Pubkey::new_unique();
+        let mint_1 = Pubkey::new_unique();
+        let vault_0 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), mint_0.as_ref()],
+            &adapter.program_id,
+        )
+        .0;
+        let vault_1 = Pubkey::find_program_address(
+            &[POOL_VAULT_SEED, pool.as_ref(), mint_1.as_ref()],
+            &adapter.program_id,
+        )
+        .0;
+        let observation =
+            Pubkey::find_program_address(&[OBSERVATION_SEED, pool.as_ref()], &adapter.program_id).0;
+        let (_authority, auth_bump) =
+            Pubkey::find_program_address(&[AUTH_SEED], &adapter.program_id);
+
+        let mut pool_data = vec![0u8; CPMM_POOL_STATE_LEN];
+        pool_data[..8].copy_from_slice(&CPMM_POOL_DISC);
+        pool_data[pool_layout::AMM_CONFIG..pool_layout::AMM_CONFIG + 32]
+            .copy_from_slice(config.as_ref());
+        pool_data[pool_layout::TOKEN_0_VAULT..pool_layout::TOKEN_0_VAULT + 32]
+            .copy_from_slice(vault_0.as_ref());
+        pool_data[pool_layout::TOKEN_1_VAULT..pool_layout::TOKEN_1_VAULT + 32]
+            .copy_from_slice(vault_1.as_ref());
+        pool_data[pool_layout::TOKEN_0_MINT..pool_layout::TOKEN_0_MINT + 32]
+            .copy_from_slice(mint_0.as_ref());
+        pool_data[pool_layout::TOKEN_1_MINT..pool_layout::TOKEN_1_MINT + 32]
+            .copy_from_slice(mint_1.as_ref());
+        pool_data[pool_layout::TOKEN_0_PROGRAM..pool_layout::TOKEN_0_PROGRAM + 32]
+            .copy_from_slice(spl_token::ID.as_ref());
+        pool_data[pool_layout::TOKEN_1_PROGRAM..pool_layout::TOKEN_1_PROGRAM + 32]
+            .copy_from_slice(spl_token::ID.as_ref());
+        pool_data[pool_layout::OBSERVATION_KEY..pool_layout::OBSERVATION_KEY + 32]
+            .copy_from_slice(observation.as_ref());
+        pool_data[pool_layout::AUTH_BUMP] = auth_bump;
+        pool_data[pool_layout::OPEN_TIME..pool_layout::OPEN_TIME + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+
+        let mut config_data = vec![0u8; 8 + 116];
+        config_data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+        config_data[config_layout::TRADE_FEE_RATE..config_layout::TRADE_FEE_RATE + 8]
+            .copy_from_slice(&2_500u64.to_le_bytes());
+        config_data[config_layout::PROTOCOL_FEE_RATE..config_layout::PROTOCOL_FEE_RATE + 8]
+            .copy_from_slice(&120_000u64.to_le_bytes());
+        config_data[config_layout::FUND_FEE_RATE..config_layout::FUND_FEE_RATE + 8]
+            .copy_from_slice(&40_000u64.to_le_bytes());
+
+        let entries = vec![
+            snap(pool, adapter.program_id, pool_data),
+            snap(config, adapter.program_id, config_data),
+            snap(mint_0, spl_token::ID, spl_mint_data(9)),
+            snap(mint_1, spl_token::ID, spl_mint_data(6)),
+            snap(
+                vault_0,
+                spl_token::ID,
+                token_account_data(mint_0, adapter.authority, 1_000_000_000),
+            ),
+            snap(
+                vault_1,
+                spl_token::ID,
+                token_account_data(mint_1, adapter.authority, 2_000_000_000),
+            ),
+            snap(observation, adapter.program_id, vec![0u8; 64]),
+        ];
+        let view = SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(7),
+                epoch: 0,
+                unix_timestamp: 1_700_000_000,
+            },
+            entries.into_iter().collect(),
+        );
+        (adapter, pool, view)
+    }
+
+    #[test]
+    fn cpmm_quote_fills_impact_and_builds_net_min_out_instruction() {
+        let (adapter, pool, view) = cpmm_fixture();
+        let quote = adapter
+            .quote_exact_in(&pool, &view, 10_000_000, SwapForY(true))
+            .expect("cpmm quote");
+        assert!(quote.amount_out > 0);
+        assert!(quote.price_impact_bps.is_some());
+        assert!(quote.execution_price_x64.is_some());
+        assert!(quote.price_impact_bps.expect("impact") >= 0);
+
+        let user = Pubkey::new_unique();
+        let user_in = Pubkey::new_unique();
+        let user_out = Pubkey::new_unique();
+        let ix = adapter
+            .build_swap_instruction(
+                &pool,
+                &view,
+                &quote,
+                quote.amount_out,
+                &user,
+                &user_in,
+                &user_out,
+            )
+            .expect("swap instruction");
+        assert_eq!(ix.accounts.len(), 13);
+        assert_eq!(&ix.data[..8], &CPMM_SWAP_BASE_INPUT_IX);
+        assert_eq!(&ix.data[8..16], &10_000_000u64.to_le_bytes());
+        assert_eq!(&ix.data[16..24], &quote.amount_out.to_le_bytes());
+    }
+
+    #[test]
+    fn cpmm_reports_no_interior_breakpoints() {
+        let adapter = RaydiumCpmmAdapter::mainnet(0).expect("adapter");
+        let view = SnapshotView::new(
+            arb_types::ClockContext {
+                slot: arb_types::Slot(1),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            std::collections::HashMap::new(),
+        );
+        let mut capacities = [9u128; 4];
+        let count = adapter.swap_boundary_capacities(
+            &Pubkey::new_unique(),
+            &view,
+            SwapForY::X_TO_Y,
+            &mut capacities,
+        );
+        assert_eq!(count, 0);
+        assert_eq!(capacities, [0; 4]);
+    }
+
+    #[test]
+    fn amm_config_decoder_checks_anchor_discriminator() {
+        let mut data = vec![0u8; 8 + 116];
+        data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
+        data[config_layout::TRADE_FEE_RATE..config_layout::TRADE_FEE_RATE + 8]
+            .copy_from_slice(&10_000u64.to_le_bytes());
+        data[config_layout::PROTOCOL_FEE_RATE..config_layout::PROTOCOL_FEE_RATE + 8]
+            .copy_from_slice(&500_000u64.to_le_bytes());
+        data[config_layout::FUND_FEE_RATE..config_layout::FUND_FEE_RATE + 8]
+            .copy_from_slice(&100_000u64.to_le_bytes());
+        // This field is create_pool_fee, not fund_fee_rate. Keeping a large
+        // sentinel here catches the historical +8-byte decoder regression.
         data[36..44].copy_from_slice(&150_000_000u64.to_le_bytes());
-        data[108..116].copy_from_slice(&2_500u64.to_le_bytes());
+        data[config_layout::CREATOR_FEE_RATE..config_layout::CREATOR_FEE_RATE + 8]
+            .copy_from_slice(&2_500u64.to_le_bytes());
 
         let decoded = CpmmAmmConfig::decode(&data).expect("valid AmmConfig");
         assert_eq!(decoded.trade_fee_rate, 10_000);
         assert_eq!(decoded.protocol_fee_rate, 500_000);
         assert_eq!(decoded.fund_fee_rate, 100_000);
         assert_eq!(decoded.creator_fee_rate, 2_500);
+
+        let mut invalid_rates = data.clone();
+        invalid_rates[config_layout::PROTOCOL_FEE_RATE..config_layout::PROTOCOL_FEE_RATE + 8]
+            .copy_from_slice(&900_000u64.to_le_bytes());
+        invalid_rates[config_layout::FUND_FEE_RATE..config_layout::FUND_FEE_RATE + 8]
+            .copy_from_slice(&200_000u64.to_le_bytes());
         assert!(
-            decoded.protocol_fee_rate + decoded.fund_fee_rate <= 1_000_000,
-            "protocol/fund fee shares must be fractions of trade_fee, not create_pool_fee"
+            CpmmAmmConfig::decode(&invalid_rates).is_err(),
+            "protocol + fund rate above the fee denominator must fail closed"
         );
 
         data[0] ^= 0xff;
         assert!(CpmmAmmConfig::decode(&data).is_err());
-    }
-
-    #[test]
-    fn amm_config_decoder_rejects_fee_splits_above_program_limits() {
-        let mut data = vec![0u8; 236];
-        data[..8].copy_from_slice(&CLMM_AMM_CONFIG_DISC);
-        data[12..20].copy_from_slice(&10_000u64.to_le_bytes());
-        data[20..28].copy_from_slice(&600_000u64.to_le_bytes());
-        data[28..36].copy_from_slice(&500_000u64.to_le_bytes());
-        data[36..44].copy_from_slice(&150_000_000u64.to_le_bytes());
-        data[108..116].copy_from_slice(&2_500u64.to_le_bytes());
-
-        let error = CpmmAmmConfig::decode(&data).expect_err("invalid protocol/fund split");
-        assert!(error
-            .to_string()
-            .contains("invalid CPMM AmmConfig fee rates"));
-
-        data[20..28].copy_from_slice(&120_000u64.to_le_bytes());
-        data[28..36].copy_from_slice(&150_000u64.to_le_bytes());
-        data[12..20].copy_from_slice(&999_000u64.to_le_bytes());
-        let error = CpmmAmmConfig::decode(&data).expect_err("invalid trade/creator sum");
-        assert!(error
-            .to_string()
-            .contains("invalid CPMM AmmConfig fee rates"));
     }
 
     #[test]
@@ -1266,19 +1473,27 @@ mod tests {
         assert_eq!(isqrt_u128(16), Some(4));
         assert_eq!(isqrt_u128(u128::MAX), Some(isqrt_u128(u128::MAX).unwrap()));
     }
-}
-
-#[cfg(test)]
-mod price_impact_tests {
-    use super::cpmm_execution_metrics;
-
-    const Q64: u128 = 1u128 << 64;
 
     #[test]
-    fn cpmm_execution_price_is_compared_with_net_reserve_spot() {
-        let (execution, spot, impact) = cpmm_execution_metrics(10, 9, 100, 100);
-        assert_eq!(execution, Some(9 * Q64 / 10));
-        assert_eq!(spot, Some(Q64));
-        assert_eq!(impact, Some(1_000));
+    fn cpmm_price_impact_is_zero_when_spot_is_unchanged() {
+        assert_eq!(
+            cpmm_price_impact_bps(1_000_000, 2_000_000, 1_000_000, 2_000_000),
+            Some(0)
+        );
+        assert_eq!(cpmm_price_impact_bps(0, 1, 1, 1), None);
+    }
+
+    #[test]
+    fn cpmm_price_impact_matches_constant_product_move() {
+        // Buy with 100_000 into 1_000_000 / 2_000_000 after a 0 fee curve:
+        // new_in = 1_100_000, out = 100_000 * 2_000_000 / 1_100_000 = 181_818
+        // new_out = 2_000_000 - 181_818 = 1_818_182
+        // spot before = 2, after = 1_818_182 / 1_100_000
+        let impact =
+            cpmm_price_impact_bps(1_000_000, 2_000_000, 1_100_000, 1_818_182).expect("impact");
+        assert!(impact > 0);
+        assert!(impact < 2_000);
+        assert!(cpmm_execution_price_x64(100_000, 181_818).is_some());
+        assert_eq!(cpmm_execution_price_x64(0, 1), None);
     }
 }

@@ -425,8 +425,12 @@ pub(super) fn external_costs(
     } else if let Some(wsol_reserve) = wsol_reserve {
         match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
             Ok(ratio) => (Some(ratio), "kamino-reserve"),
-            Err(_) if mid_mint == WSOL_MINT => {
-                if let Some(ratio) = infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+            Err(_) => {
+                if let Some(ratio) =
+                    infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT).or_else(|| {
+                        quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts)
+                    })
+                {
                     valuation_fallback_reason =
                         Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
                     (Some(ratio), "route-wsol-bridge-fallback")
@@ -437,10 +441,11 @@ pub(super) fn external_costs(
                     ).into());
                 }
             }
-            Err(error) => return Err(error),
         }
-    } else if mid_mint == WSOL_MINT {
-        match infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+    } else if mid_mint == WSOL_MINT || loop_def.loan_mint != WSOL_MINT {
+        match infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT)
+            .or_else(|| quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts))
+        {
             Some(ratio) => (Some(ratio), "route-wsol-bridge"),
             None => (None, "route-wsol-bridge-unavailable"),
         }
@@ -607,6 +612,54 @@ fn infer_non_wsol_ratio(
         rate_b
     };
     reduce_fraction(conservative.0, conservative.1)
+}
+
+/// Conservative loan-mint raw units per lamport from an exact WSOL quote on
+/// whichever route pool actually trades the loan mint against WSOL.
+fn quote_wsol_bridge_ratio(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loop_def: &ArbLoop,
+    route_pools: &[Pubkey],
+) -> Option<(u64, u64)> {
+    const PROBE_LAMPORTS: u64 = 1_000_000_000;
+    let mut pools = Vec::with_capacity(route_pools.len().saturating_add(2));
+    pools.extend(route_pools.iter().copied());
+    pools.push(loop_def.pool_a);
+    pools.push(loop_def.pool_b);
+    pools.sort_unstable();
+    pools.dedup();
+    for pool in pools {
+        let Ok(pair) = dex.pool_mints(&pool, view) else {
+            continue;
+        };
+        if pair.other(&WSOL_MINT) != Some(loop_def.loan_mint) {
+            continue;
+        }
+        if let Ok(direction) = swap_for_input(pair, WSOL_MINT) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    return reduce_fraction(
+                        u128::from(quote.amount_out),
+                        u128::from(PROBE_LAMPORTS),
+                    );
+                }
+            }
+        }
+        // The probe snapshot is discovered in the loan-input direction, so the
+        // reverse WSOL quote can miss tick arrays. Invert a loan->WSOL quote.
+        let Ok(direction) = swap_for_input(pair, loop_def.loan_mint) else {
+            continue;
+        };
+        let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) else {
+            continue;
+        };
+        if quote.amount_out == 0 {
+            continue;
+        }
+        return reduce_fraction(u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out));
+    }
+    None
 }
 
 pub(super) fn configured_lamports(name: &str, default: u64) -> Result<(u64, bool), Box<dyn Error>> {

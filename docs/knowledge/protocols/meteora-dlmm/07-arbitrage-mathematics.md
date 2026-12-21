@@ -86,7 +86,8 @@ the cost is actually zero, not when the quote failed.
 
 ## Sizing
 
-`A* = argmax net_X(A)` over a bounded candidate set.
+`A* = argmax net_X(A)` over a bounded candidate set that covers the full
+caller loan domain.
 
 DLMM net profit is not a smooth unimodal function:
 
@@ -99,9 +100,13 @@ DLMM net profit is not a smooth unimodal function:
 
 The adapter's depth boundaries (`bin_rate_and_input`, `lib.rs` lines 846-868)
 are fee-excluded ceilings of input that can be absorbed at the bin price.
-They are candidates for search. The admission quote is still `quote_exact_in`.
-A boundary that ignores the variable fee can sit slightly past the true
-break-even. The exact quote is the check.
+They are candidates for search, together with both integer neighbors and
+interior interval samples at 1/4, 1/2, and 3/4 of each liquidity interval.
+They are not a search ceiling. Depth utilization may shrink a reported depth
+hint, but sizes above that hint are still quoted when they sit inside the
+caller bounds. The admission quote is still `quote_exact_in`. A boundary that
+ignores the variable fee can sit slightly past the true break-even. The exact
+quote is the check. A non-positive scored net is diagnostic only.
 
 A two-hop route whose first profile is a linear bin ladder and whose second
 profile is a hyperbolic tick ladder may skip the `BigRational` composition.

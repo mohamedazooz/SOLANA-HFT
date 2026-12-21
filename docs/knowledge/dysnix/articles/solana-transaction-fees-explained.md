@@ -30,6 +30,6 @@ Beam, $0 SaaS, dedicated from $2,200/month, and TxStream “~95%, +791 µs” on
 
 ## Mapping onto SOLANA-HFT
 
-The priority-fee formula is the one [RECOMMENDATIONS_FOR_SOLANA_HFT.md](../RECOMMENDATIONS_FOR_SOLANA_HFT.md) already marks as matching the design notes. Keep computing it. Do not add a 10% margin constant or a percentile table from this article.
+The article formula `ceil(compute_unit_price × compute_unit_limit / 1_000_000)` is the legacy/v0 per-CU charge and the conversion this repo still uses to turn `getRecentPrioritizationFees` samples into a number. On Transaction v1 the charged priority fee is a **total in lamports** in the message config; ComputeBudget instructions are no-ops for v1 resource accounting. `arb-executor::priority_fee` converts the sampled micro-lamports-per-CU price into that v1 total. Keep computing it. Do not add a 10% margin constant or a percentile table from this article.
 
 Jito for the atomic two-leg route stays **approved** as the existing dispatcher. Helius and QuickNode fee APIs stay **rejected** as new dependencies.

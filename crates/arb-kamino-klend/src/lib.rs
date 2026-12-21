@@ -4,10 +4,14 @@
 //! - Fee math replicates the on-chain `ReserveFees::calculate_fees` for the
 //!   exact path this adapter exercises (exclusive calculation, no referrer),
 //!   using the official `klend-interface` `Fraction` (U68F60) — bit-identical
-//!   to the program's own arithmetic.
+//!   to the program's own arithmetic. The live rate is reserve
+//!   `flash_loan_fee_sf` (`flashLoanFeeSf`). 0.001% is a market example, not a
+//!   global constant. An optional local floor may raise the modelled rate.
 //! - Reserves with `flash_loan_fee_sf == u64::MAX` (flash loans disabled),
 //!   emergency mode, non-active status, or insufficient available liquidity
 //!   are rejected explicitly — never silently assumed tradable.
+//! - Flash borrow and repay are top-level instructions. CPI is forbidden.
+//!   Captured `flash_ixs.rs` checks those constraints and does not compute the fee.
 //! - The adapter is pure: only [`SnapshotView`] inputs, no RPC.
 //! - Instruction building is guarded by quote-time provenance digests.
 
@@ -30,10 +34,6 @@ use spl_token_2022::extension::{
 use spl_token_2022::state::{Account as TokenAccountState, Mint};
 
 /// u64::MAX flash-loan fee marks the reserve as flash-loan disabled on chain.
-/// Conservative mainnet modeling floor: 0.001% in U68F60 (2^60 = 1).
-/// The reserve's on-chain fee remains authoritative when it is higher.
-pub const DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
-
 const FLASH_LOAN_DISABLED_SENTINEL: u64 = u64::MAX;
 
 /// Kamino kLend reserve status: 0 = Active.
@@ -97,11 +97,7 @@ impl KaminoKlendAdapter {
 
     /// Mainnet adapter.
     pub fn mainnet(max_slot_skew: u64) -> Self {
-        Self {
-            program_id: KLEND_PROGRAM_ID,
-            max_slot_skew,
-            minimum_flash_loan_fee_sf: DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF,
-        }
+        Self::new(KLEND_PROGRAM_ID, max_slot_skew)
     }
 
     /// Devnet adapter. KLend deploys at the same program address on devnet.
@@ -1382,20 +1378,5 @@ mod ratio_tests {
         assert!(
             KaminoKlendAdapter::validate_liquidity_mint_extensions(&initialized_default).is_ok()
         );
-    }
-}
-
-#[cfg(test)]
-mod mainnet_fee_floor_tests {
-    use super::{KaminoKlendAdapter, DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF};
-
-    #[test]
-    fn mainnet_constructor_defaults_to_conservative_0_001_percent_fee_floor() {
-        let adapter = KaminoKlendAdapter::mainnet(0);
-        assert_eq!(
-            adapter.minimum_flash_loan_fee_sf(),
-            DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF
-        );
-        assert_eq!(DEFAULT_MINIMUM_FLASH_LOAN_FEE_SF, 11_529_215_046_069);
     }
 }

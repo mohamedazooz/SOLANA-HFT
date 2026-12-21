@@ -7,6 +7,8 @@ use arb_types::{AccountSnapshot, ClockContext, ProviderId, Slot, UnixTimestampNs
 use solana_pubkey::Pubkey;
 use tracing::warn;
 
+pub mod capabilities;
+pub mod quota;
 pub mod rpc_transport;
 pub use rpc_transport::{PooledRpcTransport, RpcTransportPolicy};
 
@@ -98,7 +100,7 @@ impl ProviderRegistry {
     }
 
     fn mark_failure(&mut self, idx: usize, err: &ArbError) {
-        let rate_limited = rpc_transport::is_rate_limit_error(err);
+        let rate_limited = err.is_rate_limited();
         let state = &mut self.health[idx];
         state.consecutive_failures += 1;
         if rate_limited || state.consecutive_failures >= self.max_failures_before_cooldown {

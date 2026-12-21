@@ -165,6 +165,18 @@ pub struct U256 {
     pub lo: u128,
 }
 
+impl PartialOrd for U256 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for U256 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hi.cmp(&other.hi).then_with(|| self.lo.cmp(&other.lo))
+    }
+}
+
 impl U256 {
     pub const fn is_zero(&self) -> bool {
         self.hi == 0 && self.lo == 0
@@ -178,6 +190,25 @@ impl U256 {
             .checked_add(other.hi)?
             .checked_add(u128::from(carry))?;
         Some(U256 { hi, lo })
+    }
+
+    /// Checked 256-bit subtraction; None when `other > self`.
+    pub fn checked_sub(self, other: U256) -> Option<U256> {
+        let (lo, borrow) = self.lo.overflowing_sub(other.lo);
+        let hi = self
+            .hi
+            .checked_sub(other.hi)?
+            .checked_sub(u128::from(borrow))?;
+        Some(U256 { hi, lo })
+    }
+
+    /// Narrow to `u128` when the high limb is zero.
+    pub const fn try_to_u128(self) -> Option<u128> {
+        if self.hi == 0 {
+            Some(self.lo)
+        } else {
+            None
+        }
     }
 }
 
@@ -273,64 +304,6 @@ pub fn ratio_floor_u64(n: u64, num: u64, den: u64) -> MathResult<u64> {
 /// rounded down. `price_num/price_den` is the conservative (worst-case) price.
 pub fn convert_conservative(value: u64, price_num: u64, price_den: u64) -> MathResult<u64> {
     ratio_floor_u64(value, price_num, price_den)
-}
-
-/// Convert an exact raw-unit output/input ratio into Q64.64.
-pub fn price_x64_from_ratio(numerator: u128, denominator: u128) -> Option<u128> {
-    if denominator == 0 {
-        return None;
-    }
-    mul_div_floor(numerator, 1u128 << 64, denominator).ok()
-}
-
-/// Exact execution price in Q64.64, using the amount actually received by the trader.
-pub fn execution_price_x64(amount_out: u64, amount_in: u64) -> Option<u128> {
-    price_x64_from_ratio(u128::from(amount_out), u128::from(amount_in))
-}
-
-/// Signed deviation of execution price from the pre-trade marginal spot price.
-/// Positive = worse execution for the taker; negative = price improvement.
-pub fn price_impact_bps_from_prices(
-    execution_price_x64: u128,
-    spot_price_x64: u128,
-) -> Option<i32> {
-    if spot_price_x64 == 0 {
-        return None;
-    }
-    let difference = execution_price_x64.abs_diff(spot_price_x64);
-    let magnitude = mul_div_floor(difference, 10_000, spot_price_x64).ok()?;
-    let magnitude = i32::try_from(magnitude).ok()?;
-    Some(if execution_price_x64 <= spot_price_x64 {
-        magnitude
-    } else {
-        magnitude.checked_neg()?
-    })
-}
-
-#[cfg(test)]
-mod price_impact_fixed_point_tests {
-    use super::{execution_price_x64, price_impact_bps_from_prices, price_x64_from_ratio};
-
-    const Q64: u128 = 1u128 << 64;
-
-    #[test]
-    fn raw_ratio_and_execution_price_use_exact_q64_math() {
-        assert_eq!(price_x64_from_ratio(3, 2), Some(3 * Q64 / 2));
-        assert_eq!(execution_price_x64(900, 100), Some(9 * Q64));
-        assert_eq!(price_x64_from_ratio(1, 0), None);
-        assert_eq!(execution_price_x64(1, 0), None);
-    }
-
-    #[test]
-    fn price_impact_is_signed_and_compares_execution_to_spot() {
-        assert_eq!(price_impact_bps_from_prices(9 * Q64, 10 * Q64), Some(1_000));
-        assert_eq!(
-            price_impact_bps_from_prices(11 * Q64, 10 * Q64),
-            Some(-1_000)
-        );
-        assert_eq!(price_impact_bps_from_prices(10 * Q64, 10 * Q64), Some(0));
-        assert_eq!(price_impact_bps_from_prices(10, 0), None);
-    }
 }
 
 #[cfg(test)]
@@ -521,7 +494,8 @@ mod tests {
 
     #[test]
     fn kamino_fee_matches_reference_examples() {
-        // fee_sf for 0.001% (1e-5): bits = 1e-5 * 2^60
+        // Fixture rate only: 0.001% (1e-5) is a USDC / SOL-BTC market example,
+        // not a global Kamino fee. Live fee is reserve flash_loan_fee_sf.
         let sf = ((1e-5f64 * (1u128 << 60) as f64) as u128) as u64;
         // 10_000 USDC -> exactly 0.1? reference: fee = round(10000 * 1e-5) = 0.1 -> 0 -> min 1
         assert_eq!(kamino_flash_loan_fee(10_000, sf).unwrap(), 1);
@@ -587,30 +561,5 @@ mod tests {
             let c = mul_div_ceil(a, b, d).unwrap();
             prop_assert!(c >= f);
         }
-    }
-}
-
-#[cfg(test)]
-mod route_spot_composition_tests {
-    use super::{execution_price_x64, mul_div_floor, price_impact_bps_from_prices};
-
-    const Q64: u128 = 1u128 << 64;
-
-    #[test]
-    fn route_spot_rates_compose_multiplicatively_not_additively() {
-        let first_hop_spot = 2 * Q64;
-        let second_hop_spot = Q64 / 2;
-        let route_spot =
-            mul_div_floor(first_hop_spot, second_hop_spot, Q64).expect("composed Q64 rate");
-        assert_eq!(route_spot, Q64);
-
-        let first_hop_execution = execution_price_x64(198, 100).expect("first hop execution");
-        let second_hop_execution = execution_price_x64(49, 100).expect("second hop execution");
-        let route_execution = mul_div_floor(first_hop_execution, second_hop_execution, Q64)
-            .expect("composed execution");
-        assert_eq!(
-            price_impact_bps_from_prices(route_execution, route_spot),
-            Some(298)
-        );
     }
 }

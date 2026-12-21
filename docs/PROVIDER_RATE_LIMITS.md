@@ -2,9 +2,18 @@
 
 Transcribed from official provider documentation. Re-verify before relying on
 these numbers; providers change limits without notice (a `429` response always
-means slow down). The scanner encodes these as integer weights in
+means slow down).
+
+The machine-readable source of these values is the typed capability registry
+`arb_provider::capabilities` (`crates/arb-provider/src/capabilities.rs`); this
+document is its transcription reference. Proactive request quota management
+uses `arb_provider::quota::QuotaManager` (ADR 0007): per-provider/per-method
+token buckets with atomic reservation, documented rates with a 20% safety
+margin, and a conservative assumption policy for unknown hosts (unknown is
+never unlimited). The scanner encodes these as integer weights in
 `apps/bot/src/scanner/scan_multi/providers.rs` and distributes WebSocket
-shards proportionally (`PROVIDER_WEIGHT_OVERRIDES` corrects stale numbers).
+shards proportionally (`PROVIDER_WEIGHT_OVERRIDES` corrects stale numbers);
+`WeightedRotation` is shard assignment only, not quota management.
 
 ## Verified (official source)
 

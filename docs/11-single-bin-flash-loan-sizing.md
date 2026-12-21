@@ -106,7 +106,7 @@ unimodal ولا smooth (حدود البن + الرسوم الديناميكية)
 | حسابات Floating Point | `f64` يهدر كسور الـ Lamports وقد يخلّ مبلغ السداد ناقصاً 1 Lamport → فشل الـ Flash Loan كله | Fixed-Point Integer Math (`u128`/`U256`) و `price_x64` (Q64.64) في كل المسارات المالية |
 | حماية الربح (Atomic Guard) | تغير السعر في نفس الـ Slot قبل التنفيذ = خسارة الرسوم | شرط داخل الـ Router Program: `require!(final_balance >= borrowed + fl_fee + min_profit)`، وإرسال عبر Jito Bundles ليكلف الـ Revert صفر SOL |
 | اختيار مزود الـ Flash Loan | رسوم Aave (0.05%) تقتل الفرص ضيقة الهامش | على Solana: Kamino (رسوم لكل reserve، قابلة للقراءة الحية) أو Marginfi؛ على EVM: Balancer V2 أو Uniswap V3 Flash Swaps (0% رسم اقتراض منفصلة) |
-| الـ BinArray المجاورة | خروج السعر لحظياً إلى BinArray أخرى → `InvalidBinArray` | إرسال الـ BinArray النشط والمجاورة (`-1, 0, +1`) ديناميكياً عبر Address Lookup Tables (ALTs) لعدم تخطي حد 1232 بايت |
+| الـ BinArray المجاورة | خروج السعر لحظياً إلى BinArray أخرى → `InvalidBinArray` | إرسال الـ BinArray النشط والمجاورة (`-1, 0, +1`) كمفاتيح inline داخل Transaction v1. لا تُستخدم Address Lookup Tables. حد v1 هو 4096 بايت و64 عنواناً inline؛ تجاوز أي منهما يُرفض. حد 1232 يبقى لـ legacy/v0 ولإرسال base58 فقط |
 
 ## 6. الاختبارات (Evidence)
 

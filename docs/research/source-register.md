@@ -30,7 +30,7 @@ Revalidate current revisions before implementation.
 - Unique adapter pin is **unproven** as of 2026-12-20. Local `POOL_ACCOUNT_LEN` 1112 / `Pool::INIT_SPACE` 1104 matches both `5398b5c7c534de014091132da37c6478cce671a8` (release 0.2.5) and `ebaab5e3f2170e3a7e2ece2796b42e4acd2409ce` (main after 0.2.6 merge). `concentrated_liquidity.rs` exact-in formulas are the same at those two revisions. RateLimiter handling matches neither revision: 0.2.5 applies a volume limiter, 0.2.6 charges `cliff_fee_numerator`, and `arb-damm-v2` rejects the mode. Do not record a guessed SHA as the pin.
 
 ## Raydium CPMM
-- Local authority index (read before editing the adapter): `docs/knowledge/protocols/raydium/README.md`. The 2026-12-15 docs mirror, when checked out beside this repo, is `../solana-info/knowledge/raydium`.
+- Local authority index (read before editing the adapter): `docs/knowledge/protocols/raydium/README.md`. The in-repo 2026-12-15 docs mirror is `main-knowledge/knowledge/raydium`. When checked out beside this repo, the overlapping copy is `../solana-info/knowledge/raydium`.
 - CPMM fee model (trade fee, protocol/fund shares, optional creator fee and input/output-side modes): https://docs.raydium.io/products/cpmm/fees
 - Constant-product swap math and fee accounting: https://docs.raydium.io/products/algorithms/constant-product
 - CPMM program repository: https://github.com/raydium-io/raydium-cp-swap
@@ -140,6 +140,12 @@ Phase F implementation policy: preserve the pinned Rust `commons` revision for q
 - Meteora official DLMM Rust integration: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/rust-integration/library.mdx
 - Orca Rust SDK 8.0.0 manifest and Solana 3.x dependency: https://docs.rs/crate/orca_whirlpools/8.0.0/source/Cargo.toml.orig
 - Orca low-level client 8.0.0 manifest: https://docs.rs/crate/orca_whirlpools_client/8.0.0/source/Cargo.toml.orig
+- Orca math crate used by this workspace, no Solana SDK dependency: https://docs.rs/orca_whirlpools_core/2.1.1/orca_whirlpools_core/
+- Orca tick-array PDA seeds: https://docs.rs/orca_whirlpools_client/latest/src/orca_whirlpools_client/pda/tick_array.rs.html
+- Orca `swap_v2` accounts: https://docs.rs/orca_whirlpools_client/latest/src/orca_whirlpools_client/generated/instructions/swap_v2.rs.html
+- Pump.fun public IDL and buy/sell account lists: https://github.com/pump-fun/pump-public-docs
+- Two-pool optimal size maximizes cycle output minus repayment and costs, not first-hop output: https://github.com/Alizerin-Jeff/analytic-arbitrage and https://deepwiki.com/paco0x/amm-arbitrageur/2.1-mathematical-model
+- Arbitrageur net profit is hop output minus flash repayment and fixed costs: https://arxiv.org/abs/2606.23070
 - Raydium official repositories: https://github.com/raydium-io
 - Jito bundles: https://docs.jito.wtf/bundles/
 - Jito low-latency send, minimum tip, and tip floor: https://docs.jito.wtf/lowlatencytxnsend/
@@ -217,3 +223,4 @@ Research use:
 - Orca is a design reference for separating core quote math, client decoding, account discovery, and instruction construction; its PDAs/math must not be transplanted into Raydium.
 - Jupiter is a route/transaction-boundary reference, not a replacement for local snapshots, Kamino flash-loan composition, or protocol adapters in this repository.
 - All external repositories must be checked for license, version pinning, account-layout changes, and exact quote parity before copying implementation code.
+\n\nLicense gate (2026-12-21): Orca upstream LICENSE — https://github.com/orca-so/whirlpools/blob/main/LICENSE. The current license is non-standard and includes restrictions on commercial/competitor use; the HFT adapter is disabled pending written permission. This source is a license check only, not an authorization to use the SDK.\n

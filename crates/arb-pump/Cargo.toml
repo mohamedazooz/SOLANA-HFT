@@ -4,11 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Incomplete Pump.fun bonding-curve adapter. Refuses to quote until a pinned program revision is differential-tested."
+description = "Pump.fun bonding-curve adapter: official quotes and buyExactSolIn/sell instructions"
 
 [dependencies]
 arb-types = { workspace = true }
 arb-errors = { workspace = true }
 arb-protocol-interface = { workspace = true }
-solana-pubkey = { workspace = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
 solana-instruction = { workspace = true }

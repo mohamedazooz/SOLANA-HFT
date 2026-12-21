@@ -3,9 +3,10 @@
 //! Inventory ranking uses venue-reported liquidity only to choose which pools
 //! are worth subscribing to. Profit, size, and admission stay in the engine.
 
-use arb_config::ArbLoopSpec;
+use arb_config::{ArbLoopSpec, Cluster};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError};
+use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use arb_strategy::costs::WSOL_MINT;
 use serde_json::{json, Value};
@@ -64,7 +65,6 @@ pub fn clamp_pages(pages: u32) -> u32 {
 /// Every directed two-pool loop for a mint pair that has a flash reserve.
 /// Cross-venue directions are emitted before same-venue ones. Nothing after
 /// this list is dropped for report size or an exact-quote cap.
-/// Every directed two-pool loop for a mint pair that has a flash reserve.
 /// This compatibility API remains exhaustive for bot/bootstrap callers.
 pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> Vec<TwoLegLoop> {
     two_leg_loops_bounded(pools, reserves, usize::MAX)
@@ -340,6 +340,73 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
     Ok((pools, reserves))
 }
 
+/// Canonical cluster tag stored with every generated inventory snapshot.
+pub fn cluster_label(cluster: Cluster) -> &'static str {
+    match cluster {
+        Cluster::MainnetBeta => "mainnet-beta",
+        Cluster::Devnet => "devnet",
+        Cluster::Testnet => "testnet",
+        Cluster::Localnet => "localnet",
+    }
+}
+
+/// Reject inventory snapshots generated for a different Solana cluster.
+/// Untagged legacy files are rejected because their addresses do not prove network identity.
+pub fn validate_inventory_cluster_json(raw: &str, expected: Cluster) -> ArbResult<()> {
+    let root: Value = serde_json::from_str(raw).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("inventory is not JSON: ") + &err.to_string(),
+        })
+    })?;
+    let expected_label = cluster_label(expected);
+    let actual_label = root["coverage"]["cluster"].as_str().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from(
+                "inventory has no coverage.cluster tag; regenerate it from verified on-chain accounts",
+            ),
+        })
+    })?;
+    if actual_label != expected_label {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: [
+                "inventory cluster mismatch: configured ",
+                expected_label,
+                ", file declares ",
+                actual_label,
+                "; refusing cross-cluster pool and reserve addresses",
+            ]
+            .concat(),
+        }));
+    }
+    Ok(())
+}
+
+pub fn validate_inventory_cluster_file(path: &str, expected: Cluster) -> ArbResult<()> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("failed to read inventory: ") + &err.to_string(),
+        })
+    })?;
+    validate_inventory_cluster_json(&raw, expected)
+}
+
+fn validate_cluster_label(cluster: &str) -> ArbResult<&'static str> {
+    match cluster {
+        "mainnet-beta" => Ok("mainnet-beta"),
+        "devnet" => Ok("devnet"),
+        "testnet" => Ok("testnet"),
+        "localnet" => Ok("localnet"),
+        _ => Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SOLANA_CLUSTER",
+            reason: String::from("unsupported cluster label: ") + cluster,
+        })),
+    }
+}
+
 /// Persist an inventory discovered from live on-chain program accounts.
 /// The schema is shared with the bot bootstrap parser; no venue API/mainnet
 /// inventory fallback is involved.
@@ -348,6 +415,7 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
 pub fn write_inventory_snapshot(
     path: &str,
     source: &str,
+    cluster: &str,
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
 ) -> ArbResult<()> {
@@ -364,7 +432,8 @@ pub fn write_inventory_snapshot(
         }));
     }
 
-    let body = inventory_snapshot_value(pools, reserves, source);
+    let cluster = validate_cluster_label(cluster)?;
+    let body = inventory_snapshot_value(pools, reserves, source, cluster);
     if let Some(parent) = Path::new(path)
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -403,10 +472,12 @@ fn inventory_snapshot_value(
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
     source: &str,
+    cluster: &str,
 ) -> Value {
     json!({
         "coverage": {
             "complete": true,
+            "cluster": cluster,
             "source": source,
             "pagination": "on-chain program-account discovery; all returned accounts decoded or explicitly rejected"
         },
@@ -430,7 +501,15 @@ fn inventory_snapshot_value(
 
 /// Download the top liquidity pages and write the inventory the bot and the
 /// scanner both read. Page count is the only fetch bound.
-pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
+pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResult<()> {
+    if cluster != Cluster::MainnetBeta {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from(
+                "automatic venue-API inventory fetch is supported only on mainnet-beta; Devnet requires a complete inventory exported from verified on-chain program-account discovery",
+            ),
+        }));
+    }
     let pages = clamp_pages(max_pages);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
@@ -471,6 +550,7 @@ pub fn fetch_and_write(path: &str, max_pages: u32) -> ArbResult<()> {
     let body = json!({
         "coverage": {
             "complete": true,
+            "cluster": "mainnet-beta",
             "pagination": "all pages fetched until the upstream API reports an empty page or hasNextPage=false",
             "configured_max_pages": if max_pages == 0 { Value::Null } else { json!(max_pages) }
         },
@@ -595,20 +675,21 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "DAMM-V2"
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
+        || hint == "Pump"
     {
         return Some(hint.to_string());
     }
     let program = row["program_id"]
         .as_str()
         .and_then(|raw| Pubkey::from_str(raw).ok())?;
-    if program == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
+    if program == MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID {
+        Some("Meteora-DLMM".to_string())
+    } else if program == RaydiumClmmAdapter::DEFAULT_PROGRAM_ID {
         Some("Raydium-CLMM".to_string())
     } else if program == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
         Some("Raydium-CPMM".to_string())
     } else if program == DammV2Adapter::DEFAULT_PROGRAM_ID {
         Some("DAMM-V2".to_string())
-    } else if hint == "Meteora-DLMM" {
-        Some(hint.to_string())
     } else {
         None
     }
@@ -648,6 +729,38 @@ fn get_json(agent: &ureq::Agent, url: &str) -> ArbResult<Value> {
     })
 }
 
+/// Parse one page of a Meteora-style venue API response into `out` and report
+/// whether the page is terminal (empty, `hasNextPage=false`, or shorter than
+/// `page_size`). Rows are always parsed before the terminal check so the
+/// final page of a result set is never silently dropped.
+fn process_meteora_page(
+    body: &Value,
+    dex: &str,
+    page: u32,
+    page_size: u32,
+    out: &mut Vec<InventoryPool>,
+) -> ArbResult<bool> {
+    let rows = body["data"].as_array().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: format!("{dex} page {page} did not contain a data array"),
+        })
+    })?;
+    if rows.is_empty() {
+        return Ok(true);
+    }
+    for row in rows {
+        if row["is_blacklisted"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(pool) = pool_from_meteora(row, dex) else {
+            continue;
+        };
+        out.push(pool);
+    }
+    Ok(body["hasNextPage"].as_bool() == Some(false) || rows.len() < page_size as usize)
+}
+
 fn fetch_meteora_pages(
     agent: &ureq::Agent,
     base: &str,
@@ -663,27 +776,9 @@ fn fetch_meteora_pages(
         // failed page. Callers must retain the previous snapshot and report
         // incomplete discovery rather than presenting a partial universe.
         let body = get_json(agent, &url)?;
-        let rows = body["data"].as_array().ok_or_else(|| {
-            ArbError::Config(ConfigError::InvalidValue {
-                field: "DISCOVERY_INVENTORY_FILE",
-                reason: format!("{dex} page {page} did not contain a data array"),
-            })
-        })?;
-        if rows.is_empty()
-            || body["hasNextPage"].as_bool() == Some(false)
-            || rows.len() < page_size as usize
-        {
+        if process_meteora_page(&body, dex, page, page_size, out)? {
             reached_terminal_page = true;
             break;
-        }
-        for row in rows {
-            if row["is_blacklisted"].as_bool() == Some(true) {
-                continue;
-            }
-            let Some(pool) = pool_from_meteora(row, dex) else {
-                continue;
-            };
-            out.push(pool);
         }
     }
     if !reached_terminal_page {
@@ -888,6 +983,178 @@ mod tests {
     }
 
     #[test]
+    fn inventory_cluster_validation_accepts_matching_onchain_snapshot() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "devnet"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_ok());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "mainnet-beta"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_untagged_legacy_snapshot() {
+        let raw = json!({"pools": [], "reserves": []}).to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::MainnetBeta).is_err());
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn automatic_inventory_api_fetch_fails_closed_off_mainnet() {
+        let error = fetch_and_write("unused-inventory.json", 0, Cluster::Devnet);
+        assert!(error.is_err());
+    }
+
+    fn meteora_row(address: Pubkey, mint_x: Pubkey, mint_y: Pubkey, blacklisted: bool) -> Value {
+        json!({
+            "address": address.to_string(),
+            "token_x": {"address": mint_x.to_string()},
+            "token_y": {"address": mint_y.to_string()},
+            "tvl": "1000",
+            "is_blacklisted": blacklisted,
+        })
+    }
+
+    #[test]
+    fn meteora_terminal_page_rows_are_kept() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let body = json!({
+            "data": [
+                meteora_row(Pubkey::new_unique(), mint_x, mint_y, false),
+                meteora_row(Pubkey::new_unique(), mint_x, mint_y, false),
+            ],
+            "hasNextPage": false,
+        });
+        let mut out = Vec::new();
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 100, &mut out)
+            .expect("terminal page parses");
+        assert!(terminal, "hasNextPage=false must mark the page terminal");
+        assert_eq!(
+            out.len(),
+            2,
+            "rows on the terminal page must not be silently dropped"
+        );
+    }
+
+    #[test]
+    fn meteora_short_page_rows_are_kept() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let body = json!({
+            "data": [meteora_row(Pubkey::new_unique(), mint_x, mint_y, false)],
+            "hasNextPage": true,
+        });
+        let mut out = Vec::new();
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 2, 100, &mut out)
+            .expect("short page parses");
+        assert!(
+            terminal,
+            "a short page is terminal even with hasNextPage=true"
+        );
+        assert_eq!(out.len(), 1, "short-page rows must be kept");
+    }
+
+    #[test]
+    fn meteora_full_page_with_next_is_not_terminal() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let rows: Vec<Value> = (0..3)
+            .map(|_| meteora_row(Pubkey::new_unique(), mint_x, mint_y, false))
+            .collect();
+        let body = json!({"data": rows, "hasNextPage": true});
+        let mut out = Vec::new();
+        let terminal =
+            process_meteora_page(&body, "Meteora-DLMM", 1, 3, &mut out).expect("full page parses");
+        assert!(
+            !terminal,
+            "a full page with hasNextPage=true is not terminal"
+        );
+        assert_eq!(out.len(), 3);
+    }
+
+    #[test]
+    fn meteora_empty_page_is_terminal_without_rows() {
+        let body = json!({"data": [], "hasNextPage": true});
+        let mut out = Vec::new();
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 3, 100, &mut out)
+            .expect("empty page parses");
+        assert!(terminal, "an empty page is terminal");
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn meteora_pagination_keeps_rows_from_every_page_including_the_last() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let page1_rows: Vec<Value> = (0..3)
+            .map(|_| meteora_row(Pubkey::new_unique(), mint_x, mint_y, false))
+            .collect();
+        let page1 = json!({"data": page1_rows, "hasNextPage": true});
+        let page2 = json!({
+            "data": [
+                meteora_row(Pubkey::new_unique(), mint_x, mint_y, false),
+                meteora_row(Pubkey::new_unique(), mint_x, mint_y, true),
+            ],
+            "hasNextPage": false,
+        });
+        let mut out = Vec::new();
+        let terminal1 =
+            process_meteora_page(&page1, "Meteora-DLMM", 1, 3, &mut out).expect("page 1 parses");
+        assert!(!terminal1);
+        let terminal2 =
+            process_meteora_page(&page2, "Meteora-DLMM", 2, 3, &mut out).expect("page 2 parses");
+        assert!(terminal2);
+        assert_eq!(
+            out.len(),
+            4,
+            "all non-blacklisted rows across all pages must be kept, including the terminal page"
+        );
+    }
+
+    #[test]
+    fn meteora_page_without_data_array_is_an_error() {
+        let body = json!({"hasNextPage": false});
+        let mut out = Vec::new();
+        assert!(process_meteora_page(&body, "Meteora-DLMM", 1, 100, &mut out).is_err());
+    }
+
+    #[test]
+    fn classify_dex_falls_back_to_the_dlmm_program_id() {
+        let row = json!({
+            "program_id": MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("Meteora-DLMM"));
+    }
+
+    #[test]
+    fn classify_dex_rejects_an_unknown_program_id() {
+        let row = json!({"program_id": Pubkey::new_unique().to_string()});
+        assert_eq!(classify_dex(&row), None);
+    }
+
+    #[test]
+    fn classify_dex_prefers_an_explicit_dex_hint() {
+        let row = json!({
+            "dex": "DAMM-V2",
+            "program_id": MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("DAMM-V2"));
+    }
+
+    #[test]
     fn one_pair_and_one_reserve_keeps_both_directions() {
         let mint_x = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();
@@ -1025,7 +1292,8 @@ mod tests {
             key: Pubkey::new_unique(),
             mint: mint_x,
         }];
-        let raw = inventory_snapshot_value(&pools, &reserves, "devnet-onchain").to_string();
+        let raw =
+            inventory_snapshot_value(&pools, &reserves, "devnet-onchain", "devnet").to_string();
         let (parsed_pools, parsed_reserves) = parse_inventory(&raw).expect("bot inventory schema");
         assert_eq!(parsed_pools, pools);
         assert_eq!(parsed_reserves, reserves);

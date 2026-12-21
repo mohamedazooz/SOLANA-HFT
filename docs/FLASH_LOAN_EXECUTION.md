@@ -34,12 +34,18 @@ transfers principal back to the supply vault and transfers the origination fee
 separately to the fee vault. Do not add the fee to the instruction amount a
 second time.
 
+The live flash fee is the reserve field `flash_loan_fee_sf` (`flashLoanFeeSf`),
+encoded as U68F60. `u64::MAX` disables flash loans. The published 0.001% figure
+is a USDC / SOL-BTC market example, not a global Kamino constant.
 `MIN_FLASH_LOAN_FEE_SF` is a local conservative modelling floor only. The
 adapter models `max(on-chain flash_loan_fee_sf, MIN_FLASH_LOAN_FEE_SF)` for sizing
-and profitability; the default is `11529215046069` (0.001%, SF60). Setting
-it to zero disables the local floor. It never mutates Reserve state and never
-replaces the fee calculated by KLend on-chain. The runtime, scanner, and CU
-probe must all use the same configured floor.
+and profitability; the default floor is `11529215046069`
+(`ceil(2^60 / 100_000)`). Setting it to zero disables the local floor. It never
+mutates Reserve state and never replaces the fee calculated by KLend on-chain.
+The runtime, scanner, and CU probe must all use the same configured floor.
+Captured `flash_ixs.rs` checks constraints and forbids CPI for flash borrow and
+flash repay; it does not compute the fee. Flash borrow and repay must be
+top-level instructions.
 
 ## 2. Atomic Transaction & Instruction Order
 In `crates/arb-tx/src/lib.rs`, `compose_flash_arb` (2-pool) and `compose_multi_hop_flash_arb` (`2..=6` pools) build the canonical atomic instruction sequence:

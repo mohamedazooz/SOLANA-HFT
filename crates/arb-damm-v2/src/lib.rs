@@ -16,6 +16,8 @@
 //! - Token-2022 transfer fees are honored from mint bytes (same
 //!   `spl-token-2022` `TransferFeeConfig::calculate_fee` the program calls);
 //!   transfer hooks and non-transferable mints are rejected.
+//! - Quotes fill `execution_price_x64` and `price_impact_bps` so scanner and
+//!   RiskGate admission use the same measured impact as the other DEX adapters.
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
@@ -312,37 +314,17 @@ impl DammV2Adapter {
                 ))));
             }
         }
-        for extension in &extension_types {
-            match extension {
-                ExtensionType::Uninitialized
-                | ExtensionType::TransferFeeConfig
-                | ExtensionType::MintCloseAuthority
-                | ExtensionType::MetadataPointer
-                | ExtensionType::TokenMetadata
-                | ExtensionType::GroupPointer
-                | ExtensionType::TokenGroup
-                | ExtensionType::GroupMemberPointer
-                | ExtensionType::TokenGroupMember
-                | ExtensionType::InterestBearingConfig
-                | ExtensionType::TransferHook
-                | ExtensionType::PermanentDelegate
-                | ExtensionType::DefaultAccountState => {}
-                ExtensionType::NonTransferable => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "mint {mint} is non-transferable; cannot be swapped"
-                    ))));
-                }
-                ExtensionType::Pausable | ExtensionType::ScaledUiAmount => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
-                    ))));
-                }
-                other => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "mint {mint} has unsupported Token-2022 extension {other:?}; unsupported by DAMM v2"
-                    ))));
-                }
-            }
+        if extension_types.contains(&ExtensionType::NonTransferable) {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} is non-transferable; cannot be swapped"
+            ))));
+        }
+        if extension_types.contains(&ExtensionType::Pausable)
+            || extension_types.contains(&ExtensionType::ScaledUiAmount)
+        {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
+            ))));
         }
         let transfer_fee = if extension_types.contains(&ExtensionType::TransferFeeConfig) {
             let config = unpacked
@@ -469,6 +451,53 @@ impl DammV2Adapter {
                 a_to_b,
             )
             .map(|out| out.amount_out)
+        }
+    }
+
+    fn quote_price_impact_bps(
+        &self,
+        state: &PoolState,
+        curve_in: u64,
+        a_to_b: bool,
+    ) -> ArbResult<Option<i32>> {
+        if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING {
+            let (in_reserve, out_reserve) = if a_to_b {
+                (state.token_a_amount, state.token_b_amount)
+            } else {
+                (state.token_b_amount, state.token_a_amount)
+            };
+            let curve_out = swap_math::swap_compounding(
+                state.token_a_amount,
+                state.token_b_amount,
+                curve_in,
+                a_to_b,
+            )?;
+            let new_in = in_reserve.checked_add(curve_in).ok_or_else(|| {
+                ArbError::Protocol("damm compounding input reserve overflow".into())
+            })?;
+            let new_out = out_reserve.checked_sub(curve_out).ok_or_else(|| {
+                ArbError::Protocol("damm compounding output reserve underflow".into())
+            })?;
+            Ok(reserve_price_impact_bps(
+                u128::from(in_reserve),
+                u128::from(out_reserve),
+                u128::from(new_in),
+                u128::from(new_out),
+            ))
+        } else {
+            let swapped = swap_math::swap_concentrated(
+                state.sqrt_price,
+                state.liquidity,
+                state.sqrt_min_price,
+                state.sqrt_max_price,
+                curve_in,
+                a_to_b,
+            )?;
+            Ok(concentrated_price_impact_bps(
+                state.sqrt_price,
+                swapped.next_sqrt_price,
+                a_to_b,
+            ))
         }
     }
 
@@ -950,34 +979,39 @@ impl DexAdapter for DammV2Adapter {
             output_mint
         };
 
-        let (lp_net_out, trading_fee) = if fees_on_input {
+        let (lp_net_out, trading_fee, curve_in) = if fees_on_input {
             let (net_after_fee, fee) = fees::fee_on_amount(net_in, total_numerator)?;
             let out = self.curve_output(&state, net_after_fee, a_to_b)?;
-            (out, fee)
+            (out, fee, net_after_fee)
         } else {
             let pre_fee_out = self.curve_output(&state, net_in, a_to_b)?;
-            fees::fee_on_amount(pre_fee_out, total_numerator)?
+            let (out, fee) = fees::fee_on_amount(pre_fee_out, total_numerator)?;
+            (out, fee, net_in)
         };
         let (lp_fee, protocol_fee) =
             fees::split_lp_and_protocol(trading_fee, state.fees.protocol_fee_percent)?;
 
         let amount_out = Self::transfer_fee_excluded(&mint_out, lp_net_out)?;
+        if amount_out == 0 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool}: swap rounds to zero output"
+            ))));
+        }
         let input_transfer_fee = amount_in
             .checked_sub(net_in)
             .ok_or_else(|| ArbError::Protocol("input transfer fee underflow".into()))?;
         let output_transfer_fee = lp_net_out
             .checked_sub(amount_out)
             .ok_or_else(|| ArbError::Protocol("output transfer fee underflow".into()))?;
-
-        let marginal_depth = self.depth_from_state(&state, swap_for_y);
-        let spot_price_x64 = arb_math::price_x64_from_ratio(
-            marginal_depth.marginal_rate.0,
-            marginal_depth.marginal_rate.1,
-        );
-        let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
-        let price_impact_bps = execution_price_x64
-            .zip(spot_price_x64)
-            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+        let execution_price_x64 =
+            arb_math::mul_div_floor(u128::from(amount_out), 1u128 << 64, u128::from(amount_in))
+                .ok();
+        let price_impact_bps = self.quote_price_impact_bps(&state, curve_in, a_to_b)?;
+        if price_impact_bps.is_none() || execution_price_x64.is_none() {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool}: DAMM quote could not measure execution price or impact"
+            ))));
+        }
 
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
@@ -1000,7 +1034,6 @@ impl DexAdapter for DammV2Adapter {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
-            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
@@ -1147,6 +1180,60 @@ impl DexAdapter for DammV2Adapter {
             data,
         })
     }
+}
+
+fn impact_bps_from_u256(diff: u256::U256, denom: u256::U256) -> Option<i32> {
+    if denom.is_zero() {
+        return None;
+    }
+    let scaled = diff.checked_mul_u64(10_000)?;
+    let half = denom.div_rem(u256::U256::from_u128(2))?.0;
+    let rounded = scaled.checked_add(half)?;
+    let bps = rounded.div_rem(denom)?.0.to_u128_checked()?;
+    i32::try_from(bps).ok()
+}
+
+fn reserve_price_impact_bps(
+    in_net: u128,
+    out_net: u128,
+    new_in: u128,
+    new_out: u128,
+) -> Option<i32> {
+    if in_net == 0 || out_net == 0 || new_in == 0 || new_out == 0 {
+        return None;
+    }
+    let before = u256::mul_u128(out_net, new_in);
+    let after = u256::mul_u128(new_out, in_net);
+    let (diff, denom) = if after >= before {
+        (after.checked_sub(before)?, before)
+    } else {
+        (before.checked_sub(after)?, before)
+    };
+    impact_bps_from_u256(diff, denom)
+}
+
+fn concentrated_price_impact_bps(
+    initial_sqrt_price: u128,
+    terminal_sqrt_price: u128,
+    a_to_b: bool,
+) -> Option<i32> {
+    if initial_sqrt_price == 0 || terminal_sqrt_price == 0 {
+        return None;
+    }
+    let init_sq = u256::mul_u128(initial_sqrt_price, initial_sqrt_price);
+    let term_sq = u256::mul_u128(terminal_sqrt_price, terminal_sqrt_price);
+    let (diff, denom) = if a_to_b {
+        if term_sq >= init_sq {
+            (term_sq.checked_sub(init_sq)?, init_sq)
+        } else {
+            (init_sq.checked_sub(term_sq)?, init_sq)
+        }
+    } else if init_sq >= term_sq {
+        (init_sq.checked_sub(term_sq)?, term_sq)
+    } else {
+        (term_sq.checked_sub(init_sq)?, term_sq)
+    };
+    impact_bps_from_u256(diff, denom)
 }
 
 #[cfg(test)]

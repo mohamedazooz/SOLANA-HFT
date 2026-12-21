@@ -228,20 +228,6 @@ fn protocol_err(context: &str, e: anyhow::Error) -> ArbError {
     ArbError::Protocol(format!("{context}: {e}"))
 }
 
-/// Select the next directional BinArray window without exceeding the risk cap.
-fn next_bin_array_take_count(current: u8, max_bin_arrays: usize) -> Option<u8> {
-    let max_take = u8::try_from(max_bin_arrays).unwrap_or(u8::MAX);
-    if current >= max_take {
-        return None;
-    }
-    Some(
-        current
-            .saturating_mul(2)
-            .max(current.saturating_add(1))
-            .min(max_take),
-    )
-}
-
 /// Adapter for the Meteora DLMM program. [`DexAdapter`] implementation.
 #[derive(Debug, Clone)]
 pub struct MeteoraDlmmAdapter {
@@ -471,59 +457,47 @@ impl MeteoraDlmmAdapter {
         let active_array_idx = BinArray::bin_id_to_bin_array_index(lb_pair.active_id)
             .map_err(|e| protocol_err("active bin array index", e))?;
         let active_needs_ext = !(-512..=511).contains(&active_array_idx);
-        let max_take = u8::try_from(self.max_bin_arrays).unwrap_or(u8::MAX);
-        let mut current_take = take_count.max(1).min(max_take);
 
-        loop {
-            let keys = match get_bin_array_pubkeys_for_swap(
-                *pool,
-                lb_pair,
-                bitmap_ext,
-                swap_for_y.0,
-                current_take,
-            ) {
-                Ok(keys) => keys,
-                Err(error) => {
-                    let message = error.to_string();
-                    if bitmap_ext.is_none()
-                        && (message.contains("BitmapExtensionAccountIsNotProvided")
-                            || active_needs_ext)
-                    {
-                        let extension_key = self.pda_deriver.bitmap_extension(*pool).address;
-                        return Err(ArbError::Risk(RiskRejection::MissingAccount(
-                            extension_key.to_string(),
-                        )));
-                    }
-                    return Err(protocol_err("bin array derivation", error));
+        let keys = match get_bin_array_pubkeys_for_swap(
+            *pool,
+            lb_pair,
+            bitmap_ext,
+            swap_for_y.0,
+            take_count,
+        ) {
+            Ok(keys) => keys,
+            Err(e) => {
+                let msg = e.to_string();
+                if bitmap_ext.is_none()
+                    && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
+                {
+                    let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
+                    return Err(ArbError::Risk(RiskRejection::MissingAccount(
+                        ext_key.to_string(),
+                    )));
                 }
-            };
+                return Err(protocol_err("bin array derivation", e));
+            }
+        };
 
-            if keys.len() > self.max_bin_arrays {
-                return Err(ArbError::Risk(RiskRejection::BinArrayBound {
-                    need: keys.len(),
-                    max: self.max_bin_arrays,
-                }));
-            }
-            if !keys.is_empty() {
-                return Ok(keys);
-            }
+        if keys.len() > self.max_bin_arrays {
+            return Err(ArbError::Risk(RiskRejection::BinArrayBound {
+                need: keys.len(),
+                max: self.max_bin_arrays,
+            }));
+        }
+        if keys.is_empty() {
             if bitmap_ext.is_none() && active_needs_ext {
-                let extension_key = self.pda_deriver.bitmap_extension(*pool).address;
+                let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                 return Err(ArbError::Risk(RiskRejection::MissingAccount(
-                    extension_key.to_string(),
+                    ext_key.to_string(),
                 )));
             }
-
-            match next_bin_array_take_count(current_take, self.max_bin_arrays) {
-                Some(next_take) => current_take = next_take,
-                None => {
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "pool {pool}: no bin array with liquidity after expanding take range from {take_count} to {current_take} (cap {})",
-                        self.max_bin_arrays
-                    ))));
-                }
-            }
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "pool {pool}: no bin array with liquidity within take range {take_count}"
+            ))));
         }
+        Ok(keys)
     }
 
     fn required_bin_array_keys(
@@ -591,9 +565,9 @@ impl MeteoraDlmmAdapter {
                                     reason: format!("{}: {error}", snap.pubkey),
                                 })
                             })?;
-                    if state.state == AccountState::Frozen as u8 {
+                    if state.state != AccountState::Initialized as u8 {
                         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                            "mint {} has frozen DefaultAccountState extension",
+                            "mint {} creates non-initialized Token-2022 accounts; the swap composer cannot thaw the user's token account",
                             snap.pubkey
                         ))));
                     }
@@ -821,22 +795,10 @@ impl MeteoraDlmmAdapter {
         })
     }
 
-    /// Return cumulative input thresholds after each non-empty bin. These are
-    /// candidate-generation hints only; the official SDK quote validates every
-    /// candidate and remains authoritative for fees and integer rounding.
-    fn bin_ladder_boundaries(
-        &self,
-        pool: &Pubkey,
-        view: &SnapshotView,
-        swap_for_y: SwapForY,
-    ) -> Option<Vec<DepthBoundary>> {
-        let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
-        self.bin_ladder_boundaries_from_state(&state, swap_for_y, view.clock.unix_timestamp)
-    }
-
-    /// Minimal bin-array prefix that lets pinned `commons::quote_exact_in`
-    /// succeed for this `amount_in`. The adapter depth walk is a sizing hint
-    /// and is not the quote, so remaining accounts come from commons.
+    /// Return the shortest commons bin-array prefix that fully consumes the
+    /// input. In the pinned dlmm-sdk revision, amount_left is internal to
+    /// quote_exact_in: it returns Ok only after the loop consumes the input,
+    /// and returns Err when no further bin array can be loaded.
     #[allow(clippy::too_many_arguments)]
     fn commons_traversed_bin_arrays(
         pool: &Pubkey,
@@ -852,12 +814,13 @@ impl MeteoraDlmmAdapter {
     ) -> ArbResult<Vec<Pubkey>> {
         let candidates =
             get_bin_array_pubkeys_for_swap(*pool, lb_pair, bitmap_ext, swap_for_y, take_count)
-                .map_err(|e| protocol_err("dlmm bin arrays for swap", e))?;
+                .map_err(|error| protocol_err("dlmm bin arrays for swap", error))?;
         if candidates.is_empty() {
             return Err(ArbError::Protocol(
-                "dlmm commons listed no bin arrays for this swap".into(),
+                "DLMM commons returned no bin arrays for the swap".into(),
             ));
         }
+
         for count in 1..=candidates.len() {
             let prefix = &candidates[..count];
             let mut subset = HashMap::with_capacity(count);
@@ -869,142 +832,34 @@ impl MeteoraDlmmAdapter {
                 };
                 subset.insert(*key, *array);
             }
-            if quote_exact_in(
+            match quote_exact_in(
                 *pool, lb_pair, amount_in, swap_for_y, subset, bitmap_ext, clock, mint_x, mint_y,
-            )
-            .is_ok()
-            {
-                return Ok(prefix.to_vec());
+            ) {
+                // The pinned commons::quote_exact_in implementation loops until
+                // the input is fully consumed and returns Err("Pool out of liquidity")
+                // if it cannot obtain another bin array. SwapExactInQuote intentionally
+                // exposes no amount_left field; therefore Ok is the full-fill signal.
+                Ok(_) => return Ok(prefix.to_vec()),
+                Err(_) => continue,
             }
         }
+
         Err(ArbError::Protocol(
-            "dlmm quote succeeded with loaded arrays, but no commons bin-array prefix reproduced it"
-                .into(),
+            "no commons bin-array prefix fully consumes the requested input".into(),
         ))
     }
 
-    /// Depth-hint walk retained for the calculation-method audit. Quote
-    /// remaining accounts now come from `commons_traversed_bin_arrays`.
-    #[allow(dead_code)]
-    fn traversed_bin_array_keys_for_input(
-        state: &QuoteState,
+    /// Return cumulative input thresholds after each non-empty bin. These are
+    /// candidate-generation hints only; the official SDK quote validates every
+    /// candidate and remains authoritative for fees and integer rounding.
+    fn bin_ladder_boundaries(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
         swap_for_y: SwapForY,
-        amount_in: u64,
-        unix_timestamp: i64,
-    ) -> Vec<Pubkey> {
-        let target = u128::from(amount_in);
-        if target == 0 {
-            return Vec::new();
-        }
-        let Some(total_fee_rate) = current_total_fee_rate(&state.lb_pair, unix_timestamp) else {
-            return state.bin_array_keys.clone();
-        };
-        let active_id = state.lb_pair.active_id;
-        let bin_step = state.lb_pair.bin_step;
-        let support_limit_order = state.lb_pair.is_support_limit_order();
-        let active_array_idx = match BinArray::bin_id_to_bin_array_index(active_id) {
-            Ok(v) => i64::from(v),
-            Err(_) => return state.bin_array_keys.clone(),
-        };
-        let mut ordered: Vec<&BinArray> = state
-            .bin_arrays
-            .values()
-            .filter(|arr| {
-                if swap_for_y.0 {
-                    arr.index <= active_array_idx
-                } else {
-                    arr.index >= active_array_idx
-                }
-            })
-            .collect();
-        if swap_for_y.0 {
-            ordered.sort_unstable_by_key(|a| std::cmp::Reverse(a.index));
-        } else {
-            ordered.sort_unstable_by_key(|a| a.index);
-        }
-        let bins_per_array = match i32::try_from(MAX_BIN_PER_ARRAY) {
-            Ok(v) => v,
-            Err(_) => return state.bin_array_keys.clone(),
-        };
-        let mut cumulative = 0u128;
-        let mut traversed = Vec::new();
-        for bin_array in ordered {
-            let key = match state
-                .bin_array_keys
-                .iter()
-                .find(|key| state.bin_arrays.get(key).map(|a| a.index) == Some(bin_array.index))
-            {
-                Some(key) => *key,
-                None => continue,
-            };
-            if !traversed.contains(&key) {
-                traversed.push(key);
-            }
-            let arr_idx_i32 = match i32::try_from(bin_array.index) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
-            let lower_bin = match arr_idx_i32.checked_mul(bins_per_array) {
-                Some(v) => v,
-                None => break,
-            };
-            let upper_bin = match lower_bin.checked_add(bins_per_array - 1) {
-                Some(v) => v,
-                None => break,
-            };
-            let (mut bin_id, end_bin, step) = if swap_for_y.0 {
-                let start = if bin_array.index == active_array_idx {
-                    active_id.min(upper_bin)
-                } else {
-                    upper_bin
-                };
-                (start, lower_bin, -1i32)
-            } else {
-                let start = if bin_array.index == active_array_idx {
-                    active_id.max(lower_bin)
-                } else {
-                    lower_bin
-                };
-                (start, upper_bin, 1i32)
-            };
-            loop {
-                let Ok(bin) = bin_array.get_bin(bin_id) else {
-                    break;
-                };
-                let price = if bin.price == 0 {
-                    match get_price_from_id(bin_id, bin_step) {
-                        Ok(p) => p,
-                        Err(_) => break,
-                    }
-                } else {
-                    bin.price
-                };
-                let out_amount =
-                    bin.get_max_amount_out_with_limit_orders(swap_for_y.0, support_limit_order);
-                if out_amount > 0 && price > 0 {
-                    if let Some((_, input_for_bin)) =
-                        bin_rate_and_input(swap_for_y.0, out_amount, price, total_fee_rate)
-                    {
-                        cumulative = cumulative.saturating_add(input_for_bin);
-                    }
-                }
-                if cumulative >= target {
-                    return traversed;
-                }
-                if bin_id == end_bin {
-                    break;
-                }
-                bin_id = match bin_id.checked_add(step) {
-                    Some(v) => v,
-                    None => break,
-                };
-            }
-        }
-        if traversed.is_empty() {
-            state.bin_array_keys.clone()
-        } else {
-            traversed
-        }
+    ) -> Option<Vec<DepthBoundary>> {
+        let state = self.load_quote_state(pool, view, swap_for_y).ok()?;
+        self.bin_ladder_boundaries_from_state(&state, swap_for_y, view.clock.unix_timestamp)
     }
 
     /// Shared traversal for depth summaries and BAMOS boundary candidates.
@@ -2028,8 +1883,10 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 &mint_x,
                 &mint_y,
             ) {
+                // The pinned commons implementation only returns Ok after its
+                // amount_left loop reaches zero; exhaustion is an Err. Keep this
+                // success path fail-closed and do not inspect a non-existent field.
                 Ok(q) => {
-                    let take = u8::try_from(loaded_count.max(1)).unwrap_or(u8::MAX);
                     let traversed_aux_accounts = Self::commons_traversed_bin_arrays(
                         pool,
                         &lb_pair,
@@ -2040,7 +1897,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
                         &clock,
                         &mint_x,
                         &mint_y,
-                        take,
+                        u8::try_from(loaded_count.max(1)).unwrap_or(u8::MAX),
                     )?;
                     break (
                         lb_pair,
@@ -2076,10 +1933,27 @@ impl DexAdapter for MeteoraDlmmAdapter {
         };
         let _ = bitmap_ext;
 
-        let execution_price_x64 = arb_math::execution_price_x64(quote.amount_out, amount_in);
-        let price_impact_bps = execution_price_x64
-            .zip(spot_price_x64)
-            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+        let execution_price_x64 = arb_math::mul_div_floor(
+            u128::from(quote.amount_out),
+            1u128 << 64,
+            u128::from(amount_in),
+        )
+        .ok();
+        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
+            (Some(exec), Some(spot)) if spot > 0 => {
+                let diff = exec.abs_diff(spot);
+                let num = diff
+                    .checked_mul(10_000)
+                    .and_then(|v| v.checked_add(spot / 2));
+                match num {
+                    Some(n) => i32::try_from(n / spot).ok(),
+                    None => arb_math::mul_div_floor(diff, 10_000, spot)
+                        .ok()
+                        .and_then(|v| i32::try_from(v).ok()),
+                }
+            }
+            _ => None,
+        };
 
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
             (lb_pair.token_x_mint, lb_pair.token_y_mint, &mint_x, &mint_y)
@@ -2126,7 +2000,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
-            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
@@ -2266,26 +2139,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
             accounts,
             data,
         })
-    }
-}
-
-#[cfg(test)]
-mod adaptive_bin_array_discovery_tests {
-    use super::next_bin_array_take_count;
-
-    #[test]
-    fn empty_bin_array_discovery_expands_geometrically_within_the_risk_cap() {
-        assert_eq!(next_bin_array_take_count(6, 8), Some(8));
-        assert_eq!(next_bin_array_take_count(3, 8), Some(6));
-        assert_eq!(next_bin_array_take_count(7, 8), Some(8));
-        assert_eq!(next_bin_array_take_count(8, 8), None);
-    }
-
-    #[test]
-    fn bin_array_discovery_does_not_exceed_u8_or_operator_cap() {
-        assert_eq!(next_bin_array_take_count(250, 255), Some(255));
-        assert_eq!(next_bin_array_take_count(255, 300), None);
-        assert_eq!(next_bin_array_take_count(4, 4), None);
     }
 }
 

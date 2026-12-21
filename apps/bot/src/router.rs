@@ -6,6 +6,7 @@ use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbResult, ConfigError};
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
 use arb_protocol_interface::MultiDexRouter;
+use arb_pump::PumpFunAdapter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
 use std::sync::Arc;
 
@@ -67,6 +68,7 @@ pub(crate) fn build_dex_router_from_config(config: &Config) -> ArbResult<MultiDe
             max_slot_skew,
         )?),
         Arc::new(clmm),
+        Arc::new(PumpFunAdapter::new(max_slot_skew)),
     ])
 }
 
@@ -109,7 +111,7 @@ mod dex_registry_tests {
         cfg.meteora.quote_bin_arrays_take = 3;
         cfg.risk.max_bin_arrays_per_swap = 4;
         let router = build_dex_router_from_config(&cfg).expect("production DEX registry");
-        assert_eq!(router.adapters().len(), 4);
+        assert_eq!(router.adapters().len(), 5); // Orca remains disabled pending written license approval.
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
         let damm_program = arb_config::pins::damm_program_id();

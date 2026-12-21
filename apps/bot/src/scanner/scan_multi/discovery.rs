@@ -723,6 +723,59 @@ pub(super) fn take_dirty_budget(
     take_dirty_budget_excluding(dirty_routes, &HashSet::new(), budget, next_route_cursor)
 }
 
+/// Prefer routes dirtied by a live account update, then fill the remaining
+/// budget with the existing round-robin cursor. When both classes are waiting
+/// and the budget is greater than one, one slot stays reserved for older dirty
+/// routes so a burst of updates cannot starve the rest of the universe.
+pub(super) fn take_dirty_budget_preferring_events(
+    dirty_routes: &mut BTreeSet<usize>,
+    event_priority_routes: &mut HashSet<usize>,
+    in_flight_routes: &HashSet<usize>,
+    budget: usize,
+    next_route_cursor: &mut usize,
+) -> Vec<usize> {
+    if budget == 0 || dirty_routes.is_empty() {
+        event_priority_routes.retain(|route| dirty_routes.contains(route));
+        return Vec::new();
+    }
+
+    let stale_waiting = dirty_routes
+        .iter()
+        .any(|route| !in_flight_routes.contains(route) && !event_priority_routes.contains(route));
+    let event_budget = if budget > 1 && stale_waiting {
+        budget - 1
+    } else {
+        budget
+    };
+
+    let mut selected = dirty_routes
+        .iter()
+        .copied()
+        .filter(|route| !in_flight_routes.contains(route) && event_priority_routes.contains(route))
+        .take(event_budget)
+        .collect::<Vec<_>>();
+    for route in &selected {
+        dirty_routes.remove(route);
+        event_priority_routes.remove(route);
+    }
+
+    let remaining = budget.saturating_sub(selected.len());
+    if remaining > 0 {
+        let rest = take_dirty_budget_excluding(
+            dirty_routes,
+            in_flight_routes,
+            remaining,
+            next_route_cursor,
+        );
+        for route in &rest {
+            event_priority_routes.remove(route);
+        }
+        selected.extend(rest);
+    }
+    event_priority_routes.retain(|route| dirty_routes.contains(route));
+    selected
+}
+
 /// Select dirty routes that are not already queued or executing. An update to
 /// an in-flight route keeps it dirty; its old result is discarded by revision.
 pub(super) fn take_dirty_budget_excluding(

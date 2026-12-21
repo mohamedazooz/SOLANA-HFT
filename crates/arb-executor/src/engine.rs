@@ -21,7 +21,7 @@ use arb_strategy::costs::{
 };
 use arb_strategy::evaluation::dynamic_tip_lamports;
 use arb_strategy::graph::{
-    converge_multi_hop_tip_with_sizing_scored_and_impact_limit, MultiHopRoute, MAX_ROUTE_HOPS,
+    converge_multi_hop_tip_with_sizing_scored, MultiHopRoute, MAX_ROUTE_HOPS,
 };
 use arb_strategy::optimizer::SizingBounds;
 use arb_strategy::risk::{PoolExposureLedger, RiskGate, RiskLedger, RiskLimits};
@@ -1238,7 +1238,7 @@ impl Engine {
                 Ok(tip)
             };
 
-            let convergence = match converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
+            let convergence = match converge_multi_hop_tip_with_sizing_scored(
                 route,
                 self.flash.as_ref(),
                 self.dex.as_ref(),
@@ -1248,7 +1248,6 @@ impl Engine {
                 &mut costs,
                 compute_tip,
                 MAX_DYNAMIC_TIP_SIZING_PASSES,
-                Some(self.risk.max_price_impact_bps),
                 |candidate, modeled_tip_lamports| {
                     landing_ev_score_parts(
                         candidate.gross_profit_raw,
@@ -1428,7 +1427,7 @@ impl Engine {
             )?;
             Ok(clamp_tip_to_floor(tip, tip_floor, tip_cap))
         };
-        let convergence = converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
+        let convergence = converge_multi_hop_tip_with_sizing_scored(
             route,
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -1438,7 +1437,6 @@ impl Engine {
             &mut costs,
             compute_tip,
             MAX_DYNAMIC_TIP_SIZING_PASSES,
-            Some(self.risk.max_price_impact_bps),
             |candidate, modeled_tip_lamports| {
                 landing_ev_score_parts(
                     candidate.gross_profit_raw,
