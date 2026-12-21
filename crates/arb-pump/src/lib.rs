@@ -316,40 +316,22 @@ fn pump_fee_bps(
     global: &GlobalState,
     fee_config: Option<&PumpFeeConfig>,
 ) -> ArbResult<(u64, u64)> {
-    if curve.creator == Pubkey::default() {
-        if let Some(config) = fee_config {
-            let market_cap = u128::from(curve.virtual_quote_reserves)
-                .checked_mul(STANDARD_MINT_SUPPLY)
-                .ok_or_else(|| {
-                    ArbError::Protocol("pump market-cap multiplication overflow".into())
-                })?
-                / u128::from(curve.virtual_token_reserves);
-            let first = config
-                .fee_tiers
-                .first()
-                .ok_or_else(|| ArbError::Protocol("pump fee config has no fee tiers".into()))?;
-            let selected = if market_cap < first.market_cap_threshold {
-                first
-            } else {
-                config
-                    .fee_tiers
-                    .iter()
-                    .rev()
-                    .find(|tier| market_cap >= tier.market_cap_threshold)
-                    .unwrap_or(first)
-            };
-            return Ok((selected.protocol_fee_bps, 0));
-        }
-        return Ok((global.fee_basis_points, 0));
-    }
-    let Some(config) = fee_config else {
-        return Ok((global.fee_basis_points, global.creator_fee_basis_points));
-    };
     if curve.virtual_token_reserves == 0 {
         return Err(ArbError::Protocol(
             "pump market cap cannot be computed with zero virtual token reserves".into(),
         ));
     }
+    let creator_exists = curve.creator != Pubkey::default();
+    let Some(config) = fee_config else {
+        return Ok((
+            global.fee_basis_points,
+            if creator_exists {
+                global.creator_fee_basis_points
+            } else {
+                0
+            },
+        ));
+    };
     let market_cap = u128::from(curve.virtual_quote_reserves)
         .checked_mul(STANDARD_MINT_SUPPLY)
         .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
@@ -368,21 +350,14 @@ fn pump_fee_bps(
             .find(|tier| market_cap >= tier.market_cap_threshold)
             .unwrap_or(first)
     };
-    Ok((selected.protocol_fee_bps, selected.creator_fee_bps))
-}
-
-fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
-    if bps == 0 || amount == 0 {
-        return Ok(0);
-    }
-    let product = u128::from(amount)
-        .checked_mul(u128::from(bps))
-        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
-    let fee = product
-        .checked_add(u128::from(FEE_DENOM - 1))
-        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?
-        / u128::from(FEE_DENOM);
-    u64::try_from(fee).map_err(|_| ArbError::Protocol("pump fee exceeds u64".into()))
+    Ok((
+        selected.protocol_fee_bps,
+        if creator_exists {
+            selected.creator_fee_bps
+        } else {
+            0
+        },
+    ))
 }
 
 /// Exact integer quote and fee breakdown for the documented buyExactSolIn path.
