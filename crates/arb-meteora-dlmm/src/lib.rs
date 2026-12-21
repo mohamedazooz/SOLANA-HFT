@@ -835,9 +835,12 @@ impl MeteoraDlmmAdapter {
             match quote_exact_in(
                 *pool, lb_pair, amount_in, swap_for_y, subset, bitmap_ext, clock, mint_x, mint_y,
             ) {
-                Ok(quote) if quote.amount_left == 0 => return Ok(prefix.to_vec()),
-                // Partial success is not executable: keep walking the prefix.
-                Ok(_) | Err(_) => continue,
+                // The pinned commons::quote_exact_in implementation loops until
+                // the input is fully consumed and returns Err("Pool out of liquidity")
+                // if it cannot obtain another bin array. SwapExactInQuote intentionally
+                // exposes no amount_left field; therefore Ok is the full-fill signal.
+                Ok(_) => return Ok(prefix.to_vec()),
+                Err(_) => continue,
             }
         }
 
@@ -2003,18 +2006,9 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 &mint_x,
                 &mint_y,
             ) {
-                Ok(q) if q.amount_left != 0 => {
-                    // The SDK returns a partial quote when loaded arrays run
-                    // out. The on-chain program rejects NotConsumingFullAmountIn.
-                    if take_count < max_take && loaded_count == usize::from(take_count) {
-                        take_count = take_count.saturating_mul(2).min(max_take);
-                        continue;
-                    }
-                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                        "DLMM quote cannot consume the full input: {} raw units remain after {} bin arrays",
-                        q.amount_left, loaded_count
-                    ))));
-                }
+                // The pinned commons implementation only returns Ok after its
+                // amount_left loop reaches zero; exhaustion is an Err. Keep this
+                // success path fail-closed and do not inspect a non-existent field.
                 Ok(q) => {
                     let traversed_aux_accounts = Self::commons_traversed_bin_arrays(
                         pool,
