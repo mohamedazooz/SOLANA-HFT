@@ -200,7 +200,7 @@ struct PumpFeeTier {
     market_cap_threshold: u128,
     protocol_fee_bps: u64,
     creator_fee_bps: u64,
- }
+}
 
 #[derive(Debug, Clone)]
 struct PumpFeeConfig {
@@ -279,10 +279,9 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
                 "pump fee tier total {total} bps exceeds 10000"
             )));
         }
-        if fee_tiers
-            .last()
-            .is_some_and(|previous: &PumpFeeTier| previous.market_cap_threshold > market_cap_threshold)
-        {
+        if fee_tiers.last().is_some_and(|previous: &PumpFeeTier| {
+            previous.market_cap_threshold > market_cap_threshold
+        }) {
             return Err(ArbError::Protocol(
                 "pump fee tiers are not sorted by market-cap threshold".into(),
             ));
@@ -337,9 +336,7 @@ fn pump_fee_bps(
     let (protocol_fee_bps, scheduled_creator_fee_bps) = if let Some(config) = fee_config {
         let market_cap = u128::from(curve.virtual_quote_reserves)
             .checked_mul(u128::from(curve.token_total_supply))
-            .ok_or_else(|| {
-                ArbError::Protocol("pump market-cap multiplication overflow".into())
-            })?
+            .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
             / u128::from(curve.virtual_token_reserves);
         let first = config
             .fee_tiers
@@ -364,10 +361,8 @@ fn pump_fee_bps(
     } else {
         0
     };
-    let creator_fee_bps = if creator_exists
-        && global.creator_fee_configurable
-        && curve.creator_fee_bps > 0
-    {
+    let creator_fee_bps =
+        if creator_exists && global.creator_fee_configurable && curve.creator_fee_bps > 0 {
         if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
             return Err(ArbError::Protocol(format!(
                 "pump creator fee {} bps exceeds configured maximum {}",
@@ -567,11 +562,7 @@ impl DexAdapter for PumpFunAdapter {
         let token_program = mint_snapshot.owner;
         if token_program != spl_token_program() && token_program != token_2022_program() {
             return Err(ArbError::Decode(DecodeError::Owner {
-                expected: format!(
-                    "{} or {}",
-                    spl_token_program(),
-                    token_2022_program()
-                ),
+                expected: format!("{} or {}", spl_token_program(), token_2022_program()),
                 actual: token_program.to_string(),
             }));
         }
@@ -597,10 +588,11 @@ impl DexAdapter for PumpFunAdapter {
         if let Some(mint) = find_mint_for_curve(self, pool, bootstrap) {
             required.push(mint);
         }
+        // Current buyExactSolIn/sell instructions require this PDA.
+        required.push(self.fee_config_pda());
         Ok(DiscoveredKeys {
             required,
-            // The fee-program docs allow Global bps when FeeConfig is absent.
-            optional: vec![self.fee_config_pda()],
+            optional: Vec::new(),
         })
     }
 
@@ -638,12 +630,11 @@ impl DexAdapter for PumpFunAdapter {
             )));
         }
         let fee_config_pda = self.fee_config_pda();
-        let fee_config = view
-            .get(&fee_config_pda)
-            .map(decode_fee_config)
-            .transpose()?;
+        // FeeConfig is required by the current Pump instruction IDL.
+        // Never quote with legacy Global fees when the transaction passes it.
+        let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
         let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &global, fee_config.as_ref())?;
+            pump_fee_bps(&curve, &global, Some(&fee_config))?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -674,10 +665,7 @@ impl DexAdapter for PumpFunAdapter {
         // Validate the mint owner and use its actual Token Program/decimals;
         // Pump create_v2 coins may be Token-2022 rather than classic SPL Token.
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
-        let mut required_accounts = vec![*pool, self.global_pda(), mint];
-        if fee_config.is_some() {
-            required_accounts.push(fee_config_pda);
-        }
+        let required_accounts = vec![*pool, self.global_pda(), mint, fee_config_pda];
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
@@ -713,11 +701,7 @@ impl DexAdapter for PumpFunAdapter {
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
-            traversed_aux_accounts: if fee_config.is_some() {
-                vec![self.global_pda(), fee_config_pda]
-            } else {
-                vec![self.global_pda()]
-            },
+            traversed_aux_accounts: vec![self.global_pda(), fee_config_pda],
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
@@ -764,13 +748,7 @@ impl DexAdapter for PumpFunAdapter {
         let mint_snap = view.require(&mint)?;
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
         let fee_config_pda = self.fee_config_pda();
-        if quote.required_accounts.contains(&fee_config_pda) {
-            let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
-        } else if view.get(&fee_config_pda).is_some() {
-            return Err(ArbError::Protocol(
-                "pump FeeConfig appeared after quote; refresh the quote before building".into(),
-            ));
-        }
+        let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
         let token_program = mint_snap.owner;
         let associated_bonding_curve = associated_token_address(pool, &token_program, &mint);
         let creator_vault = Pubkey::find_program_address(
@@ -957,10 +935,7 @@ mod tests {
         )
     }
 
-    fn fee_config_snapshot(
-        pubkey: Pubkey,
-        tiers: &[(u128, u64, u64, u64)],
-    ) -> AccountSnapshot {
+    fn fee_config_snapshot(pubkey: Pubkey, tiers: &[(u128, u64, u64, u64)]) -> AccountSnapshot {
         let mut data = vec![0u8; 65];
         data[..8].copy_from_slice(&FEE_CONFIG_DISC);
         data[8] = 1; // bump
@@ -990,10 +965,10 @@ mod tests {
 
     #[test]
     fn fee_config_decodes_sorted_tiers_and_selects_market_cap_band() {
-        let snapshot = fee_config_snapshot(Pubkey::new_unique(), &[
-            (0, 0, 100, 50),
-            (10_000_000_000_000, 0, 80, 20),
-        ]);
+        let snapshot = fee_config_snapshot(
+            Pubkey::new_unique(),
+            &[(0, 0, 100, 50), (10_000_000_000_000, 0, 80, 20)],
+        );
         let config = decode_fee_config(&snapshot).expect("fee config decode");
         let curve = BondingCurve {
             virtual_token_reserves: 1_000_000_000_000,
@@ -1020,10 +995,7 @@ mod tests {
             pump_fee_bps(&curve, &global, Some(&config)).unwrap(),
             (80, 20)
         );
-        assert_eq!(
-            pump_fee_bps(&curve, &global, None).unwrap(),
-            (250, 125)
-        );
+        assert_eq!(pump_fee_bps(&curve, &global, None).unwrap(), (250, 125));
         let no_creator = BondingCurve {
             creator: Pubkey::default(),
             ..curve
@@ -1066,10 +1038,10 @@ mod tests {
         wrong_owner.owner = PUMP_PROGRAM_ID;
         assert!(decode_fee_config(&wrong_owner).is_err());
 
-        let unsorted = fee_config_snapshot(Pubkey::new_unique(), &[
-            (10_000, 0, 100, 50),
-            (0, 0, 100, 50),
-        ]);
+        let unsorted = fee_config_snapshot(
+            Pubkey::new_unique(),
+            &[(10_000, 0, 100, 50), (0, 0, 100, 50)],
+        );
         assert!(decode_fee_config(&unsorted).is_err());
 
         let invalid_total = fee_config_snapshot(Pubkey::new_unique(), &[(0, 9_000, 1_000, 1)]);
