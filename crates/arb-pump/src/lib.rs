@@ -239,8 +239,8 @@ fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
 
 /// Decode the fee-program account using the published FeeConfig layout:
 /// discriminator, bump, admin, flat fees, dynamic fee tiers, stable tiers,
-/// and exotic flat fees. The instruction always passes the FeeConfig PDA;
-/// if the account is absent, the documented Global fee-bps fallback applies.
+/// and exotic flat fees. Current buyExactSolIn/sell instructions require this
+/// account, so missing or malformed FeeConfig state always rejects the quote.
 fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
     if snap.owner != FEE_PROGRAM {
         return Err(ArbError::Decode(DecodeError::Owner {
@@ -376,12 +376,20 @@ fn pump_fee_bps(
     Ok((protocol_fee_bps, creator_fee_bps))
 }
 
+/// Ceiling fee in basis points using checked wide arithmetic.
 fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
+    if bps > FEE_DENOM {
+        return Err(ArbError::Protocol(format!(
+            "pump fee bps {bps} exceeds denominator {FEE_DENOM}"
+        )));
+    }
     let numerator = u128::from(amount)
         .checked_mul(u128::from(bps))
-        .and_then(|value| value.checked_add(u128::from(FEE_DENOM - 1)))
         .ok_or_else(|| ArbError::Protocol("pump fee multiplication overflow".into()))?;
-    let fee = numerator / u128::from(FEE_DENOM);
+    let fee = numerator
+        .checked_add(u128::from(FEE_DENOM - 1))
+        .ok_or_else(|| ArbError::Protocol("pump fee rounding overflow".into()))?
+        / u128::from(FEE_DENOM);
     u64::try_from(fee).map_err(|_| ArbError::Protocol("pump fee exceeds u64".into()))
 }
 
@@ -580,10 +588,11 @@ impl DexAdapter for PumpFunAdapter {
         if let Some(mint) = find_mint_for_curve(self, pool, bootstrap) {
             required.push(mint);
         }
+        // Current buyExactSolIn/sell instructions require this PDA.
+        required.push(self.fee_config_pda());
         Ok(DiscoveredKeys {
             required,
-            // The fee-program docs allow Global bps when FeeConfig is absent.
-            optional: vec![self.fee_config_pda()],
+            optional: Vec::new(),
         })
     }
 
@@ -621,12 +630,10 @@ impl DexAdapter for PumpFunAdapter {
             )));
         }
         let fee_config_pda = self.fee_config_pda();
-        let fee_config = view
-            .get(&fee_config_pda)
-            .map(decode_fee_config)
-            .transpose()?;
-        let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &global, fee_config.as_ref())?;
+        // FeeConfig is required by the current Pump instruction IDL.
+        // Never quote with legacy Global fees when the transaction passes it.
+        let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
+        let (protocol_fee_bps, creator_fee_bps) = pump_fee_bps(&curve, &global, Some(&fee_config))?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -657,10 +664,7 @@ impl DexAdapter for PumpFunAdapter {
         // Validate the mint owner and use its actual Token Program/decimals;
         // Pump create_v2 coins may be Token-2022 rather than classic SPL Token.
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
-        let mut required_accounts = vec![*pool, self.global_pda(), mint];
-        if fee_config.is_some() {
-            required_accounts.push(fee_config_pda);
-        }
+        let required_accounts = vec![*pool, self.global_pda(), mint, fee_config_pda];
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
@@ -696,11 +700,7 @@ impl DexAdapter for PumpFunAdapter {
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
-            traversed_aux_accounts: if fee_config.is_some() {
-                vec![self.global_pda(), fee_config_pda]
-            } else {
-                vec![self.global_pda()]
-            },
+            traversed_aux_accounts: vec![self.global_pda(), fee_config_pda],
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
@@ -747,13 +747,7 @@ impl DexAdapter for PumpFunAdapter {
         let mint_snap = view.require(&mint)?;
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
         let fee_config_pda = self.fee_config_pda();
-        if quote.required_accounts.contains(&fee_config_pda) {
-            let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
-        } else if view.get(&fee_config_pda).is_some() {
-            return Err(ArbError::Protocol(
-                "pump FeeConfig appeared after quote; refresh the quote before building".into(),
-            ));
-        }
+        let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
         let token_program = mint_snap.owner;
         let associated_bonding_curve = associated_token_address(pool, &token_program, &mint);
         let creator_vault = Pubkey::find_program_address(
@@ -944,7 +938,6 @@ mod tests {
         let mut data = vec![0u8; 65];
         data[..8].copy_from_slice(&FEE_CONFIG_DISC);
         data[8] = 1; // bump
-                     // flatFees: lp, protocol, creator bps (not used for bonding curves)
         data[41..49].copy_from_slice(&0u64.to_le_bytes());
         data[49..57].copy_from_slice(&100u64.to_le_bytes());
         data[57..65].copy_from_slice(&50u64.to_le_bytes());
@@ -1064,6 +1057,8 @@ mod tests {
         curve[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
         curve[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
         curve[40..48].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+        let creator = Pubkey::new_unique();
+        curve[49..81].copy_from_slice(creator.as_ref());
         let mut global = vec![0u8; GLOBAL_LEN];
         global[..8].copy_from_slice(&GLOBAL_DISC);
         global[105..113].copy_from_slice(&100u64.to_le_bytes());

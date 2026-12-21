@@ -2194,7 +2194,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             && all_feeds_healthy
             && (!feed_healthy || account_store.is_uncertain())
             && last_account_store_recovery
-                .map_or(true, |last| last.elapsed() >= Duration::from_secs(2))
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
         {
             last_account_store_recovery = Some(Instant::now());
             match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
