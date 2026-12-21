@@ -1962,6 +1962,41 @@ mod tests {
         );
         let error = a.decode_pool(&wrong_pda.1).unwrap_err().to_string();
         assert!(error.contains(&canonical.to_string()) || error.contains("PoolState PDA"));
+
+        // create_customizable_pool_v2 uses an extra u16 LE seed when nonzero.
+        let seed_index = 7u16;
+        let seed_bytes = seed_index.to_le_bytes();
+        let seeded_pda = Pubkey::find_program_address(
+            &[
+                b"pool",
+                config.as_ref(),
+                mint_0.as_ref(),
+                mint_1.as_ref(),
+                seed_bytes.as_ref(),
+            ],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let mut seeded_data = pool_data(
+            config,
+            mint_0,
+            mint_1,
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            get_sqrt_price_at_tick(5).unwrap(),
+            5,
+            1_000_000,
+            bmp1024(&[512]),
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        seeded_data[391..393].copy_from_slice(&seed_bytes);
+        let seeded_pool = snap(seeded_pda, crate::CLMM_PROGRAM_ID, seeded_data);
+        let decoded = a.decode_pool(&seeded_pool.1).expect("nonzero seed-index PDA");
+        assert_eq!(decoded.seed_index, seed_index);
     }
 
     #[test]
