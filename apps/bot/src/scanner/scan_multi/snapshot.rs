@@ -133,12 +133,21 @@ pub(super) fn live_or_rpc_snapshot_view(
         }
     }
 
-    let view = fetch_snapshot_view(urls, requested_keys)?;
-    if !store.is_uncertain() {
-        if let Err(error) = store.cache_snapshot_view(&view) {
-            eprintln!("scanner account-store cache rejected RPC snapshot: {error}");
-        }
+    // A live-feed fault is not a reason to quote from an unrelated HTTP
+    // snapshot. Recovery is performed by the scanner control loop using a
+    // complete snapshot and replace_from_snapshot_view; quote workers fail
+    // closed until that recovery succeeds.
+    if store.is_uncertain() {
+        return Err("live account state is uncertain; RPC recovery is required before quoting".into());
     }
+
+    let view = fetch_snapshot_view(urls, requested_keys)?;
+    store.validate_rpc_snapshot_view(&view)?;
+    store.cache_snapshot_view(&view)?;
+    // The WS head can advance while the RPC batches are in flight. Recheck
+    // after cache application so a racing fork/disconnect or stale response
+    // cannot escape into exact quote evaluation.
+    store.validate_rpc_snapshot_view(&view)?;
     Ok(view)
 }
 
