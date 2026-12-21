@@ -47,6 +47,7 @@ const FEE_CONFIG_SEED_KEY: [u8; 32] = [
 ];
 
 /// Restricted SOL-quoted Pump bonding-curve adapter using the current public IDL.
+/// Fee selection, creator overrides and buy instruction bytes follow the live IDL.
 #[derive(Debug, Clone, Copy)]
 pub struct PumpFunAdapter {
     program_id: Pubkey,
