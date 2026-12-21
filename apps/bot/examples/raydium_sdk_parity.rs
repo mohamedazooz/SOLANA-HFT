@@ -59,20 +59,29 @@ fn fetch_shared_view(
                 .find(|pool| pool["poolId"] == pool_key.to_string())
         })
         .ok_or("shared snapshot pool entry missing")?;
-    let expected_cluster = if network == "mainnet-beta" { "mainnet" } else { network };
-    let snapshot_cluster = root["cluster"].as_str().ok_or("shared snapshot cluster missing")?;
+    let expected_cluster = if network == "mainnet-beta" {
+        "mainnet"
+    } else {
+        network
+    };
+    let snapshot_cluster = root["cluster"]
+        .as_str()
+        .ok_or("shared snapshot cluster missing")?;
     if snapshot_cluster != expected_cluster {
         return Err(format!(
             "shared snapshot cluster {snapshot_cluster} does not match selected cluster {expected_cluster}"
-        ).into());
+        )
+        .into());
     }
-    let snapshot_program = Pubkey::from_str(
-        pool["programId"].as_str().ok_or("shared snapshot programId missing")?
-    )?;
+    let snapshot_program_text = pool["programId"]
+        .as_str()
+        .ok_or("shared snapshot programId missing")?;
+    let snapshot_program = Pubkey::from_str(snapshot_program_text)?;
     if snapshot_program != *expected_program_id {
         return Err(format!(
             "shared snapshot program {snapshot_program} does not match selected CLMM program {expected_program_id}"
-        ).into());
+        )
+        .into());
     }
     let snapshot = &pool["sharedSnapshot"];
     if snapshot["format"] != "solana-hft-raydium-snapshot-v1" {
