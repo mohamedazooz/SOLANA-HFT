@@ -81,7 +81,7 @@ jobs:
           # This SDK snapshot has legacy transitive npm dependencies. Keep its
           # native optional accelerators disabled in CI; the JS quote path is
           # the parity target and remains deterministic.
-          npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false --no-audit --no-fund --ignore-scripts @raydium-io/raydium-sdk-v2@0.2.87-alpha
+          npm install --prefix "$RUNNER_TEMP/raydium-sdk-v2" --no-save --package-lock=false --no-audit --no-fund --ignore-scripts @raydium-io/raydium-sdk-v2@0.2.88-alpha
 
       - name: Generate live quotes with Raydium SDK V2
         if: github.event_name == 'pull_request'
