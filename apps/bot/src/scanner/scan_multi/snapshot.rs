@@ -19,7 +19,7 @@ fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
     providers.sort_by_key(|(_, url)| {
         entries
             .get(*url)
-            .map(|(latency_ns, samples)| latency_ns / u128::from((*samples).max(1)))
+            .map(|(latency_ns, _samples)| *latency_ns)
             .unwrap_or(u128::MAX)
     });
     providers
@@ -349,9 +349,12 @@ mod rpc_client_cache_tests {
         let slow = "http://snapshot-slow.invalid".to_string();
         super::record_snapshot_provider_latency(&slow, Duration::from_millis(900), true);
         super::record_snapshot_provider_latency(&fast, Duration::from_millis(40), true);
-        let ordered = super::ordered_snapshot_providers(&[slow.clone(), fast.clone()]);
+        let unknown = "http://snapshot-unknown.invalid".to_string();
+        let ordered =
+            super::ordered_snapshot_providers(&[slow.clone(), unknown.clone(), fast.clone()]);
         assert_eq!(ordered[0].1, &fast);
         assert_eq!(ordered[1].1, &slow);
+        assert_eq!(ordered[2].1, &unknown);
     }
 
     #[test]
