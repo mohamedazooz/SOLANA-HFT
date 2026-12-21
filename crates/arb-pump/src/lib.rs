@@ -34,7 +34,6 @@ const BONDING_CURVE_LEN: usize = 206;
 const GLOBAL_LEN: usize = 1104;
 const FEE_CONFIG_DISC: [u8; 8] = [143, 52, 146, 187, 219, 123, 76, 155];
 const MAX_FEE_TIERS: usize = 64;
-const STANDARD_MINT_SUPPLY: u128 = 1_000_000_000_000_000;
 
 const BUY_EXACT_SOL_IN_IX: [u8; 8] = [56, 252, 116, 8, 158, 223, 205, 95];
 const SELL_IX: [u8; 8] = [51, 230, 133, 164, 1, 127, 131, 173];
@@ -83,6 +82,8 @@ impl PumpFunAdapter {
 struct BondingCurve {
     virtual_token_reserves: u64,
     virtual_quote_reserves: u64,
+    token_total_supply: u64,
+    creator_fee_bps: u64,
     complete: bool,
     is_mayhem_mode: bool,
     is_cashback_coin: bool,
@@ -97,6 +98,8 @@ struct GlobalState {
     fee_recipient: Pubkey,
     fee_basis_points: u64,
     creator_fee_basis_points: u64,
+    creator_fee_configurable: bool,
+    max_configurable_creator_fee_bps: u64,
     block0_tax_bps: u64,
 }
 
@@ -149,6 +152,8 @@ fn decode_curve(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Bondin
     Ok(BondingCurve {
         virtual_token_reserves: read_u64(&snap.data, 8)?,
         virtual_quote_reserves: read_u64(&snap.data, 16)?,
+        token_total_supply: read_u64(&snap.data, 40)?,
+        creator_fee_bps: read_u64(&snap.data, 115)?,
         complete: snap.data[48] != 0,
         is_mayhem_mode: snap.data[81] != 0,
         is_cashback_coin: snap.data[82] != 0,
@@ -182,6 +187,8 @@ fn decode_global(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Globa
         fee_recipient: read_pubkey(&snap.data, 41)?,
         fee_basis_points: read_u64(&snap.data, 105)?,
         creator_fee_basis_points: read_u64(&snap.data, 154)?,
+        creator_fee_configurable: snap.data[1045] != 0,
+        max_configurable_creator_fee_bps: read_u64(&snap.data, 1046)?,
         block0_tax_bps: read_u64(&snap.data, 1096)?,
     })
 }
@@ -323,7 +330,7 @@ fn pump_fee_bps(
     let creator_exists = curve.creator != Pubkey::default();
     let config = fee_config;
     let market_cap = u128::from(curve.virtual_quote_reserves)
-        .checked_mul(STANDARD_MINT_SUPPLY)
+        .checked_mul(u128::from(curve.token_total_supply))
         .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
         / u128::from(curve.virtual_token_reserves);
     let first = config
@@ -340,14 +347,26 @@ fn pump_fee_bps(
             .find(|tier| market_cap >= tier.market_cap_threshold)
             .unwrap_or(first)
     };
-    Ok((
-        selected.protocol_fee_bps,
-        if creator_exists {
-            selected.creator_fee_bps
-        } else {
-            0
-        },
-    ))
+    let scheduled_creator_fee = if creator_exists {
+        selected.creator_fee_bps
+    } else {
+        0
+    };
+    let creator_fee_bps = if creator_exists
+        && global.creator_fee_configurable
+        && curve.creator_fee_bps > 0
+    {
+        if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
+            return Err(ArbError::Protocol(format!(
+                "pump creator fee {} bps exceeds configured maximum {}",
+                curve.creator_fee_bps, global.max_configurable_creator_fee_bps
+            )));
+        }
+        curve.creator_fee_bps
+    } else {
+        scheduled_creator_fee
+    };
+    Ok((selected.protocol_fee_bps, creator_fee_bps))
 }
 
 /// Exact integer quote and fee breakdown for the documented buyExactSolIn path.
