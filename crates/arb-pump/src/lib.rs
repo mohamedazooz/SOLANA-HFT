@@ -719,6 +719,15 @@ impl DexAdapter for PumpFunAdapter {
             ))
         })?;
         let mint_snap = view.require(&mint)?;
+        let _mint_identity = self.mint_identity(pool, view, &mint)?;
+        let fee_config_pda = self.fee_config_pda();
+        if quote.required_accounts.contains(&fee_config_pda) {
+            let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
+        } else if view.get(&fee_config_pda).is_some() {
+            return Err(ArbError::Protocol(
+                "pump fee config appeared after quote; refresh the quote before building".into(),
+            ));
+        }
         let token_program = mint_snap.owner;
         let associated_bonding_curve = associated_token_address(pool, &token_program, &mint);
         let creator_vault = Pubkey::find_program_address(
@@ -797,6 +806,10 @@ fn associated_token_address(owner: &Pubkey, token_program: &Pubkey, mint: &Pubke
 
 fn spl_token_program() -> Pubkey {
     Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+}
+
+fn token_2022_program() -> Pubkey {
+    Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
 }
 
 fn arb_math_mul_div(amount_out: u64, amount_in: u64) -> Option<u128> {
