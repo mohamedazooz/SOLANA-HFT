@@ -707,6 +707,7 @@ fn walk_pool(spacing: u16) -> ClmmPoolState {
         open_time: 1,
         dynamic_fee_enabled: false,
         dynamic_fee_info: None,
+        seed_index: 0,
         tick_array_bitmap: Bitmap1024::from_limbs([0; 16]),
     }
 }
