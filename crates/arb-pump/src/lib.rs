@@ -1,7 +1,8 @@
 //! Pump.fun bonding-curve adapter.
 //!
-//! Quote math follows the official `buyExactSolIn` formulas in
-//! `pump-fun/pump-public-docs` at `e244b35ba70864c029411e81ed1bbd4dee4d2926`.
+//! Quote math follows the current Pump public IDL and fee-program docs: dynamic
+//! market-cap fee tiers when the fee-config PDA exists, legacy Global fees only
+//! when it is absent, and exact integer rounding for buy/sell.
 //! Sell uses the same virtual-reserve constant-product curve, then deducts
 //! protocol and creator fees with the documented ceiling. Mayhem, cashback,
 //! holder-reward, completed, and non-SOL-quoted curves are rejected.
@@ -31,6 +32,9 @@ const FEE_DENOM: u64 = 10_000;
 const BONDING_CURVE_LEN: usize = 206;
 /// Current documented `Global` length including discriminator.
 const GLOBAL_LEN: usize = 1104;
+const FEE_CONFIG_DISC: [u8; 8] = [143, 52, 146, 187, 219, 123, 76, 155];
+const MAX_FEE_TIERS: usize = 64;
+const STANDARD_MINT_SUPPLY: u128 = 1_000_000_000_000_000;
 
 const BUY_EXACT_SOL_IN_IX: [u8; 8] = [56, 252, 116, 8, 158, 223, 205, 95];
 const SELL_IX: [u8; 8] = [51, 230, 133, 164, 1, 127, 131, 173];
@@ -80,7 +84,6 @@ struct BondingCurve {
     is_cashback_coin: bool,
     quote_mint: Pubkey,
     creator: Pubkey,
-    creator_fee_bps: u64,
     is_holder_reward: bool,
     created_at_slot: u64,
 }
@@ -147,7 +150,6 @@ fn decode_curve(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Bondin
         is_cashback_coin: snap.data[82] != 0,
         quote_mint: read_pubkey(&snap.data, 83)?,
         creator: read_pubkey(&snap.data, 49)?,
-        creator_fee_bps: read_u64(&snap.data, 115)?,
         is_holder_reward: snap.data[124] != 0,
         created_at_slot: read_u64(&snap.data, 166)?,
     })
@@ -178,6 +180,160 @@ fn decode_global(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Globa
         creator_fee_basis_points: read_u64(&snap.data, 154)?,
         block0_tax_bps: read_u64(&snap.data, 1096)?,
     })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PumpFeeTier {
+    market_cap_threshold: u128,
+    protocol_fee_bps: u64,
+    creator_fee_bps: u64,
+    lp_fee_bps: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PumpFeeConfig {
+    fee_tiers: Vec<PumpFeeTier>,
+}
+
+fn read_u32(data: &[u8], offset: usize) -> ArbResult<u32> {
+    let bytes = data.get(offset..offset + 4).ok_or_else(|| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 4,
+            got: data.len(),
+        })
+    })?;
+    Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 4,
+            got: data.len(),
+        })
+    })?))
+}
+
+fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
+    let bytes = data.get(offset..offset + 16).ok_or_else(|| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 16,
+            got: data.len(),
+        })
+    })?;
+    Ok(u128::from_le_bytes(bytes.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 16,
+            got: data.len(),
+        })
+    })?))
+}
+
+/// Decode the fee-program account using the published FeeConfig layout:
+/// discriminator, bump, admin, flat fees, dynamic fee tiers, stable tiers,
+/// and exotic flat fees. The fee config is optional on-chain; a present but
+/// malformed/wrong-owner account is never treated as absent.
+fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
+    if snap.owner != FEE_PROGRAM {
+        return Err(ArbError::Decode(DecodeError::Owner {
+            expected: FEE_PROGRAM.to_string(),
+            actual: snap.owner.to_string(),
+        }));
+    }
+    if snap.data.get(..8) != Some(&FEE_CONFIG_DISC) {
+        return Err(ArbError::Decode(DecodeError::Discriminator {
+            expected: FEE_CONFIG_DISC,
+            actual: snap.data.iter().take(8).copied().collect(),
+        }));
+    }
+    // bump + admin + flatFees precede the Borsh Vec<FeeTier>.
+    let mut offset = 65usize;
+    let count = usize::try_from(read_u32(&snap.data, offset)?)
+        .map_err(|_| ArbError::Protocol("pump fee tier count exceeds usize".into()))?;
+    offset += 4;
+    if count == 0 || count > MAX_FEE_TIERS {
+        return Err(ArbError::Protocol(format!(
+            "pump fee config has invalid tier count {count}"
+        )));
+    }
+    let mut fee_tiers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let market_cap_threshold = read_u128(&snap.data, offset)?;
+        let lp_fee_bps = read_u64(&snap.data, offset + 16)?;
+        let protocol_fee_bps = read_u64(&snap.data, offset + 24)?;
+        let creator_fee_bps = read_u64(&snap.data, offset + 32)?;
+        let total = lp_fee_bps
+            .checked_add(protocol_fee_bps)
+            .and_then(|value| value.checked_add(creator_fee_bps))
+            .ok_or_else(|| ArbError::Protocol("pump fee tier bps overflow".into()))?;
+        if total > FEE_DENOM {
+            return Err(ArbError::Protocol(format!(
+                "pump fee tier total {total} bps exceeds 10000"
+            )));
+        }
+        if fee_tiers
+            .last()
+            .is_some_and(|previous: &PumpFeeTier| previous.market_cap_threshold > market_cap_threshold)
+        {
+            return Err(ArbError::Protocol(
+                "pump fee tiers are not sorted by market-cap threshold".into(),
+            ));
+        }
+        fee_tiers.push(PumpFeeTier {
+            market_cap_threshold,
+            protocol_fee_bps,
+            creator_fee_bps,
+            lp_fee_bps,
+        });
+        offset = offset
+            .checked_add(40)
+            .ok_or_else(|| ArbError::Protocol("pump fee config offset overflow".into()))?;
+    }
+    // Validate the following stable-fee vector and trailing exotic fees too;
+    // a truncated layout must not be accepted as a valid dynamic schedule.
+    let stable_count = usize::try_from(read_u32(&snap.data, offset)?)
+        .map_err(|_| ArbError::Protocol("pump stable fee tier count exceeds usize".into()))?;
+    if stable_count > MAX_FEE_TIERS {
+        return Err(ArbError::Protocol(format!(
+            "pump fee config has invalid stable tier count {stable_count}"
+        )));
+    }
+    offset = offset
+        .checked_add(4)
+        .and_then(|value| value.checked_add(stable_count.checked_mul(40)?))
+        .ok_or_else(|| ArbError::Protocol("pump stable fee config offset overflow".into()))?;
+    if snap.data.len() < offset.saturating_add(24) {
+        return Err(ArbError::Decode(DecodeError::TooShort {
+            need: offset.saturating_add(24),
+            got: snap.data.len(),
+        }));
+    }
+    Ok(PumpFeeConfig { fee_tiers })
+}
+
+fn pump_fee_bps(
+    curve: &BondingCurve,
+    global: &GlobalState,
+    fee_config: Option<&PumpFeeConfig>,
+) -> ArbResult<(u64, u64)> {
+    let Some(config) = fee_config else {
+        return Ok((global.fee_basis_points, global.creator_fee_basis_points));
+    };
+    let market_cap = u128::from(curve.virtual_quote_reserves)
+        .checked_mul(STANDARD_MINT_SUPPLY)
+        .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
+        / u128::from(curve.virtual_token_reserves.max(1));
+    let first = config
+        .fee_tiers
+        .first()
+        .ok_or_else(|| ArbError::Protocol("pump fee config has no fee tiers".into()))?;
+    let selected = if market_cap < first.market_cap_threshold {
+        first
+    } else {
+        config
+            .fee_tiers
+            .iter()
+            .rev()
+            .find(|tier| market_cap >= tier.market_cap_threshold)
+            .unwrap_or(first)
+    };
+    Ok((selected.protocol_fee_bps, selected.creator_fee_bps))
 }
 
 fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
