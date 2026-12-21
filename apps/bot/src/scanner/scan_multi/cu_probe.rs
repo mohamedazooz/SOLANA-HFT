@@ -98,7 +98,6 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
         adapters.push(Arc::new(damm.clone()));
     }
     adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
-    adapters.push(Arc::new(OrcaWhirlpoolAdapter::new(slot_skew)));
     let dex_router = MultiDexRouter::new(adapters)?;
 
     // Devnet DLMM pools are mostly empty, so probe Raydium-legged routes

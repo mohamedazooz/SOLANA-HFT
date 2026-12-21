@@ -676,7 +676,6 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
         || hint == "Pump"
-        || hint == "Orca-Whirlpool"
     {
         return Some(hint.to_string());
     }
@@ -691,8 +690,6 @@ fn classify_dex(row: &Value) -> Option<String> {
         Some("DAMM-V2".to_string())
     } else if program == arb_pump::PUMP_PROGRAM_ID {
         Some("Pump".to_string())
-    } else if program == arb_orca_whirlpool::WHIRLPOOL_PROGRAM_ID {
-        Some("Orca-Whirlpool".to_string())
     } else if hint == "Meteora-DLMM" {
         Some(hint.to_string())
     } else {
