@@ -292,7 +292,16 @@ fn view_with_token_2022_x_mint(f: &Fixture, mint_data: Vec<u8>) -> SnapshotView 
         .map(|key| f.view.get(key).expect("snapshot").clone())
         .collect::<Vec<_>>();
     for snapshot in &mut snapshots {
-        if snapshot.pubkey == lb_pair.token_x_mint {
+        if snapshot.pubkey == f.pool {
+            // LbPairExtension::get_token_programs reads the two on-chain
+            // token-program flag bytes. Keep fixture account owners and the
+            // decoded protocol flags consistent when switching mint X to 2022.
+            let mut pool_data = snapshot.data.to_vec();
+            let mut updated_pair: LbPair = bytemuck::pod_read_unaligned(&pool_data[8..]);
+            updated_pair.token_mint_x_program_flag = 1;
+            pool_data[8..].copy_from_slice(bytemuck::bytes_of(&updated_pair));
+            snapshot.data = Arc::from(pool_data);
+        } else if snapshot.pubkey == lb_pair.token_x_mint {
             snapshot.owner = spl_token_2022::ID;
             snapshot.data = Arc::from(mint_data.clone());
         } else if snapshot.pubkey == lb_pair.reserve_x {
