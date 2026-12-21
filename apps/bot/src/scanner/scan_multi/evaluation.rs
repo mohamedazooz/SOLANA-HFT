@@ -1,5 +1,5 @@
 use super::*;
-use arb_errors::RiskRejection;
+use arb_errors::{ArbError, RiskRejection};
 use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
@@ -186,6 +186,20 @@ fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
         .all(|key| available.binary_search(key).is_ok())
 }
 
+fn is_retryable_route_error(error: &(dyn Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<ArbError>(),
+        Some(
+            ArbError::Provider(_)
+                | ArbError::Snapshot(_)
+                | ArbError::State(_)
+                | ArbError::Ingestion(_)
+                | ArbError::Io(_)
+                | ArbError::Json(_)
+        )
+    )
+}
+
 pub(super) fn evaluate_candidate(
     urls: &[String],
     candidate: &Candidate,
@@ -238,21 +252,14 @@ pub(super) fn evaluate_candidate(
                 let rejection_code = quote_rejection_reason(&raw_reason);
                 let snapshot_drift =
                     raw_reason.contains("changed while discovering its quote account set");
-                let snapshot_transport_failed =
-                    raw_reason.contains("coherent same-slot route snapshot failed");
-                if (snapshot_drift || snapshot_transport_failed) && drift_retries < 1 {
+                let retryable = is_retryable_route_error(error.as_ref());
+                if retryable && drift_retries < 1 {
                     drift_retries += 1;
                     eprintln!(
-                        "route snapshot retry ({drift_retries}/1): {}",
-                        if snapshot_drift {
-                            "account set changed during discovery"
-                        } else {
-                            "coherent snapshot transport failed"
-                        }
+                        "retryable route state/provider failure ({drift_retries}/1)"
                     );
-                    if snapshot_transport_failed {
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                    }
+                    // Do not sleep in the quote worker: provider backoff and
+                    // endpoint rotation belong to the transport layer.
                     continue;
                 }
                 let reason = if snapshot_drift {
@@ -1952,3 +1959,25 @@ mod evaluation_helper_tests {
         assert!(validate_candidate_route(&valid_three_hop).is_ok());
     }
 }
+
+#[cfg(test)]
+mod retry_classification_tests {
+    use super::is_retryable_route_error;
+    use arb_errors::{ArbError, ProviderError};
+    use std::error::Error;
+
+    #[test]
+    fn provider_transport_errors_are_retryable() {
+        let error: Box<dyn Error> =
+            Box::new(ArbError::Provider(ProviderError::Transport("timeout".into())));
+        assert!(is_retryable_route_error(error.as_ref()));
+    }
+
+    #[test]
+    fn protocol_rejections_are_not_retried() {
+        let error: Box<dyn Error> =
+            Box::new(ArbError::Protocol("unsupported pool state".into()));
+        assert!(!is_retryable_route_error(error.as_ref()));
+    }
+}
+
