@@ -196,20 +196,16 @@ fn run() -> Result<Value, Box<dyn Error>> {
         .unwrap_or_else(|_| if url.contains("devnet") { "devnet".into() } else { "mainnet".into() })
         .trim()
         .to_ascii_lowercase();
-    let program_text = match std::env::var("RAYDIUM_CLMM_PROGRAM_ID") {
-        Ok(program) if !program.trim().is_empty() => program,
-        _ => match network.as_str() {
-            "devnet" => DEVNET_PROGRAM.to_owned(),
-            "mainnet" | "mainnet-beta" => MAINNET_PROGRAM.to_owned(),
-            _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
-        },
+    let program_id = match network.as_str() {
+        "devnet" => Pubkey::from_str(DEVNET_PROGRAM)?,
+        "mainnet" | "mainnet-beta" => Pubkey::from_str(MAINNET_PROGRAM)?,
+        _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
     };
     let rpc = RpcClient::new_with_timeout_and_commitment(
         url,
         Duration::from_secs(30),
         CommitmentConfig::confirmed(),
     );
-    let program_id = Pubkey::from_str(&program_text)?;
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
