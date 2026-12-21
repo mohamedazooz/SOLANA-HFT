@@ -309,18 +309,18 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    // Cache dependency keys only, never account bytes. Every evaluation still
-    // fetches a fresh same-slot snapshot before it discovers or quotes a route.
-    let cached_dependencies = cached_route_dependencies(candidate);
-    let warm_dependency_cache_hit = cached_dependencies
-        .as_ref()
-        .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
-    let bootstrap_keys = match cached_dependencies {
-        Some(keys) if warm_dependency_cache_hit => keys,
-        _ => base_keys.clone(),
-    };
+    // Bootstrap only the route's fixed pool/mint/reserve set. Dynamic
+    // TickArray/BinArray dependencies are discovered from these live pool
+    // states below; cached dependency lists may contain absent optional PDAs.
+    let bootstrap_keys = base_keys.clone();
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = live_or_rpc_snapshot_view(urls, &bootstrap_keys, account_store, confirmed_ws_keys)?;
+    let bootstrap = live_or_rpc_snapshot_view(
+        urls,
+        &bootstrap_keys,
+        &[],
+        account_store,
+        confirmed_ws_keys,
+    )?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -374,7 +374,13 @@ fn evaluate_candidate_inner(
     let discovery_view = if discovery_view_reused_bootstrap {
         bootstrap.clone()
     } else {
-        live_or_rpc_snapshot_view(urls, &first_keys, account_store, confirmed_ws_keys)?
+        live_or_rpc_snapshot_view(
+            urls,
+            &first_keys,
+            &initial_all.optional,
+            account_store,
+            confirmed_ws_keys,
+        )?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
         0
@@ -408,6 +414,16 @@ fn evaluate_candidate_inner(
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
     let final_keys = merge_discovered_keys(&first_keys, &refined_all, &empty, &refined_flash);
+    let mut final_optional_set = initial_all
+        .optional
+        .iter()
+        .chain(refined_all.optional.iter())
+        .copied()
+        .collect::<HashSet<_>>();
+    for required in refined_all.required.iter().chain(refined_flash.iter()) {
+        final_optional_set.remove(required);
+    }
+    let final_optional_keys = final_optional_set.into_iter().collect::<Vec<_>>();
     monitored_keys.extend(
         final_keys
             .iter()
@@ -422,7 +438,13 @@ fn evaluate_candidate_inner(
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
     } else {
-        live_or_rpc_snapshot_view(urls, &final_keys, account_store, confirmed_ws_keys)?
+        live_or_rpc_snapshot_view(
+            urls,
+            &final_keys,
+            &final_optional_keys,
+            account_store,
+            confirmed_ws_keys,
+        )?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
         0
