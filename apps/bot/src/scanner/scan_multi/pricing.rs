@@ -134,44 +134,30 @@ fn cached_priority_fee_samples(
         }
     }
 
-    let mut errors = Vec::new();
-    for (provider_index, url) in rpc_urls.iter().take(max_providers).enumerate() {
-        let rpc = shared_rpc_client(url, Duration::from_millis(timeout_ms));
-        match rpc.get_recent_prioritization_fees(&accounts) {
-            Ok(entries) => {
-                let samples = entries
-                    .into_iter()
-                    .map(|entry| entry.prioritization_fee)
-                    .collect::<Vec<_>>();
-                if samples.is_empty() {
-                    errors.push(format!(
-                        "provider #{} returned no recent prioritization-fee samples",
-                        provider_index + 1
-                    ));
-                    continue;
+    // Sampling goes through the shared quota-managed transport, which
+    // centralizes failover, cooldowns and per-provider quota (ADR 0007).
+    let urls: Vec<String> = rpc_urls.iter().take(max_providers).cloned().collect();
+    let failure = match shared_scanner_transport(&urls, Duration::from_millis(timeout_ms))
+        .map_err(|error| error.to_string())
+        .and_then(|transport| {
+            get_recent_prioritization_fees(&transport, &accounts).map_err(|error| error.to_string())
+        }) {
+        Ok(samples) if !samples.is_empty() => {
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 1_024 {
+                    guard.clear();
                 }
-                if let Ok(mut guard) = cache.lock() {
-                    if guard.len() >= 1_024 {
-                        guard.clear();
-                    }
-                    guard.insert(accounts.clone(), (Instant::now(), Ok(samples.clone())));
-                }
-                return Ok(samples);
+                guard.insert(accounts.clone(), (Instant::now(), Ok(samples.clone())));
             }
-            Err(error) => errors.push(format!(
-                "provider #{}: {}",
-                provider_index + 1,
-                error.to_string().replace(url, "<redacted-rpc-endpoint>")
-            )),
+            return Ok(samples);
         }
-    }
-    let error = if errors.is_empty() {
+        Ok(_) => "provider returned no recent prioritization-fee samples".to_string(),
+        Err(error) => error,
+    };
+    let error = if urls.is_empty() {
         "no HTTP RPC endpoint is configured for priority-fee sampling".to_string()
     } else {
-        format!(
-            "priority-fee sampling failed across the bounded provider set: {}",
-            errors.join("; ")
-        )
+        format!("priority-fee sampling failed across the bounded provider set: {failure}")
     };
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 1_024 {
