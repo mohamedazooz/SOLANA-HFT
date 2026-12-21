@@ -8,8 +8,12 @@ const Decimal = require("decimal.js");
 const endpoint = process.env.RAYDIUM_RPC_HTTP_URL
   || process.env.DEVNET_RPC_HTTP_URL
   || "https://api.devnet.solana.com";
-const cluster = process.env.RAYDIUM_NETWORK
-  || (endpoint.includes("devnet") ? "devnet" : "mainnet");
+const requestedCluster = (process.env.RAYDIUM_NETWORK
+  || (endpoint.includes("devnet") ? "devnet" : "mainnet")).toLowerCase();
+const cluster = requestedCluster === "mainnet-beta" ? "mainnet" : requestedCluster;
+if (cluster !== "devnet" && cluster !== "mainnet") {
+  throw new Error("RAYDIUM_NETWORK must be devnet or mainnet");
+}
 const defaultDevnetPools = [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
