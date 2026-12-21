@@ -202,6 +202,9 @@ fn run() -> Result<Value, Box<dyn Error>> {
         })
         .trim()
         .to_ascii_lowercase();
+    if network != "devnet" && url.contains("devnet") {
+        return Err("RAYDIUM_NETWORK selects Mainnet but RAYDIUM_RPC_HTTP_URL points to Devnet".into());
+    }
     let program_id = match network.as_str() {
         "devnet" => Pubkey::from_str(DEVNET_PROGRAM)?,
         "mainnet" | "mainnet-beta" => Pubkey::from_str(MAINNET_PROGRAM)?,
