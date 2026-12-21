@@ -385,3 +385,25 @@ Full list: `rg '#\[test\]' crates/arb-meteora-dlmm/tests/fixtures.rs`.
 Tracked in [`OPEN_QUESTIONS.md`](OPEN_QUESTIONS.md): on-chain program source parity, invalid collect-fee mode policy, and whether to add simulateTransaction harness for mainnet pools.
 
 **Audit completion:** Documentation-only pass; adapter logic unchanged. Re-run `cargo test -p arb-meteora-dlmm` after any change to pin, adapter, or fixtures.
+### Exact-in full-consumption invariant (verified against pinned commons)
+
+`commons::quote_exact_in` can return `Ok(QuoteExactInResult)` when the supplied bin-array
+prefix is exhausted before the requested input is consumed. The result exposes
+`amount_left`; the pinned SDK documentation/source states that this value is
+the input the pool could not consume, and the on-chain swap rejects a non-zero
+value with `NotConsumingFullAmountIn`. Therefore `Ok` is not sufficient evidence
+of an executable exact-in quote.
+
+The adapter now:
+- accepts a quote only when `amount_left == 0`;
+- expands the loaded bin-array budget when the current bounded set is exhausted;
+- rejects when the budget is exhausted and input remains; and
+- selects the shortest remaining-account prefix only when that prefix also
+  produces `amount_left == 0`.
+
+Evidence: pinned `commons` revision `1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1`,
+`QuoteExactInResult.amount_left` and `quote_exact_in` in
+`Solana-DeFi-Knowledge/04-REFERENCES/MeteoraAg-dlmm-pro-sdk-commons-src-quote.rs`
+(commit mirror `3e3347185b73db158a9994c1aa9a09f7719e22fe`). The test
+`quote_rejects_partial_input_consumption_when_bin_arrays_run_out` proves the
+adapter does not turn a partial fill into a route quote.
