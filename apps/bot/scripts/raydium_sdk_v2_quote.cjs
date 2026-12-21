@@ -34,6 +34,15 @@ function digest(data) {
   return createHash("sha256").update(data).digest("hex");
 }
 
+function deriveTickArrayPda(poolId, startTickIndex, programId) {
+  const startBytes = Buffer.alloc(4);
+  startBytes.writeInt32LE(startTickIndex, 0);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), poolId.toBuffer(), startBytes],
+    programId,
+  )[0];
+}
+
 function findNextInitializedTick(tickArrayCache, tickCurrent, tickSpacing, zeroForOne) {
   const candidates = [];
   for (const array of Object.values(tickArrayCache || {})) {
@@ -142,10 +151,30 @@ function installImmutableSnapshotRpc(connection, snapshot) {
     const tickArrays = Object.values(tickData[poolId] || {})
       .map((entry) => entry.address)
       .filter(Boolean);
+    const poolPublicKey = new PublicKey(poolId);
     const [extensionPda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("pool_tick_array_bitmap_extension"), new PublicKey(poolId).toBuffer()],
+      [Buffer.from("pool_tick_array_bitmap_extension"), poolPublicKey.toBuffer()],
       computePoolInfo.programId,
     );
+    // Rust discovery can request initialized directional TickArray PDAs that
+    // the SDK's initial tickData cache did not materialize. Include the bounded
+    // active+directional candidate set in the immutable shared snapshot so Rust
+    // never tries to fetch a missing optional account after the snapshot freeze.
+    const tickArraySpan = computePoolInfo.tickSpacing * 60;
+    if (!Number.isInteger(tickArraySpan) || tickArraySpan <= 0) {
+      throw new Error("invalid Raydium tick-array span");
+    }
+    const activeArrayStart = Math.floor(computePoolInfo.tickCurrent / tickArraySpan) * tickArraySpan;
+    const candidateTickArrayStarts = new Set();
+    for (let index = 0; index < 8; index += 1) {
+      candidateTickArrayStarts.add(activeArrayStart - index * tickArraySpan);
+      candidateTickArrayStarts.add(activeArrayStart + index * tickArraySpan);
+    }
+    const candidateTickArrayEntries = [...candidateTickArrayStarts].map((startTickIndex) => ({
+      startTickIndex,
+      address: deriveTickArrayPda(poolPublicKey, startTickIndex, computePoolInfo.programId),
+    }));
+    const candidateTickArrayKeys = candidateTickArrayEntries.map((entry) => entry.address);
     const fixedSnapshotKeys = [
       new PublicKey(poolId),
       computePoolInfo.ammConfig.id,
@@ -157,12 +186,22 @@ function installImmutableSnapshotRpc(connection, snapshot) {
       computePoolInfo.exBitmapAccount,
       ...computePoolInfo.rewardInfos.map((reward) => reward.mint).filter((mint) => !mint.equals(PublicKey.default)),
     ];
-    const digestKeys = [...fixedSnapshotKeys, extensionPda, ...tickArrays, SYSVAR_CLOCK_PUBKEY];
-    const tickArrayStartByAddress = new Map(
-      Object.values(tickData[poolId] || {}).map((entry) => [
+    const digestKeys = [
+      ...fixedSnapshotKeys,
+      extensionPda,
+      ...tickArrays,
+      ...candidateTickArrayKeys,
+      SYSVAR_CLOCK_PUBKEY,
+    ];
+    const tickArrayStartByAddress = new Map([
+      ...Object.values(tickData[poolId] || {}).map((entry) => [
         entry.address.toBase58(), entry.startTickIndex,
       ]),
-    );
+      ...candidateTickArrayEntries.map((entry) => [
+        entry.address.toBase58(),
+        entry.startTickIndex,
+      ]),
+    ]);
     const snapshotBefore = await readDigests(connection, digestKeys);
     const clockAccount = snapshotBefore.accounts[SYSVAR_CLOCK_PUBKEY.toBase58()];
     if (!clockAccount) throw new Error("Devnet Clock sysvar unavailable");
@@ -234,6 +273,7 @@ function installImmutableSnapshotRpc(connection, snapshot) {
       } : null,
       extensionPda: extensionPda.toBase58(),
       tickArrayCount: tickArrays.length,
+      candidateTickArrayCount: candidateTickArrayKeys.length,
       quotes: [],
     };
     const directions = [
