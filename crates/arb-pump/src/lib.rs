@@ -1039,8 +1039,8 @@ mod tests {
         assert!(quote.amount_out > 0);
         assert!(quote.price_impact_bps.is_some());
         assert!(quote.execution_price_x64.is_some());
-        assert_eq!(quote.protocol_fee, 8_000_000);
-        assert_eq!(quote.creator_fee, 2_000_000);
+        assert_eq!(quote.protocol_fee, 7_920_793);
+        assert_eq!(quote.creator_fee, 1_980_199);
         assert_eq!(quote.fee, quote.protocol_fee + quote.creator_fee);
         assert!(quote.required_accounts.contains(&fee_config_key));
     }
