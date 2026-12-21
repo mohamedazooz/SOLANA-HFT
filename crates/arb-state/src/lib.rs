@@ -431,9 +431,12 @@ impl AccountStore {
                 }));
             }
             if live_snapshot.slot.0 == rpc_slot
-                && live_snapshot.write_version.0 > rpc_snapshot.write_version.0
-                && live_snapshot.data_digest() != rpc_snapshot.data_digest()
+                && (live_snapshot.owner != rpc_snapshot.owner
+                    || live_snapshot.data_digest() != rpc_snapshot.data_digest())
             {
+                // RPC does not expose write_version. A same-slot disagreement
+                // is therefore ambiguous even if the WS provider also omitted
+                // write_version; never choose one copy heuristically.
                 return Err(ArbError::State(StateError::Uncertain));
             }
         }
