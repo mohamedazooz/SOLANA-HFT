@@ -1274,12 +1274,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
+    let account_store = Arc::new(AccountStore::new());
+    let confirmed_ws_keys = Arc::new(RwLock::new(HashSet::<Pubkey>::new()));
     let quote_workers = start_quote_workers(
         parallel_reeval_workers,
         rpc_urls.clone(),
         Arc::clone(&dex_router),
         Arc::new(flash_source.clone()),
         max_price_impact_limit_bps,
+        Arc::clone(&account_store),
+        Arc::clone(&confirmed_ws_keys),
     )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
