@@ -546,9 +546,15 @@ impl AccountStore {
             }));
         }
         let clock_slot = clock_snapshot.slot.0;
+        let sysvar_slot = u64::from_le_bytes(
+            clock_snapshot.data[0..8]
+                .try_into()
+                .map_err(|_| ArbError::State(StateError::Uncertain))?,
+        );
         // Slot notifications can arrive before the Clock account update. Do
-        // not manufacture a newer Clock context while that gap is unresolved.
-        if clock_slot != self.head_slot() {
+        // not manufacture a newer Clock context while that gap is unresolved,
+        // and reject a Clock payload inconsistent with its account update slot.
+        if clock_slot != self.head_slot() || sysvar_slot != clock_slot {
             return Err(ArbError::State(StateError::Uncertain));
         }
         let epoch = u64::from_le_bytes(
