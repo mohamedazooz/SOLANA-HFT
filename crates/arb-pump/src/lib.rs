@@ -983,6 +983,14 @@ mod tests {
             pump_fee_bps(&curve, &global, None).unwrap(),
             (250, 125)
         );
+        let no_creator = BondingCurve {
+            creator: Pubkey::default(),
+            ..curve
+        };
+        assert_eq!(
+            pump_fee_bps(&no_creator, &global, Some(&config)).unwrap(),
+            (80, 0)
+        );
     }
 
     #[test]
