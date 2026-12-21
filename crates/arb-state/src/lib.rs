@@ -1059,7 +1059,9 @@ mod tests {
         let behind_live_head = SnapshotView::new(clock(99), HashMap::new());
         assert!(matches!(
             store.validate_rpc_snapshot_view(&behind_live_head),
-            Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: 1 }))
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 1
+            }))
         ));
         store.set_live_feed_active(false);
 
