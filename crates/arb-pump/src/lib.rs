@@ -231,8 +231,8 @@ fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
 
 /// Decode the fee-program account using the published FeeConfig layout:
 /// discriminator, bump, admin, flat fees, dynamic fee tiers, stable tiers,
-/// and exotic flat fees. The fee config is optional on-chain; a present but
-/// malformed/wrong-owner account is never treated as absent.
+/// and exotic flat fees. The current Pump buyExactSolIn/sell instructions
+/// require this account; malformed or missing data always rejects.
 fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
     if snap.owner != FEE_PROGRAM {
         return Err(ArbError::Decode(DecodeError::Owner {
@@ -313,8 +313,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
 
 fn pump_fee_bps(
     curve: &BondingCurve,
-    global: &GlobalState,
-    fee_config: Option<&PumpFeeConfig>,
+    fee_config: &PumpFeeConfig,
 ) -> ArbResult<(u64, u64)> {
     if curve.virtual_token_reserves == 0 {
         return Err(ArbError::Protocol(
@@ -322,16 +321,7 @@ fn pump_fee_bps(
         ));
     }
     let creator_exists = curve.creator != Pubkey::default();
-    let Some(config) = fee_config else {
-        return Ok((
-            global.fee_basis_points,
-            if creator_exists {
-                global.creator_fee_basis_points
-            } else {
-                0
-            },
-        ));
-    };
+    let config = fee_config;
     let market_cap = u128::from(curve.virtual_quote_reserves)
         .checked_mul(STANDARD_MINT_SUPPLY)
         .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
@@ -559,6 +549,7 @@ impl DexAdapter for PumpFunAdapter {
         if let Some(mint) = find_mint_for_curve(self, pool, bootstrap) {
             required.push(mint);
         }
+        required.push(self.fee_config_pda());
         Ok(DiscoveredKeys {
             required,
             // Current buyExactSolIn/sell IDL requires FeeConfig.
@@ -605,7 +596,7 @@ impl DexAdapter for PumpFunAdapter {
         // this required account.
         let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
         let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &global, Some(&fee_config))?;
+            pump_fee_bps(&curve, &fee_config)?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -963,19 +954,15 @@ mod tests {
             block0_tax_bps: 0,
         };
         assert_eq!(
-            pump_fee_bps(&curve, &global, Some(&config)).unwrap(),
+            pump_fee_bps(&curve, &config).unwrap(),
             (80, 20)
-        );
-        assert_eq!(
-            pump_fee_bps(&curve, &global, None).unwrap(),
-            (250, 125)
         );
         let no_creator = BondingCurve {
             creator: Pubkey::default(),
             ..curve
         };
         assert_eq!(
-            pump_fee_bps(&no_creator, &global, Some(&config)).unwrap(),
+            pump_fee_bps(&no_creator, &config).unwrap(),
             (80, 0)
         );
     }
