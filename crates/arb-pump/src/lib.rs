@@ -47,7 +47,7 @@ const FEE_CONFIG_SEED_KEY: [u8; 32] = [
     210, 255, 59, 101, 93, 43, 182, 253, 109, 24, 176,
 ];
 
-/// Bonding-curve adapter pinned to the official public docs revision.
+/// Restricted SOL-quoted Pump bonding-curve adapter using the current public IDL.
 #[derive(Debug, Clone, Copy)]
 pub struct PumpFunAdapter {
     program_id: Pubkey,
@@ -319,10 +319,15 @@ fn pump_fee_bps(
     let Some(config) = fee_config else {
         return Ok((global.fee_basis_points, global.creator_fee_basis_points));
     };
+    if curve.virtual_token_reserves == 0 {
+        return Err(ArbError::Protocol(
+            "pump market cap cannot be computed with zero virtual token reserves".into(),
+        ));
+    }
     let market_cap = u128::from(curve.virtual_quote_reserves)
         .checked_mul(STANDARD_MINT_SUPPLY)
         .ok_or_else(|| ArbError::Protocol("pump market-cap multiplication overflow".into()))?
-        / u128::from(curve.virtual_token_reserves.max(1));
+        / u128::from(curve.virtual_token_reserves);
     let first = config
         .fee_tiers
         .first()
