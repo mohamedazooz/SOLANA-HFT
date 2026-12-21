@@ -742,7 +742,13 @@ impl DexAdapter for PumpFunAdapter {
         let mint_snap = view.require(&mint)?;
         let _mint_identity = self.mint_identity(pool, view, &mint)?;
         let fee_config_pda = self.fee_config_pda();
-        let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
+        if quote.required_accounts.contains(&fee_config_pda) {
+            let _ = decode_fee_config(view.require(&fee_config_pda)?)?;
+        } else if view.get(&fee_config_pda).is_some() {
+            return Err(ArbError::Protocol(
+                "pump FeeConfig appeared after quote; refresh the quote before building".into(),
+            ));
+        }
         let token_program = mint_snap.owner;
         let associated_bonding_curve = associated_token_address(pool, &token_program, &mint);
         let creator_vault = Pubkey::find_program_address(
