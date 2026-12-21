@@ -1052,5 +1052,23 @@ mod tests {
         assert_eq!(quote.creator_fee, 1_980_199);
         assert_eq!(quote.fee, quote.protocol_fee + quote.creator_fee);
         assert!(quote.required_accounts.contains(&fee_config_key));
+
+        let user = Pubkey::new_unique();
+        let user_token_in = Pubkey::new_unique();
+        let user_token_out = Pubkey::new_unique();
+        let instruction = adapter
+            .build_swap_instruction(
+                &curve_key,
+                &view,
+                &quote,
+                quote.amount_out.saturating_sub(1),
+                &user,
+                &user_token_in,
+                &user_token_out,
+            )
+            .expect("current Pump buy instruction");
+        assert_eq!(&instruction.data[..8], &BUY_EXACT_SOL_IN_IX);
+        assert_eq!(instruction.data.len(), 26);
+        assert_eq!(&instruction.data[24..], &[0, 0]);
     }
 }
