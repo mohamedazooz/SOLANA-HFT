@@ -594,25 +594,27 @@ impl DexAdapter for PumpFunAdapter {
                 "pump curve {pool}: block-0 tax is active and the payer exemption cannot be proven"
             )));
         }
-        let creator_fee_bps = if curve.creator_fee_bps > 0 {
-            curve.creator_fee_bps
-        } else {
-            global.creator_fee_basis_points
-        };
-        let amount_out = if swap_for_y.0 {
-            quote_sell_tokens(
+        let fee_config_pda = self.fee_config_pda();
+        let fee_config = view
+            .get(&fee_config_pda)
+            .map(decode_fee_config)
+            .transpose()?;
+        let (protocol_fee_bps, creator_fee_bps) =
+            pump_fee_bps(&curve, &global, fee_config.as_ref())?;
+        let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
+            quote_sell_tokens_components(
                 amount_in,
                 curve.virtual_token_reserves,
                 curve.virtual_quote_reserves,
-                global.fee_basis_points,
+                protocol_fee_bps,
                 creator_fee_bps,
             )?
         } else {
-            quote_buy_exact_sol_in(
+            quote_buy_exact_sol_in_components(
                 amount_in,
                 curve.virtual_token_reserves,
                 curve.virtual_quote_reserves,
-                global.fee_basis_points,
+                protocol_fee_bps,
                 creator_fee_bps,
             )?
         };
@@ -626,7 +628,13 @@ impl DexAdapter for PumpFunAdapter {
                 "pump curve {pool}: token mint is absent from the snapshot"
             ))
         })?;
-        let required_accounts = vec![*pool, self.global_pda(), mint];
+        // Validate the mint owner and use its actual Token Program/decimals;
+        // Pump create_v2 coins may be Token-2022 rather than classic SPL Token.
+        let _mint_identity = self.mint_identity(pool, view, &mint)?;
+        let mut required_accounts = vec![*pool, self.global_pda(), mint];
+        if fee_config.is_some() {
+            required_accounts.push(fee_config_pda);
+        }
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
             .map(|key| view.require(key))
@@ -647,10 +655,12 @@ impl DexAdapter for PumpFunAdapter {
         Ok(ProtocolQuote {
             amount_out,
             consumed_input: amount_in,
-            fee: 0,
+            fee: protocol_fee
+                .checked_add(creator_fee)
+                .ok_or_else(|| ArbError::Protocol("pump aggregate fee overflow".into()))?,
             fee_mint: WSOL_MINT,
-            protocol_fee: 0,
-            creator_fee: 0,
+            protocol_fee,
+            creator_fee,
             creator_fee_mint: WSOL_MINT,
             creator_fee_on_output: swap_for_y.0,
             input_transfer_fee: 0,
@@ -660,7 +670,11 @@ impl DexAdapter for PumpFunAdapter {
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
-            traversed_aux_accounts: vec![self.global_pda()],
+            traversed_aux_accounts: if fee_config.is_some() {
+                vec![self.global_pda(), fee_config_pda]
+            } else {
+                vec![self.global_pda()]
+            },
             required_accounts,
             provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
         })
