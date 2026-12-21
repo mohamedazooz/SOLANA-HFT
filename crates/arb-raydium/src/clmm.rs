@@ -1995,7 +1995,9 @@ mod tests {
         );
         seeded_data[391..393].copy_from_slice(&seed_bytes);
         let seeded_pool = snap(seeded_pda, crate::CLMM_PROGRAM_ID, seeded_data);
-        let decoded = a.decode_pool(&seeded_pool.1).expect("nonzero seed-index PDA");
+        let decoded = a
+            .decode_pool(&seeded_pool.1)
+            .expect("nonzero seed-index PDA");
         assert_eq!(decoded.seed_index, seed_index);
     }
 
