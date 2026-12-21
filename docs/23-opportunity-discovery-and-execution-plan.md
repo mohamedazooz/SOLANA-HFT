@@ -68,10 +68,10 @@ signed transaction.
 
 ### Part 2 — new venues
 
-1. Orca uses `orca_whirlpools_core` 2.1.1, which has no Solana SDK dependency,
-   plus official Whirlpool account layout and `swap_v2`. Adaptive-fee pools
-   and dynamic tick arrays stay rejected until an oracle and variable layout
-   are loaded.
+1. Orca is disabled pending written licensing permission. Do not add
+   `orca_whirlpools_core` or re-enable its adapter until the permission is
+   documented, the source revision is pinned, and quote/instruction parity
+   is proven against official fixtures.
 2. Add Phoenix only after the order-book decode, lot size, and fill quote are
    pinned and fail-closed.
 3. Pump.fun quotes the official `buyExactSolIn` / sell curve and builds the
