@@ -989,6 +989,32 @@ mod tests {
             pump_fee_bps(&no_creator, &global, &config).unwrap(),
             (80, 0)
         );
+        let configured_curve = BondingCurve {
+            creator_fee_bps: 300,
+            ..curve
+        };
+        let configurable_global = GlobalState {
+            creator_fee_configurable: true,
+            max_configurable_creator_fee_bps: 400,
+            ..global
+        };
+        assert_eq!(
+            pump_fee_bps(&configured_curve, &configurable_global, &config).unwrap(),
+            (80, 300)
+        );
+        let disabled_gate = GlobalState {
+            creator_fee_configurable: false,
+            ..configurable_global
+        };
+        assert_eq!(
+            pump_fee_bps(&configured_curve, &disabled_gate, &config).unwrap(),
+            (80, 20)
+        );
+        let out_of_range_curve = BondingCurve {
+            creator_fee_bps: 500,
+            ..curve
+        };
+        assert!(pump_fee_bps(&out_of_range_curve, &configurable_global, &config).is_err());
     }
 
     #[test]
