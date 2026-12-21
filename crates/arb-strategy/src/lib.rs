@@ -354,6 +354,23 @@ pub fn evaluate_loop(
     )
 }
 
+/// Reject a quote that did not debit the complete exact-in input. Multi-hop
+/// graph evaluation already enforces this contract; the fixed two-leg path
+/// must enforce the same invariant before composing repayment and PnL.
+fn validate_full_input_consumption(
+    leg: &str,
+    requested_input: u64,
+    quote: &ProtocolQuote,
+) -> ArbResult<()> {
+    if quote.consumed_input != requested_input {
+        return Err(ArbError::Routing(format!(
+            "{leg} exact-in quote consumed {} raw units, but the route supplied {requested_input}; partial input consumption is unsupported",
+            quote.consumed_input
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_loop_with_directions(
     loop_def: &ArbLoop,
@@ -380,12 +397,14 @@ pub(crate) fn evaluate_loop_with_directions(
     let dir_b = resolved.dir_b;
 
     let leg_a = dex.quote_exact_in(&loop_def.pool_a, view, loan_amount, dir_a.swap_for_y)?;
+    validate_full_input_consumption("leg A", loan_amount, &leg_a)?;
     if leg_a.amount_out == 0 {
         return Err(ArbError::Routing(
             "leg A produces zero output; pool has no liquidity in range".into(),
         ));
     }
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
+    validate_full_input_consumption("leg B", leg_a.amount_out, &leg_b)?;
     if leg_b.amount_out == 0 {
         return Err(ArbError::Routing(
             "leg B produces zero output; swap size is below the executable minimum".into(),
@@ -807,5 +826,52 @@ mod min_profit_floor_tests {
             effective_min_net_profit_raw(42, 0, &mint, None),
             Ok(value) if value == 42
         ));
+    }
+}
+
+#[cfg(test)]
+mod quote_input_contract_tests {
+    use super::{validate_full_input_consumption, ProtocolQuote, UnixTimestampNs};
+    use arb_types::{ProviderId, QuoteProvenance, Slot, SwapForY};
+    use solana_pubkey::Pubkey;
+
+    fn quote(consumed_input: u64) -> ProtocolQuote {
+        ProtocolQuote {
+            amount_out: 90,
+            consumed_input,
+            fee: 0,
+            fee_mint: Pubkey::default(),
+            protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_mint: Pubkey::default(),
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64: None,
+            price_impact_bps: None,
+            next_initialized_tick: None,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts: Vec::new(),
+            provenance: QuoteProvenance {
+                slot: Slot(1),
+                provider: ProviderId::new("quote-input-contract-test"),
+                account_digests: Vec::new(),
+                computed_at_ns: UnixTimestampNs(1),
+            },
+        }
+    }
+
+    #[test]
+    fn exact_in_quote_must_debit_the_complete_requested_input() {
+        assert!(validate_full_input_consumption("leg A", 100, &quote(100)).is_ok());
+
+        let error = validate_full_input_consumption("leg B", 100, &quote(99))
+            .expect_err("partial exact-in quote must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("leg B"), "{message}");
+        assert!(message.contains("consumed 99"), "{message}");
+        assert!(message.contains("supplied 100"), "{message}");
     }
 }

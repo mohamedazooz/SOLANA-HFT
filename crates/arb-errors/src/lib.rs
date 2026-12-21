@@ -220,6 +220,8 @@ pub enum RiskRejection {
     PriorityFeeCap { requested: u64, cap: u64 },
     #[error("daily loss limit reached: loss {loss} lamports >= limit {limit}")]
     DailyLossLimit { loss: u64, limit: u64 },
+    #[error("hourly loss limit reached: loss {loss} lamports >= limit {limit}")]
+    HourlyLossLimit { loss: u64, limit: u64 },
     #[error("trade rate limit reached: {count} trades in {window_ms} ms >= limit {limit}")]
     TradeRateLimit {
         count: u32,

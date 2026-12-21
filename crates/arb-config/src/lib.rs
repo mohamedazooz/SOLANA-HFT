@@ -27,12 +27,23 @@ pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
 /// `max(on-chain flash_loan_fee_sf, this floor)` and never mutates reserve state.
 pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
 
+/// Minimum legal flash-loan principal (raw loan-mint units). The kLend
+/// minimum origination fee of one raw unit requires `amount > fee`, so
+/// amounts below 2 are rejected by sizing and execution paths.
+pub const MIN_LOAN_AMOUNT: u64 = 2;
+
+/// Default landing-prior ("p_land") used when no measurement exists,
+/// in basis points (25% of the outcome probability).
+pub const DEFAULT_LANDING_PRIOR_BPS: u16 = 2_500;
+
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
-/// configuration path (env/profile clamping in `env.rs`, hard rejection in
+/// configuration path (env/profile clamping in `env.rs`), hard rejection in
 /// `validate.rs`), so no profile, JSON file, or override can run canary mode
 /// with production-scale exposure.
 pub const CANARY_MAX_NOTIONAL_RAW: u64 = 100_000_000;
+pub const CANARY_MAX_NOTIONAL_LAMPORTS: u64 = 2_000_000_000;
 pub const CANARY_MAX_DAILY_LOSS_LAMPORTS: u64 = 100_000_000;
+pub const CANARY_MAX_HOURLY_LOSS_LAMPORTS: u64 = 25_000_000;
 pub const CANARY_MAX_TRADES_PER_MINUTE: u32 = 10;
 
 /// Secret configuration value whose Debug representation is always redacted.
@@ -226,6 +237,10 @@ pub enum ConfigOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
+    /// Maximum borrowed notional measured in WSOL lamports, converted into
+    /// this loan mint's raw units using the fresh reserve/route valuation.
+    /// This normalizes the cap across tokens with different decimals.
+    pub max_notional_lamports: u64,
     /// Reject when conservative net profit (raw units of the loop loan mint)
     /// is below this. `0` (default) imposes no margin beyond full cost
     /// coverage: a plan still needs to repay principal plus every modeled
@@ -278,6 +293,8 @@ pub struct RiskConfig {
     pub max_price_impact_bps: u32,
     /// Maximum realized daily loss in lamports before new trades are blocked.
     pub max_daily_loss_lamports: u64,
+    /// Maximum realized loss in the trailing 60 minutes before new trades are blocked.
+    pub max_hourly_loss_lamports: u64,
     /// Maximum submissions in any rolling 60-second window.
     pub max_trades_per_minute: u32,
     /// Per-pool notional exposure cap (raw units; `UNLIMITED_CAP` in non-mainnet defaults).
@@ -291,6 +308,7 @@ pub struct RiskConfig {
 impl Default for RiskConfig {
     fn default() -> Self {
         Self {
+            max_notional_lamports: UNLIMITED_CAP,
             min_net_profit_raw: 0,
             min_net_profit_lamports: 0,
             max_notional_raw: UNLIMITED_CAP,
@@ -311,11 +329,37 @@ impl Default for RiskConfig {
             max_slippage_bps: 30,
             max_price_impact_bps: 1_000,
             max_daily_loss_lamports: 1_000_000_000,
+            max_hourly_loss_lamports: 250_000_000,
             max_trades_per_minute: 60,
             max_pool_exposure_raw: UNLIMITED_CAP,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
         }
     }
+}
+
+/// Resolve the effective raw-unit notional ceiling for a loan mint.
+/// `max_notional_raw` is a mint-denominated secondary cap. The normalized
+/// `max_notional_lamports` cap is converted using `raw_per_lamport = num/den`
+/// with floor rounding so the resulting principal can never exceed the
+/// configured WSOL-equivalent exposure. A finite normalized cap fails closed
+/// when a trustworthy valuation is unavailable.
+pub fn cap_notional_raw(
+    max_notional_raw: u64,
+    max_notional_lamports: u64,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Option<u64> {
+    if max_notional_lamports == UNLIMITED_CAP {
+        return Some(max_notional_raw);
+    }
+    let (num, den) = raw_per_lamport?;
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let converted = u128::from(max_notional_lamports)
+        .checked_mul(u128::from(num))?
+        .checked_div(u128::from(den))?;
+    let converted = u64::try_from(converted).ok()?;
+    Some(max_notional_raw.min(converted))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -493,7 +537,7 @@ impl Default for StrategyConfig {
             loan_mint_raw_per_lamport: None,
             max_price_age_ms: DEFAULT_MAX_PRICE_AGE_MS,
             max_price_confidence_bps: 200,
-            min_loan_amount: 2,
+            min_loan_amount: MIN_LOAN_AMOUNT,
             max_discovery_rounds: 8,
             eval_parallelism: 1,
             jito_tip_profit_bps: None,
@@ -504,7 +548,7 @@ impl Default for StrategyConfig {
             max_reconcile_slot_delta: 5,
             landing_ewma_alpha_bps: 2_000,
             landing_min_samples: 8,
-            landing_prior_bps: 2_500,
+            landing_prior_bps: DEFAULT_LANDING_PRIOR_BPS,
             landing_fee_bucket_lamports: 10_000,
             metrics_bind: None,
             loops: Vec::new(),
@@ -813,9 +857,11 @@ impl Config {
             "risk": {
                 "min_net_profit_raw": self.risk.min_net_profit_raw,
                 "max_notional_raw": cap_label(self.risk.max_notional_raw),
+                "max_notional_lamports": cap_label(self.risk.max_notional_lamports),
                 "max_priority_fee_lamports": cap_label(self.risk.max_priority_fee_lamports),
                 "max_tip_lamports": cap_label(self.risk.max_tip_lamports),
                 "max_daily_loss_lamports": cap_label(self.risk.max_daily_loss_lamports),
+                "max_hourly_loss_lamports": cap_label(self.risk.max_hourly_loss_lamports),
                 "max_trades_per_minute": if self.risk.max_trades_per_minute == u32::MAX { serde_json::json!("UNLIMITED") } else { serde_json::json!(self.risk.max_trades_per_minute) },
                 "max_pool_exposure_raw": cap_label(self.risk.max_pool_exposure_raw),
                 "max_slippage_bps": self.risk.max_slippage_bps,
@@ -1097,10 +1143,40 @@ mod tests {
         RiskConfig {
             min_net_profit_raw: 1,
             max_notional_raw: CANARY_MAX_NOTIONAL_RAW,
+            max_notional_lamports: CANARY_MAX_NOTIONAL_LAMPORTS,
             max_daily_loss_lamports: CANARY_MAX_DAILY_LOSS_LAMPORTS,
+            max_hourly_loss_lamports: CANARY_MAX_HOURLY_LOSS_LAMPORTS,
             max_trades_per_minute: CANARY_MAX_TRADES_PER_MINUTE,
             ..RiskConfig::default()
         }
+    }
+
+    #[test]
+    fn normalized_notional_cap_converts_per_mint_and_fails_closed() {
+        assert_eq!(
+            cap_notional_raw(1_000_000_000_000, 8_000_000_000, Some((1, 1))),
+            Some(8_000_000_000),
+            "WSOL identity rate stays in lamports"
+        );
+        assert_eq!(
+            cap_notional_raw(1_000_000_000_000, 8_000_000_000, Some((59, 1_000))),
+            Some(472_000_000),
+            "a different token's raw scale is normalized using its live ratio"
+        );
+        assert_eq!(
+            cap_notional_raw(50_000_000, 8_000_000_000, Some((1, 1))),
+            Some(50_000_000),
+            "the raw-unit cap remains an additional tighter ceiling"
+        );
+        assert_eq!(
+            cap_notional_raw(1_000_000, 8_000_000_000, None),
+            None,
+            "finite lamport caps require a trustworthy mint valuation"
+        );
+        assert_eq!(
+            cap_notional_raw(1_000_000, 8_000_000_000, Some((1, 0))),
+            None
+        );
     }
 
     #[test]
@@ -1480,9 +1556,14 @@ mod tests {
             .expect("canary default");
         assert_eq!(cfg.app_mode, AppMode::Canary);
         assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+        assert_eq!(cfg.risk.max_notional_lamports, CANARY_MAX_NOTIONAL_LAMPORTS);
         assert_eq!(
             cfg.risk.max_daily_loss_lamports,
             CANARY_MAX_DAILY_LOSS_LAMPORTS
+        );
+        assert_eq!(
+            cfg.risk.max_hourly_loss_lamports,
+            CANARY_MAX_HOURLY_LOSS_LAMPORTS
         );
         assert_eq!(cfg.risk.max_trades_per_minute, CANARY_MAX_TRADES_PER_MINUTE);
     }
@@ -1494,6 +1575,8 @@ mod tests {
             "APP_MODE",
             "CONFIG_PROFILE",
             "MAX_NOTIONAL_RAW",
+            "MAX_NOTIONAL_LAMPORTS",
+            "MAX_HOURLY_LOSS_LAMPORTS",
             "ENABLE_LIVE_SUBMIT",
             "MIN_NET_PROFIT_RAW",
             "I_UNDERSTAND_LIVE_TRADING",
@@ -1503,12 +1586,22 @@ mod tests {
             std::env::remove_var("I_UNDERSTAND_LIVE_TRADING");
             std::env::set_var("APP_MODE", "canary");
             std::env::set_var("MAX_NOTIONAL_RAW", "UNLIMITED");
+            std::env::set_var("MAX_NOTIONAL_LAMPORTS", "UNLIMITED");
+            std::env::set_var("MAX_HOURLY_LOSS_LAMPORTS", "UNLIMITED");
             std::env::set_var("MIN_NET_PROFIT_RAW", "1");
         }
         let cfg = Config::default()
             .with_env_overrides()
             .expect("canary clamp");
         assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+        assert_eq!(
+            cfg.risk.max_notional_lamports, CANARY_MAX_NOTIONAL_LAMPORTS,
+            "an UNLIMITED env override must never widen normalized notional"
+        );
+        assert_eq!(
+            cfg.risk.max_hourly_loss_lamports, CANARY_MAX_HOURLY_LOSS_LAMPORTS,
+            "an UNLIMITED env override must never widen the canary hourly stop"
+        );
     }
 
     #[test]
@@ -1578,7 +1671,9 @@ mod tests {
             "app_mode": "canary",
             "risk": {
                 "max_notional_raw": 1000000,
+                "max_notional_lamports": 2000000000,
                 "max_daily_loss_lamports": 50000000,
+                "max_hourly_loss_lamports": 25000000,
                 "max_trades_per_minute": 5
             }
         }"#;
@@ -1595,7 +1690,7 @@ mod tests {
             "enable_live_submit": true,
             "signer_backend": "env-keypair",
             "rpc_http_url": "https://rpc.example",
-            "risk": { "min_net_profit_raw": 1000, "max_notional_raw": 1000000 }
+            "risk": { "min_net_profit_raw": 1000, "max_notional_raw": 1000000, "max_notional_lamports": 8000000000 }
         }"#
         .to_string()
     }
@@ -1925,6 +2020,7 @@ mod tests {
             risk: RiskConfig {
                 min_net_profit_raw: 1_000,
                 max_notional_raw: UNLIMITED_CAP,
+                max_notional_lamports: 8_000_000_000,
                 ..RiskConfig::default()
             },
             ..Config::default()
@@ -1977,6 +2073,7 @@ mod tests {
             risk: RiskConfig {
                 min_net_profit_raw: 1_000,
                 max_notional_raw: 1_000_000,
+                max_notional_lamports: 8_000_000_000,
                 ..RiskConfig::default()
             },
             ..Config::default()
@@ -2454,6 +2551,7 @@ mod tests {
             "SIGNER_BACKEND",
             "I_UNDERSTAND_LIVE_TRADING",
             "MIN_NET_PROFIT_RAW",
+            "MAX_NOTIONAL_LAMPORTS",
         ];
         let previous: Vec<_> = keys
             .iter()
@@ -2468,6 +2566,7 @@ mod tests {
             std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
             std::env::set_var("SIGNER_BACKEND", "env");
             std::env::set_var("MIN_NET_PROFIT_RAW", "1");
+            std::env::set_var("MAX_NOTIONAL_LAMPORTS", "8000000000");
         }
         let without_ack = Config::default().with_env_overrides();
         assert!(
@@ -2513,6 +2612,7 @@ mod tests {
             rpc_http_url: Some("https://rpc.example".into()),
             risk: RiskConfig {
                 min_net_profit_raw: 1,
+                max_notional_lamports: 8_000_000_000,
                 ..RiskConfig::default()
             },
             ..Config::default()

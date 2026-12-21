@@ -119,8 +119,9 @@ pub struct DashboardSnapshot {
     pub realized_trades_count: usize,
     pub realized_pnl_lamports_total: i128,
     pub min_net_profit_raw: i128,
-    pub max_notional_raw: u64,
+    pub max_notional_lamports: u64,
     pub max_daily_loss_lamports: u64,
+    pub max_hourly_loss_lamports: u64,
     pub max_trades_per_minute: u32,
     pub max_priority_fee_lamports: u64,
     pub max_tip_lamports: u64,
@@ -746,6 +747,7 @@ pub fn format_dashboard_health(snap: &DashboardSnapshot) -> String {
         • Min Net Profit: <code>{}</code> raw\n\
         • Max Borrow / Notional: <code>{}</code>\n\
         • Max Daily Loss: <code>{}</code>\n\
+        • Max Hourly Loss: <code>{}</code>\n\
         • Max Trades / Min: <code>{}</code>\n\
         • Max Priority Fee: <code>{}</code> lamports\n\
         • Max Jito Tip: <code>{}</code> lamports\n",
@@ -764,9 +766,12 @@ pub fn format_dashboard_health(snap: &DashboardSnapshot) -> String {
             "معطل"
         },
         snap.min_net_profit_raw,
-        escape_html(&format_lamports_sol(i128::from(snap.max_notional_raw))),
+        escape_html(&format_lamports_sol(i128::from(snap.max_notional_lamports))),
         escape_html(&format_lamports_sol(i128::from(
             snap.max_daily_loss_lamports
+        ))),
+        escape_html(&format_lamports_sol(i128::from(
+            snap.max_hourly_loss_lamports
         ))),
         snap.max_trades_per_minute,
         snap.max_priority_fee_lamports,

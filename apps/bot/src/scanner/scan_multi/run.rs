@@ -9,6 +9,11 @@ use providers::{documented_quota, endpoint_weights, WeightedRotation};
 /// tier = 5 connections).
 pub(super) fn discovery_funnel_counts(
     status_counts: &std::collections::BTreeMap<String, usize>,
+    discovered_candidates: usize,
+    schedulable_routes: usize,
+    in_flight_routes: usize,
+    fully_costed_candidates: usize,
+    positive_candidate_evaluations: usize,
 ) -> Value {
     let count = |status: &str| status_counts.get(status).copied().unwrap_or(0);
     let below_floor = count("positive_candidate_below_minimum_net_profit_floor");
@@ -16,9 +21,26 @@ pub(super) fn discovery_funnel_counts(
         + count("positive_candidate_bounded_exact_search_not_global_proof");
     let simulation_passed = count("positive_candidate_simulation_passed");
     let simulation_failed = count("positive_candidate_simulation_failed");
+    let quote_rejected = count("quote_rejected");
+    let awaiting_quote = count("awaiting_exact_quote");
+    let status_total = status_counts.values().copied().sum::<usize>();
+    let evaluated = status_total.saturating_sub(awaiting_quote);
+    let quote_completed = evaluated.saturating_sub(quote_rejected);
+    let rejected = quote_rejected
+        + count("no_positive_size_after_modeled_costs")
+        + count("price_impact_rejected")
+        + count("price_impact_unknown");
+    // Routes still awaiting an exact quote are queued. Routes held by live
+    // workers are reported through the in_flight count instead.
+    let queued = awaiting_quote.saturating_sub(in_flight_routes);
+    let accounted = evaluated
+        .saturating_add(queued)
+        .saturating_add(in_flight_routes);
+    let deferred = schedulable_routes.saturating_sub(accounted);
+
     serde_json::json!({
-        "awaiting_exact_quote": count("awaiting_exact_quote"),
-        "quote_rejected": count("quote_rejected"),
+        "awaiting_exact_quote": awaiting_quote,
+        "quote_rejected": quote_rejected,
         "no_positive_size_after_modeled_costs": count("no_positive_size_after_modeled_costs"),
         "positive_below_minimum_net_profit_floor": below_floor,
         "positive_requires_simulation": requires_simulation,
@@ -27,7 +49,62 @@ pub(super) fn discovery_funnel_counts(
         "positive_estimate_costs_incomplete": count("positive_estimate_costs_incomplete"),
         "price_impact_rejected": count("price_impact_rejected"),
         "price_impact_unknown": count("price_impact_unknown"),
+        "discovered": discovered_candidates,
+        "schedulable": schedulable_routes,
+        // Hydration has no dedicated counter in this report.
+        "hydrated": null,
+        "queued": queued,
+        "in_flight": in_flight_routes,
+        "evaluated": evaluated,
+        "quoted": quote_completed,
+        "cost_complete": fully_costed_candidates,
+        "positive": positive_candidate_evaluations,
+        "rejected": rejected,
+        "deferred": deferred,
     })
+}
+
+/// Prefer the stable rejection code emitted with quote-rejected evaluations.
+/// Fall back to a short label extracted from the verbose reason.
+fn quote_rejection_reason_label(evaluation: &Value) -> String {
+    evaluation
+        .get("rejection_code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty() && *code != "unclassified")
+        .map(str::to_owned)
+        .or_else(|| {
+            evaluation
+                .get("reason")
+                .and_then(Value::as_str)
+                .and_then(stable_rejection_label)
+        })
+        .unwrap_or_else(|| "unclassified".to_string())
+}
+
+/// Reduce a verbose reason to a short stable label: the segment before the
+/// first ':' is kept, restricted to alphanumerics, '_', '-' and spaces, and
+/// capped at 48 characters.
+fn stable_rejection_label(reason: &str) -> Option<String> {
+    let label = reason
+        .split(':')
+        .next()
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|character| {
+            character.is_ascii_alphanumeric()
+                || *character == '_'
+                || *character == '-'
+                || *character == ' '
+        })
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label)
+    }
 }
 
 fn connect_ws_shard(
@@ -98,7 +175,7 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .filter(|value| !value.trim().is_empty())
         .and_then(|value| value.trim().parse::<usize>().ok())
         .unwrap_or(2)
-        .clamp(1, 4)
+        .clamp(1, 8)
 }
 
 #[cfg(test)]
@@ -170,7 +247,7 @@ fn start_quote_workers(
     flash_source: Arc<KaminoKlendAdapter>,
     max_price_impact_limit_bps: u32,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
-    let worker_count = worker_count.clamp(1, 4);
+    let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
         crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
     let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
@@ -1261,7 +1338,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| *value > 0)
         .unwrap_or(parallel_reeval_workers)
-        .clamp(1, 4);
+        .clamp(1, 8);
     // One bounded quote wave per event-loop turn. The smaller of the
     // configured queue budget and worker count keeps WS draining responsive.
     let max_reevals_per_tick = requested_max_reevals_per_tick.min(parallel_reeval_workers);
@@ -2610,28 +2687,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .or_default() += 1;
 
         if status == "quote_rejected" {
-            let reason_label = evaluation
-                .get("reason")
-                .and_then(Value::as_str)
-                .map(|reason| {
-                    reason
-                        .split(':')
-                        .next()
-                        .unwrap_or("unknown")
-                        .chars()
-                        .filter(|character| {
-                            character.is_ascii_alphanumeric()
-                                || *character == '_'
-                                || *character == '-'
-                                || *character == ' '
-                        })
-                        .take(48)
-                        .collect::<String>()
-                        .trim()
-                        .to_string()
-                })
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| "unclassified".to_string());
+            let reason_label = quote_rejection_reason_label(evaluation);
             *final_rejection_reason_counts
                 .entry(reason_label)
                 .or_default() += 1;
@@ -3128,7 +3184,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!(
         "discovery_funnel",
-        discovery_funnel_counts(&final_route_status_counts)
+        discovery_funnel_counts(
+            &final_route_status_counts,
+            discovered_route_candidate_count,
+            schedulable_route_count,
+            in_flight_routes.len(),
+            fully_costed_candidate_count,
+            positive_candidate_count,
+        )
     );
     put!(
         "final_unique_route_rejection_reason_counts",
@@ -3381,7 +3444,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "exact_evaluated_unique_routes": evaluated_exact_route_count,
             "unquoted_routes": unquoted_candidate_route_count,
             "final_route_status_counts": final_route_status_counts.clone(),
-            "discovery_funnel": discovery_funnel_counts(&final_route_status_counts),
+            "discovery_funnel": discovery_funnel_counts(
+                &final_route_status_counts,
+                discovered_route_candidate_count,
+                schedulable_route_count,
+                in_flight_routes.len(),
+                fully_costed_candidate_count,
+                positive_candidate_count,
+            ),
             "gross_positive_route_count": exact_evaluations
                 .iter()
                 .filter(|evaluation| {
@@ -3560,7 +3630,7 @@ mod route_queue_tests {
         assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 2);
         assert_eq!(configured_parallel_reeval_workers(Some("0")), 1);
         assert_eq!(configured_parallel_reeval_workers(Some("3")), 3);
-        assert_eq!(configured_parallel_reeval_workers(Some("99")), 4);
+        assert_eq!(configured_parallel_reeval_workers(Some("99")), 8);
     }
 
     #[test]

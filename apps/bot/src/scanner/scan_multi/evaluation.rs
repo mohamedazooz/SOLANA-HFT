@@ -29,13 +29,48 @@ type RouteDependencyCacheKey = (
 
 struct RouteDependencyCacheEntry {
     keys: Vec<Pubkey>,
-    last_used: Instant,
 }
 
-type RouteDependencyCache =
-    std::sync::Mutex<HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>>;
+/// Bounded FIFO cache. The queue is the source of eviction order; a HashMap's
+/// iteration order is deliberately never treated as insertion order.
+#[derive(Default)]
+struct RouteDependencyCache {
+    entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
+    insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
+}
 
-static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<RouteDependencyCache> =
+impl RouteDependencyCache {
+    fn get(&self, key: &RouteDependencyCacheKey) -> Option<&RouteDependencyCacheEntry> {
+        self.entries.get(key)
+    }
+
+    fn insert(
+        &mut self,
+        key: RouteDependencyCacheKey,
+        entry: RouteDependencyCacheEntry,
+        capacity: usize,
+    ) {
+        if capacity == 0 {
+            return;
+        }
+
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= capacity {
+                let Some(oldest_key) = self.insertion_order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+            self.insertion_order.push_back(key.clone());
+        }
+
+        self.entries.insert(key, entry);
+    }
+}
+
+type SharedRouteDependencyCache = std::sync::Mutex<RouteDependencyCache>;
+
+static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<SharedRouteDependencyCache> =
     std::sync::OnceLock::new();
 
 fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
@@ -59,13 +94,13 @@ fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey 
 
 fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
     let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
+    let entries = match cache.lock() {
         Ok(entries) => entries,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let entry = entries.get_mut(&route_dependency_cache_key(candidate))?;
-    entry.last_used = Instant::now();
-    Some(entry.keys.clone())
+    entries
+        .get(&route_dependency_cache_key(candidate))
+        .map(|entry| entry.keys.clone())
 }
 
 fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
@@ -79,25 +114,70 @@ fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
         Ok(entries) => entries,
         Err(poisoned) => poisoned.into_inner(),
     };
-    let key = route_dependency_cache_key(candidate);
+    entries.insert(
+        route_dependency_cache_key(candidate),
+        RouteDependencyCacheEntry { keys: normalized },
+        MAX_CACHED_ROUTES,
+    );
+}
 
-    if !entries.contains_key(&key) && entries.len() >= MAX_CACHED_ROUTES {
-        if let Some(oldest_key) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.last_used)
-            .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest_key);
+#[cfg(test)]
+mod route_dependency_cache_tests {
+    use super::{RouteDependencyCache, RouteDependencyCacheEntry, RouteDependencyCacheKey};
+    use solana_pubkey::Pubkey;
+
+    fn key(seed: u8) -> RouteDependencyCacheKey {
+        (
+            Pubkey::new_from_array([seed; 32]),
+            Pubkey::new_from_array([seed.wrapping_add(1); 32]),
+            None,
+            Vec::new(),
+        )
+    }
+
+    fn entry(seed: u8) -> RouteDependencyCacheEntry {
+        RouteDependencyCacheEntry {
+            keys: vec![Pubkey::new_from_array([seed; 32])],
         }
     }
 
-    entries.insert(
-        key,
-        RouteDependencyCacheEntry {
-            keys: normalized,
-            last_used: Instant::now(),
-        },
-    );
+    #[test]
+    fn fifo_eviction_uses_explicit_insertion_order_not_hash_iteration() {
+        let mut cache = RouteDependencyCache::default();
+        let first = key(1);
+        let second = key(10);
+        let third = key(20);
+
+        cache.insert(first.clone(), entry(1), 2);
+        cache.insert(second.clone(), entry(10), 2);
+
+        // A read does not silently mutate FIFO order.
+        assert!(cache.get(&first).is_some());
+
+        cache.insert(third.clone(), entry(20), 2);
+
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&second).is_some());
+        assert!(cache.get(&third).is_some());
+    }
+
+    #[test]
+    fn updating_an_existing_key_does_not_duplicate_fifo_nodes() {
+        let mut cache = RouteDependencyCache::default();
+        let first = key(1);
+        let second = key(10);
+        let third = key(20);
+
+        cache.insert(first.clone(), entry(1), 2);
+        cache.insert(second.clone(), entry(10), 2);
+        cache.insert(first.clone(), entry(2), 2);
+        cache.insert(third.clone(), entry(20), 2);
+
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&second).is_some());
+        assert!(cache.get(&third).is_some());
+        assert_eq!(cache.insertion_order.len(), 2);
+    }
 }
 
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
@@ -154,11 +234,12 @@ pub(super) fn evaluate_candidate(
             }
             Err(error) => {
                 monitored_keys.extend(attempt_keys);
-                let reason = error.to_string();
+                let raw_reason = error.to_string();
+                let rejection_code = quote_rejection_reason(&raw_reason);
                 let snapshot_drift =
-                    reason.contains("changed while discovering its quote account set");
+                    raw_reason.contains("changed while discovering its quote account set");
                 let snapshot_transport_failed =
-                    reason.contains("coherent same-slot route snapshot failed");
+                    raw_reason.contains("coherent same-slot route snapshot failed");
                 if (snapshot_drift || snapshot_transport_failed) && drift_retries < 1 {
                     drift_retries += 1;
                     eprintln!(
@@ -175,9 +256,9 @@ pub(super) fn evaluate_candidate(
                     continue;
                 }
                 let reason = if snapshot_drift {
-                    format!("snapshot drift retry exhausted: {reason}")
+                    format!("snapshot drift retry exhausted: {raw_reason}")
                 } else {
-                    reason
+                    raw_reason.clone()
                 };
                 // Keep the discovered DLMM bin arrays / CLMM tick arrays even when
                 // quote sizing fails. Otherwise the scanner subscribes only to the
@@ -195,6 +276,8 @@ pub(super) fn evaluate_candidate(
                     "pool_a": candidate.pool_a,
                     "pool_b": candidate.pool_b,
                     "reason": reason,
+                    "rejection_code": rejection_code.unwrap_or("unclassified"),
+                    "failure_stage": "route_evaluation",
                     "monitored_account_keys": keys,
                     "evaluation_timings_us": {
                         "total": total_elapsed_us,
@@ -204,6 +287,86 @@ pub(super) fn evaluate_candidate(
             }
         }
     }
+}
+
+/// Categorize rejection text without discarding its original diagnostic.
+/// Keep transfer fees, transfer hooks, unsupported fee models and disabled
+/// lending reserves distinct: they require different corrective actions.
+fn quote_rejection_reason(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+
+    if lower.contains("transfer hook")
+        || lower.contains("transfer_hook")
+        || lower.contains("extraaccountmeta")
+        || lower.contains("hook account")
+    {
+        return Some("token_transfer_hook");
+    }
+    if lower.contains("transfer fee") || lower.contains("transfer_fee") {
+        return Some("token_transfer_fee");
+    }
+    if lower.contains("flash loans are disabled")
+        || lower.contains("flash loan disabled")
+        || lower.contains("flash_loan_fee_sf == u64::max")
+        || lower.contains("flashloandisabled")
+    {
+        return Some("flash_loan_disabled");
+    }
+    if lower.contains("fee model")
+        || lower.contains("unsupported fee mode")
+        || lower.contains("rate limiter")
+    {
+        return Some("unsupported_fee_model");
+    }
+    if lower.contains("marginal spread rejects the route before sizing")
+        || lower.contains("marginal_spread_reject")
+    {
+        return Some("marginal_spread");
+    }
+    if lower.contains("unsupported token program")
+        || lower.contains("unsupported token-2022 extension")
+        || lower.contains("unsupported token extension")
+    {
+        return Some("unsupported_token_program");
+    }
+    if lower.contains("consumed_input")
+        || lower.contains("partial input consumption")
+        || lower.contains("consumed raw units")
+        || lower.contains("raw units but route supplied")
+    {
+        return Some("partial_input_consumption");
+    }
+    if lower.contains("provenance drifted")
+        || lower.contains("re-quote required")
+        || lower.contains("snapshot drift")
+    {
+        return Some("quote_snapshot_drift");
+    }
+    if lower.contains("mint identity mismatch")
+        || lower.contains("token program or decimals mismatch")
+    {
+        return Some("mint_identity_mismatch");
+    }
+    if lower.contains("zero output")
+        || lower.contains("rounds to zero output")
+        || lower.contains("below the executable minimum")
+    {
+        return Some("below_minimum_trade_size");
+    }
+    if lower.contains("inactive pool")
+        || lower.contains("pool is inactive")
+        || lower.contains("reserve status")
+        || lower.contains("not active")
+    {
+        return Some("inactive_pool");
+    }
+    if lower.contains("stale") || lower.contains("slot skew") || lower.contains("same-slot") {
+        return Some("stale_or_incoherent_state");
+    }
+    if lower.contains("insufficient") && lower.contains("liquidity") {
+        return Some("insufficient_liquidity");
+    }
+    None
 }
 
 fn combine_discovered_key_sets(sets: &[DiscoveredKeys]) -> DiscoveredKeys {
@@ -525,6 +688,15 @@ fn evaluate_candidate_inner(
         candidate.loan_mint,
         cost_quote.costs.raw_per_lamport,
     )?;
+    let max_notional_raw =
+        super::pricing::configured_max_notional_raw(cost_quote.costs.raw_per_lamport)?;
+    let max_loan_amount = reserve_available.min(max_notional_raw);
+    if min_loan_amount > max_loan_amount {
+        return Err(format!(
+            "minimum loan amount {min_loan_amount} exceeds effective normalized notional / reserve cap {max_loan_amount}"
+        )
+        .into());
+    }
     let mut modeled_costs = cost_quote.costs;
 
     // The scanner and live executor both use a bounded exact-quote search.
@@ -550,7 +722,7 @@ fn evaluate_candidate_inner(
         &view,
         SizingBounds {
             min_loan_amount,
-            max_loan_amount: reserve_available,
+            max_loan_amount,
         },
         0,
         &mut modeled_costs,
@@ -1136,6 +1308,20 @@ fn evaluate_candidate_inner(
     put!("pool_depths", selected_route_pool_depths);
     put!("optimizer_elapsed_ns", bounded.elapsed_ns);
     put!("flash_reserve_available_raw", reserve_available);
+    put!("configured_max_notional_raw_cap", max_notional_raw);
+    put!("effective_max_borrow_amount_raw", max_loan_amount);
+    put!(
+        "selected_borrow_amount_within_effective_cap",
+        plan.loan_amount <= max_loan_amount
+    );
+    put!(
+        "borrow_cap_binding_constraint",
+        if max_loan_amount == reserve_available {
+            "kamino_reserve_available_liquidity"
+        } else {
+            "normalized_notional_or_raw_mint_cap"
+        }
+    );
     // Keep the legacy field as the raw on-chain Reserve value. The explicit
     // fields below distinguish it from the local conservative modelling floor.
     put!("flash_loan_fee_sf", reserve_flash_loan_fee_sf);
@@ -1438,7 +1624,9 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
 
 #[cfg(test)]
 mod event_slot_tests {
-    use super::{combine_discovered_keys, route_event_slot, safe_route_reason};
+    use super::{
+        combine_discovered_keys, quote_rejection_reason, route_event_slot, safe_route_reason,
+    };
     use arb_protocol_interface::DiscoveredKeys;
     use solana_pubkey::Pubkey;
 
@@ -1479,6 +1667,53 @@ mod event_slot_tests {
         assert!(reason.contains("<redacted-endpoint>"));
         assert!(!reason.contains("super-secret"));
         assert!(!reason.contains("rpc.example"));
+    }
+
+    #[test]
+    fn rejection_classification_distinguishes_hooks_fees_and_generic_transfers() {
+        assert_eq!(
+            quote_rejection_reason("Token-2022 transfer hook requires ExtraAccountMetaList"),
+            Some("token_transfer_hook")
+        );
+        assert_eq!(
+            quote_rejection_reason("mint transfer fee is non-zero"),
+            Some("token_transfer_fee")
+        );
+        assert_eq!(
+            quote_rejection_reason("flash loans are disabled on this reserve (fee sentinel)"),
+            Some("flash_loan_disabled")
+        );
+        assert_eq!(
+            quote_rejection_reason("rate limiter fee mode is unsupported"),
+            Some("unsupported_fee_model")
+        );
+        assert_eq!(
+            quote_rejection_reason("marginal spread rejects the route before sizing"),
+            Some("marginal_spread")
+        );
+        assert_eq!(
+            quote_rejection_reason("whirlpool mint uses unsupported token program"),
+            Some("unsupported_token_program")
+        );
+        assert_eq!(
+            quote_rejection_reason(
+                "leg B exact-in quote consumed 99 raw units, but the route supplied 100; partial input consumption is unsupported"
+            ),
+            Some("partial_input_consumption")
+        );
+        assert_eq!(
+            quote_rejection_reason("whirlpool quote provenance drifted; re-quote required"),
+            Some("quote_snapshot_drift")
+        );
+        assert_eq!(
+            quote_rejection_reason("pool rounds to zero output"),
+            Some("below_minimum_trade_size")
+        );
+        assert_eq!(
+            quote_rejection_reason("generic token transfer failed"),
+            None,
+            "a generic transfer error must not be mislabeled as a transfer hook"
+        );
     }
 
     #[test]

@@ -1,8 +1,36 @@
 use super::*;
 
-type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClient>>>;
+type RpcClientCacheKey = (String, u64);
 
-static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
+#[derive(Default)]
+struct SharedRpcClientCache {
+    entries: HashMap<RpcClientCacheKey, Arc<RpcClient>>,
+    insertion_order: std::collections::VecDeque<RpcClientCacheKey>,
+}
+
+impl SharedRpcClientCache {
+    fn get(&self, key: &RpcClientCacheKey) -> Option<Arc<RpcClient>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: RpcClientCacheKey, client: Arc<RpcClient>, capacity: usize) {
+        if capacity == 0 {
+            return;
+        }
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= capacity {
+                let Some(oldest_key) = self.insertion_order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest_key);
+            }
+            self.insertion_order.push_back(key.clone());
+        }
+        self.entries.insert(key, client);
+    }
+}
+
+static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<std::sync::Mutex<SharedRpcClientCache>> =
     std::sync::OnceLock::new();
 
 /// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
@@ -19,7 +47,7 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> 
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(client) = entries.get(&key) {
-            return Arc::clone(client);
+            return client;
         }
     }
 
@@ -33,12 +61,10 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> 
         Err(poisoned) => poisoned.into_inner(),
     };
     if let Some(existing) = entries.get(&key) {
-        return Arc::clone(existing);
+        return existing;
     }
-    if entries.len() >= 32 {
-        entries.clear();
-    }
-    entries.insert(key, Arc::clone(&client));
+    // Keep the cache bounded while preserving the actual FIFO insertion order.
+    entries.insert(key, Arc::clone(&client), 32);
     client
 }
 
@@ -303,5 +329,59 @@ mod rpc_client_cache_tests {
         assert!(redacted.contains("<redacted-rpc-endpoint>"));
         assert!(!redacted.contains("super-secret"));
         assert!(!redacted.contains("rpc.example"));
+    }
+}
+
+#[cfg(test)]
+mod shared_rpc_client_cache_eviction_tests {
+    use super::{shared_rpc_client, RpcClientCacheKey, SharedRpcClientCache};
+    use solana_client::rpc_client::RpcClient;
+    use std::time::Duration;
+
+    fn key(url: &str) -> RpcClientCacheKey {
+        (url.to_owned(), 1_000_000_000u64)
+    }
+
+    fn client(url: &str) -> std::sync::Arc<RpcClient> {
+        shared_rpc_client(url, Duration::from_secs(12))
+    }
+
+    #[test]
+    fn cache_capacity_evicts_only_the_oldest_entry() {
+        let mut cache = SharedRpcClientCache::default();
+        let capacity = 2usize;
+        let first = key("http://127.0.0.1:1");
+        let second = key("http://127.0.0.1:2");
+        let third = key("http://127.0.0.1:3");
+
+        cache.insert(first.clone(), client("http://127.0.0.1:1"), capacity);
+        cache.insert(second.clone(), client("http://127.0.0.1:2"), capacity);
+        cache.insert(third.clone(), client("http://127.0.0.1:3"), capacity);
+
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&second).is_some());
+        assert!(cache.get(&third).is_some());
+    }
+
+    #[test]
+    fn updating_an_existing_key_does_not_duplicate_fifo_nodes() {
+        let mut cache = SharedRpcClientCache::default();
+        let capacity = 2usize;
+        let first = key("http://127.0.0.1:1");
+        let second = key("http://127.0.0.1:2");
+        let third = key("http://127.0.0.1:3");
+
+        cache.insert(first.clone(), client("http://127.0.0.1:1"), capacity);
+        cache.insert(second.clone(), client("http://127.0.0.1:2"), capacity);
+        // Updating an existing key refreshes its entry without moving it
+        // to the back of the FIFO order.
+        cache.insert(first.clone(), client("http://127.0.0.1:1"), capacity);
+        // The next insert evicts the oldest node (first), not the refreshed one.
+        cache.insert(third.clone(), client("http://127.0.0.1:3"), capacity);
+
+        assert!(cache.get(&first).is_none());
+        assert!(cache.get(&second).is_some());
+        assert!(cache.get(&third).is_some());
+        assert_eq!(cache.insertion_order.len(), 2);
     }
 }

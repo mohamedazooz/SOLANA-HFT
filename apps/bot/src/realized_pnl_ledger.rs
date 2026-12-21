@@ -86,27 +86,13 @@ impl RealizedPnlRecord {
         if self.oracle_price_num == 0 || self.oracle_price_den == 0 {
             return Err("invalid frozen oracle ratio in record".into());
         }
-        let numerator = self
-            .loan_token_delta_raw
-            .unsigned_abs()
-            .checked_mul(u128::from(self.oracle_price_den))
-            .ok_or("recomputation overflow")?;
-        let divisor = u128::from(self.oracle_price_num);
-        let mag = if self.loan_token_delta_raw < 0 {
-            numerator
-                .checked_add(divisor - 1)
-                .ok_or("negative recomputation overflow")?
-                / divisor
-        } else {
-            numerator / divisor
-        };
-        let mag = i64::try_from(mag).map_err(|_| "recomputed magnitude exceeds i64")?;
-        let token_pnl = if self.loan_token_delta_raw < 0 {
-            mag.checked_neg()
-                .ok_or("recomputed magnitude neg overflow")?
-        } else {
-            mag
-        };
+        let token_pnl = arb_math::signed_mul_div_conservative(
+            self.loan_token_delta_raw,
+            self.oracle_price_den,
+            self.oracle_price_num,
+        )
+        .map_err(|error| format!("recomputation valuation failed: {error}"))?;
+        let token_pnl = i64::try_from(token_pnl).map_err(|_| "recomputed token PnL exceeds i64")?;
         let net = i128::from(token_pnl)
             .checked_sub(i128::from(self.fee_lamports))
             .and_then(|v| v.checked_sub(i128::from(self.tip_lamports)))
@@ -369,6 +355,21 @@ mod tests {
         l.compact().unwrap();
         let _ = fs::remove_file(p);
         let _ = fs::remove_file(wal);
+    }
+
+    #[test]
+    fn raw_replay_uses_conservative_signed_rounding_for_fractional_values() {
+        let mut loss = record();
+        loss.loan_token_delta_raw = -1;
+        loss.oracle_price_num = 3;
+        loss.oracle_price_den = 2;
+        assert_eq!(loss.recompute_from_raw().unwrap(), -12);
+
+        let mut profit = record();
+        profit.loan_token_delta_raw = 1;
+        profit.oracle_price_num = 3;
+        profit.oracle_price_den = 2;
+        assert_eq!(profit.recompute_from_raw().unwrap(), -11);
     }
 
     #[test]

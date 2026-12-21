@@ -102,6 +102,42 @@ pub(super) fn configured_minimum_profit_raw(
     .map_err(Into::into)
 }
 
+/// Apply the two notional ceilings to one loan mint. Returns no cap when
+/// a finite WSOL-equivalent ceiling cannot be valued conservatively.
+fn effective_max_notional_raw(
+    raw_cap: u64,
+    lamports_cap: u64,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<u64, Box<dyn Error>> {
+    arb_config::cap_notional_raw(raw_cap, lamports_cap, raw_per_lamport).ok_or_else(|| {
+        "normalized MAX_NOTIONAL_LAMPORTS requires a fresh, non-zero loan-mint valuation".into()
+    })
+}
+
+/// Derive the scanner's raw-unit borrow ceiling from both the
+/// mint-specific cap and the normalized WSOL-lamport cap. The latter requires
+/// the same live route/reserve valuation used to model external costs.
+pub(super) fn configured_max_notional_raw(
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<u64, Box<dyn Error>> {
+    let read_cap = |name: &str| -> Result<u64, Box<dyn Error>> {
+        match std::env::var(name) {
+            Ok(value) if value.trim().eq_ignore_ascii_case("unlimited") => {
+                Ok(arb_config::UNLIMITED_CAP)
+            }
+            Ok(value) => value.trim().parse::<u64>().map_err(|error| {
+                format!("{name} must be a raw integer or UNLIMITED: {error}").into()
+            }),
+            Err(std::env::VarError::NotPresent) => Ok(arb_config::UNLIMITED_CAP),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let raw_cap = read_cap("MAX_NOTIONAL_RAW")?;
+    let lamport_cap = read_cap("MAX_NOTIONAL_LAMPORTS")?;
+    effective_max_notional_raw(raw_cap, lamport_cap, raw_per_lamport)
+}
+
 type PriorityFeeCacheEntry = (Instant, Result<Vec<u64>, String>);
 type PriorityFeeSampleCache = std::sync::Mutex<HashMap<Vec<Pubkey>, PriorityFeeCacheEntry>>;
 
@@ -786,6 +822,30 @@ mod tests {
         assert_eq!(max_price_age_seconds(999), None);
         assert_eq!(max_price_age_seconds(1_000), Some(1));
         assert_eq!(max_price_age_seconds(5_999), Some(5));
+    }
+
+    #[test]
+    fn normalized_notional_cap_is_consistent_for_wsol_and_non_wsol_mints() {
+        assert_eq!(
+            effective_max_notional_raw(1_000_000_000_000, 8_000_000_000, Some((1, 1)))
+                .expect("WSOL identity valuation"),
+            8_000_000_000
+        );
+        assert_eq!(
+            effective_max_notional_raw(1_000_000_000_000, 8_000_000_000, Some((59, 1_000)))
+                .expect("non-WSOL valuation"),
+            472_000_000
+        );
+        assert_eq!(
+            effective_max_notional_raw(50_000_000, 8_000_000_000, Some((1, 1)))
+                .expect("stricter mint cap"),
+            50_000_000
+        );
+        assert!(
+            effective_max_notional_raw(1_000_000, 8_000_000_000, None).is_err(),
+            "a finite normalized cap fails closed without a trusted valuation"
+        );
+        assert!(effective_max_notional_raw(1_000_000, 8_000_000_000, Some((1, 0))).is_err());
     }
 
     #[test]

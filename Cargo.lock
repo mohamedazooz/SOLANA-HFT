@@ -550,11 +550,15 @@ name = "arb-orca-whirlpool"
 version = "0.1.0"
 dependencies = [
  "arb-errors",
+ "arb-math",
  "arb-protocol-interface",
  "arb-types",
  "orca_whirlpools_core",
  "solana-instruction 2.3.3",
+ "solana-program-pack",
  "solana-pubkey 2.4.0",
+ "spl-token 7.0.0",
+ "spl-token-2022 8.0.1",
 ]
 
 [[package]]

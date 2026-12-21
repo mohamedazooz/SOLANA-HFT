@@ -1,8 +1,8 @@
 //! Discovery-only loop evaluation (quote + profit + risk), separate from execution.
 
-use crate::engine::{Engine, MIN_LOAN_AMOUNT};
+use crate::engine::Engine;
 use crate::landing::LandingTracker;
-use arb_config::ComputeUnitLimitMode;
+use arb_config::{ComputeUnitLimitMode, MIN_LOAN_AMOUNT};
 use arb_errors::{ArbError, ArbResult, RiskRejection};
 use arb_strategy::analytical::ProfitSharePolicy;
 use arb_strategy::costs::OracleQuote;
@@ -270,12 +270,6 @@ impl Engine {
             )));
         }
 
-        let bounds = self.resolve_sizing_bounds(
-            &loop_def.flash_reserve,
-            &view,
-            self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
-        )?;
-
         let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
         let resolved = self.resolve_oracle_quote(
             &loop_def.loan_mint,
@@ -290,6 +284,13 @@ impl Engine {
             self.risk.min_net_profit_raw,
             self.risk.min_net_profit_lamports,
             &loop_def.loan_mint,
+            raw_per_lamport,
+        )?;
+
+        let bounds = self.resolve_sizing_bounds(
+            &loop_def.flash_reserve,
+            &view,
+            self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
             raw_per_lamport,
         )?;
 

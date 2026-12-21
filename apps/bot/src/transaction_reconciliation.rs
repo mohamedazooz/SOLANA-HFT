@@ -502,29 +502,11 @@ pub fn reconcile_finalized_transaction(
     if num == 0 || den == 0 {
         return Err("invalid raw_per_lamport valuation".into());
     }
-    let numerator = token_delta
-        .unsigned_abs()
-        .checked_mul(u128::from(den))
-        .ok_or("PnL valuation overflow")?;
-    let divisor = u128::from(num);
-    // Round profits down and losses away from zero so rounding can never
-    // overstate profit or understate a realized loss.
-    let magnitude = if token_delta < 0 {
-        numerator
-            .checked_add(divisor - 1)
-            .ok_or("negative PnL ceiling overflow")?
-            / divisor
-    } else {
-        numerator / divisor
-    };
-    let magnitude = i64::try_from(magnitude).map_err(|_| "realized PnL exceeds i64")?;
-    let token_pnl = if token_delta < 0 {
-        magnitude
-            .checked_neg()
-            .ok_or("realized PnL magnitude neg overflow")?
-    } else {
-        magnitude
-    };
+    // Shared conversion keeps finalized reconciliation identical to
+    // expected-PnL and ledger replay: profits floor, losses ceil away from zero.
+    let token_pnl = arb_math::signed_mul_div_conservative(token_delta, den, num)
+        .map_err(|error| format!("PnL valuation failed: {error}"))?;
+    let token_pnl = i64::try_from(token_pnl).map_err(|_| "realized PnL exceeds i64")?;
     let realized = i128::from(token_pnl)
         .checked_sub(i128::from(fee))
         .and_then(|v| v.checked_sub(i128::from(tip_lamports)))

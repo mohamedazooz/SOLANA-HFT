@@ -35,13 +35,8 @@ impl TxExecutionLimits {
     /// Defaults mirroring `RiskConfig::default()` for paths that run without
     /// a full bot config (scanner, probes): no margin beyond cost coverage
     /// and exact-quote closing floors. Operating values come from env.
-    pub const fn scanner_defaults() -> Self {
-        Self {
-            max_slippage_bps: 30,
-            min_net_profit_raw: 0,
-            compute_unit_limit: 1_400_000,
-            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
-        }
+    pub fn scanner_defaults() -> Self {
+        Self::from(&RiskConfig::default())
     }
 
     /// Slippage-only floors for both legs plus the risk-derived profit floor

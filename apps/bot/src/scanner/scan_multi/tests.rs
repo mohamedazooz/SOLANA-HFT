@@ -616,6 +616,77 @@ fn global_route_builder_can_discover_more_than_four_cycles_per_wsol_reserve() {
 }
 
 #[test]
+fn capped_route_search_reports_truncation_without_rank_assumptions() {
+    let reserve_key = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: reserve_key,
+        mint: WSOL_MINT,
+        flash_fee_sf: 1,
+        available_liquidity: 100_000_000,
+        price_fresh: false,
+    };
+
+    let high_mid = Pubkey::new_unique();
+    let low_mid = Pubkey::new_unique();
+    let high_a = pool(Pubkey::new_unique(), WSOL_MINT, high_mid, "Raydium-CLMM");
+    let high_b = pool(Pubkey::new_unique(), high_mid, WSOL_MINT, "Meteora-DLMM");
+    let low_a = pool(Pubkey::new_unique(), WSOL_MINT, low_mid, "Raydium-CLMM");
+    let low_b = pool(Pubkey::new_unique(), low_mid, WSOL_MINT, "Meteora-DLMM");
+    let (candidates, limit_reached) = build_global_candidates(
+        &[low_a, low_b, high_a, high_b],
+        &HashMap::from([(reserve_key, reserve)]),
+        None,
+        4,
+        16,
+        1,
+    );
+
+    assert!(limit_reached, "one route per reserve bounds the DFS");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].route_hops.len(), 2);
+}
+
+#[test]
+fn global_route_builder_includes_orca_whirlpool_and_pump_pools() {
+    let reserve_key = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: reserve_key,
+        mint: WSOL_MINT,
+        flash_fee_sf: 1,
+        available_liquidity: 100_000_000,
+        price_fresh: false,
+    };
+    let mut pools = Vec::new();
+    for _ in 0..2 {
+        let middle = Pubkey::new_unique();
+        pools.push(pool(
+            Pubkey::new_unique(),
+            WSOL_MINT,
+            middle,
+            "Orca-Whirlpool",
+        ));
+        pools.push(pool(Pubkey::new_unique(), middle, WSOL_MINT, "Pump"));
+    }
+
+    let (candidates, limit_reached) = build_global_candidates(
+        &pools,
+        &HashMap::from([(reserve_key, reserve)]),
+        None,
+        4,
+        64,
+        32,
+    );
+
+    assert!(!limit_reached);
+    assert!(!candidates.is_empty());
+    assert!(candidates.iter().all(|candidate| {
+        let mut dexes = [candidate.pool_a_dex, candidate.pool_b_dex];
+        dexes.sort_unstable();
+        dexes == ["Orca-Whirlpool", "Pump"]
+    }));
+}
+
+#[test]
 fn global_route_builder_rejects_non_wsol_reserves_without_fresh_cost_valuation() {
     let loan_mint = Pubkey::new_unique();
     let middle = Pubkey::new_unique();
@@ -1138,11 +1209,26 @@ fn discovery_funnel_counts_near_miss_and_simulation_statuses() {
     );
     status_counts.insert("positive_candidate_simulation_passed".to_string(), 1);
     status_counts.insert("no_positive_size_after_modeled_costs".to_string(), 7);
-    let funnel = super::run::discovery_funnel_counts(&status_counts);
+    status_counts.insert("awaiting_exact_quote".to_string(), 662);
+
+    let funnel = super::run::discovery_funnel_counts(&status_counts, 672, 672, 0, 2, 3);
     assert_eq!(funnel["positive_below_minimum_net_profit_floor"], 2);
     assert_eq!(funnel["positive_simulation_passed"], 1);
     assert_eq!(funnel["no_positive_size_after_modeled_costs"], 7);
     assert_eq!(funnel["quote_rejected"], 0);
+    assert_eq!(funnel["discovered"], 672);
+    assert_eq!(funnel["schedulable"], 672);
+    assert_eq!(funnel["queued"], 662);
+    assert_eq!(funnel["evaluated"], 10);
+    assert_eq!(funnel["quoted"], 10);
+    assert_eq!(funnel["cost_complete"], 2);
+    assert_eq!(funnel["positive"], 3);
+    assert_eq!(funnel["rejected"], 7);
+    assert!(
+        funnel["hydrated"].is_null(),
+        "hydration is not inferred from queue admission"
+    );
+    assert_eq!(funnel["deferred"], 0);
 }
 
 #[test]
