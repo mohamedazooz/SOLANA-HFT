@@ -5,7 +5,7 @@ use arb_ingestion::{is_chain_provider, AccountUpdate};
 use arb_types::{AccountSnapshot, ClockContext, SnapshotRejection, SnapshotView};
 use solana_pubkey::Pubkey;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use tracing::warn;
@@ -395,6 +395,117 @@ impl AccountStore {
         // A live feed does not make snapshots from different slots atomic.
         // max_slot_skew is a hard consistency bound in every transport mode.
         view.coherent(max_slot_skew).map_err(ArbError::Snapshot)?;
+        Ok(view)
+    }
+
+    /// Cache a coherent RPC snapshot without replacing unrelated routes.
+    /// Older snapshots are left out when the live head has advanced beyond the
+    /// bounded RPC-lag window; they must never overwrite newer WS state.
+    pub fn cache_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
+        if self.is_uncertain() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let head = self.head_slot();
+        let updates = view
+            .keys()
+            .filter_map(|key| view.get(key))
+            .filter(|snapshot| snapshot.slot.0.saturating_add(Self::RPC_SLOT_LAG_TOLERANCE) >= head)
+            .map(|snapshot| AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: std::sync::Arc::clone(&snapshot.data),
+                slot: snapshot.slot.0,
+                write_version: snapshot.write_version.0,
+                provider: snapshot.provider.clone(),
+                received_at_ns: snapshot.received_at_ns.0,
+            })
+            .collect::<Vec<_>>();
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.apply_batch(updates)
+    }
+
+    /// Replace the store after a complete same-context RPC recovery snapshot.
+    pub fn replace_from_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
+        let updates = view
+            .keys()
+            .filter_map(|key| view.get(key))
+            .map(|snapshot| AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: std::sync::Arc::clone(&snapshot.data),
+                slot: snapshot.slot.0,
+                write_version: snapshot.write_version.0,
+                provider: snapshot.provider.clone(),
+                received_at_ns: snapshot.received_at_ns.0,
+            })
+            .collect::<Vec<_>>();
+        self.replace_all(updates)
+    }
+
+    /// Build a same-slot immutable view from live state only when every key is
+    /// currently confirmed on a healthy subscription. Unchanged subscribed
+    /// accounts are re-stamped at the Clock/head slot because continuous
+    /// accountSubscribe delivery proves no intervening write was missed.
+    pub fn bundle_live(
+        &self,
+        keys: &[Pubkey],
+        clock_sysvar: &Pubkey,
+        confirmed_subscriptions: &HashSet<Pubkey>,
+    ) -> ArbResult<SnapshotView> {
+        if self.is_uncertain() || !self.live_feed_active.load(Ordering::SeqCst) {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        if keys.is_empty() || keys.iter().any(|key| !confirmed_subscriptions.contains(key)) {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let store = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock_snapshot = store
+            .get(clock_sysvar)
+            .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+                pubkey: *clock_sysvar,
+            }))?;
+        if clock_snapshot.data.len() < 40 {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: u64::MAX }));
+        }
+        let clock_slot = clock_snapshot.slot.0;
+        // Slot notifications can arrive before the Clock account update. Do
+        // not manufacture a newer Clock context while that gap is unresolved.
+        if clock_slot != self.head_slot() {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let epoch = u64::from_le_bytes(
+            clock_snapshot.data[16..24]
+                .try_into()
+                .map_err(|_| ArbError::State(StateError::Uncertain))?,
+        );
+        let unix_timestamp = i64::from_le_bytes(
+            clock_snapshot.data[32..40]
+                .try_into()
+                .map_err(|_| ArbError::State(StateError::Uncertain))?,
+        );
+        let clock = ClockContext {
+            slot: arb_types::Slot(clock_slot),
+            epoch,
+            unix_timestamp,
+        };
+        let mut entries = HashMap::with_capacity(keys.len());
+        for key in keys {
+            let mut snapshot = store
+                .get(key)
+                .cloned()
+                .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+                    pubkey: *key,
+                }))?;
+            snapshot.slot = clock.slot;
+            entries.insert(*key, snapshot);
+        }
+        let view = SnapshotView::new(clock, entries);
+        view.coherent(0).map_err(ArbError::Snapshot)?;
         Ok(view)
     }
 }
