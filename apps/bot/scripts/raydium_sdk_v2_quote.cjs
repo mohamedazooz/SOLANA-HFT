@@ -5,16 +5,39 @@ const { Raydium, PoolUtils } = require("@raydium-io/raydium-sdk-v2");
 const BN = require("bn.js");
 const Decimal = require("decimal.js");
 
-const endpoint = process.env.DEVNET_RPC_HTTP_URL || "https://api.devnet.solana.com";
-const poolIds = (process.env.RAYDIUM_PARITY_POOL_IDS || [
+const endpoint = process.env.RAYDIUM_RPC_HTTP_URL
+  || process.env.DEVNET_RPC_HTTP_URL
+  || "https://api.devnet.solana.com";
+const requestedCluster = (process.env.RAYDIUM_NETWORK
+  || (endpoint.includes("devnet") ? "devnet" : "mainnet")).toLowerCase();
+const cluster = requestedCluster === "mainnet-beta" ? "mainnet" : requestedCluster;
+if (cluster !== "devnet" && cluster !== "mainnet") {
+  throw new Error("RAYDIUM_NETWORK must be devnet or mainnet");
+}
+const defaultDevnetPools = [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
-].join(",")).split(",").map((value) => value.trim()).filter(Boolean);
+];
+const configuredPoolIds = process.env.RAYDIUM_PARITY_POOL_IDS
+  || (cluster.toLowerCase() === "devnet" ? defaultDevnetPools.join(",") : "");
+if (!configuredPoolIds.trim()) {
+  throw new Error("RAYDIUM_PARITY_POOL_IDS is required for mainnet parity; refusing Devnet pool defaults");
+}
+const poolIds = configuredPoolIds.split(",").map((value) => value.trim()).filter(Boolean);
 const rawAmount = (decimals, numerator, denominator) =>
   new BN(10).pow(new BN(decimals)).muln(numerator).divn(denominator);
 
 function digest(data) {
   return createHash("sha256").update(data).digest("hex");
+}
+
+function deriveTickArrayPda(poolId, startTickIndex, programId) {
+  const startBytes = Buffer.alloc(4);
+  startBytes.writeInt32BE(startTickIndex, 0);
+  return PublicKey.findProgramAddressSync(
+    [Buffer.from("tick_array"), poolId.toBuffer(), startBytes],
+    programId,
+  )[0];
 }
 
 function findNextInitializedTick(tickArrayCache, tickCurrent, tickSpacing, zeroForOne) {
@@ -73,7 +96,10 @@ function installImmutableSnapshotRpc(connection, snapshot) {
   const toAccountInfo = (pubkey) => {
     const key = pubkey.toBase58();
     const entry = accountMap.get(key);
-    if (!entry) throw new Error("shared immutable snapshot missing account " + key);
+    // Solana RPC returns null for an uninitialized/absent optional PDA.
+    // Preserve that exact behavior instead of turning every absent extension
+    // or unused TickArray into a transport error.
+    if (!entry) return null;
     return {
       data: Buffer.from(entry.dataBase64, "base64"),
       executable: entry.executable,
@@ -103,11 +129,21 @@ function installImmutableSnapshotRpc(connection, snapshot) {
 
 (async () => {
   const connection = new Connection(endpoint, "confirmed");
-  const raydium = await Raydium.load({ connection, owner: undefined, cluster: "devnet", disableFeatureCheck: true, disableLoadToken: true });
+  const genesisHash = await connection.getGenesisHash();
+  const expectedGenesis = cluster === "devnet"
+    ? "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+    : "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  if (genesisHash !== expectedGenesis) {
+    throw new Error(
+      "RAYDIUM_NETWORK=" + cluster + " does not match RPC genesis hash " + genesisHash,
+    );
+  }
+  const raydium = await Raydium.load({ connection, owner: undefined, cluster, disableFeatureCheck: true, disableLoadToken: true });
   const epochInfo = await raydium.fetchEpochInfo();
   const liveRpc = Object.fromEntries(["getMultipleAccountsInfo", "getMultipleAccountsInfoAndContext", "getAccountInfo", "getAccountInfoAndContext", "getSlot", "getProgramAccounts"].map((name) => [name, connection[name].bind(connection)]));
   const out = {
-    cluster: "devnet",
+    cluster,
+    genesisHash,
     sdk: "@raydium-io/raydium-sdk-v2",
     sdkVersion: require("@raydium-io/raydium-sdk-v2/package.json").version,
     pools: [],
@@ -122,10 +158,30 @@ function installImmutableSnapshotRpc(connection, snapshot) {
     const tickArrays = Object.values(tickData[poolId] || {})
       .map((entry) => entry.address)
       .filter(Boolean);
+    const poolPublicKey = new PublicKey(poolId);
     const [extensionPda] = PublicKey.findProgramAddressSync(
-      [Buffer.from("pool_tick_array_bitmap_extension"), new PublicKey(poolId).toBuffer()],
+      [Buffer.from("pool_tick_array_bitmap_extension"), poolPublicKey.toBuffer()],
       computePoolInfo.programId,
     );
+    // Rust discovery can request initialized directional TickArray PDAs that
+    // the SDK's initial tickData cache did not materialize. Include the bounded
+    // active+directional candidate set in the immutable shared snapshot so Rust
+    // never tries to fetch a missing optional account after the snapshot freeze.
+    const tickArraySpan = computePoolInfo.tickSpacing * 60;
+    if (!Number.isInteger(tickArraySpan) || tickArraySpan <= 0) {
+      throw new Error("invalid Raydium tick-array span");
+    }
+    const activeArrayStart = Math.floor(computePoolInfo.tickCurrent / tickArraySpan) * tickArraySpan;
+    const candidateTickArrayStarts = new Set();
+    for (let index = 0; index < 8; index += 1) {
+      candidateTickArrayStarts.add(activeArrayStart - index * tickArraySpan);
+      candidateTickArrayStarts.add(activeArrayStart + index * tickArraySpan);
+    }
+    const candidateTickArrayEntries = [...candidateTickArrayStarts].map((startTickIndex) => ({
+      startTickIndex,
+      address: deriveTickArrayPda(poolPublicKey, startTickIndex, computePoolInfo.programId),
+    }));
+    const candidateTickArrayKeys = candidateTickArrayEntries.map((entry) => entry.address);
     const fixedSnapshotKeys = [
       new PublicKey(poolId),
       computePoolInfo.ammConfig.id,
@@ -137,12 +193,22 @@ function installImmutableSnapshotRpc(connection, snapshot) {
       computePoolInfo.exBitmapAccount,
       ...computePoolInfo.rewardInfos.map((reward) => reward.mint).filter((mint) => !mint.equals(PublicKey.default)),
     ];
-    const digestKeys = [...fixedSnapshotKeys, extensionPda, ...tickArrays, SYSVAR_CLOCK_PUBKEY];
-    const tickArrayStartByAddress = new Map(
-      Object.values(tickData[poolId] || {}).map((entry) => [
+    const digestKeys = [
+      ...fixedSnapshotKeys,
+      extensionPda,
+      ...tickArrays,
+      ...candidateTickArrayKeys,
+      SYSVAR_CLOCK_PUBKEY,
+    ];
+    const tickArrayStartByAddress = new Map([
+      ...Object.values(tickData[poolId] || {}).map((entry) => [
         entry.address.toBase58(), entry.startTickIndex,
       ]),
-    );
+      ...candidateTickArrayEntries.map((entry) => [
+        entry.address.toBase58(),
+        entry.startTickIndex,
+      ]),
+    ]);
     const snapshotBefore = await readDigests(connection, digestKeys);
     const clockAccount = snapshotBefore.accounts[SYSVAR_CLOCK_PUBKEY.toBase58()];
     if (!clockAccount) throw new Error("Devnet Clock sysvar unavailable");
@@ -214,6 +280,7 @@ function installImmutableSnapshotRpc(connection, snapshot) {
       } : null,
       extensionPda: extensionPda.toBase58(),
       tickArrayCount: tickArrays.length,
+      candidateTickArrayCount: candidateTickArrayKeys.length,
       quotes: [],
     };
     const directions = [

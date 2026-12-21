@@ -118,3 +118,19 @@ Critical item 6 cannot be fixed by a local patch without a program binary
 or a simulation against a known pool. Item 4 is now patched (fail-closed
 reject). The remaining open items (2, 3, 7, 8, 9, 11) are documented and
 intentional until a consumer needs them.
+
+### 12. Partial exact-in fills must not become executable quotes — fixed in adapter
+
+The pinned `commons::quote_exact_in` returns a successful result type even when
+the supplied bin arrays are insufficient to consume the requested input.
+`QuoteExactInResult.amount_left` is the unconsumed raw input; on-chain swap
+rejects non-zero remainder with `NotConsumingFullAmountIn`. Treating this
+`Ok` as an executable quote while recording `consumed_input = amount_in`
+overstates fill completion and can corrupt net-profit sizing.
+
+The adapter now requires `amount_left == 0` for both the full loaded quote and
+the shortest remaining-account prefix. If the loaded arrays are exhausted,
+the bounded fetch set is expanded; at the configured cap, a non-zero remainder
+rejects closed. Regression coverage:
+`quote_rejects_partial_input_consumption_when_bin_arrays_run_out` and the
+two-array boundary fixture asserting the exact commons-selected prefix.

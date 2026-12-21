@@ -50,3 +50,10 @@ Trust pinned `commons` for numbers. Record conflicts in
 ## More detail
 
 [reference.md](reference.md) — file maps and update checklist.
+- A DLMM exact-in `Ok` result is not necessarily a full fill. Always require
+  `commons::quote_exact_in(...).amount_left == 0` before creating a
+  `ProtocolQuote` or treating the route as executable. Partial fills reject
+  with a typed reason; do not silently set `consumed_input = amount_in`.
+- If bin arrays are extended to find a complete fill, cap expansion explicitly
+  and reject when the cap is reached. The selected remaining-account prefix
+  must independently reproduce a full-consumption quote.
