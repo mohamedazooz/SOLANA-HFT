@@ -950,6 +950,17 @@ mod tests {
         assert!(store
             .bundle_live(&[clock_key, pool_key], &[], &clock_key, &incomplete)
             .is_err());
+
+        let absent_optional = Pubkey::new_unique();
+        let optional_view = store
+            .bundle_live(
+                &[clock_key, pool_key, absent_optional],
+                &[absent_optional],
+                &clock_key,
+                &confirmed,
+            )
+            .unwrap();
+        assert!(optional_view.get(&absent_optional).is_none());
     }
 
     #[test]
