@@ -471,7 +471,7 @@ impl AccountStore {
                 slot: snapshot.slot.0,
                 write_version: snapshot.write_version.0,
                 provider: snapshot.provider.clone(),
-                received_at_ns: snapshot.received_at_ns.0,
+                received_at_ns: snapshot.received_at_ns,
             })
             .collect::<Vec<_>>();
         if updates.is_empty() {
@@ -500,7 +500,7 @@ impl AccountStore {
                 slot: snapshot.slot.0,
                 write_version: snapshot.write_version.0,
                 provider: snapshot.provider.clone(),
-                received_at_ns: snapshot.received_at_ns.0,
+                received_at_ns: snapshot.received_at_ns,
             })
             .collect::<Vec<_>>();
         self.replace_all(updates)
