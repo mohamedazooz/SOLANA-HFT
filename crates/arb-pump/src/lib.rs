@@ -320,6 +320,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
 
 fn pump_fee_bps(
     curve: &BondingCurve,
+    global: &GlobalState,
     fee_config: &PumpFeeConfig,
 ) -> ArbResult<(u64, u64)> {
     if curve.virtual_token_reserves == 0 {
@@ -615,7 +616,7 @@ impl DexAdapter for PumpFunAdapter {
         // this required account.
         let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
         let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &fee_config)?;
+            pump_fee_bps(&curve, &global, &fee_config)?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -973,7 +974,7 @@ mod tests {
             block0_tax_bps: 0,
         };
         assert_eq!(
-            pump_fee_bps(&curve, &config).unwrap(),
+            pump_fee_bps(&curve, &global, &config).unwrap(),
             (80, 20)
         );
         let no_creator = BondingCurve {
@@ -981,7 +982,7 @@ mod tests {
             ..curve
         };
         assert_eq!(
-            pump_fee_bps(&no_creator, &config).unwrap(),
+            pump_fee_bps(&no_creator, &global, &config).unwrap(),
             (80, 0)
         );
     }
