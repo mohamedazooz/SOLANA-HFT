@@ -959,6 +959,8 @@ mod tests {
         let curve = BondingCurve {
             virtual_token_reserves: 1_000_000_000_000,
             virtual_quote_reserves: 30_000_000_000,
+            token_total_supply: 1_000_000_000_000_000,
+            creator_fee_bps: 0,
             complete: false,
             is_mayhem_mode: false,
             is_cashback_coin: false,
@@ -971,6 +973,8 @@ mod tests {
             fee_recipient: Pubkey::new_unique(),
             fee_basis_points: 250,
             creator_fee_basis_points: 125,
+            creator_fee_configurable: false,
+            max_configurable_creator_fee_bps: 0,
             block0_tax_bps: 0,
         };
         assert_eq!(
@@ -1013,6 +1017,7 @@ mod tests {
         curve[..8].copy_from_slice(&BONDING_CURVE_DISC);
         curve[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
         curve[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
+        curve[40..48].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
         let mut global = vec![0u8; GLOBAL_LEN];
         global[..8].copy_from_slice(&GLOBAL_DISC);
         global[105..113].copy_from_slice(&100u64.to_le_bytes());
