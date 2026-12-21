@@ -192,16 +192,18 @@ fn run() -> Result<Value, Box<dyn Error>> {
     let url = std::env::var("RAYDIUM_RPC_HTTP_URL")
         .or_else(|_| std::env::var("DEVNET_RPC_HTTP_URL"))
         .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
-    let network = std::env::var("RAYDIUM_NETWORK").unwrap_or_else(|_| {
-        if url.contains("devnet") { "devnet".into() } else { "mainnet".into() }
-    });
-    let program_text = std::env::var("RAYDIUM_CLMM_PROGRAM_ID").unwrap_or_else(|_| {
-        match network.to_ascii_lowercase().as_str() {
+    let network = std::env::var("RAYDIUM_NETWORK")
+        .unwrap_or_else(|_| if url.contains("devnet") { "devnet".into() } else { "mainnet".into() })
+        .trim()
+        .to_ascii_lowercase();
+    let program_text = match std::env::var("RAYDIUM_CLMM_PROGRAM_ID") {
+        Ok(program) if !program.trim().is_empty() => program,
+        _ => match network.as_str() {
             "devnet" => DEVNET_PROGRAM.to_owned(),
             "mainnet" | "mainnet-beta" => MAINNET_PROGRAM.to_owned(),
-            _ => panic!("RAYDIUM_NETWORK must be devnet or mainnet"),
-        }
-    });
+            _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
+        },
+    };
     let rpc = RpcClient::new_with_timeout_and_commitment(
         url,
         Duration::from_secs(30),
@@ -211,22 +213,23 @@ fn run() -> Result<Value, Box<dyn Error>> {
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
-    let pool_texts: Vec<String> = std::env::var("RAYDIUM_PARITY_POOL_IDS")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|_| {
-            if network.eq_ignore_ascii_case("devnet") {
-                DEVNET_POOLS.iter().map(|item| (*item).to_owned()).collect()
-            } else {
-                panic!("RAYDIUM_PARITY_POOL_IDS is required for mainnet; refusing to use Devnet pool IDs");
-            }
-        });
+    let pool_texts: Vec<String> = match std::env::var("RAYDIUM_PARITY_POOL_IDS") {
+        Ok(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Err(_) if network == "devnet" => {
+            DEVNET_POOLS.iter().map(|item| (*item).to_owned()).collect()
+        }
+        Err(_) => {
+            return Err(
+                "RAYDIUM_PARITY_POOL_IDS is required for mainnet; refusing to use Devnet pool IDs"
+                    .into(),
+            );
+        }
+    };
     for pool_text in pool_texts {
         let pool = Pubkey::from_str(&pool_text)?;
         let (extension_key, _) = Pubkey::find_program_address(
