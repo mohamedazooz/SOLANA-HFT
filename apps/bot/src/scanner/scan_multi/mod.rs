@@ -281,9 +281,7 @@ use simulation::{
     ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
 };
 use smoke::run_devnet_smoke;
-use snapshot::{
-    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys,
-};
+use snapshot::{ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys};
 
 #[cfg(test)]
 mod tests;
