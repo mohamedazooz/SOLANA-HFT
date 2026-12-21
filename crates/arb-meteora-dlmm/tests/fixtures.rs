@@ -324,8 +324,10 @@ fn frozen_default_account_state_mint_is_rejected() {
 #[test]
 fn truncated_default_account_state_extension_is_rejected() {
     let f = build_fixture(false);
-    let view =
-        view_with_token_2022_x_mint(&f, token_2022_mint_bytes_with_truncated_default_account_state());
+    let view = view_with_token_2022_x_mint(
+        &f,
+        token_2022_mint_bytes_with_truncated_default_account_state(),
+    );
     let error = f
         .adapter
         .quote_exact_in(&f.pool, &view, 100_000, SwapForY::X_TO_Y)
@@ -938,13 +940,7 @@ fn quote_rejects_partial_input_consumption_when_bin_arrays_run_out() {
     // This pool exposes only 100 raw units in the active bin. The request
     // deliberately exceeds its liquidity and must not become a profitable
     // quote merely because commons returns Ok(amount_left > 0).
-    let f = custom_fixture(
-        0,
-        &[(0, vec![(0, 0, 100, Q64_64_ONE)])],
-        |_| {},
-        None,
-        None,
-    );
+    let f = custom_fixture(0, &[(0, vec![(0, 0, 100, Q64_64_ONE)])], |_| {}, None, None);
     let error = f
         .adapter
         .quote_exact_in(&f.pool, &f.view, 300, SwapForY::X_TO_Y)
