@@ -515,13 +515,16 @@ impl AccountStore {
             .snapshots
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let clock_snapshot = store
-            .get(clock_sysvar)
-            .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
-                pubkey: *clock_sysvar,
-            }))?;
+        let clock_snapshot =
+            store
+                .get(clock_sysvar)
+                .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+                    pubkey: *clock_sysvar,
+                }))?;
         if clock_snapshot.data.len() < 40 {
-            return Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: u64::MAX }));
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: u64::MAX,
+            }));
         }
         let clock_slot = clock_snapshot.slot.0;
         // Slot notifications can arrive before the Clock account update. Do
@@ -967,7 +970,9 @@ mod tests {
     fn rpc_snapshot_validation_rejects_old_head_and_same_slot_write_conflict() {
         let store = AccountStore::new();
         let key = Pubkey::new_unique();
-        store.apply(update_with_provider(key, 100, 5, "ws-shard-0", 7, 10)).unwrap();
+        store
+            .apply(update_with_provider(key, 100, 5, "ws-shard-0", 7, 10))
+            .unwrap();
 
         let rpc_snapshot = AccountSnapshot {
             pubkey: key,
@@ -987,7 +992,9 @@ mod tests {
         let stale = SnapshotView::new(clock(70), HashMap::new());
         assert!(matches!(
             store.validate_rpc_snapshot_view(&stale),
-            Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: 30 }))
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 30
+            }))
         ));
 
         store.mark_uncertain_external("feed disconnected");
