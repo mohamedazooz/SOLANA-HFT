@@ -75,6 +75,7 @@ fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
     graph
 }
 
+#[cfg(test)]
 fn advance_route_cursor(start: usize, scanned_routes: usize, route_count: usize) -> usize {
     if route_count == 0 {
         0
