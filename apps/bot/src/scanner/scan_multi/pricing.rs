@@ -80,10 +80,8 @@ fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
 }
 
 fn priority_fee_quote() -> Result<(u64, String, usize, u16, bool), Box<dyn Error>> {
-    let (cap_lamports, cap_configured) =
-        configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
-    let (cu_limit_raw, cu_limit_configured) =
-        configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
+    let (cap_lamports, cap_configured) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
+    let (cu_limit_raw, cu_limit_configured) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
     let cu_limit = u32::try_from(cu_limit_raw).map_err(|_| "COMPUTE_UNIT_LIMIT exceeds u32")?;
     if cu_limit == 0 {
         return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
@@ -277,10 +275,8 @@ pub(super) fn external_costs(
         raw_per_lamport,
     };
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
-    let costs_complete = base_fee_configured
-        && priority_fee_configured
-        && tip_configured
-        && conversion_complete;
+    let costs_complete =
+        base_fee_configured && priority_fee_configured && tip_configured && conversion_complete;
     Ok(ExternalCostQuote {
         costs,
         costs_complete,
