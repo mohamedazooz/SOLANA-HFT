@@ -15,7 +15,7 @@ concurrency:
 jobs:
   test:
     name: Format, locked workspace check, release build, tests, and Clippy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-D warnings"
       CARGO_TERM_COLOR: never
@@ -47,7 +47,7 @@ jobs:
 
   secrets-scan:
     name: Secret Scan (gitleaks)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,7 +60,7 @@ jobs:
 
   supply-chain-audit:
     name: Dependency Audit & Policy (cargo-audit, cargo-deny)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
