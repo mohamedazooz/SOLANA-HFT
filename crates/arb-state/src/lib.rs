@@ -408,7 +408,13 @@ impl AccountStore {
         }
         let head = self.head_slot();
         let rpc_slot = view.clock.slot.0;
-        if rpc_slot.saturating_add(Self::RPC_SLOT_LAG_TOLERANCE) < head {
+        let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
+        let rpc_is_behind_live_head = if live_feed_active {
+            rpc_slot < head
+        } else {
+            rpc_slot.saturating_add(Self::RPC_SLOT_LAG_TOLERANCE) < head
+        };
+        if rpc_is_behind_live_head {
             return Err(ArbError::Snapshot(SnapshotRejection::Stale {
                 age_slots: head.saturating_sub(rpc_slot),
             }));
@@ -1040,6 +1046,14 @@ mod tests {
                 age_slots: 30
             }))
         ));
+
+        store.set_live_feed_active(true);
+        let behind_live_head = SnapshotView::new(clock(99), HashMap::new());
+        assert!(matches!(
+            store.validate_rpc_snapshot_view(&behind_live_head),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale { age_slots: 1 }))
+        ));
+        store.set_live_feed_active(false);
 
         store.mark_uncertain_external("feed disconnected");
         assert!(matches!(
