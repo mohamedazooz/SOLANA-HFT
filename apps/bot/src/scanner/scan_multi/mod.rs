@@ -290,7 +290,8 @@ use simulation::{
 };
 use smoke::run_devnet_smoke;
 use snapshot::{
-    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys, shared_rpc_client,
+    ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
+    shared_rpc_client,
 };
 
 #[cfg(test)]
