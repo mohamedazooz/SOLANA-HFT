@@ -290,7 +290,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
             market_cap_threshold,
             protocol_fee_bps,
             creator_fee_bps,
-         });
+        });
         offset = offset
             .checked_add(40)
             .ok_or_else(|| ArbError::Protocol("pump fee config offset overflow".into()))?;
@@ -363,16 +363,16 @@ fn pump_fee_bps(
     };
     let creator_fee_bps =
         if creator_exists && global.creator_fee_configurable && curve.creator_fee_bps > 0 {
-        if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
-            return Err(ArbError::Protocol(format!(
-                "pump creator fee {} bps exceeds configured maximum {}",
-                curve.creator_fee_bps, global.max_configurable_creator_fee_bps
-            )));
-        }
-        curve.creator_fee_bps
-    } else {
-        scheduled_creator_fee_bps
-    };
+            if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
+                return Err(ArbError::Protocol(format!(
+                    "pump creator fee {} bps exceeds configured maximum {}",
+                    curve.creator_fee_bps, global.max_configurable_creator_fee_bps
+                )));
+            }
+            curve.creator_fee_bps
+        } else {
+            scheduled_creator_fee_bps
+        };
     Ok((protocol_fee_bps, creator_fee_bps))
 }
 
@@ -633,8 +633,7 @@ impl DexAdapter for PumpFunAdapter {
         // FeeConfig is required by the current Pump instruction IDL.
         // Never quote with legacy Global fees when the transaction passes it.
         let fee_config = decode_fee_config(view.require(&fee_config_pda)?)?;
-        let (protocol_fee_bps, creator_fee_bps) =
-            pump_fee_bps(&curve, &global, Some(&fee_config))?;
+        let (protocol_fee_bps, creator_fee_bps) = pump_fee_bps(&curve, &global, Some(&fee_config))?;
         let (amount_out, protocol_fee, creator_fee) = if swap_for_y.0 {
             quote_sell_tokens_components(
                 amount_in,
@@ -939,7 +938,6 @@ mod tests {
         let mut data = vec![0u8; 65];
         data[..8].copy_from_slice(&FEE_CONFIG_DISC);
         data[8] = 1; // bump
-        // flatFees: lp, protocol, creator bps (not used for bonding curves)
         data[41..49].copy_from_slice(&0u64.to_le_bytes());
         data[49..57].copy_from_slice(&100u64.to_le_bytes());
         data[57..65].copy_from_slice(&50u64.to_le_bytes());
@@ -1059,6 +1057,8 @@ mod tests {
         curve[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
         curve[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
         curve[40..48].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+        let creator = Pubkey::new_unique();
+        curve[49..81].copy_from_slice(creator.as_ref());
         let mut global = vec![0u8; GLOBAL_LEN];
         global[..8].copy_from_slice(&GLOBAL_DISC);
         global[105..113].copy_from_slice(&100u64.to_le_bytes());

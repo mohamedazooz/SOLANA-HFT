@@ -2197,7 +2197,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 Ok(recovery_view) => {
                     if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
                         account_store.set_live_feed_active(false);
-                        feed_healthy = false;
+                        account_store.mark_uncertain_external(format!(
+                            "live AccountStore recovery rejected: {error}"
+                        ));
                         eprintln!("live AccountStore recovery rejected: {error}");
                     } else {
                         account_store.set_live_feed_active(true);
@@ -2210,7 +2212,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
                 Err(error) => {
                     account_store.set_live_feed_active(false);
-                    feed_healthy = false;
+                    account_store.mark_uncertain_external(format!(
+                        "live AccountStore recovery snapshot failed: {error}"
+                    ));
                     eprintln!("live AccountStore recovery snapshot failed: {error}");
                 }
             }

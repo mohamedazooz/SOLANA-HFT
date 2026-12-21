@@ -990,6 +990,7 @@ mod tests {
         pool_update.received_at_ns = UnixTimestampNs(10);
         let mut clock_update = update(clock_key, 12, 1);
         let mut clock_data = vec![0u8; 40];
+        clock_data[..8].copy_from_slice(&12u64.to_le_bytes());
         clock_data[16..24].copy_from_slice(&7u64.to_le_bytes());
         clock_data[32..40].copy_from_slice(&1_700_000_012i64.to_le_bytes());
         clock_update.data = std::sync::Arc::from(clock_data.into_boxed_slice());

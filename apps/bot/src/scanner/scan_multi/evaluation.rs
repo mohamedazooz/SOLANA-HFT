@@ -14,6 +14,11 @@ struct BoundedExactSizingReport {
     elapsed_ns: u64,
 }
 
+struct LiveSnapshotContext<'a> {
+    account_store: &'a AccountStore,
+    confirmed_ws_keys: &'a RwLock<HashSet<Pubkey>>,
+}
+
 impl BoundedExactSizingReport {
     fn selected_profitable_loan_amount(&self) -> Option<u64> {
         (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
@@ -36,6 +41,10 @@ pub(super) fn evaluate_candidate(
     confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
+    let live_snapshot = LiveSnapshotContext {
+        account_store,
+        confirmed_ws_keys,
+    };
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
@@ -46,8 +55,7 @@ pub(super) fn evaluate_candidate(
             dex,
             flash,
             max_price_impact_limit_bps,
-            account_store,
-            confirmed_ws_keys,
+            &live_snapshot,
             &mut attempt_keys,
         ) {
             Ok(mut evaluation) => {
@@ -201,8 +209,7 @@ fn evaluate_candidate_inner(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
-    account_store: &AccountStore,
-    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+    live_snapshot: &LiveSnapshotContext<'_>,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -234,8 +241,13 @@ fn evaluate_candidate_inner(
     // states below; cached dependency lists may contain absent optional PDAs.
     let bootstrap_keys = base_keys.clone();
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap =
-        live_or_rpc_snapshot_view(urls, &bootstrap_keys, &[], account_store, confirmed_ws_keys)?;
+    let bootstrap = live_or_rpc_snapshot_view(
+        urls,
+        &bootstrap_keys,
+        &[],
+        live_snapshot.account_store,
+        live_snapshot.confirmed_ws_keys,
+    )?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -293,8 +305,8 @@ fn evaluate_candidate_inner(
             urls,
             &first_keys,
             &initial_all.optional,
-            account_store,
-            confirmed_ws_keys,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
         )?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
@@ -357,8 +369,8 @@ fn evaluate_candidate_inner(
             urls,
             &final_keys,
             &final_optional_keys,
-            account_store,
-            confirmed_ws_keys,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
         )?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
