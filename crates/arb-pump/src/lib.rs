@@ -376,6 +376,15 @@ fn pump_fee_bps(
     Ok((protocol_fee_bps, creator_fee_bps))
 }
 
+fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
+    let numerator = u128::from(amount)
+        .checked_mul(u128::from(bps))
+        .and_then(|value| value.checked_add(u128::from(FEE_DENOM - 1)))
+        .ok_or_else(|| ArbError::Protocol("pump fee multiplication overflow".into()))?;
+    let fee = numerator / u128::from(FEE_DENOM);
+    u64::try_from(fee).map_err(|_| ArbError::Protocol("pump fee exceeds u64".into()))
+}
+
 /// Exact integer quote and fee breakdown for the documented buyExactSolIn path.
 fn quote_buy_exact_sol_in_components(
     spendable_sol_in: u64,
