@@ -131,7 +131,7 @@ function installImmutableSnapshotRpc(connection, snapshot) {
   const connection = new Connection(endpoint, "confirmed");
   const genesisHash = await connection.getGenesisHash();
   const expectedGenesis = cluster === "devnet"
-    ? "EtWTRABZaYq6iMfeYKouRu166VU2xqa1"
+    ? "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
     : "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
   if (genesisHash !== expectedGenesis) {
     throw new Error(
