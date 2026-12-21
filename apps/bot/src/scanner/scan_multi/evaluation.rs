@@ -112,6 +112,8 @@ pub(super) fn evaluate_candidate(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
+    account_store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let mut monitored_keys = HashSet::new();
@@ -124,6 +126,8 @@ pub(super) fn evaluate_candidate(
             dex,
             flash,
             max_price_impact_limit_bps,
+            account_store,
+            confirmed_ws_keys,
             &mut attempt_keys,
         ) {
             Ok(mut evaluation) => {
@@ -277,6 +281,8 @@ fn evaluate_candidate_inner(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
+    account_store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -314,7 +320,7 @@ fn evaluate_candidate_inner(
         _ => base_keys.clone(),
     };
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
+    let bootstrap = live_or_rpc_snapshot_view(urls, &bootstrap_keys, account_store, confirmed_ws_keys)?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -368,7 +374,7 @@ fn evaluate_candidate_inner(
     let discovery_view = if discovery_view_reused_bootstrap {
         bootstrap.clone()
     } else {
-        fetch_snapshot_view(urls, &first_keys)?
+        live_or_rpc_snapshot_view(urls, &first_keys, account_store, confirmed_ws_keys)?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
         0
@@ -416,7 +422,7 @@ fn evaluate_candidate_inner(
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
     } else {
-        fetch_snapshot_view(urls, &final_keys)?
+        live_or_rpc_snapshot_view(urls, &final_keys, account_store, confirmed_ws_keys)?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
         0
