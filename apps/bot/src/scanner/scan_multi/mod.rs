@@ -2,8 +2,10 @@
 //!
 //! Bootstrap discovery uses official Meteora, Raydium, and Kamino inventory
 //! APIs, followed by on-chain account decoding/owner validation. WebSocket
-//! account updates dirty only affected routes; exact quotes are refreshed from
-//! a coherent single-context HTTP snapshot. This tool never submits transactions.
+//! account updates are applied to the canonical AccountStore and dirty only
+//! affected routes; quote workers prefer immutable same-slot snapshots built
+//! from fully confirmed subscriptions and use HTTP only for bootstrap/recovery.
+//! This tool never submits transactions.
 
 use arb_damm_v2::DammV2Adapter;
 use arb_state::AccountStore;
