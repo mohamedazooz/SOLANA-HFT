@@ -290,7 +290,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
             market_cap_threshold,
             protocol_fee_bps,
             creator_fee_bps,
-         });
+        });
         offset = offset
             .checked_add(40)
             .ok_or_else(|| ArbError::Protocol("pump fee config offset overflow".into()))?;
@@ -363,16 +363,16 @@ fn pump_fee_bps(
     };
     let creator_fee_bps =
         if creator_exists && global.creator_fee_configurable && curve.creator_fee_bps > 0 {
-        if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
-            return Err(ArbError::Protocol(format!(
-                "pump creator fee {} bps exceeds configured maximum {}",
-                curve.creator_fee_bps, global.max_configurable_creator_fee_bps
-            )));
-        }
-        curve.creator_fee_bps
-    } else {
-        scheduled_creator_fee_bps
-    };
+            if curve.creator_fee_bps > global.max_configurable_creator_fee_bps {
+                return Err(ArbError::Protocol(format!(
+                    "pump creator fee {} bps exceeds configured maximum {}",
+                    curve.creator_fee_bps, global.max_configurable_creator_fee_bps
+                )));
+            }
+            curve.creator_fee_bps
+        } else {
+            scheduled_creator_fee_bps
+        };
     Ok((protocol_fee_bps, creator_fee_bps))
 }
 
