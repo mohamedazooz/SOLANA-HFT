@@ -111,7 +111,7 @@ mod dex_registry_tests {
         cfg.meteora.quote_bin_arrays_take = 3;
         cfg.risk.max_bin_arrays_per_swap = 4;
         let router = build_dex_router_from_config(&cfg).expect("production DEX registry");
-        assert_eq!(router.adapters().len(), 6);
+        assert_eq!(router.adapters().len(), 5); // Orca remains disabled pending written license approval.
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
         let damm_program = arb_config::pins::damm_program_id();
