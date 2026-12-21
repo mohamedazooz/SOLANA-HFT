@@ -96,8 +96,7 @@ struct BondingCurve {
 #[derive(Debug, Clone, Copy)]
 struct GlobalState {
     fee_recipient: Pubkey,
-    fee_basis_points: u64,
-    creator_fee_basis_points: u64,
+    // Only live configuration fields used by the supported instruction path.
     creator_fee_configurable: bool,
     max_configurable_creator_fee_bps: u64,
     block0_tax_bps: u64,
@@ -185,9 +184,7 @@ fn decode_global(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Globa
     }
     Ok(GlobalState {
         fee_recipient: read_pubkey(&snap.data, 41)?,
-        fee_basis_points: read_u64(&snap.data, 105)?,
-        creator_fee_basis_points: read_u64(&snap.data, 154)?,
-        creator_fee_configurable: snap.data[1045] != 0,
+         creator_fee_configurable: snap.data[1045] != 0,
         max_configurable_creator_fee_bps: read_u64(&snap.data, 1046)?,
         block0_tax_bps: read_u64(&snap.data, 1096)?,
     })
@@ -198,8 +195,7 @@ struct PumpFeeTier {
     market_cap_threshold: u128,
     protocol_fee_bps: u64,
     creator_fee_bps: u64,
-    lp_fee_bps: u64,
-}
+ }
 
 #[derive(Debug, Clone)]
 struct PumpFeeConfig {
@@ -290,8 +286,7 @@ fn decode_fee_config(snap: &AccountSnapshot) -> ArbResult<PumpFeeConfig> {
             market_cap_threshold,
             protocol_fee_bps,
             creator_fee_bps,
-            lp_fee_bps,
-        });
+         });
         offset = offset
             .checked_add(40)
             .ok_or_else(|| ArbError::Protocol("pump fee config offset overflow".into()))?;
@@ -988,9 +983,7 @@ mod tests {
         };
         let global = GlobalState {
             fee_recipient: Pubkey::new_unique(),
-            fee_basis_points: 250,
-            creator_fee_basis_points: 125,
-            creator_fee_configurable: false,
+             creator_fee_configurable: false,
             max_configurable_creator_fee_bps: 0,
             block0_tax_bps: 0,
         };
