@@ -1,8 +1,8 @@
 //! Pump.fun bonding-curve adapter.
 //!
-//! Quote math follows the current Pump public IDL and fee-program docs: dynamic
-//! market-cap fee tiers when the fee-config PDA exists, legacy Global fees only
-//! when it is absent, and exact integer rounding for buy/sell.
+//! Quote math follows the current Pump public IDL and fee-program docs: the
+//! required FeeConfig PDA supplies dynamic market-cap fee tiers, configurable
+//! creator fees are bounded by Global, and buy/sell use exact integer rounding.
 //! Sell uses the same virtual-reserve constant-product curve, then deducts
 //! protocol and creator fees with the documented ceiling. Mayhem, cashback,
 //! holder-reward, completed, and non-SOL-quoted curves are rejected.
