@@ -4,6 +4,8 @@ permissions:
   contents: read
 
 on:
+  push:
+    branches: ["fix/**"]
   pull_request:
     paths:
       - "apps/bot/src/scanner/scan_multi.rs"
