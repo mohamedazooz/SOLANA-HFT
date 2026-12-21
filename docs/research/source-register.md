@@ -221,3 +221,4 @@ Research use:
 - Orca is a design reference for separating core quote math, client decoding, account discovery, and instruction construction; its PDAs/math must not be transplanted into Raydium.
 - Jupiter is a route/transaction-boundary reference, not a replacement for local snapshots, Kamino flash-loan composition, or protocol adapters in this repository.
 - All external repositories must be checked for license, version pinning, account-layout changes, and exact quote parity before copying implementation code.
+\n\nLicense gate (2026-12-21): Orca upstream LICENSE — https://github.com/orca-so/whirlpools/blob/main/LICENSE. The current license is non-standard and includes restrictions on commercial/competitor use; the HFT adapter is disabled pending written permission. This source is a license check only, not an authorization to use the SDK.\n

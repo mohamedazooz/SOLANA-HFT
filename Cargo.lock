@@ -546,18 +546,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arb-orca-whirlpool"
-version = "0.1.0"
-dependencies = [
- "arb-errors",
- "arb-protocol-interface",
- "arb-types",
- "orca_whirlpools_core",
- "solana-instruction 2.3.3",
- "solana-pubkey 2.4.0",
-]
-
-[[package]]
 name = "arb-protocol-interface"
 version = "0.1.0"
 dependencies = [
@@ -1396,7 +1384,6 @@ dependencies = [
  "arb-kamino-klend",
  "arb-math",
  "arb-meteora-dlmm",
- "arb-orca-whirlpool",
  "arb-protocol-interface",
  "arb-provider",
  "arb-pump",
@@ -2404,12 +2391,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "ethnum"
-version = "1.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40404c3f5f511ec4da6fe866ddf6a717c309fdbb69fbbad7b0f3edab8f2e835f"
 
 [[package]]
 name = "event-listener"
@@ -4013,27 +3994,6 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
-
-[[package]]
-name = "orca_whirlpools_core"
-version = "2.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fa5a2318d63ef4c7241234b3aa53690bf76b7bd797c90b90ec38f494d847cc6"
-dependencies = [
- "ethnum",
- "orca_whirlpools_macros",
-]
-
-[[package]]
-name = "orca_whirlpools_macros"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b093a9e60ca608c1dff40fcd841a2d5680b96f877080b6279044c159ebd50b78"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "p256"

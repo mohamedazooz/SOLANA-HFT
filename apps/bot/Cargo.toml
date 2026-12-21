@@ -38,7 +38,6 @@ arb-damm-v2 = { workspace = true }
 arb-kamino-klend = { workspace = true }
 arb-raydium = { workspace = true }
 arb-pump = { workspace = true }
-arb-orca-whirlpool = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk = { workspace = true }
 solana-client = { workspace = true }

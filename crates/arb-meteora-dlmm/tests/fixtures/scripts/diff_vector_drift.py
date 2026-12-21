@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -12,6 +13,18 @@ FIXTURES = Path(__file__).resolve().parents[1]
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def manifest_slot(directory: Path) -> int | None:
+    manifest = directory / "manifest.json"
+    if not manifest.is_file():
+        return None
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        slot = payload.get("slot")
+        return int(slot) if slot is not None else None
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def main() -> int:
@@ -30,12 +43,20 @@ def main() -> int:
         print("missing lb_pair.bin", file=sys.stderr)
         return 1
     c, l = sha256(canonical), sha256(live)
-    print(f"canonical {canonical.parent.name}: {c[:16]}…")
-    print(f"live       {live.parent.name}: {l[:16]}…")
-    if c == l:
-        print("MATCH — no lb_pair drift")
+    canonical_slot = manifest_slot(canonical.parent)
+    live_slot = manifest_slot(live.parent)
+    print(f"canonical {canonical.parent.name} (slot={canonical_slot}): {c[:16]}…")
+    print(f"live       {live.parent.name} (slot={live_slot}): {l[:16]}…")
+    if canonical_slot is not None and live_slot is not None and canonical_slot != live_slot:
+        print(
+            "DIFFERENT SLOTS — pool state is expected to evolve; "
+            "this is not a same-slot parity failure"
+        )
         return 0
-    print("DRIFT — pool state changed; refresh same_slot or investigate")
+    if c == l:
+        print("MATCH — identical lb_pair bytes at the same recorded slot")
+        return 0
+    print("DRIFT — same-slot lb_pair bytes differ; refresh the bundle or investigate")
     return 2
 
 

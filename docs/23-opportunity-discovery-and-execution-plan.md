@@ -13,7 +13,7 @@ routes executable. Discovery has to find a different route, size, or moment.
 - Discover atomic opportunities on the current Raydium / Meteora / Kamino set,
   including ranked long-tail pairs, LST pairs already present in inventory,
   and 3..=6 hop cycles.
-- Later parts add Orca / Phoenix adapters and a Kamino liquidation product.
+- Orca integration is disabled pending written licensing permission. Phoenix and Kamino liquidation remain separate future work, each gated by source, license, and parity review.
 - Universe ranking stays liquidity-first. Unsupported Token-2022 and thin
   unquotable pools stay rejected by the adapters.
 - Close floor still requires repayment + modeled costs. The example lamport
@@ -31,10 +31,10 @@ routes executable. Discovery has to find a different route, size, or moment.
 | Inventory | Meteora DLMM, DAMM v2, Raydium CLMM/CPMM, Kamino reserves |
 | Universe | `select_route_universe` keeps every pool unless `SCAN_MAX_POOLS_PER_DEX` is set; then liquidity rank cuts |
 | Candidates | Two-pool loops plus 3..=6 hop graph routes |
-| Trigger | WebSocket account updates dirty affected routes; exact quotes use a same-slot HTTP snapshot |
+| Trigger | WebSocket updates dirty routes; exact-quote workers currently hydrate route snapshots over HTTP. This is a blocking architecture gap: production quote evaluation must move to the WebSocket account cache before live use. |
 | Queue | Dirty routes were round-robin by index |
 | Admission | `net_profit_raw >= min_net_profit` after modeled costs |
-| Orca / Pump | Registered. Orca quotes fixed tick arrays via `orca_whirlpools_core` 2.1.1. Pump quotes the official curve and builds `buyExactSolIn` / `sell`. |
+| Pump.fun | Registered. Quotes the documented bonding curve and builds `buyExactSolIn` / `sell`. |\n| Orca Whirlpools | Disabled. The current upstream license requires written consent for uses that could benefit competitors; do not enable the adapter until permission is documented. |
 | Liquidations | No liquidation path in this workspace |
 | Submit | Scanner never sends. Live bot submit stays gated |
 
@@ -68,10 +68,10 @@ signed transaction.
 
 ### Part 2 — new venues
 
-1. Orca uses `orca_whirlpools_core` 2.1.1, which has no Solana SDK dependency,
-   plus official Whirlpool account layout and `swap_v2`. Adaptive-fee pools
-   and dynamic tick arrays stay rejected until an oracle and variable layout
-   are loaded.
+1. Orca is disabled pending written licensing permission. Do not add
+   `orca_whirlpools_core` or re-enable its adapter until the permission is
+   documented, the source revision is pinned, and quote/instruction parity
+   is proven against official fixtures.
 2. Add Phoenix only after the order-book decode, lot size, and fill quote are
    pinned and fail-closed.
 3. Pump.fun quotes the official `buyExactSolIn` / sell curve and builds the

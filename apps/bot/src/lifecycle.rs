@@ -275,8 +275,10 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                     }
                 }
                 FeedEvent::Slot { slot } => {
-                    bot.store.observe_slot(slot);
-                    debug!(slot, "WebSocket slot heartbeat");
+                    // slotSubscribe reports the processed head. Account
+                    // subscriptions use confirmed commitment, so this value
+                    // must not advance the confirmed AccountStore watermark.
+                    debug!(slot, "WebSocket processed-slot heartbeat");
                 }
                 FeedEvent::ProgramLogs {
                     program,
