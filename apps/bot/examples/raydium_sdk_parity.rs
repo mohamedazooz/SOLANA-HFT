@@ -15,6 +15,8 @@ use std::{collections::HashMap, error::Error, fs, str::FromStr, sync::Arc, time:
 
 const DEVNET_PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
 const MAINNET_PROGRAM: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
+const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 const DEVNET_POOLS: [&str; 2] = [
     "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
     "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
@@ -236,21 +238,28 @@ fn run() -> Result<Value, Box<dyn Error>> {
         })
         .trim()
         .to_ascii_lowercase();
-    if network != "devnet" && url.contains("devnet") {
-        return Err(
-            "RAYDIUM_NETWORK selects Mainnet but RAYDIUM_RPC_HTTP_URL points to Devnet".into(),
-        );
+    let rpc = RpcClient::new_with_timeout_and_commitment(
+        url,
+        Duration::from_secs(30),
+        CommitmentConfig::confirmed(),
+    );
+    let genesis_hash = rpc.get_genesis_hash()?.to_string();
+    let expected_genesis = match network.as_str() {
+        "devnet" => DEVNET_GENESIS,
+        "mainnet" | "mainnet-beta" => MAINNET_GENESIS,
+        _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
+    };
+    if genesis_hash != expected_genesis {
+        return Err(format!(
+            "RAYDIUM_NETWORK={network} does not match RPC genesis hash {genesis_hash}"
+        )
+        .into());
     }
     let program_id = match network.as_str() {
         "devnet" => Pubkey::from_str(DEVNET_PROGRAM)?,
         "mainnet" | "mainnet-beta" => Pubkey::from_str(MAINNET_PROGRAM)?,
         _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
     };
-    let rpc = RpcClient::new_with_timeout_and_commitment(
-        url,
-        Duration::from_secs(30),
-        CommitmentConfig::confirmed(),
-    );
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
