@@ -354,14 +354,14 @@ fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
     u64::try_from(fee).map_err(|_| ArbError::Protocol("pump fee exceeds u64".into()))
 }
 
-/// Official `buyExactSolIn` SOL→token quote.
-pub fn quote_buy_exact_sol_in(
+/// Exact integer quote and fee breakdown for the documented buyExactSolIn path.
+fn quote_buy_exact_sol_in_components(
     spendable_sol_in: u64,
     virtual_token_reserves: u64,
     virtual_quote_reserves: u64,
     protocol_fee_bps: u64,
     creator_fee_bps: u64,
-) -> ArbResult<u64> {
+) -> ArbResult<(u64, u64, u64)> {
     if spendable_sol_in == 0 || virtual_token_reserves == 0 || virtual_quote_reserves == 0 {
         return Err(ArbError::Protocol(
             "pump buy input or reserves are zero".into(),
@@ -370,24 +370,25 @@ pub fn quote_buy_exact_sol_in(
     let total_fee_bps = protocol_fee_bps
         .checked_add(creator_fee_bps)
         .ok_or_else(|| ArbError::Protocol("pump fee bps overflow".into()))?;
+    if total_fee_bps > FEE_DENOM {
+        return Err(ArbError::Protocol(format!(
+            "pump total fee {total_fee_bps} bps exceeds 10000"
+        )));
+    }
     let mut net_sol = u128::from(spendable_sol_in)
         .checked_mul(u128::from(FEE_DENOM))
         .ok_or_else(|| ArbError::Protocol("pump buy overflow".into()))?
         / u128::from(FEE_DENOM + total_fee_bps);
-    let fees = ceil_fee(
-        u64::try_from(net_sol)
-            .map_err(|_| ArbError::Protocol("pump net sol exceeds u64".into()))?,
-        protocol_fee_bps,
-    )?
-    .checked_add(ceil_fee(
-        u64::try_from(net_sol)
-            .map_err(|_| ArbError::Protocol("pump net sol exceeds u64".into()))?,
-        creator_fee_bps,
-    )?)
-    .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
-    if net_sol + u128::from(fees) > u128::from(spendable_sol_in) {
+    let net_for_fee = u64::try_from(net_sol)
+        .map_err(|_| ArbError::Protocol("pump net sol exceeds u64".into()))?;
+    let protocol_fee = ceil_fee(net_for_fee, protocol_fee_bps)?;
+    let creator_fee = ceil_fee(net_for_fee, creator_fee_bps)?;
+    let total_fees = protocol_fee
+        .checked_add(creator_fee)
+        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
+    if net_sol + u128::from(total_fees) > u128::from(spendable_sol_in) {
         net_sol = net_sol
-            .checked_sub(net_sol + u128::from(fees) - u128::from(spendable_sol_in))
+            .checked_sub(net_sol + u128::from(total_fees) - u128::from(spendable_sol_in))
             .ok_or_else(|| ArbError::Protocol("pump fee exceeds spendable sol".into()))?;
     }
     if net_sol <= 1 {
@@ -398,17 +399,37 @@ pub fn quote_buy_exact_sol_in(
         .checked_mul(u128::from(virtual_token_reserves))
         .ok_or_else(|| ArbError::Protocol("pump buy overflow".into()))?
         / (u128::from(virtual_quote_reserves) + net_minus_one);
-    u64::try_from(tokens).map_err(|_| ArbError::Protocol("pump token out exceeds u64".into()))
+    let amount_out = u64::try_from(tokens)
+        .map_err(|_| ArbError::Protocol("pump token out exceeds u64".into()))?;
+    Ok((amount_out, protocol_fee, creator_fee))
 }
 
-/// Constant-product sell of tokens into virtual quote reserves, then fees.
-pub fn quote_sell_tokens(
-    token_in: u64,
+/// Official buyExactSolIn SOL→token quote.
+pub fn quote_buy_exact_sol_in(
+    spendable_sol_in: u64,
     virtual_token_reserves: u64,
     virtual_quote_reserves: u64,
     protocol_fee_bps: u64,
     creator_fee_bps: u64,
 ) -> ArbResult<u64> {
+    Ok(quote_buy_exact_sol_in_components(
+        spendable_sol_in,
+        virtual_token_reserves,
+        virtual_quote_reserves,
+        protocol_fee_bps,
+        creator_fee_bps,
+    )?
+    .0)
+}
+
+/// Exact sell quote and protocol/creator fee breakdown.
+fn quote_sell_tokens_components(
+    token_in: u64,
+    virtual_token_reserves: u64,
+    virtual_quote_reserves: u64,
+    protocol_fee_bps: u64,
+    creator_fee_bps: u64,
+) -> ArbResult<(u64, u64, u64)> {
     if token_in == 0 || virtual_token_reserves == 0 || virtual_quote_reserves == 0 {
         return Err(ArbError::Protocol(
             "pump sell input or reserves are zero".into(),
@@ -420,12 +441,33 @@ pub fn quote_sell_tokens(
         / (u128::from(virtual_token_reserves) + u128::from(token_in));
     let gross =
         u64::try_from(gross).map_err(|_| ArbError::Protocol("pump sol out exceeds u64".into()))?;
-    let fees = ceil_fee(gross, protocol_fee_bps)?
-        .checked_add(ceil_fee(gross, creator_fee_bps)?)
+    let protocol_fee = ceil_fee(gross, protocol_fee_bps)?;
+    let creator_fee = ceil_fee(gross, creator_fee_bps)?;
+    let total_fees = protocol_fee
+        .checked_add(creator_fee)
         .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
-    gross
-        .checked_sub(fees)
-        .ok_or_else(|| ArbError::Protocol("pump sell fees exceed output".into()))
+    let amount_out = gross
+        .checked_sub(total_fees)
+        .ok_or_else(|| ArbError::Protocol("pump sell fees exceed output".into()))?;
+    Ok((amount_out, protocol_fee, creator_fee))
+}
+
+/// Constant-product sell of tokens into virtual quote reserves, then fees.
+pub fn quote_sell_tokens(
+    token_in: u64,
+    virtual_token_reserves: u64,
+    virtual_quote_reserves: u64,
+    protocol_fee_bps: u64,
+    creator_fee_bps: u64,
+) -> ArbResult<u64> {
+    Ok(quote_sell_tokens_components(
+        token_in,
+        virtual_token_reserves,
+        virtual_quote_reserves,
+        protocol_fee_bps,
+        creator_fee_bps,
+    )?
+    .0)
 }
 
 fn find_mint_for_curve(
