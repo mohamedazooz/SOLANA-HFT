@@ -5,11 +5,21 @@ const { Raydium, PoolUtils } = require("@raydium-io/raydium-sdk-v2");
 const BN = require("bn.js");
 const Decimal = require("decimal.js");
 
-const endpoint = process.env.DEVNET_RPC_HTTP_URL || "https://api.devnet.solana.com";
-const poolIds = (process.env.RAYDIUM_PARITY_POOL_IDS || [
+const endpoint = process.env.RAYDIUM_RPC_HTTP_URL
+  || process.env.DEVNET_RPC_HTTP_URL
+  || "https://api.devnet.solana.com";
+const cluster = process.env.RAYDIUM_NETWORK
+  || (endpoint.includes("devnet") ? "devnet" : "mainnet");
+const defaultDevnetPools = [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
-].join(",")).split(",").map((value) => value.trim()).filter(Boolean);
+];
+const configuredPoolIds = process.env.RAYDIUM_PARITY_POOL_IDS
+  || (cluster.toLowerCase() === "devnet" ? defaultDevnetPools.join(",") : "");
+if (!configuredPoolIds.trim()) {
+  throw new Error("RAYDIUM_PARITY_POOL_IDS is required for mainnet parity; refusing Devnet pool defaults");
+}
+const poolIds = configuredPoolIds.split(",").map((value) => value.trim()).filter(Boolean);
 const rawAmount = (decimals, numerator, denominator) =>
   new BN(10).pow(new BN(decimals)).muln(numerator).divn(denominator);
 
@@ -73,7 +83,10 @@ function installImmutableSnapshotRpc(connection, snapshot) {
   const toAccountInfo = (pubkey) => {
     const key = pubkey.toBase58();
     const entry = accountMap.get(key);
-    if (!entry) throw new Error("shared immutable snapshot missing account " + key);
+    // Solana RPC returns null for an uninitialized/absent optional PDA.
+    // Preserve that exact behavior instead of turning every absent extension
+    // or unused TickArray into a transport error.
+    if (!entry) return null;
     return {
       data: Buffer.from(entry.dataBase64, "base64"),
       executable: entry.executable,
@@ -103,11 +116,11 @@ function installImmutableSnapshotRpc(connection, snapshot) {
 
 (async () => {
   const connection = new Connection(endpoint, "confirmed");
-  const raydium = await Raydium.load({ connection, owner: undefined, cluster: "devnet", disableFeatureCheck: true, disableLoadToken: true });
+  const raydium = await Raydium.load({ connection, owner: undefined, cluster, disableFeatureCheck: true, disableLoadToken: true });
   const epochInfo = await raydium.fetchEpochInfo();
   const liveRpc = Object.fromEntries(["getMultipleAccountsInfo", "getMultipleAccountsInfoAndContext", "getAccountInfo", "getAccountInfoAndContext", "getSlot", "getProgramAccounts"].map((name) => [name, connection[name].bind(connection)]));
   const out = {
-    cluster: "devnet",
+    cluster,
     sdk: "@raydium-io/raydium-sdk-v2",
     sdkVersion: require("@raydium-io/raydium-sdk-v2/package.json").version,
     pools: [],
