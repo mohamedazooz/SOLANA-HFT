@@ -556,14 +556,15 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroupMember
                 | ExtensionType::InterestBearingConfig => {}
                 ExtensionType::DefaultAccountState => {
-                    let state = unpacked
-                        .get_extension::<DefaultAccountState>()
-                        .map_err(|error| {
-                            ArbError::Decode(DecodeError::Malformed {
-                                field: "mint_default_account_state",
-                                reason: format!("{}: {error}", snap.pubkey),
-                            })
-                        })?;
+                    let state =
+                        unpacked
+                            .get_extension::<DefaultAccountState>()
+                            .map_err(|error| {
+                                ArbError::Decode(DecodeError::Malformed {
+                                    field: "mint_default_account_state",
+                                    reason: format!("{}: {error}", snap.pubkey),
+                                })
+                            })?;
                     if state.state != AccountState::Initialized as u8 {
                         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                             "mint {} creates non-initialized Token-2022 accounts; the swap composer cannot thaw the user's token account",
@@ -2037,7 +2038,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
                         traversed_aux_accounts,
                         spot_price_x64,
                         q,
-                    )
+                    );
                 }
                 Err(e) => {
                     let msg = e.to_string();
