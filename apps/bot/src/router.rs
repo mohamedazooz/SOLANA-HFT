@@ -5,7 +5,6 @@ use arb_config::{Cluster, Config};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbResult, ConfigError};
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_orca_whirlpool::OrcaWhirlpoolAdapter;
 use arb_protocol_interface::MultiDexRouter;
 use arb_pump::PumpFunAdapter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
@@ -70,7 +69,6 @@ pub(crate) fn build_dex_router_from_config(config: &Config) -> ArbResult<MultiDe
         )?),
         Arc::new(clmm),
         Arc::new(PumpFunAdapter::new(max_slot_skew)),
-        Arc::new(OrcaWhirlpoolAdapter::new(max_slot_skew)),
     ])
 }
 
