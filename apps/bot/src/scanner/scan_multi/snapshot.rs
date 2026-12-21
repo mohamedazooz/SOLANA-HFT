@@ -5,6 +5,55 @@ type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClien
 static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
     std::sync::OnceLock::new();
 
+// Per-endpoint successful snapshot latency. This is deliberately process-local:
+// no provider is assumed fastest forever, and no extra probe traffic is generated.
+type SnapshotProviderLatencyCache = std::sync::Mutex<HashMap<String, (u128, u64)>>;
+static SNAPSHOT_PROVIDER_LATENCY: std::sync::OnceLock<SnapshotProviderLatencyCache> =
+    std::sync::OnceLock::new();
+
+fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
+    let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+    let entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut providers = urls.iter().enumerate().collect::<Vec<_>>();
+    // Stable ordering preserves configured priority for providers not measured yet.
+    providers.sort_by_key(|(_, url)| {
+        entries
+            .get(*url)
+            .map(|(latency_ns, _samples)| *latency_ns)
+            .unwrap_or(u128::MAX)
+    });
+    providers
+}
+
+fn record_snapshot_provider_latency(url: &str, elapsed: Duration, success: bool) {
+    let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sample = if success {
+        elapsed.as_nanos()
+    } else {
+        // A failed endpoint receives a bounded penalty so healthy alternatives
+        // are tried first next time; no background probes or paid services needed.
+        Duration::from_secs(12).as_nanos()
+    };
+    let entry = entries.entry(url.to_owned()).or_insert((sample, 0));
+    if entry.1 == 0 {
+        entry.0 = sample;
+    } else {
+        // EWMA (7/8 previous, 1/8 latest) avoids route-order oscillation.
+        entry.0 = entry.0.saturating_mul(7).saturating_add(sample) / 8;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entries.len() > 64 {
+        // Endpoint lists are configuration-bounded; clearing prevents unbounded
+        // growth if configuration rotates during a long-running process.
+        entries.clear();
+    }
+}
+
 /// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
 /// requests retain the underlying connection pool. Only clients are cached;
 /// account bytes and quote snapshots are always fetched fresh.
@@ -73,7 +122,8 @@ pub(super) fn fetch_snapshot_view(
     // merged into a synthetic "coherent" view.
     let batches = snapshot_batches(requested_keys);
     let mut failures = Vec::new();
-    for (provider_index, url) in urls.iter().enumerate() {
+    for (provider_index, url) in ordered_snapshot_providers(urls) {
+        let provider_started_at = Instant::now();
         for attempt in 0..3u32 {
             let responses = std::thread::scope(|scope| {
                 let handles = batches
@@ -203,8 +253,10 @@ pub(super) fn fetch_snapshot_view(
                 ));
                 continue;
             };
+            record_snapshot_provider_latency(url, provider_started_at.elapsed(), true);
             return Ok(SnapshotView::new(clock, entries));
         }
+        record_snapshot_provider_latency(url, provider_started_at.elapsed(), false);
     }
     Err(format!(
         "coherent same-slot route snapshot failed: {}",
@@ -293,6 +345,20 @@ mod rpc_client_cache_tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &priority_fee));
+    }
+
+    #[test]
+    fn snapshot_provider_order_prefers_measured_lower_latency_and_keeps_unknowns_last() {
+        let fast = "http://snapshot-fast.invalid".to_string();
+        let slow = "http://snapshot-slow.invalid".to_string();
+        super::record_snapshot_provider_latency(&slow, Duration::from_millis(900), true);
+        super::record_snapshot_provider_latency(&fast, Duration::from_millis(40), true);
+        let unknown = "http://snapshot-unknown.invalid".to_string();
+        let urls = [slow.clone(), unknown.clone(), fast.clone()];
+        let ordered = super::ordered_snapshot_providers(&urls);
+        assert_eq!(ordered[0].1, &fast);
+        assert_eq!(ordered[1].1, &slow);
+        assert_eq!(ordered[2].1, &unknown);
     }
 
     #[test]
