@@ -138,7 +138,9 @@ pub(super) fn live_or_rpc_snapshot_view(
     // complete snapshot and replace_from_snapshot_view; quote workers fail
     // closed until that recovery succeeds.
     if store.is_uncertain() {
-        return Err("live account state is uncertain; RPC recovery is required before quoting".into());
+        return Err(
+            "live account state is uncertain; RPC recovery is required before quoting".into(),
+        );
     }
 
     let view = fetch_snapshot_view(urls, requested_keys)?;
