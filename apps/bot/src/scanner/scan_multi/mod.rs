@@ -9,7 +9,6 @@ use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
-use arb_orca_whirlpool::OrcaWhirlpoolAdapter;
 use arb_protocol_interface::{
     DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
 };
