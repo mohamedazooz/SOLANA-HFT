@@ -1622,6 +1622,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
+    let mut last_account_store_recovery: Option<Instant> = None;
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
     let mut route_revisions = vec![0u64; candidates.len()];
@@ -2192,7 +2193,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if (watch_seconds == 0 || Instant::now() < deadline)
             && all_feeds_healthy
             && (!feed_healthy || account_store.is_uncertain())
+            && last_account_store_recovery
+                .map_or(true, |last| last.elapsed() >= Duration::from_secs(2))
         {
+            last_account_store_recovery = Some(Instant::now());
             match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
                 Ok(recovery_view) => {
                     if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
@@ -2202,6 +2206,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ));
                         eprintln!("live AccountStore recovery rejected: {error}");
                     } else {
+                        last_account_store_recovery = None;
                         account_store.set_live_feed_active(true);
                         eprintln!(
                             "live AccountStore recovered from one coherent RPC snapshot: accounts={}, slot={}",
