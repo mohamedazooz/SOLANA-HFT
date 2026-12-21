@@ -269,10 +269,12 @@ impl ClmmPoolState {
                         got: data.len(),
                     }))?
                     .try_into()
-                    .map_err(|_| ArbError::Decode(DecodeError::Malformed {
-                        field: "pool_seed_index",
-                        reason: "field is not 2 bytes".into(),
-                    }))?,
+                    .map_err(|_| {
+                        ArbError::Decode(DecodeError::Malformed {
+                            field: "pool_seed_index",
+                            reason: "field is not 2 bytes".into(),
+                        })
+                    })?,
             ),
             open_time: read_u64(data, pool_layout::OPEN_TIME)?,
             dynamic_fee_enabled,
