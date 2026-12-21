@@ -1,6 +1,8 @@
 name: Pull Request Validation
 
 on:
+  push:
+    branches: ["fix/**"]
   pull_request:
     branches: [main]
 
@@ -26,7 +28,10 @@ jobs:
             echo "ERROR: Sensitive or runtime artifact tracked in git!"
             exit 1
           fi
-          git diff --check origin/${{ github.base_ref }}...HEAD
+          BASE_REF="${{ github.base_ref }}"
+          if [ -z "$BASE_REF" ]; then BASE_REF=main; fi
+          git fetch origin "$BASE_REF"
+          git diff --check "origin/$BASE_REF...HEAD"
       - name: Check required documentation consistency
         run: |
           for doc in \
