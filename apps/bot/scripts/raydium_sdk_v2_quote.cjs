@@ -36,7 +36,7 @@ function digest(data) {
 
 function deriveTickArrayPda(poolId, startTickIndex, programId) {
   const startBytes = Buffer.alloc(4);
-  startBytes.writeInt32LE(startTickIndex, 0);
+  startBytes.writeInt32BE(startTickIndex, 0);
   return PublicKey.findProgramAddressSync(
     [Buffer.from("tick_array"), poolId.toBuffer(), startBytes],
     programId,
