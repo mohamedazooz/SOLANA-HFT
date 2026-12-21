@@ -1088,19 +1088,6 @@ pub(super) fn route_monitor_keys(candidate: &Candidate, evaluation: &Value) -> H
     monitored
 }
 
-/// Select a bounded, round-robin slice of dirty routes.
-///
-/// Keeping the dirty set ordered avoids draining and sorting every pending
-/// route on each loop iteration. Selection is O(log N + budget), followed by
-/// O(budget log N) removals, instead of O(N log N) work for a tiny budget.
-pub(super) fn take_dirty_budget(
-    dirty_routes: &mut BTreeSet<usize>,
-    budget: usize,
-    next_route_cursor: &mut usize,
-) -> Vec<usize> {
-    take_dirty_budget_excluding(dirty_routes, &HashSet::new(), budget, next_route_cursor)
-}
-
 /// Select routes that are dirty but not already queued or executing. In-flight
 /// routes remain dirty so an update received during a quote schedules one fresh
 /// evaluation after the current result is discarded.
