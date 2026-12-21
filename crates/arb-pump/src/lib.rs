@@ -96,6 +96,8 @@ struct BondingCurve {
 #[derive(Debug, Clone, Copy)]
 struct GlobalState {
     fee_recipient: Pubkey,
+    fee_basis_points: u64,
+    creator_fee_basis_points: u64,
     // Only live configuration fields used by the supported instruction path.
     creator_fee_configurable: bool,
     max_configurable_creator_fee_bps: u64,
@@ -184,7 +186,9 @@ fn decode_global(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<Globa
     }
     Ok(GlobalState {
         fee_recipient: read_pubkey(&snap.data, 41)?,
-         creator_fee_configurable: snap.data[1045] != 0,
+        fee_basis_points: read_u64(&snap.data, 105)?,
+        creator_fee_basis_points: read_u64(&snap.data, 154)?,
+        creator_fee_configurable: snap.data[1045] != 0,
         max_configurable_creator_fee_bps: read_u64(&snap.data, 1046)?,
         block0_tax_bps: read_u64(&snap.data, 1096)?,
     })
@@ -983,7 +987,9 @@ mod tests {
         };
         let global = GlobalState {
             fee_recipient: Pubkey::new_unique(),
-             creator_fee_configurable: false,
+            fee_basis_points: 250,
+            creator_fee_basis_points: 125,
+            creator_fee_configurable: false,
             max_configurable_creator_fee_bps: 0,
             block0_tax_bps: 0,
         };
