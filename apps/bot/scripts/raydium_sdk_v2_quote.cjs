@@ -14,6 +14,9 @@ const cluster = requestedCluster === "mainnet-beta" ? "mainnet" : requestedClust
 if (cluster !== "devnet" && cluster !== "mainnet") {
   throw new Error("RAYDIUM_NETWORK must be devnet or mainnet");
 }
+if (cluster === "mainnet" && endpoint.includes("devnet")) {
+  throw new Error("RAYDIUM_NETWORK selects Mainnet but RPC endpoint points to Devnet");
+}
 const defaultDevnetPools = [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
