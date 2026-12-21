@@ -13,8 +13,9 @@ use solana_pubkey::Pubkey;
 use solana_sdk::{commitment_config::CommitmentConfig, sysvar::clock::ID as CLOCK_SYSVAR_ID};
 use std::{collections::HashMap, error::Error, fs, str::FromStr, sync::Arc, time::Duration};
 
-const PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
-const POOLS: [&str; 2] = [
+const DEVNET_PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
+const MAINNET_PROGRAM: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
+const DEVNET_POOLS: [&str; 2] = [
     "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
     "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
 ];
@@ -91,13 +92,9 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
             },
         );
     }
-    for key in keys {
-        if !entries.contains_key(key) {
-            return Err(
-                format!("shared immutable snapshot missing requested account {key}").into(),
-            );
-        }
-    }
+    // keys includes both required and optional PDAs. Missing optional accounts
+    // are valid at snapshot construction; discovery and exact quote decide whether
+    // an account is actually required.
     let view = SnapshotView::new(
         ClockContext {
             slot,
@@ -192,14 +189,25 @@ fn ensure_stable_snapshot(
     Ok(())
 }
 fn run() -> Result<Value, Box<dyn Error>> {
-    let url = std::env::var("DEVNET_RPC_HTTP_URL")
+    let url = std::env::var("RAYDIUM_RPC_HTTP_URL")
+        .or_else(|_| std::env::var("DEVNET_RPC_HTTP_URL"))
         .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
+    let network = std::env::var("RAYDIUM_NETWORK").unwrap_or_else(|_| {
+        if url.contains("devnet") { "devnet".into() } else { "mainnet".into() }
+    });
+    let program_text = std::env::var("RAYDIUM_CLMM_PROGRAM_ID").unwrap_or_else(|_| {
+        match network.to_ascii_lowercase().as_str() {
+            "devnet" => DEVNET_PROGRAM.to_owned(),
+            "mainnet" | "mainnet-beta" => MAINNET_PROGRAM.to_owned(),
+            _ => panic!("RAYDIUM_NETWORK must be devnet or mainnet"),
+        }
+    });
     let rpc = RpcClient::new_with_timeout_and_commitment(
         url,
         Duration::from_secs(30),
         CommitmentConfig::confirmed(),
     );
-    let program_id = Pubkey::from_str(PROGRAM)?;
+    let program_id = Pubkey::from_str(&program_text)?;
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
@@ -212,7 +220,13 @@ fn run() -> Result<Value, Box<dyn Error>> {
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_else(|_| POOLS.iter().map(|item| (*item).to_owned()).collect());
+        .unwrap_or_else(|_| {
+            if network.eq_ignore_ascii_case("devnet") {
+                DEVNET_POOLS.iter().map(|item| (*item).to_owned()).collect()
+            } else {
+                panic!("RAYDIUM_PARITY_POOL_IDS is required for mainnet; refusing to use Devnet pool IDs");
+            }
+        });
     for pool_text in pool_texts {
         let pool = Pubkey::from_str(&pool_text)?;
         let (extension_key, _) = Pubkey::find_program_address(
@@ -227,11 +241,10 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &bootstrap, direction)?;
             keys.extend(found.required);
-            // Optional dependencies are not required snapshot entries. The shared
-            // snapshot may legitimately omit an absent bitmap extension, unused
-            // TickArrays, or optional support accounts. They remain available in
-            // the view when present; a quote still fails closed if it actually
-            // needs an omitted account.
+            // Fetch candidate optional PDAs too. Missing on-chain accounts remain
+            // absent from the view; discovery and quote logic decide if they are
+            // truly required. Never synthesize empty account data.
+            keys.extend(found.optional);
         }
         keys.sort();
         keys.dedup();
