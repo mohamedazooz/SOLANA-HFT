@@ -1154,7 +1154,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         adapters.push(Arc::new(damm.clone()));
     }
     adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
-    adapters.push(Arc::new(OrcaWhirlpoolAdapter::new(slot_skew)));
     let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
