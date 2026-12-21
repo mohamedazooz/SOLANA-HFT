@@ -89,7 +89,7 @@ Observed in root .env (unrelated values redacted):
 - SCAN_BASE_FEE_LAMPORTS=5000, SCAN_PRIORITY_FEE_LAMPORTS=0, SCAN_JITO_TIP_LAMPORTS=0.
 - JITO_BUNDLE_ENABLED=false; scanner tip cost is explicitly zero in that profile.
 - MAX_PRIORITY_FEE_LAMPORTS=5000000, MAX_TIP_LAMPORTS=2000000 are risk caps, not actual expected fees.
-- MIN_NET_PROFIT_LAMPORTS=10000 is not interchangeable with raw units of an arbitrary loan mint.
+- MIN_NET_PROFIT_LAMPORTS is a WSOL-lamport floor. The example discovery value is `1`. It is not interchangeable with raw units of an arbitrary loan mint.
 - MAX_TRADE_SIZE_SOL=10, MAX_TRADE_SIZE_USD=500, MAX_FLASH_BORROW_USD=500 are limits, not proof of profit.
 
 The root .env is live-capable. Do not use it for the proof run. The .env.solana-hft profile is Devnet/read-only and signer-disabled, but the scanner regular loader does not select that file automatically. The Devnet smoke PowerShell script explicitly loads it and validates safety flags. The general Config parser accepts LOAN_MINT_RAW_PER_LAMPORT and bootstrap passes it to the live engine. The scanner now reads that ratio directly only when LOAN_MINT_RAW_PER_LAMPORT_MINT is also set to the exact candidate loan mint. The scanner also uses the Kamino reserve-price conversion when the WSOL reserve is present in the same quote snapshot. If the oracle reserve is stale, invalid, or its age bound cannot be enforced, the conversion remains unavailable. If no Kamino WSOL reserve is available, a conservative DEX bridge is used only when the route intermediate mint is WSOL. Missing valuation remains incomplete and cannot be treated as zero. The scanner regular loader still reads .env; the Devnet test wrapper must import .env.solana-hft before starting it.

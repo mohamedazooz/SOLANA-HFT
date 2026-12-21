@@ -111,7 +111,7 @@ const { flashBorrowIx, flashRepayIx } = getFlashLoanInstructions({
 
 `borrowIxIndex: 0` says that the flash borrow instruction is at index 0 in the transaction. The SDK uses this to validate that repayment occurs in the same transaction.
 
-The flash repay takes the amount plus the reserve’s flash loan fee (`reserve.state.config.fees.flashLoanFeeSf`, 0.001% for USDC on the SOL/BTC Market). The wallet must already hold enough USDC in that token account to pay the fee, or the repay fails with insufficient funds.
+The flash repay takes the amount plus the reserve’s live flash loan fee (`reserve.state.config.fees.flashLoanFeeSf`, U68F60). 0.001% is the USDC / SOL-BTC market example, not a global constant. `u64::MAX` disables flash loans. CPI is forbidden for flash borrow and repay. The wallet must already hold enough USDC in that token account to pay the live fee, or the repay fails with insufficient funds.
 
 5
 

@@ -190,7 +190,7 @@ A flash loan is an uncollateralized loan that must be borrowed and fully repaid 
 | **Collateral Required** | None — uncollateralized |
 | **Repayment Window** | Same transaction block |
 | **Failure Behavior** | Entire transaction reverts (no state changes) |
-| **Fee** | 0.001% per transaction |
+| **Fee** | Live reserve `flashLoanFeeSf` (U68F60). 0.001% is a USDC / SOL-BTC market example, not a global constant. `u64::MAX` disables flash loans. |
 | **Risk to Protocol** | Zero — atomicity guarantees repayment or reversion |
 
 If a flash loan cannot be repaid — due to slippage, insufficient liquidity, or any other failure — the entire transaction reverts. No intermediate state is committed to the blockchain.
@@ -249,7 +249,7 @@ With collateral deposited, the protocol borrows the debt token against the colla
 
 Repay Flash Loan
 
-Borrowed funds are used to repay the flash loan plus the 0.001% fee.
+Borrowed funds are used to repay the flash loan plus the live reserve flash-loan fee (`flashLoanFeeSf`). The 0.001% figure is a market example, not a global constant.
 
 6
 

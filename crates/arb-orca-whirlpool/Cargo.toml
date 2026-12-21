@@ -4,11 +4,12 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Incomplete Orca Whirlpool adapter. Refuses to quote until a pinned SDK revision is differential-tested."
+description = "Orca Whirlpool adapter using pinned orca_whirlpools_core quotes and swap_v2 instructions"
 
 [dependencies]
 arb-types = { workspace = true }
 arb-errors = { workspace = true }
 arb-protocol-interface = { workspace = true }
-solana-pubkey = { workspace = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
 solana-instruction = { workspace = true }
+orca_whirlpools_core = { version = "2.1.1", default-features = false, features = ["swap"] }

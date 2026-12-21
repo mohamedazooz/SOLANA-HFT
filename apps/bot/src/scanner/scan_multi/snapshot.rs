@@ -105,7 +105,7 @@ pub(super) fn fetch_snapshot_view(
             let responses = match responses {
                 Ok(responses) => responses,
                 Err(error) => {
-                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                    let safe_error = redact_snapshot_error(&error.to_string(), url);
                     failures.push(format!(
                         "provider #{} attempt {}: {safe_error}",
                         provider_index + 1,
@@ -213,6 +213,42 @@ pub(super) fn fetch_snapshot_view(
     .into())
 }
 
+/// RPC clients can rewrite a configured URL before it appears in the error
+/// text, for example by inserting `/` before `?`. Exact replacement is not
+/// enough: strip every URL so query-string API keys cannot reach logs.
+pub(super) fn redact_snapshot_error(error: &str, configured_url: &str) -> String {
+    let safe = if configured_url.is_empty() {
+        error.to_string()
+    } else {
+        error.replace(configured_url, "<redacted-rpc-endpoint>")
+    };
+    redact_urls_in_text(&safe)
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        output.push_str(&rest[..start]);
+        output.push_str("<redacted-rpc-endpoint>");
+        let after = &rest[start..];
+        let end = after
+            .char_indices()
+            .find(|(_, character)| {
+                character.is_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}' | '|')
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    output
+}
+
 pub(super) fn merge_discovered_keys(
     base: &[Pubkey],
     a: &DiscoveredKeys,
@@ -257,5 +293,15 @@ mod rpc_client_cache_tests {
 
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &priority_fee));
+    }
+
+    #[test]
+    fn snapshot_errors_redact_rewritten_rpc_urls_and_query_keys() {
+        let configured = "https://rpc.example?api_key=super-secret";
+        let error = "error sending request for url (https://rpc.example/?api_key=super-secret)";
+        let redacted = super::redact_snapshot_error(error, configured);
+        assert!(redacted.contains("<redacted-rpc-endpoint>"));
+        assert!(!redacted.contains("super-secret"));
+        assert!(!redacted.contains("rpc.example"));
     }
 }

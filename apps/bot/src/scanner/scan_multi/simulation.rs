@@ -281,20 +281,34 @@ pub(super) fn ensure_multi_hop_simulation_prerequisites(
     Ok(accounts)
 }
 
-fn simulation_limits(
+pub(super) fn simulation_limits(
     loan_mint: &Pubkey,
     raw_per_lamport: Option<(u64, u64)>,
 ) -> Result<arb_strategy::tx_limits::TxExecutionLimits, Box<dyn Error>> {
-    let mut limits = arb_strategy::tx_limits::TxExecutionLimits::scanner_defaults();
-    if let Some(value) = std::env::var("SCAN_SIMULATION_SLIPPAGE_BPS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        limits.max_slippage_bps = value.clamp(0, 5_000);
+    let config = arb_config::Config::load_or_default(None)?;
+    let mut limits = arb_strategy::tx_limits::TxExecutionLimits::from(&config.risk);
+    if let Some(value) = parse_optional_slippage_bps("SCAN_SIMULATION_SLIPPAGE_BPS")? {
+        limits.max_slippage_bps = value;
     }
     limits.min_net_profit_raw =
         super::pricing::configured_minimum_profit_raw(*loan_mint, raw_per_lamport)?;
     Ok(limits)
+}
+
+fn parse_optional_slippage_bps(name: &str) -> Result<Option<u64>, Box<dyn Error>> {
+    match std::env::var(name) {
+        Ok(value) => {
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|error| format!("{name} must be an integer basis-point value: {error}"))?;
+            if parsed >= 10_000 {
+                return Err(format!("{name} must be below 10000").into());
+            }
+            Ok(Some(parsed))
+        }
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn simulation_constraints(costs: &ExternalCosts) -> Result<TxConstraints, Box<dyn Error>> {

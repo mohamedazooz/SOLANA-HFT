@@ -968,11 +968,29 @@ impl Bot {
                                 ready_receive_accounts.push(receive_accounts);
                             }
                             Err(err) if is_incoherent_snapshot_error(&err) => {
-                                warn!(error = %err, "incoherent WebSocket snapshot persisted after targeted refresh");
-                                self.store.mark_uncertain_external(
-                                    "incoherent WebSocket snapshot after targeted refresh",
-                                );
-                                return Ok(true);
+                                match self.rebuild_loop_accounts_from_http(loop_def, clock, wallet)
+                                {
+                                    Ok((accounts, receive_accounts)) => {
+                                        ready_loops.push((loop_def.clone(), accounts));
+                                        ready_receive_accounts.push(receive_accounts);
+                                    }
+                                    Err(retry_err) if is_incoherent_snapshot_error(&retry_err) => {
+                                        warn!(
+                                            error = %retry_err,
+                                            pool_a = %loop_def.pool_a,
+                                            pool_b = %loop_def.pool_b,
+                                            "skipping loop; snapshot remained incoherent after HTTP rebuild"
+                                        );
+                                        cycle_had_error = true;
+                                    }
+                                    Err(retry_err) => {
+                                        warn!(
+                                            error = %retry_err,
+                                            "deferred loop HTTP rebuild failed"
+                                        );
+                                        cycle_had_error = true;
+                                    }
+                                }
                             }
                             Err(err) => {
                                 warn!(error = %err, "deferred loop hydration incomplete");
@@ -1118,10 +1136,14 @@ impl Bot {
             if let Err(err) = &evaluation_result {
                 if is_incoherent_snapshot_error(err) {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    warn!(error = %err, "incoherent WebSocket snapshot during evaluation");
-                    self.store
-                        .mark_uncertain_external("incoherent WebSocket snapshot during evaluation");
-                    return Ok(true);
+                    warn!(
+                        error = %err,
+                        pool_a = %loop_def.pool_a,
+                        pool_b = %loop_def.pool_b,
+                        "skipping loop; incoherent snapshot during evaluation"
+                    );
+                    cycle_had_error = true;
+                    continue;
                 }
             }
             match evaluation_result {
@@ -2371,6 +2393,72 @@ impl Bot {
             self.budget_exhausted_at.get_or_insert_with(Instant::now);
         }
         exhausted
+    }
+
+    fn apply_fetched_accounts(&self, keys: &[Pubkey]) -> ArbResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let snapshots = self.fetcher.fetch_accounts(keys)?;
+        let mut hydrated = 0usize;
+        for snapshot in snapshots {
+            let update = AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: snapshot.data,
+                slot: snapshot.slot.0,
+                write_version: self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1,
+                provider: snapshot.provider,
+                received_at_ns: snapshot.received_at_ns,
+            };
+            if self.store.apply(update).is_ok() {
+                hydrated += 1;
+            }
+        }
+        Ok(hydrated)
+    }
+
+    /// Rebuild one loop from a single HTTP snapshot after the WebSocket store
+    /// mixed slots. Quoting still requires the rebuilt bundle to be coherent.
+    fn rebuild_loop_accounts_from_http(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> ArbResult<LoopAccountBuild> {
+        let bootstrap_keys = [
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            loop_def.pool_a,
+            loop_def.pool_b,
+        ];
+        self.apply_fetched_accounts(&bootstrap_keys)?;
+        let bootstrap = self.store.bundle(
+            &bootstrap_keys,
+            clock,
+            self.risk.max_slot_skew,
+            self.risk.max_staleness_slots,
+        )?;
+        let mut discovered = self.engine.discover_keys(loop_def, &bootstrap)?;
+        for _ in 0..4 {
+            let mut keys = discovered.required.clone();
+            keys.extend(discovered.optional.iter().copied());
+            keys.sort_unstable();
+            keys.dedup();
+            self.apply_fetched_accounts(&keys)?;
+            let view = self.store.bundle(
+                &discovered.required,
+                clock,
+                self.risk.max_slot_skew,
+                self.risk.max_staleness_slots,
+            )?;
+            let next = self.engine.discover_keys(loop_def, &view)?;
+            if next == discovered {
+                break;
+            }
+            discovered = next;
+        }
+        self.build_loop_accounts(loop_def, clock, wallet)
     }
 
     fn build_loop_accounts(

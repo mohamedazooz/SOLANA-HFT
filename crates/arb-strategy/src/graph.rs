@@ -9,8 +9,10 @@
 
 use crate::{
     combined_provenance, convert_costs_conservative, derive_leg_direction,
-    optimizer::{generate_candidates, SizingBounds},
-    require_same_mint_identity, ArbLoop, ArbPlan, ExternalCosts, LegDirection,
+    optimizer::{adaptive_candidate_budget, generate_candidates, SizingBounds},
+    require_same_mint_identity,
+    segments::{interval_interior_samples, INTERVAL_SAMPLES_PER_INTERVAL, MAX_INTERVAL_SAMPLES},
+    ArbLoop, ArbPlan, ExternalCosts, LegDirection,
 };
 use arb_errors::{ArbError, ArbResult, MathError};
 use arb_protocol_interface::{
@@ -155,22 +157,17 @@ impl RouteGraph {
         let mut visited_mints: HashSet<Pubkey> = HashSet::with_capacity(bounded_hops);
         visited_mints.insert(loan_mint);
 
-        for exact_hops in 2..=bounded_hops {
-            if out.len() >= max_routes {
-                break;
-            }
-            self.dfs_cycles(
-                flash_reserve,
-                loan_mint,
-                loan_mint,
-                exact_hops,
-                max_routes,
-                &mut path,
-                &mut used_pools,
-                &mut visited_mints,
-                &mut out,
-            );
-        }
+        self.dfs_cycles(
+            flash_reserve,
+            loan_mint,
+            loan_mint,
+            bounded_hops,
+            max_routes,
+            &mut path,
+            &mut used_pools,
+            &mut visited_mints,
+            &mut out,
+        );
         out
     }
 
@@ -180,7 +177,7 @@ impl RouteGraph {
         flash_reserve: Pubkey,
         loan_mint: Pubkey,
         current_mint: Pubkey,
-        exact_hops: usize,
+        max_hops: usize,
         max_routes: usize,
         path: &mut Vec<RouteHop>,
         used_pools: &mut HashSet<Pubkey>,
@@ -207,7 +204,7 @@ impl RouteGraph {
             };
 
             if edge.output_mint == loan_mint {
-                if path.len() + 1 == exact_hops {
+                if !path.is_empty() {
                     let mut hops = path.clone();
                     hops.push(hop);
                     out.push(MultiHopRoute {
@@ -219,7 +216,7 @@ impl RouteGraph {
                 continue;
             }
 
-            if path.len() + 1 >= exact_hops || visited_mints.contains(&edge.output_mint) {
+            if path.len() + 1 >= max_hops || visited_mints.contains(&edge.output_mint) {
                 continue;
             }
 
@@ -230,7 +227,7 @@ impl RouteGraph {
                 flash_reserve,
                 loan_mint,
                 edge.output_mint,
-                exact_hops,
+                max_hops,
                 max_routes,
                 path,
                 used_pools,
@@ -1063,6 +1060,10 @@ fn collect_depth_candidates_recursive(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
+        let mut capacities = [0u128; 4];
+        let capacity_count =
+            dex.swap_boundary_capacities(&edge.pool, view, edge.swap_for_y, &mut capacities);
+        targets.extend(capacities.into_iter().take(capacity_count.min(4)));
         targets.sort_unstable();
         targets.dedup();
         collection.boundaries_seen += targets.len();
@@ -1236,11 +1237,42 @@ impl BellmanSizingReport {
 fn select_budgeted_candidate_inputs(
     all_candidates: &[u64],
     boundary_centers: &[u64],
+    interval_samples: &[u64],
     budget: usize,
 ) -> Vec<u64> {
     if all_candidates.len() <= budget {
         return all_candidates.to_vec();
     }
+    let mut selected = HashSet::new();
+    if let Some(&lo) = all_candidates.first() {
+        selected.insert(lo);
+    }
+    if let Some(&hi) = all_candidates.last() {
+        selected.insert(hi);
+    }
+
+    // Interval interiors keep a reserved share so a dense breakpoint ladder
+    // cannot starve segment interiors, matching the two-pool optimizer.
+    let interval_budget = if interval_samples.is_empty() {
+        0
+    } else {
+        interval_samples
+            .len()
+            .min(MAX_INTERVAL_SAMPLES)
+            .min((budget / 2).max(1))
+            .min(budget.saturating_sub(selected.len()))
+    };
+    let mut intervals = interval_samples
+        .iter()
+        .copied()
+        .filter(|amount| all_candidates.binary_search(amount).is_ok())
+        .collect::<Vec<_>>();
+    intervals.sort_unstable();
+    intervals.dedup();
+    for amount in sample_evenly(&intervals, interval_budget) {
+        selected.insert(amount);
+    }
+
     let mut boundary = HashSet::new();
     for center in boundary_centers {
         for amount in [center.saturating_sub(1), *center, center.saturating_add(1)] {
@@ -1251,20 +1283,40 @@ fn select_budgeted_candidate_inputs(
     }
     let mut boundary = boundary.into_iter().collect::<Vec<_>>();
     boundary.sort_unstable();
-    if boundary.len() >= budget {
-        return sample_evenly(&boundary, budget);
+    let remaining_budget = budget.saturating_sub(selected.len());
+    if remaining_budget == 0 {
+        let mut selected = selected.into_iter().collect::<Vec<_>>();
+        selected.sort_unstable();
+        selected.truncate(budget);
+        return selected;
     }
-    let remaining = all_candidates
+    let unused_boundaries = boundary
         .iter()
         .copied()
-        .filter(|amount| !boundary.contains(amount))
+        .filter(|amount| !selected.contains(amount))
         .collect::<Vec<_>>();
-    let mut selected = sample_evenly(&remaining, budget - boundary.len())
-        .into_iter()
-        .chain(boundary)
-        .collect::<Vec<_>>();
+    if unused_boundaries.len() >= remaining_budget {
+        for amount in sample_evenly(&unused_boundaries, remaining_budget) {
+            selected.insert(amount);
+        }
+    } else {
+        for amount in unused_boundaries {
+            selected.insert(amount);
+        }
+        let fill_budget = budget.saturating_sub(selected.len());
+        let remaining = all_candidates
+            .iter()
+            .copied()
+            .filter(|amount| !selected.contains(amount))
+            .collect::<Vec<_>>();
+        for amount in sample_evenly(&remaining, fill_budget) {
+            selected.insert(amount);
+        }
+    }
+    let mut selected = selected.into_iter().collect::<Vec<_>>();
     selected.sort_unstable();
     selected.dedup();
+    selected.truncate(budget);
     selected
 }
 
@@ -1343,15 +1395,29 @@ pub fn optimize_bellman_loan_amount(
     let boundary_center_budget = if budget >= 6 { budget / 4 } else { 0 };
     let depth_boundary_inputs =
         select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
-    let all_candidates = build_depth_aware_candidate_inputs(
+    let mut all_candidates = build_depth_aware_candidate_inputs(
         bounds.min_loan_amount,
         bounds.max_loan_amount,
         &depth_boundary_inputs,
         budget,
     );
+    let interval_samples = interval_interior_samples(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &depth_boundary_inputs,
+        INTERVAL_SAMPLES_PER_INTERVAL,
+        MAX_INTERVAL_SAMPLES,
+    );
+    all_candidates.extend(interval_samples.iter().copied());
+    all_candidates.sort_unstable();
+    all_candidates.dedup();
     let total_candidate_inputs = all_candidates.len();
-    let candidates =
-        select_budgeted_candidate_inputs(&all_candidates, &depth_boundary_inputs, budget);
+    let candidates = select_budgeted_candidate_inputs(
+        &all_candidates,
+        &depth_boundary_inputs,
+        &interval_samples,
+        budget,
+    );
     let skipped_by_budget = total_candidate_inputs.saturating_sub(candidates.len());
     let mut best: Option<MultiHopArbPlan> = None;
     let mut min_profitable_input: Option<u64> = None;
@@ -1461,29 +1527,6 @@ pub struct RouteRankingScore {
 }
 
 impl MultiHopArbPlan {
-    /// Product of each hop's pre-trade marginal spot rate, in Q64.64 raw units.
-    /// Missing spot data in any hop keeps the composed route price unknown.
-    pub fn route_spot_price_x64(&self) -> Option<u128> {
-        const Q64: u128 = 1u128 << 64;
-        self.legs.iter().try_fold(Q64, |composed, leg| {
-            let hop_spot = leg.spot_price_x64?;
-            arb_math::mul_div_floor(composed, hop_spot, Q64).ok()
-        })
-    }
-
-    /// Actual end-to-end output/input price, including each hop's fees and transfer fees.
-    pub fn route_execution_price_x64(&self) -> Option<u128> {
-        let final_output = self.legs.last()?.amount_out;
-        arb_math::execution_price_x64(final_output, self.loan_amount)
-    }
-
-    /// End-to-end execution shortfall against the composed spot path.
-    /// This composes rates; it does not sum per-hop impact percentages.
-    pub fn route_price_impact_bps(&self) -> Option<i32> {
-        let execution = self.route_execution_price_x64()?;
-        let spot = self.route_spot_price_x64()?;
-        arb_math::price_impact_bps_from_prices(execution, spot)
-    }
     /// Reprice transaction-level lamport costs without changing the exact
     /// protocol quotes, flash-loan terms, or route provenance. External fee
     /// entries are rebuilt so repeated repricing never double-counts them.
@@ -1623,6 +1666,14 @@ fn collect_fixed_route_depth_candidate_groups(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
+        let mut capacities = [0u128; 4];
+        let capacity_count = dex.swap_boundary_capacities(
+            &hop.pool,
+            view,
+            hop.direction.swap_for_y,
+            &mut capacities,
+        );
+        raw_targets.extend(capacities.into_iter().take(capacity_count.min(4)));
 
         let targets = raw_targets
             .into_iter()
@@ -1667,21 +1718,145 @@ fn collect_fixed_route_depth_candidate_groups(
     groups
 }
 
+/// Reject a fee-adjusted marginal rate at or below par, then return inverted
+/// swap-boundary loan amounts as sizing candidates. The selected principal is
+/// still the later exact-quote maximum of net profit after fees.
+fn multi_hop_segment_candidates(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+) -> ArbResult<Vec<u64>> {
+    if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
+        return Ok(Vec::new());
+    }
+    let mut hops = [crate::segments::SegmentHop {
+        pool: Pubkey::default(),
+        swap_for_y: SwapForY::X_TO_Y,
+    }; MAX_ROUTE_HOPS];
+    for (index, hop) in route.hops.iter().enumerate() {
+        hops[index] = crate::segments::SegmentHop {
+            pool: hop.pool,
+            swap_for_y: hop.direction.swap_for_y,
+        };
+    }
+    let hop_count = route.hops.len();
+    let available = flash_source
+        .flash_loan_max_amount(&route.flash_reserve, view)
+        .unwrap_or(bounds.max_loan_amount)
+        .min(bounds.max_loan_amount);
+    match crate::segments::prepare_route(
+        dex,
+        view,
+        &hops[..hop_count],
+        flash_source.flash_fee_fraction(&route.flash_reserve, view),
+        bounds.min_loan_amount,
+        available,
+        0,
+    ) {
+        crate::segments::SegmentPrep::MarginalReject => {
+            Err(ArbError::Optimizer(format!(
+                "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
+                bounds.min_loan_amount, bounds.max_loan_amount
+            )))
+        }
+        crate::segments::SegmentPrep::NoBreakpoints => Ok(Vec::new()),
+        crate::segments::SegmentPrep::Ready(mut stack) => {
+            crate::segments::augment_marginal_hint(
+                &mut stack,
+                crate::segments::MarginalHintRequest {
+                    dex,
+                    view,
+                    hops: &hops[..hop_count],
+                    flash_fee: flash_source.flash_fee_fraction(&route.flash_reserve, view),
+                    flash_fee_minimum: flash_source
+                        .flash_fee_minimum_raw(&route.flash_reserve, view),
+                    min_loan: bounds.min_loan_amount,
+                    max_loan: available,
+                    margin_bps: 0,
+                },
+            );
+            Ok(stack.as_slice().to_vec())
+        }
+    }
+}
+
 /// Sizing result for a multi-hop route.
 #[derive(Debug, Clone)]
 pub struct MultiHopSizingReport {
     pub plan: MultiHopArbPlan,
     pub min_profitable_input: Option<u64>,
+    pub max_profitable_input: Option<u64>,
+    pub best_net_after_fees: i128,
     pub max_safe_input: u64,
     pub evaluated: usize,
     pub infeasible: usize,
-    /// Exact-quoted candidates rejected because one or more hops exceeded the configured impact cap.
-    pub price_impact_rejected: usize,
-    /// Exact-quoted candidates rejected because one or more hops had no impact measurement.
-    pub price_impact_unknown: usize,
 }
 
-/// Bounded integer sizing search (coarse grid + local refinement) for a
+const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
+const GOLDEN_RIGHT_NUMERATOR: u128 = 618_033_989;
+const GOLDEN_DENOMINATOR: u128 = 1_000_000_000;
+
+/// Integer-only golden-section points. Returns None when the interval is too
+/// narrow to represent two distinct interior u64 samples.
+fn golden_section_integer_points(low: u64, high: u64) -> Option<(u64, u64)> {
+    let width = u128::from(high.checked_sub(low)?);
+    if width < 3 {
+        return None;
+    }
+    let left_offset = width.checked_mul(GOLDEN_LEFT_NUMERATOR)? / GOLDEN_DENOMINATOR;
+    let right_offset = width.checked_mul(GOLDEN_RIGHT_NUMERATOR)? / GOLDEN_DENOMINATOR;
+    let x1 = low.checked_add(u64::try_from(left_offset).ok()?)?;
+    let x2 = low.checked_add(u64::try_from(right_offset).ok()?)?;
+    (low < x1 && x1 < x2 && x2 < high).then_some((x1, x2))
+}
+
+fn golden_section_left_point(low: u64, high: u64) -> Option<u64> {
+    golden_section_integer_points(low, high).map(|points| points.0)
+}
+
+fn golden_section_right_point(low: u64, high: u64) -> Option<u64> {
+    golden_section_integer_points(low, high).map(|points| points.1)
+}
+
+/// Quote traversal identity used only to constrain local refinement. It
+/// captures the per-hop tick/bin landing and the auxiliary arrays actually
+/// traversed. A change means the objective crossed a protocol segment boundary
+/// and Golden Section Search must stop; exact boundary samples remain in the
+/// global candidate set regardless.
+fn multi_hop_quote_segment_signature(plan: &MultiHopArbPlan) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    for (index, quote) in plan.legs.iter().enumerate() {
+        mix(index as u64);
+        mix(quote
+            .next_initialized_tick
+            .map(|tick| tick as u32 as u64)
+            .unwrap_or(u64::MAX));
+        mix(quote
+            .end_bin
+            .map(|bin| bin as u32 as u64)
+            .unwrap_or(u64::MAX - 1));
+        mix(u64::from(quote.swap_for_y.0));
+        mix(quote.traversed_aux_accounts.len() as u64);
+        for key in &quote.traversed_aux_accounts {
+            for chunk in key.to_bytes().chunks_exact(8) {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(chunk);
+                mix(u64::from_le_bytes(bytes));
+            }
+        }
+    }
+    hash
+}
+
+/// Bounded integer sizing search (global coarse grid + discrete-boundary
+/// sampling + segment-guarded Golden Section refinement) for a
 /// [`MultiHopRoute`].
 pub fn optimize_multi_hop_loan_amount(
     route: &MultiHopRoute,
@@ -1704,41 +1879,6 @@ pub fn optimize_multi_hop_loan_amount(
     )
 }
 
-fn compact_multi_hop_quote_failure(error: &ArbError) -> String {
-    error
-        .to_string()
-        .lines()
-        .next()
-        .unwrap_or("unknown exact quote failure")
-        .chars()
-        .take(240)
-        .collect()
-}
-
-fn summarize_multi_hop_infeasible_failures(
-    first_failure: Option<&(u64, String)>,
-    reason_counts: &HashMap<String, usize>,
-) -> String {
-    let first = first_failure
-        .map(|(amount, reason)| format!("amount {amount}: {reason}"))
-        .unwrap_or_else(|| "none captured".to_string());
-
-    let mut reasons = reason_counts.iter().collect::<Vec<_>>();
-    reasons.sort_unstable_by(|(left_reason, left_count), (right_reason, right_count)| {
-        right_count
-            .cmp(left_count)
-            .then_with(|| left_reason.cmp(right_reason))
-    });
-    let histogram = reasons
-        .into_iter()
-        .take(5)
-        .map(|(reason, count)| format!("{count}x {reason}"))
-        .collect::<Vec<_>>()
-        .join(" | ");
-
-    format!("first_failure={first}; failure_histogram=[{histogram}]")
-}
-
 /// Legacy bounded multi-hop sizing with a deterministic score. Retained for
 /// compatibility/tests; production uses converge_multi_hop_tip_analytical.
 /// The default API above remains max-net-profit compatible for existing callers.
@@ -1756,45 +1896,19 @@ pub fn optimize_multi_hop_loan_amount_scored<F>(
 where
     F: Fn(&MultiHopArbPlan) -> (i128, i128),
 {
-    optimize_multi_hop_loan_amount_scored_with_impact_limit(
-        route,
-        flash_source,
-        dex,
-        view,
-        bounds,
-        max_candidates,
-        costs,
-        None,
-        score,
-    )
-}
-
-/// Bounded multi-hop sizing that applies a per-hop impact cap to every exact
-/// candidate before scoring it. The quote remains authoritative: this is a
-/// candidate admissibility constraint, not a continuous-curve extrapolation.
-#[allow(clippy::too_many_arguments)]
-pub fn optimize_multi_hop_loan_amount_scored_with_impact_limit<F>(
-    route: &MultiHopRoute,
-    flash_source: &dyn FlashLoanSource,
-    dex: &dyn DexAdapter,
-    view: &SnapshotView,
-    bounds: SizingBounds,
-    max_candidates: usize,
-    costs: &ExternalCosts,
-    price_impact_limit_bps: Option<u32>,
-    score: F,
-) -> ArbResult<MultiHopSizingReport>
-where
-    F: Fn(&MultiHopArbPlan) -> (i128, i128),
-{
     if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
         return Err(ArbError::Optimizer(format!(
             "invalid multi-hop sizing bounds [{}, {}]",
             bounds.min_loan_amount, bounds.max_loan_amount
         )));
     }
+    let segment_candidates = multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
+    // `0` means the same adaptive exact-quote budget as two-pool sizing.
+    // A fixed 64-point search can miss the loan whose full-cycle net profit
+    // is highest, especially when the first hop's output keeps rising after
+    // the cycle peak.
     let budget_total = if max_candidates == 0 {
-        64
+        adaptive_candidate_budget(bounds.max_loan_amount - bounds.min_loan_amount)
     } else {
         max_candidates
     };
@@ -1810,7 +1924,10 @@ where
     // Map only this route's hydrated pool/bin/tick/range boundaries back
     // into loan-mint inputs before sampling the coarse grid. The helper follows
     // the ordered route prefixes directly; exact quotes remain authoritative.
-    let depth_groups = collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
+    let mut depth_groups = collect_fixed_route_depth_candidate_groups(route, dex, view, bounds);
+    if !segment_candidates.is_empty() {
+        depth_groups.push(segment_candidates.clone());
+    }
     let boundary_center_budget = if coarse_budget >= 6 {
         coarse_budget / 4
     } else {
@@ -1818,25 +1935,40 @@ where
     };
     let boundary_centers =
         select_stratified_boundary_centers(&depth_groups, boundary_center_budget);
-    let all_candidate_inputs = build_depth_aware_candidate_inputs(
+    let mut all_candidate_inputs = build_depth_aware_candidate_inputs(
         bounds.min_loan_amount,
         bounds.max_loan_amount,
         &boundary_centers,
         coarse_budget,
     );
-    let grid =
-        select_budgeted_candidate_inputs(&all_candidate_inputs, &boundary_centers, coarse_budget);
+    let mut interval_knots = boundary_centers.clone();
+    interval_knots.extend(segment_candidates.iter().copied());
+    let interval_samples = interval_interior_samples(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &interval_knots,
+        INTERVAL_SAMPLES_PER_INTERVAL,
+        MAX_INTERVAL_SAMPLES,
+    );
+    all_candidate_inputs.extend(interval_samples.iter().copied());
+    all_candidate_inputs.sort_unstable();
+    all_candidate_inputs.dedup();
+    let grid = select_budgeted_candidate_inputs(
+        &all_candidate_inputs,
+        &boundary_centers,
+        &interval_samples,
+        coarse_budget,
+    );
 
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
         best_amount: Option<u64>,
         best_score: Option<(bool, i128, i128)>,
         min_profitable_input: Option<u64>,
+        max_profitable_input: Option<u64>,
         max_safe_input: u64,
         evaluated: usize,
         infeasible: usize,
-        price_impact_rejected: usize,
-        price_impact_unknown: usize,
         budget: usize,
     }
     let mut state = SearchState {
@@ -1844,63 +1976,38 @@ where
         best_amount: None,
         best_score: None,
         min_profitable_input: None,
+        max_profitable_input: None,
         max_safe_input: 0,
         evaluated: 0,
         infeasible: 0,
-        price_impact_rejected: 0,
-        price_impact_unknown: 0,
         // The coarse grid is capped at coarse_budget, leaving the remainder
         // of the total evaluation budget available for local refinement.
         budget: budget_total,
     };
 
+    let topology_error = validate_multi_hop_route_topology(route, dex, view)
+        .err()
+        .map(|error| error.to_string());
     let mut first_infeasible_reason: Option<(u64, String)> = None;
-    let mut infeasible_reason_counts = HashMap::<String, usize>::new();
-    let topology_valid = validate_multi_hop_route_topology(route, dex, view).is_ok();
+    let mut infeasible_reason_counts: HashMap<String, usize> = HashMap::new();
     let mut probe = |amount: u64, st: &mut SearchState| {
         if st.budget == 0 || st.memo.contains_key(&amount) {
             return;
         }
         st.budget -= 1;
-        if !topology_valid {
-            let reason = "route topology validation failed".to_string();
+        if let Some(reason) = topology_error.as_ref() {
+            st.budget = 0;
+            st.infeasible += 1;
             if first_infeasible_reason.is_none() {
                 first_infeasible_reason = Some((amount, reason.clone()));
             }
-            *infeasible_reason_counts.entry(reason).or_default() += 1;
-            st.budget = 0;
-            st.infeasible += 1;
+            *infeasible_reason_counts.entry(reason.clone()).or_default() += 1;
             st.memo.insert(amount, None);
             return;
         }
         match evaluate_multi_hop_route_validated(route, flash_source, dex, view, amount, costs) {
             Ok(plan) => {
                 st.evaluated += 1;
-                if let Some(limit_bps) = price_impact_limit_bps {
-                    let impacts = plan
-                        .legs
-                        .iter()
-                        .map(|leg| leg.price_impact_bps)
-                        .collect::<Vec<_>>();
-                    if let Err(rejection) = crate::risk::check_price_impact_bps(
-                        &impacts,
-                        plan.route.hops.len(),
-                        limit_bps,
-                    ) {
-                        match rejection {
-                            arb_errors::RiskRejection::PriceImpactLimit { .. } => {
-                                st.price_impact_rejected += 1;
-                            }
-                            arb_errors::RiskRejection::PriceImpactUnavailable { .. } => {
-                                st.price_impact_unknown += 1;
-                            }
-                            _ => {}
-                        }
-                        st.infeasible += 1;
-                        st.memo.insert(amount, None);
-                        return;
-                    }
-                }
                 st.max_safe_input = st.max_safe_input.max(amount);
                 let (expected_value, scored_net_profit) = score(&plan);
                 // The scorer's net value includes caller-modeled costs (for
@@ -1910,6 +2017,8 @@ where
                 if is_profitable {
                     st.min_profitable_input =
                         Some(st.min_profitable_input.map_or(amount, |m| m.min(amount)));
+                    st.max_profitable_input =
+                        Some(st.max_profitable_input.map_or(amount, |m| m.max(amount)));
                 }
                 // Profitability is the first, non-overridable key. EV is the
                 // primary objective only among profitable candidates; when
@@ -1926,68 +2035,216 @@ where
                 st.memo.insert(amount, Some(plan));
             }
             Err(error) => {
-                let reason = compact_multi_hop_quote_failure(&error);
-                if first_infeasible_reason.is_none() {
-                    first_infeasible_reason = Some((amount, reason.clone()));
-                }
-                *infeasible_reason_counts.entry(reason).or_default() += 1;
                 st.infeasible += 1;
+                let reason = error.to_string();
+                let bounded_reason = reason.chars().take(512).collect::<String>();
+                if first_infeasible_reason.is_none() {
+                    first_infeasible_reason = Some((amount, bounded_reason.clone()));
+                }
+                *infeasible_reason_counts.entry(bounded_reason).or_default() += 1;
                 st.memo.insert(amount, None);
             }
         }
     };
 
-    for amount in grid {
+    let score_key = |plan: &MultiHopArbPlan| {
+        let (expected_value, scored_net_profit) = score(plan);
+        let is_profitable = plan.net_profit_raw > 0 && scored_net_profit > 0;
+        if is_profitable {
+            (true, expected_value, scored_net_profit)
+        } else {
+            (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
+        }
+    };
+
+    // Stage 1: evaluate the complete bounded coarse/boundary candidate set.
+    // The grid includes the immediate integer neighbours of mapped Bin/Tick
+    // boundaries, so the coarse search does not rely on unimodality.
+    for &amount in &grid {
         probe(amount, &mut state);
     }
 
-    if state.budget > 0 && state.best_amount.is_some() {
-        let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
-        while state.budget > 0 && step >= 1 {
-            let Some(current) = state.best_amount else {
-                break;
-            };
-            let before = state.best_score;
-            for cand in [
-                current.saturating_sub(step).max(bounds.min_loan_amount),
-                current.saturating_add(step).min(bounds.max_loan_amount),
-            ] {
-                probe(cand, &mut state);
-            }
-            if state.best_score == before {
-                step /= 2;
+    // Stage 2: local Golden Section refinement. It is permitted only when the
+    // winning coarse sample and both ends of its neighbouring grid interval
+    // have the same exact quote traversal signature. A changed tick/bin landing
+    // or auxiliary-array set terminates refinement immediately; the globally
+    // sampled and boundary-adjacent candidates remain eligible to win.
+    if state.budget >= 2 && grid.len() >= 3 {
+        if let Some(best_amount) = state.best_amount {
+            if let Some(best_index) = grid.iter().position(|amount| *amount == best_amount) {
+                let (mut low, mut high) = if best_index == 0 {
+                    (grid[0], grid[2])
+                } else if best_index + 1 == grid.len() {
+                    (grid[grid.len() - 3], grid[grid.len() - 1])
+                } else {
+                    (grid[best_index - 1], grid[best_index + 1])
+                };
+
+                let base_signature = state
+                    .memo
+                    .get(&best_amount)
+                    .and_then(Option::as_ref)
+                    .map(multi_hop_quote_segment_signature);
+                let endpoint_signatures_match = base_signature.is_some_and(|signature| {
+                    [low, high].into_iter().all(|amount| {
+                        state
+                            .memo
+                            .get(&amount)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|plan| {
+                                multi_hop_quote_segment_signature(plan) == signature
+                            })
+                    })
+                });
+
+                if endpoint_signatures_match {
+                    if let (Some((mut x1, mut x2)), Some(signature)) =
+                        (golden_section_integer_points(low, high), base_signature)
+                    {
+                        probe(x1, &mut state);
+                        probe(x2, &mut state);
+
+                        let mut samples_match = [x1, x2].into_iter().all(|amount| {
+                            state
+                                .memo
+                                .get(&amount)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|plan| {
+                                    multi_hop_quote_segment_signature(plan) == signature
+                                })
+                        });
+
+                        if samples_match {
+                            let mut f1 =
+                                state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
+                            let mut f2 =
+                                state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
+
+                            for _ in 0..12 {
+                                if state.budget == 0 || high.saturating_sub(low) <= 3 {
+                                    break;
+                                }
+                                let (Some(left_score), Some(right_score)) = (f1, f2) else {
+                                    break;
+                                };
+
+                                if left_score < right_score {
+                                    let next_low = x1;
+                                    let next_x1 = x2;
+                                    let Some(next_x2) = golden_section_right_point(next_low, high)
+                                    else {
+                                        break;
+                                    };
+                                    low = next_low;
+                                    x1 = next_x1;
+                                    f1 = f2;
+                                    x2 = next_x2;
+                                    probe(x2, &mut state);
+                                    samples_match =
+                                        state.memo.get(&x2).and_then(Option::as_ref).is_some_and(
+                                            |plan| {
+                                                multi_hop_quote_segment_signature(plan) == signature
+                                            },
+                                        );
+                                    if !samples_match {
+                                        break;
+                                    }
+                                    f2 =
+                                        state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
+                                } else {
+                                    let next_high = x2;
+                                    let next_x2 = x1;
+                                    let Some(next_x1) = golden_section_left_point(low, next_high)
+                                    else {
+                                        break;
+                                    };
+                                    high = next_high;
+                                    x2 = next_x2;
+                                    f2 = f1;
+                                    x1 = next_x1;
+                                    probe(x1, &mut state);
+                                    samples_match =
+                                        state.memo.get(&x1).and_then(Option::as_ref).is_some_and(
+                                            |plan| {
+                                                multi_hop_quote_segment_signature(plan) == signature
+                                            },
+                                        );
+                                    if !samples_match {
+                                        break;
+                                    }
+                                    f1 =
+                                        state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    let failure_summary = summarize_multi_hop_infeasible_failures(
-        first_infeasible_reason.as_ref(),
-        &infeasible_reason_counts,
-    );
-    let chosen = state.best_amount.ok_or_else(|| {
-        ArbError::Optimizer(format!(
-            "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}, impact_rejected {}, impact_unknown {}; {}",
-            bounds.min_loan_amount,
-            bounds.max_loan_amount,
-            state.evaluated,
-            state.infeasible,
-            state.price_impact_rejected,
-            state.price_impact_unknown,
-            failure_summary
-        ))
-    })?;
-    let plan = state.memo.remove(&chosen).flatten().ok_or_else(|| {
-        ArbError::Optimizer("winning multi-hop candidate missing from cache".into())
-    })?;
+    // Golden-section refinement can stop one raw unit beside the integer
+    // maximum. Walk the immediate neighbors by full-cycle scored net so the
+    // selected loan is the cycle peak, not the size with the largest first hop.
+    while state.budget > 0 {
+        let Some(current) = state.best_amount else {
+            break;
+        };
+        let before = state.best_score;
+        for candidate in [
+            current.saturating_sub(1).max(bounds.min_loan_amount),
+            current.saturating_add(1).min(bounds.max_loan_amount),
+        ] {
+            probe(candidate, &mut state);
+        }
+        if state.best_score == before {
+            break;
+        }
+    }
+
+    let chosen = match state.best_amount {
+        Some(amount) => amount,
+        None => {
+            let first_failure = first_infeasible_reason
+                .as_ref()
+                .map(|(amount, reason)| format!("amount {amount}: {reason}"))
+                .unwrap_or_else(|| "no quote failure detail captured".into());
+            let mut reasons = infeasible_reason_counts.into_iter().collect::<Vec<_>>();
+            reasons.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let reason_summary = reasons
+                .into_iter()
+                .take(5)
+                .map(|(reason, count)| format!("{count}x {reason}"))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Err(ArbError::Optimizer(format!(
+                "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}; first failure: {}; failure histogram: {}",
+                bounds.min_loan_amount,
+                bounds.max_loan_amount,
+                state.evaluated,
+                state.infeasible,
+                first_failure,
+                reason_summary
+            )));
+        }
+    };
+    let plan = evaluate_multi_hop_route_validated(route, flash_source, dex, view, chosen, costs)?;
+    let (_, scored_net_profit) = score(&plan);
+    if plan.net_profit_raw > 0 && scored_net_profit > 0 {
+        state.min_profitable_input =
+            Some(state.min_profitable_input.map_or(chosen, |m| m.min(chosen)));
+        state.max_profitable_input =
+            Some(state.max_profitable_input.map_or(chosen, |m| m.max(chosen)));
+    }
 
     Ok(MultiHopSizingReport {
         plan,
         min_profitable_input: state.min_profitable_input,
-        max_safe_input: state.max_safe_input,
+        max_profitable_input: state.max_profitable_input,
+        best_net_after_fees: scored_net_profit,
+        max_safe_input: state.max_safe_input.max(chosen),
         evaluated: state.evaluated,
         infeasible: state.infeasible,
-        price_impact_rejected: state.price_impact_rejected,
-        price_impact_unknown: state.price_impact_unknown,
     })
 }
 
@@ -2000,10 +2257,6 @@ pub struct MultiHopTipConvergence {
     pub candidates_evaluated: usize,
     /// Infeasible candidates in the last sizing pass.
     pub candidates_infeasible: usize,
-    /// Exact candidates rejected by the configured per-hop price-impact cap.
-    pub price_impact_rejected: usize,
-    /// Exact candidates rejected because one or more hop impact values were unknown.
-    pub price_impact_unknown: usize,
     /// Re-sizing passes executed (0 when the initial sizing already converged).
     pub passes: usize,
     /// Number of exact adapter curve segments composed by the analytical solver.
@@ -2098,8 +2351,6 @@ pub fn converge_multi_hop_tip_analytical(
         tip_lamports,
         candidates_evaluated: 1,
         candidates_infeasible: 0,
-        price_impact_rejected: 0,
-        price_impact_unknown: 0,
         passes: 0,
         analytical_curve_segments: sizing.curve_segments,
         continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
@@ -2161,43 +2412,9 @@ pub fn converge_multi_hop_tip_with_sizing_scored<F>(
 where
     F: Fn(&MultiHopArbPlan, u64) -> (i128, i128),
 {
-    converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
-        route,
-        flash_source,
-        dex,
-        view,
-        bounds,
-        max_candidates,
-        costs,
-        compute_tip,
-        max_passes,
-        None,
-        score,
-    )
-}
-
-/// Dynamic-tip convergence with an exact-quote per-hop price-impact constraint.
-/// Each sizing pass re-applies the same cap after repricing tip-inclusive costs.
-#[allow(clippy::too_many_arguments)]
-pub fn converge_multi_hop_tip_with_sizing_scored_and_impact_limit<F>(
-    route: &MultiHopRoute,
-    flash_source: &dyn FlashLoanSource,
-    dex: &dyn DexAdapter,
-    view: &SnapshotView,
-    bounds: SizingBounds,
-    max_candidates: usize,
-    costs: &mut ExternalCosts,
-    compute_tip: impl Fn(i128) -> ArbResult<u64>,
-    max_passes: usize,
-    price_impact_limit_bps: Option<u32>,
-    score: F,
-) -> ArbResult<MultiHopTipConvergence>
-where
-    F: Fn(&MultiHopArbPlan, u64) -> (i128, i128),
-{
     let size = |costs: &ExternalCosts| {
         let modeled_tip_lamports = costs.tip_lamports;
-        optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        optimize_multi_hop_loan_amount_scored(
             route,
             flash_source,
             dex,
@@ -2205,7 +2422,6 @@ where
             bounds,
             max_candidates,
             costs,
-            price_impact_limit_bps,
             |plan| score(plan, modeled_tip_lamports),
         )
     };
@@ -2232,8 +2448,6 @@ where
         tip_lamports: tip,
         candidates_evaluated: sizing.evaluated,
         candidates_infeasible: sizing.infeasible,
-        price_impact_rejected: sizing.price_impact_rejected,
-        price_impact_unknown: sizing.price_impact_unknown,
         passes,
         analytical_curve_segments: 0,
         continuous_model_maximum_proven: false,
@@ -2252,7 +2466,6 @@ mod tests {
         program: Pubkey,
         pools: HashMap<Pubkey, (Pubkey, Pubkey, u128, u128)>,
         boundaries: HashMap<(Pubkey, bool), Vec<arb_protocol_interface::DepthBoundary>>,
-        impact_threshold: Option<(u64, i32, i32)>,
     }
 
     impl DexAdapter for GraphMockDex {
@@ -2338,17 +2551,7 @@ mod tests {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: Some((rate << 64) / 10_000),
-                spot_price_x64: None,
-                price_impact_bps: Some(self.impact_threshold.map_or(
-                    10,
-                    |(threshold, within, beyond)| {
-                        if amount_in <= threshold {
-                            within
-                        } else {
-                            beyond
-                        }
-                    },
-                )),
+                price_impact_bps: Some(10),
                 next_initialized_tick: None,
                 swap_for_y,
                 end_bin: None,
@@ -2376,6 +2579,106 @@ mod tests {
                 pool.as_ref(),
                 vec![],
             ))
+        }
+    }
+
+    /// First hop doubles the loan. The closing hop returns at most 1_000.
+    /// First-swap output is therefore largest at the maximum loan, while
+    /// full-cycle net profit peaks at loan 500.
+    struct CyclePeakDex {
+        program: Pubkey,
+        first_pool: Pubkey,
+        closing_pool: Pubkey,
+        mint_a: Pubkey,
+        mint_b: Pubkey,
+    }
+
+    impl DexAdapter for CyclePeakDex {
+        fn program_id(&self) -> Pubkey {
+            self.program
+        }
+        fn pool_mints(&self, pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
+            if pool == &self.first_pool || pool == &self.closing_pool {
+                Ok(TokenPair {
+                    x: self.mint_a,
+                    y: self.mint_b,
+                })
+            } else {
+                Err(ArbError::Routing(format!("unknown test pool {pool}")))
+            }
+        }
+        fn mint_identity(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _mint: &Pubkey,
+        ) -> ArbResult<arb_protocol_interface::MintIdentity> {
+            Ok(arb_protocol_interface::MintIdentity {
+                token_program: Pubkey::default(),
+                decimals: 9,
+            })
+        }
+        fn discover_account_keys(
+            &self,
+            pool: &Pubkey,
+            _bootstrap: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<DiscoveredKeys> {
+            Ok(DiscoveredKeys {
+                required: vec![*pool],
+                optional: vec![],
+            })
+        }
+        fn quote_exact_in(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            amount_in: u64,
+            swap_for_y: SwapForY,
+        ) -> ArbResult<ProtocolQuote> {
+            let amount_out = if pool == &self.first_pool {
+                amount_in.saturating_mul(2)
+            } else if pool == &self.closing_pool {
+                amount_in.min(1_000)
+            } else {
+                return Err(ArbError::Routing(format!("unknown test pool {pool}")));
+            };
+            Ok(ProtocolQuote {
+                amount_out,
+                consumed_input: amount_in,
+                fee: 0,
+                fee_mint: self.mint_a,
+                protocol_fee: 0,
+                creator_fee: 0,
+                creator_fee_mint: self.mint_a,
+                creator_fee_on_output: false,
+                input_transfer_fee: 0,
+                output_transfer_fee: 0,
+                execution_price_x64: Some(1u128 << 64),
+                price_impact_bps: Some(0),
+                next_initialized_tick: None,
+                swap_for_y,
+                end_bin: None,
+                traversed_aux_accounts: vec![],
+                required_accounts: vec![*pool],
+                provenance: QuoteProvenance::from_snapshots(
+                    &view.clock,
+                    UnixTimestampNs(0),
+                    vec![],
+                ),
+            })
+        }
+        fn build_swap_instruction(
+            &self,
+            _pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &ProtocolQuote,
+            _min_out: u64,
+            _user: &Pubkey,
+            _in: &Pubkey,
+            _out: &Pubkey,
+        ) -> ArbResult<Instruction> {
+            Ok(Instruction::new_with_bytes(self.program, &[0], vec![]))
         }
     }
 
@@ -2455,15 +2758,32 @@ mod tests {
     }
 
     #[test]
+    fn golden_section_points_are_integer_bounded_and_strictly_ordered() {
+        let (x1, x2) = golden_section_integer_points(1, 1_000_000).expect("wide interval");
+        assert!(1 < x1);
+        assert!(x1 < x2);
+        assert!(x2 < 1_000_000);
+
+        let (max_x1, max_x2) =
+            golden_section_integer_points(0, u64::MAX).expect("u64-wide interval");
+        assert!(max_x1 < max_x2);
+        assert!(max_x2 < u64::MAX);
+        assert!(golden_section_integer_points(10, 12).is_none());
+    }
+
+    #[test]
     fn bellman_budget_evaluates_complete_union_when_it_fits() {
         let all = (1u64..=12).collect::<Vec<_>>();
-        assert_eq!(select_budgeted_candidate_inputs(&all, &[6, 10], 12), all);
+        assert_eq!(
+            select_budgeted_candidate_inputs(&all, &[6, 10], &[], 12),
+            all
+        );
     }
 
     #[test]
     fn bellman_budget_preserves_depth_boundaries_when_sampling() {
         let all = (1u64..=20).collect::<Vec<_>>();
-        let selected = select_budgeted_candidate_inputs(&all, &[8, 15], 8);
+        let selected = select_budgeted_candidate_inputs(&all, &[8, 15], &[], 8);
         assert_eq!(selected.len(), 8);
         for boundary in [7, 8, 9, 14, 15, 16] {
             assert!(
@@ -2485,9 +2805,24 @@ mod tests {
             );
         }
         assert_eq!(
-            select_budgeted_candidate_inputs(&candidates, &[100, 900], 8),
+            select_budgeted_candidate_inputs(&candidates, &[100, 900], &[], 8),
             candidates
         );
+    }
+
+    #[test]
+    fn multi_hop_budget_keeps_interval_interiors_apart_from_breakpoints() {
+        let all = (1u64..=40).collect::<Vec<_>>();
+        let boundaries: Vec<u64> = (2..=38).collect();
+        let interval_samples = [5, 10, 15, 20, 25, 30, 35];
+        let selected = select_budgeted_candidate_inputs(&all, &boundaries, &interval_samples, 16);
+        assert!(selected.len() <= 16);
+        for sample in interval_samples {
+            assert!(
+                selected.contains(&sample),
+                "interval interior {sample} was starved by breakpoints: {selected:?}"
+            );
+        }
     }
 
     #[test]
@@ -2555,35 +2890,6 @@ mod tests {
     }
 
     #[test]
-    fn discover_cycles_prefers_shorter_hops_when_budget_is_bounded() {
-        let mint_a = Pubkey::new_unique();
-        let mint_b = Pubkey::new_unique();
-        let mint_c = Pubkey::new_unique();
-        let reserve = Pubkey::new_unique();
-        let p_ab_1 = Pubkey::new_unique();
-        let p_ab_2 = Pubkey::new_unique();
-        let p_bc = Pubkey::new_unique();
-        let p_ca = Pubkey::new_unique();
-
-        let mut graph = RouteGraph::new();
-        for (pool, x, y) in [
-            (p_ab_1, mint_a, mint_b),
-            (p_ab_2, mint_a, mint_b),
-            (p_bc, mint_b, mint_c),
-            (p_ca, mint_c, mint_a),
-        ] {
-            graph.add_bidirectional_pool(pool, x, y, PoolMechanism::SingleBinLadder, None, None);
-        }
-
-        let bounded = graph.discover_cycles(reserve, mint_a, 3, 2);
-        assert_eq!(bounded.len(), 2);
-        assert!(
-            bounded.iter().all(|r| r.hops.len() == 2),
-            "2-hop cycles must be discovered before 3-hop cycles when max_routes=2"
-        );
-    }
-
-    #[test]
     fn duplicate_pool_registration_keeps_graph_pool_count_and_edges_idempotent() {
         let mint_x = Pubkey::new_unique();
         let mint_y = Pubkey::new_unique();
@@ -2621,77 +2927,6 @@ mod tests {
     }
 
     #[test]
-    fn impact_limited_multi_hop_sizing_rejects_oversized_exact_quotes() {
-        let mint_a = Pubkey::new_unique();
-        let mint_b = Pubkey::new_unique();
-        let mint_c = Pubkey::new_unique();
-        let reserve = Pubkey::new_unique();
-        let program = Pubkey::new_unique();
-        let p_ab = Pubkey::new_unique();
-        let p_bc = Pubkey::new_unique();
-        let p_ca = Pubkey::new_unique();
-
-        let mut pools = HashMap::new();
-        pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
-        pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
-        pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
-        let dex = GraphMockDex {
-            program,
-            impact_threshold: Some((120_000, 100, 1_200)),
-            pools,
-            boundaries: HashMap::new(),
-        };
-        let flash = ZeroFlash {
-            program,
-            mint: mint_a,
-        };
-        let view = view_for(&[p_ab, p_bc, p_ca], program);
-
-        let mut graph = RouteGraph::new();
-        graph.add_pool_from_view(p_ab, &dex, &view).unwrap();
-        graph.add_pool_from_view(p_bc, &dex, &view).unwrap();
-        graph.add_pool_from_view(p_ca, &dex, &view).unwrap();
-        let route = graph
-            .discover_cycles(reserve, mint_a, 3, 10)
-            .into_iter()
-            .find(|route| route.hops[0].pool == p_ab)
-            .expect("forward A->B->C->A route");
-        let mut costs = ExternalCosts {
-            network_fee_lamports: 5_000,
-            priority_fee_lamports: 0,
-            tip_lamports: 0,
-            raw_per_lamport: Some((1, 1)),
-        };
-
-        let report = converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
-            &route,
-            &flash,
-            &dex,
-            &view,
-            SizingBounds {
-                min_loan_amount: 10_000,
-                max_loan_amount: 200_000,
-            },
-            64,
-            &mut costs,
-            |_| Ok(0),
-            1,
-            Some(500),
-            |plan, _modeled_tip| (plan.net_profit_raw, plan.net_profit_raw),
-        )
-        .expect("smaller impact-safe quote should remain searchable");
-
-        assert!(report.plan.net_profit_raw > 0);
-        assert!(report.plan.loan_amount < 100_000);
-        assert!(report.price_impact_rejected > 0);
-        assert_eq!(report.price_impact_unknown, 0);
-        assert!(report.plan.legs.iter().all(|leg| {
-            leg.price_impact_bps
-                .is_some_and(|impact| (0..=500).contains(&impact))
-        }));
-    }
-
-    #[test]
     fn tip_convergence_resizes_under_tip_inclusive_costs_and_stays_consistent() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
@@ -2709,7 +2944,6 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -2832,7 +3066,6 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -2904,7 +3137,6 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3092,7 +3324,6 @@ mod tests {
         )]);
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries,
         };
@@ -3222,7 +3453,6 @@ mod tests {
         pools.insert(p_ab_slow, (mint_a, mint_b, 9_000, 10_500));
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3337,7 +3567,6 @@ mod tests {
 
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools: HashMap::from([
                 (first_pool, (mint_a, mint_b, 20_000, 5_000)),
                 (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
@@ -3405,7 +3634,6 @@ mod tests {
 
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools: HashMap::from([
                 (pool_ab, (mint_a, mint_b, 11_000, 9_000)),
                 (pool_bc, (mint_b, mint_c, 11_000, 9_000)),
@@ -3470,6 +3698,96 @@ mod tests {
     }
 
     #[test]
+    fn two_pool_sizing_maximizes_cycle_net_not_first_swap_output() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let pool_ab = Pubkey::new_unique();
+        let pool_ba = Pubkey::new_unique();
+        let dex = CyclePeakDex {
+            program,
+            first_pool: pool_ab,
+            closing_pool: pool_ba,
+            mint_a,
+            mint_b,
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[pool_ab, pool_ba], program);
+        let route = MultiHopRoute {
+            flash_reserve: reserve,
+            loan_mint: mint_a,
+            hops: vec![
+                RouteHop {
+                    pool: pool_ab,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint_a,
+                        output_mint: mint_b,
+                    },
+                },
+                RouteHop {
+                    pool: pool_ba,
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mint_b,
+                        output_mint: mint_a,
+                    },
+                },
+            ],
+        };
+        let costs = ExternalCosts {
+            network_fee_lamports: 0,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+        let max_first_swap = evaluate_multi_hop_route(&route, &flash, &dex, &view, 5_000, &costs)
+            .expect("max loan quotes");
+        let sized = optimize_multi_hop_loan_amount(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 100,
+                max_loan_amount: 5_000,
+            },
+            0,
+            &costs,
+        )
+        .expect("cycle-net sizing");
+
+        let mut exhaustive_best_net = i128::MIN;
+        let mut exhaustive_best_loan = 0u64;
+        for amount in 100..=5_000 {
+            let plan = evaluate_multi_hop_route(&route, &flash, &dex, &view, amount, &costs)
+                .expect("exhaustive quote");
+            if plan.net_profit_raw > exhaustive_best_net {
+                exhaustive_best_net = plan.net_profit_raw;
+                exhaustive_best_loan = amount;
+            }
+        }
+
+        assert!(
+            max_first_swap.legs[0].amount_out > sized.plan.legs[0].amount_out,
+            "the largest loan must produce more first-swap output than the cycle-net winner"
+        );
+        assert_eq!(exhaustive_best_loan, 500);
+        assert_eq!(sized.plan.loan_amount, exhaustive_best_loan);
+        assert_eq!(sized.plan.net_profit_raw, exhaustive_best_net);
+        assert_eq!(
+            sized.plan.legs[1].consumed_input,
+            sized.plan.legs[0].amount_out
+        );
+        assert!(sized.plan.net_profit_raw > max_first_swap.net_profit_raw);
+        assert!(sized.evaluated > 64);
+    }
+
+    #[test]
     fn multi_hop_rejects_repeated_pool() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
@@ -3480,7 +3798,6 @@ mod tests {
         pools.insert(pool, (mint_a, mint_b, 10_000, 10_000));
         let dex = GraphMockDex {
             program,
-            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3551,8 +3868,7 @@ mod tests {
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
             execution_price_x64: None,
-            spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             traversed_aux_accounts: Vec::new(),
             required_accounts: Vec::new(),
@@ -3619,21 +3935,5 @@ mod tests {
         assert_eq!(shim.cost_lamports, 50);
         assert_eq!(shim.gross_profit_raw, 49);
         assert_eq!(shim.net_profit_raw, 20);
-    }
-    #[test]
-    fn multi_hop_failure_summary_keeps_first_failure_and_top_reasons() {
-        let first = Some((1_000, "active bin array missing".to_string()));
-        let counts = HashMap::from([
-            ("missing bin array".to_string(), 4usize),
-            ("tick array decode".to_string(), 2usize),
-            ("zero swap output".to_string(), 1usize),
-        ]);
-
-        let summary = summarize_multi_hop_infeasible_failures(first.as_ref(), &counts);
-
-        assert!(summary.contains("first_failure=amount 1000: active bin array missing"));
-        assert!(summary.contains("4x missing bin array"));
-        assert!(summary.contains("2x tick array decode"));
-        assert!(summary.contains("1x zero swap output"));
     }
 }

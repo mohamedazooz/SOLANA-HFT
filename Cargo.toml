@@ -40,6 +40,8 @@ arb-protocol-interface = { path = "crates/arb-protocol-interface" }
 arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
 arb-damm-v2 = { path = "crates/arb-damm-v2" }
 arb-raydium = { path = "crates/arb-raydium" }
+arb-pump = { path = "crates/arb-pump" }
+arb-orca-whirlpool = { path = "crates/arb-orca-whirlpool" }
 arb-kamino-klend = { path = "crates/arb-kamino-klend" }
 klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "c3258aaab68c1820fb0e34cab33d0d5e09ebf118" }
 arb-strategy = { path = "crates/arb-strategy" }

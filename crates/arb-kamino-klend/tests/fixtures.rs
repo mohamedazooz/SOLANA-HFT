@@ -106,7 +106,7 @@ fn build_token_2022_fixture_with_stored_program(
     available: u64,
     stored_token_program: Pubkey,
 ) -> Fixture {
-    let adapter = KaminoKlendAdapter::devnet(0);
+    let adapter = KaminoKlendAdapter::mainnet(0);
     let reserve_key = Pubkey::new_unique();
     let lending_market = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
@@ -186,7 +186,7 @@ fn build_fixture_with_stored_token_program(
     available: u64,
     stored_token_program: Pubkey,
 ) -> Fixture {
-    let adapter = KaminoKlendAdapter::devnet(0);
+    let adapter = KaminoKlendAdapter::mainnet(0);
     let reserve_key = Pubkey::new_unique();
     let lending_market = Pubkey::new_unique();
     let mint = Pubkey::new_unique();
@@ -691,8 +691,9 @@ fn golden_flash_fee_matches_klend_exclusive_path_without_referrer() {
     let cases = [
         (1u64 << 59, 1_000_001u64, 500_001u64),
         ((SF_ONE / 1_000) as u64, 1_000_000, 1_000),
-        // 0.001% = 1e-5. The live reserve fee is rounded to raw units
-        // and still applies the protocol's minimum-one-unit rule.
+        // Fixture rate only: 0.001% = 1e-5 is a market example, not a global
+        // Kamino constant. Live fee is reserve flash_loan_fee_sf, rounded to
+        // raw units, with the protocol minimum-one-unit rule.
         ((SF_ONE / 100_000) as u64, 1_000_000, 10),
         ((SF_ONE / 100_000) as u64, 10_000_000, 100),
         (1, 2, 1),

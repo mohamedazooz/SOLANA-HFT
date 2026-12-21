@@ -28,6 +28,13 @@ crates/arb-meteora-dlmm/tests/fixtures/artifacts/*.so
 # live under docs/knowledge/dysnix/articles/.
 docs/knowledge/dysnix/_sitemap_tmp/
 
+# Local git worktrees, knowledge mirrors and agent scratch state.
+/.worktree-*/
+/main-knowledge/
+/.firecrawl/
+/.mcp.json
+docs/reports/_*.log
+
 # OS and linker junk. Not source.
 .DS_Store
 Thumbs.db

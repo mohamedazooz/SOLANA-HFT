@@ -956,8 +956,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: None,
-                spot_price_x64: None,
-                price_impact_bps: None,
+                price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::X_TO_Y,
                 end_bin: None,
@@ -977,8 +976,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: None,
-                spot_price_x64: None,
-                price_impact_bps: None,
+                price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::Y_TO_X,
                 end_bin: None,
@@ -1089,6 +1087,62 @@ fn websocket_account_updates_are_classified_by_owner_and_layout() {
         ),
         WsAccountUpdateRole::OtherDependency
     );
+}
+
+#[test]
+fn event_priority_quotes_updated_routes_before_stale_dirty_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
+    let mut event_priority_routes = HashSet::from([4usize, 5]);
+    let in_flight = HashSet::new();
+    let mut cursor = 0usize;
+
+    assert_eq!(
+        take_dirty_budget_preferring_events(
+            &mut dirty_routes,
+            &mut event_priority_routes,
+            &in_flight,
+            3,
+            &mut cursor,
+        ),
+        vec![4, 5, 0]
+    );
+    assert_eq!(dirty_routes, BTreeSet::from([1, 2, 3]));
+    assert!(event_priority_routes.is_empty());
+}
+
+#[test]
+fn event_priority_keeps_one_fairness_slot_for_stale_dirty_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..5).collect();
+    let mut event_priority_routes = HashSet::from([3usize, 4]);
+    let in_flight = HashSet::new();
+    let mut cursor = 0usize;
+
+    let batch = take_dirty_budget_preferring_events(
+        &mut dirty_routes,
+        &mut event_priority_routes,
+        &in_flight,
+        2,
+        &mut cursor,
+    );
+    assert_eq!(batch, vec![3, 0]);
+    assert!(dirty_routes.contains(&4));
+    assert!(event_priority_routes.contains(&4));
+}
+
+#[test]
+fn discovery_funnel_counts_near_miss_and_simulation_statuses() {
+    let mut status_counts = std::collections::BTreeMap::new();
+    status_counts.insert(
+        "positive_candidate_below_minimum_net_profit_floor".to_string(),
+        2,
+    );
+    status_counts.insert("positive_candidate_simulation_passed".to_string(), 1);
+    status_counts.insert("no_positive_size_after_modeled_costs".to_string(), 7);
+    let funnel = super::run::discovery_funnel_counts(&status_counts);
+    assert_eq!(funnel["positive_below_minimum_net_profit_floor"], 2);
+    assert_eq!(funnel["positive_simulation_passed"], 1);
+    assert_eq!(funnel["no_positive_size_after_modeled_costs"], 7);
+    assert_eq!(funnel["quote_rejected"], 0);
 }
 
 #[test]
@@ -1236,4 +1290,95 @@ fn multi_hop_token_accounts_reject_mint_missing_from_snapshot() {
     let error = simulation::multi_hop_token_accounts(&payer, &route, &view)
         .expect_err("mint missing from snapshot must fail closed");
     assert!(error.to_string().contains("missing from quote snapshot"));
+}
+
+#[test]
+fn simulation_limits_follow_engine_slippage_unless_scan_override_is_set() {
+    let _guard = EnvRestore::capture(&["MAX_SLIPPAGE_BPS", "SCAN_SIMULATION_SLIPPAGE_BPS"]);
+    std::env::set_var("MAX_SLIPPAGE_BPS", "50");
+    std::env::remove_var("SCAN_SIMULATION_SLIPPAGE_BPS");
+    let loan_mint = Pubkey::new_unique();
+    let limits = simulation_limits(&loan_mint, Some((1, 1))).expect("engine slippage");
+    assert_eq!(limits.max_slippage_bps, 50);
+
+    std::env::set_var("SCAN_SIMULATION_SLIPPAGE_BPS", "15");
+    let overridden = simulation_limits(&loan_mint, Some((1, 1))).expect("scan override");
+    assert_eq!(overridden.max_slippage_bps, 15);
+
+    std::env::set_var("SCAN_SIMULATION_SLIPPAGE_BPS", "10000");
+    let error = simulation_limits(&loan_mint, Some((1, 1))).expect_err("invalid slippage");
+    assert!(error.to_string().contains("SCAN_SIMULATION_SLIPPAGE_BPS"));
+}
+
+#[test]
+fn pool_drift_error_asks_for_a_fresh_snapshot_retry() {
+    let pool = Pubkey::new_unique();
+    let before = SnapshotView::new(
+        ClockContext {
+            slot: Slot(1),
+            epoch: 1,
+            unix_timestamp: 1,
+        },
+        HashMap::from([(
+            pool,
+            AccountSnapshot {
+                pubkey: pool,
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from(vec![1u8, 2, 3]),
+                slot: Slot(1),
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(1),
+            },
+        )]),
+    );
+    let after = SnapshotView::new(
+        ClockContext {
+            slot: Slot(2),
+            epoch: 1,
+            unix_timestamp: 2,
+        },
+        HashMap::from([(
+            pool,
+            AccountSnapshot {
+                pubkey: pool,
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from(vec![9u8, 9, 9]),
+                slot: Slot(2),
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(2),
+            },
+        )]),
+    );
+    let error = ensure_pool_unchanged(&before, &after, &pool).expect_err("drift");
+    assert!(error
+        .to_string()
+        .contains("changed while discovering its quote account set"));
+}
+
+struct EnvRestore {
+    previous: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        Self {
+            previous: keys
+                .iter()
+                .map(|key| (*key, std::env::var(key).ok()))
+                .collect(),
+        }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }

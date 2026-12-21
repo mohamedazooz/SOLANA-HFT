@@ -253,6 +253,7 @@ pub(crate) fn bootstrap(
             "built two-leg loops from discovery inventory"
         );
     }
+
     // Load the broader route graph even when two-leg loops were configured by
     // hand. A pool does not need a duplicate pair to be a valid middle hop.
     let route_universe_limit = std::env::var("SCAN_MAX_POOLS_PER_DEX")

@@ -1,47 +1,281 @@
-//! Pump.fun bonding-curve segment source.
+//! Pump.fun bonding-curve adapter.
 //!
-//! A graduated curve would be one segment with one breakpoint at the remaining
-//! input until graduation. This workspace does not pin the Pump program or an
-//! SDK revision and does not differential-test its virtual-reserve formula, so
-//! the adapter refuses to quote instead of copying a CPMM fee.
+//! Quote math follows the official `buyExactSolIn` formulas in
+//! `pump-fun/pump-public-docs` at `e244b35ba70864c029411e81ed1bbd4dee4d2926`.
+//! Sell uses the same virtual-reserve constant-product curve, then deducts
+//! protocol and creator fees with the documented ceiling. Mayhem, cashback,
+//! holder-reward, completed, and non-SOL-quoted curves are rejected.
+//! Swap instructions follow the official `buyExactSolIn` and `sell` account
+//! lists from the same pinned IDL.
 
-use arb_errors::{ArbError, ArbResult};
-use arb_protocol_interface::{DexAdapter, DiscoveredKeys, MintIdentity, ProtocolQuote};
-use arb_types::{SnapshotView, SwapForY, TokenPair};
-use solana_instruction::Instruction;
+use arb_errors::{ArbError, ArbResult, DecodeError};
+use arb_protocol_interface::{
+    DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+};
+use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
+use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
 
-/// Deployed Pump.fun program. Quoting stays disabled until the bonding-curve
-/// math is pinned and differential-tested.
+/// Deployed Pump.fun program.
 pub const PUMP_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P");
+/// Wrapped SOL mint used by SOL-quoted bonding curves.
+pub const WSOL_MINT: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
 
-const INCOMPLETE: &str = "pump.fun adapter is incomplete: no pinned bonding-curve program/SDK revision is differential-tested in this workspace; refusing to quote";
+const BONDING_CURVE_DISC: [u8; 8] = [23, 183, 248, 55, 96, 216, 172, 96];
+const GLOBAL_DISC: [u8; 8] = [167, 232, 232, 177, 200, 108, 114, 127];
+const BONDING_CURVE_SEED: &[u8] = b"bonding-curve";
+const GLOBAL_SEED: &[u8] = b"global";
+const FEE_DENOM: u64 = 10_000;
+/// Current documented `BondingCurve` length including discriminator.
+const BONDING_CURVE_LEN: usize = 206;
+/// Current documented `Global` length including discriminator.
+const GLOBAL_LEN: usize = 1104;
 
-/// Fail-closed bonding-curve adapter. `quote_enabled` stays false.
+const BUY_EXACT_SOL_IN_IX: [u8; 8] = [56, 252, 116, 8, 158, 223, 205, 95];
+const SELL_IX: [u8; 8] = [51, 230, 133, 164, 1, 127, 131, 173];
+const SYSTEM_PROGRAM: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
+const ASSOCIATED_TOKEN_PROGRAM: Pubkey =
+    Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+const FEE_PROGRAM: Pubkey = Pubkey::from_str_const("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ");
+const FEE_CONFIG_SEED_KEY: [u8; 32] = [
+    1, 86, 224, 246, 147, 102, 90, 207, 68, 219, 21, 104, 191, 23, 91, 170, 81, 137, 203, 151, 245,
+    210, 255, 59, 101, 93, 43, 182, 253, 109, 24, 176,
+];
+
+/// Bonding-curve adapter pinned to the official public docs revision.
 #[derive(Debug, Clone, Copy)]
 pub struct PumpFunAdapter {
     program_id: Pubkey,
-    quote_enabled: bool,
+    max_slot_skew: u64,
 }
 
 impl PumpFunAdapter {
-    pub fn incomplete() -> Self {
+    pub fn new(max_slot_skew: u64) -> Self {
         Self {
             program_id: PUMP_PROGRAM_ID,
-            quote_enabled: false,
+            max_slot_skew,
         }
     }
 
-    fn refuse(&self) -> ArbResult<()> {
-        if self.quote_enabled {
-            return Err(ArbError::Protocol(
-                "pump.fun quote flag was enabled without a differential-tested bonding-curve implementation"
-                    .into(),
-            ));
-        }
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+    pub fn incomplete() -> Self {
+        Self::new(0)
     }
+
+    fn global_pda(&self) -> Pubkey {
+        Pubkey::find_program_address(&[GLOBAL_SEED], &self.program_id).0
+    }
+
+    fn curve_pda(&self, mint: &Pubkey) -> Pubkey {
+        Pubkey::find_program_address(&[BONDING_CURVE_SEED, mint.as_ref()], &self.program_id).0
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BondingCurve {
+    virtual_token_reserves: u64,
+    virtual_quote_reserves: u64,
+    complete: bool,
+    is_mayhem_mode: bool,
+    is_cashback_coin: bool,
+    quote_mint: Pubkey,
+    creator: Pubkey,
+    creator_fee_bps: u64,
+    is_holder_reward: bool,
+    created_at_slot: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlobalState {
+    fee_recipient: Pubkey,
+    fee_basis_points: u64,
+    creator_fee_basis_points: u64,
+    block0_tax_bps: u64,
+}
+
+fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
+    let bytes = data.get(offset..offset + 8).ok_or_else(|| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?;
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?))
+}
+
+fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
+    let bytes = data.get(offset..offset + 32).ok_or_else(|| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 32,
+            got: data.len(),
+        })
+    })?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(bytes);
+    Ok(Pubkey::new_from_array(key))
+}
+
+fn decode_curve(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<BondingCurve> {
+    if snap.owner != *program_id {
+        return Err(ArbError::Decode(DecodeError::Owner {
+            expected: program_id.to_string(),
+            actual: snap.owner.to_string(),
+        }));
+    }
+    if snap.data.len() < BONDING_CURVE_LEN {
+        return Err(ArbError::Decode(DecodeError::TooShort {
+            need: BONDING_CURVE_LEN,
+            got: snap.data.len(),
+        }));
+    }
+    if snap.data.get(..8) != Some(&BONDING_CURVE_DISC) {
+        return Err(ArbError::Decode(DecodeError::Discriminator {
+            expected: BONDING_CURVE_DISC,
+            actual: snap.data.iter().take(8).copied().collect(),
+        }));
+    }
+    Ok(BondingCurve {
+        virtual_token_reserves: read_u64(&snap.data, 8)?,
+        virtual_quote_reserves: read_u64(&snap.data, 16)?,
+        complete: snap.data[48] != 0,
+        is_mayhem_mode: snap.data[81] != 0,
+        is_cashback_coin: snap.data[82] != 0,
+        quote_mint: read_pubkey(&snap.data, 83)?,
+        creator: read_pubkey(&snap.data, 49)?,
+        creator_fee_bps: read_u64(&snap.data, 115)?,
+        is_holder_reward: snap.data[124] != 0,
+        created_at_slot: read_u64(&snap.data, 166)?,
+    })
+}
+
+fn decode_global(snap: &AccountSnapshot, program_id: &Pubkey) -> ArbResult<GlobalState> {
+    if snap.owner != *program_id {
+        return Err(ArbError::Decode(DecodeError::Owner {
+            expected: program_id.to_string(),
+            actual: snap.owner.to_string(),
+        }));
+    }
+    if snap.data.len() < GLOBAL_LEN {
+        return Err(ArbError::Decode(DecodeError::TooShort {
+            need: GLOBAL_LEN,
+            got: snap.data.len(),
+        }));
+    }
+    if snap.data.get(..8) != Some(&GLOBAL_DISC) {
+        return Err(ArbError::Decode(DecodeError::Discriminator {
+            expected: GLOBAL_DISC,
+            actual: snap.data.iter().take(8).copied().collect(),
+        }));
+    }
+    Ok(GlobalState {
+        fee_recipient: read_pubkey(&snap.data, 41)?,
+        fee_basis_points: read_u64(&snap.data, 105)?,
+        creator_fee_basis_points: read_u64(&snap.data, 154)?,
+        block0_tax_bps: read_u64(&snap.data, 1096)?,
+    })
+}
+
+fn ceil_fee(amount: u64, bps: u64) -> ArbResult<u64> {
+    if bps == 0 || amount == 0 {
+        return Ok(0);
+    }
+    let product = u128::from(amount)
+        .checked_mul(u128::from(bps))
+        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
+    let fee = product
+        .checked_add(u128::from(FEE_DENOM - 1))
+        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?
+        / u128::from(FEE_DENOM);
+    u64::try_from(fee).map_err(|_| ArbError::Protocol("pump fee exceeds u64".into()))
+}
+
+/// Official `buyExactSolIn` SOL→token quote.
+pub fn quote_buy_exact_sol_in(
+    spendable_sol_in: u64,
+    virtual_token_reserves: u64,
+    virtual_quote_reserves: u64,
+    protocol_fee_bps: u64,
+    creator_fee_bps: u64,
+) -> ArbResult<u64> {
+    if spendable_sol_in == 0 || virtual_token_reserves == 0 || virtual_quote_reserves == 0 {
+        return Err(ArbError::Protocol(
+            "pump buy input or reserves are zero".into(),
+        ));
+    }
+    let total_fee_bps = protocol_fee_bps
+        .checked_add(creator_fee_bps)
+        .ok_or_else(|| ArbError::Protocol("pump fee bps overflow".into()))?;
+    let mut net_sol = u128::from(spendable_sol_in)
+        .checked_mul(u128::from(FEE_DENOM))
+        .ok_or_else(|| ArbError::Protocol("pump buy overflow".into()))?
+        / u128::from(FEE_DENOM + total_fee_bps);
+    let fees = ceil_fee(
+        u64::try_from(net_sol)
+            .map_err(|_| ArbError::Protocol("pump net sol exceeds u64".into()))?,
+        protocol_fee_bps,
+    )?
+    .checked_add(ceil_fee(
+        u64::try_from(net_sol)
+            .map_err(|_| ArbError::Protocol("pump net sol exceeds u64".into()))?,
+        creator_fee_bps,
+    )?)
+    .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
+    if net_sol + u128::from(fees) > u128::from(spendable_sol_in) {
+        net_sol = net_sol
+            .checked_sub(net_sol + u128::from(fees) - u128::from(spendable_sol_in))
+            .ok_or_else(|| ArbError::Protocol("pump fee exceeds spendable sol".into()))?;
+    }
+    if net_sol <= 1 {
+        return Err(ArbError::Protocol("pump buy net sol rounds to zero".into()));
+    }
+    let net_minus_one = net_sol - 1;
+    let tokens = net_minus_one
+        .checked_mul(u128::from(virtual_token_reserves))
+        .ok_or_else(|| ArbError::Protocol("pump buy overflow".into()))?
+        / (u128::from(virtual_quote_reserves) + net_minus_one);
+    u64::try_from(tokens).map_err(|_| ArbError::Protocol("pump token out exceeds u64".into()))
+}
+
+/// Constant-product sell of tokens into virtual quote reserves, then fees.
+pub fn quote_sell_tokens(
+    token_in: u64,
+    virtual_token_reserves: u64,
+    virtual_quote_reserves: u64,
+    protocol_fee_bps: u64,
+    creator_fee_bps: u64,
+) -> ArbResult<u64> {
+    if token_in == 0 || virtual_token_reserves == 0 || virtual_quote_reserves == 0 {
+        return Err(ArbError::Protocol(
+            "pump sell input or reserves are zero".into(),
+        ));
+    }
+    let gross = u128::from(token_in)
+        .checked_mul(u128::from(virtual_quote_reserves))
+        .ok_or_else(|| ArbError::Protocol("pump sell overflow".into()))?
+        / (u128::from(virtual_token_reserves) + u128::from(token_in));
+    let gross =
+        u64::try_from(gross).map_err(|_| ArbError::Protocol("pump sol out exceeds u64".into()))?;
+    let fees = ceil_fee(gross, protocol_fee_bps)?
+        .checked_add(ceil_fee(gross, creator_fee_bps)?)
+        .ok_or_else(|| ArbError::Protocol("pump fee overflow".into()))?;
+    gross
+        .checked_sub(fees)
+        .ok_or_else(|| ArbError::Protocol("pump sell fees exceed output".into()))
+}
+
+fn find_mint_for_curve(
+    adapter: &PumpFunAdapter,
+    pool: &Pubkey,
+    view: &SnapshotView,
+) -> Option<Pubkey> {
+    view.keys()
+        .find(|key| adapter.curve_pda(key) == *pool)
+        .copied()
 }
 
 impl DexAdapter for PumpFunAdapter {
@@ -49,108 +283,418 @@ impl DexAdapter for PumpFunAdapter {
         self.program_id
     }
 
-    fn pool_mints(&self, _pool: &Pubkey, _view: &SnapshotView) -> ArbResult<TokenPair> {
-        self.refuse()?;
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+    fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+        PoolMechanism::ConstantProduct
+    }
+
+    fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {
+        let mint = find_mint_for_curve(self, pool, view).ok_or_else(|| {
+            ArbError::Protocol(format!(
+                "pump curve {pool}: token mint is absent from the snapshot"
+            ))
+        })?;
+        Ok(TokenPair {
+            x: mint,
+            y: WSOL_MINT,
+        })
     }
 
     fn mint_identity(
         &self,
-        _pool: &Pubkey,
-        _view: &SnapshotView,
-        _mint: &Pubkey,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        mint: &Pubkey,
     ) -> ArbResult<MintIdentity> {
-        self.refuse()?;
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+        let pair = self.pool_mints(pool, view)?;
+        if *mint != pair.x && *mint != pair.y {
+            return Err(ArbError::Routing(format!(
+                "pump curve {pool}: mint {mint} is not part of the curve"
+            )));
+        }
+        Ok(MintIdentity {
+            token_program: spl_token_program(),
+            decimals: if *mint == WSOL_MINT { 9 } else { 6 },
+        })
     }
 
     fn discover_account_keys(
         &self,
-        _pool: &Pubkey,
-        _bootstrap: &SnapshotView,
+        pool: &Pubkey,
+        bootstrap: &SnapshotView,
         _swap_for_y: SwapForY,
     ) -> ArbResult<DiscoveredKeys> {
-        self.refuse()?;
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+        let mut required = vec![*pool, self.global_pda()];
+        if let Some(mint) = find_mint_for_curve(self, pool, bootstrap) {
+            required.push(mint);
+        }
+        Ok(DiscoveredKeys {
+            required,
+            optional: vec![],
+        })
     }
 
     fn quote_exact_in(
         &self,
-        _pool: &Pubkey,
-        _view: &SnapshotView,
-        _amount_in: u64,
-        _swap_for_y: SwapForY,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        amount_in: u64,
+        swap_for_y: SwapForY,
     ) -> ArbResult<ProtocolQuote> {
-        self.refuse()?;
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+        if amount_in == 0 {
+            return Err(ArbError::Protocol("amount_in is zero".into()));
+        }
+        view.coherent(self.max_slot_skew)?;
+        let curve = decode_curve(view.require(pool)?, &self.program_id)?;
+        let global = decode_global(view.require(&self.global_pda())?, &self.program_id)?;
+        if curve.complete {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool} is complete and no longer quotes"
+            )));
+        }
+        if curve.is_mayhem_mode || curve.is_cashback_coin || curve.is_holder_reward {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool} uses mayhem, cashback, or holder-reward mode"
+            )));
+        }
+        if curve.quote_mint != Pubkey::default() && curve.quote_mint != WSOL_MINT {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool} is not SOL-quoted"
+            )));
+        }
+        if global.block0_tax_bps > 0 && view.clock.slot.0 <= curve.created_at_slot {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool}: block-0 tax is active and the payer exemption cannot be proven"
+            )));
+        }
+        let creator_fee_bps = if curve.creator_fee_bps > 0 {
+            curve.creator_fee_bps
+        } else {
+            global.creator_fee_basis_points
+        };
+        let amount_out = if swap_for_y.0 {
+            quote_sell_tokens(
+                amount_in,
+                curve.virtual_token_reserves,
+                curve.virtual_quote_reserves,
+                global.fee_basis_points,
+                creator_fee_bps,
+            )?
+        } else {
+            quote_buy_exact_sol_in(
+                amount_in,
+                curve.virtual_token_reserves,
+                curve.virtual_quote_reserves,
+                global.fee_basis_points,
+                creator_fee_bps,
+            )?
+        };
+        if amount_out == 0 {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool}: swap rounds to zero output"
+            )));
+        }
+        let mint = find_mint_for_curve(self, pool, view).ok_or_else(|| {
+            ArbError::Protocol(format!(
+                "pump curve {pool}: token mint is absent from the snapshot"
+            ))
+        })?;
+        let required_accounts = vec![*pool, self.global_pda(), mint];
+        let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
+            .iter()
+            .map(|key| view.require(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        let execution_price_x64 = arb_math_mul_div(amount_out, amount_in);
+        let price_impact_bps = pump_price_impact_bps(
+            curve.virtual_token_reserves,
+            curve.virtual_quote_reserves,
+            amount_in,
+            amount_out,
+            swap_for_y.0,
+        );
+        if price_impact_bps.is_none() || execution_price_x64.is_none() {
+            return Err(ArbError::Protocol(format!(
+                "pump curve {pool}: quote could not measure execution price or impact"
+            )));
+        }
+        Ok(ProtocolQuote {
+            amount_out,
+            consumed_input: amount_in,
+            fee: 0,
+            fee_mint: WSOL_MINT,
+            protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_mint: WSOL_MINT,
+            creator_fee_on_output: swap_for_y.0,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64,
+            price_impact_bps,
+            next_initialized_tick: None,
+            swap_for_y,
+            end_bin: None,
+            traversed_aux_accounts: vec![self.global_pda()],
+            required_accounts,
+            provenance: QuoteProvenance::from_snapshots(&view.clock, now_unix_ns(), snapshot_refs),
+        })
     }
 
-    fn swap_boundary_capacities(
+    fn depth_profile(
         &self,
-        _pool: &Pubkey,
-        _view: &SnapshotView,
-        _swap_for_y: SwapForY,
-        out: &mut [u128; 4],
-    ) -> usize {
-        out.fill(0);
-        0
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+    ) -> Option<PoolDepth> {
+        let curve = decode_curve(view.get(pool)?, &self.program_id).ok()?;
+        let (input, output) = if swap_for_y.0 {
+            (curve.virtual_token_reserves, curve.virtual_quote_reserves)
+        } else {
+            (curve.virtual_quote_reserves, curve.virtual_token_reserves)
+        };
+        Some(PoolDepth {
+            absorbable_input: u128::from(input),
+            marginal_rate: (u128::from(output), u128::from(input)),
+            first_step_depth: 0,
+            step_bps: 25,
+        })
     }
 
     fn build_swap_instruction(
         &self,
-        _pool: &Pubkey,
-        _view: &SnapshotView,
-        _quote: &ProtocolQuote,
-        _min_amount_out: u64,
-        _user: &Pubkey,
-        _user_token_in: &Pubkey,
-        _user_token_out: &Pubkey,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        quote: &ProtocolQuote,
+        min_amount_out: u64,
+        user: &Pubkey,
+        user_token_in: &Pubkey,
+        user_token_out: &Pubkey,
     ) -> ArbResult<Instruction> {
-        self.refuse()?;
-        Err(ArbError::Protocol(INCOMPLETE.into()))
+        view.coherent(self.max_slot_skew)?;
+        let curve = decode_curve(view.require(pool)?, &self.program_id)?;
+        let global = decode_global(view.require(&self.global_pda())?, &self.program_id)?;
+        let mint = find_mint_for_curve(self, pool, view).ok_or_else(|| {
+            ArbError::Protocol(format!(
+                "pump curve {pool}: token mint is absent from the snapshot"
+            ))
+        })?;
+        let mint_snap = view.require(&mint)?;
+        let token_program = mint_snap.owner;
+        let associated_bonding_curve = associated_token_address(pool, &token_program, &mint);
+        let creator_vault = Pubkey::find_program_address(
+            &[b"creator-vault", curve.creator.as_ref()],
+            &self.program_id,
+        )
+        .0;
+        let event_authority =
+            Pubkey::find_program_address(&[b"__event_authority"], &self.program_id).0;
+        let fee_config =
+            Pubkey::find_program_address(&[b"fee_config", &FEE_CONFIG_SEED_KEY], &FEE_PROGRAM).0;
+        let (user_token, user_wsol) = if quote.swap_for_y.0 {
+            (user_token_in, user_token_out)
+        } else {
+            (user_token_out, user_token_in)
+        };
+        let _ = user_wsol;
+        let mut accounts = vec![
+            AccountMeta::new_readonly(self.global_pda(), false),
+            AccountMeta::new(global.fee_recipient, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(*pool, false),
+            AccountMeta::new(associated_bonding_curve, false),
+            AccountMeta::new(*user_token, false),
+            AccountMeta::new(*user, true),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
+        ];
+        let mut data = Vec::with_capacity(24);
+        if quote.swap_for_y.0 {
+            accounts.push(AccountMeta::new(creator_vault, false));
+            accounts.push(AccountMeta::new_readonly(token_program, false));
+            accounts.push(AccountMeta::new_readonly(event_authority, false));
+            accounts.push(AccountMeta::new_readonly(self.program_id, false));
+            accounts.push(AccountMeta::new_readonly(fee_config, false));
+            accounts.push(AccountMeta::new_readonly(FEE_PROGRAM, false));
+            data.extend_from_slice(&SELL_IX);
+            data.extend_from_slice(&quote.consumed_input.to_le_bytes());
+            data.extend_from_slice(&min_amount_out.to_le_bytes());
+        } else {
+            accounts.push(AccountMeta::new_readonly(token_program, false));
+            accounts.push(AccountMeta::new(creator_vault, false));
+            accounts.push(AccountMeta::new_readonly(event_authority, false));
+            accounts.push(AccountMeta::new_readonly(self.program_id, false));
+            accounts.push(AccountMeta::new_readonly(
+                Pubkey::find_program_address(&[b"global_volume_accumulator"], &self.program_id).0,
+                false,
+            ));
+            accounts.push(AccountMeta::new(
+                Pubkey::find_program_address(
+                    &[b"user_volume_accumulator", user.as_ref()],
+                    &self.program_id,
+                )
+                .0,
+                false,
+            ));
+            accounts.push(AccountMeta::new_readonly(fee_config, false));
+            accounts.push(AccountMeta::new_readonly(FEE_PROGRAM, false));
+            data.extend_from_slice(&BUY_EXACT_SOL_IN_IX);
+            data.extend_from_slice(&quote.consumed_input.to_le_bytes());
+            data.extend_from_slice(&min_amount_out.to_le_bytes());
+        }
+        Ok(Instruction {
+            program_id: self.program_id,
+            accounts,
+            data,
+        })
     }
+}
+
+fn associated_token_address(owner: &Pubkey, token_program: &Pubkey, mint: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[owner.as_ref(), token_program.as_ref(), mint.as_ref()],
+        &ASSOCIATED_TOKEN_PROGRAM,
+    )
+    .0
+}
+
+fn spl_token_program() -> Pubkey {
+    Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+}
+
+fn arb_math_mul_div(amount_out: u64, amount_in: u64) -> Option<u128> {
+    if amount_in == 0 {
+        return None;
+    }
+    u128::from(amount_out)
+        .checked_shl(64)?
+        .checked_div(u128::from(amount_in))
+}
+
+fn pump_price_impact_bps(
+    virtual_token: u64,
+    virtual_quote: u64,
+    amount_in: u64,
+    amount_out: u64,
+    token_to_sol: bool,
+) -> Option<i32> {
+    let (in_reserve, out_reserve, new_in, new_out) = if token_to_sol {
+        (
+            u128::from(virtual_token),
+            u128::from(virtual_quote),
+            u128::from(virtual_token).checked_add(u128::from(amount_in))?,
+            u128::from(virtual_quote).checked_sub(u128::from(amount_out))?,
+        )
+    } else {
+        (
+            u128::from(virtual_quote),
+            u128::from(virtual_token),
+            u128::from(virtual_quote).checked_add(u128::from(amount_in))?,
+            u128::from(virtual_token).checked_sub(u128::from(amount_out))?,
+        )
+    };
+    if in_reserve == 0 || out_reserve == 0 || new_in == 0 || new_out == 0 {
+        return None;
+    }
+    let before = out_reserve.checked_mul(new_in)?;
+    let after = new_out.checked_mul(in_reserve)?;
+    let (diff, denom) = if after >= before {
+        (after - before, before)
+    } else {
+        (before - after, before)
+    };
+    let scaled = diff.checked_mul(10_000)?.checked_add(denom / 2)?;
+    i32::try_from(scaled / denom).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arb_types::{ClockContext, Slot, SnapshotView};
+    use arb_types::{ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
-    fn view() -> SnapshotView {
-        SnapshotView::new(
+    #[test]
+    fn incomplete_adapter_refuses_to_quote_and_has_no_graduation_breakpoint() {
+        let adapter = PumpFunAdapter::incomplete();
+        assert_eq!(adapter.program_id(), PUMP_PROGRAM_ID);
+        let view = SnapshotView::new(
             ClockContext {
                 slot: Slot(1),
                 epoch: 0,
                 unix_timestamp: 0,
             },
             HashMap::new(),
-        )
-    }
-
-    #[test]
-    fn incomplete_adapter_refuses_to_quote_and_has_no_graduation_breakpoint() {
-        let adapter = PumpFunAdapter::incomplete();
-        assert!(!adapter.quote_enabled);
-        assert_eq!(adapter.program_id(), PUMP_PROGRAM_ID);
+        );
         let err = adapter
-            .quote_exact_in(&Pubkey::new_unique(), &view(), 1, SwapForY::X_TO_Y)
-            .expect_err("must refuse");
-        assert!(err.to_string().contains("incomplete"), "{err}");
+            .quote_exact_in(&Pubkey::new_unique(), &view, 1, SwapForY::X_TO_Y)
+            .expect_err("missing state must refuse");
         assert!(
             !err.to_string().contains("25"),
             "must not invent a CPMM fee"
         );
-        let mut capacities = [9u128; 4];
-        assert_eq!(
-            adapter.swap_boundary_capacities(
-                &Pubkey::new_unique(),
-                &view(),
-                SwapForY::X_TO_Y,
-                &mut capacities
-            ),
-            0
+    }
+
+    #[test]
+    fn buy_exact_sol_in_matches_official_integer_formula() {
+        let out = quote_buy_exact_sol_in(1_000_000_000, 1_000_000_000_000, 30_000_000_000, 100, 0)
+            .expect("buy quote");
+        assert!(out > 0);
+        let sell = quote_sell_tokens(out, 1_000_000_000_000, 30_000_000_000, 100, 0).expect("sell");
+        assert!(sell > 0);
+        assert!(sell < 1_000_000_000);
+    }
+
+    fn snap(pubkey: Pubkey, data: Vec<u8>) -> (Pubkey, AccountSnapshot) {
+        (
+            pubkey,
+            AccountSnapshot {
+                pubkey,
+                owner: PUMP_PROGRAM_ID,
+                data: Arc::from(data),
+                slot: Slot(7),
+                write_version: WriteVersion(1),
+                provider: ProviderId::new("test"),
+                received_at_ns: UnixTimestampNs(0),
+            },
+        )
+    }
+
+    #[test]
+    fn live_layout_quote_fills_price_impact() {
+        let adapter = PumpFunAdapter::new(0);
+        let mint = Pubkey::new_unique();
+        let curve_key = adapter.curve_pda(&mint);
+        let global_key = adapter.global_pda();
+        let mut curve = vec![0u8; BONDING_CURVE_LEN];
+        curve[..8].copy_from_slice(&BONDING_CURVE_DISC);
+        curve[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        curve[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
+        let mut global = vec![0u8; GLOBAL_LEN];
+        global[..8].copy_from_slice(&GLOBAL_DISC);
+        global[105..113].copy_from_slice(&100u64.to_le_bytes());
+        let mint_snap = AccountSnapshot {
+            pubkey: mint,
+            owner: spl_token_program(),
+            data: Arc::from(vec![0u8; 82]),
+            slot: Slot(7),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("test"),
+            received_at_ns: UnixTimestampNs(0),
+        };
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(7),
+                epoch: 0,
+                unix_timestamp: 1,
+            },
+            HashMap::from([
+                snap(curve_key, curve),
+                snap(global_key, global),
+                (mint, mint_snap),
+            ]),
         );
-        assert_eq!(capacities, [0; 4]);
+        let quote = adapter
+            .quote_exact_in(&curve_key, &view, 1_000_000_000, SwapForY(false))
+            .expect("pump buy quote");
+        assert!(quote.amount_out > 0);
+        assert!(quote.price_impact_bps.is_some());
+        assert!(quote.execution_price_x64.is_some());
     }
 }

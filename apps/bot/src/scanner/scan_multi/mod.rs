@@ -9,9 +9,11 @@ use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_orca_whirlpool::OrcaWhirlpoolAdapter;
 use arb_protocol_interface::{
     DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
 };
+use arb_pump::PumpFunAdapter;
 use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
@@ -270,11 +272,11 @@ use discovery::take_dirty_budget;
 use discovery::{
     discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
     route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget_excluding,
-    validate_cached_devnet_inventory,
+    take_dirty_budget_preferring_events, validate_cached_devnet_inventory,
 };
 use env::{
-    env_urls, env_urls_or_default, execution_quote_depth, latency_percentile_us, load_dotenv,
-    websocket_to_http,
+    configured_clmm_tick_arrays, env_urls, env_urls_or_default, execution_quote_depth,
+    latency_percentile_us, load_dotenv, websocket_to_http,
 };
 use evaluation::{evaluate_candidate, log_route_event};
 use kamino::{
@@ -284,6 +286,7 @@ use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{
     associated_token_address, ensure_multi_hop_simulation_prerequisites,
     ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
+    simulation_limits,
 };
 use smoke::run_devnet_smoke;
 use snapshot::{

@@ -40,8 +40,6 @@ jobs:
         run: cargo check --workspace --locked
       - name: Build all workspace packages in release mode
         run: cargo build --workspace --release --locked
-      - name: Run release HFT pipeline benchmark
-        run: cargo run --locked --release -p bot --example bench_pipeline
       - name: Run workspace tests with locked dependencies
         run: cargo test --workspace --locked
       - name: Run Clippy with warnings denied

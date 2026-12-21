@@ -240,71 +240,6 @@ pub fn select_route_starts(
     selected
 }
 
-/// Canonical cluster tag stored with every generated inventory snapshot.
-pub fn cluster_label(cluster: Cluster) -> &'static str {
-    match cluster {
-        Cluster::MainnetBeta => "mainnet-beta",
-        Cluster::Devnet => "devnet",
-        Cluster::Testnet => "testnet",
-        Cluster::Localnet => "localnet",
-    }
-}
-
-/// Reject inventory snapshots generated for a different Solana cluster.
-/// Untagged legacy files are rejected because their addresses do not prove network identity.
-pub fn validate_inventory_cluster_json(raw: &str, expected: Cluster) -> ArbResult<()> {
-    let root: Value = serde_json::from_str(raw).map_err(|err| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: String::from("inventory is not JSON: ") + &err.to_string(),
-        })
-    })?;
-    let expected_label = cluster_label(expected);
-    let actual_label = root["coverage"]["cluster"].as_str().ok_or_else(|| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: String::from("inventory has no coverage.cluster tag; regenerate it from verified on-chain accounts"),
-        })
-    })?;
-    if actual_label != expected_label {
-        return Err(ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: [
-                "inventory cluster mismatch: configured ",
-                expected_label,
-                ", file declares ",
-                actual_label,
-                "; refusing cross-cluster pool and reserve addresses",
-            ]
-            .concat(),
-        }));
-    }
-    Ok(())
-}
-
-pub fn validate_inventory_cluster_file(path: &str, expected: Cluster) -> ArbResult<()> {
-    let raw = fs::read_to_string(path).map_err(|err| {
-        ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: String::from("failed to read inventory: ") + &err.to_string(),
-        })
-    })?;
-    validate_inventory_cluster_json(&raw, expected)
-}
-
-fn validate_cluster_label(cluster: &str) -> ArbResult<&'static str> {
-    match cluster {
-        "mainnet-beta" => Ok("mainnet-beta"),
-        "devnet" => Ok("devnet"),
-        "testnet" => Ok("testnet"),
-        "localnet" => Ok("localnet"),
-        _ => Err(ArbError::Config(ConfigError::InvalidValue {
-            field: "SOLANA_CLUSTER",
-            reason: String::from("unsupported cluster label: ") + cluster,
-        })),
-    }
-}
-
 pub fn loops_from_inventory_file(path: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
     let raw = fs::read_to_string(path).map_err(|err| {
         ArbError::Config(ConfigError::InvalidValue {
@@ -405,6 +340,73 @@ pub fn parse_inventory(raw: &str) -> ArbResult<(Vec<InventoryPool>, Vec<Inventor
     Ok((pools, reserves))
 }
 
+/// Canonical cluster tag stored with every generated inventory snapshot.
+pub fn cluster_label(cluster: Cluster) -> &'static str {
+    match cluster {
+        Cluster::MainnetBeta => "mainnet-beta",
+        Cluster::Devnet => "devnet",
+        Cluster::Testnet => "testnet",
+        Cluster::Localnet => "localnet",
+    }
+}
+
+/// Reject inventory snapshots generated for a different Solana cluster.
+/// Untagged legacy files are rejected because their addresses do not prove network identity.
+pub fn validate_inventory_cluster_json(raw: &str, expected: Cluster) -> ArbResult<()> {
+    let root: Value = serde_json::from_str(raw).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("inventory is not JSON: ") + &err.to_string(),
+        })
+    })?;
+    let expected_label = cluster_label(expected);
+    let actual_label = root["coverage"]["cluster"].as_str().ok_or_else(|| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from(
+                "inventory has no coverage.cluster tag; regenerate it from verified on-chain accounts",
+            ),
+        })
+    })?;
+    if actual_label != expected_label {
+        return Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: [
+                "inventory cluster mismatch: configured ",
+                expected_label,
+                ", file declares ",
+                actual_label,
+                "; refusing cross-cluster pool and reserve addresses",
+            ]
+            .concat(),
+        }));
+    }
+    Ok(())
+}
+
+pub fn validate_inventory_cluster_file(path: &str, expected: Cluster) -> ArbResult<()> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        ArbError::Config(ConfigError::InvalidValue {
+            field: "DISCOVERY_INVENTORY_FILE",
+            reason: String::from("failed to read inventory: ") + &err.to_string(),
+        })
+    })?;
+    validate_inventory_cluster_json(&raw, expected)
+}
+
+fn validate_cluster_label(cluster: &str) -> ArbResult<&'static str> {
+    match cluster {
+        "mainnet-beta" => Ok("mainnet-beta"),
+        "devnet" => Ok("devnet"),
+        "testnet" => Ok("testnet"),
+        "localnet" => Ok("localnet"),
+        _ => Err(ArbError::Config(ConfigError::InvalidValue {
+            field: "SOLANA_CLUSTER",
+            reason: String::from("unsupported cluster label: ") + cluster,
+        })),
+    }
+}
+
 /// Persist an inventory discovered from live on-chain program accounts.
 /// The schema is shared with the bot bootstrap parser; no venue API/mainnet
 /// inventory fallback is involved.
@@ -503,7 +505,9 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
     if cluster != Cluster::MainnetBeta {
         return Err(ArbError::Config(ConfigError::InvalidValue {
             field: "DISCOVERY_INVENTORY_FILE",
-            reason: String::from("automatic venue-API inventory fetch is supported only on mainnet-beta; Devnet requires a complete inventory exported from verified on-chain program-account discovery"),
+            reason: String::from(
+                "automatic venue-API inventory fetch is supported only on mainnet-beta; Devnet requires a complete inventory exported from verified on-chain program-account discovery",
+            ),
         }));
     }
     let pages = clamp_pages(max_pages);
@@ -671,6 +675,8 @@ fn classify_dex(row: &Value) -> Option<String> {
         || hint == "DAMM-V2"
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
+        || hint == "Pump"
+        || hint == "Orca-Whirlpool"
     {
         return Some(hint.to_string());
     }
@@ -1392,5 +1398,40 @@ mod tests {
         assert!(starts.iter().any(|reserve| reserve.key == wsol_a));
         assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
         assert!(!starts.iter().any(|reserve| reserve.mint == outside));
+    }
+
+    #[test]
+    fn inventory_cluster_validation_accepts_matching_onchain_snapshot() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "devnet"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_ok());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_mainnet_snapshot_on_devnet() {
+        let raw = json!({
+            "coverage": {"complete": true, "cluster": "mainnet-beta"},
+            "pools": [],
+            "reserves": []
+        })
+        .to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn inventory_cluster_validation_rejects_untagged_legacy_snapshot() {
+        let raw = json!({"pools": [], "reserves": []}).to_string();
+        assert!(validate_inventory_cluster_json(&raw, Cluster::MainnetBeta).is_err());
+        assert!(validate_inventory_cluster_json(&raw, Cluster::Devnet).is_err());
+    }
+
+    #[test]
+    fn automatic_inventory_api_fetch_fails_closed_off_mainnet() {
+        let error = fetch_and_write("unused-inventory.json", 0, Cluster::Devnet);
+        assert!(error.is_err());
     }
 }

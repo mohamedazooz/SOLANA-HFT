@@ -3,14 +3,12 @@
 **التاريخ:** 2026-12-16
 **النطاق:** فحص شامل لأركان `main-knowledge/` الأربعة (`Solana-DeFi-Knowledge/`, `knowledge/raydium/`, `knowledge/jito/`, `Anza-Docs/`) ومقارنتها بالكود الحالي دون تعديل الشيفرة البرمجية.
 
-> **Historical snapshot — not a current HEAD checklist.** This report records findings against the code state inspected on 2026-12-16. PR #111 subsequently changed protocol adapters, transaction sealing, submission transport, scanner hydration, and Jito execution wiring. Revalidate each item against the current branch before treating it as open; resolved items must not be reintroduced as current defects.
-
 ---
 
 ## 1. الخلاصة التنفيذية والأولويات
 
 - **لا توجد فجوات P0 (حرجة) في صيغ التسعير الأساسية**: كل مسارات التسعير الحالية في Raydium CPMM/CLMM وMeteora DLMM/DAMM v2 وKamino KLend واستراتيجية التوجيه تعتمد على حسابات أعداد صحيحة محكومة (`checked` / `u128` / `U256`) دون `f32`/`f64` في قرارات التنفيذ.
-- **فجوات P1 (مهمة — صحة وأمان التنفيذ)**: ملاحظات تاريخية حول Token-2022 TLV/extensions، وقيود `seal_message_v1`، و`jitodontfront`، وحدود معدل طلبات Jito. ملاحظة `sendTransaction`/70-30 الواردة في نسخة سابقة صُححت أدناه: مسار RPC العادي ليس Jito Block Engine.
+- **فجوات P1 (مهمة — صحة وأمان التنفيذ)**: `6` فجوات في Token-2022 TLV/extensions، وتطبيق قيود `seal_message_v1`، و`jitodontfront`، و`sendTransaction` fallback/70-30 split، وحدود معدل طلبات Jito.
 - **فرص P2 (تحسين أداء وتطابق أدق)**: `11` نقطة تشمل إزالة تخصيصات متكررة في `require_discriminator` و`analytical.rs` و`flash_loan_terms`، وتخزين متغيرات البيئة وPDAs، وتحسينات حزم Jito و`RpcBlockhashSource`.
 
 ---
@@ -68,7 +66,7 @@
 | إرسال الحزم والترميز (`base64`، حد 5 معاملات، DBI) | `low-latency-transaction-send.md:188-235`, `bam/bundles.md:16-67` | `crates/arb-executor/src/lib.rs:206-252, 294-338` | مطبق (P2: `dispatch_bundle` لا يمرر `x-jito-auth` الاختياري إلى Block Engine) |
 | الإكرامية داخل نفس المعاملة ومنع ALT والحد الأدنى 1,000 | `:205, 614-625, 760-766` | `crates/arb-tx/src/lib.rs:955-1000`, `engine.rs:581-585, 613, 1414` | مطبق (P2: لا يوجد تحقق رصيد صريح بعد المبادلة لحماية uncled blocks) |
 | `jitodontfront` | حساب read-only ببادئة `jitodontfront` وأول معاملة بالحزمة (`:553-603`) | `engine.rs:148, 636, 1436` -> `arb-tx/src/lib.rs:932-940, 1104-1112` | **فجوة P1**: يُضاف إلى `swap_b.accounts` دون التحقق من سلامة `remaining_accounts` لكل DEX أو التحقق من بادئة `jitodontfront` |
-| تحجيم الإكرامية ورسوم الأولوية | `sendBundle`: الإكرامية فقط؛ Jito `sendTransaction`: 70/30 و`bundleOnly=true` | عند تفعيل `config.jito.bundle_enabled` يمرر `Executor` المعاملة إلى `BundleDispatcher`؛ أما `apps/bot/src/transports.rs` فيرسل عبر RPC العادي فقط عند تعطيل مسار الحزم | **تصحيح للتدقيق السابق:** غياب 70/30 و`bundleOnly=true` في `KeypairSubmitter` ليس عيبًا بحد ذاته؛ هذا ليس طلب Jito Block Engine. يجب إبقاء مسار RPC المباشر منفصلًا عن Jito Bundle. **P2:** مصدر tip-floor يستخدم REST؛ تقييم `tip_stream` يبقى تحسينًا مستقلًا |
+| تحجيم الإكرامية ورسوم الأولوية | `sendBundle`: الإكرامية فقط؛ `sendTransaction`: 70/30 و`bundleOnly=true` (`:629-680`) | `engine.rs:527-538` يسقف أولوية الحزمة عند `1_000`؛ `tip_floor.rs` يستعلم `tip_floor` (p50) | **فجوة P1**: مسار `sendTransaction` في `apps/bot/src/transports.rs:272-297` بلا تقسيم 70/30 وبلا `bundleOnly=true` / `x-bundle-id`. **P2**: `JitoTipFloorSource` يثبت p50 عبر REST فقط دون `tip_stream` WS |
 | استعلام حالة الحزم وحدود المعدل (1 req/s، حد 5 معرفات) | `:287, 409, 692-704` | `rpc.rs:333-381` + `pending.rs:549-590` يجمعان حتى 5 معرفات | **فجوة P1**: `bundle_status` في `rpc.rs:293-330` يرسل طلبين لكل معرف مفرد، و`query_bundle_statuses` (`arb-executor/src/lib.rs:393-406`) لا يقسم على 5، ولا يوجد محدد معدل مشترك `1 req/s` مع `sendBundle` |
 
 ---

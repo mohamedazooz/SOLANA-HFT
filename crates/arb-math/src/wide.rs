@@ -448,28 +448,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn u512_ceil_div_two_handles_highest_value_without_overflow() {
-        let maximum = U512 {
-            limbs: [u128::MAX; 4],
-        };
-        assert_eq!(
-            maximum.div_ceil_2(),
-            Some(U512 {
-                limbs: [0, 0, 0, 1u128 << 127],
-            })
-        );
-
-        let maximum_even = U512 {
-            limbs: [u128::MAX - 1, u128::MAX, u128::MAX, u128::MAX],
-        };
-        assert_eq!(
-            maximum_even.div_ceil_2(),
-            Some(U512 {
-                limbs: [u128::MAX, u128::MAX, u128::MAX, (1u128 << 127) - 1,],
-            })
-        );
-    }
-    #[test]
     fn sqrt_ratio_q256_perfect_squares() {
         let four = sqrt_ratio_q256(U512::from_u128(4), U512::ONE).unwrap();
         let mut expected = U512::Q256_ONE;

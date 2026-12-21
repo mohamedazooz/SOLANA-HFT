@@ -143,7 +143,7 @@ struct Fixture {
 
 fn build_fixture() -> Fixture {
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
-    let flash = KaminoKlendAdapter::devnet(0);
+    let flash = KaminoKlendAdapter::mainnet(0);
 
     let loan_mint = Pubkey::new_unique();
     let mid_mint = Pubkey::new_unique();
@@ -790,7 +790,7 @@ fn build_three_hop_fixture() -> ThreeHopFixture {
     use arb_types::SwapForY;
 
     let dex = MeteoraDlmmAdapter::mainnet(0).expect("adapter");
-    let flash = KaminoKlendAdapter::devnet(0);
+    let flash = KaminoKlendAdapter::mainnet(0);
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
     let mint_c = Pubkey::new_unique();

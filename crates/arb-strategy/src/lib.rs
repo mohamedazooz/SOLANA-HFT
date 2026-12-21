@@ -10,6 +10,7 @@
 //! intermediates; no floating point in decisions.
 
 pub mod analytical;
+mod marginal_stepper;
 
 use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
@@ -19,6 +20,7 @@ use arb_types::{
 use solana_pubkey::Pubkey;
 
 pub mod bamos;
+pub mod clmm_dlmm;
 pub mod costs;
 pub mod evaluation;
 pub mod graph;
@@ -384,6 +386,11 @@ pub(crate) fn evaluate_loop_with_directions(
         ));
     }
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
+    if leg_b.amount_out == 0 {
+        return Err(ArbError::Routing(
+            "leg B produces zero output; swap size is below the executable minimum".into(),
+        ));
+    }
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
     let cost_lamports = costs.total_lamports()?;
@@ -526,8 +533,7 @@ mod external_cost_repricing_tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
-            spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,

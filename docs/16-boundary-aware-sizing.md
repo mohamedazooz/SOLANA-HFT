@@ -1,4 +1,4 @@
-> **Production principal selection:** when `DexAdapter::swap_boundary_capacities` reports real breakpoints, `optimize_loan_amount_with_tip` and `optimize_multi_hop_loan_amount_scored` invert them with `quote_exact_in`, reject a fee-adjusted marginal rate at or below par before any profit quote, evaluate those points, and run at most eight integer golden-section quotes inside one certified neighbor interval. The winner is quoted again. `Unknown` is not a profitable marginal pass. Routes with no real interior breakpoint keep the existing bounded exact-quote search. This is not a latency guarantee, and the hop limit stays `MAX_ROUTE_HOPS` (6). Orca Whirlpools and Pump.fun are not registered: their program math is not pinned to a differential test in this tree. See docs/12-analytical-dynamic-loan-sizing.md for the continuous-curve solver that still runs when no interior breakpoint exists.
+> **Production principal selection:** `optimize_loan_amount_with_tip` and `optimize_multi_hop_loan_amount_scored` reject a fee-adjusted marginal rate at or below par before any profit quote. Search covers the full caller domain. When `DexAdapter::swap_boundary_capacities` reports real breakpoints, those inverted amounts, both integer neighbors, and interior interval samples are candidate seeds together with the bounded exact-quote grid. Search ranks quoted sizes by full-cycle net profit after both swaps, the flash fee, network costs, and dynamic tip. The first swap's output is only the input to the second swap; it is not the sizing objective. When the scanner leaves the candidate budget at 0, two-pool and multi-hop search use the same adaptive exact-quote budget, clamped to 512. When a landing probability is known, the executable size among profitable candidates is the EV winner of the best K max-net sizes. EV cannot override a failed profit floor. Depth is a reported hint and a candidate source, not a search ceiling and not the objective. `Unknown` is not a profitable marginal pass. This is not a latency guarantee, and the hop limit stays `MAX_ROUTE_HOPS` (6). Orca Whirlpools and Pump.fun are registered. Orca uses `orca_whirlpools_core` 2.1.1; Pump uses the official bonding-curve formulas. Adaptive-fee Whirlpools and dynamic tick arrays stay fail-closed. See docs/12-analytical-dynamic-loan-sizing.md for the continuous-curve solver that callers can still request directly.
 
 # Boundary-Aware Sizing (BAMOS)
 
@@ -15,22 +15,40 @@ combines:
 1. Domain endpoints.
 2. The existing single-bin closed-form estimate (only when its flash fee is
    known exactly as a fraction).
-3. Discrete liquidity-boundary candidates and their adjacent integer amounts.
-4. Interior segment probes plus a per-segment closed-form CPMM × DLMM estimate
-   when leg A is CPMM, leg B is DLMM, and the live flash-fee fraction is known.
-5. The existing global geometric/linear candidate grid.
-6. Local refinement around the current best amount.
+3. Discrete liquidity-boundary candidates and both integer sides of each
+   breakpoint inside the caller bounds.
+4. Interior interval samples at 1/4, 1/2, and 3/4 of each interval between
+   consecutive sorted points, capped per interval and globally, plus a
+   per-segment closed-form CPMM × DLMM estimate when leg A is CPMM, leg B is
+   DLMM, and the live flash-fee fraction is known. Interval interiors keep a
+   reserved evaluation-budget share separate from breakpoint neighbors.
+5. When both legs are constant-product, neither pool is DAMM v2, both
+   adapters publish a single fee-folded CP curve, and the live flash-fee
+   fraction is known, the fee-aware two-pool CPMM optimum and its integer
+   neighbors. Pool trading fees stay inside the adapter curves. The
+   proportional flash fee moves the seed; a fixed network fee does not.
+   Overflow or missing state skips the seed. DLMM, CLMM, DAMM, and mixed
+   routes never take this seed.
+6. The existing global geometric/linear candidate grid over the full
+   `[min_loan_amount, max_loan_amount]`.
+7. Local refinement around the current best amount, then a re-quote of the
+   winner.
 
-The optimizer keeps a hard evaluation budget. Segment-analytic hints and raw
+The optimizer keeps a hard evaluation budget. Domain endpoints stay in the
+set. Interval interiors are reserved first, up to half the budget and never
+more than the generated sample count. Segment-analytic hints and raw
 boundary hints each receive at most one third of that budget and are sampled
 evenly when the hydrated route exposes more candidates than can be evaluated.
-The global grid remains in the candidate set as a coverage backstop.
+The global grid fills only after those reserved shares, so it cannot starve
+the interval samples.
 
-Only a finite discrete depth on leg A is used as a sizing cap. A CPMM reserve
-scale is not a maximum input (the curve is asymptotic), and converting leg-B
-depth into a hard loan cap using only leg A's marginal rate can understate the
-input required after price impact. Leg-B depth therefore creates candidates,
-not a hard cap.
+A finite discrete depth on leg A is reported as `depth_capped_max` when it is
+narrower than the caller's maximum. Utilization and safety bps may shrink that
+hint. They do not prevent evaluating sizes above the hint, and they do not
+clip `max_safe_input`. A CPMM reserve scale is not a maximum input (the curve
+is asymptotic), and converting leg-B depth into a hard loan cap using only
+leg A's marginal rate can understate the input required after price impact.
+Leg-B depth therefore creates candidates, not a hard cap.
 
 ## Boundary source contract
 
@@ -92,7 +110,11 @@ but its scheduler/dynamic fee pipeline remains entirely in its own adapter.
 - Local refinement re-reads the current best amount after every improvement.
 - Analytic and boundary candidates are ordered before global-grid fill, so they
   cannot be silently starved by ascending sort order.
+- Interval interior samples keep a reserved budget share separate from
+  breakpoint neighbors.
 - Boundary candidates are sampled within a fixed budget share.
+- A two-pool CPMM closed-form amount is a candidate only, and only on
+  constant-product pairs with known live fees.
 - An unavailable flash-loan fee fraction no longer becomes a zero-fee
   assumption. Single-bin and per-segment closed-form estimates are skipped;
   exact `FlashLoanTerms` remain required by `evaluate_loop`.
@@ -117,23 +139,42 @@ This change does not establish profitability or mainnet landing performance.
 
 When adapters report real capacities, production two-pool sizing
 (`optimize_loan_amount_with_tip`) and multi-hop sizing
-(`optimize_multi_hop_loan_amount_scored`, used by the scanner) select the
-principal from those inverted breakpoints, then at most eight integer
-golden-section quotes inside the open interval between the best point's
-evaluated neighbors. Real breakpoints are the discontinuities: refinement does
-not require `analytic_curve_profile` to exist or to be marked complete.
+(`optimize_multi_hop_loan_amount_scored`, used by the scanner) invert those
+breakpoints, add both integer neighbors, sample interval interiors, and add
+them to the bounded exact-quote candidate set over the full caller domain.
+Search selects the candidate with the highest net profit after all modeled
+fees, including the dynamic Jito tip. When a landing probability is known
+(`LandingTracker` for the candidate bid, otherwise `landing_prior_bps`), the
+executable size among candidates with scored net `> 0` is the EV winner of
+the best `K = min(8, evaluated)` sizes, with scored net as the tie-breaker.
+EV cannot select a non-positive net, and it cannot override a failed profit
+floor. If neither probability source is available, the max-net winner is
+kept. A depth boundary is kept only when its exact quote beats every other
+evaluated size on the active objective. Negative or zero scored nets
+remain diagnostic: `profitable_loan_amount()` stays `None` unless
+`best_net_after_fees > 0`.
+When both hops publish a monotone analytical curve, the first leg is a
+linear DLMM ladder, and the second leg is a hyperbolic CLMM ladder, the
+marginal stepper adds its closed-form crossing to that candidate set.
+The crossing uses the segments' own fee-adjusted rates and the live flash
+fee. `quote_exact_in` remains the admission number. A missing curve, a
+non-zero margin, or an incomplete ladder leaves the other candidates in
+place.
+
 The selected amount is quoted again with
 `quote_exact_in`. Tip sizing stays `dynamic_tip_lamports` plus
 `clamp_tip_to_floor` on the executor admission path; the strategy score uses
 the same profit-share bps, floor, and cap already configured for dynamic tips.
+A hop that returns zero output is infeasible, matching Raydium CLMM
+`TooSmallInputOrOutputAmount`.
 
 Routes with no real interior breakpoint, including CPMM and DAMM v2 compounding,
-still use the existing bounded exact-quote search. The analytical solver remains
+use the same bounded exact-quote search. The analytical solver remains
 available for callers that ask for it directly. A marginal `Reject` aborts
 before profit quotes. `Unknown` does not increment the marginal-pass counter
 and does not by itself authorize a profit claim.
 
-Orca Whirlpools and Pump.fun are not registered in `apps/bot/src/universe.rs`.
+Orca Whirlpools and Pump.fun are classified when their program ids appear in inventory. Orca quotes use `orca_whirlpools_core` 2.1.1. Pump quotes use the official bonding-curve formulas.
 This tree does not pin their program or SDK at a revision with a differential
 quote test, so neither adapter quotes. No mainnet transaction is submitted by
 this sizing layer.
@@ -142,3 +183,22 @@ A route is not declared globally optimized outside the hydrated curve domain.
 Missing or unsupported fee/liquidity state fails closed. Final selected-size
 quotes, measured transaction costs, risk admission, sealing, and simulation
 remain authoritative.
+
+## CLMM-then-DLMM candidate
+
+`solve_clmm_to_dlmm` is an advisory size for buying the mid mint on CLMM and
+selling it on DLMM. It is not wired into the scanner and it is not a quote.
+
+The walk stops when `r_clmm * r_dlmm = 1 + f_fl`. With both prices in raw Y
+per raw X, a token0 CLMM input, and a DLMM sale of Y for X, the CLMM price
+stops at `P_bin * (1 + f_fl) / (gamma_clmm * gamma_dlmm)`. At bin price 4,
+30 bps on both legs, and a zero flash fee, that price is `4 / 0.994009`.
+The bin price itself is past the stop.
+
+CLMM fees use denominator `1_000_000`. Each DLMM bin carries its own total
+fee over `1_000_000_000`; a missing fee rejects the route. The flash fee is
+inside the stop. The Jito tip stays outside and is subtracted only after it
+is valued in the profit mint. Both mint orientations are accepted when the
+two pools share the same two mints. A dynamic-fee CLMM pool, a limit-order
+bin, zero liquidity, or a zero price is rejected. The caller must still
+re-quote the candidate with `quote_exact_in` on the same snapshot.

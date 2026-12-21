@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Changed — 2026-12-21 (Full-cycle net sizing, mainnet rescan, merge hardening)
+- **Multi-hop sizing:** `optimize_multi_hop_loan_amount_scored` uses the adaptive exact-quote budget (up to 512 points) when `max_candidates == 0` and a neighbor climb after golden-section refinement so the selected loan is the integer full-cycle net peak. Regression test `two_pool_sizing_maximizes_cycle_net_not_first_swap_output` covers the first-swap-output versus full-cycle-net distinction.
+- **Mainnet measurement:** read-only segment, focused CU probe, and non-DAMM scanner rescan after the sizing fix found no positive two-pool route (best net `-292` raw, negative even before modeled costs); no transaction was signed or submitted. See `docs/reports/MAINNET-CYCLE-NET-RESCAN-2026-12-21.md`.
+- **Discovery cluster scope:** inventory snapshots now carry `coverage.cluster`; bot bootstrap, scanner export, and tests reject cross-cluster inventory files (merged from `origin/main` #114).
+- **Math hardening:** `arb_math::U512` sqrt midpoint uses checked `div_ceil_2` instead of panicking on overflow.
+
 > Production principal selection uses the analytical curve solver described below. Older Bellman/grid-search entries further down the changelog document the former implementation and remain for historical context.
 
 ### Added / Changed — 2026-12-16 (Cycle optimization, live Telegram prices, ADR-0005/0006 & VPS CI/CD)

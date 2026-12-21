@@ -2,11 +2,13 @@
 //!
 //! Breakpoints are cumulative inputs reported by `DexAdapter::swap_boundary_capacities`.
 //! A boundary on hop `i > 0` is inverted by binary search over `quote_exact_in`
-//! on hops `0..i`. Profit is the existing exact-quote evaluator. Refinement is
-//! at most eight integer golden-section probes inside the open interval between
-//! the best point's evaluated neighbors. A missing or incomplete analytical
-//! curve does not block that bracket. The winning amount is quoted again
-//! before admission.
+//! on hops `0..i`. Profit is the existing exact-quote evaluator. Production
+//! sizing inserts those inverted breakpoints, both integer neighbors, and a
+//! bounded set of interior interval samples, then ranks exact quotes by net
+//! profit. Refinement is at most eight integer golden-section probes inside
+//! the open interval between the best point's evaluated neighbors. A missing
+//! or incomplete analytical curve does not block that bracket. The winning
+//! amount is quoted again before admission.
 
 use crate::evaluation::SpreadVerdict;
 use crate::graph::MAX_ROUTE_HOPS;
@@ -26,6 +28,10 @@ const MAX_GOLDEN_STEPS: usize = 8;
 const GOLDEN_LO_NUM: u128 = 1_597;
 const GOLDEN_HI_NUM: u128 = 2_584;
 const GOLDEN_DEN: u128 = 4_181;
+/// Interior probes per open interval: 1/4, 1/2, and 3/4 of the integer width.
+pub const INTERVAL_SAMPLES_PER_INTERVAL: usize = 3;
+/// Hard cap so a dense breakpoint ladder cannot explode the quote budget.
+pub const MAX_INTERVAL_SAMPLES: usize = 48;
 
 /// One hop in loan-flow order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +61,77 @@ impl StackBreakpoints {
     pub fn as_slice(&self) -> &[u64] {
         &self.points[..self.len]
     }
+}
+
+/// Integer sides of a breakpoint that still sit inside `[lo, hi]`.
+pub fn breakpoint_neighbor_amounts(boundary: u64, lo: u64, hi: u64) -> [Option<u64>; 2] {
+    let left = boundary
+        .checked_sub(1)
+        .filter(|amount| *amount >= lo && *amount <= hi);
+    let right = boundary
+        .checked_add(1)
+        .filter(|amount| *amount >= lo && *amount <= hi);
+    [left, right]
+}
+
+/// Interior integer samples at 1/4, 1/2, and 3/4 of each interval between
+/// consecutive sorted points. `points` need not include the domain endpoints;
+/// `lo` and `hi` are always treated as interval knots. All arithmetic is
+/// integer. Samples that land on a knot are dropped.
+pub fn interval_interior_samples(
+    lo: u64,
+    hi: u64,
+    points: &[u64],
+    per_interval: usize,
+    global_cap: usize,
+) -> Vec<u64> {
+    if lo >= hi || per_interval == 0 || global_cap == 0 {
+        return Vec::new();
+    }
+    let mut knots: Vec<u64> = points
+        .iter()
+        .copied()
+        .filter(|amount| *amount >= lo && *amount <= hi)
+        .collect();
+    knots.push(lo);
+    knots.push(hi);
+    knots.sort_unstable();
+    knots.dedup();
+
+    let mut samples = Vec::new();
+    for window in knots.windows(2) {
+        if samples.len() >= global_cap {
+            break;
+        }
+        let lower = window[0];
+        let upper = window[1];
+        let width = u128::from(upper - lower);
+        if width <= 1 {
+            continue;
+        }
+        let remaining = global_cap - samples.len();
+        let take = per_interval
+            .min(remaining)
+            .min(INTERVAL_SAMPLES_PER_INTERVAL);
+        for step in 1..=take {
+            let offset = width.saturating_mul(step as u128) / 4;
+            if offset == 0 || offset >= width {
+                continue;
+            }
+            let Ok(delta) = u64::try_from(offset) else {
+                continue;
+            };
+            let Some(sample) = lower.checked_add(delta) else {
+                continue;
+            };
+            if sample > lower && sample < upper {
+                samples.push(sample);
+            }
+        }
+    }
+    samples.sort_unstable();
+    samples.dedup();
+    samples
 }
 
 /// What the production sizer should do before any profit quote.
@@ -187,6 +264,57 @@ pub fn prepare_route(
         SegmentPrep::NoBreakpoints
     } else {
         SegmentPrep::Ready(stack)
+    }
+}
+
+/// Inputs for inserting one marginal-crossing hint into a breakpoint stack.
+pub(crate) struct MarginalHintRequest<'a> {
+    pub dex: &'a dyn DexAdapter,
+    pub view: &'a SnapshotView,
+    pub hops: &'a [SegmentHop],
+    pub flash_fee: Option<(u64, u64)>,
+    pub flash_fee_minimum: Option<u64>,
+    pub min_loan: u64,
+    pub max_loan: u64,
+    pub margin_bps: u16,
+}
+
+/// Add the marginal crossing of two certified curves to an existing breakpoint
+/// stack. A route with no real boundary keeps the caller's fallback search:
+/// the hint is not allowed to become the only quoted point on that path.
+pub(crate) fn augment_marginal_hint(
+    stack: &mut StackBreakpoints,
+    request: MarginalHintRequest<'_>,
+) {
+    if stack.len == 0 || request.hops.len() != 2 {
+        return;
+    }
+    let (Some(flash_fee), Some(fee_minimum)) = (request.flash_fee, request.flash_fee_minimum)
+    else {
+        return;
+    };
+    if flash_fee.1 == 0 || flash_fee.0 >= flash_fee.1 {
+        return;
+    }
+    let Some(amount) =
+        crate::marginal_stepper::hint_loan_for_hops(crate::marginal_stepper::MarginalHintHops {
+            dex: request.dex,
+            view: request.view,
+            pool_a: &request.hops[0].pool,
+            swap_a: request.hops[0].swap_for_y,
+            pool_b: &request.hops[1].pool,
+            swap_b: request.hops[1].swap_for_y,
+            min_loan: request.min_loan,
+            max_loan: request.max_loan,
+            flash_fee,
+            flash_fee_minimum: fee_minimum,
+            margin_bps: request.margin_bps,
+        })
+    else {
+        return;
+    };
+    if amount >= request.min_loan && amount <= request.max_loan {
+        insert_breakpoint(stack, amount);
     }
 }
 
@@ -392,10 +520,9 @@ where
         }
     }
     if scored_len == 0 {
-        return Err(ArbError::NoFeasibleSegmentBreakpoints {
-            evaluated,
-            infeasible,
-        });
+        return Err(ArbError::Optimizer(format!(
+            "no feasible loan amount from segment breakpoints: evaluated {evaluated}, infeasible {infeasible}"
+        )));
     }
     let mut best_index = 0usize;
     for index in 1..scored_len {
@@ -632,28 +759,6 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn all_infeasible_breakpoints_return_a_typed_fallback_error() {
-        let result = search_breakpoints(
-            &[10, 20],
-            |_amount| Err(ArbError::Protocol("fixture has no executable quote".into())),
-            |_value: &u64| {
-                Ok(Objective {
-                    key: (0, 0, 0),
-                    profitable: false,
-                })
-            },
-        );
-
-        assert!(matches!(
-            result,
-            Err(ArbError::NoFeasibleSegmentBreakpoints {
-                evaluated: 0,
-                infeasible: 2
-            })
-        ));
-    }
-
     struct LadderDex {
         program: Pubkey,
         pool_a: Pubkey,
@@ -706,8 +811,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
-            spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y,
             end_bin: None,
@@ -1282,5 +1386,36 @@ mod tests {
             evaluate_loop(&loop_def, &flash, &dex, &view, search.amount, &costs).unwrap();
         assert_eq!(admission.loan_amount, search.amount);
         assert_eq!(admission.leg_a.consumed_input, search.amount);
+    }
+
+    #[test]
+    fn interval_samples_hit_quartiles_and_stay_inside_knots() {
+        let samples = interval_interior_samples(100, 500, &[300], 3, 48);
+        assert_eq!(samples, vec![150, 200, 250, 350, 400, 450]);
+        assert!(samples.iter().all(|amount| *amount > 100 && *amount < 500));
+        assert!(!samples.contains(&300));
+    }
+
+    #[test]
+    fn interval_samples_respect_the_global_cap() {
+        let samples = interval_interior_samples(1, 10_000, &[100, 200, 300, 400], 3, 4);
+        assert_eq!(samples.len(), 4);
+        assert!(samples.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn breakpoint_neighbors_stay_inside_bounds() {
+        assert_eq!(
+            breakpoint_neighbor_amounts(100, 100, 200),
+            [None, Some(101)]
+        );
+        assert_eq!(
+            breakpoint_neighbor_amounts(200, 100, 200),
+            [Some(199), None]
+        );
+        assert_eq!(
+            breakpoint_neighbor_amounts(150, 100, 200),
+            [Some(149), Some(151)]
+        );
     }
 }

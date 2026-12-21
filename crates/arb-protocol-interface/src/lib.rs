@@ -71,8 +71,6 @@ pub struct ProtocolQuote {
     pub output_transfer_fee: u64,
     /// Raw output/input execution price encoded as Q64.64 when supported.
     pub execution_price_x64: Option<u128>,
-    /// Pre-trade marginal output/input spot price in Q64.64, raw units.
-    pub spot_price_x64: Option<u128>,
     /// Signed price impact in basis points when supported (diagnostic only).
     pub price_impact_bps: Option<i32>,
     /// First initialized tick selected by the quote walk when supported.
@@ -634,8 +632,7 @@ mod tests {
                     input_transfer_fee: 0,
                     output_transfer_fee: 0,
                     execution_price_x64: None,
-                    spot_price_x64: None,
-                    price_impact_bps: None,
+                    price_impact_bps: Some(0),
                     next_initialized_tick: None,
                     swap_for_y: SwapForY::X_TO_Y,
                     end_bin: None,
@@ -683,8 +680,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
-            spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: Some(42),
@@ -711,8 +707,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 10,
             execution_price_x64: None,
-            spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,

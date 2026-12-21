@@ -67,18 +67,14 @@ fn classic_mint_bytes() -> Vec<u8> {
     data
 }
 
-fn pool_vault_bytes_for_program(mint: &Pubkey, amount: u64, program_id: &Pubkey) -> Vec<u8> {
-    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], program_id);
+fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
+    let (authority, _) = Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID);
     let mut data = vec![0u8; 165];
     data[..32].copy_from_slice(mint.as_ref());
     data[32..64].copy_from_slice(authority.as_ref());
     data[64..72].copy_from_slice(&amount.to_le_bytes());
     data[108] = 1; // Initialized; not frozen.
     data
-}
-
-fn pool_vault_bytes(mint: &Pubkey, amount: u64) -> Vec<u8> {
-    pool_vault_bytes_for_program(mint, amount, &DAMM_V2_PROGRAM_ID)
 }
 
 /// Token-2022 mint carrying an active transfer-fee extension.
@@ -198,25 +194,18 @@ fn pool_bytes(
 }
 
 fn fixture(collect_fee_mode: u8) -> (DammV2Adapter, PoolFixture, SnapshotView) {
-    fixture_for_program(DAMM_V2_PROGRAM_ID, collect_fee_mode)
-}
-
-fn fixture_for_program(
-    program_id: Pubkey,
-    collect_fee_mode: u8,
-) -> (DammV2Adapter, PoolFixture, SnapshotView) {
-    let adapter = DammV2Adapter::new(program_id, 0, 25).expect("adapter config");
+    let adapter = DammV2Adapter::mainnet(0).expect("adapter config");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
     let pool = Pubkey::new_unique();
     let vault_a = Pubkey::find_program_address(
         &[b"token_vault", mint_a.as_ref(), pool.as_ref()],
-        &program_id,
+        &DAMM_V2_PROGRAM_ID,
     )
     .0;
     let vault_b = Pubkey::find_program_address(
         &[b"token_vault", mint_b.as_ref(), pool.as_ref()],
-        &program_id,
+        &DAMM_V2_PROGRAM_ID,
     )
     .0;
     let fixture = PoolFixture {
@@ -228,18 +217,18 @@ fn fixture_for_program(
         bytes: pool_bytes(collect_fee_mode, &mint_a, &mint_b, &vault_a, &vault_b),
     };
     let view = view_from(vec![
-        snap(&pool, &program_id, fixture.bytes.clone()),
+        snap(&pool, &DAMM_V2_PROGRAM_ID, fixture.bytes.clone()),
         snap(&mint_a, &spl_token::ID, classic_mint_bytes()),
         snap(&mint_b, &spl_token::ID, classic_mint_bytes()),
         snap(
             &vault_a,
             &spl_token::ID,
-            pool_vault_bytes_for_program(&mint_a, 1_000_000, &program_id),
+            pool_vault_bytes(&mint_a, 1_000_000),
         ),
         snap(
             &vault_b,
             &spl_token::ID,
-            pool_vault_bytes_for_program(&mint_b, 1_000_000, &program_id),
+            pool_vault_bytes(&mint_b, 1_000_000),
         ),
     ]);
     (adapter, fixture, view)
@@ -327,10 +316,9 @@ fn real_mainnet_pool_decodes_and_quotes() {
         .quote_exact_in(&pool, &view, 1_000_000, SwapForY(true))
         .expect("quote");
     assert!(quote.amount_out > 0);
-    assert_eq!(quote.consumed_input, 1_000_000);
-    assert!(quote.execution_price_x64.is_some());
-    assert!(quote.spot_price_x64.is_some());
     assert!(quote.price_impact_bps.is_some());
+    assert!(quote.execution_price_x64.is_some());
+    assert_eq!(quote.consumed_input, 1_000_000);
     assert_eq!(quote.fee + quote.protocol_fee, {
         // 0.04% of the pre-fee output, ceiled; protocol keeps 20%.
         let out = quote.amount_out + quote.fee + quote.protocol_fee;
@@ -388,6 +376,8 @@ fn compounding_both_token_quote_matches_hand_computation() {
     assert_eq!(quote.amount_out, 90_909 - 37);
     assert_eq!(quote.fee, 30);
     assert_eq!(quote.protocol_fee, 7);
+    assert!(quote.price_impact_bps.is_some());
+    assert!(quote.execution_price_x64.is_some());
 
     let discovered = adapter
         .discover_account_keys(&f.pool, &view, SwapForY(true))
@@ -607,37 +597,6 @@ fn build_swap_instruction_shape_and_encoding() {
 
 fn adapter_pool_authority(_adapter: &DammV2Adapter) -> Pubkey {
     Pubkey::find_program_address(&[b"pool_authority"], &DAMM_V2_PROGRAM_ID).0
-}
-
-#[test]
-fn custom_program_id_is_used_for_referral_none_sentinel() {
-    let custom_program = Pubkey::new_unique();
-    let (adapter, f, view) = fixture_for_program(custom_program, 0);
-    let quote = adapter
-        .quote_exact_in(&f.pool, &view, TRADE_AMOUNT, SwapForY(true))
-        .expect("quote");
-    let user = Pubkey::new_unique();
-    let ix = adapter
-        .build_swap_instruction(
-            &f.pool,
-            &view,
-            &quote,
-            1,
-            &user,
-            &Pubkey::new_unique(),
-            &Pubkey::new_unique(),
-        )
-        .expect("instruction");
-
-    assert_eq!(ix.program_id, custom_program);
-    // Account 12 (zero-based 11) is the referral-none sentinel.
-    assert_eq!(ix.accounts[11].pubkey, custom_program);
-    // Account 14 (zero-based 13) is the program account required by event CPI.
-    assert_eq!(ix.accounts[13].pubkey, custom_program);
-    assert_eq!(
-        ix.accounts[12].pubkey,
-        Pubkey::find_program_address(&[b"__event_authority"], &custom_program).0
-    );
 }
 
 #[test]
