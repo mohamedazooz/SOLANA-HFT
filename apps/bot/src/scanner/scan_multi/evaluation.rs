@@ -241,8 +241,13 @@ fn evaluate_candidate_inner(
     // states below; cached dependency lists may contain absent optional PDAs.
     let bootstrap_keys = base_keys.clone();
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap =
-        live_or_rpc_snapshot_view(urls, &bootstrap_keys, &[], live_snapshot.account_store, live_snapshot.confirmed_ws_keys)?;
+    let bootstrap = live_or_rpc_snapshot_view(
+        urls,
+        &bootstrap_keys,
+        &[],
+        live_snapshot.account_store,
+        live_snapshot.confirmed_ws_keys,
+    )?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
