@@ -476,6 +476,14 @@ impl AccountStore {
 
     /// Replace the store after a complete same-context RPC recovery snapshot.
     pub fn replace_from_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
+        // Recovery must not clear an uncertain epoch using an RPC snapshot
+        // older than a slot already observed from the WebSocket feed.
+        let observed_head = self.head_slot();
+        if view.clock.slot.0 < observed_head {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: observed_head.saturating_sub(view.clock.slot.0),
+            }));
+        }
         let updates = view
             .keys()
             .filter_map(|key| view.get(key))
@@ -923,6 +931,39 @@ mod tests {
             store.uncertainty_reason().as_deref(),
             Some("first WebSocket disconnect")
         );
+    }
+
+    #[test]
+    fn recovery_snapshot_cannot_roll_back_observed_ws_head() {
+        let store = AccountStore::new();
+        store.observe_slot(101);
+        let key = Pubkey::new_unique();
+        let stale_snapshot = AccountSnapshot {
+            pubkey: key,
+            owner: Pubkey::default(),
+            data: std::sync::Arc::from(vec![7u8; 8].into_boxed_slice()),
+            slot: Slot(100),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("rpc"),
+            received_at_ns: UnixTimestampNs(1),
+        };
+        let stale_view = SnapshotView::new(clock(100), HashMap::from([(key, stale_snapshot)]));
+        assert!(store.replace_from_snapshot_view(&stale_view).is_err());
+        assert_eq!(store.head_slot(), 101);
+
+        let current_snapshot = AccountSnapshot {
+            pubkey: key,
+            owner: Pubkey::default(),
+            data: std::sync::Arc::from(vec![8u8; 8].into_boxed_slice()),
+            slot: Slot(101),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("rpc"),
+            received_at_ns: UnixTimestampNs(2),
+        };
+        let current_view = SnapshotView::new(clock(101), HashMap::from([(key, current_snapshot)]));
+        assert!(store.replace_from_snapshot_view(&current_view).is_ok());
+        assert_eq!(store.head_slot(), 101);
+        assert!(!store.is_uncertain());
     }
 
     #[test]
