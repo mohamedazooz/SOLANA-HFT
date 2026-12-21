@@ -857,6 +857,39 @@ mod tests {
     }
 
     #[test]
+    fn live_bundle_restamps_unchanged_confirmed_accounts_at_clock_slot() {
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+
+        let mut pool_update = update(pool_key, 10, 1);
+        pool_update.received_at_ns = UnixTimestampNs(10);
+        let mut clock_update = update(clock_key, 12, 1);
+        let mut clock_data = vec![0u8; 40];
+        clock_data[16..24].copy_from_slice(&7u64.to_le_bytes());
+        clock_data[32..40].copy_from_slice(&1_700_000_012i64.to_le_bytes());
+        clock_update.data = std::sync::Arc::from(clock_data.into_boxed_slice());
+        store.apply_batch([pool_update, clock_update]).unwrap();
+        store.set_live_feed_active(true);
+
+        let confirmed = HashSet::from([clock_key, pool_key]);
+        let view = store
+            .bundle_live(&[clock_key, pool_key], &clock_key, &confirmed)
+            .unwrap();
+        assert_eq!(view.clock.slot, Slot(12));
+        assert_eq!(view.clock.epoch, 7);
+        assert_eq!(view.clock.unix_timestamp, 1_700_000_012);
+        assert_eq!(view.get(&pool_key).unwrap().slot, Slot(12));
+        assert_eq!(view.get(&clock_key).unwrap().slot, Slot(12));
+        assert!(view.coherent(0).is_ok());
+
+        let incomplete = HashSet::from([clock_key]);
+        assert!(store
+            .bundle_live(&[clock_key, pool_key], &clock_key, &incomplete)
+            .is_err());
+    }
+
+    #[test]
     fn apply_batch_updates_atomically_and_fails_closed_on_fork() {
         let store = AccountStore::new();
         let a = Pubkey::new_unique();
