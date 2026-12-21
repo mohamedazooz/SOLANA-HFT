@@ -451,13 +451,19 @@ impl AccountStore {
     pub fn bundle_live(
         &self,
         keys: &[Pubkey],
+        optional_keys: &[Pubkey],
         clock_sysvar: &Pubkey,
         confirmed_subscriptions: &HashSet<Pubkey>,
     ) -> ArbResult<SnapshotView> {
         if self.is_uncertain() || !self.live_feed_active.load(Ordering::SeqCst) {
             return Err(ArbError::State(StateError::Uncertain));
         }
-        if keys.is_empty() || keys.iter().any(|key| !confirmed_subscriptions.contains(key)) {
+        let optional = optional_keys.iter().copied().collect::<HashSet<_>>();
+        if keys.is_empty()
+            || !keys.contains(clock_sysvar)
+            || optional.contains(clock_sysvar)
+            || !confirmed_subscriptions.contains(clock_sysvar)
+        {
             return Err(ArbError::State(StateError::Uncertain));
         }
         let store = self
@@ -495,12 +501,24 @@ impl AccountStore {
         };
         let mut entries = HashMap::with_capacity(keys.len());
         for key in keys {
-            let mut snapshot = store
-                .get(key)
-                .cloned()
-                .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+            let is_optional = optional.contains(key);
+            if is_optional && !confirmed_subscriptions.contains(key) {
+                continue;
+            }
+            let Some(mut snapshot) = store.get(key).cloned() else {
+                if is_optional {
+                    continue;
+                }
+                return Err(ArbError::Snapshot(SnapshotRejection::Missing {
                     pubkey: *key,
-                }))?;
+                }));
+            };
+            if !confirmed_subscriptions.contains(key) {
+                if is_optional {
+                    continue;
+                }
+                return Err(ArbError::State(StateError::Uncertain));
+            }
             snapshot.slot = clock.slot;
             entries.insert(*key, snapshot);
         }
@@ -874,7 +892,7 @@ mod tests {
 
         let confirmed = HashSet::from([clock_key, pool_key]);
         let view = store
-            .bundle_live(&[clock_key, pool_key], &clock_key, &confirmed)
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &confirmed)
             .unwrap();
         assert_eq!(view.clock.slot, Slot(12));
         assert_eq!(view.clock.epoch, 7);
@@ -885,7 +903,7 @@ mod tests {
 
         let incomplete = HashSet::from([clock_key]);
         assert!(store
-            .bundle_live(&[clock_key, pool_key], &clock_key, &incomplete)
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &incomplete)
             .is_err());
     }
 
