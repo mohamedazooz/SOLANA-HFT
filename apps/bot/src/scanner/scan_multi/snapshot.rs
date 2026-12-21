@@ -112,6 +112,33 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
         .collect()
 }
 
+/// Prefer a confirmed live AccountStore bundle; use HTTP only for bootstrap,
+/// missing dependencies or recovery. RPC snapshots are cached for subsequent
+/// WS-driven quotes, but never overwrite a state already ahead of the RPC head.
+pub(super) fn live_or_rpc_snapshot_view(
+    urls: &[String],
+    requested_keys: &[Pubkey],
+    store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+) -> Result<SnapshotView, Box<dyn Error>> {
+    {
+        let confirmed = confirmed_ws_keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(view) = store.bundle_live(requested_keys, &CLOCK_SYSVAR_ID, &confirmed) {
+            return Ok(view);
+        }
+    }
+
+    let view = fetch_snapshot_view(urls, requested_keys)?;
+    if !store.is_uncertain() {
+        if let Err(error) = store.cache_snapshot_view(&view) {
+            eprintln!("scanner account-store cache rejected RPC snapshot: {error}");
+        }
+    }
+    Ok(view)
+}
+
 pub(super) fn fetch_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
