@@ -759,7 +759,7 @@ impl DexAdapter for PumpFunAdapter {
             AccountMeta::new(*user, true),
             AccountMeta::new_readonly(SYSTEM_PROGRAM, false),
         ];
-        let mut data = Vec::with_capacity(24);
+        let mut data = Vec::with_capacity(26);
         if quote.swap_for_y.0 {
             accounts.push(AccountMeta::new(creator_vault, false));
             accounts.push(AccountMeta::new_readonly(token_program, false));
@@ -792,6 +792,10 @@ impl DexAdapter for PumpFunAdapter {
             data.extend_from_slice(&BUY_EXACT_SOL_IN_IX);
             data.extend_from_slice(&quote.consumed_input.to_le_bytes());
             data.extend_from_slice(&min_amount_out.to_le_bytes());
+            // OptionBool(trackVolume=false, partialFill=false) are Borsh
+            // one-byte struct fields in the current Pump IDL.
+            data.push(0);
+            data.push(0);
         }
         Ok(Instruction {
             program_id: self.program_id,
