@@ -14,9 +14,6 @@ const cluster = requestedCluster === "mainnet-beta" ? "mainnet" : requestedClust
 if (cluster !== "devnet" && cluster !== "mainnet") {
   throw new Error("RAYDIUM_NETWORK must be devnet or mainnet");
 }
-if (cluster === "mainnet" && endpoint.includes("devnet")) {
-  throw new Error("RAYDIUM_NETWORK selects Mainnet but RPC endpoint points to Devnet");
-}
 const defaultDevnetPools = [
   "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
   "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
@@ -132,11 +129,21 @@ function installImmutableSnapshotRpc(connection, snapshot) {
 
 (async () => {
   const connection = new Connection(endpoint, "confirmed");
+  const genesisHash = await connection.getGenesisHash();
+  const expectedGenesis = cluster === "devnet"
+    ? "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+    : "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+  if (genesisHash !== expectedGenesis) {
+    throw new Error(
+      "RAYDIUM_NETWORK=" + cluster + " does not match RPC genesis hash " + genesisHash,
+    );
+  }
   const raydium = await Raydium.load({ connection, owner: undefined, cluster, disableFeatureCheck: true, disableLoadToken: true });
   const epochInfo = await raydium.fetchEpochInfo();
   const liveRpc = Object.fromEntries(["getMultipleAccountsInfo", "getMultipleAccountsInfoAndContext", "getAccountInfo", "getAccountInfoAndContext", "getSlot", "getProgramAccounts"].map((name) => [name, connection[name].bind(connection)]));
   const out = {
     cluster,
+    genesisHash,
     sdk: "@raydium-io/raydium-sdk-v2",
     sdkVersion: require("@raydium-io/raydium-sdk-v2/package.json").version,
     pools: [],
