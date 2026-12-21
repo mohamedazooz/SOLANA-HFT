@@ -169,6 +169,8 @@ fn start_quote_workers(
     dex_router: Arc<MultiDexRouter>,
     flash_source: Arc<KaminoKlendAdapter>,
     max_price_impact_limit_bps: u32,
+    account_store: Arc<AccountStore>,
+    confirmed_ws_keys: Arc<RwLock<HashSet<Pubkey>>>,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 4);
     let (job_sender, job_receiver) =
@@ -182,6 +184,8 @@ fn start_quote_workers(
         let rpc_urls = rpc_urls.clone();
         let dex_router = Arc::clone(&dex_router);
         let flash_source = Arc::clone(&flash_source);
+        let account_store = Arc::clone(&account_store);
+        let confirmed_ws_keys = Arc::clone(&confirmed_ws_keys);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
@@ -193,6 +197,8 @@ fn start_quote_workers(
                         dex_router.as_ref(),
                         flash_source.as_ref(),
                         max_price_impact_limit_bps,
+                        account_store.as_ref(),
+                        confirmed_ws_keys.as_ref(),
                     )
                     .unwrap_or_else(|error| {
                         serde_json::json!({
