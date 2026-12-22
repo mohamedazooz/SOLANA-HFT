@@ -456,6 +456,9 @@ fn quote_matches_1_to_1_bin_without_fee() {
     assert_eq!(quote.amount_out, amount_in, "price 1.0 with zero fee");
     assert_eq!(quote.fee, 0);
     assert_eq!(quote.protocol_fee, 0);
+    assert_eq!(quote.creator_fee, 0);
+    // commons::SwapExactInQuote does not expose the ending active bin.
+    assert_eq!(quote.end_bin, None);
     assert_eq!(quote.traversed_aux_accounts, vec![f.bin_array_key]);
     assert!(quote.required_accounts.contains(&f.pool));
     assert_eq!(quote.provenance.slot, Slot(100));

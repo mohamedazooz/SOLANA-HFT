@@ -1992,6 +1992,8 @@ impl DexAdapter for MeteoraDlmmAdapter {
             fee: non_protocol_fee,
             fee_mint,
             protocol_fee: quote.protocol_fee,
+            // Pinned commons `SwapExactInQuote` has no creator-fee field.
+            // DLMM trading fees are the protocol/LP split only.
             creator_fee: 0,
             creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
@@ -2001,9 +2003,11 @@ impl DexAdapter for MeteoraDlmmAdapter {
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
-            // `commons::SwapExactInQuote` exposes amount_out, fee, and
-            // protocol_fee only. There is no ending bin on that struct, and
-            // the fee-aware depth walk is not a quote, so this stays unset.
+            // `commons::quote_exact_in` copies `LbPair` internally and
+            // `SwapExactInQuote` returns only amount_out, fee, and
+            // protocol_fee. The ending active bin is not on that struct, and
+            // the fee-aware depth walk is not the commons quote, so this
+            // stays unset rather than inventing a landing bin.
             end_bin: None,
             traversed_aux_accounts,
             required_accounts,

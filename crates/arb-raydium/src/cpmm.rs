@@ -2,7 +2,7 @@
 //!
 //! Quote math is an exact port of
 //! `raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees,constant_product}.rs`
-//! (rev `3d691227`), including rounding directions:
+//! (rev `3d69122790e97cd6aff24e8ba95940793773f58c`), including rounding directions:
 //! - trade fee: `ceil(amount * rate / 1e6)` (creator fee folded into the
 //!   input-side total fee when active, split by
 //!   `floor(total * creator_rate / (trade_rate + creator_rate))`)

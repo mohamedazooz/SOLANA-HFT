@@ -24,8 +24,10 @@ Revalidate current revisions before implementation.
 
 ## Meteora DAMM v2
 - SDK repository: https://github.com/MeteoraAg/damm-v2-sdk
+- Program repository: https://github.com/MeteoraAg/damm-v2
 - SDK fee/curve reference: https://github.com/MeteoraAg/meteora-sdk-skill/blob/main/meteora-sdks/references/damm-v2.md
 - Pin the SDK release and on-chain program source separately; DAMM v2 is not interchangeable with DAMM v1.
+- Unique adapter pin is **unproven** as of 2026-12-20. Local `POOL_ACCOUNT_LEN` 1112 / `Pool::INIT_SPACE` 1104 matches both `5398b5c7c534de014091132da37c6478cce671a8` (release 0.2.5) and `ebaab5e3f2170e3a7e2ece2796b42e4acd2409ce` (main after 0.2.6 merge). `concentrated_liquidity.rs` exact-in formulas are the same at those two revisions. RateLimiter handling matches neither revision: 0.2.5 applies a volume limiter, 0.2.6 charges `cliff_fee_numerator`, and `arb-damm-v2` rejects the mode. Do not record a guessed SHA as the pin.
 
 ## Raydium CPMM
 - Local authority index (read before editing the adapter): `docs/knowledge/protocols/raydium/README.md`. The in-repo 2026-12-15 docs mirror is `main-knowledge/knowledge/raydium`. When checked out beside this repo, the overlapping copy is `../solana-info/knowledge/raydium`.

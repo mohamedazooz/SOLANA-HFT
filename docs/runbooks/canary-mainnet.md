@@ -1,14 +1,15 @@
 # Canary and live mainnet gates
 
-Operator approval on 2026-12-09 set the code default to `AppMode::Production`
-and `enable_live_submit=true`. The signer backend stays `Disabled`. A process
-with no `SIGNER_KEYPAIR_JSON` and no keypair file does not build a submitter,
-so it cannot sign. When a signer is configured in the environment, that
-default submits.
+`Config::default` is fail-closed: `AppMode::Shadow`, `SignerBackend::Disabled`,
+and `enable_live_submit=false` (`crates/arb-config/src/lib.rs`). A process that
+loads only the default cannot sign or submit. Live submission requires all of:
+`APP_MODE=production` or `APP_MODE=canary`, `ENABLE_LIVE_SUBMIT=true`, an
+enabled signer backend, and `I_UNDERSTAND_LIVE_TRADING=1`.
 
-`APP_MODE` and `ENABLE_LIVE_SUBMIT` still override the default.
+`APP_MODE` and `ENABLE_LIVE_SUBMIT` override the default.
 `CONFIG_PROFILE=shadow` forces shadow mode and `enable_live_submit=false`.
-CI must not contain production keys.
+CI must not contain production keys. Do not treat a configured signer as
+permission to submit.
 
 ## Preconditions (all modes)
 

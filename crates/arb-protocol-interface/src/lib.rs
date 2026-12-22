@@ -50,7 +50,8 @@ pub struct ProtocolQuote {
     /// Non-protocol portion of the swap fee, denominated in `fee_mint`.
     /// This may include LP/claiming, compounding, market-maker, and
     /// limit-order-maker shares, depending on the protocol. It is
-    /// informational, not an extra debit.
+    /// informational, not an extra debit. Zero means a known zero fee.
+    /// Adapters must reject the quote when the fee cannot be determined.
     pub fee: u64,
     /// Mint in which the non-protocol and protocol/fund swap-fee shares
     /// are charged.
@@ -60,14 +61,20 @@ pub struct ProtocolQuote {
     pub protocol_fee: u64,
     /// Pool creator fee. Denominated in the mint identified by creator_fee_mint.
     /// Zero when the pool charges no creator fee; disjoint from the trade-fee split.
+    /// Zero is a known absence, not an unknown-fee sentinel. Unknown creator
+    /// fees must reject before a quote is emitted.
     pub creator_fee: u64,
     /// Mint in which the creator fee is charged (input or output).
     pub creator_fee_mint: Pubkey,
     /// True when the creator fee is charged on the output mint.
     pub creator_fee_on_output: bool,
     /// Token-2022 transfer fee withheld from the input transfer.
+    /// Zero means the mint has no transfer fee, or a known zero epoch fee.
+    /// Unknown mint extension state must reject.
     pub input_transfer_fee: u64,
     /// Token-2022 transfer fee withheld from the output transfer.
+    /// Zero means the mint has no transfer fee, or a known zero epoch fee.
+    /// Unknown mint extension state must reject.
     pub output_transfer_fee: u64,
     /// Raw output/input execution price encoded as Q64.64 when supported.
     pub execution_price_x64: Option<u128>,
