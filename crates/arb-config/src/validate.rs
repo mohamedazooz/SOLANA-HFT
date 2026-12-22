@@ -429,11 +429,11 @@ pub(crate) fn validate_config_with_live_authorization(
     Ok(())
 }
 
-/// P0 canary safety: a canary-mode configuration is rejected when any exposure
-/// cap exceeds the canary ceilings (`CANARY_MAX_*`). The env/profile loaders
-/// clamp these values, so this rejection only fires for configuration paths
-/// that bypass them (a hand-written JSON file, a programmatic constructor),
-/// which must fail closed instead of silently widening canary exposure.
+/// Canary trade-rate safety: a canary-mode configuration is rejected when the
+/// rolling trade-rate exceeds the canary ceiling. (Borrow-notional and
+/// daily/hourly financial-loss ceilings were intentionally removed; see the
+/// note inside.) The env/profile loaders clamp the trade rate, so this
+/// rejection fires for configuration paths that bypass them.
 fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
     if cfg.app_mode != AppMode::Canary {
         return Ok(());
