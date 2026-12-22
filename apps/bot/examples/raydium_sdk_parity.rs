@@ -294,10 +294,14 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &bootstrap, direction)?;
             keys.extend(found.required);
-            // Fetch candidate optional PDAs too. Missing on-chain accounts remain
-            // absent from the view; discovery and quote logic decide if they are
-            // truly required. Never synthesize empty account data.
-            keys.extend(found.optional);
+            // Optional dependencies are not required snapshot entries. The shared
+            // snapshot may legitimately omit an absent bitmap extension, unused
+            // TickArrays, or optional support accounts. They remain available in
+            // the view when present; a quote still fails closed if it actually
+            // needs an omitted account.
+            if std::env::var_os("RAYDIUM_SHARED_SNAPSHOT").is_none() {
+                keys.extend(found.optional);
+            }
         }
         keys.sort();
         keys.dedup();
@@ -306,9 +310,14 @@ fn run() -> Result<Value, Box<dyn Error>> {
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &first, direction)?;
             keys.extend(found.required);
-            // Re-fetch every candidate PDA after the first discovery pass. Missing
-            // accounts stay absent; a quote that actually needs one must fail closed.
-            keys.extend(found.optional);
+            // Optional dependencies are not required snapshot entries. The shared
+            // snapshot may legitimately omit an absent bitmap extension, unused
+            // TickArrays, or optional support accounts. They remain available in
+            // the view when present; a quote still fails closed if it actually
+            // needs an omitted account.
+            if std::env::var_os("RAYDIUM_SHARED_SNAPSHOT").is_none() {
+                keys.extend(found.optional);
+            }
         }
         keys.push(CLOCK_SYSVAR_ID);
         keys.sort();
