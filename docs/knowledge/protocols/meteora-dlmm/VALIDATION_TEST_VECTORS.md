@@ -77,4 +77,4 @@ All snapshots use one logical `slot` (`100`) in `SnapshotView`. The recorded
 | **Example** | `cargo run -p arb-meteora-dlmm --example list_swap_bin_arrays -- …` |
 | **Archived pull** | `live_mainnet/slot-479042184/` — `VERIFIED_ON_CHAIN` at fetch; pool later showed **out of liquidity** for Y→X 100k |
 
-Re-fetch when operator RPC is available; then diff `lb_pair.bin` against `same_slot_etad`.
+The archived bundle is at slot `479042184`, while `same_slot_etad` is a historical SDK fixture at logical slot `100`; byte drift between these different slots is expected as pool state changes. `diff_vector_drift.py` now treats different recorded slots as informational and fails only when two manifests claim the same slot but their `lb_pair.bin` bytes differ. Re-fetch with operator RPC when a new coherent same-slot vector is required.
