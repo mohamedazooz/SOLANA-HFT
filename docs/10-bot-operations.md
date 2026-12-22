@@ -12,7 +12,10 @@ PowerShell setup:
     $env:WS_URL = "wss://<your-primary-websocket-endpoint>"
     $env:WS_FALLBACK_URLS = "wss://<backup-1>,wss://<backup-2>"
     cargo build --release -p bot
-    RUST_LOG=info .\target\release\bot.exe --config config.json
+    # Omit --config to use built-in safe defaults. Repo-root config.json is not shipped.
+    # Optional shadow example: --config deploy/vps/config.shadow.example.json
+    # after replacing the wallet placeholder.
+    RUST_LOG=info .\target\release\bot.exe --once
 
 Run initially in read-only or shadow. Live signing/submission remains
 disabled by default. The process loads `.env` from the working directory and
@@ -118,6 +121,12 @@ not provide durable replay; every detected feed gap invalidates the state.
 - Soft errors (transport failures, missing newly discovered accounts,
   unprofitable/risk rejections): logged and counted; repeated consecutive
   failures engage the kill switch.
+- Incoherent loop snapshot: the bot rebuilds that loop from one confirmed
+  HTTP snapshot. If the rebuilt bundle is still mixed-slot, that loop is
+  skipped. One incoherent loop does not abort the rest of the cycle.
+- Admission requires both `net_profit_raw` and landing-adjusted expected
+  value to clear the configured profit floor. A least-bad negative size is
+  not executable.
 - Fatal errors (state uncertainty, fork regression, account-store
   integrity failures): engage the kill switch. The process never continues
   quoting from uncertain state.

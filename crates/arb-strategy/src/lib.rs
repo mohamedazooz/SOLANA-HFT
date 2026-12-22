@@ -10,6 +10,7 @@
 //! intermediates; no floating point in decisions.
 
 pub mod analytical;
+mod marginal_stepper;
 
 use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
 use arb_protocol_interface::{DexAdapter, FlashLoanSource, FlashLoanTerms, ProtocolQuote};
@@ -19,11 +20,13 @@ use arb_types::{
 use solana_pubkey::Pubkey;
 
 pub mod bamos;
+pub mod clmm_dlmm;
 pub mod costs;
 pub mod evaluation;
 pub mod graph;
 pub mod optimizer;
 pub mod risk;
+pub mod segments;
 pub mod single_bin;
 pub mod slot_cadence;
 pub mod tx_limits;
@@ -222,6 +225,31 @@ pub fn convert_costs_conservative(
     }
 }
 
+/// Resolve the effective minimum net profit in the borrowed mint's raw units.
+/// The optional lamport floor is denominated in WSOL raw units (1 WSOL =
+/// 1_000_000_000 lamports), so the same fresh valuation used for external
+/// costs converts it into the loan mint with conservative ceiling rounding.
+/// The raw-mint floor remains a compatible lower bound.
+pub fn effective_min_net_profit_raw(
+    min_net_profit_raw: i128,
+    min_net_profit_lamports: u64,
+    loan_mint: &Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> ArbResult<i128> {
+    if min_net_profit_raw < 0 || min_net_profit_raw > i128::from(u64::MAX) {
+        return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(
+            "raw minimum net-profit floor must fit u64 and cannot be negative".into(),
+        )));
+    }
+    if min_net_profit_lamports == 0 {
+        return Ok(min_net_profit_raw);
+    }
+    let converted =
+        convert_costs_conservative(min_net_profit_lamports, loan_mint, raw_per_lamport)?;
+    let converted = i128::try_from(converted).map_err(|_| MathError::NotU64)?;
+    Ok(min_net_profit_raw.max(converted))
+}
+
 /// Two pools that trade the same mint must record the same token program and
 /// the same decimals. A missing identity is a rejection, not a skip.
 pub(crate) fn require_same_mint_identity(
@@ -358,6 +386,11 @@ pub(crate) fn evaluate_loop_with_directions(
         ));
     }
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
+    if leg_b.amount_out == 0 {
+        return Err(ArbError::Routing(
+            "leg B produces zero output; swap size is below the executable minimum".into(),
+        ));
+    }
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
     let cost_lamports = costs.total_lamports()?;
@@ -501,7 +534,7 @@ mod external_cost_repricing_tests {
             output_transfer_fee: 0,
             execution_price_x64: None,
             spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
@@ -730,5 +763,50 @@ mod mint_identity_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("identity mismatch"), "{err}");
+    }
+}
+
+/// Shared WSOL-equivalent profit-floor conversion tests.
+#[cfg(test)]
+mod min_profit_floor_tests {
+    use super::effective_min_net_profit_raw;
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn wsol_identity_floor_matches_lamports_and_respects_raw_floor() {
+        let wsol = super::costs::WSOL_MINT;
+        assert!(matches!(
+            effective_min_net_profit_raw(1, 10_000, &wsol, Some((1, 1))),
+            Ok(value) if value == 10_000
+        ));
+        assert!(matches!(
+            effective_min_net_profit_raw(12_000, 10_000, &wsol, Some((1, 1))),
+            Ok(value) if value == 12_000
+        ));
+    }
+
+    #[test]
+    fn non_wsol_floor_uses_conservative_ceiling_conversion() {
+        let mint = Pubkey::new_unique();
+        assert!(matches!(
+            effective_min_net_profit_raw(1, 101, &mint, Some((5, 2))),
+            Ok(value) if value == 253
+        ));
+    }
+
+    #[test]
+    fn positive_reference_floor_rejects_missing_or_invalid_price() {
+        let mint = Pubkey::new_unique();
+        assert!(effective_min_net_profit_raw(1, 10_000, &mint, None).is_err());
+        assert!(effective_min_net_profit_raw(1, 10_000, &mint, Some((1, 0))).is_err());
+    }
+
+    #[test]
+    fn zero_reference_floor_keeps_legacy_raw_threshold_without_an_oracle() {
+        let mint = Pubkey::new_unique();
+        assert!(matches!(
+            effective_min_net_profit_raw(42, 0, &mint, None),
+            Ok(value) if value == 42
+        ));
     }
 }

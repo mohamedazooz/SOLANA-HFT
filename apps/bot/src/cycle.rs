@@ -866,18 +866,31 @@ impl Bot {
                 }
             };
             let mut has_fresh_keys = false;
+            let mut has_missing_required_snapshots = false;
             for key in &discovered_keys_all {
-                if !self.is_tracked_key(key) {
-                    has_fresh_keys = true;
-                    if pending_subscribe_set.insert(*key) {
-                        pending_subscribe.push(*key);
-                    }
+                let is_tracked = self.is_tracked_key(key);
+                let missing_from_store = self.store.get(key).is_none();
+                let is_optional = self.optional_keys.contains(key);
+
+                // A WebSocket subscription is only a future update stream; it
+                // does not prove that the first account value reached the
+                // AccountStore. Re-hydrate every missing required dependency
+                // even when the key is already tracked/subscribed. Newly
+                // discovered optional PDAs are also fetched once on admission.
+                if missing_from_store && (!is_tracked || !is_optional) {
+                    has_missing_required_snapshots |= !is_optional;
                     if pending_hydrate_set.insert(*key) {
                         pending_hydrate.push(*key);
                     }
                 }
+                if !is_tracked {
+                    has_fresh_keys = true;
+                    if pending_subscribe_set.insert(*key) {
+                        pending_subscribe.push(*key);
+                    }
+                }
             }
-            if has_fresh_keys {
+            if has_fresh_keys || has_missing_required_snapshots {
                 deferred_loop_indices.push(loop_idx);
                 continue;
             }
@@ -960,6 +973,14 @@ impl Bot {
                         hydrated = hydrated_count,
                         "batch-hydrated newly discovered loop dependencies"
                     );
+                    if hydrated_count > 0 {
+                        for loop_idx in &deferred_loop_indices {
+                            if let Some(loop_def) = loops.get(*loop_idx) {
+                                let cache_key = pool_bundle_cache_key(loop_def);
+                                self.pool_bundle_cache.invalidate(&cache_key);
+                            }
+                        }
+                    }
                     for loop_idx in deferred_loop_indices {
                         let loop_def = &loops[loop_idx];
                         match self.build_loop_accounts(loop_def, clock, wallet) {
@@ -968,11 +989,29 @@ impl Bot {
                                 ready_receive_accounts.push(receive_accounts);
                             }
                             Err(err) if is_incoherent_snapshot_error(&err) => {
-                                warn!(error = %err, "incoherent WebSocket snapshot persisted after targeted refresh");
-                                self.store.mark_uncertain_external(
-                                    "incoherent WebSocket snapshot after targeted refresh",
-                                );
-                                return Ok(true);
+                                match self.rebuild_loop_accounts_from_http(loop_def, clock, wallet)
+                                {
+                                    Ok((accounts, receive_accounts)) => {
+                                        ready_loops.push((loop_def.clone(), accounts));
+                                        ready_receive_accounts.push(receive_accounts);
+                                    }
+                                    Err(retry_err) if is_incoherent_snapshot_error(&retry_err) => {
+                                        warn!(
+                                            error = %retry_err,
+                                            pool_a = %loop_def.pool_a,
+                                            pool_b = %loop_def.pool_b,
+                                            "skipping loop; snapshot remained incoherent after HTTP rebuild"
+                                        );
+                                        cycle_had_error = true;
+                                    }
+                                    Err(retry_err) => {
+                                        warn!(
+                                            error = %retry_err,
+                                            "deferred loop HTTP rebuild failed"
+                                        );
+                                        cycle_had_error = true;
+                                    }
+                                }
                             }
                             Err(err) => {
                                 warn!(error = %err, "deferred loop hydration incomplete");
@@ -1118,10 +1157,14 @@ impl Bot {
             if let Err(err) = &evaluation_result {
                 if is_incoherent_snapshot_error(err) {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
-                    warn!(error = %err, "incoherent WebSocket snapshot during evaluation");
-                    self.store
-                        .mark_uncertain_external("incoherent WebSocket snapshot during evaluation");
-                    return Ok(true);
+                    warn!(
+                        error = %err,
+                        pool_a = %loop_def.pool_a,
+                        pool_b = %loop_def.pool_b,
+                        "skipping loop; incoherent snapshot during evaluation"
+                    );
+                    cycle_had_error = true;
+                    continue;
                 }
             }
             match evaluation_result {
@@ -1185,7 +1228,7 @@ impl Bot {
                                 swap2_fee: Some(bd.swap2_fee),
                                 gross_profit_raw: Some(report.gross_profit_raw),
                                 net_profit_raw: Some(report.net_profit_raw),
-                                min_required_profit_raw: self.risk.min_net_profit_raw,
+                                min_required_profit_raw: report.min_required_profit_raw,
                                 network_fee_lamports: bd.network_fee_lamports,
                                 priority_fee_lamports: report.priority_fee_lamports,
                                 tip_lamports: report.tip_lamports,
@@ -1212,6 +1255,7 @@ impl Bot {
                             pool_b = %loop_def.pool_b,
                             stage = ?run.discovery.stage,
                             decision = %run.discovery.breakdown.decision,
+                            rejection_reason = ?run.discovery.breakdown.rejection_reason,
                             "loop evaluated without execution"
                         );
                         continue;
@@ -1288,6 +1332,9 @@ impl Bot {
             marginal_pass,
             marginal_reject = funnel.marginal_reject,
             exact_priced,
+            candidate_quotes_evaluated = funnel.candidate_quotes_evaluated,
+            candidate_quotes_failed = funnel.candidate_quotes_failed,
+            sizing_infeasible = funnel.sizing_infeasible,
             quote_failed = funnel.quote_failed,
             profit_calculated = funnel.profit_calculated,
             above_min_profit,
@@ -1671,7 +1718,6 @@ impl Bot {
                         self.subscription_last_used_cycle.insert(*key, cycle);
                     }
                 }
-
                 let missing_bootstrap: Vec<Pubkey> = bootstrap_keys
                     .iter()
                     .filter(|key| self.store.get(key).is_none())
@@ -2295,7 +2341,7 @@ impl Bot {
                         }),
                         gross_profit_raw: Some(report.gross_profit_raw),
                         net_profit_raw: Some(report.net_profit_raw),
-                        min_required_profit_raw: self.risk.min_net_profit_raw,
+                        min_required_profit_raw: report.min_required_profit_raw,
                         network_fee_lamports: report
                             .cost_lamports
                             .saturating_sub(report.priority_fee_lamports)
@@ -2411,6 +2457,72 @@ impl Bot {
             self.budget_exhausted_at.get_or_insert_with(Instant::now);
         }
         exhausted
+    }
+
+    fn apply_fetched_accounts(&self, keys: &[Pubkey]) -> ArbResult<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let snapshots = self.fetcher.fetch_accounts(keys)?;
+        let mut hydrated = 0usize;
+        for snapshot in snapshots {
+            let update = AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: snapshot.data,
+                slot: snapshot.slot.0,
+                write_version: self.write_version_counter.fetch_add(1, Ordering::SeqCst) + 1,
+                provider: snapshot.provider,
+                received_at_ns: snapshot.received_at_ns,
+            };
+            if self.store.apply(update).is_ok() {
+                hydrated += 1;
+            }
+        }
+        Ok(hydrated)
+    }
+
+    /// Rebuild one loop from a single HTTP snapshot after the WebSocket store
+    /// mixed slots. Quoting still requires the rebuilt bundle to be coherent.
+    fn rebuild_loop_accounts_from_http(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> ArbResult<LoopAccountBuild> {
+        let bootstrap_keys = [
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            loop_def.pool_a,
+            loop_def.pool_b,
+        ];
+        self.apply_fetched_accounts(&bootstrap_keys)?;
+        let bootstrap = self.store.bundle(
+            &bootstrap_keys,
+            clock,
+            self.risk.max_slot_skew,
+            self.risk.max_staleness_slots,
+        )?;
+        let mut discovered = self.engine.discover_keys(loop_def, &bootstrap)?;
+        for _ in 0..4 {
+            let mut keys = discovered.required.clone();
+            keys.extend(discovered.optional.iter().copied());
+            keys.sort_unstable();
+            keys.dedup();
+            self.apply_fetched_accounts(&keys)?;
+            let view = self.store.bundle(
+                &discovered.required,
+                clock,
+                self.risk.max_slot_skew,
+                self.risk.max_staleness_slots,
+            )?;
+            let next = self.engine.discover_keys(loop_def, &view)?;
+            if next == discovered {
+                break;
+            }
+            discovered = next;
+        }
+        self.build_loop_accounts(loop_def, clock, wallet)
     }
 
     fn build_loop_accounts(

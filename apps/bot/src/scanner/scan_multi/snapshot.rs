@@ -1,47 +1,93 @@
 use super::*;
 
-type SharedRpcClientCache =
-    std::sync::Mutex<std::collections::HashMap<(String, u64), std::sync::Arc<RpcClient>>>;
+type SharedRpcClientCache = std::sync::Mutex<HashMap<(String, u64), Arc<RpcClient>>>;
 
 static SHARED_RPC_CLIENT_CACHE: std::sync::OnceLock<SharedRpcClientCache> =
     std::sync::OnceLock::new();
 
-/// Reuse one HTTP transport per endpoint/timeout so sequential route quotes
-/// retain the underlying HTTP connection pool instead of rebuilding it for
-/// every account batch. The cache is bounded; in-flight callers keep their
-/// Arc even when old entries are evicted.
-pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> std::sync::Arc<RpcClient> {
-    let timeout_ns = match u64::try_from(timeout.as_nanos()) {
-        Ok(value) => value,
-        Err(_) => u64::MAX,
+// Per-endpoint successful snapshot latency. This is deliberately process-local:
+// no provider is assumed fastest forever, and no extra probe traffic is generated.
+type SnapshotProviderLatencyCache = std::sync::Mutex<HashMap<String, (u128, u64)>>;
+static SNAPSHOT_PROVIDER_LATENCY: std::sync::OnceLock<SnapshotProviderLatencyCache> =
+    std::sync::OnceLock::new();
+
+fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
+    let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+    let entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut providers = urls.iter().enumerate().collect::<Vec<_>>();
+    // Stable ordering preserves configured priority for providers not measured yet.
+    providers.sort_by_key(|(_, url)| {
+        entries
+            .get(*url)
+            .map(|(latency_ns, _samples)| *latency_ns)
+            .unwrap_or(u128::MAX)
+    });
+    providers
+}
+
+fn record_snapshot_provider_latency(url: &str, elapsed: Duration, success: bool) {
+    let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sample = if success {
+        elapsed.as_nanos()
+    } else {
+        // A failed endpoint receives a bounded penalty so healthy alternatives
+        // are tried first next time; no background probes or paid services needed.
+        Duration::from_secs(12).as_nanos()
     };
+    let entry = entries.entry(url.to_owned()).or_insert((sample, 0));
+    if entry.1 == 0 {
+        entry.0 = sample;
+    } else {
+        // EWMA (7/8 previous, 1/8 latest) avoids route-order oscillation.
+        entry.0 = entry.0.saturating_mul(7).saturating_add(sample) / 8;
+    }
+    entry.1 = entry.1.saturating_add(1);
+    if entries.len() > 64 {
+        // Endpoint lists are configuration-bounded; clearing prevents unbounded
+        // growth if configuration rotates during a long-running process.
+        entries.clear();
+    }
+}
+
+/// Reuse one HTTP client per endpoint/timeout so sequential snapshot and fee
+/// requests retain the underlying connection pool. Only clients are cached;
+/// account bytes and quote snapshots are always fetched fresh.
+pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> {
+    let timeout_ns = timeout.as_nanos().min(u128::from(u64::MAX)) as u64;
     let key = (url.to_owned(), timeout_ns);
     let cache = SHARED_RPC_CLIENT_CACHE.get_or_init(Default::default);
 
     {
-        let entries = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = match cache.lock() {
+            Ok(entries) => entries,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if let Some(client) = entries.get(&key) {
-            return std::sync::Arc::clone(client);
+            return Arc::clone(client);
         }
     }
 
-    let client = std::sync::Arc::new(RpcClient::new_with_timeout_and_commitment(
+    let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
         url.to_owned(),
         timeout,
         CommitmentConfig::confirmed(),
     ));
-    let mut entries = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut entries = match cache.lock() {
+        Ok(entries) => entries,
+        Err(poisoned) => poisoned.into_inner(),
+    };
     if let Some(existing) = entries.get(&key) {
-        return std::sync::Arc::clone(existing);
+        return Arc::clone(existing);
     }
     if entries.len() >= 32 {
         entries.clear();
     }
-    entries.insert(key, std::sync::Arc::clone(&client));
+    entries.insert(key, Arc::clone(&client));
     client
 }
 
@@ -66,6 +112,47 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
         .collect()
 }
 
+/// Prefer a confirmed live AccountStore bundle; use HTTP only for bootstrap,
+/// missing dependencies or recovery. RPC snapshots are cached for subsequent
+/// WS-driven quotes, but never overwrite a state already ahead of the RPC head.
+pub(super) fn live_or_rpc_snapshot_view(
+    urls: &[String],
+    requested_keys: &[Pubkey],
+    optional_keys: &[Pubkey],
+    store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+) -> Result<SnapshotView, Box<dyn Error>> {
+    {
+        let confirmed = confirmed_ws_keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(view) =
+            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &confirmed)
+        {
+            return Ok(view);
+        }
+    }
+
+    // A live-feed fault is not a reason to quote from an unrelated HTTP
+    // snapshot. Recovery is performed by the scanner control loop using a
+    // complete snapshot and replace_from_snapshot_view; quote workers fail
+    // closed until that recovery succeeds.
+    if store.is_uncertain() {
+        return Err(
+            "live account state is uncertain; RPC recovery is required before quoting".into(),
+        );
+    }
+
+    let view = fetch_snapshot_view(urls, requested_keys)?;
+    store.validate_rpc_snapshot_view(&view)?;
+    store.cache_snapshot_view(&view)?;
+    // The WS head can advance while the RPC batches are in flight. Recheck
+    // after cache application so a racing fork/disconnect or stale response
+    // cannot escape into exact quote evaluation.
+    store.validate_rpc_snapshot_view(&view)?;
+    Ok(view)
+}
+
 pub(super) fn fetch_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
@@ -76,7 +163,8 @@ pub(super) fn fetch_snapshot_view(
     // merged into a synthetic "coherent" view.
     let batches = snapshot_batches(requested_keys);
     let mut failures = Vec::new();
-    for (provider_index, url) in urls.iter().enumerate() {
+    for (provider_index, url) in ordered_snapshot_providers(urls) {
+        let provider_started_at = Instant::now();
         for attempt in 0..3u32 {
             let responses = std::thread::scope(|scope| {
                 let handles = batches
@@ -108,7 +196,7 @@ pub(super) fn fetch_snapshot_view(
             let responses = match responses {
                 Ok(responses) => responses,
                 Err(error) => {
-                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                    let safe_error = redact_snapshot_error(&error.to_string(), url);
                     failures.push(format!(
                         "provider #{} attempt {}: {safe_error}",
                         provider_index + 1,
@@ -206,14 +294,52 @@ pub(super) fn fetch_snapshot_view(
                 ));
                 continue;
             };
+            record_snapshot_provider_latency(url, provider_started_at.elapsed(), true);
             return Ok(SnapshotView::new(clock, entries));
         }
+        record_snapshot_provider_latency(url, provider_started_at.elapsed(), false);
     }
     Err(format!(
         "coherent same-slot route snapshot failed: {}",
         failures.join(" | ")
     )
     .into())
+}
+
+/// RPC clients can rewrite a configured URL before it appears in the error
+/// text, for example by inserting `/` before `?`. Exact replacement is not
+/// enough: strip every URL so query-string API keys cannot reach logs.
+pub(super) fn redact_snapshot_error(error: &str, configured_url: &str) -> String {
+    let safe = if configured_url.is_empty() {
+        error.to_string()
+    } else {
+        error.replace(configured_url, "<redacted-rpc-endpoint>")
+    };
+    redact_urls_in_text(&safe)
+}
+
+fn redact_urls_in_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        output.push_str(&rest[..start]);
+        output.push_str("<redacted-rpc-endpoint>");
+        let after = &rest[start..];
+        let end = after
+            .char_indices()
+            .find(|(_, character)| {
+                character.is_whitespace() || matches!(character, ',' | ';' | ')' | ']' | '}' | '|')
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(after.len());
+        rest = &after[end..];
+    }
+    output.push_str(rest);
+    output
 }
 
 pub(super) fn merge_discovered_keys(
@@ -232,6 +358,19 @@ pub(super) fn merge_discovered_keys(
     keys
 }
 
+pub(super) fn ensure_pool_unchanged(
+    before: &SnapshotView,
+    after: &SnapshotView,
+    pool: &Pubkey,
+) -> Result<(), Box<dyn Error>> {
+    let before_digest = before.get(pool).map(AccountSnapshot::data_digest);
+    let after_digest = after.get(pool).map(AccountSnapshot::data_digest);
+    if before_digest.is_none() || before_digest != after_digest {
+        return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod rpc_client_cache_tests {
     use super::shared_rpc_client;
@@ -248,17 +387,28 @@ mod rpc_client_cache_tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &priority_fee));
     }
-}
 
-pub(super) fn ensure_pool_unchanged(
-    before: &SnapshotView,
-    after: &SnapshotView,
-    pool: &Pubkey,
-) -> Result<(), Box<dyn Error>> {
-    let before_digest = before.get(pool).map(AccountSnapshot::data_digest);
-    let after_digest = after.get(pool).map(AccountSnapshot::data_digest);
-    if before_digest.is_none() || before_digest != after_digest {
-        return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
+    #[test]
+    fn snapshot_provider_order_prefers_measured_lower_latency_and_keeps_unknowns_last() {
+        let fast = "http://snapshot-fast.invalid".to_string();
+        let slow = "http://snapshot-slow.invalid".to_string();
+        super::record_snapshot_provider_latency(&slow, Duration::from_millis(900), true);
+        super::record_snapshot_provider_latency(&fast, Duration::from_millis(40), true);
+        let unknown = "http://snapshot-unknown.invalid".to_string();
+        let urls = [slow.clone(), unknown.clone(), fast.clone()];
+        let ordered = super::ordered_snapshot_providers(&urls);
+        assert_eq!(ordered[0].1, &fast);
+        assert_eq!(ordered[1].1, &slow);
+        assert_eq!(ordered[2].1, &unknown);
     }
-    Ok(())
+
+    #[test]
+    fn snapshot_errors_redact_rewritten_rpc_urls_and_query_keys() {
+        let configured = "https://rpc.example?api_key=super-secret";
+        let error = "error sending request for url (https://rpc.example/?api_key=super-secret)";
+        let redacted = super::redact_snapshot_error(error, configured);
+        assert!(redacted.contains("<redacted-rpc-endpoint>"));
+        assert!(!redacted.contains("super-secret"));
+        assert!(!redacted.contains("rpc.example"));
+    }
 }

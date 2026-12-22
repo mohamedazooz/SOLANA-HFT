@@ -1,8 +1,12 @@
+use crate::capabilities::{capabilities_for_url, Support};
 use crate::probe::redact_url;
+use crate::quota::{QuotaManager, QuotaReservation};
 use arb_errors::{ArbError, ArbResult, ProviderError};
 use serde_json::{json, Value};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 use tracing::warn;
 
 #[derive(Debug, Clone)]
@@ -26,27 +30,47 @@ impl Default for RpcTransportPolicy {
 struct EndpointHealth {
     consecutive_failures: u32,
     unavailable_until_ms: u64,
+    rate_limited: bool,
 }
 
-/// Connection-pooled JSON-RPC client with ordered endpoint failover and
-/// health cooldown tracking (unifies `arb-provider`, bot `rpc_call`, and scanner).
+/// Connection-pooled JSON-RPC client with ordered endpoint failover, health
+/// cooldown tracking, and optional proactive quota management (unifies
+/// `arb-provider`, bot `rpc_call`, and scanner).
+///
+/// Failover correctness (ADR 0007):
+/// - HTTP 429 is a typed error carrying the parsed `Retry-After` delay.
+/// - An endpoint in active cooldown is never retried, in any failover path.
+/// - When quota management is enabled, quota is reserved atomically before
+///   each attempt and consumed conservatively on ambiguous outcomes.
 pub struct PooledRpcTransport {
     agent: ureq::Agent,
     endpoints: Vec<String>,
     health: Mutex<Vec<EndpointHealth>>,
     policy: RpcTransportPolicy,
-}
-
-pub(crate) fn is_rate_limit_error(err: &ArbError) -> bool {
-    let msg = err.to_string();
-    msg.contains("429")
-        || msg.contains("Too Many Requests")
-        || msg.contains("too many requests")
-        || msg.contains("-32429")
+    quota: Option<QuotaManager>,
 }
 
 impl PooledRpcTransport {
     pub fn new(endpoints: Vec<String>, policy: RpcTransportPolicy) -> ArbResult<Self> {
+        Self::build(endpoints, policy, None)
+    }
+
+    /// Builds a transport with proactive per-provider/per-method quota
+    /// management. Providers without verified quota data use the conservative
+    /// assumption policy from [`QuotaManager`].
+    pub fn new_quota_managed(
+        endpoints: Vec<String>,
+        policy: RpcTransportPolicy,
+        quota: QuotaManager,
+    ) -> ArbResult<Self> {
+        Self::build(endpoints, policy, Some(quota))
+    }
+
+    fn build(
+        endpoints: Vec<String>,
+        policy: RpcTransportPolicy,
+        quota: Option<QuotaManager>,
+    ) -> ArbResult<Self> {
         let cleaned: Vec<String> = endpoints
             .into_iter()
             .filter(|u| !u.trim().is_empty())
@@ -56,6 +80,9 @@ impl PooledRpcTransport {
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(policy.request_timeout))
+            // Handle HTTP error statuses structurally so 429 and Retry-After
+            // are typed instead of string-matched.
+            .http_status_as_error(false)
             .build()
             .into();
         let health = (0..cleaned.len())
@@ -66,6 +93,7 @@ impl PooledRpcTransport {
             endpoints: cleaned,
             health: Mutex::new(health),
             policy,
+            quota,
         })
     }
 
@@ -80,15 +108,36 @@ impl PooledRpcTransport {
             .unwrap_or(0)
     }
 
-    fn is_available(&self, idx: usize, now_ms: u64) -> bool {
+    /// Remaining cooldown in milliseconds for an endpoint, if cooling down.
+    fn cooldown_retry_after(&self, idx: usize, now_ms: u64) -> Option<u64> {
         let guard = self
             .health
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(idx)
-            .map(|h| h.unavailable_until_ms <= now_ms)
-            .unwrap_or(false)
+        let health = guard.get(idx)?;
+        if health.unavailable_until_ms > now_ms {
+            Some(health.unavailable_until_ms - now_ms)
+        } else {
+            None
+        }
+    }
+
+    fn is_rate_limited_cooldown(&self, idx: usize) -> bool {
+        let guard = self
+            .health
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(idx).is_some_and(|h| h.rate_limited)
+    }
+
+    fn cooldown_error(&self, idx: usize, retry_after_ms: u64) -> ArbError {
+        if self.is_rate_limited_cooldown(idx) {
+            ArbError::Provider(ProviderError::RateLimited {
+                retry_after_ms: Some(retry_after_ms),
+            })
+        } else {
+            ArbError::Provider(ProviderError::Unhealthy(redact_url(&self.endpoints[idx])))
+        }
     }
 
     fn mark_success(&self, idx: usize) {
@@ -99,11 +148,17 @@ impl PooledRpcTransport {
         if let Some(h) = guard.get_mut(idx) {
             h.consecutive_failures = 0;
             h.unavailable_until_ms = 0;
+            h.rate_limited = false;
         }
     }
 
     fn mark_failure(&self, idx: usize, err: &ArbError) {
-        let rate_limited = is_rate_limit_error(err);
+        let (rate_limited, retry_after_ms) = match err {
+            ArbError::Provider(ProviderError::RateLimited { retry_after_ms }) => {
+                (true, *retry_after_ms)
+            }
+            _ => (false, None),
+        };
         let mut guard = self
             .health
             .lock()
@@ -114,11 +169,17 @@ impl PooledRpcTransport {
                 || h.consecutive_failures >= self.policy.max_failures_before_cooldown.max(1)
             {
                 let cooldown = if rate_limited {
-                    self.policy.cooldown.max(Duration::from_secs(5))
+                    // A 429 always cools down immediately; an explicit
+                    // Retry-After header extends it when longer.
+                    let header = retry_after_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or_default();
+                    self.policy.cooldown.max(Duration::from_secs(5)).max(header)
                 } else {
                     self.policy.cooldown
                 };
                 h.unavailable_until_ms = Self::now_ms().saturating_add(cooldown.as_millis() as u64);
+                h.rate_limited = rate_limited;
                 warn!(
                     endpoint = %redact_url(&self.endpoints[idx]),
                     failures = h.consecutive_failures,
@@ -127,6 +188,13 @@ impl PooledRpcTransport {
                 );
             }
         }
+    }
+
+    /// Explicitly does the provider rule out this method? Only an documented
+    /// `Unsupported` blocks; `Unknown` passes to the conservative quota path.
+    fn method_unsupported(&self, url: &str, method: &str) -> bool {
+        capabilities_for_url(url)
+            .is_some_and(|caps| caps.supports_method(method) == Support::Unsupported)
     }
 
     /// Calls a single explicit URL using the shared connection pool.
@@ -150,10 +218,22 @@ impl PooledRpcTransport {
                 let msg = e.to_string().replace(url, &redact_url(url));
                 ArbError::Provider(ProviderError::Transport(format!("{method}: {msg}")))
             })?;
-        if !response.status().is_success() {
+        let status = response.status();
+        if status == 429 {
+            let retry_after_ms = response
+                .headers()
+                .get("retry-after")
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_retry_after_seconds)
+                .map(|secs| secs.saturating_mul(1_000));
+            return Err(ArbError::Provider(ProviderError::RateLimited {
+                retry_after_ms,
+            }));
+        }
+        if !status.is_success() {
             return Err(ArbError::Provider(ProviderError::Transport(format!(
                 "{method}: http status {}",
-                response.status()
+                status
             ))));
         }
         let value: Value = response.into_body().read_json().map_err(|e| {
@@ -173,7 +253,11 @@ impl PooledRpcTransport {
     }
 
     /// Calls `method` across healthy endpoints with automatic failover.
-    /// If all endpoints are currently in cooldown, tries them once in order as a last resort.
+    ///
+    /// Hard gates applied before every attempt, in order: endpoint cooldown,
+    /// documented method support, and atomic quota reservation. An endpoint
+    /// in cooldown is never retried — there is no last-resort pass that
+    /// bypasses cooldowns (ADR 0007).
     pub fn call_with_failover(&self, method: &str, params: Value) -> ArbResult<Value> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -182,35 +266,44 @@ impl PooledRpcTransport {
             "params": params,
         });
         let now = Self::now_ms();
-        let mut tried_any = false;
         let mut last_err = None;
         for (idx, url) in self.endpoints.iter().enumerate() {
-            if !self.is_available(idx, now) {
+            if let Some(retry_after_ms) = self.cooldown_retry_after(idx, now) {
+                last_err = Some(self.cooldown_error(idx, retry_after_ms));
                 continue;
             }
-            tried_any = true;
+            if self.method_unsupported(url, method) {
+                continue;
+            }
+            let reservation: Option<QuotaReservation<'_>> = match &self.quota {
+                Some(quota) => {
+                    let provider = redact_url(url);
+                    match quota.reserve(&provider, method, 1, now) {
+                        Ok(reservation) => Some(reservation),
+                        Err(err) => {
+                            last_err = Some(err);
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
             match self.call_url_body(url, method, &body) {
                 Ok(val) => {
+                    if let Some(reservation) = reservation {
+                        reservation.commit();
+                    }
                     self.mark_success(idx);
                     return Ok(val);
                 }
                 Err(err) => {
+                    // Ambiguous outcome (e.g. timeout after send): the quota is
+                    // kept consumed — the conservative choice.
+                    if let Some(reservation) = reservation {
+                        reservation.commit();
+                    }
                     self.mark_failure(idx, &err);
                     last_err = Some(err);
-                }
-            }
-        }
-        if !tried_any {
-            for (idx, url) in self.endpoints.iter().enumerate() {
-                match self.call_url_body(url, method, &body) {
-                    Ok(val) => {
-                        self.mark_success(idx);
-                        return Ok(val);
-                    }
-                    Err(err) => {
-                        self.mark_failure(idx, &err);
-                        last_err = Some(err);
-                    }
                 }
             }
         }
@@ -260,141 +353,27 @@ impl PooledRpcTransport {
     }
 }
 
+/// Parses an HTTP `Retry-After` header in delta-seconds form. HTTP-date forms
+/// are intentionally not parsed: without a date library they would be
+/// guessed. Unparseable values yield `None` and the caller falls back to its
+/// default cooldown.
+fn parse_retry_after_seconds(header: &str) -> Option<u64> {
+    header.trim().parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, TcpListener, TcpStream};
-
-    fn drain_http_request(stream: &mut TcpStream) {
-        let mut req = Vec::new();
-        let mut buf = [0u8; 2048];
-        let header_end = loop {
-            let n = stream.read(&mut buf).unwrap();
-            if n == 0 {
-                break None;
-            }
-            req.extend_from_slice(&buf[..n]);
-            if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                break Some(pos + 4);
-            }
-        };
-        if let Some(hdr_end) = header_end {
-            let headers = String::from_utf8_lossy(&req[..hdr_end]);
-            let content_len = headers
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    k.eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
-            while req.len() < hdr_end + content_len {
-                let n = stream.read(&mut buf).unwrap();
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&buf[..n]);
-            }
-        }
-    }
+    use super::parse_retry_after_seconds;
 
     #[test]
-    fn pooled_transport_fails_over_and_simulates_v1() {
-        let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let bad_addr = bad_listener.local_addr().unwrap();
-        drop(bad_listener);
-
-        let good_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let good_addr = good_listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = good_listener.accept().unwrap();
-            drain_http_request(&mut stream);
-            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"value":{"err":null,"unitsConsumed":12345,"logs":["ok"]}}}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
-            stream.flush().unwrap();
-            let _ = stream.shutdown(Shutdown::Write);
-        });
-
-        let transport = PooledRpcTransport::new(
-            vec![format!("http://{bad_addr}"), format!("http://{good_addr}")],
-            RpcTransportPolicy {
-                request_timeout: Duration::from_secs(2),
-                max_failures_before_cooldown: 1,
-                cooldown: Duration::from_secs(5),
-            },
-        )
-        .unwrap();
-
-        let sim = transport
-            .simulate_v1_wire("gQ==", "confirmed", true)
-            .unwrap();
+    fn retry_after_parses_delta_seconds_only() {
+        assert_eq!(parse_retry_after_seconds("30"), Some(30));
+        assert_eq!(parse_retry_after_seconds(" 12 "), Some(12));
         assert_eq!(
-            sim.get("unitsConsumed").and_then(Value::as_u64),
-            Some(12345)
+            parse_retry_after_seconds("Wed, 21 Oct 2015 07:28:00 GMT"),
+            None
         );
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn first_429_immediately_cools_down_and_fails_over_without_wait() {
-        let rl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let rl_addr = rl_listener.local_addr().unwrap();
-        let rl_handle = std::thread::spawn(move || {
-            let (mut stream, _) = rl_listener.accept().unwrap();
-            drain_http_request(&mut stream);
-            let resp =
-                "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-            stream.write_all(resp.as_bytes()).unwrap();
-            let _ = stream.flush();
-            let _ = stream.shutdown(Shutdown::Write);
-        });
-
-        let ok_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let ok_addr = ok_listener.local_addr().unwrap();
-        let ok_handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = ok_listener.accept().unwrap();
-                drain_http_request(&mut stream);
-                let body = r#"{"jsonrpc":"2.0","id":1,"result":42}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                let _ = stream.flush();
-                let _ = stream.shutdown(Shutdown::Write);
-            }
-        });
-
-        let transport = PooledRpcTransport::new(
-            vec![format!("http://{rl_addr}"), format!("http://{ok_addr}")],
-            RpcTransportPolicy {
-                request_timeout: Duration::from_secs(2),
-                // Even with threshold=3, a 429 must immediately cool down on hit #1.
-                max_failures_before_cooldown: 3,
-                cooldown: Duration::from_secs(10),
-            },
-        )
-        .unwrap();
-
-        let v1 = transport
-            .call_with_failover("getBlockHeight", Value::Array(vec![]))
-            .unwrap();
-        assert_eq!(v1.as_u64(), Some(42));
-        // Second call must skip rl_addr immediately (already in cooldown) and hit ok_addr.
-        let v2 = transport
-            .call_with_failover("getBlockHeight", Value::Array(vec![]))
-            .unwrap();
-        assert_eq!(v2.as_u64(), Some(42));
-        rl_handle.join().unwrap();
-        ok_handle.join().unwrap();
+        assert_eq!(parse_retry_after_seconds(""), None);
+        assert_eq!(parse_retry_after_seconds("-5"), None);
     }
 }

@@ -52,7 +52,11 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
         )
     } else {
         (
-            RaydiumClmmAdapter::mainnet(slot_skew)?,
+            RaydiumClmmAdapter::new(
+                RaydiumClmmAdapter::DEFAULT_PROGRAM_ID,
+                configured_clmm_tick_arrays(),
+                slot_skew,
+            )?,
             RaydiumCpmmAdapter::mainnet(slot_skew)?,
             KaminoKlendAdapter::mainnet(slot_skew)
                 .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
@@ -73,17 +77,12 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
     } else {
         load_inventory()?
     };
-    let (best_reserve, _active_reserve_accounts) =
-        select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
     let wsol_reserve = best_reserve
-        .get(&WSOL_MINT)
-        .map(|reserve| reserve.key)
-        .or_else(|| {
-            reserves
-                .iter()
-                .find(|reserve| reserve.mint == WSOL_MINT)
-                .map(|r| r.key)
-        });
+        .values()
+        .filter(|reserve| reserve.mint == WSOL_MINT)
+        .max_by_key(|reserve| reserve.available_liquidity)
+        .map(|reserve| reserve.key);
     let candidates = build_candidates(&pools, &best_reserve, wsol_reserve);
     eprintln!(
         "cu_probe: {} two-pool candidates available",
@@ -98,6 +97,7 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
     if let Some(damm) = &damm {
         adapters.push(Arc::new(damm.clone()));
     }
+    adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
     let dex_router = MultiDexRouter::new(adapters)?;
 
     // Devnet DLMM pools are mostly empty, so probe Raydium-legged routes
@@ -178,6 +178,40 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
 /// reported verbatim: `units_consumed` even when the run fails (missing ATAs
 /// and liquidity failures are expected and must not be hidden).
 fn probe_candidate_cu(
+    urls: &[String],
+    candidate: &Candidate,
+    dex: &dyn DexAdapter,
+    flash: &KaminoKlendAdapter,
+    payer_raw: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let mut drift_retries = 0usize;
+    loop {
+        match probe_candidate_cu_once(urls, candidate, dex, flash, payer_raw) {
+            Ok(mut report) => {
+                report["snapshot_drift_retries"] = serde_json::json!(drift_retries);
+                return Ok(report);
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                let snapshot_drift =
+                    reason.contains("changed while discovering its quote account set");
+                if snapshot_drift && drift_retries < 1 {
+                    drift_retries += 1;
+                    eprintln!(
+                        "cu_probe snapshot drift detected; retrying account discovery ({drift_retries}/1)"
+                    );
+                    continue;
+                }
+                if snapshot_drift {
+                    return Err(format!("snapshot drift retry exhausted: {reason}").into());
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn probe_candidate_cu_once(
     urls: &[String],
     candidate: &Candidate,
     dex: &dyn DexAdapter,
@@ -328,6 +362,11 @@ fn probe_candidate_cu(
         ata_setup_instructions: Vec::new(),
         temporary_token_accounts: Vec::new(),
     };
+    let limits = simulation_limits(&plan.loop_def.loan_mint, costs.raw_per_lamport)?;
+    let (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
+    let execution_eligible = cost_quote.costs_complete
+        && plan.net_profit_raw > 0
+        && plan.net_profit_raw >= limits.min_net_profit_raw;
     let simulation =
         match simulate_flash_plan(urls, flash, dex, &view, &plan, &costs, &probe_accounts) {
             Ok(result) => result,
@@ -337,7 +376,6 @@ fn probe_candidate_cu(
                 "transaction_submitted": false,
             }),
         };
-
     Ok(serde_json::json!({
         "event": "cu_probe_candidate",
         "pool_a": candidate.pool_a.to_string(),
@@ -348,12 +386,24 @@ fn probe_candidate_cu(
         "mid_mint": candidate.mid_mint.to_string(),
         "reserve_available": reserve_available.to_string(),
         "loan_amount": plan.loan_amount.to_string(),
+        "quote_leg_a_consumed_input": plan.leg_a.consumed_input.to_string(),
+        "quote_leg_a_amount_out": plan.leg_a.amount_out.to_string(),
+        "quote_leg_b_consumed_input": plan.leg_b.consumed_input.to_string(),
+        "quote_leg_b_amount_out": plan.leg_b.amount_out.to_string(),
+        "min_out_a": min_out_a.to_string(),
+        "min_out_b": min_out_b.to_string(),
+        "gross_profit_raw": plan.gross_profit_raw,
+        "snapshot_slot": view.clock.slot.0,
+        "execution_eligible": execution_eligible,
         "sizing_algorithm": "bounded_exact_quotes_max_net_profit_after_fees",
         "loan_amount_quote_evaluations": sizing.evaluated,
         "loan_amount_candidate_set": sizing.total_candidates,
         "loan_amount_infeasible_candidates": sizing.infeasible,
         "loan_amount_skipped_by_budget": sizing.skipped_by_budget,
         "loan_amount_analytic_seed": sizing.analytic_estimate.map(|amount| amount.to_string()),
+        "min_profitable_input": sizing.min_profitable_input.map(|amount| amount.to_string()),
+        "max_profitable_input": sizing.max_profitable_input.map(|amount| amount.to_string()),
+        "best_net_after_fees": sizing.best_net_after_fees.to_string(),
         "total_repayment": plan.total_repayment.to_string(),
         "net_profit_raw": plan.net_profit_raw,
         "jito_tip_lamports": selected_tip_lamports,
@@ -368,7 +418,10 @@ fn probe_candidate_cu(
         "costs_incomplete_reasons": cost_quote.incomplete_reasons(),
         "network_cost_valuation_source": cost_quote.valuation_source,
         "wsol_price_reserve": candidate.wsol_reserve.map(|key| key.to_string()),
-        "status": classify_profit(plan.net_profit_raw, cost_quote.costs_complete),
+        "status": classify_profit(
+            plan.net_profit_raw.min(sizing.best_net_after_fees),
+            cost_quote.costs_complete,
+        ),
         "simulation": simulation,
     }))
 }

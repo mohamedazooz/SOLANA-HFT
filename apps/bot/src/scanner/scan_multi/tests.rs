@@ -25,6 +25,7 @@ fn two_leg_candidates_deduplicate_reversed_pool_order_for_bellman_search() {
         LoanReserve {
             key: reserve_key,
             mint: loan_mint,
+            ..LoanReserve::default()
         },
     )]);
 
@@ -56,6 +57,7 @@ fn two_leg_dedup_keeps_distinct_loan_mints_and_flash_reserves() {
             LoanReserve {
                 key: reserve_x,
                 mint: mint_x,
+                ..LoanReserve::default()
             },
         ),
         (
@@ -63,6 +65,7 @@ fn two_leg_dedup_keeps_distinct_loan_mints_and_flash_reserves() {
             LoanReserve {
                 key: reserve_y,
                 mint: mint_y,
+                ..LoanReserve::default()
             },
         ),
     ]);
@@ -91,6 +94,7 @@ fn keeps_more_than_fifty_pools_on_every_dex() {
         LoanReserve {
             key: Pubkey::new_from_array([7u8; 32]),
             mint: loan,
+            ..LoanReserve::default()
         },
     )]);
     let mut pools = Vec::new();
@@ -145,46 +149,50 @@ fn zero_per_dex_limit_keeps_full_fallback_pool_universe() {
 }
 
 #[test]
-fn zero_per_dex_limit_keeps_all_routable_pools_and_drops_only_unroutable_ones() {
+fn zero_per_dex_limit_keeps_singleton_intermediate_edges_in_the_route_graph() {
     let loan_mint = Pubkey::new_unique();
-    let intermediate_mint = Pubkey::new_unique();
+    let intermediate_a = Pubkey::new_unique();
+    let intermediate_b = Pubkey::new_unique();
     let reserves = HashMap::from([(
         loan_mint,
         LoanReserve {
             key: Pubkey::new_unique(),
             mint: loan_mint,
+            ..LoanReserve::default()
         },
     )]);
     let pools = vec![
         pool(
             Pubkey::new_unique(),
-            Pubkey::new_unique(),
-            Pubkey::new_unique(),
+            loan_mint,
+            intermediate_a,
             "Meteora-DLMM",
         ),
         pool(
             Pubkey::new_unique(),
-            loan_mint,
-            intermediate_mint,
-            "Meteora-DLMM",
-        ),
-        pool(
-            Pubkey::new_unique(),
-            loan_mint,
-            intermediate_mint,
+            intermediate_a,
+            intermediate_b,
             "Raydium-CLMM",
+        ),
+        pool(
+            Pubkey::new_unique(),
+            intermediate_b,
+            loan_mint,
+            "Raydium-CPMM",
         ),
     ];
 
     let (kept, dropped) = select_monitored_pools(pools, &reserves, 0);
 
+    assert_eq!(kept.len(), 3, "all graph edges must remain available");
+    assert_eq!(dropped, 0, "zero is the unlimited universe setting");
     assert_eq!(
-        kept.len(),
-        2,
-        "all currently routable pools must be retained"
+        kept.iter()
+            .map(|entry| entry.key)
+            .collect::<HashSet<_>>()
+            .len(),
+        3
     );
-    assert_eq!(dropped, 1, "only the non-routable singleton is dropped");
-    assert!(kept.iter().all(|entry| entry.mint_x == loan_mint));
 }
 
 fn pool(key: Pubkey, mint_x: Pubkey, mint_y: Pubkey, dex: &'static str) -> Pool {
@@ -223,8 +231,7 @@ fn websocket_burst_coalesces_updates_and_re_evaluates_every_affected_route() {
             coalesced += merged;
         }
 
-        let batch: Vec<usize> = dirty_routes.iter().copied().collect();
-        dirty_routes.clear();
+        let batch: Vec<usize> = std::mem::take(&mut dirty_routes).into_iter().collect();
         reevaluations += batch.len();
         for route in batch {
             assert!(dirty_since.remove(&route).is_some());
@@ -350,6 +357,62 @@ fn exact_quote_selection_round_robins_dex_pairs_and_ranks_weaker_leg() {
 }
 
 #[test]
+fn same_mint_kamino_reserve_alternatives_are_kept_and_cheapest_fresh_reserve_is_scheduled_first() {
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+    let pools = vec![
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), mint_x, mint_y, "Raydium-CLMM"),
+    ];
+    let cheap_key = Pubkey::new_unique();
+    let expensive_key = Pubkey::new_unique();
+    let stale_free_key = Pubkey::new_unique();
+    let cheap = LoanReserve {
+        key: cheap_key,
+        mint: mint_x,
+        flash_fee_sf: 10,
+        available_liquidity: 5_000_000,
+        price_fresh: true,
+    };
+    let expensive = LoanReserve {
+        key: expensive_key,
+        mint: mint_x,
+        flash_fee_sf: 1_000,
+        available_liquidity: 50_000_000,
+        price_fresh: true,
+    };
+    let stale_free = LoanReserve {
+        key: stale_free_key,
+        mint: mint_x,
+        flash_fee_sf: 0,
+        available_liquidity: 100_000_000,
+        price_fresh: false,
+    };
+    let reserves = HashMap::from([
+        (cheap_key, cheap),
+        (expensive_key, expensive),
+        (stale_free_key, stale_free),
+    ]);
+
+    let mut all_candidates = build_candidates(&pools, &reserves, None);
+    assert_eq!(
+        all_candidates.len(),
+        3,
+        "the route graph must retain every Reserve variant for the same loan mint"
+    );
+    prioritize_candidates_with_reserves(&mut all_candidates, &reserves);
+    assert_eq!(all_candidates[0].flash_reserve, cheap_key);
+
+    let (bounded, _) = build_candidates_bounded(&pools, &reserves, None, 1);
+    assert_eq!(
+        bounded.len(),
+        1,
+        "one-candidate budget still retains the lower-fee Reserve first"
+    );
+    assert_eq!(bounded[0].flash_reserve, cheap_key);
+}
+
+#[test]
 fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
     let mint_x = Pubkey::new_unique();
     let mint_y = Pubkey::new_unique();
@@ -359,6 +422,7 @@ fn cross_dex_routes_are_prioritized_but_same_dex_routes_remain() {
     let reserve = LoanReserve {
         key: Pubkey::new_unique(),
         mint: mint_x,
+        ..LoanReserve::default()
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
     let routes = build_candidates(&[dlmm_a, dlmm_b, clmm], &reserves, None);
@@ -379,10 +443,12 @@ fn cross_dex_pool_pair_is_scheduled_once_per_distinct_loan_mint() {
     let reserve_x = LoanReserve {
         key: Pubkey::new_unique(),
         mint: mint_x,
+        ..LoanReserve::default()
     };
     let reserve_y = LoanReserve {
         key: Pubkey::new_unique(),
         mint: mint_y,
+        ..LoanReserve::default()
     };
     let reserves = HashMap::from([(mint_x, reserve_x), (mint_y, reserve_y)]);
     let routes = build_candidates(&[dlmm.clone(), clmm.clone()], &reserves, None);
@@ -415,6 +481,7 @@ fn ignores_duplicate_rows_for_the_same_pool() {
     let reserve = LoanReserve {
         key: Pubkey::new_unique(),
         mint: mint_x,
+        ..LoanReserve::default()
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
     assert!(build_candidates(&[only.clone(), only], &reserves, None).is_empty());
@@ -428,19 +495,21 @@ fn ignores_single_pool_pairs_and_same_pool_routes() {
     let reserve = LoanReserve {
         key: Pubkey::new_unique(),
         mint: mint_x,
+        ..LoanReserve::default()
     };
     let reserves = HashMap::from([(mint_x, reserve)]);
     assert!(build_candidates(&[only], &reserves, None).is_empty());
 }
 
 #[test]
-fn routable_pool_selection_prioritizes_multi_pool_pairs_across_all_tokens() {
+fn explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs() {
     let sol = Pubkey::new_unique();
     let token_a = Pubkey::new_unique();
     let token_b = Pubkey::new_unique();
     let reserve = LoanReserve {
         key: Pubkey::new_unique(),
         mint: sol,
+        ..LoanReserve::default()
     };
     let reserves = HashMap::from([(sol, reserve)]);
 
@@ -452,14 +521,128 @@ fn routable_pool_selection_prioritizes_multi_pool_pairs_across_all_tokens() {
     pair_leg_2.rank = 500;
 
     let (selected, dropped) = select_monitored_pools(
-        vec![singleton, pair_leg_1.clone(), pair_leg_2.clone()],
+        vec![singleton.clone(), pair_leg_1.clone(), pair_leg_2.clone()],
         &reserves,
         1,
     );
     assert_eq!(dropped, 1);
     assert_eq!(selected.len(), 2);
-    assert!(selected.iter().any(|p| p.key == pair_leg_1.key));
+    assert!(selected.iter().any(|p| p.key == singleton.key));
     assert!(selected.iter().any(|p| p.key == pair_leg_2.key));
+    assert!(!selected.iter().any(|p| p.key == pair_leg_1.key));
+}
+
+#[test]
+fn global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans() {
+    let loan_mint = Pubkey::new_unique();
+    let middle_a = Pubkey::new_unique();
+    let middle_b = Pubkey::new_unique();
+    let flash_reserve = Pubkey::new_unique();
+    let wsol_price_reserve = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: flash_reserve,
+        mint: loan_mint,
+        flash_fee_sf: 1,
+        available_liquidity: 10_000_000,
+        price_fresh: true,
+    };
+    let pools = vec![
+        pool(Pubkey::new_unique(), loan_mint, middle_a, "Meteora-DLMM"),
+        pool(Pubkey::new_unique(), middle_a, middle_b, "Raydium-CLMM"),
+        pool(Pubkey::new_unique(), middle_b, loan_mint, "Raydium-CPMM"),
+    ];
+
+    let (candidates, limit_reached) = build_global_candidates(
+        &pools,
+        &HashMap::from([(flash_reserve, reserve)]),
+        Some(wsol_price_reserve),
+        4,
+        16,
+        16,
+    );
+
+    assert!(!limit_reached);
+    assert!(!candidates.is_empty());
+    assert!(candidates.iter().all(|candidate| {
+        candidate.loan_mint == loan_mint
+            && candidate.flash_reserve == flash_reserve
+            && candidate.wsol_reserve == Some(wsol_price_reserve)
+            && candidate.route_hops.len() == 3
+            && candidate.route_dexes.len() == 3
+    }));
+}
+
+#[test]
+fn global_route_builder_can_discover_more_than_four_cycles_per_wsol_reserve() {
+    let reserve_key = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: reserve_key,
+        mint: WSOL_MINT,
+        flash_fee_sf: 1,
+        available_liquidity: 100_000_000,
+        price_fresh: false,
+    };
+    let mut pools = Vec::new();
+    for _ in 0..6 {
+        let middle = Pubkey::new_unique();
+        pools.push(pool(
+            Pubkey::new_unique(),
+            WSOL_MINT,
+            middle,
+            "Raydium-CLMM",
+        ));
+        pools.push(pool(
+            Pubkey::new_unique(),
+            middle,
+            WSOL_MINT,
+            "Meteora-DLMM",
+        ));
+    }
+
+    let (candidates, limit_reached) = build_global_candidates(
+        &pools,
+        &HashMap::from([(reserve_key, reserve)]),
+        None,
+        4,
+        64,
+        32,
+    );
+
+    assert!(!limit_reached);
+    assert!(candidates.len() >= 6);
+    assert!(candidates
+        .iter()
+        .all(|candidate| candidate.flash_reserve == reserve_key));
+}
+
+#[test]
+fn global_route_builder_rejects_non_wsol_reserves_without_fresh_cost_valuation() {
+    let loan_mint = Pubkey::new_unique();
+    let middle = Pubkey::new_unique();
+    let flash_reserve = Pubkey::new_unique();
+    let reserve = LoanReserve {
+        key: flash_reserve,
+        mint: loan_mint,
+        available_liquidity: 10_000_000,
+        price_fresh: false,
+        ..LoanReserve::default()
+    };
+    let pools = vec![
+        pool(Pubkey::new_unique(), loan_mint, middle, "Raydium-CLMM"),
+        pool(Pubkey::new_unique(), middle, loan_mint, "Meteora-DLMM"),
+    ];
+
+    let (candidates, limit_reached) = build_global_candidates(
+        &pools,
+        &HashMap::from([(flash_reserve, reserve)]),
+        None,
+        4,
+        16,
+        16,
+    );
+
+    assert!(candidates.is_empty());
+    assert!(!limit_reached);
 }
 
 #[test]
@@ -591,21 +774,21 @@ fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
 }
 
 #[test]
-fn dirty_budget_skips_in_flight_routes_and_keeps_them_dirty() {
+fn in_flight_dirty_routes_are_not_submitted_twice() {
     let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
-    let in_flight: HashSet<usize> = [1, 2, 4].into_iter().collect();
+    let in_flight = HashSet::from([1usize, 4]);
     let mut cursor = 0usize;
 
     assert_eq!(
         take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
-        vec![0, 3]
+        vec![0, 2]
     );
-    assert_eq!(dirty_routes, [1usize, 2, 4, 5].into_iter().collect());
+    assert_eq!(dirty_routes, BTreeSet::from([1, 3, 4, 5]));
     assert_eq!(
-        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 2, &mut cursor),
-        vec![5]
+        take_dirty_budget_excluding(&mut dirty_routes, &in_flight, 3, &mut cursor),
+        vec![3, 5]
     );
-    assert_eq!(dirty_routes, [1usize, 2, 4].into_iter().collect());
+    assert_eq!(dirty_routes, BTreeSet::from([1, 4]));
 }
 
 #[test]
@@ -794,7 +977,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 output_transfer_fee: 0,
                 execution_price_x64: None,
                 spot_price_x64: None,
-                price_impact_bps: None,
+                price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::X_TO_Y,
                 end_bin: None,
@@ -815,7 +998,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 output_transfer_fee: 0,
                 execution_price_x64: None,
                 spot_price_x64: None,
-                price_impact_bps: None,
+                price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::Y_TO_X,
                 end_bin: None,
@@ -926,6 +1109,62 @@ fn websocket_account_updates_are_classified_by_owner_and_layout() {
         ),
         WsAccountUpdateRole::OtherDependency
     );
+}
+
+#[test]
+fn event_priority_quotes_updated_routes_before_stale_dirty_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
+    let mut event_priority_routes = HashSet::from([4usize, 5]);
+    let in_flight = HashSet::new();
+    let mut cursor = 0usize;
+
+    assert_eq!(
+        take_dirty_budget_preferring_events(
+            &mut dirty_routes,
+            &mut event_priority_routes,
+            &in_flight,
+            3,
+            &mut cursor,
+        ),
+        vec![4, 5, 0]
+    );
+    assert_eq!(dirty_routes, BTreeSet::from([1, 2, 3]));
+    assert!(event_priority_routes.is_empty());
+}
+
+#[test]
+fn event_priority_keeps_one_fairness_slot_for_stale_dirty_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..5).collect();
+    let mut event_priority_routes = HashSet::from([3usize, 4]);
+    let in_flight = HashSet::new();
+    let mut cursor = 0usize;
+
+    let batch = take_dirty_budget_preferring_events(
+        &mut dirty_routes,
+        &mut event_priority_routes,
+        &in_flight,
+        2,
+        &mut cursor,
+    );
+    assert_eq!(batch, vec![3, 0]);
+    assert!(dirty_routes.contains(&4));
+    assert!(event_priority_routes.contains(&4));
+}
+
+#[test]
+fn discovery_funnel_counts_near_miss_and_simulation_statuses() {
+    let mut status_counts = std::collections::BTreeMap::new();
+    status_counts.insert(
+        "positive_candidate_below_minimum_net_profit_floor".to_string(),
+        2,
+    );
+    status_counts.insert("positive_candidate_simulation_passed".to_string(), 1);
+    status_counts.insert("no_positive_size_after_modeled_costs".to_string(), 7);
+    let funnel = super::run::discovery_funnel_counts(&status_counts);
+    assert_eq!(funnel["positive_below_minimum_net_profit_floor"], 2);
+    assert_eq!(funnel["positive_simulation_passed"], 1);
+    assert_eq!(funnel["no_positive_size_after_modeled_costs"], 7);
+    assert_eq!(funnel["quote_rejected"], 0);
 }
 
 #[test]
@@ -1073,4 +1312,95 @@ fn multi_hop_token_accounts_reject_mint_missing_from_snapshot() {
     let error = simulation::multi_hop_token_accounts(&payer, &route, &view)
         .expect_err("mint missing from snapshot must fail closed");
     assert!(error.to_string().contains("missing from quote snapshot"));
+}
+
+#[test]
+fn simulation_limits_follow_engine_slippage_unless_scan_override_is_set() {
+    let _guard = EnvRestore::capture(&["MAX_SLIPPAGE_BPS", "SCAN_SIMULATION_SLIPPAGE_BPS"]);
+    std::env::set_var("MAX_SLIPPAGE_BPS", "50");
+    std::env::remove_var("SCAN_SIMULATION_SLIPPAGE_BPS");
+    let loan_mint = Pubkey::new_unique();
+    let limits = simulation_limits(&loan_mint, Some((1, 1))).expect("engine slippage");
+    assert_eq!(limits.max_slippage_bps, 50);
+
+    std::env::set_var("SCAN_SIMULATION_SLIPPAGE_BPS", "15");
+    let overridden = simulation_limits(&loan_mint, Some((1, 1))).expect("scan override");
+    assert_eq!(overridden.max_slippage_bps, 15);
+
+    std::env::set_var("SCAN_SIMULATION_SLIPPAGE_BPS", "10000");
+    let error = simulation_limits(&loan_mint, Some((1, 1))).expect_err("invalid slippage");
+    assert!(error.to_string().contains("SCAN_SIMULATION_SLIPPAGE_BPS"));
+}
+
+#[test]
+fn pool_drift_error_asks_for_a_fresh_snapshot_retry() {
+    let pool = Pubkey::new_unique();
+    let before = SnapshotView::new(
+        ClockContext {
+            slot: Slot(1),
+            epoch: 1,
+            unix_timestamp: 1,
+        },
+        HashMap::from([(
+            pool,
+            AccountSnapshot {
+                pubkey: pool,
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from(vec![1u8, 2, 3]),
+                slot: Slot(1),
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(1),
+            },
+        )]),
+    );
+    let after = SnapshotView::new(
+        ClockContext {
+            slot: Slot(2),
+            epoch: 1,
+            unix_timestamp: 2,
+        },
+        HashMap::from([(
+            pool,
+            AccountSnapshot {
+                pubkey: pool,
+                owner: Pubkey::new_unique(),
+                data: std::sync::Arc::from(vec![9u8, 9, 9]),
+                slot: Slot(2),
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("test"),
+                received_at_ns: arb_types::UnixTimestampNs(2),
+            },
+        )]),
+    );
+    let error = ensure_pool_unchanged(&before, &after, &pool).expect_err("drift");
+    assert!(error
+        .to_string()
+        .contains("changed while discovering its quote account set"));
+}
+
+struct EnvRestore {
+    previous: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvRestore {
+    fn capture(keys: &[&'static str]) -> Self {
+        Self {
+            previous: keys
+                .iter()
+                .map(|key| (*key, std::env::var(key).ok()))
+                .collect(),
+        }
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }

@@ -186,7 +186,7 @@ const { flashBorrowIx, flashRepayIx } = getFlashLoanInstructions({
 
 `borrowIxIndex: 0` says that the flash borrow instruction is at index 0 in the transaction. The SDK uses this to validate that repayment occurs in the same transaction.
 
-The flash repay takes the amount plus the reserve’s flash loan fee (`reserve.state.config.fees.flashLoanFeeSf`, 0.001% for USDC on the SOL/BTC Market). The wallet must already hold enough USDC in that token account to pay the fee, or the repay fails with insufficient funds.
+The flash repay takes the amount plus the reserve flash loan fee from the live field `reserve.state.config.fees.flashLoanFeeSf`, encoded as U68F60. `u64::MAX` means flash loans are disabled. The captured tutorial's 0.001% figure is a market example for USDC on the SOL/BTC Market, not a global constant. The wallet must already hold enough tokens to pay the live fee, or the repay fails with insufficient funds. Captured `04-REFERENCES/Kamino-Finance-klend-programs-klend-src-lending_market-flash_ixs.rs` checks constraints and forbids CPI; it does not compute the fee. The helper `04-REFERENCES/Kamino-Finance-klend-libs-klend-interface-src-helpers-flash.rs` builds the borrow/repay pair and does not compute the fee. Corrected 2026-12-20 from https://docs.kamino.com/build/borrow/multiply/flash-loans and the captured program source.
 
 5
 

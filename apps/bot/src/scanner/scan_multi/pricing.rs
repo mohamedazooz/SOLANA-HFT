@@ -59,6 +59,48 @@ impl ExternalCostQuote {
     }
 }
 
+/// Return the same effective profit floor used by the live engine. The
+/// scanner-specific raw floor may tighten, but never weaken, the global floor.
+pub(super) fn configured_minimum_profit_raw(
+    loan_mint: Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Result<i128, Box<dyn Error>> {
+    let read_raw_floor = |name: &str| -> Result<i128, Box<dyn Error>> {
+        match std::env::var(name) {
+            Ok(value) => {
+                let parsed = value.parse::<i128>().map_err(|error| {
+                    format!("{name} must be a non-negative integer raw amount: {error}")
+                })?;
+                if parsed < 0 || parsed > i128::from(u64::MAX) {
+                    return Err(format!("{name} must be within 0..=u64::MAX").into());
+                }
+                Ok(parsed)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let read_lamport_floor = || -> Result<u64, Box<dyn Error>> {
+        match std::env::var("MIN_NET_PROFIT_LAMPORTS") {
+            Ok(value) => value.parse::<u64>().map_err(|error| {
+                format!("MIN_NET_PROFIT_LAMPORTS must be a non-negative integer: {error}").into()
+            }),
+            Err(std::env::VarError::NotPresent) => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let raw_floor =
+        read_raw_floor("MIN_NET_PROFIT_RAW")?.max(read_raw_floor("SCAN_MIN_NET_PROFIT_RAW")?);
+    let lamport_floor = read_lamport_floor()?;
+    arb_strategy::effective_min_net_profit_raw(
+        raw_floor,
+        lamport_floor,
+        &loan_mint,
+        raw_per_lamport,
+    )
+    .map_err(Into::into)
+}
 fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
     match std::env::var(name) {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -79,7 +121,15 @@ fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
     }
 }
 
-fn priority_fee_quote() -> Result<(u64, String, usize, u16, bool), Box<dyn Error>> {
+struct PriorityFeeQuote {
+    lamports: u64,
+    source: String,
+    sample_count: usize,
+    percentile_bps: u16,
+    configured: bool,
+}
+
+fn priority_fee_quote() -> Result<PriorityFeeQuote, Box<dyn Error>> {
     let (cap_lamports, cap_configured) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
     let (cu_limit_raw, cu_limit_configured) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
     let cu_limit = u32::try_from(cu_limit_raw).map_err(|_| "COMPUTE_UNIT_LIMIT exceeds u32")?;
@@ -101,23 +151,23 @@ fn priority_fee_quote() -> Result<(u64, String, usize, u16, bool), Box<dyn Error
     let (fixed_scan_fee, fixed_scan_configured) =
         configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     if fixed_scan_fee > 0 {
-        return Ok((
-            fixed_scan_fee.min(cap_lamports),
-            "scan-fixed-override".to_string(),
-            0,
-            0,
-            fixed_scan_configured && cap_configured,
-        ));
+        return Ok(PriorityFeeQuote {
+            lamports: fixed_scan_fee.min(cap_lamports),
+            source: "scan-fixed-override".to_string(),
+            sample_count: 0,
+            percentile_bps: 0,
+            configured: fixed_scan_configured && cap_configured,
+        });
     }
 
     let configured = cap_configured && cu_limit_configured && cu_price_configured;
-    Ok((
-        conservative_cap,
-        "configured-cu-price-cap-no-http-polling".to_string(),
-        0,
-        0,
+    Ok(PriorityFeeQuote {
+        lamports: conservative_cap,
+        source: "configured-cu-price-cap-no-http-polling".to_string(),
+        sample_count: 0,
+        percentile_bps: 0,
         configured,
-    ))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,19 +247,19 @@ pub(super) fn external_costs(
     loop_def: &ArbLoop,
     mid_mint: Pubkey,
     wsol_reserve: Option<Pubkey>,
-    _writable_pool_accounts: &[Pubkey],
+    writable_pool_accounts: &[Pubkey],
 ) -> Result<ExternalCostQuote, Box<dyn Error>> {
     let (base_fee_lamports, base_fee_configured) = configured_lamports(
         "SCAN_BASE_FEE_LAMPORTS",
         arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
     )?;
-    let (
-        priority_fee_lamports,
-        priority_fee_source,
-        priority_fee_sample_count,
-        priority_fee_percentile_bps,
-        priority_fee_configured,
-    ) = priority_fee_quote()?;
+    let PriorityFeeQuote {
+        lamports: priority_fee_lamports,
+        source: priority_fee_source,
+        sample_count: priority_fee_sample_count,
+        percentile_bps: priority_fee_percentile_bps,
+        configured: priority_fee_configured,
+    } = priority_fee_quote()?;
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.
@@ -245,8 +295,12 @@ pub(super) fn external_costs(
     } else if let Some(wsol_reserve) = wsol_reserve {
         match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
             Ok(ratio) => (Some(ratio), "kamino-reserve"),
-            Err(_) if mid_mint == WSOL_MINT => {
-                if let Some(ratio) = infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+            Err(_) => {
+                if let Some(ratio) =
+                    infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT).or_else(|| {
+                        quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts)
+                    })
+                {
                     valuation_fallback_reason =
                         Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
                     (Some(ratio), "route-wsol-bridge-fallback")
@@ -257,10 +311,11 @@ pub(super) fn external_costs(
                     ).into());
                 }
             }
-            Err(error) => return Err(error),
         }
-    } else if mid_mint == WSOL_MINT {
-        match infer_non_wsol_ratio(dex, view, loop_def, mid_mint) {
+    } else if mid_mint == WSOL_MINT || loop_def.loan_mint != WSOL_MINT {
+        match infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT)
+            .or_else(|| quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts))
+        {
             Some(ratio) => (Some(ratio), "route-wsol-bridge"),
             None => (None, "route-wsol-bridge-unavailable"),
         }
@@ -428,6 +483,54 @@ fn infer_non_wsol_ratio(
         rate_b
     };
     reduce_fraction(conservative.0, conservative.1)
+}
+
+/// Conservative loan-mint raw units per lamport from an exact WSOL quote on
+/// whichever route pool actually trades the loan mint against WSOL.
+fn quote_wsol_bridge_ratio(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loop_def: &ArbLoop,
+    route_pools: &[Pubkey],
+) -> Option<(u64, u64)> {
+    const PROBE_LAMPORTS: u64 = 1_000_000_000;
+    let mut pools = Vec::with_capacity(route_pools.len().saturating_add(2));
+    pools.extend(route_pools.iter().copied());
+    pools.push(loop_def.pool_a);
+    pools.push(loop_def.pool_b);
+    pools.sort_unstable();
+    pools.dedup();
+    for pool in pools {
+        let Ok(pair) = dex.pool_mints(&pool, view) else {
+            continue;
+        };
+        if pair.other(&WSOL_MINT) != Some(loop_def.loan_mint) {
+            continue;
+        }
+        if let Ok(direction) = swap_for_input(pair, WSOL_MINT) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    return reduce_fraction(
+                        u128::from(quote.amount_out),
+                        u128::from(PROBE_LAMPORTS),
+                    );
+                }
+            }
+        }
+        // The probe snapshot is discovered in the loan-input direction, so the
+        // reverse WSOL quote can miss tick arrays. Invert a loan->WSOL quote.
+        let Ok(direction) = swap_for_input(pair, loop_def.loan_mint) else {
+            continue;
+        };
+        let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) else {
+            continue;
+        };
+        if quote.amount_out == 0 {
+            continue;
+        }
+        return reduce_fraction(u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out));
+    }
+    None
 }
 
 pub(super) fn configured_lamports(name: &str, default: u64) -> Result<(u64, bool), Box<dyn Error>> {

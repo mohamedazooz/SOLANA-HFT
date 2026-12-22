@@ -63,6 +63,9 @@ pub const MIN_BUNDLE_TIP_LAMPORTS: u64 = 1_000;
 /// Maximum compute units the runtime grants a transaction.
 pub const MAX_COMPUTE_UNIT_LIMIT: u32 = 1_400_000;
 
+/// Maximum loaded accounts data size the runtime grants a transaction (64 MiB).
+pub const MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES: u32 = 64 * 1024 * 1024;
+
 const ASSOCIATED_TOKEN_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const SYSTEM_PROGRAM_ID: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
@@ -455,11 +458,13 @@ impl V1Budget {
                 max: MAX_COMPUTE_UNIT_LIMIT,
             }));
         }
-        if self.loaded_accounts_data_size_limit == 0 {
-            return Err(ArbError::Transaction(TransactionError::Compile(
-                "loaded_accounts_data_size_limit must be > 0: v1 budgets zero when unset"
-                    .to_string(),
-            )));
+        if self.loaded_accounts_data_size_limit == 0
+            || self.loaded_accounts_data_size_limit > MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES
+        {
+            return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                "loaded_accounts_data_size_limit {} must be in 1..={MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES}",
+                self.loaded_accounts_data_size_limit
+            ))));
         }
         if let Some(heap) = self.heap_size {
             let valid = heap % 1024 == 0 && (32 * 1024..=256 * 1024).contains(&heap);
@@ -847,6 +852,27 @@ pub fn compose_flash_arb(
     )
 }
 
+fn append_dont_front_account(
+    ix: &mut Instruction,
+    dont_front_account: Option<Pubkey>,
+) -> ArbResult<()> {
+    let Some(dont_front) = dont_front_account else {
+        return Ok(());
+    };
+    if !dont_front.to_string().starts_with("jitodontfront") {
+        return Err(ArbError::Transaction(TransactionError::Compile(format!(
+            "dont_front_account {dont_front} must start with \"jitodontfront\""
+        ))));
+    }
+    if !ix.accounts.iter().any(|m| m.pubkey == dont_front) {
+        ix.accounts
+            .push(solana_instruction::AccountMeta::new_readonly(
+                dont_front, false,
+            ));
+    }
+    Ok(())
+}
+
 /// Compose the full flash-loan arbitrage transaction with explicit signature fee
 /// configuration and optional Jito `jitodontfront` sandwich protection account.
 #[allow(clippy::too_many_arguments)]
@@ -929,15 +955,7 @@ pub fn compose_flash_arb_with_options(
         &accounts.user_mid_ata,
         &accounts.user_loan_ata,
     )?;
-    if let Some(dont_front) = options.dont_front_account {
-        if !swap_b.accounts.iter().any(|m| m.pubkey == dont_front) {
-            swap_b
-                .accounts
-                .push(solana_instruction::AccountMeta::new_readonly(
-                    dont_front, false,
-                ));
-        }
-    }
+    append_dont_front_account(&mut swap_b, options.dont_front_account)?;
 
     instructions.push(borrow_ix);
     instructions.push(swap_a);
@@ -1101,15 +1119,7 @@ pub fn compose_multi_hop_flash_arb(
             &token_out,
         )?;
         if idx + 1 == hop_count {
-            if let Some(dont_front) = options.dont_front_account {
-                if !swap_ix.accounts.iter().any(|m| m.pubkey == dont_front) {
-                    swap_ix
-                        .accounts
-                        .push(solana_instruction::AccountMeta::new_readonly(
-                            dont_front, false,
-                        ));
-                }
-            }
+            append_dont_front_account(&mut swap_ix, options.dont_front_account)?;
         }
         instructions.push(swap_ix);
     }
@@ -1168,7 +1178,12 @@ pub fn seal_message_v1(
             max: TX_V1_MAX_SIZE,
         }));
     }
-    let _ = constraints.max_priority_fee_lamports;
+    if budget.priority_fee_lamports > constraints.max_priority_fee_lamports {
+        return Err(ArbError::Transaction(TransactionError::Compile(format!(
+            "priority fee {} exceeds max_priority_fee_lamports {}",
+            budget.priority_fee_lamports, constraints.max_priority_fee_lamports
+        ))));
+    }
     // The v1 compiler deduplicates the static address list (SIMD-0296
     // requires unique message addresses); repeated references to the same
     // address inside one instruction's metas are legal and compile to the
@@ -1206,10 +1221,10 @@ pub fn seal_message_v1(
 
     let num_signatures = message.header.num_required_signatures;
     let size_bytes = 1 + message.size() + usize::from(num_signatures) * SIGNATURE_SIZE;
-    if size_bytes > TX_V1_MAX_SIZE {
+    if size_bytes > constraints.max_message_size {
         return Err(ArbError::Transaction(TransactionError::TooLarge {
             size: size_bytes,
-            max: TX_V1_MAX_SIZE,
+            max: constraints.max_message_size,
         }));
     }
 
@@ -1576,19 +1591,23 @@ mod tests {
     }
 
     #[test]
-    fn priority_fee_above_configured_cap_still_seals() {
+    fn priority_fee_above_configured_cap_is_rejected() {
         let budget = V1Budget {
             priority_fee_lamports: 2_000_000,
             ..budget()
         };
-        seal_message_v1(
+        let err = seal_message_v1(
             &Pubkey::new_unique(),
             &tip_transfer(),
             &budget,
             blockhash(),
             &constraints(),
         )
-        .expect("priority fee cap no longer blocks sealing");
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("max_priority_fee_lamports"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
@@ -2383,5 +2402,66 @@ mod tests {
             error.to_string().contains("64"),
             "V1 must reject oversized inline account sets, not downgrade: {error}"
         );
+    }
+
+    #[test]
+    fn seal_message_v1_enforces_priority_fee_and_message_size_constraints() {
+        let payer = Pubkey::new_unique();
+        let dest = Pubkey::new_unique();
+        let ixs = vec![system_instruction::transfer(&payer, &dest, 1_000)];
+
+        let mut tight_fee = constraints();
+        tight_fee.max_priority_fee_lamports = budget().priority_fee_lamports - 1;
+        let fee_err =
+            seal_message_v1(&payer, &ixs, &budget(), blockhash(), &tight_fee).unwrap_err();
+        assert!(
+            fee_err.to_string().contains("max_priority_fee_lamports"),
+            "unexpected error: {fee_err}"
+        );
+
+        let mut tight_size = constraints();
+        tight_size.max_message_size = 32;
+        let size_err =
+            seal_message_v1(&payer, &ixs, &budget(), blockhash(), &tight_size).unwrap_err();
+        assert!(
+            matches!(
+                size_err,
+                ArbError::Transaction(TransactionError::TooLarge { max: 32, .. })
+            ),
+            "unexpected error: {size_err}"
+        );
+    }
+
+    #[test]
+    fn v1_budget_rejects_loaded_accounts_data_size_above_64mib() {
+        let mut oversized = budget();
+        oversized.loaded_accounts_data_size_limit = MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES + 1;
+        assert!(oversized.validate().is_err());
+
+        let mut at_cap = budget();
+        at_cap.loaded_accounts_data_size_limit = MAX_LOADED_ACCOUNTS_DATA_SIZE_BYTES;
+        assert!(at_cap.validate().is_ok());
+    }
+
+    #[test]
+    fn append_dont_front_account_requires_jitodontfront_prefix() {
+        let program = Pubkey::new_unique();
+        let mut ix = Instruction::new_with_bytes(program, &[1], vec![]);
+        let invalid = Pubkey::new_unique();
+        let err = append_dont_front_account(&mut ix, Some(invalid)).unwrap_err();
+        assert!(
+            err.to_string().contains("jitodontfront"),
+            "unexpected error: {err}"
+        );
+        assert!(ix.accounts.is_empty());
+
+        let valid: Pubkey = "jitodontfront111111111111111111111111111111"
+            .parse()
+            .expect("valid jitodontfront pubkey");
+        append_dont_front_account(&mut ix, Some(valid)).unwrap();
+        assert_eq!(ix.accounts.len(), 1);
+        assert_eq!(ix.accounts[0].pubkey, valid);
+        assert!(!ix.accounts[0].is_writable);
+        assert!(!ix.accounts[0].is_signer);
     }
 }

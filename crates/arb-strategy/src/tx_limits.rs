@@ -356,7 +356,7 @@ mod tests {
             end_bin: None,
             execution_price_x64: None,
             spot_price_x64: None,
-            price_impact_bps: None,
+            price_impact_bps: Some(0),
             next_initialized_tick: None,
             traversed_aux_accounts: Vec::new(),
             required_accounts: Vec::new(),

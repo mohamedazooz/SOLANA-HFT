@@ -32,6 +32,9 @@ pub struct ClmmPoolState {
     pub tick_current: i32,
     pub status: u8,
     pub fee_on: u8,
+    /// Optional u16 PDA seed used by create_customizable_pool_v2.
+    /// Zero preserves the legacy PoolState PDA seed list.
+    pub seed_index: u16,
     pub open_time: u64,
     /// `dynamic_fee_info != default` (pool has dynamic fee enabled).
     pub dynamic_fee_enabled: bool,
@@ -53,6 +56,7 @@ pub(super) mod pool_layout {
     pub const TICK_CURRENT: usize = 269;
     pub const STATUS: usize = 389;
     pub const FEE_ON: usize = 390;
+    pub const SEED_INDEX: usize = 391;
     pub const TICK_ARRAY_BITMAP: usize = 904;
     pub const OPEN_TIME: usize = 1080;
     pub const DYNAMIC_FEE_INFO: usize = 1096;
@@ -182,9 +186,11 @@ impl ClmmDynamicFeeInfo {
             .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rounding overflow".into()))?
             / denominator;
         let surcharge = u32::try_from(surcharge.min(100_000)).unwrap_or(100_000);
-        // Checked addition: a corrupt `base_fee_rate` above the cap must be
-        // rejected explicitly, not silently clamped by saturation. The
-        // on-chain cap of 100_000 still applies to the summed rate.
+        if base_fee_rate > 100_000 {
+            return Err(ArbError::Protocol(format!(
+                "clmm: base fee rate {base_fee_rate} exceeds 100_000 cap"
+            )));
+        }
         let total = base_fee_rate
             .checked_add(surcharge)
             .ok_or_else(|| ArbError::Protocol("clmm: dynamic fee rate overflow".into()))?;
@@ -256,6 +262,20 @@ impl ClmmPoolState {
             tick_current: read_i32(data, pool_layout::TICK_CURRENT)?,
             status: data[pool_layout::STATUS],
             fee_on: data[pool_layout::FEE_ON],
+            seed_index: u16::from_le_bytes(
+                data.get(pool_layout::SEED_INDEX..pool_layout::SEED_INDEX + 2)
+                    .ok_or(ArbError::Decode(DecodeError::TooShort {
+                        need: pool_layout::SEED_INDEX + 2,
+                        got: data.len(),
+                    }))?
+                    .try_into()
+                    .map_err(|_| {
+                        ArbError::Decode(DecodeError::Malformed {
+                            field: "pool_seed_index",
+                            reason: "field is not 2 bytes".into(),
+                        })
+                    })?,
+            ),
             open_time: read_u64(data, pool_layout::OPEN_TIME)?,
             dynamic_fee_enabled,
             dynamic_fee_info,
@@ -328,5 +348,29 @@ impl ClmmAmmConfig {
             trade_fee_rate: rate(47)?,
             fund_fee_rate: rate(53)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fee_rate_rejects_corrupt_base_fee_above_cap() {
+        let info = ClmmDynamicFeeInfo {
+            volatility_accumulator: 0,
+            filter_period: 1,
+            decay_period: 10,
+            reduction_factor: 5000,
+            dynamic_fee_control: 1000,
+            max_volatility_accumulator: 100_000,
+            last_update_timestamp: 0,
+            tick_spacing_index_reference: 0,
+            volatility_reference: 0,
+        };
+        assert_eq!(info.fee_rate(10, 2_500).unwrap(), 2_500);
+        assert_eq!(info.fee_rate(10, 100_000).unwrap(), 100_000);
+        let err = info.fee_rate(10, 100_001).unwrap_err();
+        assert!(err.to_string().contains("exceeds 100_000 cap"), "{err}");
     }
 }

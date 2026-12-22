@@ -102,10 +102,11 @@ pub(crate) fn validate_config_with_live_authorization(
     if cfg.cluster == Cluster::MainnetBeta
         && cfg.enable_live_submit
         && cfg.risk.min_net_profit_raw == 0
+        && cfg.risk.min_net_profit_lamports == 0
     {
         return Err(ConfigError::InvalidValue {
-            field: "risk.min_net_profit_raw",
-            reason: "must be > 0 for live mainnet-beta; configure a positive raw-unit profit floor before enabling live submission".to_string(),
+            field: "risk.min_net_profit_raw / risk.min_net_profit_lamports",
+            reason: "configure a positive raw loan-mint floor or a positive WSOL-equivalent MIN_NET_PROFIT_LAMPORTS floor before enabling live submission".to_string(),
         }
         .into());
     }

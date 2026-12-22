@@ -122,6 +122,16 @@ fn build(
     collect_fee_mode: u8,
     base_fee_mode: u8,
 ) -> (DammV2Adapter, Pubkey, SnapshotView) {
+    build_bounds(sqrt_price, 1, 1u128 << 100, collect_fee_mode, base_fee_mode)
+}
+
+fn build_bounds(
+    sqrt_price: u128,
+    sqrt_min: u128,
+    sqrt_max: u128,
+    collect_fee_mode: u8,
+    base_fee_mode: u8,
+) -> (DammV2Adapter, Pubkey, SnapshotView) {
     let adapter = DammV2Adapter::mainnet(0).expect("adapter");
     let mint_a = Pubkey::new_unique();
     let mint_b = Pubkey::new_unique();
@@ -138,8 +148,8 @@ fn build(
     .0;
     let bytes = pool_bytes(
         sqrt_price,
-        1,
-        1u128 << 100,
+        sqrt_min,
+        sqrt_max,
         collect_fee_mode,
         base_fee_mode,
         &mint_a,
@@ -335,6 +345,40 @@ fn marginal_rate_extreme_prices_and_zero_liquidity() {
         .unwrap();
     assert_eq!(rate(&a), (1u128 << 72, 1));
     assert_eq!(rate(&b), (0, 0));
+}
+
+#[test]
+fn concentrated_range_has_one_finite_boundary_and_compounding_has_none() {
+    let (adapter, pool, view) = build_bounds(Q64, Q64 / 2, Q64 * 2, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let depth = adapter
+        .depth_profile(&pool, &view, SwapForY(true))
+        .expect("concentrated depth");
+    let mut capacities = [0u128; 4];
+    let count = adapter.swap_boundary_capacities(&pool, &view, SwapForY(true), &mut capacities);
+    assert_eq!(count, 1);
+    assert_eq!(capacities[0], depth.absorbable_input);
+    assert!(capacities[0] > 0 && capacities[0] < u128::from(u64::MAX));
+    assert_eq!(capacities[1], 0);
+
+    // A range whose absorbable input does not fit in u64 is reported as
+    // u64::MAX by the depth helper. That sentinel is not a measured edge.
+    let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_BOTH_TOKEN, 0);
+    let mut saturated = [4u128; 4];
+    assert_eq!(
+        adapter.swap_boundary_capacities(&pool, &view, SwapForY(true), &mut saturated),
+        0
+    );
+    assert_eq!(saturated, [0; 4]);
+
+    let (adapter, pool, view) = build(Q64, COLLECT_FEE_MODE_COMPOUNDING, 0);
+    let mut capacities = [7u128; 4];
+    let count = adapter.swap_boundary_capacities(&pool, &view, SwapForY(true), &mut capacities);
+    assert_eq!(
+        adapter.mechanism(&pool, &view),
+        PoolMechanism::ConstantProduct
+    );
+    assert_eq!(count, 0);
+    assert_eq!(capacities, [0; 4]);
 }
 
 #[test]

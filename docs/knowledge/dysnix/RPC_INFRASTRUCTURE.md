@@ -41,7 +41,7 @@ The HFT article states:
 - Default request of 200,000 CU per instruction and 1.4M CU per transaction is the wrong limit for a small swap.
 - `getRecentPrioritizationFees` reflects recent landed fees (the article says the last 150 blocks).
 
-The fee **formula** matches the Solana priority-fee design used in this repo’s dynamic fee path (`README.md`: percentile of `getRecentPrioritizationFees`, capped). Class: **partially verified** (mechanism matches this repo and long-standing Solana fee rules; the “150 blocks” window was not re-read from Solana docs because MCP failed).
+The fee **formula** matches the conversion this repo still uses: percentile of `getRecentPrioritizationFees` (micro-lamports per CU), then `ceil(price × CU limit / 1_000_000)`. On Transaction v1 that result is written as a **total lamport** priority fee; ComputeBudget instructions are no-ops for v1 resource accounting. Class: **partially verified** (mechanism matches this repo and long-standing Solana fee rules; the “150 blocks” window was not re-read from Solana docs because MCP failed).
 
 The article’s claim that priority fees barely affect landing and that SWQoS dominates is **opinion plus an unnamed benchmark**. Keep both levers. This repo already sizes compute from simulation instead of the 1.4M default. That part is aligned and does not need a new provider.
 

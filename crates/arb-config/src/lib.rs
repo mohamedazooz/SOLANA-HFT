@@ -19,8 +19,12 @@ pub const UNLIMITED_CAP: u64 = u64::MAX;
 /// max_age_price_seconds remains an additional hard bound.
 pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
 
-/// Conservative minimum Kamino flash-loan fee: 0.001% as a 60-bit fixed-point
-/// fraction (2^60 = 1). The on-chain reserve fee remains authoritative when higher.
+/// Local conservative modelling floor for Kamino flash-loan sizing, encoded as
+/// U68F60 (`ceil(2^60 / 100_000)`). This is **not** a global Kamino protocol
+/// fee. The live reserve field `flash_loan_fee_sf` is authoritative; `u64::MAX`
+/// disables flash loans. 0.001% is only the USDC / SOL-BTC market example used
+/// to choose this optional floor. The adapter models
+/// `max(on-chain flash_loan_fee_sf, this floor)` and never mutates reserve state.
 pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
 
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
@@ -227,6 +231,11 @@ pub struct RiskConfig {
     /// coverage: a plan still needs to repay principal plus every modeled
     /// fee to be admitted. Live mainnet-beta requires a positive value.
     pub min_net_profit_raw: i128,
+    /// Minimum net-profit floor in WSOL raw units (1 lamport = 1 WSOL raw unit).
+    /// Converted conservatively into the current loan mint using the same
+    /// fresh raw-per-lamport valuation used for network costs. Zero disables
+    /// this reference floor; the effective floor is max(raw floor, converted floor).
+    pub min_net_profit_lamports: u64,
     /// Maximum borrowed principal per transaction (raw units of the loan
     /// asset). `0` (default) means no additional application-level cap:
     /// sizing is bounded by measured executable route depth. Live
@@ -283,6 +292,7 @@ impl Default for RiskConfig {
     fn default() -> Self {
         Self {
             min_net_profit_raw: 0,
+            min_net_profit_lamports: 0,
             max_notional_raw: UNLIMITED_CAP,
             max_priority_fee_lamports: 100_000,
             max_tip_lamports: 500_000,
@@ -334,8 +344,10 @@ pub struct KaminoConfig {
     /// Reserve used as the flash-loan source.
     #[serde(with = "pubkey_serde")]
     pub reserve: Pubkey,
-    /// Conservative minimum flash-loan fee used for profit sizing. The adapter
-    /// takes max(on-chain reserve fee, this floor); it never changes on-chain state.
+    /// Local conservative flash-loan fee floor used for profit sizing. The
+    /// live reserve `flash_loan_fee_sf` remains the protocol fee; `u64::MAX`
+    /// disables flash loans. The adapter takes max(on-chain reserve fee, this
+    /// floor) and never changes on-chain state.
     pub minimum_flash_loan_fee_sf: u64,
 }
 
@@ -1101,6 +1113,18 @@ mod tests {
     }
 
     #[test]
+    fn default_min_flash_loan_fee_sf_is_local_ceil_floor_not_protocol_law() {
+        const SF_ONE: u128 = 1u128 << 60;
+        let expected_ceil = SF_ONE.div_ceil(100_000);
+        assert_eq!(DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
+        assert_eq!(
+            Config::default().kamino.minimum_flash_loan_fee_sf,
+            DEFAULT_MIN_FLASH_LOAN_FEE_SF
+        );
+        assert_ne!(DEFAULT_MIN_FLASH_LOAN_FEE_SF, u64::MAX);
+    }
+
+    #[test]
     fn defaults_are_shadow_without_live_submission() {
         let cfg = Config::default();
         assert_eq!(cfg.app_mode, AppMode::Shadow, "default must be shadow");
@@ -1108,6 +1132,7 @@ mod tests {
         assert_eq!(cfg.signer_backend, SignerBackend::Disabled);
         assert!(cfg.validate().is_ok());
         assert_eq!(cfg.risk.min_net_profit_raw, 0);
+        assert_eq!(cfg.risk.min_net_profit_lamports, 0);
         assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
         assert_eq!(cfg.risk.max_slippage_bps, 30);
         assert_eq!(cfg.risk.max_priority_fee_lamports, 100_000);
@@ -1140,6 +1165,7 @@ mod tests {
             "SIGNER_BACKEND",
             "KEYPAIR_PATH",
             "MIN_NET_PROFIT_RAW",
+            "MIN_NET_PROFIT_LAMPORTS",
             "MAX_NOTIONAL_RAW",
             "MAX_SLIPPAGE_BPS",
             "MAX_STALENESS_SLOTS",
@@ -1173,6 +1199,7 @@ mod tests {
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
             std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
             std::env::set_var("MIN_NET_PROFIT_RAW", "123456789");
+            std::env::set_var("MIN_NET_PROFIT_LAMPORTS", "1");
             std::env::set_var("MAX_NOTIONAL_RAW", "42000000000");
             std::env::set_var("MAX_SLIPPAGE_BPS", "120");
             std::env::set_var("MAX_STALENESS_SLOTS", "4");
@@ -1195,6 +1222,7 @@ mod tests {
         assert_eq!(cfg.app_mode, AppMode::Production, "APP_MODE=live alias");
         assert!(cfg.enable_live_submit);
         assert_eq!(cfg.risk.min_net_profit_raw, 123_456_789);
+        assert_eq!(cfg.risk.min_net_profit_lamports, 1);
         assert_eq!(cfg.risk.max_notional_raw, 42_000_000_000);
         assert_eq!(cfg.risk.max_slippage_bps, 120);
         assert_eq!(cfg.risk.max_staleness_slots, 4);
@@ -2592,7 +2620,7 @@ mod default_kamino_flash_fee_tests {
     #[test]
     fn default_flash_loan_fee_is_a_conservative_zero_point_zero_zero_one_percent_floor() {
         const SF_ONE: u128 = 1u128 << 60;
-        let expected_ceil = (SF_ONE + 99_999) / 100_000;
+        let expected_ceil = SF_ONE.div_ceil(100_000);
         assert_eq!(super::DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
     }
 }

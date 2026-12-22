@@ -511,7 +511,8 @@ fn dynamic_fee_rate_is_quadratic_and_capped_like_raydium() {
         volatility_accumulator: 100_000,
         ..info
     };
-    assert_eq!(capped.fee_rate(10, 120_000).unwrap(), 100_000);
+    assert_eq!(capped.fee_rate(10, 99_950).unwrap(), 100_000);
+    assert!(capped.fee_rate(10, 120_000).is_err());
 }
 
 #[test]
@@ -573,6 +574,7 @@ fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
         max_tick_arrays: 2,
         unix_timestamp: timestamp,
         depth_mode: false,
+        boundaries: None,
     };
 
     let outcome = clmm_swap_exact_base_input(&mut ctx, amount, limit, false)
@@ -702,6 +704,7 @@ fn walk_pool(spacing: u16) -> ClmmPoolState {
         tick_current: 0,
         status: 0,
         fee_on: FEE_ON_FROM_INPUT,
+        seed_index: 0,
         open_time: 1,
         dynamic_fee_enabled: false,
         dynamic_fee_info: None,
@@ -788,6 +791,7 @@ fn full_walk_zfo_crosses_tick() {
         max_tick_arrays: 8,
         unix_timestamp: 1_700_000_000,
         depth_mode: false,
+        boundaries: None,
     };
 
     let outcome = clmm_swap_exact_base_input(&mut ctx, 2_000_000_000_000_000, limit, true)
@@ -845,6 +849,7 @@ fn full_walk_one_for_zero_crosses_tick() {
         max_tick_arrays: 8,
         unix_timestamp: 1_700_000_000,
         depth_mode: false,
+        boundaries: None,
     };
 
     let outcome = clmm_swap_exact_base_input(&mut ctx, 2_000_000_000_000_000, limit, false)
@@ -901,6 +906,7 @@ fn walk_exhausted_when_direction_empty() {
         max_tick_arrays: 8,
         unix_timestamp: 1_700_000_000,
         depth_mode: false,
+        boundaries: None,
     };
     let err = clmm_swap_exact_base_input(
         &mut ctx,
@@ -950,6 +956,7 @@ fn walk_depth_mode_returns_partial() {
         max_tick_arrays: 2,
         unix_timestamp: 1_700_000_000,
         depth_mode: true,
+        boundaries: None,
     };
     let outcome = clmm_swap_exact_base_input(&mut ctx, u64::MAX / 4, MIN_SQRT_PRICE_X64 + 1, true)
         .expect("depth walk returns partial");
@@ -1063,6 +1070,7 @@ fn golden_extension_snapshot_quote_matches_swap_step() {
             max_tick_arrays: 4,
             unix_timestamp: 1_700_000_000,
             depth_mode: false,
+            boundaries: None,
         };
         clmm_swap_exact_base_input(&mut ctx, amount, limit, true)
     };
@@ -1137,6 +1145,7 @@ fn golden_limit_order_tick_is_rejected_on_the_same_snapshot() {
         max_tick_arrays: 8,
         unix_timestamp: 1_700_000_000,
         depth_mode: false,
+        boundaries: None,
     };
     let err = clmm_swap_exact_base_input(&mut ctx, 2_000_000_000_000_000, limit, true)
         .expect_err("limit orders are unsupported");

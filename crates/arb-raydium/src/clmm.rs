@@ -30,12 +30,15 @@ use solana_pubkey::Pubkey;
 use crate::clmm_math::{
     clmm_swap_exact_base_input_with_limits, derive_bitmap_extension_pda, derive_tick_array_pda,
     first_initialized_tick_array_start_with_ext, get_delta_amounts_for_swap,
-    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext_cap, ClmmAmmConfig,
-    ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState, EXTENSION_NAV_CAP,
-    MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
+    get_sqrt_price_at_tick, next_initialized_tick_array_start_with_ext_cap, BoundaryRecord,
+    ClmmAmmConfig, ClmmBitmapExtension, ClmmPoolState, ClmmSwapContext, ClmmTickArrayState,
+    EXTENSION_NAV_CAP, MAX_SQRT_PRICE_X64, MAX_WALK_STEPS, MIN_SQRT_PRICE_X64, MIN_TICK,
 };
 use crate::u256::{wide_div_rem, wide_mul, U256};
-use crate::{decode_mint, token_account_details, transfer_fee, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX};
+use crate::{
+    decode_mint_for_pool, support_mint_pda, token_account_details, transfer_fee,
+    CLMM_OBSERVATION_POOL_ID_OFFSET, CLMM_OBSERVATION_STATE_LEN, CLMM_PROGRAM_ID, CLMM_SWAP_V2_IX,
+};
 
 const POOL_VAULT_SEED: &[u8] = b"pool_vault";
 const OBSERVATION_SEED: &[u8] = b"observation";
@@ -113,7 +116,34 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        ClmmPoolState::decode(&snap.data)
+        let state = ClmmPoolState::decode(&snap.data)?;
+        // Raydium CLMM PoolState is a PDA over the config and ordered mint pair.
+        // Validate the address against decoded on-chain state; never trust a
+        // caller-supplied pool key merely because the account owner is correct.
+        let seed_index = state.seed_index.to_le_bytes();
+        let mut seeds: Vec<&[u8]> = vec![
+            b"pool",
+            state.amm_config.as_ref(),
+            state.token_mint_0.as_ref(),
+            state.token_mint_1.as_ref(),
+        ];
+        // Legacy pools use the original four seeds. Raydium's
+        // create_customizable_pool_v2 adds a u16 little-endian seed only
+        // when PoolState.seed_index != 0 (see upstream PoolState::seeds()).
+        if state.seed_index != 0 {
+            seeds.push(&seed_index);
+        }
+        let expected = Pubkey::find_program_address(&seeds, &self.program_id).0;
+        if snap.pubkey != expected {
+            return Err(ArbError::Decode(DecodeError::Malformed {
+                field: "pool_state.pda",
+                reason: format!(
+                    "pool account {} is not the derived PoolState PDA {expected}",
+                    snap.pubkey
+                ),
+            }));
+        }
+        Ok(state)
     }
 
     /// Decode and validate a raw `AmmConfig` snapshot.
@@ -194,6 +224,43 @@ impl RaydiumClmmAdapter {
         self.decode_amm_config(view.require(&state.amm_config)?)
     }
 
+    /// Bind the stored observation account to this pool. A PDA mismatch is
+    /// accepted only when the live account is a program-owned ObservationState
+    /// whose `pool_id` equals the pool key.
+    fn validate_observation_binding(
+        &self,
+        pool: &Pubkey,
+        state: &ClmmPoolState,
+        observation: &AccountSnapshot,
+    ) -> ArbResult<()> {
+        if observation.data.len() < CLMM_OBSERVATION_STATE_LEN {
+            return Err(ArbError::Decode(DecodeError::TooShort {
+                need: CLMM_OBSERVATION_STATE_LEN,
+                got: observation.data.len(),
+            }));
+        }
+        let pool_id_bytes: [u8; 32] = observation.data
+            [CLMM_OBSERVATION_POOL_ID_OFFSET..CLMM_OBSERVATION_POOL_ID_OFFSET + 32]
+            .try_into()
+            .map_err(|_| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "observation.pool_id",
+                    reason: "observation pool_id bytes are truncated".into(),
+                })
+            })?;
+        let pool_id = Pubkey::new_from_array(pool_id_bytes);
+        if pool_id != *pool {
+            return Err(AdapterRejection::PoolState(format!(
+                "pool {pool}: CLMM observation {} belongs to pool {pool_id}",
+                state.observation_key
+            ))
+            .into());
+        }
+        let _canonical_observation =
+            Pubkey::find_program_address(&[OBSERVATION_SEED, pool.as_ref()], &self.program_id).0;
+        Ok(())
+    }
+
     /// Mint snapshot bytes + owning token program. CLMM pools carry no
     /// per-side token program in their state; the swap instruction always
     /// passes both SPL token programs, so the mint's on-chain owner decides.
@@ -209,7 +276,8 @@ impl RaydiumClmmAdapter {
                 actual: snap.owner.to_string(),
             }));
         }
-        let (account_data, _mint) = decode_mint(snap, &snap.owner)?;
+        let (account_data, _mint) =
+            decode_mint_for_pool(snap, &snap.owner, &self.program_id, view)?;
         Ok((account_data, snap.owner))
     }
 
@@ -305,17 +373,10 @@ impl RaydiumClmmAdapter {
             ))
             .into());
         }
-        let expected_observation =
-            Pubkey::find_program_address(&[OBSERVATION_SEED, pool.as_ref()], &self.program_id).0;
-        if state.observation_key != expected_observation {
-            return Err(AdapterRejection::PoolState(format!(
-                "pool {pool}: CLMM observation PDA mismatch: expected {expected_observation}, got {}",
-                state.observation_key
-            ))
-            .into());
-        }
-        // The observation account must be owned by this program; existence
-        // alone would accept an unrelated account at the declared key.
+        // The observation account must be owned by this program and bound to
+        // this pool. The canonical PDA is `["observation", pool]`, but live
+        // pools can store a program-owned ObservationState whose `pool_id`
+        // matches even when that PDA account was never created.
         let observation = view.require(&state.observation_key)?;
         if observation.owner != self.program_id {
             return Err(ArbError::Decode(DecodeError::Owner {
@@ -323,6 +384,7 @@ impl RaydiumClmmAdapter {
                 actual: observation.owner.to_string(),
             }));
         }
+        self.validate_observation_binding(pool, &state, observation)?;
 
         Ok(QuoteState {
             pool: state,
@@ -455,6 +517,63 @@ fn digest_keys(pool: &Pubkey, state: &ClmmPoolState) -> Vec<Pubkey> {
         state.token_vault_0,
         state.token_vault_1,
     ]
+}
+
+impl RaydiumClmmAdapter {
+    fn record_tick_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        state: &ClmmPoolState,
+        extension: Option<&ClmmBitmapExtension>,
+        zero_for_one: bool,
+        out: &mut [u128; 4],
+    ) -> usize {
+        let Ok(config) = self
+            .load_quote_state(pool, view)
+            .map(|loaded| loaded.config)
+        else {
+            return 0;
+        };
+        let mut record = BoundaryRecord::new();
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(pool, start, &self.program_id);
+            self.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: state,
+            pool_key: pool,
+            config,
+            extension,
+            load_tick_array: &mut loader,
+            max_tick_arrays: self.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
+            depth_mode: true,
+            boundaries: Some(&mut record),
+        };
+        let sqrt_price_limit = if zero_for_one {
+            MIN_SQRT_PRICE_X64 + 1
+        } else {
+            MAX_SQRT_PRICE_X64 - 1
+        };
+        let probe = u64::MAX / 4;
+        if clmm_swap_exact_base_input_with_limits(
+            &mut ctx,
+            probe,
+            sqrt_price_limit,
+            zero_for_one,
+            self.max_walk_steps,
+            self.extension_nav_cap,
+        )
+        .is_err()
+            && record.len == 0
+        {
+            return 0;
+        }
+        let count = record.len.min(4);
+        out[..count].copy_from_slice(&record.capacities[..count]);
+        count
+    }
 }
 
 impl DexAdapter for RaydiumClmmAdapter {
@@ -622,8 +741,12 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             (&loaded.mint_1_bytes, &loaded.mint_0_bytes)
         };
-        if transfer_fee(input_mint_bytes, epoch, u64::MAX).ok()? != 0
-            || transfer_fee(output_mint_bytes, epoch, u64::MAX).ok()? != 0
+        if crate::transfer_fee_schedule(input_mint_bytes, epoch)
+            .ok()?
+            .is_some_and(|(_, bps, max_fee)| bps > 0 && max_fee > 0)
+            || crate::transfer_fee_schedule(output_mint_bytes, epoch)
+                .ok()?
+                .is_some_and(|(_, bps, max_fee)| bps > 0 && max_fee > 0)
         {
             return None;
         }
@@ -898,6 +1021,8 @@ impl DexAdapter for RaydiumClmmAdapter {
         } else {
             optional.push(ext_key);
         }
+        optional.push(support_mint_pda(&self.program_id, &state.token_mint_0));
+        optional.push(support_mint_pda(&self.program_id, &state.token_mint_1));
         Ok(DiscoveredKeys { required, optional })
     }
 
@@ -970,6 +1095,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             max_tick_arrays: self.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: false,
+            boundaries: None,
         };
         let sqrt_price_limit = if zero_for_one {
             MIN_SQRT_PRICE_X64 + 1
@@ -997,6 +1123,13 @@ impl DexAdapter for RaydiumClmmAdapter {
         let amount_out = gross_out.checked_sub(out_transfer_fee).ok_or_else(|| {
             ArbError::Protocol(format!("pool {pool}: output transfer fee exceeds output"))
         })?;
+        // Raydium CLMM swap/swap_v2 rejects the instruction when either token
+        // delta is zero (`TooSmallInputOrOutputAmount`, 6022).
+        if amount_out == 0 || gross_out == 0 {
+            return Err(ArbError::Protocol(format!(
+                "pool {pool}: CLMM swap input or output amount is too small"
+            )));
+        }
 
         let protocol_fee = outcome
             .protocol_fee
@@ -1031,9 +1164,13 @@ impl DexAdapter for RaydiumClmmAdapter {
 
         let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
         let spot_price_x64 = clmm_spot_price_x64(loaded.pool.sqrt_price_x64, zero_for_one);
-        let price_impact_bps = execution_price_x64
-            .zip(spot_price_x64)
-            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+        // Raydium SDK V2 defines CLMM price impact from the pool's terminal
+        // sqrt price versus its initial spot price, not from average amountOut/amountIn.
+        let price_impact_bps = clmm_price_impact_bps(
+            loaded.pool.sqrt_price_x64,
+            outcome.sqrt_price_end_x64,
+            zero_for_one,
+        );
 
         Ok(ProtocolQuote {
             amount_out,
@@ -1138,6 +1275,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             max_tick_arrays: self.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: true,
+            boundaries: None,
         };
         let sqrt_price_limit = if zero_for_one {
             MIN_SQRT_PRICE_X64 + 1
@@ -1197,6 +1335,50 @@ impl DexAdapter for RaydiumClmmAdapter {
             segment_output,
             marginal_rate: (rate_num, rate_den),
         }])
+    }
+
+    /// Nearest initialized-tick capacities from the quote walk.
+    ///
+    /// Fixed-fee pools that the analytical curve can represent use that
+    /// curve's cumulative segment ends, which are the same initialized-tick
+    /// steps. Every other pool (dynamic fee, or a walk the curve refuses)
+    /// records the quote walk directly. Neither path doubles
+    /// `first_step_depth`.
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        out.fill(0);
+        if let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) {
+            return fill_boundary_capacities(
+                profile
+                    .segments
+                    .iter()
+                    .filter_map(|segment| segment.input_start.checked_add(segment.input_capacity)),
+                out,
+            );
+        }
+        let Ok(loaded) = self.load_quote_state(pool, view) else {
+            return 0;
+        };
+        if loaded.pool.liquidity == 0 {
+            return 0;
+        }
+        let extension = match self.bitmap_extension(pool, view) {
+            Ok(extension) => extension,
+            Err(_) => return 0,
+        };
+        self.record_tick_capacities(
+            pool,
+            view,
+            &loaded.pool,
+            extension.as_ref().map(|(_, extension)| extension),
+            swap_for_y.0,
+            out,
+        )
     }
 
     fn build_swap_instruction(
@@ -1299,6 +1481,21 @@ impl DexAdapter for RaydiumClmmAdapter {
     }
 }
 
+fn fill_boundary_capacities(ends: impl Iterator<Item = u128>, out: &mut [u128; 4]) -> usize {
+    let mut count = 0usize;
+    for end in ends {
+        if count == 4 {
+            break;
+        }
+        if end == 0 || (count > 0 && end <= out[count - 1]) {
+            continue;
+        }
+        out[count] = end;
+        count += 1;
+    }
+    count
+}
+
 fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
     if numerator == 0 || denominator == 0 {
         return None;
@@ -1353,7 +1550,6 @@ fn clmm_spot_price_x64(initial_sqrt_price_x64: u128, zero_for_one: bool) -> Opti
 
 /// Exact integer price impact in basis points (`|(P_end - P_0) / P_0| * 10_000`,
 /// rounded half-up) from initial and terminal Q64.64 sqrt prices.
-#[cfg(test)]
 fn clmm_price_impact_bps(
     initial_sqrt_price_x64: u128,
     terminal_sqrt_price_x64: u128,
@@ -1497,12 +1693,32 @@ mod tests {
         array_keys: Vec<Pubkey>,
     }
 
+    fn pool_pda(amm_config: Pubkey, mint_0: Pubkey, mint_1: Pubkey) -> Pubkey {
+        Pubkey::find_program_address(
+            &[
+                b"pool",
+                amm_config.as_ref(),
+                mint_0.as_ref(),
+                mint_1.as_ref(),
+            ],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0
+    }
+
     fn bmp1024(bits: &[usize]) -> crate::clmm_math::bitmap::Bitmap1024 {
         let mut limbs = [0u64; 16];
         for &b in bits {
             limbs[b / 64] |= 1u64 << (b % 64);
         }
         crate::clmm_math::bitmap::Bitmap1024::from_limbs(limbs)
+    }
+
+    fn observation_data(pool: &Pubkey) -> Vec<u8> {
+        let mut data = vec![0u8; crate::CLMM_OBSERVATION_STATE_LEN];
+        data[crate::CLMM_OBSERVATION_POOL_ID_OFFSET..crate::CLMM_OBSERVATION_POOL_ID_OFFSET + 32]
+            .copy_from_slice(pool.as_ref());
+        data
     }
 
     fn bitmap_extension_data(pool: &Pubkey, positive: &[usize], negative: &[usize]) -> Vec<u8> {
@@ -1606,10 +1822,10 @@ mod tests {
     /// carrying `LIQUIDITY_NET` in the walk direction, matching the
     /// `clmm_math` walk-test geometry.
     fn fixture(zero_for_one: bool, fee_on: u8) -> (PoolFixture, Vec<(Pubkey, AccountSnapshot)>) {
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
@@ -1679,7 +1895,11 @@ mod tests {
                 spl_token::ID,
                 token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
-            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+            snap(
+                observation,
+                crate::CLMM_PROGRAM_ID,
+                observation_data(&pool_key),
+            ),
             snap(ext_key, crate::CLMM_PROGRAM_ID, ext_data),
         ];
         for (i, &s) in starts.iter().enumerate() {
@@ -1731,6 +1951,93 @@ mod tests {
             vec![0u8; 100],
         );
         assert!(a.decode_pool(&short.1).is_err());
+
+        let config = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let canonical = pool_pda(config, mint_0, mint_1);
+        let data = pool_data(
+            config,
+            mint_0,
+            mint_1,
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            get_sqrt_price_at_tick(5).unwrap(),
+            5,
+            1_000_000,
+            bmp1024(&[512]),
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        let wrong_pda = snap(
+            Pubkey::new_from_array([8u8; 32]),
+            crate::CLMM_PROGRAM_ID,
+            data,
+        );
+        let error = a.decode_pool(&wrong_pda.1).unwrap_err().to_string();
+        assert!(error.contains(&canonical.to_string()) || error.contains("PoolState PDA"));
+
+        // create_customizable_pool_v2 uses an extra u16 LE seed when nonzero.
+        let seed_index = 7u16;
+        let seed_bytes = seed_index.to_le_bytes();
+        let seeded_pda = Pubkey::find_program_address(
+            &[
+                b"pool",
+                config.as_ref(),
+                mint_0.as_ref(),
+                mint_1.as_ref(),
+                seed_bytes.as_ref(),
+            ],
+            &crate::CLMM_PROGRAM_ID,
+        )
+        .0;
+        let mut seeded_data = pool_data(
+            config,
+            mint_0,
+            mint_1,
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            get_sqrt_price_at_tick(5).unwrap(),
+            5,
+            1_000_000,
+            bmp1024(&[512]),
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        seeded_data[391..393].copy_from_slice(&seed_bytes);
+        let seeded_pool = snap(seeded_pda, crate::CLMM_PROGRAM_ID, seeded_data);
+        let decoded = a
+            .decode_pool(&seeded_pool.1)
+            .expect("nonzero seed-index PDA");
+        assert_eq!(decoded.seed_index, seed_index);
+    }
+
+    #[test]
+    fn accepts_stored_observation_when_pool_id_matches_even_if_pda_differs() {
+        let (fx, mut entries) = fixture(true, 0);
+        let stored = Pubkey::new_unique();
+        for (key, snapshot) in &mut entries {
+            if *key == fx.pool_key {
+                let mut data = snapshot.data.to_vec();
+                data[201..233].copy_from_slice(stored.as_ref());
+                snapshot.data = std::sync::Arc::from(data);
+            }
+            if *key == fx.observation {
+                *key = stored;
+                snapshot.pubkey = stored;
+                snapshot.data = std::sync::Arc::from(observation_data(&fx.pool_key));
+            }
+        }
+        let quote = adapter()
+            .quote_exact_in(&fx.pool_key, &view_of(&entries), 1_000_000, SwapForY(true))
+            .expect("stored observation bound to the pool must quote");
+        assert!(quote.amount_out > 0);
     }
 
     #[test]
@@ -1738,11 +2045,14 @@ mod tests {
         let a = adapter();
         let liquidity: u128 = 10u128.pow(15);
         let sqrt = get_sqrt_price_at_tick(5).expect("sqrt");
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
         let mk = |status: u8, dynamic: bool, open_time: u64| {
             pool_data(
-                Pubkey::new_from_array([2u8; 32]),
-                Pubkey::new_from_array([3u8; 32]),
-                Pubkey::new_from_array([4u8; 32]),
+                config_key,
+                mint_0,
+                mint_1,
                 Pubkey::new_from_array([5u8; 32]),
                 Pubkey::new_from_array([6u8; 32]),
                 Pubkey::new_from_array([7u8; 32]),
@@ -1756,7 +2066,7 @@ mod tests {
                 dynamic,
             )
         };
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         // These gates live in load_quote_state (private), so exercise them
         // through quote_exact_in with a pool-only view: the state gate fires
         // before any config/mint account lookup.
@@ -1782,11 +2092,14 @@ mod tests {
     #[test]
     fn decodes_raydium_dynamic_fee_pool_state() {
         let a = adapter();
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
+        let config_key = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let data = pool_data(
-            Pubkey::new_from_array([2u8; 32]),
-            Pubkey::new_from_array([3u8; 32]),
-            Pubkey::new_from_array([4u8; 32]),
+            config_key,
+            mint_0,
+            mint_1,
             Pubkey::new_from_array([5u8; 32]),
             Pubkey::new_from_array([6u8; 32]),
             Pubkey::new_from_array([7u8; 32]),
@@ -2064,7 +2377,11 @@ mod tests {
             .iter()
             .map(|(k, s)| {
                 if *k == fx.observation {
-                    snap(fx.observation, crate::CLMM_PROGRAM_ID, vec![1u8; 8])
+                    {
+                        let mut data = observation_data(&fx.pool_key);
+                        data[8] = 1;
+                        snap(fx.observation, crate::CLMM_PROGRAM_ID, data)
+                    }
                 } else {
                     (*k, s.clone())
                 }
@@ -2102,10 +2419,10 @@ mod tests {
             crate::transfer_fee_schedule(&spl_mint_data(6), 0).expect("legacy mint schedule"),
             None
         );
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
@@ -2173,7 +2490,11 @@ mod tests {
                 spl_token::ID,
                 token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
-            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+            snap(
+                observation,
+                crate::CLMM_PROGRAM_ID,
+                observation_data(&pool_key),
+            ),
             snap(
                 ext_key,
                 crate::CLMM_PROGRAM_ID,
@@ -2256,6 +2577,62 @@ mod tests {
         assert_eq!(
             depth.marginal_rate,
             (u128::from(out_one) / g, u128::from(in_one) / g)
+        );
+    }
+
+    #[test]
+    fn swap_boundary_capacities_match_initialized_tick_walk() {
+        let (fx, entries) = fixture(true, 0);
+        let view = view_of(&entries);
+        let adapter = adapter();
+        let mut capacities = [0u128; 4];
+        let count =
+            adapter.swap_boundary_capacities(&fx.pool_key, &view, SwapForY(true), &mut capacities);
+        let loaded = adapter
+            .load_quote_state(&fx.pool_key, &view)
+            .expect("quote state");
+        let extension = adapter
+            .bitmap_extension(&fx.pool_key, &view)
+            .expect("bitmap extension");
+        let mut record = BoundaryRecord::new();
+        let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
+            let key = derive_tick_array_pda(&fx.pool_key, start, &crate::CLMM_PROGRAM_ID);
+            adapter.decode_tick_array(view.require(&key)?)
+        };
+        let mut ctx = ClmmSwapContext {
+            pool: &loaded.pool,
+            pool_key: &fx.pool_key,
+            config: loaded.config,
+            extension: extension.as_ref().map(|(_, extension)| extension),
+            load_tick_array: &mut loader,
+            max_tick_arrays: adapter.max_tick_arrays,
+            unix_timestamp: view.clock.unix_timestamp,
+            depth_mode: true,
+            boundaries: Some(&mut record),
+        };
+        let _ = clmm_swap_exact_base_input_with_limits(
+            &mut ctx,
+            u64::MAX / 4,
+            MIN_SQRT_PRICE_X64 + 1,
+            true,
+            adapter.max_walk_steps,
+            adapter.extension_nav_cap,
+        );
+        assert!(
+            record.len >= 2,
+            "the quote walk crosses more than one initialized tick"
+        );
+        assert_eq!(count, record.len.min(4));
+        assert_eq!(&capacities[..count], &record.capacities[..count]);
+        assert!(capacities[..count].windows(2).all(|pair| pair[0] < pair[1]));
+        let depth = adapter
+            .depth_profile(&fx.pool_key, &view, SwapForY(true))
+            .expect("depth");
+        let first = u128::from(depth.first_step_depth);
+        assert!(capacities[0] > first);
+        assert_ne!(
+            &capacities[..count.min(3)],
+            &[first, first.saturating_mul(2), first.saturating_mul(4)][..count.min(3)]
         );
     }
 
@@ -2367,10 +2744,10 @@ mod tests {
     /// tick in the top array, so any further walk — and in the upward
     /// direction even the second array — needs the bitmap extension.
     fn boundary_pool_entries() -> (Pubkey, Vec<(Pubkey, AccountSnapshot)>) {
-        let pool_key = Pubkey::new_from_array([1u8; 32]);
         let config_key = Pubkey::new_from_array([2u8; 32]);
         let mint_0 = Pubkey::new_from_array([3u8; 32]);
         let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config_key, mint_0, mint_1);
         let vault_0 = Pubkey::find_program_address(
             &[b"pool_vault", pool_key.as_ref(), mint_0.as_ref()],
             &crate::CLMM_PROGRAM_ID,
@@ -2424,7 +2801,11 @@ mod tests {
                 spl_token::ID,
                 token_account_data(mint_1, pool_key, 20_000_000_000),
             ),
-            snap(observation, crate::CLMM_PROGRAM_ID, vec![0u8; 8]),
+            snap(
+                observation,
+                crate::CLMM_PROGRAM_ID,
+                observation_data(&pool_key),
+            ),
         ];
         (pool_key, entries)
     }
@@ -2445,7 +2826,7 @@ mod tests {
                 "extension must stay optional while absent from the view"
             );
             assert!(keys.optional.contains(&ext_key));
-            assert!(keys.optional.len() <= 1 + a.max_tick_arrays);
+            assert!(keys.optional.len() <= 3 + a.max_tick_arrays);
         }
 
         // Downward (zero_for_one) enumerates the default-bitmap arrays below

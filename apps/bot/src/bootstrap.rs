@@ -230,11 +230,14 @@ pub(crate) fn bootstrap(
         .or_else(|| std::env::var("SCAN_INVENTORY_FILE").ok())
         .filter(|path| !path.trim().is_empty())
         .unwrap_or_else(|| "data/discovery-inventory.json".to_string());
+    if config.strategy.loops.is_empty() && !std::path::Path::new(&inv_path).exists() {
+        info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
+        crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages, config.cluster)?;
+    }
+    if std::path::Path::new(&inv_path).exists() {
+        crate::universe::validate_inventory_cluster_file(&inv_path, config.cluster)?;
+    }
     if config.strategy.loops.is_empty() {
-        if !std::path::Path::new(&inv_path).exists() {
-            info!(path = %inv_path, pages = config.discovery.max_pages, "fetching discovery inventory");
-            crate::universe::fetch_and_write(&inv_path, config.discovery.max_pages)?;
-        }
         config.strategy.loops = if inventory_has_pools(&inv_path)? {
             crate::universe::loops_from_inventory_file(
                 &inv_path,
@@ -580,14 +583,14 @@ pub(crate) fn bootstrap(
         engine = engine.with_tip_floor_source(Arc::new(JitoTipFloorSource::new()));
     }
 
-    let landing_source = RpcLandingStatusSource {
-        transport: Arc::clone(&transport),
-        bundle_engine_url: if config.jito.bundle_enabled {
+    let landing_source = RpcLandingStatusSource::new(
+        Arc::clone(&transport),
+        if config.jito.bundle_enabled {
             Some(config.jito.block_engine_url.clone())
         } else {
             None
         },
-    };
+    );
     if let Some(bind) = &config.strategy.metrics_bind {
         spawn_metrics_server(
             bind,

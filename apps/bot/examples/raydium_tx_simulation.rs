@@ -1,5 +1,14 @@
 //! Build a quote-derived Raydium CLMM swap instruction and submit it to
 //! simulateTransaction only. This example never sends the transaction.
+//!
+//! This harness still builds a **legacy** envelope so `simulateTransaction`
+//! can measure CLMM swap CU. That is not the production path. Production
+//! composition is Transaction v1 only: size cap 4096, no Address Lookup
+//! Tables, resource limits and a total-lamports priority fee live in
+//! `TransactionConfig`. ComputeBudget instructions are no-ops for v1
+//! resource accounting. The 1_400_000 CU value below is a simulation ceiling,
+//! not a measured protocol budget. Budget production transactions from
+//! simulation. Legacy/v0 and base58 send remain capped at 1232 bytes.
 use arb_protocol_interface::DexAdapter;
 use arb_raydium::RaydiumClmmAdapter;
 use arb_types::{
@@ -128,6 +137,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         &user_token_in,
         &user_token_out,
     )?;
+    // Legacy-only simulation ceiling. Production v1 writes this limit into
+    // TransactionConfig; ComputeBudget instructions do not account v1 resources.
     let compute_budget = ComputeBudgetInstruction::set_compute_unit_limit(1_400_000);
     let blockhash = rpc.get_latest_blockhash()?;
     let mut transaction = Transaction::new_signed_with_payer(

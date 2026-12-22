@@ -4,6 +4,93 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `1c11b813`.
 Earlier-session findings (fixed at prior baselines) are kept at the bottom for
 history; their baselines are noted inline.
 
+## Fixed in this session (baseline `c9cddf7`, 2026-12-20, Phase A)
+
+### F-005 · S1 · failover last-resort pass retried endpoints in active cooldown
+- **Where:** `crates/arb-provider/src/rpc_transport.rs::call_with_failover`
+- **Evidence:** When every endpoint was in cooldown, the previous
+  last-resort loop retried each of them once — including endpoints cooling
+  down from HTTP 429 — amplifying rate limiting and violating the directed
+  requirement that a provider in active cooldown is never retried.
+- **Fix:** Removed the last-resort pass. Every failover attempt now applies
+  hard gates in order: endpoint cooldown, documented method support, atomic
+  quota reservation. When all endpoints are unavailable the call fails
+  closed with the typed cooldown error.
+- **Test:** `cooldown_is_enforced_in_all_failover_paths`
+  (`crates/arb-provider/tests/transport.rs`) — a single 429 endpoint receives
+  exactly one HTTP request; immediate retries fail with typed `RateLimited`
+  and zero network I/O.
+
+### F-006 · S2 · 429 classification by string matching; Retry-After ignored
+- **Where:** `crates/arb-provider/src/rpc_transport.rs`,
+  `apps/bot/src/rpc.rs` (3 sites), `crates/arb-provider/src/lib.rs`
+- **Evidence:** 429 detection used `err.to_string().contains("429")`;
+  `Retry-After` response headers were never parsed, so cooldowns could not
+  honor the provider's requested wait.
+- **Fix:** `ProviderError::RateLimited { retry_after_ms }` typed variant;
+  the agent uses `http_status_as_error(false)` and parses `Retry-After`
+  delta-seconds structurally; `ArbError::is_rate_limited()` replaces string
+  matching at the migrated call sites. See ADR 0007.
+- **Tests:** `retry_after_header_is_typed_and_extends_cooldown`,
+  `call_url_returns_typed_rate_limit`,
+  `rpc_transport::tests::retry_after_parses_delta_seconds_only`.
+
+### F-007 · S1 · no proactive quota manager (weighted rotation is not one)
+- **Where:** provider layer (`crates/arb-provider`, scanner `providers.rs`)
+- **Evidence:** No token buckets, no per-method accounting, no atomic
+  reservation/refund, no monthly quota tracking; unknown quota could be
+  treated as unlimited.
+- **Fix:** `arb_provider::quota::QuotaManager` — integer milli-token buckets
+  per provider+method, atomic reservation with refund-on-drop unless
+  committed, conservative consumption on ambiguous outcomes, documented
+  rates with a 20% safety margin, per-method overrides and `"*"` wildcards,
+  conservative assumption policy (effective 1 req/s) for unknown hosts, and
+  bounded-jitter exponential backoff. Typed capability registry in
+  `arb_provider::capabilities` replaces the duplicated scanner quota table.
+  Bot `build_pooled_transport` uses `new_quota_managed`.
+- **Tests:** 13 quota unit tests (capacity/refill, no oversubscription under
+  32-thread concurrency, per-method isolation, unknown-quota assumption,
+  cooldown/Retry-After, backoff bounds) and 3 transport integration tests
+  (`quota_manager_blocks_requests_before_network_io`,
+  `ambiguous_timeout_keeps_quota_consumed`, plus the registry tests).
+
+## Fixed in this session (baseline `31772e3`, 2026-12-20)
+
+### F-004 · S1 · Meteora venue-API pagination silently dropped the terminal page's pools
+- **Where:** `apps/bot/src/universe.rs::fetch_meteora_pages` (helper
+  `process_meteora_page`); secondary: `classify_dex` program-id fallback.
+- **Evidence:** The terminal-page condition (`rows.is_empty() ||
+  body["hasNextPage"] == Some(false) || rows.len() < page_size`) executed
+  `break` BEFORE the page's rows were parsed and pushed into the inventory.
+  Every pool on the final page of the Meteora DLMM and DAMM v2 inventory APIs
+  was silently dropped from the generated inventory file. A single-page result
+  set (≤ `page_size` pools) lost all of its pools. Because
+  `bootstrap.rs` → `loops_from_inventory_file` / `parse_inventory` /
+  `select_route_universe` only ever see the written file, those pools were
+  absent from two-leg loop generation and the multi-hop route universe — no
+  two-pool DLMM loop could be built over them. The Raydium paginator
+  (`fetch_raydium_pages`) parses rows before its terminal check and was not
+  affected; the two implementations had drifted apart.
+- **Fix:** Extracted `process_meteora_page`, which parses the page's rows
+  first and only then evaluates the terminal condition (empty page,
+  `hasNextPage=false`, or short page); `fetch_meteora_pages` delegates to it,
+  matching the Raydium ordering. Also fixed `classify_dex` to recognize the
+  DLMM program id (`MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID`) in its
+  `program_id` fallback chain — previously only Raydium/DAMM ids were
+  recognized and the trailing `hint == "Meteora-DLMM"` branch was dead code —
+  and removed a duplicated doc-comment line on `two_leg_loops`.
+- **Tests:** 9 new regression tests in `apps/bot/src/universe.rs`:
+  `meteora_terminal_page_rows_are_kept`, `meteora_short_page_rows_are_kept`,
+  `meteora_full_page_with_next_is_not_terminal`,
+  `meteora_empty_page_is_terminal_without_rows`,
+  `meteora_pagination_keeps_rows_from_every_page_including_the_last`,
+  `meteora_page_without_data_array_is_an_error`,
+  `classify_dex_falls_back_to_the_dlmm_program_id`,
+  `classify_dex_rejects_an_unknown_program_id`,
+  `classify_dex_prefers_an_explicit_dex_hint`.
+  Workspace: 885 passed / 0 failed (baseline 867 / 0; +9 tests × the two bot
+  test binaries that include `universe.rs`).
+
 ## Fixed in this session
 
 ### F-002 · S2 · multi-hop (N>2) borrow-index instruction ordering was untested
@@ -140,6 +227,23 @@ history; their baselines are noted inline.
   real 2..=6-hop support.
 - **Tests:** 2 new regression tests (engine/scanner ATA derivation parity +
   hop order; fail-closed missing-mint rejection). Full suite: 624 passed, 0 failed.
+
+## Open findings (this session, not fixed here)
+
+### O-001 · S1 · `sendTransaction` retried after ambiguous failure (Phase H follow-up)
+- **Where:** `apps/bot/src/transports.rs::send_signed_wire` (~line 314)
+- **Evidence:** `transport.call_with_failover("sendTransaction", params)` is
+  followed by `.or_else(|_| transport.call_url(rpc_url, "sendTransaction",
+  params))`. `sendTransaction` is not idempotent: when the first attempt
+  fails with an ambiguous outcome (timeout after the request was sent but
+  before a response arrived), the fallback re-sends the same signed
+  transaction, risking duplicate execution. This contradicts the directive's
+  duplicate-submission-prevention requirement.
+- **Impact:** potential duplicate live execution if live submission is ever
+  enabled; currently live submission is fail-closed disabled.
+- **Required fix (Phase H):** never blind-retry `sendTransaction`; on
+  ambiguous outcomes, reconcile by signature/status lookup before any
+  resubmission, with an explicit idempotency policy.
 
 ## Open limitations (carried, verified still accurate)
 
