@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Meteora DLMM Pro adapter.
 //!
 //! Source of truth (pinned, retrieved 2026-12-22):

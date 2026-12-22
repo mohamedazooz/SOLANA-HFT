@@ -1,7 +1,6 @@
 use crate::{
-    AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
-    CANARY_MAX_HOURLY_LOSS_LAMPORTS, CANARY_MAX_NOTIONAL_LAMPORTS, CANARY_MAX_NOTIONAL_RAW,
-    CANARY_MAX_TRADES_PER_MINUTE, MAX_BIN_ARRAYS_PER_SWAP_CEILING,
+    AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_TRADES_PER_MINUTE,
+    MAX_BIN_ARRAYS_PER_SWAP_CEILING,
 };
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
@@ -439,54 +438,10 @@ fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
     if cfg.app_mode != AppMode::Canary {
         return Ok(());
     }
-    if cfg.risk.max_notional_raw > CANARY_MAX_NOTIONAL_RAW {
-        return Err(ConfigError::InvalidValue {
-            field: "risk.max_notional_raw",
-            reason: format!(
-                "APP_MODE=canary caps notional at {CANARY_MAX_NOTIONAL_RAW} raw loan units, \
-                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
-                 which clamp it",
-                cfg.risk.max_notional_raw
-            ),
-        }
-        .into());
-    }
-    if cfg.risk.max_notional_lamports > CANARY_MAX_NOTIONAL_LAMPORTS {
-        return Err(ConfigError::InvalidValue {
-            field: "risk.max_notional_lamports",
-            reason: format!(
-                "APP_MODE=canary caps normalized notional at {CANARY_MAX_NOTIONAL_LAMPORTS} lamports, \
-                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
-                 which clamp it",
-                cfg.risk.max_notional_lamports
-            ),
-        }
-        .into());
-    }
-    if cfg.risk.max_daily_loss_lamports > CANARY_MAX_DAILY_LOSS_LAMPORTS {
-        return Err(ConfigError::InvalidValue {
-            field: "risk.max_daily_loss_lamports",
-            reason: format!(
-                "APP_MODE=canary caps daily loss at {CANARY_MAX_DAILY_LOSS_LAMPORTS} lamports, \
-                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
-                 which clamp it",
-                cfg.risk.max_daily_loss_lamports
-            ),
-        }
-        .into());
-    }
-    if cfg.risk.max_hourly_loss_lamports > CANARY_MAX_HOURLY_LOSS_LAMPORTS {
-        return Err(ConfigError::InvalidValue {
-            field: "risk.max_hourly_loss_lamports",
-            reason: format!(
-                "APP_MODE=canary caps hourly loss at {CANARY_MAX_HOURLY_LOSS_LAMPORTS} lamports, \
-                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
-                 which clamp it",
-                cfg.risk.max_hourly_loss_lamports
-            ),
-        }
-        .into());
-    }
+    // NOTE: arbitrary notional (borrow) caps and daily/hourly financial-loss
+    // caps were intentionally removed. Borrow size is bounded only by real
+    // reserve liquidity and protocol/transaction limits. The rolling
+    // trade-rate throttle below is a technical safeguard and remains.
     if cfg.risk.max_trades_per_minute > CANARY_MAX_TRADES_PER_MINUTE {
         return Err(ConfigError::InvalidValue {
             field: "risk.max_trades_per_minute",
@@ -519,6 +474,19 @@ fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
 fn validate_live_execution_gate(cfg: &Config, live_authorized: bool) -> ArbResult<()> {
     if !cfg.enable_live_submit {
         return Ok(());
+    }
+    // Hard prohibition (non-negotiable): Mainnet live submission is rejected
+    // regardless of mode, signer, or acknowledgment env. Mainnet remains
+    // available for read-only, shadow, and simulation only.
+    if cfg.cluster == Cluster::MainnetBeta {
+        return Err(ConfigError::InvalidValue {
+            field: "ENABLE_LIVE_SUBMIT",
+            reason: "MAINNET_LIVE_EXECUTION_DISABLED: live submission on \
+                     mainnet-beta is prohibited by core execution guard; \
+                     use devnet for live submission or mainnet shadow/simulate"
+                .to_string(),
+        }
+        .into());
     }
     if !cfg.app_mode.allows_live_submission() {
         return Err(ConfigError::InvalidValue {

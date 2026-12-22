@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Ingestion: normalization, ordering and bounded delivery of account updates.
 //!
 //! Policy (docs/03):

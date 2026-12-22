@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Pump.fun bonding-curve adapter.
 //!
 //! Quote math follows the current Pump public IDL and fee-program docs: the

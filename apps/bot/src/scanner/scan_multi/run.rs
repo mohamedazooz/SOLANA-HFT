@@ -393,7 +393,7 @@ fn start_quote_workers(
     max_price_impact_limit_bps: u32,
     max_staleness_slots: u64,
     account_store: Arc<AccountStore>,
-    confirmed_ws_keys: Arc<RwLock<HashSet<Pubkey>>>,
+    observed_ws_account_keys: Arc<RwLock<HashSet<Pubkey>>>,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
@@ -408,7 +408,7 @@ fn start_quote_workers(
         let dex_router = Arc::clone(&dex_router);
         let flash_source = Arc::clone(&flash_source);
         let account_store = Arc::clone(&account_store);
-        let confirmed_ws_keys = Arc::clone(&confirmed_ws_keys);
+        let observed_ws_account_keys = Arc::clone(&observed_ws_account_keys);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
@@ -422,7 +422,7 @@ fn start_quote_workers(
                         max_price_impact_limit_bps,
                         max_staleness_slots,
                         account_store.as_ref(),
-                        confirmed_ws_keys.as_ref(),
+                        observed_ws_account_keys.as_ref(),
                     )
                     .unwrap_or_else(|error| {
                         serde_json::json!({
@@ -1574,7 +1574,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
     let account_store = Arc::new(AccountStore::new());
-    let confirmed_ws_keys = Arc::new(RwLock::new(HashSet::<Pubkey>::new()));
+    let observed_ws_account_keys = Arc::new(RwLock::new(HashSet::<Pubkey>::new()));
     let quote_workers = start_quote_workers(
         parallel_reeval_workers,
         rpc_urls.clone(),
@@ -1583,7 +1583,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         max_price_impact_limit_bps,
         max_staleness_slots,
         Arc::clone(&account_store),
-        Arc::clone(&confirmed_ws_keys),
+        Arc::clone(&observed_ws_account_keys),
     )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
@@ -2348,6 +2348,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 Err(error) => {
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
+                    observed_ws_account_keys
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
                     pool_slots.clear();
                     let mut safe_error = error.to_string();
                     for endpoint in &ws_urls {
@@ -2368,6 +2372,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         Err(error) => {
                             ws_disconnect_events += 1;
                             ws_reconnect_pending = true;
+                            observed_ws_account_keys
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear();
                             pool_slots.clear();
                             let mut safe_error = error.to_string();
                             for endpoint in &ws_urls {
@@ -2402,6 +2410,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             "WebSocket account update rejected: {error}"
                         ));
                         feed_healthy = false;
+                    } else {
+                        // A subscription ACK is not an account snapshot. Mark a
+                        // key as WS-observed only after its actual payload was
+                        // accepted by AccountStore.
+                        observed_ws_account_keys
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(update.pubkey);
                     }
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
@@ -2463,11 +2479,23 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::AccountBatch(updates) => {
-                    if let Err(error) = account_store.apply_batch(updates.iter().cloned()) {
-                        account_store.mark_uncertain_external(format!(
-                            "WebSocket account batch rejected: {error}"
-                        ));
-                        feed_healthy = false;
+                    let batch_applied = match account_store.apply_batch(updates.iter().cloned()) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            account_store.mark_uncertain_external(format!(
+                                "WebSocket account batch rejected: {error}"
+                            ));
+                            feed_healthy = false;
+                            false
+                        }
+                    };
+                    if batch_applied {
+                        // Only actual, successfully applied account payloads
+                        // qualify a dependency for the live snapshot path.
+                        let mut observed = observed_ws_account_keys
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        observed.extend(updates.iter().map(|update| update.pubkey));
                     }
                     for update in updates {
                         ws_notifications += 1;
@@ -2548,8 +2576,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     feed_healthy = false;
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
-                    // A disconnect breaks continuity. Do not compare pre-gap WS
-                    // account slots with updates received after reconnect.
+                    // A disconnect breaks continuity. Do not use pre-gap WS
+                    // payloads as evidence for the new live snapshot epoch.
+                    observed_ws_account_keys
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clear();
+                    // Do not compare pre-gap WS account slots with updates
+                    // received after reconnect.
                     pool_slots.clear();
                     eprintln!(
                         "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
@@ -2603,15 +2637,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 )
             })
             .collect::<Vec<_>>();
-        let confirmed_keys = confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
-        let all_subscriptions_confirmed = confirmed_keys.len() == ws_account_keys.len();
-        *confirmed_ws_keys
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = if watch_expired {
-            HashSet::new()
-        } else {
-            confirmed_keys
-        };
+        let confirmed_subscription_keys =
+            confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+        let all_subscriptions_confirmed =
+            confirmed_subscription_keys.len() == ws_account_keys.len();
+        // Subscription ACK coverage is kept separate from actual account
+        // payload observation. observed_ws_account_keys is populated only by
+        // FeedEvent::Account/AccountBatch above.
         let all_feeds_healthy = !watch_expired
             && ws_feed_set_is_healthy(
                 feeds.len(),

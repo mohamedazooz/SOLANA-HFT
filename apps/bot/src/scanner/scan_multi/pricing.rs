@@ -103,6 +103,8 @@ pub(super) fn configured_minimum_profit_raw(
 }
 /// Apply the two notional ceilings to one loan mint. Returns no cap when
 /// a finite WSOL-equivalent ceiling cannot be valued conservatively.
+/// Retained for tests of the (now unused in production) conversion helper.
+#[cfg(test)]
 fn effective_max_notional_raw(
     raw_cap: u64,
     lamports_cap: u64,
@@ -113,28 +115,18 @@ fn effective_max_notional_raw(
     })
 }
 
-/// Derive the scanner's raw-unit borrow ceiling from both the
-/// mint-specific cap and the normalized WSOL-lamport cap. The latter requires
-/// the same live route/reserve valuation used to model external costs.
+/// Scanner borrow ceiling: intentionally UNLIMITED. Arbitrary strategic
+/// borrow caps (MAX_NOTIONAL_RAW / MAX_NOTIONAL_LAMPORTS env or config) were
+/// removed at the operator's direction. The effective maximum loan is
+/// bounded downstream only by real constraints: live reserve liquidity,
+/// pool depth / bin & tick ranges, token-account limits, CU budget, and
+/// loaded-accounts data in the Transaction V1 envelope. The dynamic borrow
+/// optimizer still evaluates net profit at every candidate size and picks
+/// the argmax; it never defaults to the largest available loan.
 pub(super) fn configured_max_notional_raw(
-    raw_per_lamport: Option<(u64, u64)>,
+    _raw_per_lamport: Option<(u64, u64)>,
 ) -> Result<u64, Box<dyn Error>> {
-    let read_cap = |name: &str| -> Result<u64, Box<dyn Error>> {
-        match std::env::var(name) {
-            Ok(value) if value.trim().eq_ignore_ascii_case("unlimited") => {
-                Ok(arb_config::UNLIMITED_CAP)
-            }
-            Ok(value) => value.trim().parse::<u64>().map_err(|error| {
-                format!("{name} must be a raw integer or UNLIMITED: {error}").into()
-            }),
-            Err(std::env::VarError::NotPresent) => Ok(arb_config::UNLIMITED_CAP),
-            Err(error) => Err(error.into()),
-        }
-    };
-
-    let raw_cap = read_cap("MAX_NOTIONAL_RAW")?;
-    let lamport_cap = read_cap("MAX_NOTIONAL_LAMPORTS")?;
-    effective_max_notional_raw(raw_cap, lamport_cap, raw_per_lamport)
+    Ok(arb_config::UNLIMITED_CAP)
 }
 fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
     match std::env::var(name) {

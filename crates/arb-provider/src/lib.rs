@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Provider abstraction: account fetching with health tracking and failover.
 //!
 //! Only ingestion/provider layers own external connections (AGENTS.md #4).

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Meteora DLMM (`lb_clmm`) adapter.
 //!
 //! Design invariants (docs/06, AGENTS.md):

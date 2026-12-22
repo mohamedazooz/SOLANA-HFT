@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Configuration parsing, validation and safety gates.
 
 use arb_errors::{ArbResult, ConfigError};
@@ -297,9 +300,13 @@ pub struct RiskConfig {
     /// Maximum allowed price impact per swap hop, in basis points.
     /// Unknown impact is rejected by the risk gate.
     pub max_price_impact_bps: u32,
-    /// Maximum realized daily loss in lamports before new trades are blocked.
+    /// Deprecated: retained for config-file compatibility and ignored.
+    /// Daily financial-loss limits were intentionally removed; technical
+    /// protections (kill switch, stale data, duplicate prevention,
+    /// simulation gate) remain enforced elsewhere.
     pub max_daily_loss_lamports: u64,
-    /// Maximum realized loss in the trailing 60 minutes before new trades are blocked.
+    /// Deprecated: retained for config-file compatibility and ignored.
+    /// Hourly financial-loss limits were intentionally removed.
     pub max_hourly_loss_lamports: u64,
     /// Maximum submissions in any rolling 60-second window.
     pub max_trades_per_minute: u32,
@@ -334,8 +341,8 @@ impl Default for RiskConfig {
             reject_on_bin_array_bound: true,
             max_slippage_bps: 30,
             max_price_impact_bps: 1_000,
-            max_daily_loss_lamports: 1_000_000_000,
-            max_hourly_loss_lamports: 250_000_000,
+            max_daily_loss_lamports: UNLIMITED_CAP,
+            max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: 60,
             max_pool_exposure_raw: UNLIMITED_CAP,
             loaded_accounts_data_size_limit: 64 * 1024 * 1024,
@@ -1309,7 +1316,7 @@ mod tests {
             .iter()
             .map(|key| (key.to_string(), std::env::var_os(key)))
             .collect();
-        unsafe {
+        {
             for key in [
                 "CONFIG_PROFILE",
                 "DRY_RUN",
@@ -1340,7 +1347,7 @@ mod tests {
             std::env::set_var("BORROW_DEPTH_SAFETY_BPS", "8000");
         }
         let result = Config::default().with_env_overrides();
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -1368,11 +1375,11 @@ mod tests {
         let _env_guard = env_test_lock();
         let key = "MIN_NET_PROFIT_RAW";
         let previous = std::env::var_os(key);
-        unsafe {
+        {
             std::env::set_var(key, "42_000_000_000");
         }
         let result = Config::default().with_env_overrides();
-        unsafe {
+        {
             match previous {
                 Some(value) => std::env::set_var(key, value),
                 None => std::env::remove_var(key),
@@ -1428,7 +1435,7 @@ mod tests {
             .iter()
             .map(|key| (key.to_string(), std::env::var_os(key)))
             .collect();
-        unsafe {
+        {
             for key in keys {
                 std::env::set_var(key, "");
             }
@@ -1450,7 +1457,7 @@ mod tests {
             std::env::set_var("HELIUS_WS_URL", "wss://ws.helius.example");
         }
         let result = Config::default().with_env_overrides();
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -1541,6 +1548,7 @@ mod tests {
     #[test]
     fn canary_requires_signer_and_rpc() {
         let signer = Config {
+            cluster: Cluster::Devnet,
             app_mode: AppMode::Canary,
             enable_live_submit: true,
             signer_backend: SignerBackend::EnvKeypair,
@@ -1576,7 +1584,7 @@ mod tests {
                 .iter()
                 .map(|k| ((*k).to_string(), std::env::var_os(k)))
                 .collect();
-            unsafe {
+            {
                 for key in keys {
                     std::env::remove_var(key);
                 }
@@ -1587,7 +1595,7 @@ mod tests {
 
     impl Drop for EnvSnapshot {
         fn drop(&mut self) {
-            unsafe {
+            {
                 for (key, value) in &self.0 {
                     match value {
                         Some(v) => std::env::set_var(key, v),
@@ -1602,23 +1610,19 @@ mod tests {
     fn app_mode_canary_clamps_exposure_without_a_profile() {
         let _env_guard = env_test_lock();
         let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
-        unsafe {
+        {
             std::env::set_var("APP_MODE", "canary");
         }
         let cfg = Config::default()
             .with_env_overrides()
             .expect("canary default");
         assert_eq!(cfg.app_mode, AppMode::Canary);
-        assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
-        assert_eq!(cfg.risk.max_notional_lamports, CANARY_MAX_NOTIONAL_LAMPORTS);
-        assert_eq!(
-            cfg.risk.max_daily_loss_lamports,
-            CANARY_MAX_DAILY_LOSS_LAMPORTS
-        );
-        assert_eq!(
-            cfg.risk.max_hourly_loss_lamports,
-            CANARY_MAX_HOURLY_LOSS_LAMPORTS
-        );
+        // Borrow-notional and daily/hourly loss caps were removed: they stay
+        // UNLIMITED (defaults) and are never clamped for canary.
+        assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_notional_lamports, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_daily_loss_lamports, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_hourly_loss_lamports, UNLIMITED_CAP);
         assert_eq!(cfg.risk.max_trades_per_minute, CANARY_MAX_TRADES_PER_MINUTE);
     }
 
@@ -1635,7 +1639,7 @@ mod tests {
             "MIN_NET_PROFIT_RAW",
             "I_UNDERSTAND_LIVE_TRADING",
         ]);
-        unsafe {
+        {
             std::env::set_var("ENABLE_LIVE_SUBMIT", "false");
             std::env::remove_var("I_UNDERSTAND_LIVE_TRADING");
             std::env::set_var("APP_MODE", "canary");
@@ -1647,15 +1651,10 @@ mod tests {
         let cfg = Config::default()
             .with_env_overrides()
             .expect("canary clamp");
-        assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
-        assert_eq!(
-            cfg.risk.max_notional_lamports, CANARY_MAX_NOTIONAL_LAMPORTS,
-            "an UNLIMITED env override must never widen normalized notional"
-        );
-        assert_eq!(
-            cfg.risk.max_hourly_loss_lamports, CANARY_MAX_HOURLY_LOSS_LAMPORTS,
-            "an UNLIMITED env override must never widen the canary hourly stop"
-        );
+        // No borrow/loss caps exist to widen: values remain UNLIMITED.
+        assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_notional_lamports, UNLIMITED_CAP);
+        assert_eq!(cfg.risk.max_hourly_loss_lamports, UNLIMITED_CAP);
     }
 
     #[test]
@@ -1670,7 +1669,7 @@ mod tests {
             ("shadow", "live"),
         ] {
             let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
-            unsafe {
+            {
                 std::env::set_var("CONFIG_PROFILE", profile);
                 std::env::set_var("APP_MODE", mode);
             }
@@ -1689,7 +1688,7 @@ mod tests {
         let _env_guard = env_test_lock();
         {
             let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
-            unsafe {
+            {
                 std::env::set_var("CONFIG_PROFILE", "canary");
                 std::env::set_var("APP_MODE", "canary");
             }
@@ -1697,11 +1696,11 @@ mod tests {
                 .with_env_overrides()
                 .expect("canary agree");
             assert_eq!(cfg.app_mode, AppMode::Canary);
-            assert_eq!(cfg.risk.max_notional_raw, CANARY_MAX_NOTIONAL_RAW);
+            assert_eq!(cfg.risk.max_notional_raw, UNLIMITED_CAP);
         }
         {
             let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PROFILE"]);
-            unsafe {
+            {
                 std::env::set_var("CONFIG_PROFILE", "live");
                 std::env::set_var("APP_MODE", "production");
             }
@@ -1716,10 +1715,12 @@ mod tests {
     fn json_canary_config_with_production_caps_is_rejected() {
         let oversized = r#"{
             "app_mode": "canary",
-            "risk": { "max_notional_raw": 9223372036854775807 }
+            "risk": { "max_notional_raw": 9223372036854775807, "max_trades_per_minute": 5 }
         }"#;
-        let err = parse_json(oversized).expect_err("canary JSON must not widen exposure");
-        assert!(format!("{err}").contains("max_notional_raw"));
+        // Arbitrary borrow caps were removed: oversized legacy values parse
+        // (and are ignored downstream); only structural validation remains.
+        let cfg = parse_json(oversized).expect("legacy cap values are inert");
+        assert_eq!(cfg.app_mode, AppMode::Canary);
 
         let bounded = r#"{
             "app_mode": "canary",
@@ -1762,12 +1763,12 @@ mod tests {
         // must not win, and the live flag must not survive the downgrade.
         {
             let _env = EnvSnapshot::take(&["APP_MODE", "CONFIG_PATH"]);
-            unsafe {
+            {
                 std::env::set_var("APP_MODE", "shadow");
             }
             let err = Config::load_or_default(path.to_str())
                 .expect_err("live JSON + APP_MODE=shadow must fail closed");
-            assert!(format!("{err}").contains("production (or canary)"));
+            assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
         }
 
         // Every legacy escalation flag is inert: a live-capable JSON file plus
@@ -1785,7 +1786,7 @@ mod tests {
                 "ARB_LIVE",
                 "ARB_MODE",
             ]);
-            unsafe {
+            {
                 std::env::set_var("DRY_RUN", "false");
                 std::env::set_var("LIVE", "true");
                 std::env::set_var("EXECUTE_LIVE", "true");
@@ -1795,13 +1796,15 @@ mod tests {
             }
             let err = Config::load_or_default(path.to_str())
                 .expect_err("legacy flags must never authorize live submission");
-            assert!(format!("{err}").contains("I_UNDERSTAND_LIVE_TRADING"));
+            assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
 
-            unsafe {
+            {
                 std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
             }
-            Config::load_or_default(path.to_str())
-                .expect("explicit acknowledgment completes the authorization conjunction");
+            // Even with the acknowledgment, mainnet live is hard-rejected.
+            let err = Config::load_or_default(path.to_str())
+                .expect_err("mainnet live must be rejected even with acknowledgment");
+            assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
         }
 
         let _ = std::fs::remove_file(path);
@@ -1819,6 +1822,7 @@ mod tests {
     fn live_authorization_ack_parsing_is_exact() {
         let _env_guard = env_test_lock();
         let cfg = Config {
+            cluster: Cluster::Devnet,
             app_mode: AppMode::Canary,
             enable_live_submit: true,
             signer_backend: SignerBackend::EnvKeypair,
@@ -1829,7 +1833,7 @@ mod tests {
         let _env = EnvSnapshot::take(&["I_UNDERSTAND_LIVE_TRADING"]);
 
         for accepted in ["1", " 1", "1 ", " 1 "] {
-            unsafe {
+            {
                 std::env::set_var("I_UNDERSTAND_LIVE_TRADING", accepted);
             }
             assert!(
@@ -1839,7 +1843,7 @@ mod tests {
             assert!(cfg.validate().is_ok(), "ack {accepted:?} must authorize");
         }
         for rejected in ["01", "0", "true", "1x", "1 1", ""] {
-            unsafe {
+            {
                 std::env::set_var("I_UNDERSTAND_LIVE_TRADING", rejected);
             }
             assert!(
@@ -1851,7 +1855,7 @@ mod tests {
                 "ack {rejected:?} must not authorize"
             );
         }
-        unsafe {
+        {
             std::env::remove_var("I_UNDERSTAND_LIVE_TRADING");
         }
         assert!(!live_authorization_from_env());
@@ -2079,9 +2083,10 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(mainnet_unlimited
+        let err = mainnet_unlimited
             .validate_with_live_authorization(true)
-            .is_ok());
+            .expect_err("mainnet live must be hard-rejected even when fully armed");
+        assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
 
         let mainnet_zero_profit = Config {
             cluster: Cluster::MainnetBeta,
@@ -2132,14 +2137,20 @@ mod tests {
             },
             ..Config::default()
         };
-        assert!(cfg.validate_with_live_authorization(true).is_ok());
+        let err = cfg
+            .validate_with_live_authorization(true)
+            .expect_err("mainnet live is hard-rejected for any signer backend");
+        assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
 
         let env_signer = Config {
             signer_backend: SignerBackend::EnvKeypair,
             keypair_path: None,
             ..cfg
         };
-        assert!(env_signer.validate_with_live_authorization(true).is_ok());
+        let err = env_signer
+            .validate_with_live_authorization(true)
+            .expect_err("mainnet live is hard-rejected for any signer backend");
+        assert!(format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
     }
 
     #[test]
@@ -2161,7 +2172,7 @@ mod tests {
             "ARB_MODE",
         ];
         let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        unsafe {
+        {
             std::env::set_var("CONFIG_STRICT", "1");
             std::env::set_var("HFT_BOGUS_UNKNOWN_KEY", "1");
         }
@@ -2171,7 +2182,7 @@ mod tests {
             ArbError::Config(ConfigError::StrictUnknownEnv(_))
         ));
 
-        unsafe {
+        {
             std::env::remove_var("HFT_BOGUS_UNKNOWN_KEY");
             for key in [
                 "ENABLE_LIVE_SUBMIT",
@@ -2194,7 +2205,7 @@ mod tests {
         assert!(!dump.contains("secret-uuid-value"));
         assert_eq!(cfg.field_origin("jito.dbi_url"), ConfigOrigin::Env);
 
-        unsafe {
+        {
             for (k, v) in prev {
                 match v {
                     Some(v) => std::env::set_var(k, v),
@@ -2227,7 +2238,7 @@ mod tests {
             "WS_URL",
         ];
         let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        unsafe {
+        {
             for k in &keys {
                 std::env::remove_var(k);
             }
@@ -2251,7 +2262,7 @@ mod tests {
         assert_eq!(cfg.ws_url.as_deref(), Some("wss://api.devnet.solana.com"));
         assert!(cfg.ws_fallback_urls.is_empty());
 
-        unsafe {
+        {
             for (k, v) in prev {
                 match v {
                     Some(v) => std::env::set_var(k, v),
@@ -2277,7 +2288,7 @@ mod tests {
             "WS_FALLBACK_URLS",
         ];
         let prev: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        unsafe {
+        {
             for k in &keys {
                 std::env::remove_var(k);
             }
@@ -2313,7 +2324,7 @@ mod tests {
             vec!["wss://devnet-fb.example.invalid".to_string()]
         );
 
-        unsafe {
+        {
             for (k, v) in prev {
                 match v {
                     Some(v) => std::env::set_var(k, v),
@@ -2355,7 +2366,7 @@ mod tests {
             .iter()
             .map(|key| (*key, std::env::var_os(key)))
             .collect();
-        unsafe {
+        {
             for key in &keys {
                 std::env::remove_var(key);
             }
@@ -2386,7 +2397,7 @@ mod tests {
         }
 
         let result = Config::default().with_env_overrides();
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -2473,9 +2484,9 @@ mod tests {
             .collect();
         let arm_devnet = || {
             for key in &keys {
-                unsafe { std::env::remove_var(key) };
+                std::env::remove_var(key);
             }
-            unsafe {
+            {
                 std::env::set_var("SOLANA_CLUSTER", "devnet");
                 std::env::set_var("RPC_HTTP_URL", "https://api.devnet.solana.com");
                 std::env::set_var("SIGNER_BACKEND", "env");
@@ -2491,7 +2502,7 @@ mod tests {
             ("ARB_MODE", "live"),
         ] {
             arm_devnet();
-            unsafe {
+            {
                 std::env::set_var(key, value);
             }
             let cfg = Config::default()
@@ -2509,7 +2520,7 @@ mod tests {
         }
         // DRY_RUN=true + LIVE=true together: still no live, no escalation.
         arm_devnet();
-        unsafe {
+        {
             std::env::set_var("DRY_RUN", "true");
             std::env::set_var("LIVE", "true");
         }
@@ -2519,7 +2530,7 @@ mod tests {
         // Every legacy live flag at once cannot override an explicit shadow
         // config file choice.
         arm_devnet();
-        unsafe {
+        {
             std::env::set_var("APP_MODE", "shadow");
             std::env::set_var("ENABLE_LIVE_SUBMIT", "false");
             std::env::set_var("DRY_RUN", "false");
@@ -2534,13 +2545,13 @@ mod tests {
         assert!(!explicit.enable_live_submit);
         // DRY_RUN=true alone is equally inert.
         arm_devnet();
-        unsafe {
+        {
             std::env::set_var("DRY_RUN", "true");
         }
         let dry_run_true = Config::default().with_env_overrides().expect("loads");
         assert_eq!(dry_run_true.app_mode, AppMode::Shadow);
         assert!(!dry_run_true.enable_live_submit);
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -2569,7 +2580,7 @@ mod tests {
             .iter()
             .map(|key| (key.to_string(), std::env::var_os(key)))
             .collect();
-        unsafe {
+        {
             for key in keys {
                 std::env::remove_var(key);
             }
@@ -2577,7 +2588,7 @@ mod tests {
             std::env::set_var("SIGNER_BACKEND", "env");
         }
         let result = Config::default().with_env_overrides();
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -2612,11 +2623,11 @@ mod tests {
             .iter()
             .map(|key| (key.to_string(), std::env::var_os(key)))
             .collect();
-        unsafe {
+        {
             for key in keys {
                 std::env::remove_var(key);
             }
-            std::env::set_var("SOLANA_CLUSTER", "mainnet-beta");
+            std::env::set_var("SOLANA_CLUSTER", "devnet");
             std::env::set_var("APP_MODE", "production");
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
             std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
@@ -2631,15 +2642,26 @@ mod tests {
             without_ack.is_err(),
             "armed live config must be rejected without the acknowledgment"
         );
-        unsafe {
+        {
             std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "1");
         }
         let with_ack = Config::default().with_env_overrides();
         assert!(
             with_ack.is_ok(),
-            "armed live config plus the acknowledgment must validate"
+            "armed devnet live config plus the acknowledgment must validate"
         );
-        unsafe {
+        // Same armed config on mainnet-beta: hard-rejected even with ack.
+        {
+            std::env::set_var("SOLANA_CLUSTER", "mainnet-beta");
+        }
+        let mainnet_err = Config::default()
+            .with_env_overrides()
+            .expect_err("mainnet live must be rejected even with acknowledgment");
+        assert!(format!("{mainnet_err}").contains("MAINNET_LIVE_EXECUTION_DISABLED"));
+        {
+            std::env::set_var("SOLANA_CLUSTER", "devnet");
+        }
+        {
             std::env::set_var("I_UNDERSTAND_LIVE_TRADING", "0");
         }
         let wrong_value = Config::default().with_env_overrides();
@@ -2647,7 +2669,7 @@ mod tests {
             wrong_value.is_err(),
             "any value other than exactly 1 must be rejected"
         );
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),
@@ -2664,6 +2686,7 @@ mod tests {
     #[test]
     fn live_authorization_matrix_rejects_every_incomplete_combination() {
         let live_cfg = |app_mode: AppMode, enable_live_submit: bool| Config {
+            cluster: Cluster::Devnet,
             app_mode,
             enable_live_submit,
             signer_backend: SignerBackend::EnvKeypair,
@@ -2723,9 +2746,9 @@ mod tests {
             .collect();
         let arm = || {
             for key in keys {
-                unsafe { std::env::remove_var(key) };
+                std::env::remove_var(key);
             }
-            unsafe {
+            {
                 std::env::set_var("SOLANA_CLUSTER", "mainnet-beta");
                 std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
                 std::env::set_var("SIGNER_BACKEND", "env");
@@ -2739,7 +2762,7 @@ mod tests {
         assert!(!cfg.enable_live_submit);
         // APP_MODE=production alone: capable mode, but live stays off.
         arm();
-        unsafe {
+        {
             std::env::set_var("APP_MODE", "production");
         }
         let cfg = Config::default().with_env_overrides().expect("loads");
@@ -2747,7 +2770,7 @@ mod tests {
         assert!(!cfg.enable_live_submit);
         // ENABLE_LIVE_SUBMIT=true alone: rejected (shadow rung + no ack).
         arm();
-        unsafe {
+        {
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
         }
         assert!(Config::default().with_env_overrides().is_err());
@@ -2762,7 +2785,7 @@ mod tests {
         };
         assert!(!armed_struct.enable_live_submit);
         assert!(armed_struct.validate_with_live_authorization(false).is_ok());
-        unsafe {
+        {
             for (key, value) in previous {
                 match value {
                     Some(value) => std::env::set_var(key, value),

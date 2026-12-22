@@ -81,8 +81,10 @@ gates, without moving I/O into protocol crates:
   `landing_prior_bps` (default 2,500 bps) is used until enough finalized
   observations exist. EV influences sizing order only; the risk gate remains
   the admission authority.
-- **Daily-loss and rolling trade-rate limits** (`RiskLedger`) composed with
-  the stateless risk gate. Both must be positive for live mainnet-beta.
+- **Rolling trade-rate limit** (`RiskLedger`) composed with the stateless
+  risk gate. Daily/hourly financial-loss limits were intentionally removed;
+  realized PnL is recorded for observability only. Technical protections
+  (kill switch, stale-data and duplicate rejection, simulation gate) remain.
 - **Finalized-RPC reconciliation** every N cycles; a divergence invalidates
   the local view and rebuilds it before quoting resumes.
 - **Prometheus metrics** at an optional `host:port`
@@ -95,10 +97,16 @@ defaults. These features do **not** replace the production gates: shadow soak,
 provider fault-injection, independent review and human approval are still
 required. **The code default is fail-closed:** `AppMode::Shadow` with
 `enable_live_submit=false` and `SignerBackend::Disabled` (`Config::default`
-in `crates/arb-config`). Live mainnet submission is impossible without ALL
-of: `APP_MODE=production` (or canary), `ENABLE_LIVE_SUBMIT=true`, an enabled
-signer backend, and the explicit `I_UNDERSTAND_LIVE_TRADING=1`
-acknowledgment — any one missing is a hard config-validation error.
+in `crates/arb-config`). **Mainnet live submission is hard-disabled**
+(`MAINNET_LIVE_EXECUTION_DISABLED`) in both config validation and the
+executor policy — no combination of `SOLANA_CLUSTER=mainnet-beta`,
+`APP_MODE=production`, `ENABLE_LIVE_SUBMIT=true`, signer, or
+`I_UNDERSTAND_LIVE_TRADING=1` can enable it. Devnet live submission still
+requires ALL of: `APP_MODE=production` (or canary),
+`ENABLE_LIVE_SUBMIT=true`, an enabled signer backend, and the explicit
+`I_UNDERSTAND_LIVE_TRADING=1` acknowledgment — any one missing is a hard
+config-validation error. Borrow size has no arbitrary strategic cap; it is
+bounded only by live reserve liquidity and protocol/transaction limits.
 Legacy live aliases (`DRY_RUN=false`, `LIVE`, `EXECUTE_LIVE`,
 `SOLANA_LIVE_EXECUTION`, `ARB_LIVE`, `ARB_MODE=live`) are inert: they never
 escalate the mode or grant submission authority. `APP_MODE=shadow` or

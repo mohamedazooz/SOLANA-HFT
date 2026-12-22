@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Raydium AMM v4 adapter.
 //!
 //! Source of truth (pinned `master` of `raydium-io/raydium-amm`, retrieved

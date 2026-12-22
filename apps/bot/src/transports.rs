@@ -283,32 +283,89 @@ impl Submitter for KeypairSubmitter {
     fn submit_signed_wire(
         &self,
         _admitted: &arb_executor::AdmittedExecution,
-        _sealed: &SealedV1,
+        sealed: &SealedV1,
         wire_b64: &str,
     ) -> ArbResult<Signature> {
-        send_signed_wire(&self.transport, wire_b64, self.skip_preflight)
+        let signature = signature_from_sealed_wire(sealed, wire_b64);
+        send_signed_wire_reconciled(&self.transport, wire_b64, self.skip_preflight, signature)
     }
 }
 
+/// Extract the fee-payer signature from a signed V1 wire envelope:
+/// `message_bytes | signatures[num_signatures]`, fee-payer signature first.
+fn signature_from_sealed_wire(sealed: &SealedV1, wire_b64: &str) -> Option<Signature> {
+    use base64::Engine;
+    let wire = base64::engine::general_purpose::STANDARD
+        .decode(wire_b64.trim())
+        .ok()?;
+    let sig_count = usize::from(sealed.num_signatures);
+    if sig_count == 0 || wire.len() != sealed.size_bytes || wire.len() < sig_count * 64 {
+        return None;
+    }
+    let start = wire.len() - sig_count * 64;
+    let bytes: [u8; 64] = wire.get(start..start + 64)?.try_into().ok()?;
+    Some(Signature::from(bytes))
+}
+
+#[cfg(test)]
 fn send_signed_wire(
     transport: &PooledRpcTransport,
     wire_b64: &str,
     skip_preflight: bool,
 ) -> ArbResult<Signature> {
+    send_signed_wire_reconciled(transport, wire_b64, skip_preflight, None)
+}
+
+fn send_signed_wire_reconciled(
+    transport: &PooledRpcTransport,
+    wire_b64: &str,
+    skip_preflight: bool,
+    known_signature: Option<Signature>,
+) -> ArbResult<Signature> {
     let mut options = serde_json::Map::new();
     options.insert("encoding".into(), json!("base64"));
     options.insert("skipPreflight".into(), json!(skip_preflight));
     options.insert("preflightCommitment".into(), json!("confirmed"));
-    if skip_preflight {
-        options.insert("maxRetries".into(), json!(0));
-    }
+    options.insert("maxRetries".into(), json!(0));
     let params = json!([wire_b64, serde_json::Value::Object(options)]);
-    // Single dispatch (O-001): `call_with_failover` performs exactly one
-    // network attempt for `sendTransaction`. An ambiguous failure here is
-    // surfaced to the caller, never retried on another endpoint; the
-    // durable submission journal (written before dispatch) is reconciled
-    // by signature instead of blindly resubmitting the signed bytes.
-    let result = transport.call_with_failover("sendTransaction", params)?;
+    // Single dispatch (O-001/G-01): exactly one network attempt for
+    // `sendTransaction`, no blind retry and no failover resend. On an
+    // ambiguous failure (timeout / dropped connection) the signed bytes
+    // are NEVER resubmitted; instead the precomputed signature is queried
+    // via `getSignatureStatuses` (read-only, safe to retry) and the caller
+    // reconciles by signature through the durable submission journal.
+    let result = match transport.call_with_failover("sendTransaction", params) {
+        Ok(result) => result,
+        Err(err) => {
+            let reconciliation = match known_signature {
+                Some(sig) => {
+                    let status = transport
+                        .call_with_failover(
+                            "getSignatureStatuses",
+                            json!([[sig.to_string()], {"searchTransactionHistory": false}]),
+                        )
+                        .map(|v| {
+                            v.get("value")
+                                .and_then(|a| a.as_array())
+                                .and_then(|a| a.first())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "not-found".to_string())
+                        })
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    format!(
+                        "signature={sig} (queried getSignatureStatuses: {status}); \
+                         transaction NOT resubmitted — reconcile by signature"
+                    )
+                }
+                None => "signature unavailable for reconciliation; \
+                         transaction NOT resubmitted"
+                    .to_string(),
+            };
+            return Err(ArbError::Executor(format!(
+                "sendTransaction ambiguous outcome: {err}; {reconciliation}"
+            )));
+        }
+    };
     result
         .as_str()
         .ok_or_else(|| {

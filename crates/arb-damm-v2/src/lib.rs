@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Meteora DAMM v2 (`cp-amm`) adapter.
 //!
 //! Design invariants (docs/06, AGENTS.md):

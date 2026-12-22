@@ -396,6 +396,10 @@ pub(crate) fn bootstrap(
     let policy = ExecutionPolicy {
         app_mode,
         enable_live_submit: config.enable_live_submit,
+        // Executor-boundary guard: mainnet live is always refused here even
+        // if a config somehow reaches bootstrap (config validation also
+        // rejects it). SimulateOnly on mainnet; devnet unaffected.
+        cluster_is_mainnet_beta: config.cluster == arb_config::Cluster::MainnetBeta,
     };
 
     if strategy.loops.is_empty() {

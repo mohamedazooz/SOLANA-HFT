@@ -201,6 +201,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ExecutionPolicy {
                     app_mode: config.app_mode,
                     enable_live_submit: false,
+                    cluster_is_mainnet_beta: false,
                 },
                 Box::new(NoSimulator),
                 None,

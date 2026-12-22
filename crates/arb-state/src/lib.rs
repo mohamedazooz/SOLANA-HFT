@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! State: canonical account store, freshness, fork guard, coherent snapshots.
 
 use arb_errors::{ArbError, ArbResult, StateError};
@@ -438,20 +441,20 @@ impl AccountStore {
         self.validate_rpc_snapshot_view_with_head_lag(view, max_head_lag)
     }
 
-    /// Validate an HTTP fallback for a route whose complete dependency set is
-    /// not confirmed on WebSocket. In that case a healthy WS Clock must not
-    /// force the unrelated RPC context to exactly equal the global live head.
-    /// The configured staleness limit bounds that global lag, while the
-    /// per-account checks below still reject any requested account for which
-    /// the AccountStore already has a newer WS update or a same-slot conflict.
+    /// Validate an HTTP fallback for a route whose complete dependency set
+    /// has not produced an accountNotification payload in the current WS
+    /// epoch. In that case a healthy WS Clock must not force the unrelated RPC
+    /// context to exactly equal the global live head. The configured staleness
+    /// limit bounds that global lag, while per-account checks still reject any
+    /// requested account with a newer WS update or same-slot conflict.
     pub fn validate_rpc_snapshot_view_for_route(
         &self,
         view: &SnapshotView,
         max_staleness_slots: u64,
-        route_dependencies_fully_confirmed: bool,
+        route_dependencies_fully_observed: bool,
     ) -> ArbResult<()> {
         let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
-        let max_head_lag = if live_feed_active && route_dependencies_fully_confirmed {
+        let max_head_lag = if live_feed_active && route_dependencies_fully_observed {
             0
         } else {
             max_staleness_slots
@@ -561,16 +564,17 @@ impl AccountStore {
         self.replace_all(updates)
     }
 
-    /// Build a same-slot immutable view from live state only when every key is
-    /// currently confirmed on a healthy subscription. Unchanged subscribed
-    /// accounts are re-stamped at the Clock/head slot because continuous
-    /// accountSubscribe delivery proves no intervening write was missed.
+    /// Build a same-slot immutable view from live state only when every key
+    /// has delivered an actual accountNotification in the current healthy WS
+    /// epoch. Subscription acknowledgements alone are insufficient: the
+    /// initial payload establishes the baseline, and continuous delivery then
+    /// proves unchanged accounts have not missed an intervening write.
     pub fn bundle_live(
         &self,
         keys: &[Pubkey],
         optional_keys: &[Pubkey],
         clock_sysvar: &Pubkey,
-        confirmed_subscriptions: &HashSet<Pubkey>,
+        observed_account_notifications: &HashSet<Pubkey>,
     ) -> ArbResult<SnapshotView> {
         if self.is_uncertain() || !self.live_feed_active.load(Ordering::SeqCst) {
             return Err(ArbError::State(StateError::Uncertain));
@@ -579,7 +583,7 @@ impl AccountStore {
         if keys.is_empty()
             || !keys.contains(clock_sysvar)
             || optional.contains(clock_sysvar)
-            || !confirmed_subscriptions.contains(clock_sysvar)
+            || !observed_account_notifications.contains(clock_sysvar)
         {
             return Err(ArbError::State(StateError::Uncertain));
         }
@@ -640,7 +644,7 @@ impl AccountStore {
         let mut entries = HashMap::with_capacity(keys.len());
         for key in keys {
             let is_optional = optional.contains(key);
-            if is_optional && !confirmed_subscriptions.contains(key) {
+            if is_optional && !observed_account_notifications.contains(key) {
                 continue;
             }
             let Some(mut snapshot) = store.get(key).cloned() else {
@@ -651,7 +655,7 @@ impl AccountStore {
                     pubkey: *key,
                 }));
             };
-            if !confirmed_subscriptions.contains(key) {
+            if !observed_account_notifications.contains(key) {
                 if is_optional {
                     continue;
                 }
@@ -1123,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn live_bundle_restamps_unchanged_confirmed_accounts_at_clock_slot() {
+    fn live_bundle_restamps_unchanged_observed_accounts_at_clock_slot() {
         let store = AccountStore::new();
         let clock_key = Pubkey::new_unique();
         let pool_key = Pubkey::new_unique();
@@ -1139,9 +1143,11 @@ mod tests {
         store.apply_batch([pool_update, clock_update]).unwrap();
         store.set_live_feed_active(true);
 
-        let confirmed = HashSet::from([clock_key, pool_key]);
+        // These keys represent accepted accountNotification payloads,
+        // not merely successful subscription acknowledgements.
+        let observed = HashSet::from([clock_key, pool_key]);
         let view = store
-            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &confirmed)
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed)
             .unwrap();
         assert_eq!(view.clock.slot, Slot(12));
         assert_eq!(view.clock.epoch, 7);
@@ -1161,7 +1167,7 @@ mod tests {
                 &[clock_key, pool_key, absent_optional],
                 &[absent_optional],
                 &clock_key,
-                &confirmed,
+                &observed,
             )
             .unwrap();
         assert!(optional_view.get(&absent_optional).is_none());

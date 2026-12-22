@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Raydium adapters: CPMM (`raydium-cp-swap`) and CLMM (AMM v3, `raydium-clmm`).
 //!
 //! Design invariants (docs/06, AGENTS.md — identical to `arb-meteora-dlmm`):

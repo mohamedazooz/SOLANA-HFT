@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Kamino kLend flash-loan adapter.
 //!
 //! Invariants (docs/04, docs/07, AGENTS.md):

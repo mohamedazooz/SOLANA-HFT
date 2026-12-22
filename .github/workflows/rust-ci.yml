@@ -32,7 +32,19 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
       - name: Formatting Check
         run: cargo fmt --all -- --check
+      - name: Forbid unsafe code
+        run: |
+          if grep -rnE '^[[:space:]]*unsafe[[:space:]]*(\{|fn|impl|trait)' crates apps --include='*.rs'; then
+            echo "::error::unsafe code is forbidden in this workspace (see #![forbid(unsafe_code)] crate roots)"
+            exit 1
+          fi
       - name: Clippy
+        # missing_docs is warn-enabled at crate roots for gradual adoption
+        # (cfg_attr(not(ci), ...)); --cfg ci disables only that lint here
+        # until the existing undocumented surface is covered. All other
+        # lints remain denied via -D warnings.
+        env:
+          RUSTFLAGS: --cfg ci
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Workspace Unit & Integration Tests
         run: cargo test --workspace --all-features --locked
@@ -44,3 +56,16 @@ jobs:
           tool: cargo-audit
       - name: Security Audit
         run: cargo audit
+
+  msrv:
+    name: MSRV (rust-version floor)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup MSRV Toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # pinned
+        with:
+          toolchain: 1.93.0
+      - name: MSRV Check
+        run: cargo check --workspace --locked

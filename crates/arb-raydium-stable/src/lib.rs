@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Raydium Stable AMM adapter.
 //!
 //! Source of truth (the Stable program source is not public; retrieved

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Typed errors and rejection reasons for the whole workspace.
 //!
 //! Policy (docs/07): every rejection is explicit and typed; nothing is silently
@@ -624,7 +627,7 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
     if has("simulation_failed") || has("simulation failed") {
         return ClassifiedRejection::new(RejectionStage::Simulation, "simulation_failed", raw);
     }
-    if has("stale") || has("slot skew") || has("same-slot") {
+    if has("stale") || has("incoherent") || has("slot skew") || has("same-slot") {
         return ClassifiedRejection::new(
             RejectionStage::SnapshotState,
             "stale_or_incoherent_state",

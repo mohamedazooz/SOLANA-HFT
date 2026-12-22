@@ -610,6 +610,19 @@ fn spawn_dashboard_poller(
     http_timeout_secs: u64,
     shared: Arc<Mutex<SharedDashboardState>>,
 ) {
+    let polling_enabled = std::env::var("TELEGRAM_POLLING_ENABLED")
+        .ok()
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
+    if !polling_enabled {
+        info!("telegram dashboard poller disabled via TELEGRAM_POLLING_ENABLED=false (outbound alerts remain active)");
+        return;
+    }
     let _ = std::thread::Builder::new()
         .name("tg-dashboard-poller".to_string())
         .spawn(move || {
@@ -631,6 +644,7 @@ fn spawn_dashboard_poller(
 
             let mut offset: i64 = 0;
             let mut backoff_secs: u64 = 2;
+            let mut conflict_warned = false;
             loop {
                 let url = format!("https://api.telegram.org/bot{token}/getUpdates");
                 let req_body = json!({
@@ -642,10 +656,23 @@ fn spawn_dashboard_poller(
                 let mut resp = match resp_res {
                     Ok(r) => {
                         backoff_secs = 2;
+                        conflict_warned = false;
                         r
                     }
                     Err(err) => {
                         let sanitized = redact_telegram_error(&err.to_string(), &token);
+                        if sanitized.contains("409") {
+                            if !conflict_warned {
+                                conflict_warned = true;
+                                warn!(
+                                    error = %sanitized,
+                                    backoff_secs = 60,
+                                    "telegram getUpdates 409 conflict (another bot instance is polling the same token); backing off"
+                                );
+                            }
+                            std::thread::sleep(Duration::from_secs(60));
+                            continue;
+                        }
                         warn!(error = %sanitized, "telegram getUpdates failed; retrying");
                         std::thread::sleep(Duration::from_secs(backoff_secs));
                         backoff_secs = (backoff_secs * 2).min(30);

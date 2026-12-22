@@ -30,9 +30,14 @@ pub struct RiskLimits {
 
 impl From<&RiskConfig> for RiskLimits {
     fn from(cfg: &RiskConfig) -> Self {
+        // Daily/hourly financial-loss limits were intentionally removed:
+        // config values are deprecated and ignored here so no config path
+        // can reintroduce them. The ledger still records realized PnL for
+        // observability; technical protections remain enforced elsewhere.
+        let _ = (cfg.max_daily_loss_lamports, cfg.max_hourly_loss_lamports);
         Self {
-            max_daily_loss_lamports: cfg.max_daily_loss_lamports,
-            max_hourly_loss_lamports: cfg.max_hourly_loss_lamports,
+            max_daily_loss_lamports: UNLIMITED_CAP,
+            max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: cfg.max_trades_per_minute,
         }
     }
@@ -163,35 +168,9 @@ impl RiskLedger {
         Self::prune_hourly_pnl(&mut state, now_ms);
         Self::prune_trades(&mut state, now_ms);
 
-        if limits.max_daily_loss_lamports != UNLIMITED_CAP {
-            let loss = if state.daily_pnl_lamports < 0 {
-                state.daily_pnl_lamports.unsigned_abs()
-            } else {
-                0
-            };
-            if loss >= limits.max_daily_loss_lamports {
-                return Err(ArbError::Risk(RiskRejection::DailyLossLimit {
-                    loss,
-                    limit: limits.max_daily_loss_lamports,
-                }));
-            }
-        }
-        if limits.max_hourly_loss_lamports != UNLIMITED_CAP {
-            let net_pnl = state.hourly_pnl.iter().fold(0i128, |total, (_, delta)| {
-                total.saturating_add(i128::from(*delta))
-            });
-            let loss = if net_pnl < 0 {
-                u64::try_from(net_pnl.unsigned_abs()).unwrap_or(u64::MAX)
-            } else {
-                0
-            };
-            if loss >= limits.max_hourly_loss_lamports {
-                return Err(ArbError::Risk(RiskRejection::HourlyLossLimit {
-                    loss,
-                    limit: limits.max_hourly_loss_lamports,
-                }));
-            }
-        }
+        // Daily/hourly financial-loss limits intentionally removed: realized
+        // PnL is recorded above for observability but never blocks trades.
+        // The rolling trade-rate throttle (technical safeguard) remains.
         if limits.max_trades_per_minute != u32::MAX {
             let count = u32::try_from(state.trades.len()).unwrap_or(u32::MAX);
             if count >= limits.max_trades_per_minute {
@@ -640,13 +619,9 @@ impl<'a> RiskGate<'a> {
         self.admit_pool(&plan.loop_def.pool_a)?;
         self.admit_pool(&plan.loop_def.pool_b)?;
 
-        // Notional cap (literal cap; use `UNLIMITED_CAP` for unbounded in non-mainnet).
-        if plan.loan_amount > cfg.max_notional_raw {
-            return Err(ArbError::Risk(RiskRejection::NotionalCap {
-                input: plan.loan_amount,
-                cap: cfg.max_notional_raw,
-            }));
-        }
+        // No arbitrary notional (borrow) cap: loan size is bounded by real
+        // reserve liquidity and pool depth upstream, not by a configured
+        // ceiling here. `max_notional_raw` is deprecated/ignored.
 
         // Bin-array bound (per swap leg).
         if cfg.reject_on_bin_array_bound {
@@ -795,12 +770,7 @@ impl<'a> RiskGate<'a> {
             self.admit_mint(&hop.direction.output_mint)?;
         }
 
-        if plan.loan_amount > cfg.max_notional_raw {
-            return Err(ArbError::Risk(RiskRejection::NotionalCap {
-                input: plan.loan_amount,
-                cap: cfg.max_notional_raw,
-            }));
-        }
+        // No arbitrary notional (borrow) cap (see admit() above).
 
         if cfg.reject_on_bin_array_bound {
             for leg in &plan.legs {
@@ -973,17 +943,18 @@ mod tests {
 
     #[test]
     fn check_enforces_both_limits_and_unlimited_disables() {
+        // Daily/hourly financial-loss limits were intentionally removed:
+        // even finite/absurd legacy values must never block a trade on PnL.
+        // Realized PnL is still recorded for observability.
         let ledger = RiskLedger::new(T0);
         ledger.record_realized_pnl(T0, -10_000);
+        assert_eq!(ledger.daily_loss_lamports(T0), 10_000);
         let limits = RiskLimits {
             max_daily_loss_lamports: 10_000,
             max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: u32::MAX,
         };
-        assert!(matches!(
-            ledger.check(T0, limits),
-            Err(ArbError::Risk(RiskRejection::DailyLossLimit { .. }))
-        ));
+        assert!(ledger.check(T0, limits).is_ok());
 
         let hourly_ledger = RiskLedger::new(T0);
         hourly_ledger.record_realized_pnl(T0, -5_000);
@@ -992,19 +963,7 @@ mod tests {
             max_hourly_loss_lamports: 5_000,
             max_trades_per_minute: u32::MAX,
         };
-        assert!(matches!(
-            hourly_ledger.check(T0, hourly_limits),
-            Err(ArbError::Risk(RiskRejection::HourlyLossLimit {
-                loss: 5_000,
-                limit: 5_000
-            }))
-        ));
-        assert!(
-            hourly_ledger
-                .check(T0 + HOURLY_LOSS_WINDOW_MS + 1, hourly_limits)
-                .is_ok(),
-            "the rolling hourly stop clears only after the realized loss expires"
-        );
+        assert!(hourly_ledger.check(T0, hourly_limits).is_ok());
 
         let ledger = RiskLedger::new(T0);
         ledger.record_trade(T0);
