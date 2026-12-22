@@ -142,6 +142,25 @@ pub enum ProviderError {
     Unhealthy(String),
     #[error("no healthy provider available")]
     NoProvider,
+    /// HTTP 429 from a provider. The display text keeps the "429" marker so
+    /// legacy log scans still match; new code must match this variant
+    /// instead of string matching. See ADR 0007.
+    #[error("rpc rate limited (429); retry_after_ms={retry_after_ms:?}")]
+    RateLimited { retry_after_ms: Option<u64> },
+}
+
+impl ProviderError {
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited { .. })
+    }
+}
+
+impl ArbError {
+    /// True for typed provider rate-limit errors (HTTP 429). Replaces
+    /// fragile string matching on error text (ADR 0007).
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Provider(ProviderError::RateLimited { .. }))
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]

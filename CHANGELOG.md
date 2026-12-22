@@ -4,6 +4,13 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 
 ## [Unreleased]
 
+### Changed — 2026-12-22 (PR #121 unified HFT audit & main merge hardening)
+
+- **Main merge & protocol parity:** cleanly merged `origin/main` (`ecd9922`, including #133 live Clock sysvar alignment, `AccountStore` uncertainty retention, Pump `FeeConfig` live state, DLMM `consumed_input == requested_input`, Raydium CLMM legacy seed index & dynamic fee parity, Orca license removal, and bounded Devnet smoke `SCAN_MAX_ROUTE_CANDIDATES=50`).
+- **Closed-loop fail-closed protocol fixes (`#122`):** `arb-damm-v2::fees_on_input` returns `ArbResult<bool>` failing closed on unknown `collect_fee_mode`; `arb-kamino-klend::flash_loan_terms` checks `get_extension_types()` before decoding `TransferFeeConfig` with unit test `kamino_undecodable_token_2022_transfer_fee_config_fails_closed`; `arb-raydium::transfer_fee` regression-tests truncated `TransferFeeConfig` TLV rejection.
+- **Hotpath scanner hardening (`#123` + audit):** removed synchronous HTTP `getRecentPrioritizationFees` polling from `apps/bot/src/scanner/scan_multi/pricing.rs` (`PriorityFeeQuote` uses configured override or conservative CU-price cap); removed stale production `RouteDependencyCache` while retaining O(1) `VecDeque` FIFO eviction tests; preserved `SharedRpcClientCache` O(1) `VecDeque` eviction, stable `rejection_code`, and `discovery_funnel` metrics.
+- **Cycle & reconciliation resilience (`apps/bot/src/cycle.rs`, `apps/bot/src/pending.rs`):** aligned multi-hop `is_fatal_state_error` handling with 2-leg recovery (`mark_uncertain_external` + `Ok(true)` snapshot rebuild instead of latching `kill_switch` on transient state gaps); restored dirty-loop marking on batch ATA check failure and `reconcile_once` rebuild; skipped empty `tracked_keys` reconciliation and guarded `set_live_feed_active` on feed health; avoided double-incrementing `multi_hop_cycle_count` on HTTP hydration retry.
+
 ### Changed — 2026-12-21 (scanner reliability: FIFO cache eviction, stable rejection codes, discovery funnel fields)
 
 - **Route dependency cache (`apps/bot/src/scanner/scan_multi/evaluation.rs`):** replaced the O(n) LRU victim scan with O(1) FIFO eviction; insertion order is tracked explicitly in a `VecDeque` (a `HashMap`'s iteration order is not insertion order). Cache hits (existing key update) do not reorder entries. Regression tests `fifo_eviction_uses_explicit_insertion_order_not_hash_iteration` and `updating_an_existing_key_does_not_duplicate_fifo_nodes`.
@@ -16,9 +23,10 @@ All notable changes to this project are documented here. Format: Keep a Changelo
 - **Risk-ledger clock/recovery hardening (`crates/arb-strategy/src/risk.rs`, `apps/bot/src/bootstrap.rs`):** daily loss cannot be reset by a backwards UTC clock transition; rolling PnL/trade pruning handles non-monotonic record arrival; day-loss, hourly-loss and trade-rate checks share one lock snapshot. Bootstrap anchors restoration to the newer of local time and the latest finalized settlement so a clock rollback across midnight does not discard the active day's PnL.
 - **Runtime configuration and read-only Mainnet scanner:** aligned `.env.example` with the normalized 8-SOL cap, 10,000-lamport net floor, daily/hourly stops and route budgets. The PowerShell scanner imports the local dotenv file without printing values and refuses non-Mainnet or live-capable configuration.
 
-### Changed — 2026-12-21 (route venue wiring: Orca-Whirlpool and Pump)
+### Changed — 2026-12-21 (route venue wiring: Pump)
 
-- **Scanner route graph venue wiring:** `build_global_candidates` now maps `"Orca-Whirlpool"` → `PoolMechanism::ConcentratedTick` and `"Pump"` → `PoolMechanism::ConstantProduct` (matching the adapter-declared mechanisms), and `intern_dex` / `intern_inventory_dex` preserve `"Orca-Whirlpool"` and `"Pump"` instead of collapsing them to `"Unknown"`. Previously these pools were skipped from the route graph (`_ => continue`). Regression test `global_route_builder_includes_orca_whirlpool_and_pump_pools`.
+- **Scanner route graph venue wiring:** `build_global_candidates` maps `"Pump"` → `PoolMechanism::ConstantProduct`, and `intern_dex` / `intern_inventory_dex` preserve `"Pump"` instead of collapsing it to `"Unknown"`. (Orca remains disabled pending written license permission.)
+
 
 ### Changed — 2026-12-21 (Full-cycle net sizing, mainnet rescan, merge hardening)
 - **Multi-hop sizing:** `optimize_multi_hop_loan_amount_scored` uses the adaptive exact-quote budget (up to 512 points) when `max_candidates == 0` and a neighbor climb after golden-section refinement so the selected loan is the integer full-cycle net peak. Regression test `two_pool_sizing_maximizes_cycle_net_not_first_swap_output` covers the first-swap-output versus full-cycle-net distinction.

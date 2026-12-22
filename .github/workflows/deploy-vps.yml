@@ -15,7 +15,7 @@ concurrency:
 jobs:
   verify-and-build:
     name: Format, Clippy, Tests & Build Release Binary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +48,7 @@ jobs:
     needs: verify-and-build
     # Deploys automatically on pushes to main (and manual workflow_dispatch) when VPS_DEPLOY_ENABLED == 'true'.
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && vars.VPS_DEPLOY_ENABLED == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

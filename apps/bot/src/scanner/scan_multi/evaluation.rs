@@ -1,5 +1,5 @@
 use super::*;
-use arb_errors::{ArbError, RiskRejection};
+use arb_errors::RiskRejection;
 use arb_strategy::risk::check_price_impact_bps;
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
@@ -14,12 +14,18 @@ struct BoundedExactSizingReport {
     elapsed_ns: u64,
 }
 
+struct LiveSnapshotContext<'a> {
+    account_store: &'a AccountStore,
+    confirmed_ws_keys: &'a RwLock<HashSet<Pubkey>>,
+}
+
 impl BoundedExactSizingReport {
     fn selected_profitable_loan_amount(&self) -> Option<u64> {
         (self.plan.net_profit_raw > 0).then_some(self.plan.loan_amount)
     }
 }
 
+#[cfg(test)]
 type RouteDependencyCacheKey = (
     Pubkey,
     Pubkey,
@@ -27,18 +33,23 @@ type RouteDependencyCacheKey = (
     Vec<(Pubkey, Pubkey, Pubkey)>,
 );
 
+#[cfg(test)]
 struct RouteDependencyCacheEntry {
     keys: Vec<Pubkey>,
 }
 
 /// Bounded FIFO cache. The queue is the source of eviction order; a HashMap's
 /// iteration order is deliberately never treated as insertion order.
+/// Retained under `#[cfg(test)]` to keep FIFO eviction invariants covered while
+/// live evaluation reads dynamic dependencies directly from fresh snapshots.
+#[cfg(test)]
 #[derive(Default)]
 struct RouteDependencyCache {
     entries: HashMap<RouteDependencyCacheKey, RouteDependencyCacheEntry>,
     insertion_order: std::collections::VecDeque<RouteDependencyCacheKey>,
 }
 
+#[cfg(test)]
 impl RouteDependencyCache {
     fn get(&self, key: &RouteDependencyCacheKey) -> Option<&RouteDependencyCacheEntry> {
         self.entries.get(key)
@@ -66,59 +77,6 @@ impl RouteDependencyCache {
 
         self.entries.insert(key, entry);
     }
-}
-
-type SharedRouteDependencyCache = std::sync::Mutex<RouteDependencyCache>;
-
-static ROUTE_DEPENDENCY_CACHE: std::sync::OnceLock<SharedRouteDependencyCache> =
-    std::sync::OnceLock::new();
-
-fn route_dependency_cache_key(candidate: &Candidate) -> RouteDependencyCacheKey {
-    (
-        candidate.flash_reserve,
-        candidate.loan_mint,
-        candidate.wsol_reserve,
-        candidate
-            .route_hops
-            .iter()
-            .map(|hop| {
-                (
-                    hop.pool,
-                    hop.direction.input_mint,
-                    hop.direction.output_mint,
-                )
-            })
-            .collect(),
-    )
-}
-
-fn cached_route_dependencies(candidate: &Candidate) -> Option<Vec<Pubkey>> {
-    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let entries = match cache.lock() {
-        Ok(entries) => entries,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    entries
-        .get(&route_dependency_cache_key(candidate))
-        .map(|entry| entry.keys.clone())
-}
-
-fn store_route_dependencies(candidate: &Candidate, keys: &[Pubkey]) {
-    const MAX_CACHED_ROUTES: usize = 16_384;
-
-    let mut normalized = keys.to_vec();
-    normalized.sort_unstable();
-    normalized.dedup();
-    let cache = ROUTE_DEPENDENCY_CACHE.get_or_init(Default::default);
-    let mut entries = match cache.lock() {
-        Ok(entries) => entries,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    entries.insert(
-        route_dependency_cache_key(candidate),
-        RouteDependencyCacheEntry { keys: normalized },
-        MAX_CACHED_ROUTES,
-    );
 }
 
 #[cfg(test)]
@@ -152,13 +110,13 @@ mod route_dependency_cache_tests {
         cache.insert(second.clone(), entry(10), 2);
 
         // A read does not silently mutate FIFO order.
-        assert!(cache.get(&first).is_some());
+        assert_eq!(cache.get(&first).map(|e| e.keys.len()), Some(1));
 
         cache.insert(third.clone(), entry(20), 2);
 
         assert!(cache.get(&first).is_none());
-        assert!(cache.get(&second).is_some());
-        assert!(cache.get(&third).is_some());
+        assert_eq!(cache.get(&second).map(|e| e.keys.len()), Some(1));
+        assert_eq!(cache.get(&third).map(|e| e.keys.len()), Some(1));
     }
 
     #[test]
@@ -179,7 +137,6 @@ mod route_dependency_cache_tests {
         assert_eq!(cache.insertion_order.len(), 2);
     }
 }
-
 fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
     requested
         .iter()
@@ -188,14 +145,14 @@ fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
 
 fn is_retryable_route_error(error: &(dyn Error + 'static)) -> bool {
     matches!(
-        error.downcast_ref::<ArbError>(),
+        error.downcast_ref::<arb_errors::ArbError>(),
         Some(
-            ArbError::Provider(_)
-                | ArbError::Snapshot(_)
-                | ArbError::State(_)
-                | ArbError::Ingestion(_)
-                | ArbError::Io(_)
-                | ArbError::Json(_)
+            arb_errors::ArbError::Provider(_)
+                | arb_errors::ArbError::Snapshot(_)
+                | arb_errors::ArbError::State(_)
+                | arb_errors::ArbError::Ingestion(_)
+                | arb_errors::ArbError::Io(_)
+                | arb_errors::ArbError::Json(_)
         )
     )
 }
@@ -206,8 +163,14 @@ pub(super) fn evaluate_candidate(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
+    account_store: &AccountStore,
+    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
+    let live_snapshot = LiveSnapshotContext {
+        account_store,
+        confirmed_ws_keys,
+    };
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
     loop {
@@ -218,6 +181,7 @@ pub(super) fn evaluate_candidate(
             dex,
             flash,
             max_price_impact_limit_bps,
+            &live_snapshot,
             &mut attempt_keys,
         ) {
             Ok(mut evaluation) => {
@@ -445,6 +409,7 @@ fn evaluate_candidate_inner(
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
+    live_snapshot: &LiveSnapshotContext<'_>,
     monitored_keys: &mut HashSet<Pubkey>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
@@ -471,18 +436,18 @@ fn evaluate_candidate_inner(
             .copied()
             .filter(|key| *key != CLOCK_SYSVAR_ID),
     );
-    // Cache dependency keys only, never account bytes. Every evaluation still
-    // fetches a fresh same-slot snapshot before it discovers or quotes a route.
-    let cached_dependencies = cached_route_dependencies(candidate);
-    let warm_dependency_cache_hit = cached_dependencies
-        .as_ref()
-        .is_some_and(|keys| contains_all_sorted(keys, &base_keys));
-    let bootstrap_keys = match cached_dependencies {
-        Some(keys) if warm_dependency_cache_hit => keys,
-        _ => base_keys.clone(),
-    };
+    // Bootstrap only the route's fixed pool/mint/reserve set. Dynamic
+    // TickArray/BinArray dependencies are discovered from these live pool
+    // states below; cached dependency lists may contain absent optional PDAs.
+    let bootstrap_keys = base_keys.clone();
     let bootstrap_snapshot_started_at = Instant::now();
-    let bootstrap = fetch_snapshot_view(urls, &bootstrap_keys)?;
+    let bootstrap = live_or_rpc_snapshot_view(
+        urls,
+        &bootstrap_keys,
+        &[],
+        live_snapshot.account_store,
+        live_snapshot.confirmed_ws_keys,
+    )?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     bootstrap.coherent(0)?;
@@ -536,7 +501,13 @@ fn evaluate_candidate_inner(
     let discovery_view = if discovery_view_reused_bootstrap {
         bootstrap.clone()
     } else {
-        fetch_snapshot_view(urls, &first_keys)?
+        live_or_rpc_snapshot_view(
+            urls,
+            &first_keys,
+            &initial_all.optional,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
+        )?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
         0
@@ -570,6 +541,16 @@ fn evaluate_candidate_inner(
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
     let final_keys = merge_discovered_keys(&first_keys, &refined_all, &empty, &refined_flash);
+    let mut final_optional_set = initial_all
+        .optional
+        .iter()
+        .chain(refined_all.optional.iter())
+        .copied()
+        .collect::<HashSet<_>>();
+    for required in refined_all.required.iter().chain(refined_flash.iter()) {
+        final_optional_set.remove(required);
+    }
+    let final_optional_keys = final_optional_set.into_iter().collect::<Vec<_>>();
     monitored_keys.extend(
         final_keys
             .iter()
@@ -584,7 +565,13 @@ fn evaluate_candidate_inner(
     let view = if final_snapshot_reused_discovery_view {
         discovery_view.clone()
     } else {
-        fetch_snapshot_view(urls, &final_keys)?
+        live_or_rpc_snapshot_view(
+            urls,
+            &final_keys,
+            &final_optional_keys,
+            live_snapshot.account_store,
+            live_snapshot.confirmed_ws_keys,
+        )?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {
         0
@@ -603,10 +590,6 @@ fn evaluate_candidate_inner(
             );
         }
     }
-    // Store the dependency closure before checking pool drift. If the pool
-    // changed during hydration, the retry can still warm its key set; the retry
-    // always re-fetches fresh account bytes and re-discovers current dependencies.
-    store_route_dependencies(candidate, &final_keys);
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }

@@ -332,7 +332,7 @@ impl RpcLandingStatusSource {
                 }
             }
             Err(err) => {
-                if err.to_string().contains("429") {
+                if err.is_rate_limited() {
                     self.rate_limiter.record_rate_limited(url);
                     return Err(err);
                 }
@@ -343,7 +343,7 @@ impl RpcLandingStatusSource {
             .transport
             .call_url(url, "getBundleStatuses", json!([[bundle_id]]))
             .inspect_err(|err| {
-                if err.to_string().contains("429") {
+                if err.is_rate_limited() {
                     self.rate_limiter.record_rate_limited(url);
                 }
             })?;
@@ -380,7 +380,7 @@ impl RpcLandingStatusSource {
                 .transport
                 .call_url(url, "getBundleStatuses", json!([chunk]))
                 .inspect_err(|err| {
-                    if err.to_string().contains("429") {
+                    if err.is_rate_limited() {
                         self.rate_limiter.record_rate_limited(url);
                     }
                 })?;
@@ -597,13 +597,18 @@ pub(crate) fn build_pooled_transport(
     urls: Vec<String>,
     config: &arb_config::RuntimeConfig,
 ) -> ArbResult<Arc<PooledRpcTransport>> {
-    Ok(Arc::new(PooledRpcTransport::new(
+    // Proactive per-provider/per-method quota management: verified providers
+    // use their documented rates; unknown hosts use the conservative
+    // assumption policy (unknown is never unlimited).
+    let quota = arb_provider::quota::QuotaManager::for_endpoints(&urls);
+    Ok(Arc::new(PooledRpcTransport::new_quota_managed(
         urls,
         RpcTransportPolicy {
             request_timeout: Duration::from_millis(config.rpc_request_timeout_ms),
             max_failures_before_cooldown: config.rpc_max_failures_before_cooldown,
             cooldown: Duration::from_millis(config.rpc_cooldown_ms),
         },
+        quota,
     )?))
 }
 

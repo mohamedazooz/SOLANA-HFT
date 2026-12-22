@@ -1063,6 +1063,7 @@ impl Bot {
                         requested = required_keys.len(),
                         "failed to batch-check loop receiving token accounts; cycle skipped"
                     );
+                    self.mark_all_loops_dirty();
                     return Ok(true);
                 }
             }
@@ -1339,9 +1340,11 @@ impl Bot {
                 Ok(true) => cycle_had_error = true,
                 Err(err) => {
                     if is_fatal_state_error(&err) {
-                        self.kill_switch
-                            .engage("state uncertainty or fork detected");
-                        return Err(err);
+                        warn!(error = %err, "state gap during multi-hop evaluation; aborting cycle for full snapshot recovery");
+                        self.store.mark_uncertain_external(format!(
+                            "state gap during multi-hop evaluation: {err}"
+                        ));
+                        return Ok(true);
                     }
                     match &err {
                         ArbError::Risk(_) => Metrics::inc(&self.metrics.risk_rejections),
@@ -1660,7 +1663,9 @@ impl Bot {
             return Vec::new();
         }
 
-        self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
+        if allow_http_hydration {
+            self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
+        }
         let cycle = self.multi_hop_cycle_count;
         let mut active_route_keys = std::collections::HashSet::new();
         let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
@@ -2171,9 +2176,11 @@ impl Bot {
             Ok(accounts) => accounts,
             Err(err) => {
                 if is_fatal_state_error(&err) {
-                    self.kill_switch
-                        .engage("state uncertainty or fork detected");
-                    return Err(err);
+                    warn!(error = %err, "state gap during multi-hop account derivation; aborting cycle for full snapshot recovery");
+                    self.store.mark_uncertain_external(format!(
+                        "state gap during multi-hop account derivation: {err}"
+                    ));
+                    return Ok(true);
                 }
                 warn!(error = %err, "multi-hop account derivation failed");
                 return Ok(true);

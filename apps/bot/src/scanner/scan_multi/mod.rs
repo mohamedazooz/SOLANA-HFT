@@ -2,8 +2,10 @@
 //!
 //! Bootstrap discovery uses official Meteora, Raydium, and Kamino inventory
 //! APIs, followed by on-chain account decoding/owner validation. WebSocket
-//! account updates dirty only affected routes; exact quotes are refreshed from
-//! a coherent single-context HTTP snapshot. This tool never submits transactions.
+//! account updates are applied to the canonical AccountStore and dirty only
+//! affected routes; quote workers prefer immutable same-slot snapshots built
+//! from fully confirmed subscriptions and use HTTP only for bootstrap/recovery.
+//! This tool never submits transactions.
 
 use arb_damm_v2::DammV2Adapter;
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
@@ -17,6 +19,7 @@ use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
     CPMM_POOL_STATE_LEN,
 };
+use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
@@ -47,7 +50,7 @@ use spl_discriminator::SplDiscriminate;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
@@ -289,7 +292,7 @@ use simulation::{
 };
 use smoke::run_devnet_smoke;
 use snapshot::{
-    ensure_pool_unchanged, fetch_snapshot_view, merge_discovered_keys, shared_rpc_client,
+    ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
 };
 
 #[cfg(test)]

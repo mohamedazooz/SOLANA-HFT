@@ -1,9 +1,9 @@
 # دورة ATA على Devnet — 2026-12-21
 
-> **تاريخ التوثيق:** 2026-12-21  
-> **البيئة:** `SOLANA_CLUSTER=devnet`، RPC من `DEVNET_RPC_HTTP_URL` (مع fallback عام)  
-> **الأداة:** `apps/bot/examples/devnet_ata_setup.rs` (محرك مسبق في `target\debug\examples\devnet_ata_setup.exe`)  
-> **الملف:** `apps/bot/examples/devnet_ata_setup.rs`  
+> **تاريخ التوثيق:** 2026-12-21
+> **البيئة:** `SOLANA_CLUSTER=devnet`، RPC من `DEVNET_RPC_HTTP_URL` (مع fallback عام)
+> **الأداة:** `apps/bot/examples/devnet_ata_setup.rs` (محرك مسبق في `target\debug\examples\devnet_ata_setup.exe`)
+> **الملف:** `apps/bot/examples/devnet_ata_setup.rs`
 > **ملاحظة أمان:** لا تُحفظ المفاتيح؛ ملف المفاتيح في `secrets/solana_keypair.json` محمي عبر `.gitignore`.
 
 ## الخلاصة

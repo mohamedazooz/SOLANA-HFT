@@ -69,7 +69,7 @@ signed transaction.
 ### Part 2 — new venues
 
 1. Orca is disabled pending written licensing permission. Do not add
-   `orca_whirlpools_core` or re-enable its adapter until permission is
+   `orca_whirlpools_core` or re-enable its adapter until the permission is
    documented, the source revision is pinned, and quote/instruction parity
    is proven against official fixtures.
 2. Add Phoenix only after the order-book decode, lot size, and fill quote are

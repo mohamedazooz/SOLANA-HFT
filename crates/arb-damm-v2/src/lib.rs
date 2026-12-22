@@ -497,17 +497,17 @@ impl DammV2Adapter {
         }
     }
 
-    fn fees_on_input(pool: &PoolState, a_to_b: bool) -> bool {
+    fn fees_on_input(pool: &PoolState, a_to_b: bool) -> ArbResult<bool> {
         match pool.collect_fee_mode {
-            state::COLLECT_FEE_MODE_BOTH_TOKEN => false,
+            state::COLLECT_FEE_MODE_BOTH_TOKEN => Ok(false),
             // OnlyB: fee is on the input when paying in token B.
-            state::COLLECT_FEE_MODE_ONLY_B => !a_to_b,
+            state::COLLECT_FEE_MODE_ONLY_B => Ok(!a_to_b),
             // Compounding: fee is on the input when paying in token B.
-            state::COLLECT_FEE_MODE_COMPOUNDING => !a_to_b,
-            other => {
-                debug_assert!(false, "validated at decode: collect fee mode {other}");
-                false
-            }
+            state::COLLECT_FEE_MODE_COMPOUNDING => Ok(!a_to_b),
+            other => Err(ArbError::Decode(DecodeError::Malformed {
+                field: "collect_fee_mode",
+                reason: format!("unknown value {other}"),
+            })),
         }
     }
 
@@ -731,7 +731,7 @@ impl DexAdapter for DammV2Adapter {
             return None;
         }
 
-        let fee_on_input = Self::fees_on_input(&state, a_to_b);
+        let fee_on_input = Self::fees_on_input(&state, a_to_b).ok()?;
         if state.collect_fee_mode == state::COLLECT_FEE_MODE_COMPOUNDING {
             if state.layout_version != state::LAYOUT_VERSION_TRACKED_AMOUNTS {
                 return None;
@@ -963,7 +963,7 @@ impl DexAdapter for DammV2Adapter {
         let total_numerator = state
             .fees
             .total_trading_fee_numerator(current_point, state.sqrt_price)?;
-        let fees_on_input = Self::fees_on_input(&state, a_to_b);
+        let fees_on_input = Self::fees_on_input(&state, a_to_b)?;
         let (input_mint, output_mint) = if a_to_b {
             (state.token_a_mint, state.token_b_mint)
         } else {
