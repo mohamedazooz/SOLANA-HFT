@@ -73,7 +73,7 @@ From `AGENTS.md` and `arb-protocol-interface`’s crate docs:
 4. The executor does not calculate venue quotes. It simulates, gates, and submits. `loop_eval` is discovery orchestration over strategy outputs. **implemented**, with the module sitting in the executor crate on purpose so discovery does not need a signer.
 5. Missing state, unknown fee inputs, unsupported token extensions, or a quote mismatch rejects. **implemented** as policy in the protocol interface.
 6. No `f32` / `f64` in execution decisions. **implemented** as a workspace rule. Do not “simplify” a bin step with floats.
-7. Live submission follows `ExecutionPolicy`: the code default is `AppMode::Production` and `enable_live_submit=true` (operator approval 2026-12-09). The signer backend stays `Disabled`, so dispatch still errors with no submitter until a signer is configured. `CONFIG_PROFILE=shadow` turns the flag off.
+7. Live submission follows `ExecutionPolicy`: `Config::default` is `AppMode::Shadow` and `enable_live_submit=false`. The signer backend stays `Disabled`. Live submit requires explicit `APP_MODE`, `ENABLE_LIVE_SUBMIT=true`, an enabled signer, and `I_UNDERSTAND_LIVE_TRADING=1`. `CONFIG_PROFILE=shadow` keeps the flag off.
 
 Ingestion is allowed to use `solana-client` because it is the ingest crate, not a protocol crate. **implemented** in `crates/arb-ingestion/src/data_feed.rs`.
 

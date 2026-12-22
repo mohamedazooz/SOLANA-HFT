@@ -670,6 +670,12 @@ impl DexAdapter for PumpFunAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
         let execution_price_x64 = arb_math_mul_div(amount_out, amount_in);
+        let (spot_in, spot_out) = if swap_for_y.0 {
+            (curve.virtual_token_reserves, curve.virtual_quote_reserves)
+        } else {
+            (curve.virtual_quote_reserves, curve.virtual_token_reserves)
+        };
+        let spot_price_x64 = arb_math_mul_div(spot_out, spot_in);
         let price_impact_bps = pump_price_impact_bps(
             curve.virtual_token_reserves,
             curve.virtual_quote_reserves,
@@ -696,6 +702,7 @@ impl DexAdapter for PumpFunAdapter {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,

@@ -2,7 +2,7 @@
 //!
 //! Quote math is an exact port of
 //! `raydium-cp-swap/programs/cp-swap/src/curve/{calculator,fees,constant_product}.rs`
-//! (rev `3d691227`), including rounding directions:
+//! (rev `3d69122790e97cd6aff24e8ba95940793773f58c`), including rounding directions:
 //! - trade fee: `ceil(amount * rate / 1e6)` (creator fee folded into the
 //!   input-side total fee when active, split by
 //!   `floor(total * creator_rate / (trade_rate + creator_rate))`)
@@ -583,6 +583,21 @@ struct QuoteState<'a> {
     zero_for_one: bool,
 }
 
+#[cfg(test)]
+fn cpmm_execution_metrics(
+    amount_in: u64,
+    amount_out: u64,
+    reserve_in: u128,
+    reserve_out: u128,
+) -> (Option<u128>, Option<u128>, Option<i32>) {
+    let execution = arb_math::execution_price_x64(amount_out, amount_in);
+    let spot = arb_math::price_x64_from_ratio(reserve_out, reserve_in);
+    let impact = execution
+        .zip(spot)
+        .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
+    (execution, spot, impact)
+}
+
 impl DexAdapter for RaydiumCpmmAdapter {
     fn analytic_curve_profile_rejection_reason(
         &self,
@@ -867,6 +882,8 @@ impl DexAdapter for RaydiumCpmmAdapter {
             .into());
         }
 
+        let spot_price_x64 = arb_math::price_x64_from_ratio(loaded.out_net, loaded.in_net);
+
         let state = &loaded.state;
         let (input_mint, output_mint) = if loaded.zero_for_one {
             (state.token_0_mint, state.token_1_mint)
@@ -913,6 +930,7 @@ impl DexAdapter for RaydiumCpmmAdapter {
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
             execution_price_x64: cpmm_execution_price_x64(amount_in, amount_out),
+            spot_price_x64,
             price_impact_bps: cpmm_price_impact_bps(
                 loaded.in_net,
                 loaded.out_net,
@@ -1495,5 +1513,20 @@ mod tests {
         assert!(impact < 2_000);
         assert!(cpmm_execution_price_x64(100_000, 181_818).is_some());
         assert_eq!(cpmm_execution_price_x64(0, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod price_impact_tests {
+    use super::cpmm_execution_metrics;
+
+    const Q64: u128 = 1u128 << 64;
+
+    #[test]
+    fn cpmm_execution_price_is_compared_with_net_reserve_spot() {
+        let (execution, spot, impact) = cpmm_execution_metrics(10, 9, 100, 100);
+        assert_eq!(execution, Some(9 * Q64 / 10));
+        assert_eq!(spot, Some(Q64));
+        assert_eq!(impact, Some(1_000));
     }
 }

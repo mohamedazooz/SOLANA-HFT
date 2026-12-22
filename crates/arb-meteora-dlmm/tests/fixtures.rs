@@ -456,6 +456,9 @@ fn quote_matches_1_to_1_bin_without_fee() {
     assert_eq!(quote.amount_out, amount_in, "price 1.0 with zero fee");
     assert_eq!(quote.fee, 0);
     assert_eq!(quote.protocol_fee, 0);
+    assert_eq!(quote.creator_fee, 0);
+    // commons::SwapExactInQuote does not expose the ending active bin.
+    assert_eq!(quote.end_bin, None);
     assert_eq!(quote.traversed_aux_accounts, vec![f.bin_array_key]);
     assert!(quote.required_accounts.contains(&f.pool));
     assert_eq!(quote.provenance.slot, Slot(100));
@@ -2012,6 +2015,7 @@ fn dynamic_fees_cover_power_factor_decay_window_and_collect_only_y() {
     assert_eq!(q_x_to_y.fee_mint, lb.token_y_mint);
     assert!(q_x_to_y.fee > 0);
     assert!(q_x_to_y.execution_price_x64.is_some());
+    assert!(q_x_to_y.spot_price_x64.is_some());
     assert!(q_x_to_y.price_impact_bps.is_some());
 
     // Y -> X with OnlyY mode: fee_mint must still be Y (input mint)
@@ -2021,6 +2025,9 @@ fn dynamic_fees_cover_power_factor_decay_window_and_collect_only_y() {
         .expect("OnlyY Y->X");
     assert_eq!(q_y_to_x.fee_mint, lb.token_y_mint);
     assert!(q_y_to_x.fee > 0);
+    assert!(q_y_to_x.execution_price_x64.is_some());
+    assert!(q_y_to_x.spot_price_x64.is_some());
+    assert!(q_y_to_x.price_impact_bps.is_some());
 }
 
 #[test]

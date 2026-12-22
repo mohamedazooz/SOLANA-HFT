@@ -101,7 +101,6 @@ pub(super) fn configured_minimum_profit_raw(
     )
     .map_err(Into::into)
 }
-
 /// Apply the two notional ceilings to one loan mint. Returns no cap when
 /// a finite WSOL-equivalent ceiling cannot be valued conservatively.
 fn effective_max_notional_raw(
@@ -137,7 +136,6 @@ pub(super) fn configured_max_notional_raw(
     let lamport_cap = read_cap("MAX_NOTIONAL_LAMPORTS")?;
     effective_max_notional_raw(raw_cap, lamport_cap, raw_per_lamport)
 }
-
 fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
     match std::env::var(name) {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {

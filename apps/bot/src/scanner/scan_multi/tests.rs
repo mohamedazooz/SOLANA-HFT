@@ -825,6 +825,26 @@ fn dirty_budget_keeps_overflowing_routes_dirty_for_the_next_tick() {
 }
 
 #[test]
+fn dirty_budget_wraps_cursor_without_reordering_or_losing_routes() {
+    let mut dirty_routes: BTreeSet<usize> = (0..10).collect();
+    let mut cursor = 7usize;
+
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![7, 8, 9]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 3, &mut cursor),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        take_dirty_budget(&mut dirty_routes, 8, &mut cursor),
+        vec![3, 4, 5, 6]
+    );
+    assert!(dirty_routes.is_empty());
+}
+
+#[test]
 fn in_flight_dirty_routes_are_not_submitted_twice() {
     let mut dirty_routes: BTreeSet<usize> = (0..6).collect();
     let in_flight = HashSet::from([1usize, 4]);
@@ -1027,6 +1047,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: None,
+                spot_price_x64: None,
                 price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::X_TO_Y,
@@ -1047,6 +1068,7 @@ fn bot_and_scanner_paths_achieve_100_case_randomized_parity() {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: None,
+                spot_price_x64: None,
                 price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y: SwapForY::Y_TO_X,

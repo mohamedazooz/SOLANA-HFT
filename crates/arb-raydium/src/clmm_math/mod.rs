@@ -1,7 +1,7 @@
 //! Raydium CLMM (AMM v3) math, state decoding, and the exact-input swap walk.
 //!
 //! Everything here is an exact integer port of the on-chain program at
-//! raydium-io/raydium-clmm @ `6d7a0f82`:
+//! raydium-io/raydium-clmm @ `6d7a0f82d2f293c553c69aaf943377367c6c4cc6`:
 //! - `libraries/tick_math.rs`: `get_sqrt_price_at_tick` (19 magic-constant
 //!   Q64.64 powers) and `get_tick_at_sqrt_price` (exact 16-bit refinement).
 //! - `libraries/sqrt_price_math.rs`: next-price functions with the on-chain

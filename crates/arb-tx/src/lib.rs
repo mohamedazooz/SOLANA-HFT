@@ -1397,6 +1397,7 @@ mod tests {
             input_transfer_fee: 0,
             output_transfer_fee: 0,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: Some(0),
             next_initialized_tick: None,
             swap_for_y: SwapForY::X_TO_Y,

@@ -6,6 +6,8 @@
 //! live mainnet pool (`8Pm2kZpnxD3hoMmt4bjStX2Pw2Z9abpbHzZxMPqxPmie`,
 //! SOL/USDC: cliff numerator 400_000, protocol 20%, sqrt bounds matching the
 //! published min/max price, tracked token amounts matching the vaults).
+//! `Pool::INIT_SPACE` 1104 matches damm-v2 0.2.5 and 0.2.6; that layout
+//! match is not a unique commit pin.
 
 use arb_errors::{ArbError, ArbResult, DecodeError};
 use solana_pubkey::Pubkey;

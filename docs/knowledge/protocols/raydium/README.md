@@ -7,7 +7,8 @@ read, and which products this crate does not quote.
 ## Authority order
 
 1. Pinned program source, named in `crates/arb-raydium/src/lib.rs`:
-   `raydium-cp-swap` at `3d691227` and `raydium-clmm` at `6d7a0f82`.
+   `raydium-cp-swap` at `3d69122790e97cd6aff24e8ba95940793773f58c` and
+   `raydium-clmm` at `6d7a0f82d2f293c553c69aaf943377367c6c4cc6`.
 2. The in-repo 2026-12-15 docs mirror: `main-knowledge/knowledge/raydium`.
    When this repository is checked out beside `solana-info`, the overlapping
    copy is `../solana-info/knowledge/raydium`.
@@ -26,7 +27,7 @@ and pool state from the snapshot.
 | CLMM walk and dynamic fee | `crates/arb-raydium/src/clmm_math/swap.rs` | `products/clmm/math`, `products/clmm/fees` |
 | CLMM `fee_on` | `ClmmPoolState::is_fee_on_input` | `products/clmm/fees` |
 | CLMM `swap_v2` instruction | `RaydiumClmmAdapter::build_swap_instruction` | `products/clmm/instructions` |
-| Token-2022 transfer fee | `transfer_fee` in `lib.rs`; quote paths subtract it on input and output | `products/algorithms/token-2022-transfer-fees` |
+| Token-2022 transfer fee | `transfer_fee` and `transfer_fee_schedule` in `lib.rs`; quote paths subtract it on input and output | `products/algorithms/token-2022-transfer-fees` |
 | Program ids | `CPMM_PROGRAM_ID`, `CLMM_PROGRAM_ID` | `reference/program-addresses` |
 
 `ProtocolQuote::amount_out` stays the net amount the wallet receives. Pinned

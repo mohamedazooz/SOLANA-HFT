@@ -36,6 +36,8 @@ The bot bootstrap does **not** use the Mainnet venue-API inventory fallback on D
 
 For a bounded diagnostic run when the configured Devnet provider does not answer `getProgramAccounts`, an explicit `SCAN_INVENTORY_FILE` may seed candidate discovery from a previously captured on-chain inventory. The scanner accepts it only when its manifest says `complete=true`, its source is `devnet-onchain-program-account-discovery`, and its `generated_at_unix_seconds` age is within `SCAN_DEVNET_INVENTORY_MAX_AGE_SECS` (default 21,600 seconds; hard cap 86,400). In this mode `inventory_coverage.complete=false` is reported because a fresh full program-account scan was not performed. Each exact quote still fetches and validates the current pool, vault, mint, bin/tick and reserve dependencies against a live same-slot RPC snapshot. A cached inventory is never re-exported with a refreshed timestamp. This is a diagnostic fallback, not a replacement for current full discovery.
 
+For an explicitly bounded Mainnet experiment, set `SCAN_INVENTORY_MODE=targeted` and point `SCAN_INVENTORY_FILE` at a JSON inventory containing `pools` and `reserves` arrays. Unlike Devnet cache mode, this path does not require a full-inventory manifest because it intentionally represents only the selected candidate universe. It rejects malformed, unsupported, or duplicate pool/reserve rows instead of silently dropping them; reports `inventory_coverage.complete=false` and `full_live_program_discovery_performed=false`; skips all Mainnet `getProgramAccounts` discovery and periodic full-inventory refresh; and still performs fresh on-chain account hydration, Kamino reserve decoding, same-slot exact quotes, and normal cost/impact guards. Use this for targeted testing, not as evidence of market-wide coverage. The default `SCAN_INVENTORY_MODE=full` preserves exhaustive on-chain discovery.
+
 ## Dynamic-fee Raydium CLMM
 
 The adapter decodes the 80-byte pool-local DynamicFeeInfo:
@@ -203,3 +205,5 @@ The install script installs the unit but does not enable or start it. The Devnet
 
 
 Dynamic-fee CLMM formula reference: Raydium SDK V2 source revision 44d856ae7cfd2a25fa3b62724a564502978d7589 is recorded in docs/research/source-register.md. Live pool/amount quote parity remains a release gate.
+
+Sizing safety: the configured per-hop price-impact cap is applied to every exact-quote candidate before optimizer ranking, in both scanner selection and executor re-sizing. Candidates with missing impact measurements fail closed; smaller candidates remain eligible. The final risk admission check stays in place as a second guard.

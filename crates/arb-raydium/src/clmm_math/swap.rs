@@ -630,5 +630,5 @@ pub fn clmm_swap_exact_base_input_with_limits(
 }
 
 // ---------------------------------------------------------------------------
-// Tests (vectors taken from the on-chain test suites of raydium-clmm @ 6d7a0f82)
+// Tests (vectors taken from the on-chain test suites of raydium-clmm @ 6d7a0f82d2f293c553c69aaf943377367c6c4cc6)
 // ---------------------------------------------------------------------------

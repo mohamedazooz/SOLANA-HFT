@@ -1,3 +1,60 @@
+fn route_rejection_reason(evaluation: &Value) -> Option<String> {
+    let status = evaluation.get("status").and_then(Value::as_str)?;
+    if status == "awaiting_exact_quote" || status.starts_with("positive_") {
+        return None;
+    }
+    evaluation
+        .get("rejection_reason")
+        .or_else(|| evaluation.get("reason"))
+        .or_else(|| {
+            evaluation
+                .get("simulation")
+                .and_then(|simulation| simulation.get("reason"))
+        })
+        .and_then(Value::as_str)
+        .map(super::evaluation::safe_route_reason)
+        .filter(|reason| !reason.trim().is_empty())
+}
+
+fn targeted_mainnet_inventory_mode(
+    cluster: &str,
+    configured: Option<&str>,
+) -> Result<bool, String> {
+    match configured
+        .unwrap_or("full")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "full" | "onchain" => Ok(false),
+        "targeted" if cluster == "mainnet-beta" => Ok(true),
+        "targeted" => Err("SCAN_INVENTORY_MODE=targeted is supported only on mainnet-beta".into()),
+        other => Err(format!(
+            "unsupported SCAN_INVENTORY_MODE={other}; use full or targeted"
+        )),
+    }
+}
+
+fn positive_cost_coverage_counts(evaluations: &[Value]) -> (usize, usize) {
+    let mut fully_costed = 0usize;
+    let mut incomplete_costs = 0usize;
+    for evaluation in evaluations {
+        let status = evaluation
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("missing_status");
+        if !status.starts_with("positive_") {
+            continue;
+        }
+        if evaluation.get("costs_complete").and_then(Value::as_bool) == Some(true) {
+            fully_costed = fully_costed.saturating_add(1);
+        } else {
+            incomplete_costs = incomplete_costs.saturating_add(1);
+        }
+    }
+    (fully_costed, incomplete_costs)
+}
+
 use super::*;
 use arb_errors::ArbResult;
 use providers::{documented_quota, endpoint_weights, WeightedRotation};
@@ -938,12 +995,6 @@ fn strategy_reserves_for_base_currency(
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
-    // Risk configuration is immutable for this scanner session. Resolve it
-    // once before the hot route-quote loop instead of parsing/validating it
-    // concurrently for every exact quote.
-    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
-        .risk
-        .max_price_impact_bps;
     let scanner_started_at = Instant::now();
     let cluster = std::env::var("SOLANA_CLUSTER").unwrap_or_else(|_| "mainnet-beta".into());
     if cluster != "mainnet-beta" && cluster != "devnet" {
@@ -1035,6 +1086,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Risk configuration is process-static for this scan. Load it once rather
+    // than performing filesystem/config work inside every route quote.
+    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
+        .risk
+        .max_price_impact_bps;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -1071,15 +1127,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         )?)
     };
 
+    let targeted_mainnet_inventory = targeted_mainnet_inventory_mode(
+        &cluster,
+        std::env::var("SCAN_INVENTORY_MODE").ok().as_deref(),
+    )
+    .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
     let inventory_discovery_started_at = Instant::now();
     let cached_devnet_inventory = if cluster == "devnet" {
         validate_cached_devnet_inventory()?
     } else {
         None
     };
-    let (mut pools, reserves) = if let Some((age_seconds, max_age_seconds)) =
-        cached_devnet_inventory
-    {
+    let (mut pools, reserves) = if targeted_mainnet_inventory {
+        load_targeted_inventory()?
+    } else if let Some((age_seconds, max_age_seconds)) = cached_devnet_inventory {
         eprintln!(
             "Devnet inventory cache accepted: age_seconds={age_seconds}, max_age_seconds={max_age_seconds}; full program-account discovery skipped, exact quotes will reload and validate current on-chain state"
         );
@@ -1087,7 +1148,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     } else if cluster == "devnet" {
         discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
     } else {
-        load_inventory()?
+        let damm_adapter = damm
+            .as_ref()
+            .ok_or("Mainnet DAMM v2 adapter is not configured")?;
+        discover_mainnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, damm_adapter, &flash_source)?
     };
     pools.sort_by_key(|pool| (pool.dex, pool.key));
     pools.dedup_by_key(|pool| pool.key);
@@ -1098,7 +1162,18 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .entry(pool.dex.to_string())
             .or_default() += 1;
     }
-    let inventory_coverage = if let Some((age_seconds, max_age_seconds)) = cached_devnet_inventory {
+    let mut inventory_coverage = if targeted_mainnet_inventory {
+        serde_json::json!({
+            "complete": false,
+            "source": "targeted-local-inventory",
+            "full_live_program_discovery_performed": false,
+            "candidate_universe_scope": "explicitly_selected_pools_and_reserves_only",
+            "inventory_refresh_enabled": false,
+            "exact_quote_live_state_revalidation": true,
+            "pool_count": pools.len(),
+            "reserve_count": reserves.len()
+        })
+    } else if let Some((age_seconds, max_age_seconds)) = cached_devnet_inventory {
         serde_json::json!({
             "complete": false,
             "source": "cached-devnet-onchain-inventory",
@@ -1107,16 +1182,37 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "full_live_program_discovery_performed": false,
             "exact_quote_live_state_revalidation": true
         })
-    } else if cluster == "devnet" {
-        serde_json::Value::Null
     } else {
-        discovery::inventory_coverage()
+        serde_json::json!({
+            "complete": true,
+            "source": format!("{cluster}-onchain-program-account-discovery"),
+            "full_live_program_discovery_performed": true,
+            "pool_count": pools.len(),
+            "reserve_count": reserves.len(),
+            "dex_coverage": ["Meteora-DLMM", "DAMM-V2", "Raydium-CLMM", "Raydium-CPMM"],
+            "exact_quote_live_state_revalidation": true
+        })
     };
-    let best_reserve = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    let (best_reserve, active_reserve_accounts) = {
+        let active = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+        let list = active.values().cloned().collect::<Vec<_>>();
+        (active, list)
+    };
+    if let Some(coverage) = inventory_coverage.as_object_mut() {
+        coverage.insert(
+            "active_reserve_accounts".to_string(),
+            serde_json::json!(active_reserve_accounts.len()),
+        );
+        coverage.insert(
+            "active_loan_mints".to_string(),
+            serde_json::json!(best_reserve.len()),
+        );
+    }
     let inventory_discovery_elapsed_us =
         u64::try_from(inventory_discovery_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
 
-    let inventory_export_path = if cached_devnet_inventory.is_none() {
+    let inventory_export_path = if cached_devnet_inventory.is_none() && !targeted_mainnet_inventory
+    {
         std::env::var("SCAN_EXPORT_INVENTORY_FILE")
             .ok()
             .filter(|path| !path.trim().is_empty())
@@ -1134,8 +1230,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 rank: pool.rank,
             })
             .collect::<Vec<_>>();
-        let mut export_reserves = best_reserve
-            .values()
+        let mut export_reserves = active_reserve_accounts
+            .iter()
             .map(|reserve| crate::universe::InventoryReserve {
                 key: reserve.key,
                 mint: reserve.mint,
@@ -1150,7 +1246,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             &export_reserves,
         )?;
         eprintln!(
-            "Devnet inventory export complete: pools={}, active_reserves={}, path={}",
+            "{cluster} inventory export complete: pools={}, active_reserves={}, path={}",
             export_pools.len(),
             export_reserves.len(),
             path.trim()
@@ -1698,6 +1794,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
+    let mut last_account_store_recovery: Option<Instant> = None;
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut next_dirty_route_cursor = 0usize;
     let mut route_revisions = vec![0u64; candidates.len()];
@@ -1774,16 +1871,76 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         || !post_deadline_retry_routes.is_empty()
     {
         ws_loop_iterations += 1;
-        if (watch_seconds == 0 || Instant::now() < deadline) && Instant::now() >= next_rescan {
+        if !targeted_mainnet_inventory
+            && (watch_seconds == 0 || Instant::now() < deadline)
+            && Instant::now() >= next_rescan
+        {
             let (mut fresh_pools, fresh_reserves) = if cluster == "devnet" {
                 discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
             } else {
-                load_inventory()?
+                let damm_adapter = damm
+                    .as_ref()
+                    .ok_or("Mainnet DAMM v2 adapter is not configured")?;
+                discover_mainnet_inventory(
+                    &rpc_urls,
+                    &dlmm,
+                    &clmm,
+                    &cpmm,
+                    damm_adapter,
+                    &flash_source,
+                )?
             };
             fresh_pools.sort_by_key(|pool| (pool.dex, pool.key));
             fresh_pools.dedup_by_key(|pool| pool.key);
             let fresh_best =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
+            inventory_coverage = serde_json::json!({
+                "complete": true,
+                "source": format!("{cluster}-onchain-program-account-discovery"),
+                "full_live_program_discovery_performed": true,
+                "pool_count": fresh_pools.len(),
+                "reserve_count": fresh_reserves.len(),
+                "active_reserve_accounts": fresh_best.len(),
+                "active_loan_mints": unique_loanable_mint_count(&fresh_best),
+                "dex_coverage": ["Meteora-DLMM", "DAMM-V2", "Raydium-CLMM", "Raydium-CPMM"],
+                "exact_quote_live_state_revalidation": true
+            });
+            if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
+                .ok()
+                .filter(|path| !path.trim().is_empty())
+            {
+                let export_pools = fresh_pools
+                    .iter()
+                    .map(|pool| crate::universe::InventoryPool {
+                        key: pool.key,
+                        mint_x: pool.mint_x,
+                        mint_y: pool.mint_y,
+                        dex: pool.dex.to_string(),
+                        rank: pool.rank,
+                    })
+                    .collect::<Vec<_>>();
+                let mut export_reserves = fresh_best
+                    .values()
+                    .map(|reserve| crate::universe::InventoryReserve {
+                        key: reserve.key,
+                        mint: reserve.mint,
+                    })
+                    .collect::<Vec<_>>();
+                export_reserves.sort_by_key(|reserve| (reserve.mint, reserve.key));
+                crate::universe::write_inventory_snapshot(
+                    path.trim(),
+                    &format!("{cluster}-onchain-program-account-discovery"),
+                    &cluster,
+                    &export_pools,
+                    &export_reserves,
+                )?;
+                eprintln!(
+                    "{cluster} inventory refresh export complete: pools={}, active_reserves={}, path={}",
+                    export_pools.len(),
+                    export_reserves.len(),
+                    path.trim()
+                );
+            }
             let fresh_strategy_reserves =
                 strategy_reserves_for_base_currency(&fresh_best, sol_base_only)?;
             let fresh_wsol_reserve = if sol_base_only {
@@ -1989,7 +2146,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         let mut events = Vec::with_capacity(512);
         for (shard_index, feed) in feeds.iter_mut().enumerate() {
             let timeout = if shard_index == 0 {
-                Duration::from_millis(50)
+                // Poll worker completions frequently while quotes are running;
+                // otherwise retain the lower-CPU idle wait.
+                Duration::from_millis(if in_flight_routes.is_empty() { 50 } else { 3 })
             } else {
                 Duration::ZERO
             };
@@ -2268,7 +2427,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         if (watch_seconds == 0 || Instant::now() < deadline)
             && all_feeds_healthy
             && (!feed_healthy || account_store.is_uncertain())
+            && last_account_store_recovery
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
         {
+            last_account_store_recovery = Some(Instant::now());
             match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
                 Ok(recovery_view) => {
                     if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
@@ -2278,6 +2440,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ));
                         eprintln!("live AccountStore recovery rejected: {error}");
                     } else {
+                        last_account_store_recovery = None;
                         account_store.set_live_feed_active(true);
                         eprintln!(
                             "live AccountStore recovered from one coherent RPC snapshot: accounts={}, slot={}",
@@ -2754,13 +2917,28 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // quote are not classified as profitable or unprofitable; they simply
     // remain in the unified queue until evaluated.
     let evaluated_exact_route_count = exact_evaluations
-        .len()
-        .saturating_sub(unquoted_candidate_route_count);
+        .iter()
+        .filter(|evaluation| {
+            evaluation
+                .get("exact_quote_attempted")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| {
+                    evaluation.get("status").and_then(Value::as_str) != Some("awaiting_exact_quote")
+                })
+        })
+        .count();
+    let marginal_spread_rejected_route_count = exact_evaluations
+        .iter()
+        .filter(|evaluation| {
+            evaluation.get("status").and_then(Value::as_str) == Some("marginal_spread_rejected")
+        })
+        .count();
 
     // These are final per-route states, not event counts: a route re-evaluated
     // many times contributes only its latest state to the opportunity totals.
     let mut final_route_status_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut final_rejection_reason_counts = std::collections::BTreeMap::<String, usize>::new();
+    let mut final_route_rejection_details = Vec::<Value>::new();
     let mut positive_candidate_measurements = Vec::<Value>::new();
     let mut positive_selected_route_groups = std::collections::BTreeMap::<String, Value>::new();
     for (route_index, evaluation) in exact_evaluations.iter().enumerate() {
@@ -2772,13 +2950,55 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .entry(status.to_string())
             .or_default() += 1;
 
-        if status == "quote_rejected" {
-            let reason_label = quote_rejection_reason_label(evaluation);
+        if let Some(rejection_reason) = route_rejection_reason(evaluation) {
+            let rejection_code = if status == "quote_rejected" {
+                quote_rejection_reason_label(evaluation)
+            } else {
+                stable_rejection_label(&rejection_reason)
+                    .unwrap_or_else(|| "unclassified".to_string())
+            };
             *final_rejection_reason_counts
-                .entry(reason_label)
+                .entry(rejection_reason.clone())
                 .or_default() += 1;
-        }
 
+            let route = candidates.get(route_index);
+            final_route_rejection_details.push(serde_json::json!({
+                "route_index": route_index,
+                "status": status,
+                "rejection_code": rejection_code,
+                "loan_mint": route
+                    .map(|candidate| candidate.loan_mint.to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+                "profit_currency_decimals": evaluation.get("profit_currency_decimals").cloned().unwrap_or(Value::Null),
+                "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+                "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
+                "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
+                "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+                "flash_loan_fee_in_loan_mint_raw": evaluation.get("flash_loan_fee_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+                "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+                "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+                "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+                "costs_complete": evaluation.get("costs_complete").cloned().unwrap_or(Value::Null),
+                "optimizer_exact_amount_evaluations": evaluation.get("optimizer_exact_amount_evaluations").cloned().unwrap_or(Value::Null),
+                "optimizer_infeasible_amount_count": evaluation.pointer("/exact_candidate_search/candidates_infeasible").cloned().unwrap_or(Value::Null),
+                "max_price_impact_bps": evaluation.get("max_price_impact_bps").cloned().unwrap_or(Value::Null),
+                "max_price_impact_limit_bps": evaluation.get("max_price_impact_limit_bps").cloned().unwrap_or(Value::Null),
+                "price_impact_guard_error": evaluation.get("price_impact_guard_error").cloned().unwrap_or(Value::Null),
+                "marginal_spread_reject_reason": evaluation.get("marginal_spread_reject_reason").cloned().unwrap_or(Value::Null),
+                "rejection_reasons": evaluation.get("rejection_reasons").cloned().unwrap_or(Value::Null),
+                "rejection_diagnostics": evaluation.get("rejection_diagnostics").cloned().unwrap_or(Value::Null),
+                "simulation": evaluation.get("simulation").cloned().unwrap_or(Value::Null),
+                "pool_a": route.map(|candidate| candidate.pool_a.to_string()),
+                "pool_b": route.map(|candidate| candidate.pool_b.to_string()),
+                "route_dexes": route.map(|candidate| candidate.route_dexes.clone()),
+                "route_pools": route.map(|candidate| candidate.route_hops
+                    .iter()
+                    .map(|hop| hop.pool.to_string())
+                    .collect::<Vec<_>>()),
+                "rejection_reason": rejection_reason
+            }));
+        }
         if !status.starts_with("positive_") {
             continue;
         }
@@ -3168,6 +3388,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     put!("exact_evaluated_route_count", evaluated_exact_route_count);
     put!(
+        "marginal_spread_rejected_route_count",
+        marginal_spread_rejected_route_count
+    );
+    put!(
         "unquoted_candidate_route_count",
         unquoted_candidate_route_count
     );
@@ -3239,6 +3463,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
             "max_parallel_reeval_workers": 4,
+            "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
+            "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
             "uses_marginal_price_spread": false,
             "liquidity_rank_is_profitability_evidence": false
@@ -3282,6 +3508,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!(
         "final_unique_route_rejection_reason_counts",
         final_rejection_reason_counts
+    );
+    put!(
+        "final_route_rejection_details",
+        final_route_rejection_details
     );
     put!("positive_route_measurements", positive_route_measurements);
     put!(
@@ -3396,6 +3626,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_route_trigger_events", ws_route_trigger_events);
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!(
+        "quote_worker_queued_jobs_at_shutdown",
+        quote_workers.queued_jobs()
+    );
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!("quote_jobs_submitted", quote_jobs_submitted);
@@ -3486,7 +3720,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "positive_selected_route_identity_count": "unique ordered optimizer-selected routes after grouping by flash reserve, loan mint, ordered pools, and directions",
             "positive_selected_route_duplicate_candidate_count": "extra positive candidate evaluations that map to an already-counted optimizer-selected route",
             "positive_route_measurements": "one row per unique optimizer-selected route; candidate provenance is retained in candidate_route_indices and candidate_route_references",
-            "fully_costed_positive": "positive after the scanner's configured base fee, sampled-or-conservative priority fee, tip policy, and loan-mint valuation; still requires transaction simulation",
+            "fully_costed_positive": "all positive_* evaluations with costs_complete=true, regardless of the positive status label; still requires transaction simulation",
+            "positive_estimate_costs_incomplete_count": "all positive_* evaluations whose costs_complete is not true, including future positive status labels",
+            "rejection_reasons": "full sanitized reason strings are retained per route; grouped counts use the same full reason rather than a truncated prefix",
             "unquoted": "every discovered candidate is scheduled in one fair route queue; routes awaiting a quote are not counted as profitable or unprofitable",
             "no_live_execution": true
         })
@@ -3605,37 +3841,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Count positive exact evaluations by whether every modeled cost input is complete.
-fn positive_cost_coverage_counts(exact_evaluations: &[Value]) -> (usize, usize) {
-    let mut fully_costed = 0usize;
-    let mut costs_incomplete = 0usize;
-
-    for evaluation in exact_evaluations {
-        let is_positive = evaluation
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|status| status.starts_with("positive_"));
-        if !is_positive {
-            continue;
-        }
-
-        if evaluation.get("costs_complete").and_then(Value::as_bool) == Some(true) {
-            fully_costed = fully_costed.saturating_add(1);
-        } else {
-            costs_incomplete = costs_incomplete.saturating_add(1);
-        }
-    }
-
-    (fully_costed, costs_incomplete)
-}
-
 #[cfg(test)]
 mod route_queue_tests {
     use super::{
         configured_parallel_reeval_workers, configured_ws_subscription_limit,
         confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
         order_candidate_batch_results, positive_cost_coverage_counts,
-        release_unused_route_dependencies, shift_ws_shard_indices_after_removal,
+        release_unused_route_dependencies, route_rejection_reason,
+        shift_ws_shard_indices_after_removal, targeted_mainnet_inventory_mode,
         try_queue_ws_account_key, ws_feed_set_is_healthy,
     };
     use solana_sdk::pubkey::Pubkey;
@@ -3707,6 +3920,68 @@ mod route_queue_tests {
         assert_eq!(shard_by_key.get(&first), Some(&0));
         assert_eq!(shard_by_key.get(&later_a), Some(&1));
         assert_eq!(shard_by_key.get(&later_b), Some(&3));
+    }
+
+    #[test]
+    fn targeted_mainnet_inventory_mode_is_explicit_and_fails_closed() {
+        assert!(targeted_mainnet_inventory_mode("mainnet-beta", Some("targeted")).unwrap());
+        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", None).unwrap());
+        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", Some("full")).unwrap());
+        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", Some("onchain")).unwrap());
+        assert!(targeted_mainnet_inventory_mode("devnet", Some("targeted")).is_err());
+        assert!(targeted_mainnet_inventory_mode("mainnet-beta", Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn final_route_rejection_reason_uses_explicit_and_simulation_reasons() {
+        let no_positive = serde_json::json!({
+            "status": "no_positive_size_after_modeled_costs",
+            "rejection_reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
+        });
+        assert_eq!(
+            route_rejection_reason(&no_positive).as_deref(),
+            Some("no_evaluated_loan_size_has_positive_profit_after_modeled_costs")
+        );
+
+        let quote_rejected = serde_json::json!({
+            "status": "quote_rejected",
+            "simulation": {"reason": "rpc account unavailable"}
+        });
+        assert_eq!(
+            route_rejection_reason(&quote_rejected).as_deref(),
+            Some("rpc account unavailable")
+        );
+
+        let positive = serde_json::json!({"status": "positive_candidate_requires_simulation"});
+        let awaiting = serde_json::json!({"status": "awaiting_exact_quote"});
+        assert_eq!(route_rejection_reason(&positive), None);
+        assert_eq!(route_rejection_reason(&awaiting), None);
+    }
+
+    #[test]
+    fn positive_cost_coverage_is_derived_from_costs_complete_not_status_names() {
+        let evaluations = vec![
+            serde_json::json!({
+                "status": "positive_candidate_requires_simulation",
+                "costs_complete": true
+            }),
+            serde_json::json!({
+                "status": "positive_estimate_costs_incomplete",
+                "costs_complete": false
+            }),
+            serde_json::json!({
+                "status": "positive_future_status",
+                "costs_complete": true
+            }),
+            serde_json::json!({
+                "status": "positive_missing_cost_metadata"
+            }),
+            serde_json::json!({
+                "status": "quote_rejected",
+                "costs_complete": true
+            }),
+        ];
+        assert_eq!(positive_cost_coverage_counts(&evaluations), (2, 2));
     }
 
     #[test]

@@ -166,6 +166,268 @@ pub(super) fn discover_devnet_inventory(
     Ok((pools, reserves))
 }
 
+/// Discover the complete supported Mainnet pool universe directly from the
+/// deployed programs. No indexed API or saved inventory is used as a fallback:
+/// every venue scan must succeed and every returned account is owner/layout
+/// decoded before it can enter the inventory.
+pub(super) fn discover_mainnet_inventory(
+    rpc_urls: &[String],
+    dlmm: &MeteoraDlmmAdapter,
+    clmm: &RaydiumClmmAdapter,
+    cpmm: &RaydiumCpmmAdapter,
+    damm: &DammV2Adapter,
+    flash: &KaminoKlendAdapter,
+) -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
+    if rpc_urls.is_empty() {
+        return Err("Mainnet inventory discovery has no configured HTTP RPC providers".into());
+    }
+    let started = Instant::now();
+    let dlmm_rows = fetch_program_accounts(
+        rpc_urls,
+        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+        &LB_PAIR_DISC,
+        8 + std::mem::size_of::<LbPair>(),
+        "Mainnet Meteora DLMM LbPair",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=dlmm_program_accounts rows={} elapsed_us={}",
+        dlmm_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let clmm_rows = fetch_program_accounts(
+        rpc_urls,
+        CLMM_PROGRAM_ID,
+        &CLMM_POOL_DISC,
+        CLMM_POOL_STATE_LEN,
+        "Mainnet Raydium CLMM PoolState",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=clmm_program_accounts rows={} elapsed_us={}",
+        clmm_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let cpmm_rows = fetch_program_accounts(
+        rpc_urls,
+        CPMM_PROGRAM_ID,
+        &CPMM_POOL_DISC,
+        CPMM_POOL_STATE_LEN,
+        "Mainnet Raydium CPMM PoolState",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=cpmm_program_accounts rows={} elapsed_us={}",
+        cpmm_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let damm_rows = fetch_program_accounts(
+        rpc_urls,
+        arb_damm_v2::DAMM_V2_PROGRAM_ID,
+        &DAMM_V2_POOL_DISC,
+        DAMM_V2_POOL_ACCOUNT_LEN,
+        "Mainnet Meteora DAMM v2 Pool",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=damm_v2_program_accounts rows={} elapsed_us={}",
+        damm_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let reserve_rows = fetch_program_accounts(
+        rpc_urls,
+        flash.program_id(),
+        Reserve::SPL_DISCRIMINATOR_SLICE,
+        8 + std::mem::size_of::<Reserve>(),
+        "Mainnet Kamino kLend Reserve",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=kamino_program_accounts rows={} elapsed_us={}",
+        reserve_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let provider = ProviderId::new("mainnet-program-account-discovery");
+    let mut pools = Vec::with_capacity(
+        dlmm_rows
+            .len()
+            .saturating_add(clmm_rows.len())
+            .saturating_add(cpmm_rows.len())
+            .saturating_add(damm_rows.len()),
+    );
+    let mut decode_rejections = HashMap::<&'static str, usize>::new();
+
+    for (key, account) in dlmm_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        match dlmm.decode_lb_pair(&snapshot) {
+            Ok(state) if state.token_x_mint != state.token_y_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_x_mint,
+                    mint_y: state.token_y_mint,
+                    dex: "Meteora-DLMM",
+                    vault_x: state.reserve_x,
+                    vault_y: state.reserve_y,
+                    rank: 0,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Meteora-DLMM: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Meteora-DLMM: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in clmm_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        match clmm.decode_pool(&snapshot) {
+            Ok(state) if state.token_mint_0 != state.token_mint_1 && state.liquidity > 0 => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_mint_0,
+                    mint_y: state.token_mint_1,
+                    dex: "Raydium-CLMM",
+                    vault_x: state.token_vault_0,
+                    vault_y: state.token_vault_1,
+                    rank: state.liquidity,
+                });
+            }
+            Ok(state) if state.liquidity == 0 => {
+                *decode_rejections
+                    .entry("Raydium-CLMM: zero liquidity")
+                    .or_default() += 1;
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Raydium-CLMM: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-CLMM: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in cpmm_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        match cpmm.decode_pool(&snapshot) {
+            Ok(state) if state.token_0_mint != state.token_1_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_0_mint,
+                    mint_y: state.token_1_mint,
+                    dex: "Raydium-CPMM",
+                    vault_x: state.token_0_vault,
+                    vault_y: state.token_1_vault,
+                    rank: 0,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Raydium-CPMM: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-CPMM: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in damm_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        match damm.decode_pool_snapshot(&snapshot) {
+            Ok(state) if state.token_a_mint != state.token_b_mint => {
+                let rank = u128::from(state.token_a_amount)
+                    .saturating_add(u128::from(state.token_b_amount))
+                    .max(state.liquidity);
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_a_mint,
+                    mint_y: state.token_b_mint,
+                    dex: "DAMM-V2",
+                    vault_x: state.token_a_vault,
+                    vault_y: state.token_b_vault,
+                    rank,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("DAMM-V2: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("DAMM-V2: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    let mut reserves = Vec::with_capacity(reserve_rows.len());
+    for (key, account) in reserve_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        match flash.decode_reserve(&snapshot) {
+            Ok(state) => reserves.push(LoanReserve {
+                key,
+                mint: state.liquidity.mint_pubkey,
+                ..LoanReserve::default()
+            }),
+            Err(_) => {
+                *decode_rejections.entry("Kamino: decode/owner").or_default() += 1;
+            }
+        }
+    }
+
+    let before_filter = pools.len();
+    let filter_started = Instant::now();
+    let (pools, dropped_dead, unknown_vaults) =
+        filter_pools_without_vault_liquidity(pools, rpc_urls)?;
+    eprintln!(
+        "Mainnet inventory timing: stage=vault_liquidity_filter pools_before={} pools_after={} elapsed_us={}",
+        before_filter,
+        pools.len(),
+        filter_started.elapsed().as_micros()
+    );
+
+    eprintln!(
+        "Mainnet on-chain inventory complete: DLMM={}, DAMM-V2={}, CLMM={}, CPMM={}, Kamino reserves={} | decode_rejections={:?} | confirmed-empty pools dropped={} unknown vault states retained={}",
+        pools.iter().filter(|pool| pool.dex == "Meteora-DLMM").count(),
+        pools.iter().filter(|pool| pool.dex == "DAMM-V2").count(),
+        pools.iter().filter(|pool| pool.dex == "Raydium-CLMM").count(),
+        pools.iter().filter(|pool| pool.dex == "Raydium-CPMM").count(),
+        reserves.len(),
+        decode_rejections,
+        dropped_dead,
+        unknown_vaults
+    );
+
+    if pools.is_empty() {
+        return Err("Mainnet on-chain discovery found no supported Meteora/Raydium pools".into());
+    }
+    if reserves.is_empty() {
+        return Err("Mainnet on-chain discovery found no Kamino reserve accounts".into());
+    }
+    eprintln!(
+        "Mainnet inventory discovery total elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    Ok((pools, reserves))
+}
+
 pub(super) fn fetch_program_accounts(
     rpc_urls: &[String],
     program_id: Pubkey,
@@ -268,7 +530,7 @@ pub(super) fn fetch_token_account_amounts(
     for (batch_index, batch) in keys.chunks(batch_size).enumerate() {
         let batch_started_at = Instant::now();
         eprintln!(
-            "Devnet vault balance batch {}/{} starting: {} accounts",
+            "On-chain vault balance batch {}/{} starting: {} accounts",
             batch_index + 1,
             total_batches,
             batch.len()
@@ -339,7 +601,7 @@ pub(super) fn fetch_token_account_amounts(
             .into());
         }
         eprintln!(
-            "Devnet vault balance batch {}/{} completed: elapsed_ms={}",
+            "On-chain vault balance batch {}/{} completed: elapsed_ms={}",
             batch_index + 1,
             total_batches,
             batch_started_at.elapsed().as_millis()
@@ -425,7 +687,7 @@ pub(super) fn filter_pools_without_vault_liquidity(
     vault_keys.dedup();
     if !vault_prefilter_fits_budget(vault_keys.len(), max_prefilter_keys) {
         eprintln!(
-            "Devnet vault liquidity prefilter deferred: pools_to_check={}, unique_vault_accounts={}, cap={}; all pools retained as unverified and exact adapters will validate vaults on demand",
+            "On-chain vault liquidity prefilter deferred: pools_to_check={}, unique_vault_accounts={}, cap={}; all pools retained as unverified and exact adapters will validate vaults on demand",
             prefilter_pool_count,
             vault_keys.len(),
             max_prefilter_keys
@@ -441,7 +703,7 @@ pub(super) fn filter_pools_without_vault_liquidity(
         .clamp(1, 100);
     let batch_count = vault_keys.len().div_ceil(batch_size);
     eprintln!(
-        "Devnet vault liquidity prefilter starting: pools_to_check={}, unique_vault_accounts={}, batch_size={}, batches={}, timeout_per_batch=20s",
+        "On-chain vault liquidity prefilter starting: pools_to_check={}, unique_vault_accounts={}, batch_size={}, batches={}, timeout_per_batch=20s",
         prefilter_pool_count,
         vault_keys.len(),
         batch_size,
@@ -675,6 +937,84 @@ pub(super) fn load_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn 
     Ok((pools, reserves))
 }
 
+/// Load an explicitly selected Mainnet inventory without falling back to the
+/// full on-chain program-account scan. The file limits candidate discovery;
+/// every selected route is still rehydrated from fresh RPC state before quote.
+pub(super) fn load_targeted_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
+    let path = std::env::var("SCAN_INVENTORY_FILE")
+        .or_else(|_| std::env::var("DISCOVERY_INVENTORY_FILE"))
+        .map_err(|_| {
+            "targeted inventory mode requires SCAN_INVENTORY_FILE or DISCOVERY_INVENTORY_FILE"
+        })?;
+    let raw = std::fs::read_to_string(&path)?;
+    let root: serde_json::Value = serde_json::from_str(&raw)?;
+    let expected_pool_rows = root["pools"]
+        .as_array()
+        .ok_or("targeted inventory must contain a pools array")?
+        .len();
+    let expected_reserve_rows = root["reserves"]
+        .as_array()
+        .ok_or("targeted inventory must contain a reserves array")?
+        .len();
+    let (parsed_pools, parsed_reserves) = crate::universe::parse_inventory(&raw)?;
+    if parsed_pools.len() != expected_pool_rows || parsed_reserves.len() != expected_reserve_rows {
+        return Err(format!(
+            "targeted inventory rejected: parsed pools/reserves {}/{} do not match input rows {}/{}; unsupported or malformed rows are not silently skipped",
+            parsed_pools.len(),
+            parsed_reserves.len(),
+            expected_pool_rows,
+            expected_reserve_rows
+        )
+        .into());
+    }
+    let mut seen_pool_keys = HashSet::with_capacity(parsed_pools.len());
+    let mut pools = Vec::with_capacity(parsed_pools.len());
+    for pool in parsed_pools {
+        let dex = intern_inventory_dex(&pool.dex);
+        if dex == "Unknown" {
+            return Err(format!(
+                "targeted inventory contains unsupported DEX label: {}",
+                pool.dex
+            )
+            .into());
+        }
+        if !seen_pool_keys.insert(pool.key) {
+            return Err(format!("targeted inventory contains duplicate pool {}", pool.key).into());
+        }
+        pools.push(Pool {
+            key: pool.key,
+            mint_x: pool.mint_x,
+            mint_y: pool.mint_y,
+            dex,
+            vault_x: Pubkey::default(),
+            vault_y: Pubkey::default(),
+            rank: pool.rank,
+        });
+    }
+    let mut seen_reserve_keys = HashSet::with_capacity(parsed_reserves.len());
+    let mut reserves = Vec::with_capacity(parsed_reserves.len());
+    for reserve in parsed_reserves {
+        if !seen_reserve_keys.insert(reserve.key) {
+            return Err(format!(
+                "targeted inventory contains duplicate Kamino reserve {}",
+                reserve.key
+            )
+            .into());
+        }
+        reserves.push(LoanReserve {
+            key: reserve.key,
+            mint: reserve.mint,
+            ..LoanReserve::default()
+        });
+    }
+    eprintln!(
+        "Targeted Mainnet inventory loaded: pools={}, Kamino reserves={}, source=local-file; full program-account discovery skipped; live account state will be revalidated before quote",
+        pools.len(),
+        reserves.len()
+    );
+    Ok((pools, reserves))
+}
+
 fn intern_inventory_dex(dex: &str) -> &'static str {
     match dex {
         "Meteora-DLMM" => "Meteora-DLMM",
@@ -828,24 +1168,6 @@ where
         }
     }
     (newly_dirty, coalesced)
-}
-
-/// Read optional pagination coverage emitted by scan_multi.ps1. Legacy inventory
-/// files remain valid, but their API-page completeness is reported as unknown.
-pub(super) fn inventory_coverage() -> Value {
-    let Some(path) = std::env::var("SCAN_INVENTORY_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-    else {
-        return Value::Null;
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Value::Null;
-    };
-    serde_json::from_str::<Value>(&raw)
-        .ok()
-        .and_then(|inventory| inventory.get("coverage").cloned())
-        .unwrap_or(Value::Null)
 }
 
 #[cfg(test)]

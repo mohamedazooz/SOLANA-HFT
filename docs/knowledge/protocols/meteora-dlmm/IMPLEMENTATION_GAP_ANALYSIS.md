@@ -25,7 +25,7 @@ wrong fee or missed reject), **medium** (missing field or stale doc),
 | `hostFeeIn` is the program id (Anchor optional absent) | lines 1197 and 1217. Matches "no host" in the quote |
 | WebSocket account feed requests `confirmed` | `data_feed.rs` lines 586 and 643 |
 | Disabled pair, unreached activation, and a clock behind `last_update_timestamp` reject before the bin walk | `validate_quote_preconditions`. Pinned `commons` still quotes a negative elapsed (it skips `update_references`); the adapter does not. The same-slot fixture clock 1_700_000_000 is behind that pair |
-| Live submit default | `Config::default` is Production with `enable_live_submit=true` (operator approval 2026-12-09). Signer backend stays Disabled |
+| Live submit default | `Config::default` is `AppMode::Shadow` with `enable_live_submit=false` and signer `Disabled`. Live submit needs explicit env flags plus `I_UNDERSTAND_LIVE_TRADING=1`. |
 
 ## Gaps
 
@@ -39,10 +39,10 @@ strategy is exact-in.
 
 ### 2. `end_bin` is always `None` — low
 
-Pinned `commons::SwapExactInQuote` has `amount_out`, `fee`, and
-`protocol_fee` only. There is no ending bin to copy onto `ProtocolQuote`.
-The depth walk's local end id is not a quote, so it is not written here.
-Not a quote-amount bug.
+Pinned `commons::quote_exact_in` copies `LbPair` and `SwapExactInQuote` has
+`amount_out`, `fee`, and `protocol_fee` only. There is no ending bin to
+copy onto `ProtocolQuote`. The depth walk's local end id is not a quote, so
+it is not written here. Not a quote-amount bug. See `OPEN_QUESTIONS.md` #11.
 
 ### 3. Depth hints shrink by the current trading fee; transfer fees stay out — low
 

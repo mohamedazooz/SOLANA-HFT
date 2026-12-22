@@ -9,6 +9,8 @@ struct BoundedExactSizingReport {
     plan: arb_strategy::graph::MultiHopArbPlan,
     candidates_evaluated: usize,
     candidates_infeasible: usize,
+    price_impact_rejected: usize,
+    price_impact_unknown: usize,
     tip_convergence_passes: usize,
     exact_selected_route_quotes: usize,
     elapsed_ns: u64,
@@ -244,6 +246,7 @@ pub(super) fn evaluate_candidate(
                     "loan_mint": candidate.loan_mint,
                     "pool_a": candidate.pool_a,
                     "pool_b": candidate.pool_b,
+                    "rejection_reason": reason.clone(),
                     "reason": reason,
                     "rejection_code": rejection_code.unwrap_or("unclassified"),
                     "failure_stage": "route_evaluation",
@@ -401,6 +404,75 @@ fn validate_candidate_route(candidate: &Candidate) -> Result<(), Box<dyn Error>>
         return Err("candidate route is not a continuous closed cycle for its loan mint".into());
     }
     Ok(())
+}
+
+fn marginal_spread_rejected_report(
+    candidate: &Candidate,
+    reserve_available: u64,
+    reserve_flash_loan_fee_sf: u64,
+    minimum_flash_loan_fee_sf: u64,
+    effective_flash_loan_fee_sf: Option<u64>,
+    quote_slot: u64,
+) -> serde_json::Value {
+    let route_pools = candidate
+        .route_hops
+        .iter()
+        .map(|hop| hop.pool.to_string())
+        .collect::<Vec<_>>();
+    let reason = "fee_free_marginal_prices_do_not_cover_the_flash_loan_fee";
+
+    serde_json::json!({
+        "status": "marginal_spread_rejected",
+        "reason": reason,
+        "rejection_reason": reason,
+        "rejection_reasons": [reason],
+        "marginal_spread_verdict": "Reject",
+        "marginal_spread_reject_reason": reason,
+        "marginal_spread_evaluated_before_sizing": true,
+        "optimizer_attempted": false,
+        "optimizer_algorithm": "skipped_by_marginal_upper_bound",
+        "optimizer_exact_amount_evaluations": 0,
+        "optimizer_elapsed_ns": 0,
+        "exact_quote_attempted": false,
+        "external_costs_evaluated": false,
+        "costs_complete": null,
+        "gross_profit_raw": null,
+        "net_profit_raw": null,
+        "profit_after_modeled_costs_raw": null,
+        "best_evaluated_loan_amount_raw": null,
+        "selected_candidate_loan_amount_raw": null,
+        "profitable_loan_amount_available": false,
+        "flash_loan_fee_in_loan_mint_raw": null,
+        "flash_loan_fee_sf": reserve_flash_loan_fee_sf,
+        "reserve_flash_loan_fee_sf": reserve_flash_loan_fee_sf,
+        "minimum_flash_loan_fee_sf": minimum_flash_loan_fee_sf,
+        "effective_flash_loan_fee_sf": effective_flash_loan_fee_sf,
+        "flash_reserve_available_raw": reserve_available,
+        "network_fee_lamports": null,
+        "priority_fee_lamports": null,
+        "jito_tip_lamports": null,
+        "quote_slot": quote_slot,
+        "loan_mint": candidate.loan_mint,
+        "flash_reserve": candidate.flash_reserve,
+        "route_hop_count": candidate.route_hops.len(),
+        "route_dexes": candidate.route_dexes,
+        "route_pools": route_pools,
+        "simulation": {
+            "status": "skipped",
+            "reason": "marginal spread upper bound rejected the route before exact sizing"
+        },
+        "rejection_diagnostics": {
+            "marginal_spread_verdict": "Reject",
+            "optimizer_attempted": false,
+            "external_costs_evaluated": false,
+            "exact_quote_attempted": false
+        },
+        "evaluation_timings_us": {
+            "external_costs": 0,
+            "bounded_exact_optimizer_pipeline": 0,
+            "optimizer_exact_amount_evaluations": 0
+        }
+    })
 }
 
 fn evaluate_candidate_inner(
@@ -653,6 +725,24 @@ fn evaluate_candidate_inner(
         )
         .into());
     }
+    let marginal_spread_verdict = if candidate.route_hops.len() == 2 {
+        flash_fee_fraction
+            .map(|fee| marginal_spread_filter(&loop_def, dex, Some(fee), 0, &view))
+            .unwrap_or(SpreadVerdict::Unknown)
+    } else {
+        SpreadVerdict::Unknown
+    };
+    if marginal_spread_verdict == SpreadVerdict::Reject {
+        let effective_flash_loan_fee_sf = flash_fee_fraction.map(|(numerator, _)| numerator);
+        return Ok(marginal_spread_rejected_report(
+            candidate,
+            reserve_available,
+            reserve_state.config.fees.flash_loan_fee_sf,
+            flash.minimum_flash_loan_fee_sf(),
+            effective_flash_loan_fee_sf,
+            view.clock.slot.0,
+        ));
+    }
 
     let route_pool_keys = candidate
         .route_hops
@@ -703,7 +793,7 @@ fn evaluate_candidate_inner(
         loan_mint: candidate.loan_mint,
         hops: candidate.route_hops.clone(),
     };
-    let convergence = arb_strategy::graph::converge_multi_hop_tip_with_sizing_scored(
+    let convergence = arb_strategy::graph::converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
         &route,
         flash,
         dex,
@@ -720,6 +810,7 @@ fn evaluate_candidate_inner(
             None => Ok(fixed_tip_lamports),
         },
         4,
+        Some(max_price_impact_limit_bps),
         |plan, modeled_tip_lamports| {
             let candidate_price_impacts = plan
                 .legs
@@ -770,12 +861,17 @@ fn evaluate_candidate_inner(
         plan: convergence.plan,
         candidates_evaluated: convergence.candidates_evaluated,
         candidates_infeasible: convergence.candidates_infeasible,
+        price_impact_rejected: convergence.price_impact_rejected,
+        price_impact_unknown: convergence.price_impact_unknown,
         tip_convergence_passes: convergence.passes,
         exact_selected_route_quotes: route_quote_count,
         elapsed_ns,
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
     let costs_complete = cost_quote.costs_complete;
+    let route_execution_price_x64 = bounded.plan.route_execution_price_x64();
+    let route_spot_price_x64 = bounded.plan.route_spot_price_x64();
+    let route_price_impact_bps = bounded.plan.route_price_impact_bps();
     let price_impact_observations = bounded
         .plan
         .legs
@@ -845,19 +941,6 @@ fn evaluate_candidate_inner(
         .map(|hop| route_dex_for_pool(hop.pool))
         .collect::<Vec<_>>();
     let selected_route_hop_count = bounded.plan.route.hops.len();
-    let selected_loop = ArbLoop {
-        flash_reserve: candidate.flash_reserve,
-        loan_mint: candidate.loan_mint,
-        pool_a: selected_pool_a,
-        pool_b: selected_pool_b,
-    };
-    let marginal_spread_verdict = if selected_route_hop_count == 2 {
-        flash_fee_fraction
-            .map(|fee| marginal_spread_filter(&selected_loop, dex, Some(fee), 0, &view))
-            .unwrap_or(SpreadVerdict::Unknown)
-    } else {
-        SpreadVerdict::Unknown
-    };
     let selected_route_steps = bounded
         .plan
         .route
@@ -1046,6 +1129,59 @@ fn evaluate_candidate_inner(
         serde_json::json!({"status":"skipped","reason":reason})
     };
 
+    let mut rejection_reasons = Vec::<&str>::new();
+    if selected_candidate_loan_amount.is_none() {
+        if plan.net_profit_raw <= 0 {
+            rejection_reasons
+                .push("no_evaluated_loan_size_has_positive_profit_after_modeled_costs");
+        }
+        if !cost_quote.costs_complete {
+            rejection_reasons.push("external_cost_inputs_are_incomplete");
+        }
+        match &price_impact_guard {
+            Err(RiskRejection::PriceImpactLimit { .. }) => {
+                rejection_reasons.push("maximum_price_impact_exceeded");
+            }
+            Err(RiskRejection::PriceImpactUnavailable { .. }) => {
+                rejection_reasons.push("price_impact_unknown_for_one_or_more_hops");
+            }
+            Err(_) => rejection_reasons.push("price_impact_guard_rejected"),
+            Ok(_) => {}
+        }
+        if marginal_spread_verdict == SpreadVerdict::Reject {
+            rejection_reasons.push("fee_free_marginal_prices_do_not_cover_the_flash_loan_fee");
+        }
+    }
+    let rejection_reason = rejection_reasons.first().copied();
+    let rejection_diagnostics = serde_json::json!({
+        "best_evaluated_loan_amount_raw": plan.loan_amount,
+        "best_evaluated_profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
+        "optimizer_candidates_evaluated": bounded.candidates_evaluated,
+        "optimizer_candidates_infeasible": bounded.candidates_infeasible,
+        "optimizer_price_impact_rejected_candidates": bounded.price_impact_rejected,
+        "optimizer_price_impact_unknown_candidates": bounded.price_impact_unknown,
+        "optimizer_exact_selected_route_quotes": bounded.exact_selected_route_quotes,
+        "max_price_impact_bps": bounded.plan.max_price_impact_bps,
+        "route_execution_price_x64": route_execution_price_x64,
+        "route_spot_price_x64": route_spot_price_x64,
+        "route_price_impact_bps": route_price_impact_bps,
+        "max_price_impact_limit_bps": max_price_impact_limit_bps,
+        "price_impact_guard_status": price_impact_guard_status,
+        "price_impact_guard_error": price_impact_guard.as_ref().err().map(ToString::to_string),
+        "marginal_spread_verdict": format!("{marginal_spread_verdict:?}"),
+        "marginal_spread_reject_reason": if marginal_spread_verdict == SpreadVerdict::Reject {
+            Some("fee_free_marginal_prices_do_not_cover_the_flash_loan_fee")
+        } else {
+            None
+        },
+        "costs_complete": cost_quote.costs_complete,
+        "costs_incomplete_reasons": if cost_quote.costs_complete {
+            Vec::<String>::new()
+        } else {
+            vec!["external_cost_inputs_are_incomplete".to_string()]
+        }
+    });
+
     let exact_candidate_search_diagnostics = serde_json::json!({
         "algorithm": "depth_aware_coarse_grid_boundary_sampling_segment_guarded_golden_refinement",
         "golden_section_max_iterations": 12,
@@ -1053,6 +1189,8 @@ fn evaluate_candidate_inner(
         "golden_section_requires_stable_tick_bin_signature": true,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
+            "price_impact_rejected_candidates": bounded.price_impact_rejected,
+            "price_impact_unknown_candidates": bounded.price_impact_unknown,
         "tip_convergence_passes": bounded.tip_convergence_passes,
         "exact_selected_route_quotes": bounded.exact_selected_route_quotes,
         "raw_integer_domain_exhaustively_proven": false
@@ -1092,8 +1230,15 @@ fn evaluate_candidate_inner(
         "min_net_profit_floor_raw",
         min_required_profit_raw.to_string()
     );
+    put!("reason", rejection_reason);
+    put!("rejection_reason", rejection_reason);
+    put!("rejection_reasons", rejection_reasons);
+    put!("rejection_diagnostics", rejection_diagnostics);
     put!("simulation", simulation);
     put!("max_price_impact_bps", bounded.plan.max_price_impact_bps);
+    put!("route_execution_price_x64", route_execution_price_x64);
+    put!("route_spot_price_x64", route_spot_price_x64);
+    put!("route_price_impact_bps", route_price_impact_bps);
     put!("max_price_impact_limit_bps", max_price_impact_limit_bps);
     put!("price_impact_guard_status", price_impact_guard_status);
     put!(
@@ -1292,6 +1437,8 @@ fn evaluate_candidate_inner(
         bounded.candidates_evaluated
     );
     put!("optimizer_amount_grid_enabled", true);
+    put!("exact_quote_attempted", true);
+    put!("marginal_spread_evaluated_before_sizing", true);
     put!("exact_candidate_search", exact_candidate_search_diagnostics);
     put!("pool_depths", selected_route_pool_depths);
     put!("optimizer_elapsed_ns", bounded.elapsed_ns);
@@ -1547,7 +1694,7 @@ mod sol_format_tests {
         assert_eq!(format_sol_from_lamports(0), "0");
     }
 }
-fn safe_route_reason(reason: &str) -> String {
+pub(super) fn safe_route_reason(reason: &str) -> String {
     let mut output = String::with_capacity(reason.len().min(192));
     let mut chars = reason.char_indices().peekable();
     while let Some((index, character)) = chars.next() {
@@ -1594,7 +1741,29 @@ pub(super) fn log_route_event(event: &str, route_index: usize, slot: u64, evalua
             "route_index": route_index,
             "slot": route_event_slot(slot, evaluation),
             "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
-            "reason": evaluation.get("reason").and_then(Value::as_str).map(safe_route_reason),
+            "rejection_reason": evaluation
+                .get("rejection_reason")
+                .or_else(|| evaluation.get("reason"))
+                .and_then(Value::as_str)
+                .map(safe_route_reason),
+            "reason": evaluation
+                .get("reason")
+                .or_else(|| evaluation.get("rejection_reason"))
+                .or_else(|| evaluation.get("simulation").and_then(|simulation| simulation.get("reason")))
+                .and_then(Value::as_str)
+                .map(safe_route_reason),
+            "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+            "profit_currency_decimals": evaluation.get("profit_currency_decimals").cloned().unwrap_or(Value::Null),
+            "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
+            "flash_loan_fee_in_loan_mint_raw": evaluation.get("flash_loan_fee_in_loan_mint_raw").cloned().unwrap_or(Value::Null),
+            "network_fee_lamports": evaluation.get("network_fee_lamports").cloned().unwrap_or(Value::Null),
+            "priority_fee_lamports": evaluation.get("priority_fee_lamports").cloned().unwrap_or(Value::Null),
+            "jito_tip_lamports": evaluation.get("jito_tip_lamports").cloned().unwrap_or(Value::Null),
+            "max_price_impact_bps": evaluation.get("max_price_impact_bps").cloned().unwrap_or(Value::Null),
+            "max_price_impact_limit_bps": evaluation.get("max_price_impact_limit_bps").cloned().unwrap_or(Value::Null),
+            "price_impact_guard_error": evaluation.get("price_impact_guard_error").cloned().unwrap_or(Value::Null),
+            "rejection_reasons": evaluation.get("rejection_reasons").cloned().unwrap_or(Value::Null),
             "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
             "net_profit_sol": evaluation.get("net_profit_sol").cloned().unwrap_or(Value::Null),
             "profit_after_modeled_costs_sol": evaluation
@@ -1732,8 +1901,8 @@ mod evaluation_helper_tests {
     use super::super::pricing::ExternalCostQuote;
     use super::super::Candidate;
     use super::{
-        contains_all_sorted, edge_bps, parse_scan_simulate_flag, resolve_dynamic_tip,
-        score_with_price_impact_guard, validate_candidate_route,
+        contains_all_sorted, edge_bps, marginal_spread_rejected_report, parse_scan_simulate_flag,
+        resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
     };
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
@@ -1851,6 +2020,54 @@ mod evaluation_helper_tests {
         assert!(!parse_scan_simulate_flag(Some("false")));
         assert!(!parse_scan_simulate_flag(Some("0")));
         assert!(!parse_scan_simulate_flag(None));
+    }
+
+    #[test]
+    fn marginal_spread_rejection_skips_expensive_work_and_never_fabricates_profit() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let candidate = make_candidate(
+            loan,
+            vec![
+                RouteHop {
+                    pool: Pubkey::new_unique(),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: loan,
+                        output_mint: mid,
+                    },
+                },
+                RouteHop {
+                    pool: Pubkey::new_unique(),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid,
+                        output_mint: loan,
+                    },
+                },
+            ],
+        );
+
+        let report = marginal_spread_rejected_report(&candidate, 1_000_000, 7, 11, Some(13), 99);
+
+        assert_eq!(report["status"], "marginal_spread_rejected");
+        assert_eq!(report["marginal_spread_evaluated_before_sizing"], true);
+        assert_eq!(report["optimizer_attempted"], false);
+        assert_eq!(report["optimizer_exact_amount_evaluations"], 0);
+        assert_eq!(report["exact_quote_attempted"], false);
+        assert_eq!(report["external_costs_evaluated"], false);
+        assert!(report["gross_profit_raw"].is_null());
+        assert!(report["net_profit_raw"].is_null());
+        assert!(report["best_evaluated_loan_amount_raw"].is_null());
+        assert_eq!(report["flash_reserve_available_raw"], 1_000_000);
+        assert_eq!(report["effective_flash_loan_fee_sf"], 13);
+        assert_eq!(report["quote_slot"], 99);
+        assert_eq!(report["simulation"]["status"], "skipped");
+        assert_eq!(report["evaluation_timings_us"]["external_costs"], 0);
+        assert_eq!(
+            report["evaluation_timings_us"]["bounded_exact_optimizer_pipeline"],
+            0
+        );
     }
 
     #[test]

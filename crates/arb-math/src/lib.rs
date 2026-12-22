@@ -341,6 +341,64 @@ pub fn convert_conservative(value: u64, price_num: u64, price_den: u64) -> MathR
     ratio_floor_u64(value, price_num, price_den)
 }
 
+/// Convert an exact raw-unit output/input ratio into Q64.64.
+pub fn price_x64_from_ratio(numerator: u128, denominator: u128) -> Option<u128> {
+    if denominator == 0 {
+        return None;
+    }
+    mul_div_floor(numerator, 1u128 << 64, denominator).ok()
+}
+
+/// Exact execution price in Q64.64, using the amount actually received by the trader.
+pub fn execution_price_x64(amount_out: u64, amount_in: u64) -> Option<u128> {
+    price_x64_from_ratio(u128::from(amount_out), u128::from(amount_in))
+}
+
+/// Signed deviation of execution price from the pre-trade marginal spot price.
+/// Positive = worse execution for the taker; negative = price improvement.
+pub fn price_impact_bps_from_prices(
+    execution_price_x64: u128,
+    spot_price_x64: u128,
+) -> Option<i32> {
+    if spot_price_x64 == 0 {
+        return None;
+    }
+    let difference = execution_price_x64.abs_diff(spot_price_x64);
+    let magnitude = mul_div_floor(difference, 10_000, spot_price_x64).ok()?;
+    let magnitude = i32::try_from(magnitude).ok()?;
+    Some(if execution_price_x64 <= spot_price_x64 {
+        magnitude
+    } else {
+        magnitude.checked_neg()?
+    })
+}
+
+#[cfg(test)]
+mod price_impact_fixed_point_tests {
+    use super::{execution_price_x64, price_impact_bps_from_prices, price_x64_from_ratio};
+
+    const Q64: u128 = 1u128 << 64;
+
+    #[test]
+    fn raw_ratio_and_execution_price_use_exact_q64_math() {
+        assert_eq!(price_x64_from_ratio(3, 2), Some(3 * Q64 / 2));
+        assert_eq!(execution_price_x64(900, 100), Some(9 * Q64));
+        assert_eq!(price_x64_from_ratio(1, 0), None);
+        assert_eq!(execution_price_x64(1, 0), None);
+    }
+
+    #[test]
+    fn price_impact_is_signed_and_compares_execution_to_spot() {
+        assert_eq!(price_impact_bps_from_prices(9 * Q64, 10 * Q64), Some(1_000));
+        assert_eq!(
+            price_impact_bps_from_prices(11 * Q64, 10 * Q64),
+            Some(-1_000)
+        );
+        assert_eq!(price_impact_bps_from_prices(10 * Q64, 10 * Q64), Some(0));
+        assert_eq!(price_impact_bps_from_prices(10, 0), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,5 +680,30 @@ mod tests {
             let c = mul_div_ceil(a, b, d).unwrap();
             prop_assert!(c >= f);
         }
+    }
+}
+
+#[cfg(test)]
+mod route_spot_composition_tests {
+    use super::{execution_price_x64, mul_div_floor, price_impact_bps_from_prices};
+
+    const Q64: u128 = 1u128 << 64;
+
+    #[test]
+    fn route_spot_rates_compose_multiplicatively_not_additively() {
+        let first_hop_spot = 2 * Q64;
+        let second_hop_spot = Q64 / 2;
+        let route_spot =
+            mul_div_floor(first_hop_spot, second_hop_spot, Q64).expect("composed Q64 rate");
+        assert_eq!(route_spot, Q64);
+
+        let first_hop_execution = execution_price_x64(198, 100).expect("first hop execution");
+        let second_hop_execution = execution_price_x64(49, 100).expect("second hop execution");
+        let route_execution = mul_div_floor(first_hop_execution, second_hop_execution, Q64)
+            .expect("composed execution");
+        assert_eq!(
+            price_impact_bps_from_prices(route_execution, route_spot),
+            Some(298)
+        );
     }
 }

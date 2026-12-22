@@ -1,11 +1,15 @@
 //! Meteora DAMM v2 (`cp-amm`) adapter.
 //!
 //! Design invariants (docs/06, AGENTS.md):
-//! - Quote math is an exact port of the on-chain program
-//!   (`MeteoraAg/damm-v2` `programs/cp-amm/src`), including every rounding
-//!   direction: trading fee ceil, protocol split floor, concentrated-range
-//!   sqrt-price ceil/floor, output floors, and the ceiling-scaled dynamic
-//!   fee. See [`fees`] and [`swap_math`] for the source mapping.
+//! - Quote math is a local port of `MeteoraAg/damm-v2` `programs/cp-amm/src`,
+//!   including every rounding direction: trading fee ceil, protocol split
+//!   floor, concentrated-range sqrt-price ceil/floor, output floors, and the
+//!   ceiling-scaled dynamic fee. See [`fees`] and [`swap_math`] for the
+//!   source mapping. No unique upstream commit pin is recorded: Pool
+//!   `INIT_SPACE` 1104 matches both release 0.2.5 (`5398b5c`) and 0.2.6
+//!   (`ebaab5e`), while RateLimiter quoting matches neither (0.2.5 applies a
+//!   volume limiter; 0.2.6 charges the cliff; this adapter rejects the mode).
+//!   Do not treat a guessed SHA as a pin.
 //! - This adapter is pure: it reads only from the supplied [`SnapshotView`]
 //!   and never opens an RPC/WebSocket connection.
 //! - Missing, stale, or unsupported state is rejected explicitly.
@@ -1009,6 +1013,12 @@ impl DexAdapter for DammV2Adapter {
             ))));
         }
 
+        let marginal_depth = self.depth_from_state(&state, swap_for_y);
+        let spot_price_x64 = arb_math::price_x64_from_ratio(
+            marginal_depth.marginal_rate.0,
+            marginal_depth.marginal_rate.1,
+        );
+
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
@@ -1021,12 +1031,16 @@ impl DexAdapter for DammV2Adapter {
             fee: lp_fee,
             fee_mint,
             protocol_fee,
+            // cp-amm `PoolFeesStruct` splits claiming, compounding, protocol,
+            // and referral shares. There is no creator-fee bucket, so zero is
+            // a known absence.
             creator_fee: 0,
             creator_fee_mint: fee_mint,
             creator_fee_on_output: false,
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,

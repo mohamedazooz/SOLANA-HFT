@@ -259,6 +259,47 @@ fn build_fixture_with_stored_token_program(
 }
 
 #[test]
+fn kamino_undecodable_token_2022_transfer_fee_config_fails_closed() {
+    let fixture = build_token_2022_fixture(0, 10_000_000);
+    let mint = fixture.reserve.liquidity.mint_pubkey;
+    let mut snaps: Vec<AccountSnapshot> = fixture
+        .view
+        .keys()
+        .map(|key| fixture.view.get(key).expect("snapshot").clone())
+        .collect();
+    for snap in snaps.iter_mut() {
+        if snap.pubkey == mint {
+            let mut data = vec![0u8; 82];
+            data[44] = 6;
+            data[45] = 1;
+            data.resize(165, 0);
+            data.push(1); // AccountType::Mint
+            let ext_type = u16::from(ExtensionType::TransferFeeConfig);
+            data.extend_from_slice(&ext_type.to_le_bytes());
+            data.extend_from_slice(&4u16.to_le_bytes());
+            data.extend_from_slice(&[0u8; 4]);
+            snap.data = Arc::from(data);
+        }
+    }
+    let view = SnapshotView::new(
+        fixture.view.clock,
+        snaps.into_iter().map(|s| (s.pubkey, s)).collect(),
+    );
+    let error = fixture
+        .adapter
+        .flash_loan_terms(&fixture.reserve_key, &view, 1_000_000)
+        .expect_err("undecodable TransferFeeConfig must fail closed");
+    let msg = error.to_string().to_lowercase();
+    assert!(
+        msg.contains("transfer")
+            || msg.contains("mint")
+            || msg.contains("extension")
+            || msg.contains("decode"),
+        "unexpected rejection: {error}"
+    );
+}
+
+#[test]
 fn kamino_token_2022_transfer_fee_must_be_zero_before_flash_loan_quote() {
     let supported = build_token_2022_fixture(0, 10_000_000);
     let terms = supported
