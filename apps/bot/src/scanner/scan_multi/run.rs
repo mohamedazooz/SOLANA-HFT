@@ -169,6 +169,8 @@ fn start_quote_workers(
     dex_router: Arc<MultiDexRouter>,
     flash_source: Arc<KaminoKlendAdapter>,
     max_price_impact_limit_bps: u32,
+    account_store: Arc<AccountStore>,
+    confirmed_ws_keys: Arc<RwLock<HashSet<Pubkey>>>,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 4);
     let (job_sender, job_receiver) =
@@ -182,6 +184,8 @@ fn start_quote_workers(
         let rpc_urls = rpc_urls.clone();
         let dex_router = Arc::clone(&dex_router);
         let flash_source = Arc::clone(&flash_source);
+        let account_store = Arc::clone(&account_store);
+        let confirmed_ws_keys = Arc::clone(&confirmed_ws_keys);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
@@ -193,6 +197,8 @@ fn start_quote_workers(
                         dex_router.as_ref(),
                         flash_source.as_ref(),
                         max_price_impact_limit_bps,
+                        account_store.as_ref(),
+                        confirmed_ws_keys.as_ref(),
                     )
                     .unwrap_or_else(|error| {
                         serde_json::json!({
@@ -1268,12 +1274,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "route quote workers: parallel={}, per_event_loop_batch={}, requested_batch={}",
         parallel_reeval_workers, max_reevals_per_tick, requested_max_reevals_per_tick
     );
+    let account_store = Arc::new(AccountStore::new());
+    let confirmed_ws_keys = Arc::new(RwLock::new(HashSet::<Pubkey>::new()));
     let quote_workers = start_quote_workers(
         parallel_reeval_workers,
         rpc_urls.clone(),
         Arc::clone(&dex_router),
         Arc::new(flash_source.clone()),
         max_price_impact_limit_bps,
+        Arc::clone(&account_store),
+        Arc::clone(&confirmed_ws_keys),
     )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
@@ -1951,12 +1961,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // closes, drain buffered notifications without applying new revisions;
         // the final HTTP quote snapshots must reconcile against the last
         // observed dependency slot instead of chasing a moving WS head forever.
-        if watch_seconds > 0 && Instant::now() >= deadline {
+        let watch_expired = watch_seconds > 0 && Instant::now() >= deadline;
+        if watch_expired {
+            // No more WS events are applied after the finite watch window.
+            // Disable the live snapshot path before final RPC reconciliation.
+            account_store.set_live_feed_active(false);
             events.clear();
         }
         for event in events {
             match event {
                 FeedEvent::Account(update) => {
+                    if let Err(error) = account_store.apply(update.clone()) {
+                        account_store.mark_uncertain_external(format!(
+                            "WebSocket account update rejected: {error}"
+                        ));
+                        feed_healthy = false;
+                    }
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     ws_head_slot = ws_head_slot.max(update.slot);
@@ -2017,6 +2037,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::AccountBatch(updates) => {
+                    if let Err(error) = account_store.apply_batch(updates.iter().cloned()) {
+                        account_store.mark_uncertain_external(format!(
+                            "WebSocket account batch rejected: {error}"
+                        ));
+                        feed_healthy = false;
+                    }
                     for update in updates {
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
@@ -2079,10 +2105,17 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 FeedEvent::Slot { slot } => {
+                    // slotSubscribe reports the processed head, while account
+                    // subscriptions are confirmed. Do not mix these commitment
+                    // levels in AccountStore's confirmed snapshot watermark.
                     ws_slot_notifications += 1;
                     ws_head_slot = ws_head_slot.max(slot);
                 }
                 FeedEvent::Disconnected { provider, reason } => {
+                    account_store.mark_uncertain_external(format!(
+                        "WebSocket provider {provider} disconnected: {reason}"
+                    ));
+                    feed_healthy = false;
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
                     // A disconnect breaks continuity. Do not compare pre-gap WS
@@ -2130,11 +2163,61 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        let all_feeds_healthy = ws_feed_set_is_healthy(
-            feeds.len(),
-            feeds.iter().all(SolanaWebSocketProvider::is_healthy),
-        );
-        if (watch_seconds == 0 || Instant::now() < deadline) && all_feeds_healthy && !feed_healthy {
+        let shard_confirmation = feeds
+            .iter()
+            .zip(feed_shard_sizes.iter())
+            .map(|(feed, shard_size)| {
+                (
+                    feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
+                    *shard_size,
+                )
+            })
+            .collect::<Vec<_>>();
+        let confirmed_keys = confirmed_ws_subscription_keys(&ws_account_keys, &shard_confirmation);
+        let all_subscriptions_confirmed = confirmed_keys.len() == ws_account_keys.len();
+        *confirmed_ws_keys
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = if watch_expired {
+            HashSet::new()
+        } else {
+            confirmed_keys
+        };
+        let all_feeds_healthy = !watch_expired
+            && ws_feed_set_is_healthy(
+                feeds.len(),
+                feeds.iter().all(SolanaWebSocketProvider::is_healthy),
+            )
+            && all_subscriptions_confirmed;
+
+        if (watch_seconds == 0 || Instant::now() < deadline)
+            && all_feeds_healthy
+            && (!feed_healthy || account_store.is_uncertain())
+        {
+            match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
+                Ok(recovery_view) => {
+                    if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
+                        account_store.set_live_feed_active(false);
+                        account_store.mark_uncertain_external(format!(
+                            "live AccountStore recovery rejected: {error}"
+                        ));
+                        eprintln!("live AccountStore recovery rejected: {error}");
+                    } else {
+                        account_store.set_live_feed_active(true);
+                        eprintln!(
+                            "live AccountStore recovered from one coherent RPC snapshot: accounts={}, slot={}",
+                            recovery_view.len(),
+                            recovery_view.clock.slot.0
+                        );
+                    }
+                }
+                Err(error) => {
+                    account_store.set_live_feed_active(false);
+                    account_store.mark_uncertain_external(format!(
+                        "live AccountStore recovery snapshot failed: {error}"
+                    ));
+                    eprintln!("live AccountStore recovery snapshot failed: {error}");
+                }
+            }
             let quoteable_route_count = exact_evaluations.len();
             invalidate_route_evaluations(
                 &mut exact_evaluations,
@@ -2157,7 +2240,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             ws_coalesced_dirty_marks += coalesced;
             eprintln!("all WebSocket shards recovered; reconciling every tracked route");
         }
-        feed_healthy = all_feeds_healthy;
+        if all_feeds_healthy && !account_store.is_uncertain() {
+            account_store.set_live_feed_active(true);
+        } else {
+            account_store.set_live_feed_active(false);
+        }
+        feed_healthy = all_feeds_healthy && !account_store.is_uncertain();
         if last_health_log.elapsed() >= Duration::from_secs(30) {
             println!(
                 "{}",

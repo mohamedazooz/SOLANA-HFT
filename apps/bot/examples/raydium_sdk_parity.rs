@@ -13,8 +13,11 @@ use solana_pubkey::Pubkey;
 use solana_sdk::{commitment_config::CommitmentConfig, sysvar::clock::ID as CLOCK_SYSVAR_ID};
 use std::{collections::HashMap, error::Error, fs, str::FromStr, sync::Arc, time::Duration};
 
-const PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
-const POOLS: [&str; 2] = [
+const DEVNET_PROGRAM: &str = "DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH";
+const MAINNET_PROGRAM: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
+const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+const DEVNET_POOLS: [&str; 2] = [
     "5TWCQFnBzRm4qkSScLqBP3VhoZ6TdzFAKBpmsbaqgSjB",
     "2FykG8wneJaep7cx3vurqWTKYp7mUXtHiAQfqcu3xRfq",
 ];
@@ -35,7 +38,12 @@ fn read_i64(data: &[u8], offset: usize) -> Result<i64, Box<dyn Error>> {
     ))
 }
 
-fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+fn fetch_shared_view(
+    path: &str,
+    keys: &[Pubkey],
+    network: &str,
+    expected_program_id: &Pubkey,
+) -> Result<SnapshotView, Box<dyn Error>> {
     let root: Value = serde_json::from_str(&fs::read_to_string(path)?)?;
     let pool_key = keys
         .iter()
@@ -53,6 +61,30 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
                 .find(|pool| pool["poolId"] == pool_key.to_string())
         })
         .ok_or("shared snapshot pool entry missing")?;
+    let expected_cluster = if network == "mainnet-beta" {
+        "mainnet"
+    } else {
+        network
+    };
+    let snapshot_cluster = root["cluster"]
+        .as_str()
+        .ok_or("shared snapshot cluster missing")?;
+    if snapshot_cluster != expected_cluster {
+        return Err(format!(
+            "shared snapshot cluster {snapshot_cluster} does not match selected cluster {expected_cluster}"
+        )
+        .into());
+    }
+    let snapshot_program_text = pool["programId"]
+        .as_str()
+        .ok_or("shared snapshot programId missing")?;
+    let snapshot_program = Pubkey::from_str(snapshot_program_text)?;
+    if snapshot_program != *expected_program_id {
+        return Err(format!(
+            "shared snapshot program {snapshot_program} does not match selected CLMM program {expected_program_id}"
+        )
+        .into());
+    }
     let snapshot = &pool["sharedSnapshot"];
     if snapshot["format"] != "solana-hft-raydium-snapshot-v1" {
         return Err("unsupported shared snapshot format".into());
@@ -86,18 +118,14 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
                 data: Arc::from(data),
                 slot,
                 write_version: WriteVersion(0),
-                provider: ProviderId::new("shared-devnet-snapshot"),
+                provider: ProviderId::new("shared-raydium-snapshot"),
                 received_at_ns: received,
             },
         );
     }
-    for key in keys {
-        if !entries.contains_key(key) {
-            return Err(
-                format!("shared immutable snapshot missing requested account {key}").into(),
-            );
-        }
-    }
+    // keys includes both required and optional PDAs. Missing optional accounts
+    // are valid at snapshot construction; discovery and exact quote decide whether
+    // an account is actually required.
     let view = SnapshotView::new(
         ClockContext {
             slot,
@@ -110,9 +138,14 @@ fn fetch_shared_view(path: &str, keys: &[Pubkey]) -> Result<SnapshotView, Box<dy
     Ok(view)
 }
 
-fn fetch_view(rpc: &RpcClient, keys: &[Pubkey]) -> Result<SnapshotView, Box<dyn Error>> {
+fn fetch_view(
+    rpc: &RpcClient,
+    keys: &[Pubkey],
+    network: &str,
+    program_id: &Pubkey,
+) -> Result<SnapshotView, Box<dyn Error>> {
     if let Ok(path) = std::env::var("RAYDIUM_SHARED_SNAPSHOT") {
-        return fetch_shared_view(&path, keys);
+        return fetch_shared_view(&path, keys, network, program_id);
     }
     let mut unique = keys.to_vec();
     unique.push(CLOCK_SYSVAR_ID);
@@ -192,34 +225,68 @@ fn ensure_stable_snapshot(
     Ok(())
 }
 fn run() -> Result<Value, Box<dyn Error>> {
-    let url = std::env::var("DEVNET_RPC_HTTP_URL")
+    let url = std::env::var("RAYDIUM_RPC_HTTP_URL")
+        .or_else(|_| std::env::var("DEVNET_RPC_HTTP_URL"))
         .unwrap_or_else(|_| "https://api.devnet.solana.com".into());
+    let network = std::env::var("RAYDIUM_NETWORK")
+        .unwrap_or_else(|_| {
+            if url.contains("devnet") {
+                "devnet".into()
+            } else {
+                "mainnet".into()
+            }
+        })
+        .trim()
+        .to_ascii_lowercase();
     let rpc = RpcClient::new_with_timeout_and_commitment(
         url,
         Duration::from_secs(30),
         CommitmentConfig::confirmed(),
     );
-    let program_id = Pubkey::from_str(PROGRAM)?;
+    let genesis_hash = rpc.get_genesis_hash()?.to_string();
+    let expected_genesis = match network.as_str() {
+        "devnet" => DEVNET_GENESIS,
+        "mainnet" | "mainnet-beta" => MAINNET_GENESIS,
+        _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
+    };
+    if genesis_hash != expected_genesis {
+        return Err(format!(
+            "RAYDIUM_NETWORK={network} does not match RPC genesis hash {genesis_hash}"
+        )
+        .into());
+    }
+    let program_id = match network.as_str() {
+        "devnet" => Pubkey::from_str(DEVNET_PROGRAM)?,
+        "mainnet" | "mainnet-beta" => Pubkey::from_str(MAINNET_PROGRAM)?,
+        _ => return Err("RAYDIUM_NETWORK must be devnet or mainnet".into()),
+    };
     let adapter = RaydiumClmmAdapter::new(program_id, 8, 0)?;
     let mut pools = Vec::new();
 
-    let pool_texts: Vec<String> = std::env::var("RAYDIUM_PARITY_POOL_IDS")
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|_| POOLS.iter().map(|item| (*item).to_owned()).collect());
+    let pool_texts: Vec<String> = match std::env::var("RAYDIUM_PARITY_POOL_IDS") {
+        Ok(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Err(_) if network == "devnet" => {
+            DEVNET_POOLS.iter().map(|item| (*item).to_owned()).collect()
+        }
+        Err(_) => {
+            return Err(
+                "RAYDIUM_PARITY_POOL_IDS is required for mainnet; refusing to use Devnet pool IDs"
+                    .into(),
+            );
+        }
+    };
     for pool_text in pool_texts {
         let pool = Pubkey::from_str(&pool_text)?;
         let (extension_key, _) = Pubkey::find_program_address(
             &[b"pool_tick_array_bitmap_extension", pool.as_ref()],
             &program_id,
         );
-        let bootstrap = fetch_view(&rpc, &[pool])?;
+        let bootstrap = fetch_view(&rpc, &[pool], &network, &program_id)?;
         let pair = adapter.pool_mints(&pool, &bootstrap)?;
         let directions = [SwapForY::X_TO_Y, SwapForY::Y_TO_X];
         let mut keys = vec![pool, pair.x, pair.y];
@@ -232,11 +299,14 @@ fn run() -> Result<Value, Box<dyn Error>> {
             // TickArrays, or optional support accounts. They remain available in
             // the view when present; a quote still fails closed if it actually
             // needs an omitted account.
+            if std::env::var_os("RAYDIUM_SHARED_SNAPSHOT").is_none() {
+                keys.extend(found.optional);
+            }
         }
         keys.sort();
         keys.dedup();
 
-        let first = fetch_view(&rpc, &keys)?;
+        let first = fetch_view(&rpc, &keys, &network, &program_id)?;
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &first, direction)?;
             keys.extend(found.required);
@@ -245,12 +315,15 @@ fn run() -> Result<Value, Box<dyn Error>> {
             // TickArrays, or optional support accounts. They remain available in
             // the view when present; a quote still fails closed if it actually
             // needs an omitted account.
+            if std::env::var_os("RAYDIUM_SHARED_SNAPSHOT").is_none() {
+                keys.extend(found.optional);
+            }
         }
         keys.push(CLOCK_SYSVAR_ID);
         keys.sort();
         keys.dedup();
 
-        let view = fetch_view(&rpc, &keys)?;
+        let view = fetch_view(&rpc, &keys, &network, &program_id)?;
         ensure_stable_snapshot(&first, &view, &keys)?;
         for direction in directions {
             let found = adapter.discover_account_keys(&pool, &view, direction)?;
