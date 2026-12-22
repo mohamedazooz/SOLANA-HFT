@@ -9,9 +9,7 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{
-    optimize_loan_amount_with_tip, rerank_sizing_report_by_landing_ev, SizingReport,
-};
+use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{
@@ -40,7 +38,6 @@ pub struct PreparedLoop {
     pub view: SnapshotView,
     pub plan: ArbPlan,
     pub priority_fee_lamports: u64,
-    pub priority_fee_samples: Vec<u64>,
     pub tip_lamports: u64,
     pub raw_per_lamport: Option<(u64, u64)>,
     pub min_required_profit_raw: i128,
@@ -294,20 +291,17 @@ impl Engine {
             raw_per_lamport,
         )?;
 
-        let (quoted_priority_fee_lamports, priority_fee_samples) = self
-            .resolve_priority_fee_quote(
-                &[loop_def.pool_a, loop_def.pool_b],
-                self.risk.compute_unit_limit,
-            )?;
-        // In measured mode the configured CU ceiling is only a provisional
-        // upper bound. Use known costs to reach simulation; the actual
-        // priority fee is priced and re-admitted after CU measurement.
-        let mut priority_fee_lamports =
-            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                0
-            } else {
-                quoted_priority_fee_lamports
-            };
+        let quoted_priority_fee_lamports = self.resolve_priority_fee_quote(
+            &[loop_def.pool_a, loop_def.pool_b],
+            self.risk.compute_unit_limit,
+            clock.slot.0,
+        )?;
+        // The V1 priority fee is an absolute lamport total that does not
+        // depend on the CU limit, so the quoted fee is already final in
+        // both Fixed and Measured modes: sizing optimizes against the
+        // real cost from the first candidate (no provisional zero).
+        // Measured mode only tunes the CU limit afterwards.
+        let mut priority_fee_lamports = quoted_priority_fee_lamports;
         let costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -400,93 +394,23 @@ impl Engine {
         let tip_cap = self.risk.max_tip_lamports;
         let tip_floor = self.resolve_tip_floor_lamports();
         let max_priority_fee_lamports = self.risk.max_priority_fee_lamports;
-        let tracker = self.landing_tracker.clone();
-        let landing_prior_bps = self.strategy.landing_prior_bps;
         let search_priority_fee_lamports = priority_fee_lamports;
-        let reranked = rerank_sizing_report_by_landing_ev(
-            report,
-            loop_def,
-            self.flash.as_ref(),
-            self.dex.as_ref(),
-            &view,
-            &costs,
-            |gross_profit_raw| {
-                two_pool_priority_and_tip(
-                    gross_profit_raw,
-                    tip_bps,
-                    raw_per_lamport,
-                    tip_cap,
-                    tip_floor,
-                    search_priority_fee_lamports,
-                    max_priority_fee_lamports,
-                    split_send_transaction_fee,
-                )
-            },
-            tracker
-                .as_deref()
-                .map(|source| move |bid_lamports: u64| source.probability(bid_lamports)),
-            Some(landing_prior_bps),
+
+        // Loan principal is already selected by exact net profit after DEX,
+        // Kamino, network, priority, and candidate-specific Jito costs.
+        // Do not replace that principal with a smaller EV-ranked size here;
+        // landing probability remains an admission/route-ranking signal below.
+        self.funnel
+            .exact_priced
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.funnel.candidate_quotes_evaluated.fetch_add(
+            u64::try_from(report.evaluated).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
         );
-        let report = match reranked {
-            Ok(report) => {
-                self.funnel
-                    .exact_priced
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.funnel.candidate_quotes_evaluated.fetch_add(
-                    u64::try_from(report.evaluated).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.funnel.candidate_quotes_failed.fetch_add(
-                    u64::try_from(report.infeasible).unwrap_or(u64::MAX),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                report
-            }
-            Err(ArbError::Optimizer(message)) if message.starts_with("no feasible loan amount") => {
-                self.funnel
-                    .sizing_infeasible
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.funnel.candidate_quotes_evaluated.fetch_add(
-                    optimizer_count(&message, "evaluated"),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.funnel.candidate_quotes_failed.fetch_add(
-                    optimizer_count(&message, "infeasible"),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                let breakdown = ProfitBreakdown::from_plan_parts(
-                    loop_def.loan_mint,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    priority_fee_lamports,
-                    0,
-                    0,
-                    0,
-                    0,
-                    effective_risk.min_net_profit_raw,
-                    clock.slot.0,
-                    "no_feasible_size",
-                    Some(message),
-                );
-                return Ok(LoopEvaluationOutcome {
-                    stage: OpportunityStage::StateValid,
-                    breakdown,
-                    prepared: None,
-                });
-            }
-            Err(err) => {
-                self.funnel
-                    .quote_failed
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Err(err);
-            }
-        };
+        self.funnel.candidate_quotes_failed.fetch_add(
+            u64::try_from(report.infeasible).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
 
         let mut plan = report.plan.clone();
         self.funnel
@@ -728,7 +652,6 @@ impl Engine {
                 view,
                 plan,
                 priority_fee_lamports,
-                priority_fee_samples,
                 tip_lamports,
                 raw_per_lamport,
                 min_required_profit_raw: effective_risk.min_net_profit_raw,

@@ -258,7 +258,6 @@ impl BlockhashSource for RpcBlockhashSource {
 /// Signs the sealed v1 envelope locally and submits via pooled RPC transport.
 pub(crate) struct KeypairSubmitter {
     pub(crate) transport: Arc<PooledRpcTransport>,
-    pub(crate) rpc_url: String,
     pub(crate) keypair: KeypairV1,
     pub(crate) skip_preflight: bool,
 }
@@ -287,18 +286,12 @@ impl Submitter for KeypairSubmitter {
         _sealed: &SealedV1,
         wire_b64: &str,
     ) -> ArbResult<Signature> {
-        send_signed_wire(
-            &self.transport,
-            &self.rpc_url,
-            wire_b64,
-            self.skip_preflight,
-        )
+        send_signed_wire(&self.transport, wire_b64, self.skip_preflight)
     }
 }
 
 fn send_signed_wire(
     transport: &PooledRpcTransport,
-    rpc_url: &str,
     wire_b64: &str,
     skip_preflight: bool,
 ) -> ArbResult<Signature> {
@@ -310,9 +303,12 @@ fn send_signed_wire(
         options.insert("maxRetries".into(), json!(0));
     }
     let params = json!([wire_b64, serde_json::Value::Object(options)]);
-    let result = transport
-        .call_with_failover("sendTransaction", params.clone())
-        .or_else(|_| transport.call_url(rpc_url, "sendTransaction", params))?;
+    // Single dispatch (O-001): `call_with_failover` performs exactly one
+    // network attempt for `sendTransaction`. An ambiguous failure here is
+    // surfaced to the caller, never retried on another endpoint; the
+    // durable submission journal (written before dispatch) is reconciled
+    // by signature instead of blindly resubmitting the signed bytes.
+    let result = transport.call_with_failover("sendTransaction", params)?;
     result
         .as_str()
         .ok_or_else(|| {
@@ -425,17 +421,32 @@ mod simulation_cu_tests {
     }
 
     #[test]
-    fn keypair_submitter_uses_failover_and_sets_max_retries_zero_on_skip_preflight() {
+    fn send_transaction_is_single_attempt_and_never_blind_retries_on_failover() {
+        // O-001: after a network attempt, `sendTransaction` must not be
+        // dispatched again to another endpoint — the first attempt may
+        // already have reached the cluster. The second endpoint must
+        // receive zero requests and the ambiguous failure must surface.
         use arb_provider::{PooledRpcTransport, RpcTransportPolicy};
-        use solana_sdk::signature::Signature;
-        use std::io::{Read, Write};
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::time::{Duration, Instant};
 
         let bad_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind bad rpc");
         let bad_addr = bad_listener.local_addr().unwrap();
         let bad_handle = std::thread::spawn(move || {
             let (mut stream, _) = bad_listener.accept().unwrap();
-            let _ = drain_http_request(&mut stream);
+            let request = drain_http_request(&mut stream);
+            let body_json = request
+                .split("\r\n\r\n")
+                .nth(1)
+                .expect("request body present");
+            let parsed: serde_json::Value =
+                serde_json::from_str(body_json).expect("request body is json");
+            assert_eq!(parsed["method"], "sendTransaction");
+            assert_eq!(parsed["params"][1]["encoding"], "base64");
+            assert_eq!(parsed["params"][1]["skipPreflight"], true);
+            assert_eq!(parsed["params"][1]["maxRetries"], 0);
             let body = json!({"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"busy"}})
                 .to_string();
             let resp = format!(
@@ -448,50 +459,25 @@ mod simulation_cu_tests {
             let _ = stream.shutdown(std::net::Shutdown::Write);
         });
 
-        let expected_sig = Signature::from([7u8; 64]);
         let good_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind good rpc");
         let good_addr = good_listener.local_addr().unwrap();
-        let expected_sig_str = expected_sig.to_string();
+        good_listener.set_nonblocking(true).unwrap();
+        let good_hits = Arc::new(AtomicUsize::new(0));
+        let good_hits_thread = Arc::clone(&good_hits);
         let good_handle = std::thread::spawn(move || {
-            let (mut stream, _) = good_listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 1024];
-            let body_start = loop {
-                let n = stream.read(&mut buf).unwrap();
-                assert!(n > 0);
-                request.extend_from_slice(&buf[..n]);
-                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                match good_listener.accept() {
+                    Ok(_) => {
+                        good_hits_thread.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
                 }
-            };
-            let headers = std::str::from_utf8(&request[..body_start]).unwrap();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.trim()
-                        .eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().ok())
-                        .flatten()
-                })
-                .unwrap();
-            while request.len() < body_start + content_length {
-                let n = stream.read(&mut buf).unwrap();
-                assert!(n > 0);
-                request.extend_from_slice(&buf[..n]);
             }
-            let parsed: serde_json::Value = serde_json::from_slice(&request[body_start..]).unwrap();
-            assert_eq!(parsed["method"], "sendTransaction");
-            assert_eq!(parsed["params"][1]["encoding"], "base64");
-            assert_eq!(parsed["params"][1]["skipPreflight"], true);
-            assert_eq!(parsed["params"][1]["maxRetries"], 0);
-            let body = json!({"jsonrpc":"2.0","id":1,"result":expected_sig_str}).to_string();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(resp.as_bytes()).unwrap();
         });
 
         let transport = Arc::new(
@@ -501,10 +487,17 @@ mod simulation_cu_tests {
             )
             .expect("transport"),
         );
-        let sig = super::send_signed_wire(&transport, &format!("http://{bad_addr}"), "AQID", true)
-            .expect("failover sendTransaction succeeds");
-        assert_eq!(sig, expected_sig);
+        let result = super::send_signed_wire(&transport, "AQID", true);
+        assert!(
+            result.is_err(),
+            "single-attempt sendTransaction must surface the first attempt's failure"
+        );
         bad_handle.join().unwrap();
         good_handle.join().unwrap();
+        assert_eq!(
+            good_hits.load(Ordering::SeqCst),
+            0,
+            "second endpoint must never receive a blind-retried sendTransaction"
+        );
     }
 }

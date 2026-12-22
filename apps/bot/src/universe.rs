@@ -6,11 +6,18 @@
 use arb_config::{ArbLoopSpec, Cluster};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbError, ArbResult, ConfigError};
+use arb_kamino_klend::{reserve_market_price_is_locally_fresh, KaminoKlendAdapter};
+use arb_meteora_damm_v1::DammV1Adapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_meteora_dlmm_pro::DlmmProAdapter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
+use arb_raydium_amm_v4::AmmV4Adapter;
+use arb_raydium_stable::StableAdapter;
 use arb_strategy::costs::WSOL_MINT;
+use arb_types::AccountSnapshot;
 use serde_json::{json, Value};
 use solana_pubkey::Pubkey;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -66,6 +73,7 @@ pub fn clamp_pages(pages: u32) -> u32 {
 /// Cross-venue directions are emitted before same-venue ones. Nothing after
 /// this list is dropped for report size or an exact-quote cap.
 /// This compatibility API remains exhaustive for bot/bootstrap callers.
+#[allow(dead_code)]
 pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> Vec<TwoLegLoop> {
     two_leg_loops_bounded(pools, reserves, usize::MAX)
 }
@@ -108,47 +116,65 @@ pub fn two_leg_loops_bounded(
                     .then(a.dex.cmp(&b.dex))
                     .then(a.key.cmp(&b.key))
             });
-            (pair, group, aggregate_rank)
+            let bottleneck_rank = group.get(1).map(|pool| pool.rank).unwrap_or(0);
+            (pair, group, aggregate_rank, bottleneck_rank)
         })
         .collect::<Vec<_>>();
-    ordered_groups.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    ordered_groups.sort_by(|left, right| {
+        right
+            .3
+            .cmp(&left.3)
+            .then_with(|| right.2.cmp(&left.2))
+            .then_with(|| left.0.cmp(&right.0))
+    });
 
+    let max_reserves_per_mint = reserve_by_mint.values().map(Vec::len).max().unwrap_or(0);
     let mut out = Vec::with_capacity(max_loops.min(pools.len().saturating_mul(2)));
     let mut seen: HashSet<(Pubkey, Pubkey, Pubkey, Pubkey)> = HashSet::new();
-    for ((mint_x, mint_y), group, _) in ordered_groups {
-        if out.len() >= max_loops {
-            break;
-        }
-        if group.len() < 2 {
-            continue;
-        }
-        for cross_dex_only in [true, false] {
-            for i in 0..group.len() {
-                for j in (i + 1)..group.len() {
-                    let a = group[i];
-                    let b = group[j];
-                    if (a.dex != b.dex) != cross_dex_only {
-                        continue;
-                    }
-                    if let Some(mint_reserves) = reserve_by_mint.get(&mint_x) {
-                        for reserve in mint_reserves {
-                            push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, a, b);
+    for reserve_round in 0..max_reserves_per_mint {
+        let mut emitted_in_round = false;
+        for ((mint_x, mint_y), group, _, _) in &ordered_groups {
+            if out.len() >= max_loops {
+                return out;
+            }
+            if group.len() < 2 {
+                continue;
+            }
+            let rx = reserve_by_mint
+                .get(mint_x)
+                .and_then(|list| list.get(reserve_round));
+            let ry = reserve_by_mint
+                .get(mint_y)
+                .and_then(|list| list.get(reserve_round));
+            if rx.is_none() && ry.is_none() {
+                continue;
+            }
+            for cross_dex_only in [true, false] {
+                for i in 0..group.len() {
+                    for j in (i + 1)..group.len() {
+                        let a = group[i];
+                        let b = group[j];
+                        if (a.dex != b.dex) != cross_dex_only {
+                            continue;
+                        }
+                        if let Some(reserve) = rx {
+                            emitted_in_round = true;
+                            push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, a, b);
                             if out.len() >= max_loops {
                                 return out;
                             }
-                            push_loop(&mut out, &mut seen, reserve, mint_x, mint_y, b, a);
+                            push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, b, a);
                             if out.len() >= max_loops {
                                 return out;
                             }
                         }
-                    }
-                    if let Some(mint_reserves) = reserve_by_mint.get(&mint_y) {
-                        for reserve in mint_reserves {
-                            push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, a, b);
+                        if let Some(reserve) = ry {
+                            emitted_in_round = true;
+                            push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, a, b);
                             if out.len() >= max_loops {
                                 return out;
                             }
-                            push_loop(&mut out, &mut seen, reserve, mint_y, mint_x, b, a);
+                            push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, b, a);
                             if out.len() >= max_loops {
                                 return out;
                             }
@@ -156,6 +182,9 @@ pub fn two_leg_loops_bounded(
                     }
                 }
             }
+        }
+        if !emitted_in_round {
+            break;
         }
     }
     out
@@ -236,20 +265,173 @@ pub fn select_route_starts(
         })
         .cloned()
         .collect();
-    selected.sort_by_key(|reserve| (reserve.mint, reserve.key));
+    // Preserve input freshness/liquidity ranking within each mint so callers
+    // passing ranked reserves keep primary active markets first.
+    selected.sort_by_key(|reserve| reserve.mint);
     selected
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReserveSelectionSummary {
+    pub input_reserves: usize,
+    pub active_reserves: usize,
+    pub missing_snapshots: usize,
+    pub decode_failed: usize,
+    pub inactive_or_disabled: usize,
+    pub below_minimum_liquidity: usize,
+    pub future_price_timestamps: usize,
+    pub stale_or_zero_price_rejected: usize,
+}
+
+/// Filter and rank Kamino reserves using fetched on-chain `Reserve` snapshots,
+/// matching `scan_multi::kamino::select_active_kamino_reserves`:
+/// - Drops disabled, emergency-mode, zero/insufficient-liquidity, and future-timestamp reserves.
+/// - Drops non-WSOL reserves whose oracle fails `reserve_market_price_is_locally_fresh`
+///   (e.g. isolated USDC reserves with stale 2000s+ oracle ages).
+/// - Sorts remaining reserves per mint by `(price_fresh desc, available_liquidity desc,
+///   flash_fee_sf asc, updated_at desc, key asc)`.
+#[allow(dead_code)]
+pub fn filter_and_sort_active_reserves_from_snapshots(
+    reserves: &[InventoryReserve],
+    snapshots: &HashMap<Pubkey, AccountSnapshot>,
+    clock_unix_timestamp: i64,
+    local_max_age_secs: u64,
+    minimum_loan_amount: u64,
+    adapter: &KaminoKlendAdapter,
+) -> (Vec<InventoryReserve>, ReserveSelectionSummary) {
+    #[derive(Clone)]
+    struct RankedReserve {
+        reserve: InventoryReserve,
+        price_fresh: bool,
+        available: u64,
+        flash_fee_sf: u64,
+        updated_at: u64,
+    }
+
+    let mut summary = ReserveSelectionSummary {
+        input_reserves: reserves.len(),
+        ..ReserveSelectionSummary::default()
+    };
+    let mut seen = HashSet::new();
+    let mut ranked = Vec::new();
+    let now_u64 = u64::try_from(clock_unix_timestamp).ok();
+
+    for entry in reserves {
+        if !seen.insert(entry.key) {
+            continue;
+        }
+        let Some(snapshot) = snapshots.get(&entry.key) else {
+            summary.missing_snapshots += 1;
+            continue;
+        };
+        let state = match adapter.decode_reserve(snapshot) {
+            Ok(state) => state,
+            Err(_) => {
+                summary.decode_failed += 1;
+                continue;
+            }
+        };
+        let available = state.available_liquidity();
+        let on_chain_fee_sf = state.config.fees.flash_loan_fee_sf;
+        if state.status() != 0
+            || state.is_emergency_mode()
+            || on_chain_fee_sf == u64::MAX
+            || available == 0
+        {
+            summary.inactive_or_disabled += 1;
+            continue;
+        }
+        if available < minimum_loan_amount {
+            summary.below_minimum_liquidity += 1;
+            continue;
+        }
+        let updated_at = state.liquidity.market_price_last_updated_ts;
+        if state.market_price() > 0 && updated_at > 0 && now_u64.is_some_and(|now| updated_at > now)
+        {
+            summary.future_price_timestamps += 1;
+            continue;
+        }
+        let mint = state.liquidity.mint_pubkey;
+        let price_fresh = reserve_market_price_is_locally_fresh(
+            state.market_price(),
+            updated_at,
+            clock_unix_timestamp,
+            state.config.token_info.max_age_price_seconds,
+            local_max_age_secs,
+        );
+        if !price_fresh && mint != WSOL_MINT {
+            summary.stale_or_zero_price_rejected += 1;
+            continue;
+        }
+        ranked.push(RankedReserve {
+            reserve: InventoryReserve {
+                key: entry.key,
+                mint,
+            },
+            price_fresh,
+            available,
+            flash_fee_sf: on_chain_fee_sf,
+            updated_at,
+        });
+    }
+
+    ranked.sort_by_key(|item| {
+        (
+            Reverse(item.price_fresh),
+            Reverse(item.available),
+            item.flash_fee_sf,
+            Reverse(item.updated_at),
+            item.reserve.mint,
+            item.reserve.key,
+        )
+    });
+    let active = ranked
+        .into_iter()
+        .map(|item| item.reserve)
+        .collect::<Vec<_>>();
+    summary.active_reserves = active.len();
+    (active, summary)
+}
+
+#[allow(dead_code)]
 pub fn loops_from_inventory_file(path: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
+    bounded_loops_from_inventory_file(path, per_dex_limit, usize::MAX)
+}
+
+/// Bounded inventory loop loader for startup working sets; `max_loops == 0`
+/// retains every generated loop.
+pub fn bounded_loops_from_inventory_file(
+    path: &str,
+    per_dex_limit: usize,
+    max_loops: usize,
+) -> ArbResult<Vec<ArbLoopSpec>> {
     let raw = fs::read_to_string(path).map_err(|err| {
         ArbError::Config(ConfigError::InvalidValue {
             field: "DISCOVERY_INVENTORY_FILE",
             reason: format!("failed to read {path}: {err}"),
         })
     })?;
-    loops_from_inventory_json(&raw, per_dex_limit)
+    let effective_max_loops = if max_loops == 0 {
+        usize::MAX
+    } else {
+        max_loops
+    };
+    let (pools, reserves) = parse_inventory(&raw)?;
+    let selected = select_routable(pools, &reserves, per_dex_limit);
+    Ok(
+        two_leg_loops_bounded(&selected, &reserves, effective_max_loops)
+            .into_iter()
+            .map(|loop_def| ArbLoopSpec {
+                flash_reserve: loop_def.flash_reserve,
+                loan_mint: loop_def.loan_mint,
+                pool_a: loop_def.pool_a,
+                pool_b: loop_def.pool_b,
+            })
+            .collect(),
+    )
 }
 
+#[allow(dead_code)]
 pub fn loops_from_inventory_json(raw: &str, per_dex_limit: usize) -> ArbResult<Vec<ArbLoopSpec>> {
     let (pools, reserves) = parse_inventory(raw)?;
     let selected = select_routable(pools, &reserves, per_dex_limit);
@@ -376,7 +558,9 @@ pub fn validate_inventory_cluster_json(raw: &str, expected: Cluster) -> ArbResul
                 expected_label,
                 ", file declares ",
                 actual_label,
-                "; refusing cross-cluster pool and reserve addresses",
+                "; refusing cross-cluster pool and reserve addresses (set a matching ",
+                expected_label,
+                " inventory file or unset DISCOVERY_INVENTORY_FILE for live discovery)",
             ]
             .concat(),
         }));
@@ -672,9 +856,13 @@ fn keep_most_liquid(mut pools: Vec<InventoryPool>, limit: usize) -> Vec<Inventor
 fn classify_dex(row: &Value) -> Option<String> {
     let hint = row["dex"].as_str().unwrap_or_default();
     if hint == "Meteora-DLMM"
+        || hint == "DLMM-Pro"
+        || hint == "DAMM-V1"
         || hint == "DAMM-V2"
         || hint == "Raydium-CLMM"
         || hint == "Raydium-CPMM"
+        || hint == "Raydium-AMMv4"
+        || hint == "Raydium-Stable"
         || hint == "Pump"
     {
         return Some(hint.to_string());
@@ -688,6 +876,14 @@ fn classify_dex(row: &Value) -> Option<String> {
         Some("Raydium-CLMM".to_string())
     } else if program == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
         Some("Raydium-CPMM".to_string())
+    } else if program == AmmV4Adapter::DEFAULT_PROGRAM_ID {
+        Some("Raydium-AMMv4".to_string())
+    } else if program == StableAdapter::DEFAULT_PROGRAM_ID {
+        Some("Raydium-Stable".to_string())
+    } else if program == DlmmProAdapter::DEFAULT_PROGRAM_ID {
+        Some("DLMM-Pro".to_string())
+    } else if program == DammV1Adapter::DEFAULT_PROGRAM_ID {
+        Some("DAMM-V1".to_string())
     } else if program == DammV2Adapter::DEFAULT_PROGRAM_ID {
         Some("DAMM-V2".to_string())
     } else if program == arb_pump::PUMP_PROGRAM_ID {
@@ -895,7 +1091,7 @@ fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>
                 reason: "Kamino market list was not an array".into(),
             })
         })?;
-    let mut reserves = Vec::new();
+    let mut reserves: Vec<(u128, InventoryReserve)> = Vec::new();
     let mut seen = HashSet::new();
     for (market_index, market) in rows.iter().enumerate() {
         let market_id = market["lendingMarket"].as_str().ok_or_else(|| {
@@ -965,11 +1161,16 @@ fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>
                 })?,
             );
             if seen.insert(key) {
-                reserves.push(InventoryReserve { key, mint });
+                let liquidity_hint = json_u128(&row["totalSupplyUsd"])
+                    .max(json_u128(&row["liquidityAvailableUsd"]))
+                    .max(json_u128(&row["liquidityAvailable"]))
+                    .max(json_u128(&row["liquidityToken"]));
+                reserves.push((liquidity_hint, InventoryReserve { key, mint }));
             }
         }
     }
-    Ok(reserves)
+    reserves.sort_by_key(|(hint, reserve)| (Reverse(*hint), reserve.mint, reserve.key));
+    Ok(reserves.into_iter().map(|(_, reserve)| reserve).collect())
 }
 
 #[cfg(test)]
@@ -1144,6 +1345,46 @@ mod tests {
     }
 
     #[test]
+    fn classify_dex_falls_back_to_the_damm_v1_program_id() {
+        let row = json!({
+            "program_id": DammV1Adapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("DAMM-V1"));
+        let hinted = json!({"dex": "DAMM-V1"});
+        assert_eq!(classify_dex(&hinted).as_deref(), Some("DAMM-V1"));
+    }
+
+    #[test]
+    fn classify_dex_falls_back_to_the_dlmm_pro_program_id() {
+        let row = json!({
+            "program_id": DlmmProAdapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("DLMM-Pro"));
+        let hinted = json!({"dex": "DLMM-Pro"});
+        assert_eq!(classify_dex(&hinted).as_deref(), Some("DLMM-Pro"));
+    }
+
+    #[test]
+    fn classify_dex_falls_back_to_the_raydium_amm_v4_program_id() {
+        let row = json!({
+            "program_id": AmmV4Adapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("Raydium-AMMv4"));
+        let hinted = json!({"dex": "Raydium-AMMv4"});
+        assert_eq!(classify_dex(&hinted).as_deref(), Some("Raydium-AMMv4"));
+    }
+
+    #[test]
+    fn classify_dex_falls_back_to_the_raydium_stable_program_id() {
+        let row = json!({
+            "program_id": StableAdapter::DEFAULT_PROGRAM_ID.to_string(),
+        });
+        assert_eq!(classify_dex(&row).as_deref(), Some("Raydium-Stable"));
+        let hinted = json!({"dex": "Raydium-Stable"});
+        assert_eq!(classify_dex(&hinted).as_deref(), Some("Raydium-Stable"));
+    }
+
+    #[test]
     fn classify_dex_rejects_an_unknown_program_id() {
         let row = json!({"program_id": Pubkey::new_unique().to_string()});
         assert_eq!(classify_dex(&row), None);
@@ -1252,6 +1493,46 @@ mod tests {
             "the highest aggregate-liquidity pair is emitted before lower-ranked groups"
         );
         assert!(two_leg_loops_bounded(&[], &reserves, 0).is_empty());
+    }
+
+    #[test]
+    fn bottleneck_rank_demotes_pair_with_zero_liquidity_second_pool() {
+        let dead_mint = Pubkey::new_unique();
+        let liquid_mint = Pubkey::new_unique();
+        let shared_loan = Pubkey::new_unique();
+
+        let mut dead_hi = pool(Pubkey::new_unique(), dead_mint, shared_loan, "Meteora-DLMM");
+        dead_hi.rank = 37_000_000;
+        let mut dead_lo = pool(Pubkey::new_unique(), dead_mint, shared_loan, "Meteora-DLMM");
+        dead_lo.rank = 0;
+
+        let mut liq_a = pool(
+            Pubkey::new_unique(),
+            liquid_mint,
+            shared_loan,
+            "Meteora-DLMM",
+        );
+        liq_a.rank = 1_000;
+        let mut liq_b = pool(
+            Pubkey::new_unique(),
+            liquid_mint,
+            shared_loan,
+            "Raydium-CLMM",
+        );
+        liq_b.rank = 900;
+
+        let reserves = [InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: shared_loan,
+        }];
+        let loops = two_leg_loops_bounded(
+            &[dead_hi, dead_lo, liq_a.clone(), liq_b.clone()],
+            &reserves,
+            1,
+        );
+        assert_eq!(loops.len(), 1);
+        assert!([loops[0].pool_a, loops[0].pool_b].contains(&liq_a.key));
+        assert!([loops[0].pool_a, loops[0].pool_b].contains(&liq_b.key));
     }
 
     #[test]
@@ -1401,5 +1682,128 @@ mod tests {
         assert!(starts.iter().any(|reserve| reserve.key == wsol_a));
         assert!(starts.iter().any(|reserve| reserve.key == wsol_b));
         assert!(!starts.iter().any(|reserve| reserve.mint == outside));
+    }
+
+    fn reserve_snapshot(
+        key: Pubkey,
+        mint: Pubkey,
+        available_amount: u64,
+        price_updated_ts: u64,
+        max_age_price_seconds: u64,
+    ) -> AccountSnapshot {
+        use klend_interface::state::{PodU128, Reserve};
+        use spl_discriminator::SplDiscriminate;
+
+        let mut reserve: Reserve = bytemuck::Zeroable::zeroed();
+        reserve.liquidity.mint_pubkey = mint;
+        reserve.liquidity.total_available_amount = available_amount;
+        reserve.liquidity.market_price_sf = PodU128::from_primitive(1_000_000_000_000_000_000);
+        reserve.liquidity.market_price_last_updated_ts = price_updated_ts;
+        reserve.config.status = 0;
+        reserve.config.token_info.max_age_price_seconds = max_age_price_seconds;
+        reserve.config.fees.flash_loan_fee_sf = 11_529_215_046_069;
+
+        let mut data = Vec::with_capacity(8 + std::mem::size_of::<Reserve>());
+        data.extend_from_slice(Reserve::SPL_DISCRIMINATOR_SLICE);
+        data.extend_from_slice(bytemuck::bytes_of(&reserve));
+        AccountSnapshot {
+            pubkey: key,
+            owner: arb_config::pins::klend_program_id(),
+            data: data.into(),
+            slot: arb_types::Slot(100),
+            write_version: arb_types::WriteVersion(1),
+            provider: arb_types::ProviderId::new("test"),
+            received_at_ns: arb_types::UnixTimestampNs(1),
+        }
+    }
+
+    #[test]
+    fn active_reserve_filter_drops_stale_isolated_and_prefers_fresh_liquid_reserve() {
+        let now = 1_700_002_500i64;
+        let usdc = Pubkey::new_unique();
+        let stale_isolated_key = Pubkey::new_unique();
+        let small_fresh_key = Pubkey::new_unique();
+        let main_liquid_key = Pubkey::new_unique();
+        let fresh_wsol_key = Pubkey::new_unique();
+
+        let reserves = vec![
+            InventoryReserve {
+                key: stale_isolated_key,
+                mint: usdc,
+            },
+            InventoryReserve {
+                key: small_fresh_key,
+                mint: usdc,
+            },
+            InventoryReserve {
+                key: main_liquid_key,
+                mint: usdc,
+            },
+            InventoryReserve {
+                key: fresh_wsol_key,
+                mint: WSOL_MINT,
+            },
+        ];
+
+        let mut snapshots = HashMap::new();
+        snapshots.insert(
+            stale_isolated_key,
+            reserve_snapshot(
+                stale_isolated_key,
+                usdc,
+                999_999_999,
+                (now - 2_147) as u64,
+                180,
+            ),
+        );
+        snapshots.insert(
+            small_fresh_key,
+            reserve_snapshot(small_fresh_key, usdc, 50_000, (now - 10) as u64, 180),
+        );
+        snapshots.insert(
+            main_liquid_key,
+            reserve_snapshot(main_liquid_key, usdc, 5_000_000_000, (now - 20) as u64, 180),
+        );
+        snapshots.insert(
+            fresh_wsol_key,
+            reserve_snapshot(
+                fresh_wsol_key,
+                WSOL_MINT,
+                2_000_000_000,
+                (now - 38) as u64,
+                180,
+            ),
+        );
+
+        let adapter = KaminoKlendAdapter::new(arb_config::pins::klend_program_id(), 0);
+        let (active, summary) = filter_and_sort_active_reserves_from_snapshots(
+            &reserves, &snapshots, now, 120, 2, &adapter,
+        );
+        assert_eq!(summary.stale_or_zero_price_rejected, 1);
+        assert_eq!(summary.active_reserves, 3);
+        assert!(!active.iter().any(|r| r.key == stale_isolated_key));
+
+        let usdc_order: Vec<Pubkey> = active
+            .iter()
+            .filter(|r| r.mint == usdc)
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(usdc_order, vec![main_liquid_key, small_fresh_key]);
+
+        let pool_a = pool(Pubkey::new_unique(), usdc, WSOL_MINT, "Meteora-DLMM");
+        let pool_b = pool(Pubkey::new_unique(), usdc, WSOL_MINT, "Raydium-CLMM");
+        let starts = select_route_starts(&[pool_a.clone(), pool_b.clone()], &active);
+        let usdc_starts: Vec<Pubkey> = starts
+            .iter()
+            .filter(|r| r.mint == usdc)
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(usdc_starts, vec![main_liquid_key, small_fresh_key]);
+
+        let loops = two_leg_loops_bounded(&[pool_a, pool_b], &active, 2);
+        assert!(loops
+            .iter()
+            .filter(|l| l.loan_mint == usdc)
+            .all(|l| l.flash_reserve == main_liquid_key));
     }
 }

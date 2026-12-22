@@ -377,6 +377,13 @@ fn evaluate_multi_hop_route_validated(
     }
 
     let flash_terms = flash_source.flash_loan_terms(&route.flash_reserve, view, loan_amount)?;
+    flash_terms.validate()?;
+    if flash_terms.principal != loan_amount {
+        return Err(ArbError::Routing(format!(
+            "flash-loan principal {} does not match requested loan amount {loan_amount}",
+            flash_terms.principal
+        )));
+    }
     if flash_terms.mint != route.loan_mint {
         return Err(ArbError::Routing(format!(
             "reserve liquidity mint {} does not match route loan mint {}",
@@ -396,12 +403,19 @@ fn evaluate_multi_hop_route_validated(
     for (idx, hop) in route.hops.iter().enumerate() {
         let verified_dir = hop.direction;
         let quote = dex.quote_exact_in(&hop.pool, view, current_amount, verified_dir.swap_for_y)?;
-        if quote.amount_out == 0 {
-            return Err(ArbError::Routing(format!(
-                "hop {idx} pool {} produced zero output",
-                hop.pool
-            )));
-        }
+        quote
+            .validate_exact_in(
+                current_amount,
+                &verified_dir.input_mint,
+                &verified_dir.output_mint,
+                verified_dir.swap_for_y,
+            )
+            .map_err(|error| {
+                ArbError::Routing(format!(
+                    "hop {idx} pool {} returned an invalid exact-in quote: {error}",
+                    hop.pool
+                ))
+            })?;
         fee_ledger.add(FeeComponent::DexFee, quote.fee, quote.fee_mint);
         fee_ledger.add(
             FeeComponent::DexProtocolFee,
@@ -438,7 +452,16 @@ fn evaluate_multi_hop_route_validated(
     let gross = i128::from(current_amount) - i128::from(total_repayment);
     let cost_in_loan_units =
         convert_costs_conservative(cost_lamports, &route.loan_mint, costs.raw_per_lamport)?;
-    let net = gross - i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
+    // Canonical waterfall (see evaluate_loop): identical algebra, one path.
+    let gross_edge = gross
+        .checked_add(i128::from(flash_terms.origination_fee))
+        .ok_or(MathError::AddOverflow)?;
+    let net = crate::costs::net_profit_waterfall(
+        gross_edge,
+        flash_terms.origination_fee,
+        i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?,
+    )
+    .ok_or(MathError::SubUnderflow)?;
 
     fee_ledger.add(
         FeeComponent::KaminoOriginationFee,
@@ -552,6 +575,7 @@ pub fn bellman_best_cycle(
     }
     let max_hops = options.max_hops.clamp(2, MAX_ROUTE_HOPS);
     let flash_terms = flash_source.flash_loan_terms(&flash_reserve, view, loan_amount)?;
+    flash_terms.validate()?;
     if flash_terms.mint != loan_mint || flash_terms.principal != loan_amount {
         return Err(ArbError::Routing(
             "Bellman flash-loan terms do not match requested mint and principal".into(),
@@ -698,7 +722,16 @@ pub fn bellman_best_cycle(
                     current_amount,
                     verified.swap_for_y,
                 ) {
-                    Ok(quote) if quote.amount_out > 0 && quote.consumed_input == current_amount => {
+                    Ok(quote)
+                        if quote
+                            .validate_exact_in(
+                                current_amount,
+                                &verified.input_mint,
+                                &verified.output_mint,
+                                verified.swap_for_y,
+                            )
+                            .is_ok() =>
+                    {
                         quote
                     }
                     _ => {
@@ -933,7 +966,18 @@ fn cached_prefix_output(
             }
         }
         let quote = match dex.quote_exact_in(&edge.pool, view, amount, direction.swap_for_y) {
-            Ok(quote) if quote.consumed_input == amount && quote.amount_out > 0 => quote,
+            Ok(quote)
+                if quote
+                    .validate_exact_in(
+                        amount,
+                        &direction.input_mint,
+                        &direction.output_mint,
+                        direction.swap_for_y,
+                    )
+                    .is_ok() =>
+            {
+                quote
+            }
             _ => {
                 cache.insert(amount_in, None);
                 return None;
@@ -1430,6 +1474,8 @@ pub fn optimize_bellman_loan_amount(
     let mut memoized_hits = 0usize;
     let mut truncated_searches = 0usize;
     let mut infeasible_inputs = 0usize;
+    let mut first_error: Option<(u64, String)> = None;
+    let mut error_counts: HashMap<String, usize> = HashMap::new();
 
     for amount in candidates {
         match bellman_best_cycle(
@@ -1476,17 +1522,33 @@ pub fn optimize_bellman_loan_amount(
                     infeasible_inputs += 1;
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 candidates_evaluated += 1;
                 infeasible_inputs += 1;
+                let bounded = error.to_string().chars().take(512).collect::<String>();
+                if first_error.is_none() {
+                    first_error = Some((amount, bounded.clone()));
+                }
+                *error_counts.entry(bounded).or_default() += 1;
             }
         }
     }
 
     let plan = best.ok_or_else(|| {
+        let first_detail = first_error
+            .as_ref()
+            .map(|(amount, reason)| format!("amount {amount}: {reason}"))
+            .unwrap_or_else(|| "no quote error captured".into());
+        let mut sorted = error_counts.into_iter().collect::<Vec<_>>();
+        sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let summary = sorted
+            .into_iter()
+            .take(5)
+            .map(|(reason, count)| format!("{count}x {reason}"))
+            .collect::<Vec<_>>()
+            .join(" | ");
         ArbError::Optimizer(format!(
-            "Bellman sizing found no feasible cycle across {} evaluated inputs",
-            candidates_evaluated
+            "Bellman sizing found no feasible cycle across {candidates_evaluated} evaluated inputs (infeasible={infeasible_inputs}); first failure: {first_detail}; failure histogram: {summary}"
         ))
     })?;
 
@@ -1527,6 +1589,23 @@ pub struct RouteRankingScore {
 }
 
 impl MultiHopArbPlan {
+    /// Pre-flash-fee gross edge (`final_out - borrowed principal`).
+    pub fn gross_edge_raw(&self) -> Option<i128> {
+        self.gross_profit_raw
+            .checked_add(i128::from(self.flash_terms.origination_fee))
+    }
+
+    /// Canonical net profit in lamports (single accounting currency for
+    /// cross-route ranking). `None` when no valuation ratio is available.
+    pub fn net_profit_lamports(&self, raw_per_lamport: Option<(u64, u64)>) -> Option<i128> {
+        crate::costs::convert_loan_raw_to_lamports(self.net_profit_raw, raw_per_lamport)
+    }
+
+    /// Canonical gross profit in lamports.
+    pub fn gross_profit_lamports(&self, raw_per_lamport: Option<(u64, u64)>) -> Option<i128> {
+        crate::costs::convert_loan_raw_to_lamports(self.gross_profit_raw, raw_per_lamport)
+    }
+
     /// Product of each hop's pre-trade marginal spot rate, in Q64.64 raw units.
     /// Missing spot data in any hop keeps the composed route price unknown.
     pub fn route_spot_price_x64(&self) -> Option<u128> {
@@ -1805,6 +1884,52 @@ fn multi_hop_segment_candidates(
     }
 }
 
+/// Generate a proven continuous-model maximizer as an extra exact-quote seed.
+/// The seed is advisory only: the bounded optimizer still ranks actual protocol
+/// quotes after the caller's complete cost scorer and price-impact constraints.
+/// A bounded profit-share tip is monotone in gross profit (configured at <=100%),
+/// so it cannot move the gross-profit stationary point; exact quote scoring
+/// remains authoritative for integer rounding and tip rounding.
+fn analytical_multi_hop_seed(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    costs: &ExternalCosts,
+) -> Option<u64> {
+    let hops = route
+        .hops
+        .iter()
+        .map(|hop| crate::analytical::AnalyticalHop {
+            pool: hop.pool,
+            swap_for_y: hop.direction.swap_for_y,
+        })
+        .collect::<Vec<_>>();
+    let fixed_external_cost_raw = convert_costs_conservative(
+        costs.total_lamports().ok()?,
+        &route.loan_mint,
+        costs.raw_per_lamport,
+    )
+    .ok()?;
+    let sizing =
+        crate::analytical::optimize_analytical_route(crate::analytical::AnalyticalRouteRequest {
+            hops: &hops,
+            flash_reserve: &route.flash_reserve,
+            flash_source,
+            dex,
+            view,
+            min_loan_amount: bounds.min_loan_amount,
+            max_loan_amount: bounds.max_loan_amount,
+            fixed_external_cost_raw,
+            tip_policy: None,
+        })
+        .ok()?;
+    sizing
+        .continuous_model_maximum_proven
+        .then_some(sizing.loan_amount)
+}
+
 /// Sizing result for a multi-hop route.
 #[derive(Debug, Clone)]
 pub struct MultiHopSizingReport {
@@ -1819,6 +1944,14 @@ pub struct MultiHopSizingReport {
     pub price_impact_rejected: usize,
     /// Exact-quoted candidates rejected because one or more hops had no impact measurement.
     pub price_impact_unknown: usize,
+    /// Exact-quote seed from the continuous segmented-curve optimizer, when
+    /// every modeled interval was covered and a continuous maximum was proven.
+    pub analytical_seed: Option<u64>,
+    pub continuous_model_maximum_proven: bool,
+    /// Full exact-quote evaluation budget for this sizing pass.
+    pub evaluation_budget: usize,
+    /// True when the bounded exact-quote evaluation budget was consumed.
+    pub evaluation_budget_exhausted: bool,
 }
 
 const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
@@ -1906,9 +2039,9 @@ pub fn optimize_multi_hop_loan_amount(
     )
 }
 
-/// Legacy bounded multi-hop sizing with a deterministic score. Retained for
-/// compatibility/tests; production uses converge_multi_hop_tip_analytical.
-/// The default API above remains max-net-profit compatible for existing callers.
+/// Bounded multi-hop sizing with a caller-supplied tie-breaker and net score.
+/// The callback returns (secondary_ev_score, net_profit_after_all_modeled_costs);
+/// net profit is always the primary objective, while EV only breaks exact net ties.
 #[allow(clippy::too_many_arguments)]
 pub fn optimize_multi_hop_loan_amount_scored<F>(
     route: &MultiHopRoute,
@@ -1961,6 +2094,11 @@ where
         )));
     }
     let segment_candidates = multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
+    // Analytical curve composition provides a proven continuous maximizer
+    // when the hydrated protocol profiles cover the whole feasible domain.
+    // Always keep it as an additional exact-quote seed, never as the final plan.
+    let analytical_seed = analytical_multi_hop_seed(route, flash_source, dex, view, bounds, costs)
+        .filter(|amount| (bounds.min_loan_amount..=bounds.max_loan_amount).contains(amount));
     // `0` means the same adaptive exact-quote budget as two-pool sizing.
     // A fixed 64-point search can miss the loan whose full-cycle net profit
     // is highest, especially when the first hop's output keeps rising after
@@ -1971,13 +2109,22 @@ where
         max_candidates
     };
     // Reserve a bounded portion for refinement around the best globally
-    // sampled amount. Small budgets stay focused on broad coverage.
+    // sampled amount and one exact quote at the analytical maximum seed.
+    // Small budgets remain valid and never exceed the caller's total budget.
     let refinement_budget = if budget_total >= 8 {
         (budget_total / 4).max(1)
     } else {
         0
     };
-    let coarse_budget = budget_total.saturating_sub(refinement_budget).max(1);
+    let seed_budget = if analytical_seed.is_some() && budget_total > refinement_budget + 1 {
+        1
+    } else {
+        0
+    };
+    let coarse_budget = budget_total
+        .saturating_sub(refinement_budget)
+        .saturating_sub(seed_budget)
+        .max(1);
 
     // Map only this route's hydrated pool/bin/tick/range boundaries back
     // into loan-mint inputs before sampling the coarse grid. The helper follows
@@ -2011,12 +2158,19 @@ where
     all_candidate_inputs.extend(interval_samples.iter().copied());
     all_candidate_inputs.sort_unstable();
     all_candidate_inputs.dedup();
-    let grid = select_budgeted_candidate_inputs(
+    let mut grid = select_budgeted_candidate_inputs(
         &all_candidate_inputs,
         &boundary_centers,
         &interval_samples,
         coarse_budget,
     );
+    if seed_budget > 0 {
+        if let Some(seed) = analytical_seed {
+            grid.push(seed);
+            grid.sort_unstable();
+            grid.dedup();
+        }
+    }
 
     struct SearchState {
         memo: HashMap<u64, Option<MultiHopArbPlan>>,
@@ -2107,11 +2261,13 @@ where
                     st.max_profitable_input =
                         Some(st.max_profitable_input.map_or(amount, |m| m.max(amount)));
                 }
-                // Profitability is the first, non-overridable key. EV is the
-                // primary objective only among profitable candidates; when
-                // the whole range loses, retain the least-bad net result.
+                // Exact net profit after every modeled cost is the primary
+                // sizing objective. Landing-adjusted EV is only a tie-breaker;
+                // it must never select a smaller-profit principal over a
+                // higher-profit exact quote. When the whole range loses,
+                // retain the least-bad net result.
                 let candidate_score = if is_profitable {
-                    (true, expected_value, scored_net_profit)
+                    (true, scored_net_profit, expected_value)
                 } else {
                     (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
                 };
@@ -2122,6 +2278,13 @@ where
                 st.memo.insert(amount, Some(plan));
             }
             Err(error) => {
+                if crate::optimizer::is_size_invariant_quote_error(
+                    &error,
+                    amount,
+                    bounds.min_loan_amount,
+                ) {
+                    st.budget = 0;
+                }
                 st.infeasible += 1;
                 let reason = error.to_string();
                 let bounded_reason = reason.chars().take(512).collect::<String>();
@@ -2138,7 +2301,7 @@ where
         let (expected_value, scored_net_profit) = score(plan);
         let is_profitable = plan.net_profit_raw > 0 && scored_net_profit > 0;
         if is_profitable {
-            (true, expected_value, scored_net_profit)
+            (true, scored_net_profit, expected_value)
         } else {
             (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
         }
@@ -2207,10 +2370,10 @@ where
                             let mut f2 =
                                 state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
 
-                            for _ in 0..12 {
-                                if state.budget == 0 || high.saturating_sub(low) <= 3 {
-                                    break;
-                                }
+                            // Spend the reserved refinement budget until the
+                            // integer interval is exhausted or a protocol segment
+                            // transition invalidates the current unimodal bracket.
+                            while state.budget > 0 && high.saturating_sub(low) > 3 {
                                 let (Some(left_score), Some(right_score)) = (f1, f2) else {
                                     break;
                                 };
@@ -2336,6 +2499,10 @@ where
         infeasible: state.infeasible,
         price_impact_rejected: state.price_impact_rejected,
         price_impact_unknown: state.price_impact_unknown,
+        analytical_seed,
+        continuous_model_maximum_proven: analytical_seed.is_some(),
+        evaluation_budget: budget_total,
+        evaluation_budget_exhausted: state.budget == 0,
     })
 }
 
@@ -2356,9 +2523,15 @@ pub struct MultiHopTipConvergence {
     pub passes: usize,
     /// Number of exact adapter curve segments composed by the analytical solver.
     pub analytical_curve_segments: usize,
+    /// Exact-quote seed from the segmented analytical maximizer, when proven.
+    pub analytical_seed: Option<u64>,
     /// True only when the analytical solver proved the continuous-model maximum.
     /// Does not assert exhaustive optimality across integer quote-rounding plateaus.
     pub continuous_model_maximum_proven: bool,
+    /// Full exact-quote evaluation budget for the last sizing pass.
+    pub evaluation_budget: usize,
+    /// True when the exact-quote evaluation budget was consumed.
+    pub evaluation_budget_exhausted: bool,
 }
 
 /// State and policy inputs for one bounded exact-quote multi-hop sizing pass.
@@ -2450,7 +2623,10 @@ pub fn converge_multi_hop_tip_analytical(
         price_impact_unknown: 0,
         passes: 0,
         analytical_curve_segments: sizing.curve_segments,
+        analytical_seed: Some(sizing.loan_amount),
         continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
+        evaluation_budget: 1,
+        evaluation_budget_exhausted: false,
     })
 }
 
@@ -2584,7 +2760,10 @@ where
         price_impact_unknown: sizing.price_impact_unknown,
         passes,
         analytical_curve_segments: 0,
-        continuous_model_maximum_proven: false,
+        analytical_seed: sizing.analytical_seed,
+        continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
+        evaluation_budget: sizing.evaluation_budget,
+        evaluation_budget_exhausted: sizing.evaluation_budget_exhausted,
     })
 }
 
@@ -3442,9 +3621,8 @@ mod tests {
             evaluate_multi_hop_route(forward_route, &flash, &dex, &view, 10_000, &costs).unwrap();
         assert!(losing_probe.net_profit_raw <= 0);
 
-        // Expected-value sizing may select a smaller principal when larger
-        // sizes have a materially lower landing probability. Profit remains
-        // the tie-breaker and is not replaced as the risk admission metric.
+        // Landing-adjusted EV is a tie-breaker only. It must not select a
+        // smaller principal when another exact quote has higher net profit.
         let ev_sizing = optimize_multi_hop_loan_amount_scored(
             forward_route,
             &flash,
@@ -3475,9 +3653,9 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(ev_sizing.plan.loan_amount <= 100_000);
+        assert_eq!(ev_sizing.plan.loan_amount, sizing.plan.loan_amount);
+        assert_eq!(ev_sizing.plan.net_profit_raw, sizing.plan.net_profit_raw);
         assert!(ev_sizing.plan.net_profit_raw > 0);
-        assert!(ev_sizing.plan.net_profit_raw < sizing.plan.net_profit_raw);
 
         // A high pre-tip profit is not enough: the candidate tip can still
         // make the fully scored result negative. Even a maximal EV must not
@@ -3971,7 +4149,7 @@ mod tests {
         };
         let max_first_swap = evaluate_multi_hop_route(&route, &flash, &dex, &view, 5_000, &costs)
             .expect("max loan quotes");
-        let sized = optimize_multi_hop_loan_amount(
+        let sized = optimize_multi_hop_loan_amount_scored(
             &route,
             &flash,
             &dex,
@@ -3982,6 +4160,12 @@ mod tests {
             },
             0,
             &costs,
+            |plan| {
+                // Deliberately make the landing-EV-like score prefer smaller
+                // profitable loans. Exact net profit must still win first.
+                let ev_tiebreak = 1_000_000 / i128::from(plan.loan_amount);
+                (ev_tiebreak, plan.net_profit_raw)
+            },
         )
         .expect("cycle-net sizing");
 

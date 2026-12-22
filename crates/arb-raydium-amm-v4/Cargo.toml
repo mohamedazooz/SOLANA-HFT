@@ -1,0 +1,15 @@
+[package]
+name = "arb-raydium-amm-v4"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raydium AMM v4 adapter: AmmInfo decoding, exact-in quotes ported from pinned raydium-amm processor/math, SwapBaseInV2 instruction building."
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
+solana-instruction = { workspace = true }

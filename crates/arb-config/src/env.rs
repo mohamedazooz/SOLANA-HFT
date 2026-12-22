@@ -123,16 +123,44 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "DISCOVERY_INVENTORY_FILE",
     "DISCOVERY_MAX_POOLS_PER_DEX",
     "DISCOVERY_MAX_PAGES",
+    "DISCOVERY_RPC_REQUEST_TIMEOUT_MS",
+    "DISCOVERY_RPC_MAX_ATTEMPTS_PER_PROVIDER",
+    "SCAN_BASE_CURRENCY",
+    "SCAN_BASE_FEE_LAMPORTS",
+    "SCAN_DEVNET_INVENTORY_MAX_AGE_SECS",
+    "SCAN_DEVNET_SMOKE_MIN_NOTIFICATIONS",
+    "SCAN_DEVNET_SMOKE_ONLY",
+    "SCAN_DEVNET_SMOKE_SECONDS",
+    "SCAN_EXPORT_INVENTORY_FILE",
+    "SCAN_EXPORT_LOOP_LIMIT",
+    "SCAN_EXPORT_LOOPS_FILE",
+    "SCAN_INVENTORY_FILE",
+    "SCAN_INVENTORY_MODE",
+    "SCAN_JITO_TIP_ACCOUNT",
+    "SCAN_JITO_TIP_LAMPORTS",
     "SCAN_MAX_CYCLES_PER_RESERVE",
-    "SCAN_MAX_ROUTE_HOPS",
-    "SCAN_MAX_ROUTE_CANDIDATES",
+    "SCAN_MAX_LOAN_SIZE_EVALUATIONS",
     "SCAN_MAX_POOLS_PER_DEX",
-    "SCAN_WS_MAX_ACCOUNTS",
-    "SCAN_WATCH_SECONDS",
-    "SCAN_WS_SHARD_SIZE",
     "SCAN_MAX_REEVALS_PER_TICK",
+    "SCAN_MAX_ROUTE_CANDIDATES",
+    "SCAN_MAX_ROUTE_HOPS",
+    "SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS",
+    "SCAN_MIN_NET_PROFIT_RAW",
     "SCAN_PARALLEL_REEVAL_WORKERS",
+    "SCAN_PRIORITY_FEE_LAMPORTS",
+    "SCAN_PRIORITY_FEE_PERCENTILE_BPS",
+    "SCAN_PRIORITY_FEE_REFRESH_MS",
+    "SCAN_REPORT_FILE",
     "SCAN_RESCAN_SECONDS",
+    "SCAN_SIMULATE",
+    "SCAN_SIMULATION_PAYER",
+    "SCAN_SIMULATION_SLIPPAGE_BPS",
+    "SCAN_TOKEN_ACCOUNT_BATCH_SIZE",
+    "SCAN_TOKEN_ACCOUNT_PREFILTER_MAX_KEYS",
+    "SCAN_WATCH_SECONDS",
+    "SCAN_WS_MAX_ACCOUNTS",
+    "SCAN_WS_MAX_CONNECTIONS",
+    "SCAN_WS_SHARD_SIZE",
     "COST_ASSET_MINT",
     "OPTIMIZER_CANDIDATES",
     "BORROW_OPTIMIZER_MAX_EVALUATIONS",
@@ -145,6 +173,9 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "LANDING_MIN_SAMPLES",
     "LANDING_FEE_BUCKET_LAMPORTS",
     "PRIORITY_FEE_PERCENTILE_BPS",
+    "V1_PRIORITY_FALLBACK_LAMPORTS",
+    "V1_PRIORITY_MIN_LAMPORTS",
+    "V1_PRIORITY_MIN_SAMPLES",
     "PRIORITY_FEE_REFRESH_MS",
     "RECONCILE_EVERY_N_CYCLES",
     "MAX_RECONCILE_SLOT_DELTA",
@@ -1022,6 +1053,33 @@ fn apply_strategy_and_protocol_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.origins
             .insert("strategy.priority_fee_percentile_bps", ConfigOrigin::Env);
     }
+    if let Some(v) = env_u64(
+        "V1_PRIORITY_FALLBACK_LAMPORTS",
+        "V1_PRIORITY_FALLBACK_LAMPORTS",
+    )? {
+        cfg.strategy.v1_priority_fallback_lamports = v;
+        cfg.origins
+            .insert("strategy.v1_priority_fallback_lamports", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("V1_PRIORITY_MIN_LAMPORTS", "V1_PRIORITY_MIN_LAMPORTS")? {
+        cfg.strategy.v1_priority_min_lamports = v;
+        cfg.origins
+            .insert("strategy.v1_priority_min_lamports", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("V1_PRIORITY_MIN_SAMPLES", "V1_PRIORITY_MIN_SAMPLES")? {
+        cfg.strategy.v1_priority_min_samples =
+            usize::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                field: "V1_PRIORITY_MIN_SAMPLES",
+                reason: "must fit usize".to_string(),
+            })?;
+        cfg.origins
+            .insert("strategy.v1_priority_min_samples", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("V1_PRIORITY_MAX_AGE_SLOTS", "V1_PRIORITY_MAX_AGE_SLOTS")? {
+        cfg.strategy.v1_priority_max_age_slots = v;
+        cfg.origins
+            .insert("strategy.v1_priority_max_age_slots", ConfigOrigin::Env);
+    }
     if let Some(v) = env_u64("PRIORITY_FEE_REFRESH_MS", "PRIORITY_FEE_REFRESH_MS")? {
         cfg.strategy.priority_fee_refresh_ms = v;
         cfg.origins
@@ -1062,6 +1120,36 @@ fn apply_strategy_and_protocol_overrides(cfg: &mut Config) -> ArbResult<()> {
             })?);
         cfg.origins
             .insert("strategy.jito_tip_profit_bps", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64(
+        "JITO_TIP_TARGET_PERCENTILE_BPS",
+        "JITO_TIP_TARGET_PERCENTILE_BPS",
+    )? {
+        cfg.strategy.jito_target_percentile_bps =
+            u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                field: "JITO_TIP_TARGET_PERCENTILE_BPS",
+                reason: "must fit u16".to_string(),
+            })?;
+        cfg.origins
+            .insert("strategy.jito_target_percentile_bps", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("JITO_MAX_TIP_SHARE_BPS", "JITO_MAX_TIP_SHARE_BPS")? {
+        cfg.strategy.jito_max_tip_share_bps =
+            u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                field: "JITO_MAX_TIP_SHARE_BPS",
+                reason: "must fit u16".to_string(),
+            })?;
+        cfg.origins
+            .insert("strategy.jito_max_tip_share_bps", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_u64("JITO_TIP_EMA_WEIGHT_BPS", "JITO_TIP_EMA_WEIGHT_BPS")? {
+        cfg.strategy.jito_tip_ema_weight_bps =
+            u16::try_from(v).map_err(|_| ConfigError::InvalidValue {
+                field: "JITO_TIP_EMA_WEIGHT_BPS",
+                reason: "must fit u16".to_string(),
+            })?;
+        cfg.origins
+            .insert("strategy.jito_tip_ema_weight_bps", ConfigOrigin::Env);
     }
     if let Some(v) = env_usize("EVAL_PARALLELISM", "EVAL_PARALLELISM")? {
         cfg.strategy.eval_parallelism = v;

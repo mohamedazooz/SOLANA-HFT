@@ -336,3 +336,59 @@ fn ambiguous_timeout_keeps_quota_consumed() {
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     handle.join().unwrap();
 }
+
+/// O-001: `sendTransaction` is single-attempt. When the first endpoint
+/// accepts the request and then produces an ambiguous failure (closes
+/// without responding), the signed bytes must NOT be dispatched to the
+/// next endpoint — that would risk duplicate execution.
+#[test]
+fn send_transaction_never_blind_retries_after_ambiguous_failure() {
+    let ambiguous_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ambiguous_addr = ambiguous_listener.local_addr().unwrap();
+    let ambiguous_handle = std::thread::spawn(move || {
+        // Accept one request, drain it, then close without responding.
+        let (mut stream, _) = ambiguous_listener.accept().unwrap();
+        drain_http_request(&mut stream);
+        let _ = stream.shutdown(Shutdown::Write);
+    });
+
+    let second_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second_addr = second_listener.local_addr().unwrap();
+    second_listener.set_nonblocking(true).unwrap();
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits_thread = Arc::clone(&second_hits);
+    let second_handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_millis(2_000);
+        while std::time::Instant::now() < deadline {
+            match second_listener.accept() {
+                Ok(_) => {
+                    second_hits_thread.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let transport = PooledRpcTransport::new(
+        vec![
+            format!("http://{ambiguous_addr}"),
+            format!("http://{second_addr}"),
+        ],
+        policy(2_000, 99, 10),
+    )
+    .unwrap();
+
+    let result = transport.call_with_failover("sendTransaction", json!(["AQID", {}]));
+    assert!(result.is_err(), "ambiguous single attempt must fail closed");
+    ambiguous_handle.join().unwrap();
+    second_handle.join().unwrap();
+    assert_eq!(
+        second_hits.load(Ordering::SeqCst),
+        0,
+        "sendTransaction was blind-retried on the next endpoint"
+    );
+}

@@ -22,14 +22,14 @@ solana-message-4 = { workspace = true }
 solana-transaction-4 = { workspace = true }
 solana-keypair-4 = { workspace = true }
 solana-instruction-3 = { workspace = true }
-solana-address = { version = "2" }
+solana-address = { workspace = true }
 base64 = { workspace = true }
 
 [dev-dependencies]
 arb-config = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
-commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+commons = { workspace = true }
 klend-interface = { workspace = true }
 bytemuck = { workspace = true }
 spl-token = { workspace = true }

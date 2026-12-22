@@ -1,0 +1,16 @@
+[package]
+name = "arb-raydium-stable"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Raydium Stable AMM adapter: AmmInfo/ModelDataInfo decoding, lookup-table exact-in quotes ported from the official SDK calculator, SwapBaseIn (9-account) instruction building."
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
+solana-instruction = { workspace = true }
+ruint = { workspace = true }

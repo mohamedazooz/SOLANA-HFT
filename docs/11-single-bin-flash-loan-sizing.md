@@ -161,9 +161,15 @@ Jito profit share.
 The search deliberately does not assume the DLMM curve is unimodal: bin
 boundaries, variable fees, and integer rounding can create discontinuities.
 OPTIMIZER_CANDIDATES=0 selects a bounded adaptive loan-amount candidate
-budget (clamped by the optimizer); a positive value limits candidate principal
-amounts inside one route's sizing search. This is separate from route scheduling:
-the scanner has one fair route queue and no total route Exact Quote quota.
+budget (clamped to 512); a positive value limits candidate principal amounts
+inside one route's sizing search. The working `.env` sets both
+OPTIMIZER_CANDIDATES and BORROW_OPTIMIZER_MAX_EVALUATIONS to 2048 for the
+execution engine. The scanner has a separate SCAN_MAX_LOAN_SIZE_EVALUATIONS
+budget, also set to 2048. Sizing ranks by exact net profit after all modeled
+costs; landing probability remains an admission/route-ranking signal and does
+not replace the maximum-net principal with a lower-profit EV winner. This is
+separate from route scheduling: the scanner has one fair route queue and no
+total route Exact Quote quota.
 Reports include evaluated, infeasible, total-candidate, and skipped-by-budget
 amount counts.
 A result is only proven best within the generated candidate set when

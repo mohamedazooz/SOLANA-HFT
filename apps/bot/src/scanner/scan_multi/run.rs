@@ -121,6 +121,51 @@ pub(super) fn discovery_funnel_counts(
     })
 }
 
+/// Temporary quarantine duration for pools whose active bin/tick window has
+/// no initialized liquidity, preventing repeated wasted discovery and quote
+/// cycles while still allowing automatic re-evaluation once liquidity returns.
+const DEAD_POOL_TTL: Duration = Duration::from_secs(600);
+
+pub(super) fn is_dead_pool_rejection_code(code: &str) -> bool {
+    matches!(
+        code,
+        "insufficient_bin_array_coverage" | "no_initialized_tick_in_range"
+    )
+}
+
+pub(super) fn dead_pool_pubkey_from_reason(reason: &str, candidate: &Candidate) -> Option<Pubkey> {
+    let lower = reason.to_ascii_lowercase();
+    if !(lower.contains("no bin array with liquidity") || lower.contains("no initialized tick")) {
+        return None;
+    }
+    for hop in &candidate.route_hops {
+        if reason.contains(&hop.pool.to_string()) {
+            return Some(hop.pool);
+        }
+    }
+    if reason.contains(&candidate.pool_a.to_string()) {
+        return Some(candidate.pool_a);
+    }
+    if reason.contains(&candidate.pool_b.to_string()) {
+        return Some(candidate.pool_b);
+    }
+    None
+}
+
+pub(super) fn candidate_has_active_dead_pool(
+    candidate: &Candidate,
+    dead_pools: &mut HashMap<Pubkey, Instant>,
+    now: Instant,
+) -> bool {
+    dead_pools.retain(|_, expires_at| *expires_at > now);
+    candidate
+        .route_hops
+        .iter()
+        .any(|hop| dead_pools.contains_key(&hop.pool))
+        || dead_pools.contains_key(&candidate.pool_a)
+        || dead_pools.contains_key(&candidate.pool_b)
+}
+
 /// Prefer the stable rejection code emitted with quote-rejected evaluations.
 /// Fall back to a short label extracted from the verbose reason.
 fn quote_rejection_reason_label(evaluation: &Value) -> String {
@@ -209,6 +254,13 @@ fn confirmed_pool_universe_watch_key_count(
         .count()
 }
 
+fn route_monitor_dependencies_accepted(
+    required_keys: &HashSet<Pubkey>,
+    accepted_keys: &HashSet<Pubkey>,
+) -> bool {
+    !required_keys.is_empty() && required_keys.iter().all(|key| accepted_keys.contains(key))
+}
+
 fn configured_ws_subscription_limit(
     configured: Option<&str>,
 ) -> Result<usize, std::num::ParseIntError> {
@@ -217,6 +269,42 @@ fn configured_ws_subscription_limit(
         .map(|value| value.trim().parse::<usize>())
         .transpose()
         .map(|value| value.unwrap_or(0))
+}
+
+const DEFAULT_SCAN_WS_MAX_CONNECTIONS: usize = 32;
+const MAX_SCAN_WS_MAX_CONNECTIONS: usize = 128;
+
+fn configured_ws_connection_limit(configured: Option<&str>) -> Result<usize, String> {
+    let parsed = match configured.filter(|value| !value.trim().is_empty()) {
+        Some(value) => value
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "SCAN_WS_MAX_CONNECTIONS must be an integer".to_string())?,
+        None => DEFAULT_SCAN_WS_MAX_CONNECTIONS,
+    };
+    if !(1..=MAX_SCAN_WS_MAX_CONNECTIONS).contains(&parsed) {
+        return Err(format!(
+            "SCAN_WS_MAX_CONNECTIONS must be in 1..={MAX_SCAN_WS_MAX_CONNECTIONS}"
+        ));
+    }
+    Ok(parsed)
+}
+
+fn ws_connection_capacity_available(current_connections: usize, max_connections: usize) -> bool {
+    current_connections < max_connections
+}
+
+fn configured_ws_account_budget(
+    configured: Option<&str>,
+    shard_size: usize,
+    max_connections: usize,
+) -> usize {
+    let requested = configured
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(320);
+    requested.min(max_connections.saturating_mul(shard_size))
 }
 
 fn ws_feed_set_is_healthy(feed_count: usize, all_feeds_healthy: bool) -> bool {
@@ -296,12 +384,14 @@ impl QuoteWorkerPool {
 
 /// Long-lived bounded workers keep HTTP and optimizer work off the WS event
 /// loop. Workers receive owned candidates and never mutate scanner state.
+#[allow(clippy::too_many_arguments)] // pre-existing worker bootstrap; context-object refactor tracked separately
 fn start_quote_workers(
     worker_count: usize,
     rpc_urls: Vec<String>,
     dex_router: Arc<MultiDexRouter>,
     flash_source: Arc<KaminoKlendAdapter>,
     max_price_impact_limit_bps: u32,
+    max_staleness_slots: u64,
     account_store: Arc<AccountStore>,
     confirmed_ws_keys: Arc<RwLock<HashSet<Pubkey>>>,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
@@ -330,6 +420,7 @@ fn start_quote_workers(
                         dex_router.as_ref(),
                         flash_source.as_ref(),
                         max_price_impact_limit_bps,
+                        max_staleness_slots,
                         account_store.as_ref(),
                         confirmed_ws_keys.as_ref(),
                     )
@@ -761,16 +852,31 @@ fn try_queue_ws_account_key(
     true
 }
 
+/// Cap speculative background pool/vault prefill to half of the effective
+/// WebSocket subscription budget so dynamically discovered `TickArray` and
+/// `BinArray` dependencies retain dedicated headroom after exact quoting.
+pub(super) fn speculative_pool_watch_subscription_limit(
+    effective_ws_subscription_limit: usize,
+) -> usize {
+    if effective_ws_subscription_limit == 0 {
+        0
+    } else {
+        (effective_ws_subscription_limit / 2).max(1)
+    }
+}
+
 /// Best-effort live monitoring for an already-schedulable route dependency.
 /// A WS failure must never abort the RPC-based exact-quote queue.
 /// Dynamic keys are always appended to the final shard so the account-key
 /// vector remains partitioned by the parallel shard-size vector.
+#[allow(clippy::too_many_arguments)] // pre-existing subscription helper; context-object refactor tracked separately
 fn try_subscribe_ws_account_key(
     key: Pubkey,
     ws_urls: &[String],
     weighted: bool,
     rotation: &mut WeightedRotation,
     shard_size: usize,
+    max_connections: usize,
     feeds: &mut Vec<SolanaWebSocketProvider>,
     feed_shard_sizes: &mut Vec<usize>,
 ) -> Option<usize> {
@@ -803,6 +909,10 @@ fn try_subscribe_ws_account_key(
         }
         feed_shard_sizes[last_shard] += 1;
         return Some(last_shard);
+    }
+
+    if !ws_connection_capacity_available(feeds.len(), max_connections) {
+        return None;
     }
 
     let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
@@ -957,6 +1067,20 @@ fn rescan_candidate_identity(candidate: &Candidate) -> RescanCandidateIdentity {
     }
 }
 
+fn is_ws_only_http_url(http_url: &str) -> bool {
+    let without_scheme = http_url
+        .strip_prefix("https://")
+        .or_else(|| http_url.strip_prefix("http://"))
+        .unwrap_or(http_url);
+    let host_port = without_scheme.split(['/', '?']).next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host.starts_with("ws.") || host.starts_with("wss.")
+}
+
 fn scanner_simulation_enabled() -> bool {
     std::env::var("SCAN_SIMULATE").ok().is_some_and(|value| {
         matches!(
@@ -1065,11 +1189,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     };
     for ws_url in &ws_urls {
         if let Some(http_url) = websocket_to_http(ws_url) {
-            if !rpc_urls.contains(&http_url) {
+            if !is_ws_only_http_url(&http_url) && !rpc_urls.contains(&http_url) {
                 rpc_urls.push(http_url);
             }
         }
     }
+    warm_snapshot_providers(&rpc_urls);
 
     if cluster == "devnet"
         && matches!(
@@ -1088,9 +1213,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Risk configuration is process-static for this scan. Load it once rather
     // than performing filesystem/config work inside every route quote.
-    let max_price_impact_limit_bps = arb_config::Config::load_or_default(None)?
-        .risk
-        .max_price_impact_bps;
+    let risk_config = arb_config::Config::load_or_default(None)?.risk;
+    let max_price_impact_limit_bps = risk_config.max_price_impact_bps;
+    let max_staleness_slots = risk_config.max_staleness_slots;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
     let dlmm = MeteoraDlmmAdapter::new(
         MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
@@ -1416,13 +1541,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(DEFAULT_WS_SHARD_SIZE)
         .clamp(1, 1_000);
-    // Keep public RPC WebSocket usage bounded. The budget includes the Clock
-    // subscription and can be raised only after provider quotas are verified.
-    let ws_account_budget = std::env::var("SCAN_WS_MAX_ACCOUNTS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(320);
+    let ws_max_connections =
+        configured_ws_connection_limit(std::env::var("SCAN_WS_MAX_CONNECTIONS").ok().as_deref())?;
+    // Bound both dimensions independently: account count and number of WSS
+    // connections. The effective account capacity cannot exceed their product.
+    let ws_account_budget = configured_ws_account_budget(
+        std::env::var("SCAN_WS_MAX_ACCOUNTS").ok().as_deref(),
+        ws_shard_size,
+        ws_max_connections,
+    );
     let rescan_seconds = std::env::var("SCAN_RESCAN_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
@@ -1454,6 +1581,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         Arc::clone(&dex_router),
         Arc::new(flash_source.clone()),
         max_price_impact_limit_bps,
+        max_staleness_slots,
         Arc::clone(&account_store),
         Arc::clone(&confirmed_ws_keys),
     )?;
@@ -1587,6 +1715,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .then_with(|| a.dex.cmp(b.dex))
             .then_with(|| a.key.cmp(&b.key))
     });
+    let background_pool_watch_limit =
+        speculative_pool_watch_subscription_limit(effective_ws_subscription_limit);
     for pool in ranked_pools {
         let mut group = vec![pool.key];
         if pool.vault_x != Pubkey::default() {
@@ -1601,7 +1731,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .iter()
             .filter(|key| !subscribed_keys.contains(*key))
             .count();
-        if ws_account_keys.len().saturating_add(additional) > effective_ws_subscription_limit {
+        if ws_account_keys.len().saturating_add(additional) > background_pool_watch_limit {
             for key in group {
                 if !subscribed_keys.contains(&key) {
                     ws_subscription_keys_skipped.insert(key);
@@ -1639,27 +1769,36 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let weighted_sharding = std::env::var("WEIGHTED_WS_SHARDING").as_deref() != Ok("0");
     let mut ws_rotation = WeightedRotation::new(endpoint_weights(&ws_urls));
-    let expected_ws_shards = ws_account_keys.len().div_ceil(ws_shard_size);
+    let expected_ws_shards = ws_account_keys
+        .len()
+        .div_ceil(ws_shard_size)
+        .min(ws_max_connections);
     eprintln!(
-        "WebSocket subscription plan: accounts={}, budget={}, shards={}, shard_size={}, configured_endpoints={}",
+        "WebSocket subscription plan: accounts={}, budget={}, shards={}, shard_size={}, max_connections={}, configured_endpoints={}",
         ws_account_keys.len(),
         ws_account_budget,
         expected_ws_shards,
         ws_shard_size,
+        ws_max_connections,
         ws_urls.len()
     );
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
     let mut feed_shard_sizes: Vec<usize> = Vec::new();
     eprintln!(
-        "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, endpoints={}, cluster={}",
+        "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, max_connections={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
         ws_account_budget,
         expected_ws_shards,
         ws_shard_size,
+        ws_max_connections,
         ws_urls.len(),
         cluster
     );
-    for (shard_index, chunk) in ws_account_keys.chunks(ws_shard_size).enumerate() {
+    for (shard_index, chunk) in ws_account_keys
+        .chunks(ws_shard_size)
+        .enumerate()
+        .take(ws_max_connections)
+    {
         let mut feed = match connect_ws_shard(&ws_urls, weighted_sharding, &mut ws_rotation) {
             Ok(feed) => feed,
             Err(error) => {
@@ -1710,27 +1849,44 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
         &shard_confirmation,
     );
-    // Map every acknowledged account to its owning shard. Dynamic account
-    // retirement must unsubscribe from the same socket that accepted it.
-    let mut ws_shard_by_key = HashMap::<Pubkey, usize>::with_capacity(confirmed_keys.len());
-    let mut shard_offset = 0usize;
-    for (shard_index, (is_confirmed, shard_size)) in shard_confirmation.iter().enumerate() {
-        if *is_confirmed {
-            for key in ws_account_keys
-                .iter()
-                .skip(shard_offset)
-                .take(*shard_size)
-                .filter(|key| confirmed_keys.contains(*key))
-            {
-                ws_shard_by_key.insert(*key, shard_index);
-            }
+    // Remove unconfirmed shards before compacting the account-key vector. The
+    // shard-size vector is a positional partition of ws_account_keys; retaining
+    // only confirmed keys while keeping failed shard sizes corrupts that
+    // partition and used to panic in confirmed_ws_subscription_keys().
+    let mut healthy_feeds = Vec::with_capacity(feeds.len());
+    let mut healthy_shard_sizes = Vec::with_capacity(feed_shard_sizes.len());
+    for (feed, (is_confirmed, shard_size)) in std::mem::take(&mut feeds)
+        .into_iter()
+        .zip(shard_confirmation.iter().copied())
+    {
+        if is_confirmed {
+            healthy_feeds.push(feed);
+            healthy_shard_sizes.push(shard_size);
         }
-        shard_offset = shard_offset.saturating_add(*shard_size);
+        // Dropping an unconfirmed provider sends Shutdown through Drop. Its
+        // account subscriptions are not considered live and RPC remains the
+        // exact-quote fallback for those routes.
     }
+    feeds = healthy_feeds;
+    feed_shard_sizes = healthy_shard_sizes;
+
     // Keep only keys belonging to acknowledged healthy shards. This also lets
     // a later inventory refresh retry keys left behind by a failed WS shard.
     ws_account_keys.retain(|key| confirmed_keys.contains(key));
     subscribed_keys = confirmed_keys;
+
+    // Rebuild shard ownership against the compacted feed/key vectors. Healthy
+    // shards remain in their original order, so their contiguous ranges now
+    // exactly partition ws_account_keys again.
+    let mut ws_shard_by_key = HashMap::<Pubkey, usize>::with_capacity(ws_account_keys.len());
+    let mut shard_offset = 0usize;
+    for (shard_index, shard_size) in feed_shard_sizes.iter().copied().enumerate() {
+        for key in ws_account_keys.iter().skip(shard_offset).take(shard_size) {
+            ws_shard_by_key.insert(*key, shard_index);
+        }
+        shard_offset = shard_offset.saturating_add(shard_size);
+    }
+    debug_assert_eq!(shard_offset, ws_account_keys.len());
     for (complete, required_keys) in route_monitor_complete
         .iter_mut()
         .zip(route_monitor_accounts.iter())
@@ -1777,6 +1933,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_disconnect_events = 0usize;
     let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
+    let mut last_slot_advance_at = Instant::now();
+    let mut slot_stall_warned = false;
+    const SLOT_STALL_WARN_SECS: u64 = 30;
+    const SLOT_STALL_DRAIN_ABORT_SECS: u64 = 90;
     let mut exact_route_reevaluations = 0usize;
     let mut queued_exact_quotes = 0usize;
     let mut websocket_triggered_route_refreshes = 0usize;
@@ -1796,6 +1956,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let mut last_account_store_recovery: Option<Instant> = None;
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
+    let mut dead_pools: HashMap<Pubkey, Instant> = HashMap::new();
+    let mut dead_pool_skipped_reevals = 0usize;
     let mut next_dirty_route_cursor = 0usize;
     let mut route_revisions = vec![0u64; candidates.len()];
     let mut route_latest_update_slots = vec![0u64; candidates.len()];
@@ -1857,6 +2019,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
+    // Hard cap for the drain phase: a frozen provider stream can keep
+    // routes perpetually stale/dirty, and the queue-nonempty clause
+    // below would otherwise spin forever past the watch window. The
+    // bounded measurement always terminates and reports what it has.
+    let hard_deadline = deadline + Duration::from_secs(300);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
     let websocket_watch_started_at = Instant::now();
 
@@ -1865,12 +2032,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // retry per route so the final report does not silently omit queued routes.
     while watch_seconds == 0
         || Instant::now() < deadline
-        || !dirty_routes.is_empty()
-        || !in_flight_routes.is_empty()
-        || !stale_quote_routes.is_empty()
-        || !post_deadline_retry_routes.is_empty()
+        || (Instant::now() < hard_deadline
+            && (!dirty_routes.is_empty()
+                || !in_flight_routes.is_empty()
+                || !stale_quote_routes.is_empty()
+                || !post_deadline_retry_routes.is_empty()))
     {
         ws_loop_iterations += 1;
+        let slot_stall_elapsed = last_slot_advance_at.elapsed();
+        if !slot_stall_warned && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_WARN_SECS) {
+            slot_stall_warned = true;
+            eprintln!(
+                "WebSocket slot stall detected: head_slot={ws_head_slot} stalled_secs={} feed_healthy={feed_healthy}",
+                slot_stall_elapsed.as_secs()
+            );
+        }
+        if watch_seconds > 0
+            && Instant::now() >= deadline
+            && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_DRAIN_ABORT_SECS)
+        {
+            eprintln!(
+                "aborting scanner drain phase due to frozen WebSocket slot: head_slot={ws_head_slot} stalled_secs={}",
+                slot_stall_elapsed.as_secs()
+            );
+            break;
+        }
         if !targeted_mainnet_inventory
             && (watch_seconds == 0 || Instant::now() < deadline)
             && Instant::now() >= next_rescan
@@ -1970,7 +2156,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             prioritize_candidates_with_reserves(&mut fresh_candidates, &fresh_strategy_reserves);
 
             // Expand the live pool-state watch set on every successful
-            // inventory refresh, independently from RPC route quote eligibility.
+            // inventory refresh, while preserving half the WS budget for
+            // dynamic TickArray/BinArray route dependencies.
+            let rescan_pool_watch_limit =
+                speculative_pool_watch_subscription_limit(effective_ws_subscription_limit);
             for pool in &fresh_pools {
                 pool_keys.insert(pool.key);
                 pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
@@ -1990,7 +2179,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         key,
                         &mut ws_account_keys,
                         &mut subscribed_keys,
-                        effective_ws_subscription_limit,
+                        rescan_pool_watch_limit,
                     ) {
                         ws_subscription_keys_skipped.insert(key);
                         continue;
@@ -2001,6 +2190,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         weighted_sharding,
                         &mut ws_rotation,
                         ws_shard_size,
+                        ws_max_connections,
                         &mut feeds,
                         &mut feed_shard_sizes,
                     ) {
@@ -2074,6 +2264,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             weighted_sharding,
                             &mut ws_rotation,
                             ws_shard_size,
+                            ws_max_connections,
                             &mut feeds,
                             &mut feed_shard_sizes,
                         ) {
@@ -2344,7 +2535,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // subscriptions are confirmed. Do not mix these commitment
                     // levels in AccountStore's confirmed snapshot watermark.
                     ws_slot_notifications += 1;
-                    ws_head_slot = ws_head_slot.max(slot);
+                    if slot > ws_head_slot {
+                        ws_head_slot = slot;
+                        last_slot_advance_at = Instant::now();
+                        slot_stall_warned = false;
+                    }
                 }
                 FeedEvent::Disconnected { provider, reason } => {
                     account_store.mark_uncertain_external(format!(
@@ -2431,23 +2626,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
         {
             last_account_store_recovery = Some(Instant::now());
-            match fetch_snapshot_view(&rpc_urls, &ws_account_keys) {
-                Ok(recovery_view) => {
-                    if let Err(error) = account_store.replace_from_snapshot_view(&recovery_view) {
-                        account_store.set_live_feed_active(false);
-                        account_store.mark_uncertain_external(format!(
-                            "live AccountStore recovery rejected: {error}"
-                        ));
-                        eprintln!("live AccountStore recovery rejected: {error}");
-                    } else {
-                        last_account_store_recovery = None;
-                        account_store.set_live_feed_active(true);
-                        eprintln!(
-                            "live AccountStore recovered from one coherent RPC snapshot: accounts={}, slot={}",
-                            recovery_view.len(),
-                            recovery_view.clock.slot.0
-                        );
-                    }
+            match recover_account_store_batched(&rpc_urls, &ws_account_keys, &account_store) {
+                Ok((recovered_accounts, recovered_slot)) => {
+                    last_account_store_recovery = None;
+                    account_store.set_live_feed_active(true);
+                    eprintln!(
+                        "live AccountStore recovered from coherent batched RPC snapshot: accounts={recovered_accounts}, slot={recovered_slot}"
+                    );
                 }
                 Err(error) => {
                     account_store.set_live_feed_active(false);
@@ -2757,6 +2942,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     weighted_sharding,
                     &mut ws_rotation,
                     ws_shard_size,
+                    ws_max_connections,
                     &mut feeds,
                     &mut feed_shard_sizes,
                 ) else {
@@ -2770,6 +2956,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let routes = account_routes.entry(key).or_default();
                 if !routes.contains(&route_index) {
                     routes.push(route_index);
+                }
+            }
+            // Recompute after all quote-discovered bin/tick accounts have been
+            // admitted. Computing this before the loop leaves the flag false
+            // forever even when every dependency is successfully subscribed.
+            if let (Some(complete), Some(required_keys)) = (
+                route_monitor_complete.get_mut(route_index),
+                route_monitor_accounts.get(route_index),
+            ) {
+                *complete = route_monitor_dependencies_accepted(required_keys, &subscribed_keys);
+            }
+            if evaluation.get("status").and_then(Value::as_str) == Some("quote_rejected") {
+                let code = quote_rejection_reason_label(&evaluation);
+                if is_dead_pool_rejection_code(&code) {
+                    if let Some(reason) = route_rejection_reason(&evaluation) {
+                        if let Some(pool) = dead_pool_pubkey_from_reason(&reason, candidate) {
+                            let now = Instant::now();
+                            let was_absent = dead_pools
+                                .get(&pool)
+                                .is_none_or(|expires_at| *expires_at <= now);
+                            dead_pools.insert(pool, now + DEAD_POOL_TTL);
+                            if was_absent {
+                                eprintln!(
+                                    "quarantined dead pool for {}s: pool={pool} code={code}",
+                                    DEAD_POOL_TTL.as_secs()
+                                );
+                            }
+                        }
+                    }
                 }
             }
             log_route_event("route_reevaluated", route_index, ws_head_slot, &evaluation);
@@ -2827,6 +3042,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let Some(candidate) = candidates.get(route_index).cloned() else {
                     continue;
                 };
+                if candidate_has_active_dead_pool(&candidate, &mut dead_pools, Instant::now()) {
+                    dead_pool_skipped_reevals = dead_pool_skipped_reevals.saturating_add(1);
+                    let _ = dead_pool_skipped_reevals;
+                    continue;
+                }
                 let revision = route_revisions.get(route_index).copied().unwrap_or(0);
                 let was_awaiting_exact_quote = exact_evaluations
                     .get(route_index)
@@ -2971,6 +3191,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     .unwrap_or_else(|| "unknown".to_string()),
                 "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
                 "profit_currency_decimals": evaluation.get("profit_currency_decimals").cloned().unwrap_or(Value::Null),
+                "profit_lamports": evaluation.get("profit_lamports").cloned().unwrap_or(Value::Null),
+                "gross_profit_lamports": evaluation.get("gross_profit_lamports").cloned().unwrap_or(Value::Null),
+                "accounting_currency": evaluation.get("accounting_currency").cloned().unwrap_or(Value::Null),
                 "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
                 "profit_after_modeled_costs_raw": evaluation.get("profit_after_modeled_costs_raw").cloned().unwrap_or(Value::Null),
                 "gross_profit_raw": evaluation.get("gross_profit_raw").cloned().unwrap_or(Value::Null),
@@ -3047,6 +3270,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "status": status,
             "loan_mint": evaluation.get("loan_mint").cloned().unwrap_or(Value::Null),
             "profit_currency": evaluation.get("profit_currency").cloned().unwrap_or(Value::Null),
+            "profit_lamports": evaluation.get("profit_lamports").cloned().unwrap_or(Value::Null),
+            "gross_profit_lamports": evaluation.get("gross_profit_lamports").cloned().unwrap_or(Value::Null),
+            "accounting_currency": evaluation.get("accounting_currency").cloned().unwrap_or(Value::Null),
             "loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
             "loan_amount_sol": evaluation.get("best_evaluated_loan_amount_sol").cloned().unwrap_or(Value::Null),
             "selected_candidate_loan_amount_raw": evaluation.get("selected_candidate_loan_amount_raw").cloned().unwrap_or(Value::Null),
@@ -3374,6 +3600,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         max_ws_subscription_accounts
     );
     put!(
+        "ws_effective_account_budget",
+        effective_ws_subscription_limit
+    );
+    put!("ws_connection_limit", ws_max_connections);
+    put!("ws_connection_count", feeds.len());
+    put!(
         "ws_subscription_keys_skipped_by_limit",
         ws_subscription_keys_skipped.len()
     );
@@ -3446,6 +3678,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("websocket_watch_elapsed_us", websocket_watch_elapsed_us);
     put!("scanner_elapsed_us", scanner_elapsed_us);
     put!("simulation_enabled", scanner_simulation_enabled());
+    put!(
+        "account_store_uncertainty_reason",
+        account_store.uncertainty_reason()
+    );
     put!(
         "route_quote_scheduling",
         serde_json::json!({
@@ -3801,6 +4037,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "ws_account_subscription_requests_accepted": ws_account_subscription_requests_accepted,
             "ws_account_subscriptions_confirmed": ws_account_subscriptions_confirmed,
             "ws_subscription_account_limit": max_ws_subscription_accounts,
+            "ws_effective_account_budget": effective_ws_subscription_limit,
+            "ws_connection_limit": ws_max_connections,
+            "ws_connection_count": feeds.len(),
             "ws_subscription_keys_skipped_by_limit": ws_subscription_keys_skipped.len(),
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
             "scanner_elapsed_us": scanner_elapsed_us,
@@ -3844,12 +4083,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod route_queue_tests {
     use super::{
-        configured_parallel_reeval_workers, configured_ws_subscription_limit,
+        configured_parallel_reeval_workers, configured_ws_account_budget,
+        configured_ws_connection_limit, configured_ws_subscription_limit,
         confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
         order_candidate_batch_results, positive_cost_coverage_counts,
-        release_unused_route_dependencies, route_rejection_reason,
-        shift_ws_shard_indices_after_removal, targeted_mainnet_inventory_mode,
-        try_queue_ws_account_key, ws_feed_set_is_healthy,
+        release_unused_route_dependencies, route_monitor_dependencies_accepted,
+        route_rejection_reason, shift_ws_shard_indices_after_removal,
+        targeted_mainnet_inventory_mode, try_queue_ws_account_key,
+        ws_connection_capacity_available, ws_feed_set_is_healthy, DEFAULT_SCAN_WS_MAX_CONNECTIONS,
+        MAX_SCAN_WS_MAX_CONNECTIONS,
     };
     use solana_sdk::pubkey::Pubkey;
     use std::collections::{HashMap, HashSet};
@@ -3906,6 +4148,58 @@ mod route_queue_tests {
         assert!(!account_routes.contains_key(&obsolete));
         assert_eq!(account_routes.get(&shared), Some(&vec![0]));
         assert!(!account_routes.contains_key(&pool_watched));
+    }
+
+    #[test]
+    fn websocket_connection_limit_defaults_and_rejects_invalid_values() {
+        assert_eq!(
+            configured_ws_connection_limit(None),
+            Ok(DEFAULT_SCAN_WS_MAX_CONNECTIONS)
+        );
+        assert_eq!(configured_ws_connection_limit(Some("1")), Ok(1));
+        assert_eq!(
+            configured_ws_connection_limit(Some("128")),
+            Ok(MAX_SCAN_WS_MAX_CONNECTIONS)
+        );
+        assert!(configured_ws_connection_limit(Some("0")).is_err());
+        assert!(configured_ws_connection_limit(Some("129")).is_err());
+        assert!(configured_ws_connection_limit(Some("unlimited")).is_err());
+    }
+
+    #[test]
+    fn websocket_connection_capacity_is_enforced_for_new_shards() {
+        assert!(ws_connection_capacity_available(0, 1));
+        assert!(ws_connection_capacity_available(2, 3));
+        assert!(!ws_connection_capacity_available(3, 3));
+        assert!(!ws_connection_capacity_available(4, 3));
+        assert!(!ws_connection_capacity_available(0, 0));
+    }
+
+    #[test]
+    fn websocket_account_budget_is_capped_by_connection_and_shard_capacity() {
+        assert_eq!(configured_ws_account_budget(Some("1200"), 120, 4), 480);
+        assert_eq!(configured_ws_account_budget(Some("300"), 120, 4), 300);
+        assert_eq!(configured_ws_account_budget(Some("1200"), 120, 0), 0);
+        assert_eq!(configured_ws_account_budget(None, 120, 4), 320);
+        assert_eq!(configured_ws_account_budget(Some("invalid"), 120, 4), 320);
+    }
+
+    #[test]
+    fn route_monitor_completion_is_recomputed_after_dynamic_dependencies_are_admitted() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let required = HashSet::from([first, second]);
+        let mut accepted = HashSet::from([first]);
+
+        assert!(!route_monitor_dependencies_accepted(&required, &accepted));
+        // A quote discovers a new tick/bin account and the WS subscription is
+        // accepted. Completion must be recomputed after this admission step.
+        accepted.insert(second);
+        assert!(route_monitor_dependencies_accepted(&required, &accepted));
+        assert!(!route_monitor_dependencies_accepted(
+            &HashSet::new(),
+            &accepted
+        ));
     }
 
     #[test]

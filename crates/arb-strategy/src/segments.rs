@@ -408,7 +408,16 @@ fn prefix_output(
         let quote = dex
             .quote_exact_in(&hop.pool, view, amount, hop.swap_for_y)
             .ok()?;
-        if quote.consumed_input != amount || quote.amount_out == 0 {
+        let pair = dex.pool_mints(&hop.pool, view).ok()?;
+        let (input_mint, output_mint) = if hop.swap_for_y.0 {
+            (pair.x, pair.y)
+        } else {
+            (pair.y, pair.x)
+        };
+        if quote
+            .validate_exact_in(amount, &input_mint, &output_mint, hop.swap_for_y)
+            .is_err()
+        {
             return None;
         }
         amount = quote.amount_out;

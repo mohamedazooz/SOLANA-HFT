@@ -30,16 +30,39 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     }
 
     bot.feed.subscribe(&bot.tracked_keys)?;
+    bot.sync_confirmed_live_keys();
     info!(
         accounts = bot.tracked_keys.len(),
         websocket = %bot.feed.describe(),
         "live account subscriptions installed"
     );
-    bot.feed.subscribe_logs(&feed_programs)?;
-    info!(
-        programs = feed_programs.len(),
-        "live program log telemetry subscriptions installed"
-    );
+    let enable_program_logs = std::env::var("WS_ENABLE_PROGRAM_LOGS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        });
+    if enable_program_logs {
+        if let Err(err) = bot.feed.subscribe_logs(&feed_programs) {
+            warn!(
+                error = %err,
+                programs = feed_programs.len(),
+                "live program log telemetry unavailable; continuing with account subscriptions"
+            );
+        } else {
+            info!(
+                programs = feed_programs.len(),
+                "live program log telemetry subscriptions installed"
+            );
+        }
+    } else {
+        info!(
+            programs = feed_programs.len(),
+            "program log telemetry disabled (set WS_ENABLE_PROGRAM_LOGS=1 to enable); keeping Shard 0 clear for account subscriptions"
+        );
+    }
 
     // Hydrate initial confirmed state over HTTP RPC so quiet reserves and pools
     // are quote-ready from cycle 1 rather than waiting for on-chain writes.
@@ -84,9 +107,11 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         return Ok(1);
     }
     if bot.bounded_run_should_exit() {
+        bot.log_ws_tick_summary();
         return Ok(0);
     }
     if cycle_limit.is_some_and(|limit| cycles >= limit) {
+        bot.log_ws_tick_summary();
         info!(cycles, "cycle limit reached; exiting");
         return Ok(0);
     }
@@ -96,6 +121,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     loop {
         if let Some(limit) = cycle_limit {
             if cycles >= limit {
+                bot.log_ws_tick_summary();
                 info!(cycles, "cycle limit reached; exiting");
                 return Ok(0);
             }
@@ -127,6 +153,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
 
         bot.poll_pending();
         if bot.bounded_run_should_exit() {
+            bot.log_ws_tick_summary();
             return Ok(0);
         }
 

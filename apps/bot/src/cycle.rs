@@ -7,6 +7,7 @@ use arb_executor::{BlockhashContext, BlockhashSource, RunOnceResult};
 use arb_ingestion::AccountUpdate;
 use arb_protocol_interface::PoolMechanism;
 use arb_provider::AccountFetcher;
+use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
 use arb_strategy::ArbLoop;
 use arb_tx::{
@@ -34,7 +35,7 @@ const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
 const MAX_MULTI_HOP_CANDIDATES: usize = 2_048;
 const MAX_MULTI_HOP_SCAN_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
-const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 32;
+const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
 const MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE: usize = 100;
 const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
@@ -747,6 +748,7 @@ impl Bot {
         self.dirty_keys.clear();
 
         let mut cycle_had_error = false;
+        let mut best_calculated_profit: Option<(i128, i128, Pubkey)> = None;
         let loops = Arc::clone(&self.loops);
         let mut ready_loops: Vec<(ArbLoop, FlashArbAccounts)> = Vec::with_capacity(loops.len());
         // Parallel to ready_loops; batch-validated once before any route is evaluated.
@@ -778,12 +780,7 @@ impl Bot {
                 loop_def.pool_a,
                 loop_def.pool_b,
             ];
-            let bootstrap = match self.store.bundle(
-                &bootstrap_keys,
-                clock,
-                self.risk.max_slot_skew,
-                self.risk.max_staleness_slots,
-            ) {
+            let bootstrap = match self.engine.bundle_keys(&bootstrap_keys, &[], clock) {
                 Err(err) if is_incoherent_snapshot_error(&err) => {
                     Metrics::inc(&self.metrics.incoherent_refreshes_total);
                     for key in &bootstrap_keys {
@@ -948,6 +945,16 @@ impl Bot {
         }
 
         if !pending_hydrate.is_empty() {
+            if pending_hydrate_set.insert(solana_sdk::sysvar::clock::ID) {
+                pending_hydrate.push(solana_sdk::sysvar::clock::ID);
+            }
+            for reserve in &self.flash_reserves {
+                if reserve.mint == arb_strategy::costs::WSOL_MINT
+                    && pending_hydrate_set.insert(reserve.key)
+                {
+                    pending_hydrate.push(reserve.key);
+                }
+            }
             match self.fetcher.fetch_accounts(&pending_hydrate) {
                 Ok(snapshots) => {
                     let mut hydrated_count = 0usize;
@@ -981,7 +988,18 @@ impl Bot {
                             }
                         }
                     }
-                    for loop_idx in deferred_loop_indices {
+                    const MAX_DEFERRED_HTTP_REBUILDS_PER_CYCLE: usize = 16;
+                    let mut http_rebuilds_used = 0usize;
+                    for (deferred_pos, loop_idx) in deferred_loop_indices.into_iter().enumerate() {
+                        if deferred_pos & 0x0f == 0 {
+                            self.relieve_feed_pressure();
+                        }
+                        if !self.feed.is_healthy() {
+                            self.store.mark_uncertain_external(
+                                "WebSocket feed disconnected during deferred discovery",
+                            );
+                            return Ok(true);
+                        }
                         let loop_def = &loops[loop_idx];
                         match self.build_loop_accounts(loop_def, clock, wallet) {
                             Ok((accounts, receive_accounts)) => {
@@ -989,6 +1007,11 @@ impl Bot {
                                 ready_receive_accounts.push(receive_accounts);
                             }
                             Err(err) if is_incoherent_snapshot_error(&err) => {
+                                if http_rebuilds_used >= MAX_DEFERRED_HTTP_REBUILDS_PER_CYCLE {
+                                    cycle_had_error = true;
+                                    continue;
+                                }
+                                http_rebuilds_used += 1;
                                 match self.rebuild_loop_accounts_from_http(loop_def, clock, wallet)
                                 {
                                     Ok((accounts, receive_accounts)) => {
@@ -1195,6 +1218,12 @@ impl Bot {
                             &self.metrics.net_profit_raw,
                             saturating_i128_to_i64(bd.net_profit_raw),
                         );
+                        let is_better = best_calculated_profit
+                            .is_none_or(|(best_net, _, _)| bd.net_profit_raw > best_net);
+                        if is_better {
+                            best_calculated_profit =
+                                Some((bd.net_profit_raw, bd.gross_profit_raw, loop_def.loan_mint));
+                        }
                     }
                     let market = self.live_loop_market_context(&loop_def, clock);
                     if let Ok(mut tg) = self.telegram.lock() {
@@ -1254,6 +1283,9 @@ impl Bot {
                         debug!(
                             pool_a = %loop_def.pool_a,
                             pool_b = %loop_def.pool_b,
+                            loan_mint = %loop_def.loan_mint,
+                            gross_profit_raw = bd.gross_profit_raw,
+                            net_profit_raw = bd.net_profit_raw,
                             stage = ?run.discovery.stage,
                             decision = %run.discovery.breakdown.decision,
                             rejection_reason = ?run.discovery.breakdown.rejection_reason,
@@ -1308,8 +1340,8 @@ impl Bot {
                     let market = self.live_loop_market_context(&loop_def, clock);
                     self.record_cycle_error_alert(
                         "2-Leg",
-                        dex_a,
-                        dex_b,
+                        dex_a.clone(),
+                        dex_b.clone(),
                         loop_def.pool_a.to_string(),
                         loop_def.pool_b.to_string(),
                         loop_def.loan_mint.to_string(),
@@ -1318,7 +1350,19 @@ impl Bot {
                         clock.slot.0,
                         err.to_string(),
                     );
-                    warn!(error = %err, "loop cycle rejected");
+                    let classified = arb_errors::classify_rejection_text(&err.to_string());
+                    warn!(
+                        dex_a,
+                        dex_b,
+                        pool_a = %loop_def.pool_a,
+                        pool_b = %loop_def.pool_b,
+                        loan_mint = %loop_def.loan_mint,
+                        slot = clock.slot.0,
+                        stage = classified.stage.as_str(),
+                        code = classified.code,
+                        error = %err,
+                        "loop cycle rejected"
+                    );
                     cycle_had_error = true;
                 }
             }
@@ -1344,8 +1388,12 @@ impl Bot {
             execution_eligible = funnel.execution_eligible,
             execution_unavailable = funnel.execution_unavailable,
             min_net_profit_raw = self.risk.min_net_profit_raw,
+            best_net_profit_raw = best_calculated_profit.map(|(net, _, _)| net),
+            best_gross_profit_raw = best_calculated_profit.map(|(_, gross, _)| gross),
+            best_loan_mint = ?best_calculated_profit.map(|(_, _, mint)| mint.to_string()),
             "discovery funnel"
         );
+        self.log_ws_tick_summary();
 
         if !self.feed.is_healthy() {
             self.store
@@ -1384,7 +1432,14 @@ impl Bot {
                         clock.slot.0,
                         err.to_string(),
                     );
-                    warn!(error = %err, "multi-hop cycle rejected");
+                    let classified = arb_errors::classify_rejection_text(&err.to_string());
+                    warn!(
+                        slot = clock.slot.0,
+                        stage = classified.stage.as_str(),
+                        code = classified.code,
+                        error = %err,
+                        "multi-hop cycle rejected"
+                    );
                     cycle_had_error = true;
                 }
             }
@@ -1409,6 +1464,7 @@ impl Bot {
                             self.consecutive_reconcile_divergences.saturating_add(1);
                         if self.consecutive_reconcile_divergences >= 3 {
                             warn!(
+                                consecutive = self.consecutive_reconcile_divergences,
                                 "repeated finalized state reconciliation divergence; cycle continues"
                             );
                         }
@@ -1517,12 +1573,7 @@ impl Bot {
         pools.sort_unstable();
         pools.dedup();
         for pool in pools {
-            let view = self.engine.store.bundle(
-                &[pool],
-                clock,
-                self.engine.risk.max_slot_skew,
-                self.engine.effective_max_staleness_slots(),
-            )?;
+            let view = self.engine.bundle_keys(&[pool], &[], clock)?;
             if let Err(err) = graph.add_pool_from_view(pool, self.engine.dex.as_ref(), &view) {
                 warn!(error = %err, pool = %pool, "pool excluded from multi-hop graph");
             }
@@ -1729,18 +1780,37 @@ impl Bot {
                 if !missing_bootstrap.is_empty() {
                     bootstrap_missing_routes = bootstrap_missing_routes.saturating_add(1);
                     missing_required_this_round.extend(missing_bootstrap);
+                    required_subscriptions.extend(
+                        bootstrap_keys
+                            .iter()
+                            .copied()
+                            .filter(|key| !self.is_tracked_key(key)),
+                    );
                     continue;
                 }
 
-                let bootstrap_view = match self.store.bundle(
-                    &bootstrap_keys,
-                    clock,
-                    self.engine.risk.max_slot_skew,
-                    self.engine.effective_max_staleness_slots(),
-                ) {
+                let bootstrap_view = match self.engine.bundle_keys(&bootstrap_keys, &[], clock) {
                     Ok(view) => view,
-                    Err(_) => {
+                    Err(err) => {
                         snapshot_rejects = snapshot_rejects.saturating_add(1);
+                        if snapshot_rejects <= 5 {
+                            let classified = arb_errors::classify_rejection_text(&err.to_string());
+                            warn!(
+                                loan_mint = %route.loan_mint,
+                                flash_reserve = %route.flash_reserve,
+                                hops = route.hops.len(),
+                                stage = classified.stage.as_str(),
+                                code = classified.code,
+                                error = %err,
+                                "multi-hop bootstrap snapshot rejected"
+                            );
+                        }
+                        required_subscriptions.extend(
+                            bootstrap_keys
+                                .iter()
+                                .copied()
+                                .filter(|key| !self.is_tracked_key(key)),
+                        );
                         continue;
                     }
                 };
@@ -1751,8 +1821,20 @@ impl Bot {
 
                 let mut discovered = match self.engine.discover_route_keys(route, &bootstrap_view) {
                     Ok(keys) => keys,
-                    Err(_) => {
+                    Err(err) => {
                         discovery_errors = discovery_errors.saturating_add(1);
+                        if discovery_errors <= 5 {
+                            let classified = arb_errors::classify_rejection_text(&err.to_string());
+                            warn!(
+                                loan_mint = %route.loan_mint,
+                                flash_reserve = %route.flash_reserve,
+                                hops = route.hops.len(),
+                                stage = classified.stage.as_str(),
+                                code = classified.code,
+                                error = %err,
+                                "multi-hop route key discovery failed"
+                            );
+                        }
                         continue;
                     }
                 };
@@ -1806,22 +1888,43 @@ impl Bot {
                     view_keys.sort_unstable();
                     view_keys.dedup();
 
-                    let next_view = match self.store.bundle(
-                        &view_keys,
-                        clock,
-                        self.engine.risk.max_slot_skew,
-                        self.engine.effective_max_staleness_slots(),
-                    ) {
+                    let next_view = match self.engine.bundle_keys(&view_keys, &[], clock) {
                         Ok(view) => view,
-                        Err(_) => {
+                        Err(err) => {
                             snapshot_rejects = snapshot_rejects.saturating_add(1);
+                            if snapshot_rejects <= 5 {
+                                let classified =
+                                    arb_errors::classify_rejection_text(&err.to_string());
+                                warn!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop converged snapshot rejected"
+                                );
+                            }
                             break;
                         }
                     };
                     let next_discovered = match self.engine.discover_route_keys(route, &next_view) {
                         Ok(keys) => keys,
-                        Err(_) => {
+                        Err(err) => {
                             discovery_errors = discovery_errors.saturating_add(1);
+                            if discovery_errors <= 5 {
+                                let classified =
+                                    arb_errors::classify_rejection_text(&err.to_string());
+                                warn!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop converged key discovery failed"
+                                );
+                            }
                             break;
                         }
                     };
@@ -1934,12 +2037,12 @@ impl Bot {
 
         let unresolved_required: Vec<Pubkey> = required_subscriptions
             .iter()
-            .filter(|key| self.store.get(key).is_none())
+            .filter(|key| !self.is_tracked_key(key) || self.store.get(key).is_none())
             .copied()
             .collect();
         let unresolved_optional: Vec<Pubkey> = optional_subscriptions
             .iter()
-            .filter(|key| self.store.get(key).is_none())
+            .filter(|key| !self.is_tracked_key(key) || self.store.get(key).is_none())
             .copied()
             .collect();
 
@@ -2076,60 +2179,116 @@ impl Bot {
         blockhash: &BlockhashContext,
         block_height: u64,
     ) -> ArbResult<bool> {
-        let graph = match self.build_route_graph(loops, clock) {
-            Ok(graph) => graph,
-            Err(err) => {
-                warn!(error = %err, "multi-hop graph build failed");
-                return Ok(true);
-            }
-        };
-        if graph.pool_count() < 3 {
-            return Ok(false);
-        }
-        let mut starts: Vec<(Pubkey, Pubkey)> = if !self.flash_reserves.is_empty() {
-            self.flash_reserves
-                .iter()
-                .map(|reserve| (reserve.key, reserve.mint))
-                .collect()
+        let mut graph_pools = 0usize;
+        let mut reserve_start_count = 0usize;
+        let routes_from_cache = self.cached_multi_hop_routes.is_some();
+        let routes = if let Some(cached) = &self.cached_multi_hop_routes {
+            cached.clone()
         } else {
-            loops
-                .iter()
-                .map(|loop_def| (loop_def.flash_reserve, loop_def.loan_mint))
-                .collect()
-        };
-        starts.sort_unstable();
-        starts.dedup();
-        let reserve_start_count = starts.len();
-        let mut routes: Vec<MultiHopRoute> = Vec::new();
-        let mut seen_routes: std::collections::HashSet<RouteIdentity> =
-            std::collections::HashSet::new();
-        for (flash_reserve, loan_mint) in starts {
-            for route in graph.discover_cycles(
-                flash_reserve,
-                loan_mint,
-                MAX_ROUTE_HOPS,
-                MAX_MULTI_HOP_ROUTES_PER_LOOP,
-            ) {
-                if route.hops.len() < 3 {
-                    continue;
+            let graph = match self.build_route_graph(loops, clock) {
+                Ok(graph) => graph,
+                Err(err) => {
+                    warn!(error = %err, "multi-hop graph build failed");
+                    return Ok(true);
                 }
-                // Route identity is directional and ordered. The reserve is
-                // part of identity because two Kamino reserves for the same
-                // mint may have different fees or available liquidity.
-                if seen_routes.insert(RouteIdentity::from_route(&route)) {
-                    routes.push(route);
-                    if routes.len() >= MAX_MULTI_HOP_CANDIDATES {
-                        break;
+            };
+            graph_pools = graph.pool_count();
+            if graph_pools < 3 {
+                return Ok(false);
+            }
+            let effective_max_hops = std::env::var("BOT_MULTI_HOP_MAX_HOPS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(if self.pool_universe.len() > 256 {
+                    3
+                } else {
+                    MAX_ROUTE_HOPS
+                })
+                .clamp(2, MAX_ROUTE_HOPS);
+            let mut mint_rank: std::collections::HashMap<Pubkey, u128> =
+                std::collections::HashMap::new();
+            for pool in &self.pool_universe {
+                *mint_rank.entry(pool.mint_x).or_insert(0) = mint_rank
+                    .get(&pool.mint_x)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(pool.rank);
+                *mint_rank.entry(pool.mint_y).or_insert(0) = mint_rank
+                    .get(&pool.mint_y)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(pool.rank);
+            }
+            let mut starts: Vec<(Pubkey, Pubkey)> = if !self.flash_reserves.is_empty() {
+                self.flash_reserves
+                    .iter()
+                    .map(|reserve| (reserve.key, reserve.mint))
+                    .collect()
+            } else {
+                loops
+                    .iter()
+                    .map(|loop_def| (loop_def.flash_reserve, loop_def.loan_mint))
+                    .collect()
+            };
+            starts.sort_unstable();
+            starts.dedup();
+            // Search highest-liquidity loan mints first (and WSOL first on ties) so
+            // long-tail mints cannot monopolize the discovery budget.
+            starts.sort_by(|a, b| {
+                let ra = mint_rank.get(&a.1).copied().unwrap_or(0);
+                let rb = mint_rank.get(&b.1).copied().unwrap_or(0);
+                rb.cmp(&ra)
+                    .then_with(|| (b.1 == WSOL_MINT).cmp(&(a.1 == WSOL_MINT)))
+                    .then_with(|| a.cmp(b))
+            });
+            reserve_start_count = starts.len();
+            let discovery_started = Instant::now();
+            let mut discovered_routes: Vec<MultiHopRoute> = Vec::new();
+            let mut seen_routes: std::collections::HashSet<RouteIdentity> =
+                std::collections::HashSet::new();
+            for (start_idx, (flash_reserve, loan_mint)) in starts.into_iter().enumerate() {
+                if start_idx & 0x07 == 0 {
+                    self.relieve_feed_pressure();
+                }
+                if start_idx > 0 && discovery_started.elapsed() >= Duration::from_secs(2) {
+                    debug!(
+                        starts_scanned = start_idx,
+                        candidate_routes = discovered_routes.len(),
+                        "multi-hop cycle discovery budget reached; using discovered routes"
+                    );
+                    break;
+                }
+                for route in graph.discover_cycles(
+                    flash_reserve,
+                    loan_mint,
+                    effective_max_hops,
+                    MAX_MULTI_HOP_ROUTES_PER_LOOP,
+                ) {
+                    if route.hops.len() < 3 {
+                        continue;
+                    }
+                    // Route identity is directional and ordered. The reserve is
+                    // part of identity because two Kamino reserves for the same
+                    // mint may have different fees or available liquidity.
+                    if seen_routes.insert(RouteIdentity::from_route(&route)) {
+                        discovered_routes.push(route);
+                        if discovered_routes.len() >= MAX_MULTI_HOP_CANDIDATES {
+                            break;
+                        }
                     }
                 }
+                if discovered_routes.len() >= MAX_MULTI_HOP_CANDIDATES {
+                    break;
+                }
             }
-            if routes.len() >= MAX_MULTI_HOP_CANDIDATES {
-                break;
+            if !self.pool_universe.is_empty() {
+                self.cached_multi_hop_routes = Some(discovered_routes.clone());
             }
-        }
+            discovered_routes
+        };
         if routes.is_empty() {
             debug!(
-                graph_pools = graph.pool_count(),
+                graph_pools,
                 reserve_starts = reserve_start_count,
                 "route graph contained no supported 3..=6 hop cycles"
             );
@@ -2138,7 +2297,8 @@ impl Bot {
 
         debug!(
             inventory_pools = self.pool_universe.len(),
-            graph_pools = graph.pool_count(),
+            routes_from_cache,
+            graph_pools,
             reserve_starts = reserve_start_count,
             candidate_routes = routes.len(),
             candidate_cap = MAX_MULTI_HOP_CANDIDATES,
@@ -2501,29 +2661,31 @@ impl Bot {
             loop_def.pool_a,
             loop_def.pool_b,
         ];
-        self.apply_fetched_accounts(&bootstrap_keys)?;
-        let bootstrap = self.store.bundle(
-            &bootstrap_keys,
-            clock,
-            self.risk.max_slot_skew,
-            self.risk.max_staleness_slots,
-        )?;
+        let mut initial_keys = bootstrap_keys.to_vec();
+        initial_keys.push(solana_sdk::sysvar::clock::ID);
+        initial_keys.sort_unstable();
+        initial_keys.dedup();
+        self.apply_fetched_accounts(&initial_keys)?;
+        let bootstrap = self.engine.bundle_keys(&bootstrap_keys, &[], clock)?;
         let mut discovered = self.engine.discover_keys(loop_def, &bootstrap)?;
         for _ in 0..4 {
-            let mut keys = discovered.required.clone();
+            let mut keys = bootstrap_keys.to_vec();
+            keys.push(solana_sdk::sysvar::clock::ID);
+            keys.extend(discovered.required.iter().copied());
             keys.extend(discovered.optional.iter().copied());
             keys.sort_unstable();
             keys.dedup();
             self.apply_fetched_accounts(&keys)?;
-            let view = self.store.bundle(
-                &discovered.required,
-                clock,
-                self.risk.max_slot_skew,
-                self.risk.max_staleness_slots,
-            )?;
+            let mut required_with_bootstrap = bootstrap_keys.to_vec();
+            required_with_bootstrap.extend(discovered.required.iter().copied());
+            required_with_bootstrap.sort_unstable();
+            required_with_bootstrap.dedup();
+            let view = self
+                .engine
+                .bundle_keys(&required_with_bootstrap, &[], clock)?;
             let next = self.engine.discover_keys(loop_def, &view)?;
             if next == discovered {
-                break;
+                return self.build_loop_accounts(loop_def, clock, wallet);
             }
             discovered = next;
         }

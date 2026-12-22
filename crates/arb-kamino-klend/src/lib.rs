@@ -572,6 +572,7 @@ impl FlashLoanSource for KaminoKlendAdapter {
         repay_source_liquidity: &Pubkey,
         borrow_instruction_index: u8,
     ) -> ArbResult<(Instruction, Instruction)> {
+        terms.validate()?;
         let amount = terms.principal;
         if amount == 0 {
             return Err(ArbError::FlashLoan(FlashLoanError::Decode(

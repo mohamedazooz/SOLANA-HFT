@@ -376,6 +376,47 @@ pub fn convert_lamports_with_oracle(
     u64::try_from(raw).map_err(|_| ArbError::Math(MathError::NotU64))
 }
 
+/// Canonical profit denomination: convert a signed loan-mint raw amount
+/// into lamports (the single accounting currency for cross-route
+/// ranking, thresholds, and realized-PnL comparison).
+///
+/// `raw_per_lamport = (num, den)` means one lamport buys `num/den` raw
+/// loan units, so `lamports = raw * den / num` with floor division
+/// toward negative infinity (gains round down, losses round away from
+/// zero — always against the bot). Returns `None` when the ratio is
+/// missing/invalid or the checked multiplication overflows: unknown
+/// valuation is never silently treated as zero.
+pub fn convert_loan_raw_to_lamports(
+    net_raw: i128,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> Option<i128> {
+    let (num, den) = raw_per_lamport?;
+    if num == 0 {
+        return None;
+    }
+    let numerator = net_raw.checked_mul(i128::from(den))?;
+    Some(numerator.div_euclid(i128::from(num)))
+}
+
+/// Canonical net-profit waterfall (single subtraction, no double count).
+///
+/// `gross_edge_raw` is `final_amount_out - borrowed_amount`: already net
+/// of DEX trading fees, price impact, dynamic fees, and Token-2022
+/// transfer fees embedded in the quotes, so none of those are deducted
+/// again here. This function deducts exactly the costs that are NOT in
+/// the quote: the flash-loan origination fee (raw loan units) and the
+/// external lamport costs already converted into loan units by the
+/// caller (base fee + V1 priority fee + Jito tip + other, ceiling).
+pub fn net_profit_waterfall(
+    gross_edge_raw: i128,
+    flash_fee_raw: u64,
+    external_costs_loan_raw: i128,
+) -> Option<i128> {
+    gross_edge_raw
+        .checked_sub(i128::from(flash_fee_raw))?
+        .checked_sub(external_costs_loan_raw)
+}
+
 /// Helper to sum external lamport components checked.
 pub fn sum_external_lamports(network: u64, priority: u64, tip: u64) -> ArbResult<u64> {
     checked_add(checked_add(network, priority)?, tip).map_err(ArbError::Math)
@@ -384,6 +425,38 @@ pub fn sum_external_lamports(network: u64, priority: u64, tip: u64) -> ArbResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_profit_waterfall_matches_scan3_regression() {
+        // Scan3 WSOL example: gross edge -20, flash fee 1, base fee 5,000.
+        assert_eq!(net_profit_waterfall(-20, 1, 5_000), Some(-5_021));
+        assert_eq!(net_profit_waterfall(-20, 1, 5_007), Some(-5_028));
+        assert_eq!(net_profit_waterfall(-20, 1, 8_500), Some(-8_521));
+        // Positive edge: deduct flash + external exactly once.
+        assert_eq!(net_profit_waterfall(100_000, 7, 5_000), Some(94_993));
+        assert_eq!(net_profit_waterfall(0, 0, 0), Some(0));
+    }
+
+    #[test]
+    fn loan_raw_to_lamports_uses_canonical_floor_semantics() {
+        // WSOL identity: 1 raw unit = 1 lamport.
+        assert_eq!(
+            convert_loan_raw_to_lamports(1_996_517, Some((1, 1))),
+            Some(1_996_517)
+        );
+        // USDC-like ratio (150 raw per 1e6 lamports... fixture ratio):
+        // 150_000 raw * 1_000_000 / 150 = 1_000_000_000 lamports.
+        assert_eq!(
+            convert_loan_raw_to_lamports(150_000, Some((150, 1_000_000))),
+            Some(1_000_000_000)
+        );
+        // Gains floor down; losses floor away from zero (against the bot).
+        assert_eq!(convert_loan_raw_to_lamports(5, Some((3, 2))), Some(3));
+        assert_eq!(convert_loan_raw_to_lamports(-5, Some((3, 2))), Some(-4));
+        // Unknown valuation is None, never zero.
+        assert_eq!(convert_loan_raw_to_lamports(100, None), None);
+        assert_eq!(convert_loan_raw_to_lamports(100, Some((0, 1))), None);
+    }
 
     #[test]
     fn oracle_rejects_stale_and_wide_confidence() {

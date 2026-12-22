@@ -148,6 +148,74 @@ impl ProtocolQuote {
     pub fn fee_on_input(&self, input_mint: &Pubkey) -> bool {
         &self.fee_mint == input_mint
     }
+
+    /// Validate the adapter result against the exact-in request and the
+    /// route's resolved mint direction. This is the shared boundary contract
+    /// used by both fixed and multi-hop evaluation.
+    pub fn validate_exact_in(
+        &self,
+        requested_input: u64,
+        input_mint: &Pubkey,
+        output_mint: &Pubkey,
+        swap_for_y: SwapForY,
+    ) -> ArbResult<()> {
+        if requested_input == 0 {
+            return Err(ArbError::Routing(
+                "exact-in quote request amount is zero".into(),
+            ));
+        }
+        if self.consumed_input != requested_input {
+            return Err(ArbError::Routing(format!(
+                "exact-in quote consumed {} raw input units, expected {requested_input}",
+                self.consumed_input
+            )));
+        }
+        if self.amount_out == 0 {
+            return Err(ArbError::Routing(
+                "exact-in quote returned zero output".into(),
+            ));
+        }
+        if self.swap_for_y != swap_for_y {
+            return Err(ArbError::Routing(
+                "exact-in quote direction differs from the requested pool direction".into(),
+            ));
+        }
+        if input_mint == output_mint {
+            return Err(ArbError::Routing(
+                "exact-in quote input and output mints are identical".into(),
+            ));
+        }
+        let gross_trade_fee = self.gross_trade_fee().map_err(ArbError::from)?;
+        if gross_trade_fee > 0 && self.fee_mint != *input_mint && self.fee_mint != *output_mint {
+            return Err(ArbError::Protocol(format!(
+                "quote fee mint {} is neither input mint {} nor output mint {}",
+                self.fee_mint, input_mint, output_mint
+            )));
+        }
+        if self.input_transfer_fee > requested_input {
+            return Err(ArbError::Protocol(format!(
+                "input transfer fee {} exceeds requested input {requested_input}",
+                self.input_transfer_fee
+            )));
+        }
+        self.output_before_output_transfer_fee()
+            .map_err(ArbError::from)?;
+        if self.creator_fee > 0 {
+            if self.creator_fee_mint != *input_mint && self.creator_fee_mint != *output_mint {
+                return Err(ArbError::Protocol(format!(
+                    "creator fee mint {} is neither input mint {} nor output mint {}",
+                    self.creator_fee_mint, input_mint, output_mint
+                )));
+            }
+            let creator_fee_is_output = self.creator_fee_mint == *output_mint;
+            if self.creator_fee_on_output != creator_fee_is_output {
+                return Err(ArbError::Protocol(
+                    "creator fee side flag disagrees with creator fee mint".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Fail reasons that are intrinsic to adapter/pool compatibility, surfaced as
@@ -193,10 +261,30 @@ pub struct FlashLoanTerms {
 }
 
 impl FlashLoanTerms {
+    /// Validate the shared lender contract before using terms for economics
+    /// or instruction construction. For the current KLend adapter the repay
+    /// principal must exactly equal the borrowed principal; the fee is
+    /// accounted separately.
+    pub fn validate(&self) -> ArbResult<()> {
+        if self.principal == 0 {
+            return Err(ArbError::Protocol("flash-loan principal is zero".into()));
+        }
+        if self.repay_amount != self.principal {
+            return Err(ArbError::Protocol(format!(
+                "flash-loan repay principal {} differs from borrowed principal {}",
+                self.repay_amount, self.principal
+            )));
+        }
+        self.principal
+            .checked_add(self.origination_fee)
+            .ok_or_else(|| ArbError::from(arb_errors::MathError::AddOverflow))?;
+        Ok(())
+    }
+
     /// Total raw units that must be present in the repay source account for
     /// the transaction to succeed (repay transfer + fee transfer).
     pub fn total_repayment(&self) -> Result<u64, arb_errors::MathError> {
-        self.repay_amount
+        self.principal
             .checked_add(self.origination_fee)
             .ok_or(arb_errors::MathError::AddOverflow)
     }
@@ -741,6 +829,99 @@ mod tests {
         q.amount_out = 90;
         q.fee = u64::MAX;
         assert_eq!(q.gross_trade_fee(), Err(arb_errors::MathError::AddOverflow));
+    }
+
+    #[test]
+    fn exact_in_contract_rejects_partial_consumption_and_wrong_fee_mint() {
+        let input = Pubkey::new_unique();
+        let output = Pubkey::new_unique();
+        let mut q = ProtocolQuote {
+            amount_out: 90,
+            consumed_input: 100,
+            fee: 2,
+            fee_mint: input,
+            protocol_fee: 1,
+            creator_fee: 0,
+            creator_fee_mint: input,
+            creator_fee_on_output: false,
+            input_transfer_fee: 3,
+            output_transfer_fee: 4,
+            execution_price_x64: None,
+            spot_price_x64: None,
+            price_impact_bps: Some(0),
+            next_initialized_tick: None,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: vec![],
+            required_accounts: vec![],
+            provenance: QuoteProvenance::from_snapshots(&view().clock, UnixTimestampNs(1), []),
+        };
+
+        assert!(q
+            .validate_exact_in(100, &input, &output, SwapForY::X_TO_Y)
+            .is_ok());
+        assert!(q
+            .validate_exact_in(100, &input, &output, SwapForY::Y_TO_X)
+            .is_err());
+        assert!(q
+            .validate_exact_in(101, &input, &output, SwapForY::X_TO_Y)
+            .is_err());
+
+        q.fee_mint = Pubkey::new_unique();
+        assert!(q
+            .validate_exact_in(100, &input, &output, SwapForY::X_TO_Y)
+            .is_err());
+    }
+
+    #[test]
+    fn exact_in_contract_rejects_creator_fee_side_mismatch() {
+        let input = Pubkey::new_unique();
+        let output = Pubkey::new_unique();
+        let mut q = ProtocolQuote {
+            amount_out: 90,
+            consumed_input: 100,
+            fee: 2,
+            fee_mint: output,
+            protocol_fee: 1,
+            creator_fee: 5,
+            creator_fee_mint: input,
+            creator_fee_on_output: true,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64: None,
+            spot_price_x64: None,
+            price_impact_bps: Some(0),
+            next_initialized_tick: None,
+            swap_for_y: SwapForY::X_TO_Y,
+            end_bin: None,
+            traversed_aux_accounts: vec![],
+            required_accounts: vec![],
+            provenance: QuoteProvenance::from_snapshots(&view().clock, UnixTimestampNs(1), []),
+        };
+        assert!(q
+            .validate_exact_in(100, &input, &output, SwapForY::X_TO_Y)
+            .is_err());
+        q.creator_fee_on_output = false;
+        assert!(q
+            .validate_exact_in(100, &input, &output, SwapForY::X_TO_Y)
+            .is_ok());
+    }
+
+    #[test]
+    fn flash_loan_terms_require_repay_principal_to_match_borrow_principal() {
+        let mint = Pubkey::new_unique();
+        let terms = FlashLoanTerms {
+            principal: 100,
+            repay_amount: 99,
+            origination_fee: 1,
+            mint,
+            required_accounts: vec![],
+            provenance: QuoteProvenance::from_snapshots(&view().clock, UnixTimestampNs(1), []),
+        };
+        assert!(terms.validate().is_err());
+        // Profit accounting uses the borrowed principal plus the separate fee,
+        // matching the amount encoded by the borrow/repay instructions.
+        assert_eq!(terms.total_repayment().unwrap(), 101);
     }
 
     #[test]

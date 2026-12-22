@@ -1187,7 +1187,10 @@ impl MeteoraDlmmAdapter {
                     break;
                 };
                 let price = if bin.price == 0 {
-                    get_price_from_id(bin_id, bin_step).unwrap_or(0)
+                    let Ok(derived) = get_price_from_id(bin_id, bin_step) else {
+                        return count;
+                    };
+                    derived
                 } else {
                     bin.price
                 };
@@ -2135,6 +2138,33 @@ mod fee_accounting_tests {
         assert_eq!(non_protocol_fee(100, 25).expect("valid split"), 75);
         assert_eq!(non_protocol_fee(25, 25).expect("all protocol"), 0);
         assert!(non_protocol_fee(25, 26).is_err());
+    }
+}
+
+#[cfg(test)]
+mod collect_fee_mode_tests {
+    use super::validate_collect_fee_mode;
+    use arb_errors::ArbError;
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn rejects_unknown_collect_fee_mode_fail_closed() {
+        let pool = Pubkey::new_unique();
+        let err = validate_collect_fee_mode(&pool, 2).unwrap_err();
+        match err {
+            ArbError::Risk(arb_errors::RiskRejection::PoolState(msg)) => {
+                assert!(msg.contains("unsupported collect_fee_mode 2"));
+                assert!(msg.contains("refusing to assume fee semantics"));
+            }
+            other => panic!("expected PoolState rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accepts_known_collect_fee_modes() {
+        let pool = Pubkey::new_unique();
+        validate_collect_fee_mode(&pool, 0).expect("mode 0 should be accepted");
+        validate_collect_fee_mode(&pool, 1).expect("mode 1 should be accepted");
     }
 }
 

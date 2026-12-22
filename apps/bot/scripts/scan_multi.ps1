@@ -43,16 +43,48 @@ function Invoke-JsonWithRetry {
         [int]$MaxAttempts = 4
     )
 
+    $lastError = $null
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         try {
-            return Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -ErrorAction Stop
+            # Avoid retaining a broken keep-alive socket between API pages.
+            return Invoke-RestMethod -Uri $Uri -TimeoutSec $TimeoutSec -DisableKeepAlive -ErrorAction Stop
         } catch {
-            if ($attempt -eq $MaxAttempts) { throw }
-            $delay = [Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15)
-            Write-Warning "API request failed (attempt $attempt/$MaxAttempts); retrying in $delay seconds"
-            Start-Sleep -Seconds ([int]$delay)
+            $lastError = $_.Exception.Message
+            if ($attempt -lt $MaxAttempts) {
+                $delay = [Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15)
+                Write-Warning "API request failed (attempt $attempt/$MaxAttempts); retrying in $delay seconds"
+                Start-Sleep -Seconds ([int]$delay)
+            }
         }
     }
+
+    # Windows can abort pooled HTTPS sockets even when the public endpoint is
+    # healthy. Retry once through the system curl transport before failing the
+    # inventory closed. JSON parsing remains mandatory; HTML/error bodies are
+    # never accepted as an inventory response.
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+        $responsePath = Join-Path $env:TEMP ("solana-hft-api-{0}-{1}.json" -f $PID, [guid]::NewGuid().ToString('N'))
+        try {
+            Write-Warning "Invoke-RestMethod retries exhausted; attempting curl.exe fallback for $(([uri]$Uri).Host)"
+            & $curl.Source --silent --show-error --location --fail --retry 3 --retry-connrefused --retry-delay 2 --max-time $TimeoutSec --output $responsePath $Uri
+            $curlExitCode = $LASTEXITCODE
+            if ($curlExitCode -ne 0) {
+                throw "curl.exe fallback exited with code $curlExitCode"
+            }
+            $responseText = [System.IO.File]::ReadAllText($responsePath)
+            if ([string]::IsNullOrWhiteSpace($responseText)) {
+                throw 'curl.exe fallback returned an empty response'
+            }
+            return ConvertFrom-Json -InputObject $responseText -ErrorAction Stop
+        } catch {
+            throw "API request failed after $MaxAttempts Invoke-RestMethod attempts and curl.exe fallback: $($_.Exception.Message)"
+        } finally {
+            Remove-Item -LiteralPath $responsePath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    throw "API request failed after $MaxAttempts attempts; curl.exe is unavailable. Last error: $lastError"
 }
 
 function Invoke-ParallelJsonPages {
@@ -70,16 +102,34 @@ function Invoke-ParallelJsonPages {
         $lastError = $null
         for ($attempt = 1; $attempt -le 4; $attempt++) {
             try {
-                $response = Invoke-RestMethod -Uri $uri -TimeoutSec 30 -ErrorAction Stop
+                $response = Invoke-RestMethod -Uri $uri -TimeoutSec 30 -DisableKeepAlive -ErrorAction Stop
                 break
             } catch {
-                $lastError = $_
+                $lastError = $_.Exception.Message
                 if ($attempt -lt 4) {
                     Start-Sleep -Seconds ([int][Math]::Min(2 * [Math]::Pow(2, $attempt - 1), 15))
                 }
             }
         }
-        if ($null -eq $response) { throw "Page $page failed after retries: $lastError" }
+        if ($null -eq $response) {
+            $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+            if ($curl) {
+                $responsePath = Join-Path $env:TEMP ("solana-hft-page-{0}-{1}-{2}.json" -f $PID, $page, [guid]::NewGuid().ToString('N'))
+                try {
+                    & $curl.Source --silent --show-error --location --fail --retry 3 --retry-connrefused --retry-delay 2 --max-time 30 --output $responsePath $uri
+                    $curlExitCode = $LASTEXITCODE
+                    if ($curlExitCode -ne 0) { throw "curl.exe exited with code $curlExitCode" }
+                    $responseText = [System.IO.File]::ReadAllText($responsePath)
+                    if ([string]::IsNullOrWhiteSpace($responseText)) { throw 'curl.exe returned an empty response' }
+                    $response = ConvertFrom-Json -InputObject $responseText -ErrorAction Stop
+                } catch {
+                    throw "Page $page failed after Invoke-RestMethod retries and curl.exe fallback: $($_.Exception.Message)"
+                } finally {
+                    Remove-Item -LiteralPath $responsePath -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        if ($null -eq $response) { throw "Page $page failed after retries and available transports: $lastError" }
         [pscustomobject]@{ Page = $page; Response = $response }
     } -ThrottleLimit $ThrottleLimit)
 
@@ -214,6 +264,7 @@ try {
 
 Write-Host 'Discovering Raydium CLMM & CPMM pools (sorted by liquidity)...'
 $raydiumCoverage = [ordered]@{}
+$raydiumUnsupportedProgramCounts = [ordered]@{}
 foreach ($raydiumType in @('concentrated', 'standard')) {
     $raydiumPagesScanned = 0
     $raydiumHasNextPage = $false
@@ -225,11 +276,19 @@ foreach ($raydiumType in @('concentrated', 'standard')) {
         if (-not $response.data.data) { break }
         foreach ($pool in @($response.data.data)) {
             if (-not $pool.id -or -not $pool.programId -or -not $pool.mintA.address -or -not $pool.mintB.address) { continue }
+            $expectedProgramId = if ($raydiumType -eq 'concentrated') { 'CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK' } else { 'CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C' }
+            if ([string]$pool.programId -ne $expectedProgramId) {
+                $programKey = [string]$pool.programId
+                $currentCount = 0
+                if ($null -ne $raydiumUnsupportedProgramCounts[$programKey]) { $currentCount = [int]$raydiumUnsupportedProgramCounts[$programKey] }
+                $raydiumUnsupportedProgramCounts[$programKey] = $currentCount + 1
+                continue
+            }
             $pools.Add([pscustomobject]@{
                 key = [string]$pool.id
                 mint_x = [string]$pool.mintA.address
                 mint_y = [string]$pool.mintB.address
-                dex = 'Raydium'
+                dex = if ($raydiumType -eq 'concentrated') { 'Raydium-CLMM' } else { 'Raydium-CPMM' }
                 program_id = [string]$pool.programId
                 has_dynamic_fee = [bool]$pool.hasDynamicFee
                 rank = (To-Rank $pool.tvl)
@@ -278,11 +337,13 @@ foreach ($group in @($pools | Group-Object dex)) { if ($group.Name) { $poolCount
 $raydiumComplete = @($raydiumCoverage.Values | Where-Object { -not $_.complete }).Count -eq 0
 $inventoryComplete = ($meteoraPages -ge $meteoraReportedPages) -and $dammAvailable -and ($dammPagesScanned -ge $dammReportedPages) -and $raydiumComplete
 $coverage = [ordered]@{
+    cluster = 'mainnet-beta'
     complete = $inventoryComplete
     configured_max_pages = $MaxPages
     meteora_dlmm = [ordered]@{ pages_scanned = $meteoraPages; pages_reported = $meteoraReportedPages; complete = ($meteoraPages -ge $meteoraReportedPages) }
     meteora_damm_v2 = [ordered]@{ available = $dammAvailable; pages_scanned = $dammPagesScanned; pages_reported = $dammReportedPages; complete = ($dammAvailable -and $dammPagesScanned -ge $dammReportedPages) }
     raydium = $raydiumCoverage
+    raydium_unsupported_program_pools_skipped = $raydiumUnsupportedProgramCounts
     pools_collected = $pools.Count
     pools_by_dex = $poolCountsByDex
 }
@@ -301,7 +362,9 @@ Write-Host ("Coverage: " + (ConvertTo-Json -InputObject $coverage -Depth 8 -Comp
 Write-Host "Inventory file: $inventoryPath"
 
 $env:SCAN_INVENTORY_FILE = $inventoryPath
+$env:SCAN_INVENTORY_MODE = 'targeted'
 $env:SCAN_WATCH_SECONDS = [string]$WatchSeconds
+Write-Host 'Targeted Mainnet mode: selected API inventory only; full getProgramAccounts discovery skipped; every quote still rehydrates live accounts.'
 Set-Location $repoRoot
 $ErrorActionPreference = 'Continue'
 $cargoArgs = @('run', '--locked', '-p', 'bot', '--bin', 'scan_multi')

@@ -258,6 +258,16 @@ impl PooledRpcTransport {
     /// documented method support, and atomic quota reservation. An endpoint
     /// in cooldown is never retried — there is no last-resort pass that
     /// bypasses cooldowns (ADR 0007).
+    ///
+    /// Non-idempotent methods (`sendTransaction`) are single-attempt: once a
+    /// network attempt has been made, its outcome — success or ambiguous
+    /// failure (timeout after the request reached the wire) — is final and
+    /// is never blind-retried on the next endpoint (O-001). A resubmitted
+    /// signed transaction risks duplicate execution. Callers reconcile by
+    /// signature instead (the submission journal is persisted before
+    /// dispatch). Endpoint *selection* failures before any byte is sent
+    /// (cooldown, quota exhaustion, unsupported method) still advance to
+    /// the next healthy endpoint.
     pub fn call_with_failover(&self, method: &str, params: Value) -> ArbResult<Value> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -303,6 +313,14 @@ impl PooledRpcTransport {
                         reservation.commit();
                     }
                     self.mark_failure(idx, &err);
+                    if method == "sendTransaction" {
+                        // Single-attempt policy (O-001): the signed bytes may
+                        // already have reached the cluster. Never dispatch
+                        // them again to another endpoint; the caller
+                        // reconciles the pre-dispatch journal entry by
+                        // signature.
+                        return Err(err);
+                    }
                     last_err = Some(err);
                 }
             }

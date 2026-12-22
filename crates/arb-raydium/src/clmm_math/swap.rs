@@ -323,7 +323,8 @@ pub fn clmm_swap_exact_base_input_with_limits(
     let mut dynamic_fee = pool.dynamic_fee_info;
     let mut tick_spacing_index = tick_spacing_index_from_tick(pool.tick_current, spacing);
     if let Some(info) = dynamic_fee.as_mut() {
-        info.update_reference(tick_spacing_index, ctx.unix_timestamp);
+        info.update_reference(tick_spacing_index, ctx.unix_timestamp)
+            .map_err(ClmmWalkError::Fatal)?;
     }
 
     'walk: loop {

@@ -186,9 +186,10 @@ impl DexAdapter for MultiDexRouter {
         view: &SnapshotView,
         swap_for_y: SwapForY,
     ) -> Option<String> {
-        self.select(pool, view).ok().and_then(|adapter| {
-            adapter.analytic_curve_profile_rejection_reason(pool, view, swap_for_y)
-        })
+        match self.select(pool, view) {
+            Ok(adapter) => adapter.analytic_curve_profile_rejection_reason(pool, view, swap_for_y),
+            Err(err) => Some(err.to_string()),
+        }
     }
 
     fn build_swap_instruction(

@@ -1,6 +1,65 @@
 use super::*;
-use arb_errors::RiskRejection;
+use arb_errors::{classify_rejection_text, RiskRejection};
 use arb_strategy::risk::check_price_impact_bps;
+
+const DEFAULT_SCAN_MAX_LOAN_SIZE_EVALUATIONS: usize = 2_048;
+const MIN_SCAN_MAX_LOAN_SIZE_EVALUATIONS: usize = 64;
+const MAX_SCAN_MAX_LOAN_SIZE_EVALUATIONS: usize = 2_048;
+
+fn parse_scan_max_loan_size_evaluations(raw: Option<&str>) -> Result<usize, Box<dyn Error>> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SCAN_MAX_LOAN_SIZE_EVALUATIONS);
+    };
+    let value = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|error| format!("SCAN_MAX_LOAN_SIZE_EVALUATIONS must be an integer: {error}"))?;
+    if !(MIN_SCAN_MAX_LOAN_SIZE_EVALUATIONS..=MAX_SCAN_MAX_LOAN_SIZE_EVALUATIONS).contains(&value) {
+        return Err(format!(
+            "SCAN_MAX_LOAN_SIZE_EVALUATIONS must be in {MIN_SCAN_MAX_LOAN_SIZE_EVALUATIONS}..={MAX_SCAN_MAX_LOAN_SIZE_EVALUATIONS}"
+        )
+        .into());
+    }
+    Ok(value)
+}
+
+fn configured_scan_max_loan_size_evaluations() -> Result<usize, Box<dyn Error>> {
+    parse_scan_max_loan_size_evaluations(
+        std::env::var("SCAN_MAX_LOAN_SIZE_EVALUATIONS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod loan_size_budget_config_tests {
+    use super::parse_scan_max_loan_size_evaluations;
+
+    #[test]
+    fn loan_size_budget_defaults_to_high_precision_search() {
+        assert_eq!(parse_scan_max_loan_size_evaluations(None).unwrap(), 2_048);
+    }
+
+    #[test]
+    fn loan_size_budget_accepts_configured_bounded_values() {
+        assert_eq!(
+            parse_scan_max_loan_size_evaluations(Some("64")).unwrap(),
+            64
+        );
+        assert_eq!(
+            parse_scan_max_loan_size_evaluations(Some("2048")).unwrap(),
+            2_048
+        );
+    }
+
+    #[test]
+    fn loan_size_budget_rejects_unbounded_or_too_small_values() {
+        assert!(parse_scan_max_loan_size_evaluations(Some("0")).is_err());
+        assert!(parse_scan_max_loan_size_evaluations(Some("63")).is_err());
+        assert!(parse_scan_max_loan_size_evaluations(Some("2049")).is_err());
+        assert!(parse_scan_max_loan_size_evaluations(Some("unlimited")).is_err());
+    }
+}
 
 /// Scanner diagnostics for bounded exact-quote multi-hop sizing. This records
 /// the best candidate found inside the finite search budget; it is not a proof
@@ -13,12 +72,18 @@ struct BoundedExactSizingReport {
     price_impact_unknown: usize,
     tip_convergence_passes: usize,
     exact_selected_route_quotes: usize,
+    analytical_seed: Option<u64>,
+    continuous_model_maximum_proven: bool,
+    evaluation_budget: usize,
+    evaluation_budget_exhausted: bool,
+    analytical_curve_segments: usize,
     elapsed_ns: u64,
 }
 
 struct LiveSnapshotContext<'a> {
     account_store: &'a AccountStore,
     confirmed_ws_keys: &'a RwLock<HashSet<Pubkey>>,
+    max_staleness_slots: u64,
 }
 
 impl BoundedExactSizingReport {
@@ -159,12 +224,14 @@ fn is_retryable_route_error(error: &(dyn Error + 'static)) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)] // pre-existing scanner entry point; splitting its context is a separate refactor
 pub(super) fn evaluate_candidate(
     urls: &[String],
     candidate: &Candidate,
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     max_price_impact_limit_bps: u32,
+    max_staleness_slots: u64,
     account_store: &AccountStore,
     confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
@@ -172,6 +239,7 @@ pub(super) fn evaluate_candidate(
     let live_snapshot = LiveSnapshotContext {
         account_store,
         confirmed_ws_keys,
+        max_staleness_slots,
     };
     let mut monitored_keys = HashSet::new();
     let mut drift_retries = 0usize;
@@ -215,13 +283,22 @@ pub(super) fn evaluate_candidate(
             Err(error) => {
                 monitored_keys.extend(attempt_keys);
                 let raw_reason = error.to_string();
-                let rejection_code = quote_rejection_reason(&raw_reason);
+                let classified = classify_rejection_text(&raw_reason);
+                let rejection_code = if classified.is_unclassified() {
+                    "unclassified"
+                } else {
+                    classified.code
+                };
+                let rejection_stage = classified.stage.as_str();
                 let snapshot_drift =
                     raw_reason.contains("changed while discovering its quote account set");
                 let retryable = is_retryable_route_error(error.as_ref());
                 if retryable && drift_retries < 1 {
                     drift_retries += 1;
-                    eprintln!("retryable route state/provider failure ({drift_retries}/1)");
+                    eprintln!(
+                        "retryable route state/provider failure ({drift_retries}/1) pool_a={} pool_b={} stage={rejection_stage} code={rejection_code}: {raw_reason}",
+                        candidate.pool_a, candidate.pool_b
+                    );
                     // Do not sleep in the quote worker: provider backoff and
                     // endpoint rotation belong to the transport layer.
                     continue;
@@ -248,7 +325,8 @@ pub(super) fn evaluate_candidate(
                     "pool_b": candidate.pool_b,
                     "rejection_reason": reason.clone(),
                     "reason": reason,
-                    "rejection_code": rejection_code.unwrap_or("unclassified"),
+                    "rejection_code": rejection_code,
+                    "rejection_stage": rejection_stage,
                     "failure_stage": "route_evaluation",
                     "monitored_account_keys": keys,
                     "evaluation_timings_us": {
@@ -262,83 +340,19 @@ pub(super) fn evaluate_candidate(
 }
 
 /// Categorize rejection text without discarding its original diagnostic.
-/// Keep transfer fees, transfer hooks, unsupported fee models and disabled
-/// lending reserves distinct: they require different corrective actions.
+/// Delegates to the canonical classifier in `arb-errors`.
+/// Test-only wrapper: production call sites use `classify_rejection_text`
+/// directly so the stage travels with the code.
+#[cfg(test)]
 fn quote_rejection_reason(raw: &str) -> Option<&'static str> {
-    let lower = raw.to_ascii_lowercase();
-
-    if lower.contains("transfer hook")
-        || lower.contains("transfer_hook")
-        || lower.contains("extraaccountmeta")
-        || lower.contains("hook account")
-    {
-        return Some("token_transfer_hook");
+    // Canonical taxonomy lives in arb-errors (shared with the bot engine
+    // funnel); this wrapper preserves the historical Option contract.
+    let classified = classify_rejection_text(raw);
+    if classified.is_unclassified() {
+        None
+    } else {
+        Some(classified.code)
     }
-    if lower.contains("transfer fee") || lower.contains("transfer_fee") {
-        return Some("token_transfer_fee");
-    }
-    if lower.contains("flash loans are disabled")
-        || lower.contains("flash loan disabled")
-        || lower.contains("flash_loan_fee_sf == u64::max")
-        || lower.contains("flashloandisabled")
-    {
-        return Some("flash_loan_disabled");
-    }
-    if lower.contains("fee model")
-        || lower.contains("unsupported fee mode")
-        || lower.contains("rate limiter")
-    {
-        return Some("unsupported_fee_model");
-    }
-    if lower.contains("marginal spread rejects the route before sizing")
-        || lower.contains("marginal_spread_reject")
-    {
-        return Some("marginal_spread");
-    }
-    if lower.contains("unsupported token program")
-        || lower.contains("unsupported token-2022 extension")
-        || lower.contains("unsupported token extension")
-    {
-        return Some("unsupported_token_program");
-    }
-    if lower.contains("consumed_input")
-        || lower.contains("partial input consumption")
-        || lower.contains("consumed raw units")
-        || lower.contains("raw units but route supplied")
-    {
-        return Some("partial_input_consumption");
-    }
-    if lower.contains("provenance drifted")
-        || lower.contains("re-quote required")
-        || lower.contains("snapshot drift")
-    {
-        return Some("quote_snapshot_drift");
-    }
-    if lower.contains("mint identity mismatch")
-        || lower.contains("token program or decimals mismatch")
-    {
-        return Some("mint_identity_mismatch");
-    }
-    if lower.contains("zero output")
-        || lower.contains("rounds to zero output")
-        || lower.contains("below the executable minimum")
-    {
-        return Some("below_minimum_trade_size");
-    }
-    if lower.contains("inactive pool")
-        || lower.contains("pool is inactive")
-        || lower.contains("reserve status")
-        || lower.contains("not active")
-    {
-        return Some("inactive_pool");
-    }
-    if lower.contains("stale") || lower.contains("slot skew") || lower.contains("same-slot") {
-        return Some("stale_or_incoherent_state");
-    }
-    if lower.contains("insufficient") && lower.contains("liquidity") {
-        return Some("insufficient_liquidity");
-    }
-    None
 }
 
 fn combine_discovered_key_sets(sets: &[DiscoveredKeys]) -> DiscoveredKeys {
@@ -517,6 +531,7 @@ fn evaluate_candidate_inner(
         urls,
         &bootstrap_keys,
         &[],
+        live_snapshot.max_staleness_slots,
         live_snapshot.account_store,
         live_snapshot.confirmed_ws_keys,
     )?;
@@ -577,6 +592,7 @@ fn evaluate_candidate_inner(
             urls,
             &first_keys,
             &initial_all.optional,
+            live_snapshot.max_staleness_slots,
             live_snapshot.account_store,
             live_snapshot.confirmed_ws_keys,
         )?
@@ -641,6 +657,7 @@ fn evaluate_candidate_inner(
             urls,
             &final_keys,
             &final_optional_keys,
+            live_snapshot.max_staleness_slots,
             live_snapshot.account_store,
             live_snapshot.confirmed_ws_keys,
         )?
@@ -782,6 +799,7 @@ fn evaluate_candidate_inner(
     // after its own dynamic Jito tip; no continuous model point is treated as
     // an executable or globally optimal principal.
     let optimizer_started = Instant::now();
+    let max_loan_size_evaluations = configured_scan_max_loan_size_evaluations()?;
     let max_route_hops = candidate
         .route_hops
         .len()
@@ -802,7 +820,7 @@ fn evaluate_candidate_inner(
             min_loan_amount,
             max_loan_amount,
         },
-        0,
+        max_loan_size_evaluations,
         &mut modeled_costs,
         |gross_profit_raw| match tip_bps {
             Some(bps) => resolve_dynamic_tip(gross_profit_raw, bps, &cost_quote)
@@ -865,6 +883,11 @@ fn evaluate_candidate_inner(
         price_impact_unknown: convergence.price_impact_unknown,
         tip_convergence_passes: convergence.passes,
         exact_selected_route_quotes: route_quote_count,
+        analytical_seed: convergence.analytical_seed,
+        continuous_model_maximum_proven: convergence.continuous_model_maximum_proven,
+        evaluation_budget: convergence.evaluation_budget,
+        evaluation_budget_exhausted: convergence.evaluation_budget_exhausted,
+        analytical_curve_segments: convergence.analytical_curve_segments,
         elapsed_ns,
     };
     let bounded_optimizer_pipeline_elapsed_us = bounded.elapsed_ns / 1_000;
@@ -1114,6 +1137,8 @@ fn evaluate_candidate_inner(
     } else {
         let reason = if plan.net_profit_raw <= 0 {
             "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
+        } else if plan.net_profit_raw < min_required_profit_raw {
+            "positive_candidate_below_minimum_net_profit_floor"
         } else if !cost_quote.costs_complete {
             "external_cost_inputs_are_incomplete"
         } else {
@@ -1134,6 +1159,8 @@ fn evaluate_candidate_inner(
         if plan.net_profit_raw <= 0 {
             rejection_reasons
                 .push("no_evaluated_loan_size_has_positive_profit_after_modeled_costs");
+        } else if plan.net_profit_raw < min_required_profit_raw {
+            rejection_reasons.push("positive_candidate_below_minimum_net_profit_floor");
         }
         if !cost_quote.costs_complete {
             rejection_reasons.push("external_cost_inputs_are_incomplete");
@@ -1156,14 +1183,15 @@ fn evaluate_candidate_inner(
     let rejection_diagnostics = serde_json::json!({
         "best_evaluated_loan_amount_raw": plan.loan_amount,
         "best_evaluated_profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
+        "optimizer_candidate_budget": max_loan_size_evaluations,
         "optimizer_candidates_evaluated": bounded.candidates_evaluated,
         "optimizer_candidates_infeasible": bounded.candidates_infeasible,
         "optimizer_price_impact_rejected_candidates": bounded.price_impact_rejected,
         "optimizer_price_impact_unknown_candidates": bounded.price_impact_unknown,
         "optimizer_exact_selected_route_quotes": bounded.exact_selected_route_quotes,
         "max_price_impact_bps": bounded.plan.max_price_impact_bps,
-        "route_execution_price_x64": route_execution_price_x64,
-        "route_spot_price_x64": route_spot_price_x64,
+        "route_execution_price_x64": route_execution_price_x64.map(|value| value.to_string()),
+        "route_spot_price_x64": route_spot_price_x64.map(|value| value.to_string()),
         "route_price_impact_bps": route_price_impact_bps,
         "max_price_impact_limit_bps": max_price_impact_limit_bps,
         "price_impact_guard_status": price_impact_guard_status,
@@ -1187,6 +1215,7 @@ fn evaluate_candidate_inner(
         "golden_section_max_iterations": 12,
         "golden_section_integer_arithmetic": true,
         "golden_section_requires_stable_tick_bin_signature": true,
+        "candidate_budget": max_loan_size_evaluations,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
             "price_impact_rejected_candidates": bounded.price_impact_rejected,
@@ -1207,6 +1236,8 @@ fn evaluate_candidate_inner(
         "jito_tip_minimum_lamports": cost_quote.min_jito_tip_lamports,
         "valuation_fallback_reason": cost_quote.valuation_fallback_reason,
         "min_loan_amount_raw": min_loan_amount,
+        "max_loan_amount_raw": max_loan_amount,
+        "candidate_budget": max_loan_size_evaluations,
         "amount_candidate_search_enabled": true
     });
 
@@ -1236,8 +1267,14 @@ fn evaluate_candidate_inner(
     put!("rejection_diagnostics", rejection_diagnostics);
     put!("simulation", simulation);
     put!("max_price_impact_bps", bounded.plan.max_price_impact_bps);
-    put!("route_execution_price_x64", route_execution_price_x64);
-    put!("route_spot_price_x64", route_spot_price_x64);
+    put!(
+        "route_execution_price_x64",
+        route_execution_price_x64.map(|value| value.to_string())
+    );
+    put!(
+        "route_spot_price_x64",
+        route_spot_price_x64.map(|value| value.to_string())
+    );
     put!("route_price_impact_bps", route_price_impact_bps);
     put!("max_price_impact_limit_bps", max_price_impact_limit_bps);
     put!("price_impact_guard_status", price_impact_guard_status);
@@ -1310,6 +1347,23 @@ fn evaluate_candidate_inner(
         "profit_after_modeled_costs_in_loan_mint_raw",
         plan.net_profit_raw.to_string()
     );
+    // Canonical accounting currency: lamports (single numeraire for
+    // cross-route ranking). Null when no valuation ratio is available.
+    put!(
+        "profit_lamports",
+        bounded
+            .plan
+            .net_profit_lamports(costs.raw_per_lamport)
+            .map(|value| value.to_string())
+    );
+    put!(
+        "gross_profit_lamports",
+        bounded
+            .plan
+            .gross_profit_lamports(costs.raw_per_lamport)
+            .map(|value| value.to_string())
+    );
+    put!("accounting_currency", "lamports");
     put!(
         "net_profit_sol",
         if is_sol_loan && costs_complete {
@@ -1409,32 +1463,46 @@ fn evaluate_candidate_inner(
     );
     put!(
         "optimizer_search_scope",
-        "depth-aware bounded integer candidate set; every candidate exact-quoted; local refinement; no global proof over every raw unit"
+        "proven continuous segmented-curve seed plus depth-aware bounded integer candidates; every selected candidate is exact-quoted; local refinement stops at bin/tick segment transitions; integer-domain exhaustion is not claimed"
     );
     put!("optimizer_route_hop_limit", max_route_hops);
     put!("optimizer_route_pool_count", route_pool_keys.len());
     put!("optimizer_route_graph_pool_count", route_pool_keys.len());
     put!(
         "continuous_model_maximum_proven_within_certified_feasible_domain",
-        false
+        bounded.continuous_model_maximum_proven
+    );
+    put!(
+        "optimizer_analytical_seed_loan_amount_raw",
+        bounded.analytical_seed.map(|amount| amount.to_string())
+    );
+    put!("optimizer_evaluation_budget", bounded.evaluation_budget);
+    put!(
+        "optimizer_evaluation_budget_exhausted",
+        bounded.evaluation_budget_exhausted
     );
     put!("global_integer_domain_maximum_proven", false);
     put!(
         "optimizer_algorithm",
-        "depth_aware_bounded_exact_quote_search"
+        "proven_analytical_seed_plus_depth_aware_bounded_exact_quote_search_with_full_remaining_golden_refinement"
     );
     put!(
         "exact_quote_objective",
         "maximum_net_profit_after_all_modeled_costs_with_candidate_specific_jito_tip"
     );
-    put!("analytical_curve_segments", 0usize);
+    put!(
+        "analytical_curve_segments",
+        bounded.analytical_curve_segments
+    );
     put!(
         "exact_selected_route_quotes",
         bounded.exact_selected_route_quotes
     );
     put!(
         "optimizer_exact_amount_evaluations",
-        bounded.candidates_evaluated
+        bounded
+            .candidates_evaluated
+            .saturating_add(bounded.candidates_infeasible)
     );
     put!("optimizer_amount_grid_enabled", true);
     put!("exact_quote_attempted", true);
@@ -1465,7 +1533,7 @@ fn evaluate_candidate_inner(
     put!("minimum_flash_loan_fee_sf", minimum_flash_loan_fee_sf);
     put!("effective_flash_loan_fee_sf", effective_flash_loan_fee_sf);
     put!("flash_loan_fee_source", flash_loan_fee_source);
-    put!("optimal_loan_amount_raw", None::<u64>);
+    put!("optimal_loan_amount_raw", selected_candidate_loan_amount);
     put!(
         "selected_candidate_loan_amount_raw",
         selected_candidate_loan_amount
@@ -2176,5 +2244,21 @@ mod retry_classification_tests {
     fn protocol_rejections_are_not_retried() {
         let error: Box<dyn Error> = Box::new(ArbError::Protocol("unsupported pool state".into()));
         assert!(!is_retryable_route_error(error.as_ref()));
+    }
+}
+
+#[cfg(test)]
+mod u128_price_json_tests {
+    #[test]
+    fn route_price_x64_values_above_u64_max_serialize_without_json_panic() {
+        let large_price_x64: Option<u128> = Some(u128::from(u64::MAX) + 987_654_321);
+        let value = serde_json::json!({
+            "route_execution_price_x64": large_price_x64.map(|v| v.to_string()),
+            "route_spot_price_x64": large_price_x64.map(|v| v.to_string()),
+        });
+        assert_eq!(
+            value["route_execution_price_x64"].as_str(),
+            Some("18446744074697205936")
+        );
     }
 }

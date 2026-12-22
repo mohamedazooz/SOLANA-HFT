@@ -48,6 +48,30 @@ fn is_size_invariant_token_extension_error(error: &ArbError) -> bool {
         || message.contains("unsupported token-2022 extension")
 }
 
+/// Errors that cannot be cured by probing another loan size.
+///
+/// Token-extension rejections hold for every input size. Empty-liquidity /
+/// missing-bin-array / missing-tick errors are only treated as terminal across
+/// the whole search once the smallest allowed loan size fails, so a large
+/// candidate exceeding pool depth can still fall back to smaller amounts.
+pub(crate) fn is_size_invariant_quote_error(
+    error: &ArbError,
+    amount: u64,
+    min_loan_amount: u64,
+) -> bool {
+    if is_size_invariant_token_extension_error(error) {
+        return true;
+    }
+    if amount > min_loan_amount {
+        return false;
+    }
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("pool out of liquidity")
+        || message.contains("no bin array with liquidity")
+        || message.contains("no initialized tick in range")
+        || message.contains("insufficient bin array")
+}
+
 /// BPS granularity of a discrete price step (`step multiplier = 1 + bps/10_000`).
 const STEP_BPS_SCALE: u128 = 10_000;
 /// Q64.64 fixed-point one.
@@ -628,9 +652,10 @@ where
             Err(error) => {
                 let reason = error.to_string();
                 // Token-extension capability is independent of principal
-                // size. Re-quoting hundreds of amounts cannot make an
-                // unsupported hook or extension executable.
-                if is_size_invariant_token_extension_error(&error) {
+                // size, and an empty-pool failure at the minimum loan size
+                // proves no larger candidate can succeed. Stop immediately
+                // instead of burning the remaining quote budget on doomed sizes.
+                if is_size_invariant_quote_error(&error, amount, bounds.min_loan_amount) {
                     *budget = 0;
                 }
                 if first_infeasible_reason.is_none() {
@@ -2112,7 +2137,7 @@ mod tests {
 
 #[cfg(test)]
 mod token_extension_rejection_tests {
-    use super::is_size_invariant_token_extension_error;
+    use super::{is_size_invariant_quote_error, is_size_invariant_token_extension_error};
     use arb_errors::{ArbError, RiskRejection};
 
     #[test]
@@ -2127,5 +2152,17 @@ mod token_extension_rejection_tests {
         assert!(is_size_invariant_token_extension_error(&active_hook));
         assert!(is_size_invariant_token_extension_error(&unknown_extension));
         assert!(!is_size_invariant_token_extension_error(&amount_failure));
+    }
+
+    #[test]
+    fn empty_pool_liquidity_at_min_loan_aborts_but_larger_amount_continues() {
+        let empty = ArbError::Protocol("dlmm quote_exact_in: Pool out of liquidity".into());
+        let missing_bins =
+            ArbError::Protocol("pool X: no bin array with liquidity within take range 16".into());
+        assert!(is_size_invariant_quote_error(&empty, 2, 2));
+        assert!(is_size_invariant_quote_error(&missing_bins, 2, 2));
+        // At a larger size, smaller candidates may still succeed.
+        assert!(!is_size_invariant_quote_error(&empty, 10_000, 2));
+        assert!(!is_size_invariant_quote_error(&missing_bins, 10_000, 2));
     }
 }

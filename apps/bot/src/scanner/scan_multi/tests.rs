@@ -1465,6 +1465,14 @@ fn pool_drift_error_asks_for_a_fresh_snapshot_retry() {
         .contains("changed while discovering its quote account set"));
 }
 
+#[test]
+fn speculative_pool_watch_limit_reserves_dynamic_tick_and_bin_headroom() {
+    assert_eq!(run::speculative_pool_watch_subscription_limit(0), 0);
+    assert_eq!(run::speculative_pool_watch_subscription_limit(1), 1);
+    assert_eq!(run::speculative_pool_watch_subscription_limit(320), 160);
+    assert_eq!(run::speculative_pool_watch_subscription_limit(1_200), 600);
+}
+
 struct EnvRestore {
     previous: Vec<(&'static str, Option<String>)>,
 }
@@ -1489,4 +1497,86 @@ impl Drop for EnvRestore {
             }
         }
     }
+}
+
+#[test]
+fn dead_pool_blacklist_quarantines_only_offending_pool_and_expires() {
+    let dead_pool = Pubkey::new_unique();
+    let healthy_pool = Pubkey::new_unique();
+    let loan_mint = Pubkey::new_unique();
+    let mid_mint = Pubkey::new_unique();
+    let candidate = Candidate {
+        flash_reserve: Pubkey::new_unique(),
+        wsol_reserve: None,
+        loan_mint,
+        mid_mint,
+        pool_a: dead_pool,
+        pool_a_dex: "Meteora-DLMM",
+        pool_a_rank: 100,
+        pool_b: healthy_pool,
+        pool_b_dex: "Raydium-CLMM",
+        pool_b_rank: 100,
+        route_hops: vec![
+            RouteHop {
+                pool: dead_pool,
+                direction: arb_strategy::LegDirection {
+                    swap_for_y: arb_types::SwapForY::X_TO_Y,
+                    input_mint: loan_mint,
+                    output_mint: mid_mint,
+                },
+            },
+            RouteHop {
+                pool: healthy_pool,
+                direction: arb_strategy::LegDirection {
+                    swap_for_y: arb_types::SwapForY::Y_TO_X,
+                    input_mint: mid_mint,
+                    output_mint: loan_mint,
+                },
+            },
+        ],
+        route_dexes: vec!["Meteora-DLMM", "Raydium-CLMM"],
+        route_ranks: vec![100, 100],
+    };
+
+    assert!(super::run::is_dead_pool_rejection_code(
+        "insufficient_bin_array_coverage"
+    ));
+    assert!(super::run::is_dead_pool_rejection_code(
+        "no_initialized_tick_in_range"
+    ));
+    assert!(!super::run::is_dead_pool_rejection_code(
+        "stale_or_incoherent_state"
+    ));
+    assert!(!super::run::is_dead_pool_rejection_code("marginal_spread"));
+
+    let bin_reason = format!(
+        "risk rejection: pool inactive or incompatible: pool {dead_pool}: no bin array with liquidity within take range 16"
+    );
+    assert_eq!(
+        super::run::dead_pool_pubkey_from_reason(&bin_reason, &candidate),
+        Some(dead_pool)
+    );
+    assert_eq!(
+        super::run::dead_pool_pubkey_from_reason("snapshot stale: age 3 slots", &candidate),
+        None
+    );
+
+    let now = Instant::now();
+    let mut blacklist = HashMap::new();
+    blacklist.insert(dead_pool, now + Duration::from_secs(60));
+    assert!(super::run::candidate_has_active_dead_pool(
+        &candidate,
+        &mut blacklist,
+        now
+    ));
+    assert!(blacklist.contains_key(&dead_pool));
+    assert!(!blacklist.contains_key(&healthy_pool));
+
+    // After TTL expiry, the pool is evicted and eligible again.
+    assert!(!super::run::candidate_has_active_dead_pool(
+        &candidate,
+        &mut blacklist,
+        now + Duration::from_secs(61)
+    ));
+    assert!(blacklist.is_empty());
 }

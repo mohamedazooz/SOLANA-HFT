@@ -205,15 +205,17 @@ impl JitoRateLimiter {
 /// - V1 <= 1,232 bytes: established Block Engine path.
 /// - V1 > 1,232 and <= 4,096 bytes: allowlisted BAM DBI JSON-RPC path.
 /// - Any non-V1 envelope or V1 transaction > 4,096 bytes: reject before network I/O.
+#[derive(Clone)]
 pub struct JitoBundleDispatcher {
     block_engine_url: String,
     fallback_block_engine_urls: Vec<String>,
     block_engine_auth_uuid: Option<String>,
     dbi: Option<JitoDbiEndpoint>,
     agent: ureq::Agent,
-    rate_limiter: JitoRateLimiter,
+    rate_limiter: std::sync::Arc<JitoRateLimiter>,
 }
 
+#[derive(Clone)]
 struct JitoDbiEndpoint {
     url: String,
     auth_uuid: String,
@@ -277,7 +279,7 @@ impl JitoBundleDispatcher {
             block_engine_auth_uuid: None,
             dbi: None,
             agent,
-            rate_limiter: JitoRateLimiter::block_engine_default(),
+            rate_limiter: std::sync::Arc::new(JitoRateLimiter::block_engine_default()),
         }
     }
 
@@ -435,22 +437,53 @@ impl JitoBundleDispatcher {
         }
         match route {
             JitoBundleRoute::BlockEngine => {
-                let auth = self.block_engine_auth_uuid.as_deref();
-                let mut last_err = self.send_bundle(&self.block_engine_url, txs_b64, auth);
-                if last_err.is_ok() {
-                    return last_err;
+                // Regional race: the identical signed transactions yield
+                // the identical bundle id (sha256 of signatures) in every
+                // region, and Jito dedupes across regions, so submitting
+                // to the primary and all fallbacks in parallel is safe
+                // and cuts tail latency versus sequential failover (a
+                // dead primary otherwise burns a full request timeout
+                // before the first fallback is attempted). Per-endpoint
+                // rate limiting still applies inside send_bundle.
+                let auth = self.block_engine_auth_uuid.clone();
+                let mut endpoints = vec![self.block_engine_url.clone()];
+                endpoints.extend(self.fallback_block_engine_urls.iter().cloned());
+                if endpoints.len() == 1 {
+                    return self.send_bundle(&endpoints[0], txs_b64, auth.as_deref());
                 }
-                for fallback in &self.fallback_block_engine_urls {
-                    match self.send_bundle(fallback, txs_b64, auth) {
-                        Ok(id) => return Ok(id),
-                        Err(err) => last_err = Err(err),
+                let shared_txs: std::sync::Arc<Vec<String>> =
+                    std::sync::Arc::new(txs_b64.iter().map(|tx| (*tx).to_string()).collect());
+                let total = endpoints.len();
+                let (tx, rx) = std::sync::mpsc::channel::<ArbResult<String>>();
+                for url in endpoints {
+                    let dispatcher = self.clone();
+                    let txs = std::sync::Arc::clone(&shared_txs);
+                    let auth = auth.clone();
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let refs: Vec<&str> = txs.iter().map(String::as_str).collect();
+                        let _ = tx.send(dispatcher.send_bundle(&url, &refs, auth.as_deref()));
+                    });
+                }
+                let mut last_err: Option<ArbError> = None;
+                let mut failures = 0usize;
+                while failures < total {
+                    match rx.recv() {
+                        Ok(Ok(bundle_id)) => return Ok(bundle_id),
+                        Ok(Err(err)) => {
+                            failures += 1;
+                            last_err = Some(err);
+                        }
+                        Err(_) => break,
                     }
                 }
-                last_err
+                Err(last_err.unwrap_or_else(|| {
+                    ArbError::Executor("Jito dispatch failed on all endpoints".into())
+                }))
             }
             JitoBundleRoute::BamDbi => {
                 let dbi = self.dbi.as_ref().ok_or_else(|| ArbError::Executor(format!(
-                    "{max_len}-byte v1 transaction requires BAM DBI; configure JITO_DBI_URL and JITO_DBI_UUID. The Block Engine small-packet route remains limited to 1232 bytes"
+                    "{max_len}-byte v1 transaction requires BAM DBI; configure JITO_DBI_URL and JITO_DBI_UUID. The Block Engine small-packet route remains limited to 1232 bytes. This DBI route is operator-confirmed only (not documented on public Jito docs)."
                 )))?;
                 self.send_bundle(&dbi.url, txs_b64, Some(&dbi.auth_uuid))
             }
@@ -640,8 +673,8 @@ pub mod funnel;
 pub mod landing;
 pub mod loop_eval;
 pub mod metrics;
-pub mod priority_fee;
 pub mod tip_floor;
+pub mod v1_priority;
 
 pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
@@ -799,15 +832,44 @@ impl Executor {
                     if let Some(sink) = &self.submission_intent_sink {
                         sink.before_dispatch(&signature)?;
                     }
-                    let bundle_id = dispatcher.dispatch(&tx_b64)?;
-                    if let Some(sink) = &self.submission_intent_sink {
-                        sink.after_bundle_dispatch(&signature, &bundle_id)?;
+                    match dispatcher.dispatch(&tx_b64) {
+                        Ok(bundle_id) => {
+                            if let Some(sink) = &self.submission_intent_sink {
+                                sink.after_bundle_dispatch(&signature, &bundle_id)?;
+                            }
+                            return Ok(ExecutionOutcome::BundleSubmitted {
+                                bundle_id,
+                                signature,
+                                units_consumed: report.units_consumed,
+                            });
+                        }
+                        Err(bundle_err) => {
+                            // Unified submission: fall back to direct RPC
+                            // with the *identical* signed wire. Same
+                            // signature => the network dedupes, so this
+                            // cannot double-execute even if a region
+                            // accepted the bundle ambiguously. The
+                            // durable intent for this signature was
+                            // already recorded above; do not journal twice.
+                            let rpc_signature =
+                                submitter.submit_signed_wire(&admitted, sealed, &tx_b64)?;
+                            if rpc_signature.to_string() != signature {
+                                return Err(ArbError::Executor(
+                                    "bundle fallback signature differs from the durably journaled signed V1 payload"
+                                        .into(),
+                                ));
+                            }
+                            tracing::warn!(
+                                signature = %signature,
+                                error = %bundle_err,
+                                "Jito bundle dispatch failed; fell back to direct RPC with identical signed wire"
+                            );
+                            return Ok(ExecutionOutcome::Submitted {
+                                signature,
+                                units_consumed: report.units_consumed,
+                            });
+                        }
                     }
-                    return Ok(ExecutionOutcome::BundleSubmitted {
-                        bundle_id,
-                        signature,
-                        units_consumed: report.units_consumed,
-                    });
                 }
                 verify_intact(&admitted)?;
                 let wire = submitter.signed_wire(&admitted, sealed)?;
@@ -1551,6 +1613,17 @@ mod tests {
     }
 
     #[test]
+    fn large_v1_without_dbi_fails_fast_with_actionable_error() {
+        let dispatcher = JitoBundleDispatcher::new("http://127.0.0.1:1/api/v1/bundles".into());
+        let wire = vec![0x81u8; 1_233];
+        let err = dispatcher.dispatch(&BASE64.encode(wire)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("1233-byte v1 transaction requires BAM DBI"));
+        assert!(msg.contains("configure JITO_DBI_URL and JITO_DBI_UUID"));
+        assert!(msg.contains("operator-confirmed only"));
+    }
+
+    #[test]
     fn jito_bundle_dispatcher_routes_supported_signed_wire_and_reports_bundle() {
         let dispatch_calls = Arc::new(AtomicUsize::new(0));
         let submit_calls = Arc::new(AtomicUsize::new(0));
@@ -1606,6 +1679,66 @@ mod tests {
             0,
             "no direct RPC fallback"
         );
+    }
+
+    struct FailingDispatcher {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl BundleDispatcher for FailingDispatcher {
+        fn dispatch(&self, _tx_b64: &str) -> ArbResult<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ArbError::Executor("all regions unreachable".into()))
+        }
+    }
+
+    #[test]
+    fn bundle_dispatch_failure_falls_back_to_rpc_same_signature() {
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let simulation_calls = Arc::new(AtomicUsize::new(0));
+        let (composed, sealed_tx, signer_policy) = live_fixture();
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::clone(&simulation_calls),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy)
+        .with_bundle_dispatcher(Box::new(FailingDispatcher {
+            calls: Arc::clone(&dispatch_calls),
+        }));
+        let outcome = exec
+            .execute(
+                &test_plan(),
+                &empty_view(),
+                1,
+                &composed,
+                &sealed_tx,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .expect("bundle failure falls back to RPC with identical wire");
+        match outcome {
+            ExecutionOutcome::Submitted {
+                signature,
+                units_consumed,
+            } => {
+                assert_eq!(signature, Signature::from([7u8; 64]).to_string());
+                assert_eq!(units_consumed, 100);
+            }
+            other => panic!("expected RPC fallback outcome, got {other:?}"),
+        }
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1762,6 +1895,79 @@ mod tests {
                 },
             )]),
         )
+    }
+
+    #[test]
+    fn jito_dispatch_races_regions_and_first_success_wins() {
+        use std::io::{Read, Write};
+        fn serve_once(
+            listener: TcpListener,
+            delay_ms: u64,
+            bundle_id: &'static str,
+        ) -> thread::JoinHandle<()> {
+            thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let header_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let body_start = header_end + 4;
+                while request.len() < body_start + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                if delay_ms > 0 {
+                    thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                let body = json!({"jsonrpc":"2.0","id":1,"result":bundle_id}).to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            })
+        }
+
+        let slow_listener = TcpListener::bind("127.0.0.1:0").expect("bind slow");
+        let slow_url = format!("http://{}", slow_listener.local_addr().unwrap());
+        let fast_listener = TcpListener::bind("127.0.0.1:0").expect("bind fast");
+        let fast_url = format!("http://{}", fast_listener.local_addr().unwrap());
+        let slow_handle = serve_once(slow_listener, 1_500, "bundle-slow");
+        let fast_handle = serve_once(fast_listener, 0, "bundle-fast");
+
+        let dispatcher = JitoBundleDispatcher::new(slow_url).with_fallback_urls(vec![fast_url]);
+        let tx_b64 = BASE64.encode(vec![0x81u8; 200]);
+        let started = std::time::Instant::now();
+        let bundle_id = dispatcher
+            .dispatch_bundle(std::slice::from_ref(&tx_b64.as_str()))
+            .expect("fast fallback region wins the race");
+        let elapsed = started.elapsed();
+        assert_eq!(bundle_id, "bundle-fast");
+        assert!(
+            elapsed < std::time::Duration::from_millis(1_200),
+            "parallel dispatch must not wait for the slow primary: {elapsed:?}"
+        );
+        fast_handle.join().unwrap();
+        slow_handle.join().unwrap();
     }
 
     #[test]

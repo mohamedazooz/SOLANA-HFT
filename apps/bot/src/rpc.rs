@@ -4,8 +4,7 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError, ProviderError};
 use arb_executor::landing::{LandingStatus, LandingStatusSource, SubmissionRef};
-use arb_executor::priority_fee::PriorityFeeSource;
-use arb_executor::tip_floor::TipFloorSource;
+use arb_executor::tip_floor::{TipFloorSnapshot, TipFloorSource};
 use arb_executor::{JitoRateLimiter, MAX_JITO_STATUS_BUNDLE_IDS};
 use arb_provider::{AccountFetcher, PooledRpcTransport, ProviderRegistry, RpcTransportPolicy};
 use arb_tx::{keypair_v1_from_bytes, KeypairV1};
@@ -75,7 +74,28 @@ impl AccountFetcher for FailoverRpcFetcher {
 }
 
 pub(crate) fn provider_transport_error(url: &str, error: impl std::fmt::Display) -> ArbError {
-    let message = error.to_string().replace(url, &redacted_url(url));
+    let raw = error.to_string();
+    let redacted = redacted_url(url);
+    let mut message = raw.replace(url, &redacted);
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message.as_str();
+    while let Some(start) = ["https://", "http://", "wss://", "ws://"]
+        .iter()
+        .filter_map(|scheme| rest.find(scheme))
+        .min()
+    {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .char_indices()
+            .find(|(_, c)| c.is_whitespace() || matches!(*c, ',' | ';' | ')' | ']' | '}' | '|'))
+            .map(|(i, _)| i)
+            .unwrap_or(after.len());
+        out.push_str(&redacted_url(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    message = out;
     ArbError::Provider(ProviderError::Transport(message))
 }
 
@@ -213,63 +233,6 @@ impl RpcFetcher {
             }
         }
         Ok((latest_slot, all_snapshots))
-    }
-}
-
-/// Live priority-fee source: `getRecentPrioritizationFees` returns
-/// micro-lamports per compute unit. The engine converts the percentile to a
-/// v1 total and caps it. Samples are cached for `refresh_ms` so a busy
-/// WebSocket loop does not issue one RPC per account update.
-pub(crate) struct RpcPriorityFeeSource {
-    pub(crate) transport: Arc<PooledRpcTransport>,
-    pub(crate) refresh_ms: u64,
-    pub(crate) cache: std::sync::Mutex<Option<PriorityFeeCache>>,
-}
-
-/// Cached samples plus the exact account set they were sampled for. Fee
-/// markets are per-account, so a cache entry is only valid for the same
-/// writable set; otherwise a hot pool pair would silently reuse another
-/// pair's fee distribution.
-pub(crate) struct PriorityFeeCache {
-    accounts: Vec<Pubkey>,
-    fetched_at_ms: u64,
-    samples: Vec<u64>,
-}
-
-impl PriorityFeeSource for RpcPriorityFeeSource {
-    fn recent_priority_fees(&self, writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
-        let now = now_ms();
-        if let Ok(guard) = self.cache.lock() {
-            if let Some(cached) = guard.as_ref() {
-                if cached.accounts == writable_accounts
-                    && now.saturating_sub(cached.fetched_at_ms) < self.refresh_ms
-                {
-                    return Ok(cached.samples.clone());
-                }
-            }
-        }
-
-        let accounts: Vec<String> = writable_accounts.iter().map(ToString::to_string).collect();
-        let result = self
-            .transport
-            .call_with_failover("getRecentPrioritizationFees", json!([accounts]))?;
-        let samples = result.as_array().ok_or_else(|| {
-            ArbError::Provider(ProviderError::Transport(
-                "getRecentPrioritizationFees: result is not an array".to_string(),
-            ))
-        })?;
-        let samples: Vec<u64> = samples
-            .iter()
-            .filter_map(|entry| entry.get("prioritizationFee").and_then(|fee| fee.as_u64()))
-            .collect();
-        if let Ok(mut guard) = self.cache.lock() {
-            *guard = Some(PriorityFeeCache {
-                accounts: writable_accounts.to_vec(),
-                fetched_at_ms: now,
-                samples: samples.clone(),
-            });
-        }
-        Ok(samples)
     }
 }
 
@@ -623,13 +586,19 @@ pub(crate) fn new_rpc(url: &str, timeout: Duration) -> RpcClient {
 const JITO_TIP_FLOOR_URL: &str = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
 const JITO_TIP_FLOOR_REFRESH_MS: u64 = 10_000;
 
-/// Cached HTTP poller for Jito's live tip-floor API (`landed_tips_50th_percentile`).
-/// Failures cache `None` for the refresh window so offline/shadow runs never block.
+/// Cached HTTP poller for Jito's live tip-floor API.
+///
+/// The API publishes landed-tip percentiles (p50/p75/p95) plus an EMA of the
+/// p50. Every value is retained in a [`TipFloorSnapshot`] so the executor can
+/// use p75 as its competitive baseline, p95 only when configured, and never
+/// mistake the quiet-window p50 (= the 1,000-lamport protocol minimum) for a
+/// clearing price. Failures cache `None` for the refresh window so
+/// offline/shadow runs never block.
 pub(crate) struct JitoTipFloorSource {
     agent: ureq::Agent,
     url: String,
     refresh_ms: u64,
-    cache: Mutex<Option<(u64, Option<u64>)>>,
+    cache: Mutex<Option<(u64, Option<TipFloorSnapshot>)>>,
 }
 
 impl JitoTipFloorSource {
@@ -649,6 +618,12 @@ impl JitoTipFloorSource {
 
 impl TipFloorSource for JitoTipFloorSource {
     fn tip_floor_lamports(&self) -> ArbResult<Option<u64>> {
+        Ok(self
+            .tip_floor_snapshot()?
+            .map(|snapshot| snapshot.p75_lamports.max(snapshot.p50_lamports)))
+    }
+
+    fn tip_floor_snapshot(&self) -> ArbResult<Option<TipFloorSnapshot>> {
         let now = now_ms();
         if let Ok(guard) = self.cache.lock() {
             if let Some((fetched_at_ms, cached)) = *guard {
@@ -662,8 +637,27 @@ impl TipFloorSource for JitoTipFloorSource {
                 Ok(body) => body
                     .as_array()
                     .and_then(|arr| arr.first())
-                    .and_then(|entry| entry.get("landed_tips_50th_percentile"))
-                    .and_then(parse_sol_value_to_lamports),
+                    .and_then(|entry| {
+                        let read = |key: &str| entry.get(key).and_then(parse_sol_value_to_lamports);
+                        let p50 = read("landed_tips_50th_percentile");
+                        let p75 = read("landed_tips_75th_percentile");
+                        let p95 = read("landed_tips_95th_percentile");
+                        // Any one published percentile keeps the snapshot usable.
+                        if p50.is_none() && p75.is_none() && p95.is_none() {
+                            return None;
+                        }
+                        Some(TipFloorSnapshot {
+                            p50_lamports: p50.unwrap_or(0),
+                            p75_lamports: p75.or(p50).unwrap_or(0),
+                            p95_lamports: p95.or(p75).or(p50).unwrap_or(0),
+                            ema_p50_lamports: read("ema_landed_tips_50th_percentile")
+                                .or(p50)
+                                .unwrap_or(0),
+                            fetched_at_ms: now,
+                            ttl_ms: self.refresh_ms,
+                            leader_available: None,
+                        })
+                    }),
                 Err(err) => {
                     warn!(error = %err, "failed to parse Jito tip_floor JSON");
                     None

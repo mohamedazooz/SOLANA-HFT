@@ -428,6 +428,58 @@ pub(super) fn discover_mainnet_inventory(
     Ok((pools, reserves))
 }
 
+fn parse_program_account_rpc_limits(
+    timeout_ms: Option<&str>,
+    attempts_per_provider: Option<&str>,
+) -> Result<(Duration, u32), String> {
+    const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+    const MIN_TIMEOUT_MS: u64 = 1_000;
+    const MAX_TIMEOUT_MS: u64 = 60_000;
+    const DEFAULT_ATTEMPTS: u32 = 2;
+    const MAX_ATTEMPTS: u32 = 4;
+
+    let timeout_ms = timeout_ms
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| "DISCOVERY_RPC_REQUEST_TIMEOUT_MS must be an integer".to_string())
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_TIMEOUT_MS);
+    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(format!(
+            "DISCOVERY_RPC_REQUEST_TIMEOUT_MS must be in {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS} ms"
+        ));
+    }
+
+    let attempts = attempts_per_provider
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            value.trim().parse::<u32>().map_err(|_| {
+                "DISCOVERY_RPC_MAX_ATTEMPTS_PER_PROVIDER must be an integer".to_string()
+            })
+        })
+        .transpose()?
+        .unwrap_or(DEFAULT_ATTEMPTS);
+    if !(1..=MAX_ATTEMPTS).contains(&attempts) {
+        return Err(format!(
+            "DISCOVERY_RPC_MAX_ATTEMPTS_PER_PROVIDER must be in 1..={MAX_ATTEMPTS}"
+        ));
+    }
+
+    Ok((Duration::from_millis(timeout_ms), attempts))
+}
+
+fn configured_program_account_rpc_limits() -> Result<(Duration, u32), Box<dyn Error>> {
+    let timeout_ms = std::env::var("DISCOVERY_RPC_REQUEST_TIMEOUT_MS").ok();
+    let attempts = std::env::var("DISCOVERY_RPC_MAX_ATTEMPTS_PER_PROVIDER").ok();
+    parse_program_account_rpc_limits(timeout_ms.as_deref(), attempts.as_deref())
+        .map_err(std::io::Error::other)
+        .map_err(Into::into)
+}
+
 pub(super) fn fetch_program_accounts(
     rpc_urls: &[String],
     program_id: Pubkey,
@@ -435,6 +487,12 @@ pub(super) fn fetch_program_accounts(
     data_size: usize,
     label: &str,
 ) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
+    let (request_timeout, attempts_per_provider) = configured_program_account_rpc_limits()?;
+    eprintln!(
+        "{label}: querying {} RPC providers with timeout_ms={} attempts_per_provider={attempts_per_provider}",
+        rpc_urls.len(),
+        request_timeout.as_millis()
+    );
     let config = RpcProgramAccountsConfig {
         filters: Some(vec![
             RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
@@ -453,10 +511,10 @@ pub(super) fn fetch_program_accounts(
     for (provider_index, url) in rpc_urls.iter().enumerate() {
         let rpc = RpcClient::new_with_timeout_and_commitment(
             url.clone(),
-            Duration::from_secs(30),
+            request_timeout,
             CommitmentConfig::confirmed(),
         );
-        for attempt in 0..4u32 {
+        for attempt in 0..attempts_per_provider {
             match rpc.get_program_accounts_with_config(&program_id, config.clone()) {
                 Ok(accounts) => {
                     eprintln!(
@@ -473,7 +531,7 @@ pub(super) fn fetch_program_accounts(
                         provider_index + 1,
                         attempt + 1
                     ));
-                    if attempt < 3 {
+                    if attempt + 1 < attempts_per_provider {
                         std::thread::sleep(Duration::from_millis(750 * u64::from(attempt + 1)));
                     }
                 }
@@ -1018,9 +1076,13 @@ pub(super) fn load_targeted_inventory() -> Result<(Vec<Pool>, Vec<LoanReserve>),
 fn intern_inventory_dex(dex: &str) -> &'static str {
     match dex {
         "Meteora-DLMM" => "Meteora-DLMM",
+        "DAMM-V1" => "DAMM-V1",
+        "DLMM-Pro" => "DLMM-Pro",
         "DAMM-V2" => "DAMM-V2",
         "Raydium-CLMM" => "Raydium-CLMM",
         "Raydium-CPMM" => "Raydium-CPMM",
+        "Raydium-AMMv4" => "Raydium-AMMv4",
+        "Raydium-Stable" => "Raydium-Stable",
         "Orca-Whirlpool" => "Orca-Whirlpool",
         "Pump" => "Pump",
         _ => "Unknown",
@@ -1168,6 +1230,37 @@ where
         }
     }
     (newly_dirty, coalesced)
+}
+
+#[cfg(test)]
+mod program_account_rpc_limit_tests {
+    use super::parse_program_account_rpc_limits;
+
+    #[test]
+    fn uses_bounded_discovery_rpc_defaults() {
+        let (timeout, attempts) = parse_program_account_rpc_limits(None, None)
+            .expect("default discovery RPC limits should be valid");
+        assert_eq!(timeout.as_millis(), 20_000);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn accepts_explicit_discovery_rpc_limits_within_bounds() {
+        let (timeout, attempts) = parse_program_account_rpc_limits(Some("15000"), Some("3"))
+            .expect("explicit discovery RPC limits should be valid");
+        assert_eq!(timeout.as_millis(), 15_000);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn rejects_invalid_discovery_rpc_timeout_and_retry_limits() {
+        assert!(parse_program_account_rpc_limits(Some("999"), Some("2")).is_err());
+        assert!(parse_program_account_rpc_limits(Some("60001"), Some("2")).is_err());
+        assert!(parse_program_account_rpc_limits(Some("invalid"), Some("2")).is_err());
+        assert!(parse_program_account_rpc_limits(Some("20000"), Some("0")).is_err());
+        assert!(parse_program_account_rpc_limits(Some("20000"), Some("5")).is_err());
+        assert!(parse_program_account_rpc_limits(Some("20000"), Some("bad")).is_err());
+    }
 }
 
 #[cfg(test)]

@@ -272,16 +272,25 @@ impl SignerPolicy {
         }
 
         // Fail-closed resource limits: v1 budgets zero when unset.
-        let cu = msg.config.compute_unit_limit.unwrap_or(0);
+        let Some(cu) = msg.config.compute_unit_limit else {
+            return Err(violation(
+                "sealed v1 message has unset compute_unit_limit (v1 budgets zero when unset)",
+            ));
+        };
         if cu == 0 || cu > MAX_COMPUTE_UNIT_LIMIT {
             return Err(ArbError::Transaction(TransactionError::ComputeBudget {
                 cu,
                 max: MAX_COMPUTE_UNIT_LIMIT,
             }));
         }
-        if msg.config.loaded_accounts_data_size_limit.unwrap_or(0) == 0 {
+        let Some(loaded_limit) = msg.config.loaded_accounts_data_size_limit else {
             return Err(violation(
-                "sealed v1 message has no loaded-accounts data size limit",
+                "sealed v1 message has unset loaded_accounts_data_size_limit",
+            ));
+        };
+        if loaded_limit == 0 {
+            return Err(violation(
+                "sealed v1 message has zero loaded_accounts_data_size_limit",
             ));
         }
 
@@ -913,6 +922,42 @@ pub fn compose_flash_arb_with_options(
     min_amount_out_b: u64,
     options: ComposeOptions,
 ) -> ArbResult<ComposedFlashArb> {
+    plan.flash_terms.validate()?;
+    if plan.flash_terms.principal != plan.loan_amount
+        || plan.flash_terms.mint != plan.loop_def.loan_mint
+        || plan.flash_terms.total_repayment()? != plan.total_repayment
+    {
+        return Err(ArbError::Protocol(
+            "evaluated two-leg plan does not match its flash-loan terms".into(),
+        ));
+    }
+    plan.leg_a.validate_exact_in(
+        plan.loan_amount,
+        &plan.leg_a_direction.input_mint,
+        &plan.leg_a_direction.output_mint,
+        plan.leg_a_direction.swap_for_y,
+    )?;
+    plan.leg_b.validate_exact_in(
+        plan.leg_a.amount_out,
+        &plan.leg_b_direction.input_mint,
+        &plan.leg_b_direction.output_mint,
+        plan.leg_b_direction.swap_for_y,
+    )?;
+    if plan.leg_a_direction.input_mint != plan.loop_def.loan_mint
+        || plan.leg_a_direction.output_mint != plan.leg_b_direction.input_mint
+        || plan.leg_b_direction.output_mint != plan.loop_def.loan_mint
+    {
+        return Err(ArbError::Routing(
+            "two-leg plan mint chain does not close on the flash-loan mint".into(),
+        ));
+    }
+    if min_amount_out_a > plan.leg_a.amount_out || min_amount_out_b > plan.leg_b.amount_out {
+        return Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(
+                "minimum output exceeds the evaluated quote".into(),
+            ),
+        ));
+    }
     validate_composition_cost_caps(
         priority_fee_lamports,
         tip.as_ref().map(|t| t.lamports),
@@ -1053,6 +1098,15 @@ pub fn compose_multi_hop_flash_arb(
     min_amounts_out: &[u64],
     options: ComposeOptions,
 ) -> ArbResult<ComposedFlashArb> {
+    plan.flash_terms.validate()?;
+    if plan.flash_terms.principal != plan.loan_amount
+        || plan.flash_terms.mint != plan.route.loan_mint
+        || plan.flash_terms.total_repayment()? != plan.total_repayment
+    {
+        return Err(ArbError::Protocol(
+            "evaluated multi-hop plan does not match its flash-loan terms".into(),
+        ));
+    }
     let hop_count = plan.route.hops.len();
     if hop_count < 2 || plan.legs.len() != hop_count {
         return Err(ArbError::Routing(format!(
@@ -1066,6 +1120,42 @@ pub fn compose_multi_hop_flash_arb(
             "min_amounts_out len {} != hop_count {hop_count}",
             min_amounts_out.len()
         )));
+    }
+    if plan.route.hops.first().map(|hop| hop.direction.input_mint) != Some(plan.route.loan_mint)
+        || plan.route.hops.last().map(|hop| hop.direction.output_mint) != Some(plan.route.loan_mint)
+        || plan
+            .route
+            .hops
+            .windows(2)
+            .any(|pair| pair[0].direction.output_mint != pair[1].direction.input_mint)
+    {
+        return Err(ArbError::Routing(
+            "multi-hop plan mint chain is not continuous and closed".into(),
+        ));
+    }
+    let mut expected_input = plan.loan_amount;
+    for (idx, (hop, quote)) in plan.route.hops.iter().zip(&plan.legs).enumerate() {
+        quote
+            .validate_exact_in(
+                expected_input,
+                &hop.direction.input_mint,
+                &hop.direction.output_mint,
+                hop.direction.swap_for_y,
+            )
+            .map_err(|error| {
+                ArbError::Routing(format!(
+            "multi-hop leg {idx} no longer matches its evaluated exact-in contract: {error}"
+        ))
+            })?;
+        if min_amounts_out[idx] > quote.amount_out {
+            return Err(ArbError::Risk(
+                arb_errors::RiskRejection::TransactionConstraints(format!(
+                    "leg {idx} minimum output {} exceeds evaluated quote {}",
+                    min_amounts_out[idx], quote.amount_out
+                )),
+            ));
+        }
+        expected_input = quote.amount_out;
     }
     if accounts.intermediate_atas.len() != hop_count - 1 {
         return Err(ArbError::Routing(format!(
@@ -1379,6 +1469,8 @@ mod tests {
     }
 
     fn plan_with_cost(cost: u64) -> ArbPlan {
+        let loan_mint = Pubkey::new_unique();
+        let mid_mint = Pubkey::new_unique();
         let provenance = QuoteProvenance {
             slot: arb_types::Slot(1),
             provider: arb_types::ProviderId::new("test"),
@@ -1410,30 +1502,33 @@ mod tests {
             principal: 1,
             repay_amount: 1,
             origination_fee: 0,
-            mint: Pubkey::new_unique(),
+            mint: loan_mint,
             required_accounts: vec![],
             provenance,
         };
         ArbPlan {
             loop_def: arb_strategy::ArbLoop {
                 flash_reserve: Pubkey::new_unique(),
-                loan_mint: Pubkey::new_unique(),
+                loan_mint,
                 pool_a: Pubkey::new_unique(),
                 pool_b: Pubkey::new_unique(),
             },
             loan_amount: 1,
             flash_terms: terms,
             leg_a: quote.clone(),
-            leg_b: quote,
+            leg_b: ProtocolQuote {
+                swap_for_y: SwapForY::Y_TO_X,
+                ..quote
+            },
             leg_a_direction: arb_strategy::LegDirection {
                 swap_for_y: SwapForY::X_TO_Y,
-                input_mint: Pubkey::new_unique(),
-                output_mint: Pubkey::new_unique(),
+                input_mint: loan_mint,
+                output_mint: mid_mint,
             },
             leg_b_direction: arb_strategy::LegDirection {
                 swap_for_y: SwapForY::Y_TO_X,
-                input_mint: Pubkey::new_unique(),
-                output_mint: Pubkey::new_unique(),
+                input_mint: mid_mint,
+                output_mint: loan_mint,
             },
             total_repayment: 1,
             cost_lamports: cost,

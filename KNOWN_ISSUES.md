@@ -4,6 +4,34 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `1c11b813`.
 Earlier-session findings (fixed at prior baselines) are kept at the bottom for
 history; their baselines are noted inline.
 
+## Fixed 2026-12-22 (all-adapters/canary execution, gate G1)
+
+### O-001 · S1 · `sendTransaction` blind-retried after ambiguous failure — **FIXED**
+- **Where:** `crates/arb-provider/src/rpc_transport.rs::call_with_failover`,
+  `apps/bot/src/transports.rs::send_signed_wire` (fallback removed),
+  `apps/bot/src/bootstrap.rs` (dead `rpc_url` field removed).
+- **Evidence:** A failed `call_with_failover("sendTransaction", …)` was
+  followed by `.or_else(|_| transport.call_url(rpc_url, "sendTransaction", …))`,
+  and `call_with_failover` itself advanced to the next endpoint after any
+  network attempt. On an ambiguous outcome (timeout/close after the bytes
+  reached the wire) the same signed transaction could be dispatched twice.
+- **Fix:** `sendTransaction` is single-attempt in the pooled transport:
+  once a network attempt is made, its outcome is final. Endpoint
+  *selection* failures before any byte is sent (cooldown, quota,
+  unsupported method) still advance to the next healthy endpoint. The bot
+  submitter no longer has a `call_url` fallback; ambiguous failures surface
+  to the caller, which reconciles the pre-dispatch durable journal entry
+  by signature instead of resubmitting.
+- **Tests:**
+  `send_transaction_never_blind_retries_after_ambiguous_failure`
+  (`crates/arb-provider/tests/transport.rs` — second endpoint receives
+  zero requests) and
+  `send_transaction_is_single_attempt_and_never_blind_retries_on_failover`
+  (`apps/bot/src/transports.rs` — replaces the former failover-expecting
+  test; also pins `maxRetries=0` on skip-preflight). Both pass;
+  `cargo test --workspace --locked --offline` green (1008 passed) at the
+  pre-fix baseline of this branch.
+
 ## Fixed in this session (baseline `c9cddf7`, 2026-12-20, Phase A)
 
 ### F-005 · S1 · failover last-resort pass retried endpoints in active cooldown
@@ -143,7 +171,26 @@ history; their baselines are noted inline.
   (`referral_fee = 0`) matches `None` referrer accounts in both instructions.
   Bit-identical; the A7 parity tests remain valid.
 
-### V-008 · Devnet transaction evidence could NOT be independently verified from this session's sandbox — evidence downgraded
+### V-008 · Devnet transaction evidence — **RESOLVED 2026-12-22: independently verified on-chain**
+- **Resolution (2026-12-22, this execution stream):** fetched both
+  transactions directly from `https://api.devnet.solana.com`
+  (`getTransaction(yyjsonParsed, finalized)`) from the operator machine
+  (the earlier downgrade was a sandbox-network limitation, now lifted):
+  - ATA-creation tx `bzjJs2C8FZaMFnzShdFyG7MgUengDY7cjHvtymvUQFsnZFPwYqPf3YWJFVt6RfAxGncifnxTx3KfmsD9TAvz2Vm`:
+    slot 530093146, `err: None`, fee 5,000, CU 32,830; created the wallet's
+    WSOL ATA (`ApBJxqmr…`) and intermediate ATA (`FKSo4mSL…`, mint
+    `96mmVbdM…`).
+  - Arb tx `7Xj8vPGnBxoDw4DJaT1qqqhRFTs1r9wwDozs49ifmpJXpNHNBFP7CvzXa41ttpwhrmGg7wdajCyuNA`:
+    slot 530093245, `err: None`, fee **705,000** (5,000 signature + 700,000
+    priority), CU **127,260**; top-level instructions
+    `[KLend borrow, DLMM swap, DLMM swap, KLend repay]`; wallet WSOL ATA
+    token delta **+3,663,935**; wallet lamport delta −705,000 (fee only).
+    Net realized profit recomputes independently to
+    +3,663,935 − 705,000 = **+2,958,935 lamports**, exactly as reported.
+  - Evidence class upgraded: `HYPOTHESIS` → `VERIFIED_ON_CHAIN` for the
+    2026-12-06 execution. A fresh proof on the current branch is still
+    required before Canary (code has moved since), but the pipeline's
+    Devnet executability is no longer in doubt.
 - **Where:** `docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md` (claims
   finalized tx `bzjJs2C8…z2Vm` with reconciled +2,958,935 lamports PnL).
 - **Evidence:** Verification attempts from this sandbox: direct Devnet RPC
@@ -230,20 +277,10 @@ history; their baselines are noted inline.
 
 ## Open findings (this session, not fixed here)
 
-### O-001 · S1 · `sendTransaction` retried after ambiguous failure (Phase H follow-up)
-- **Where:** `apps/bot/src/transports.rs::send_signed_wire` (~line 314)
-- **Evidence:** `transport.call_with_failover("sendTransaction", params)` is
-  followed by `.or_else(|_| transport.call_url(rpc_url, "sendTransaction",
-  params))`. `sendTransaction` is not idempotent: when the first attempt
-  fails with an ambiguous outcome (timeout after the request was sent but
-  before a response arrived), the fallback re-sends the same signed
-  transaction, risking duplicate execution. This contradicts the directive's
-  duplicate-submission-prevention requirement.
-- **Impact:** potential duplicate live execution if live submission is ever
-  enabled; currently live submission is fail-closed disabled.
-- **Required fix (Phase H):** never blind-retry `sendTransaction`; on
-  ambiguous outcomes, reconcile by signature/status lookup before any
-  resubmission, with an explicit idempotency policy.
+### O-001 · S1 · `sendTransaction` retried after ambiguous failure — **RESOLVED 2026-12-22**
+- See the 2026-12-22 fixed entry at the top of this file: single-attempt
+  policy in `call_with_failover`, fallback removed from
+  `send_signed_wire`, regression tests on both layers.
 
 ## Open limitations (carried, verified still accurate)
 
