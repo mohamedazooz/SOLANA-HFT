@@ -12,7 +12,7 @@ use crate::loop_eval::{breakdown_from_plan, landing_ev_score_parts, PreparedLoop
 use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
 use crate::tip_floor::{clamp_tip_to_floor, TipFloorSource};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
-use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig};
+use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig, MIN_LOAN_AMOUNT};
 use arb_errors::{ArbError, ArbResult, SimulationError};
 use arb_protocol_interface::{DexAdapter, DiscoveredKeys, FlashLoanSource, ProtocolQuote};
 use arb_state::AccountStore;
@@ -225,10 +225,6 @@ pub struct RunOnceResult {
     pub discovery: crate::loop_eval::LoopEvaluationOutcome,
     pub report: Option<CycleReport>,
 }
-
-/// Minimum legal flash-loan principal: the kLend minimum origination fee of
-/// one raw unit requires `amount > fee`, so 1 is only legal for free loans.
-pub(crate) const MIN_LOAN_AMOUNT: u64 = 2;
 
 /// Oracle quote plus its derived lamport conversion price.
 pub(crate) struct ResolvedOracleQuote {
@@ -883,6 +879,7 @@ impl Engine {
         reserve: &solana_pubkey::Pubkey,
         view: &SnapshotView,
         min_loan_amount: u64,
+        raw_per_lamport: Option<(u64, u64)>,
     ) -> ArbResult<SizingBounds> {
         let available = match self.flash.flash_loan_max_amount(reserve, view) {
             Some(amount) => Some(amount),
@@ -893,7 +890,17 @@ impl Engine {
                 None
             }
         };
-        reserve_capped_sizing_bounds(min_loan_amount, self.risk.max_notional_raw, available)
+        let max_notional_raw = arb_config::cap_notional_raw(
+            self.risk.max_notional_raw,
+            self.risk.max_notional_lamports,
+            raw_per_lamport,
+        )
+        .ok_or_else(|| {
+            ArbError::Optimizer(
+                "normalized MAX_NOTIONAL_LAMPORTS requires a fresh loan-mint valuation".into(),
+            )
+        })?;
+        reserve_capped_sizing_bounds(min_loan_amount, max_notional_raw, available)
     }
 
     /// Resolve and validate the freshness-bounded oracle quote (A2) for one
@@ -1147,19 +1154,8 @@ impl Engine {
                     continue;
                 }
             };
-            let bounds =
-                match self.resolve_sizing_bounds(&route.flash_reserve, &view, min_loan_amount) {
-                    Ok(bounds) => bounds,
-                    Err(_) => {
-                        self.funnel
-                            .multi_hop_sizing_reject
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        continue;
-                    }
-                };
-
             // Use the same freshness-validated reserve oracle and priority-fee
-            // source as the execution path; missing valuation fails closed.
+            // source as the execution path; normalized notional caps require it.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
             let raw_per_lamport = self
                 .resolve_oracle_quote(
@@ -1176,6 +1172,20 @@ impl Engine {
                     .multi_hop_oracle_reject
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
+            };
+            let bounds = match self.resolve_sizing_bounds(
+                &route.flash_reserve,
+                &view,
+                min_loan_amount,
+                Some(raw_per_lamport),
+            ) {
+                Ok(bounds) => bounds,
+                Err(_) => {
+                    self.funnel
+                        .multi_hop_sizing_reject
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
             };
             let min_required_profit_raw = match arb_strategy::effective_min_net_profit_raw(
                 self.risk.min_net_profit_raw,
@@ -1415,6 +1425,7 @@ impl Engine {
             &route.flash_reserve,
             &view,
             self.strategy.min_loan_amount.max(MIN_LOAN_AMOUNT),
+            raw_per_lamport,
         )?;
         let tip_cap = self.risk.max_tip_lamports;
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);

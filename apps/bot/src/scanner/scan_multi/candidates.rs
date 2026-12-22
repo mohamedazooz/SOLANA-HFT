@@ -172,6 +172,8 @@ pub(super) fn build_global_candidates(
 
     let mut graph = RouteGraph::new();
     let mut pool_by_key = HashMap::with_capacity(pools.len());
+    // Do not sort graph edges by raw reserve balances: token decimals and
+    // price scales differ. The per-route exact quote remains the ranking source.
     for pool in pools {
         pool_by_key.insert(pool.key, pool);
         let mechanism = match pool.dex {
@@ -181,6 +183,8 @@ pub(super) fn build_global_candidates(
             // DAMM v2 has mode-dependent curve shapes. The hydrated adapter
             // supplies the authoritative mechanism during exact evaluation.
             "DAMM-V2" => PoolMechanism::Unknown,
+            "Orca-Whirlpool" => PoolMechanism::ConcentratedTick,
+            "Pump" => PoolMechanism::ConstantProduct,
             _ => continue,
         };
         graph.add_bidirectional_pool(pool.key, pool.mint_x, pool.mint_y, mechanism, None, None);
@@ -439,6 +443,8 @@ fn intern_dex(dex: &str) -> &'static str {
         "DAMM-V2" => "DAMM-V2",
         "Raydium-CLMM" => "Raydium-CLMM",
         "Raydium-CPMM" => "Raydium-CPMM",
+        "Orca-Whirlpool" => "Orca-Whirlpool",
+        "Pump" => "Pump",
         "Raydium" => "Raydium",
         _ => "Unknown",
     }

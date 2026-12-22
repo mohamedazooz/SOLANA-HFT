@@ -14,17 +14,16 @@ pub(crate) fn now_ms() -> u64 {
     arb_types::now_unix_ns().0 / 1_000_000
 }
 
-/// Converts a raw loan-mint profit into lamports using the configured
-/// `raw_per_lamport = num / den` valuation. `None` when no valuation exists.
+/// Converts a signed raw loan-mint PnL into lamports using the configured
+/// `raw_per_lamport = num / den` valuation. Profits round down and losses
+/// round away from zero; `None` means the valuation/result is unavailable.
 pub(crate) fn raw_to_lamports(raw: i128, raw_per_lamport: Option<(u64, u64)>) -> Option<i64> {
     let (num, den) = raw_per_lamport?;
     if num == 0 || den == 0 {
         return None;
     }
-    let magnitude = raw.unsigned_abs();
-    let lamports = arb_math::mul_div_floor(magnitude, u128::from(den), u128::from(num)).ok()?;
-    let lamports = i64::try_from(lamports).ok()?;
-    Some(if raw < 0 { -lamports } else { lamports })
+    let lamports = arb_math::signed_mul_div_conservative(raw, den, num).ok()?;
+    i64::try_from(lamports).ok()
 }
 
 pub(crate) fn is_fatal_state_error(err: &ArbError) -> bool {
@@ -157,5 +156,7 @@ mod profit_valuation_tests {
         assert_eq!(raw_to_lamports(150, Some((150, 1))), Some(1));
         assert_eq!(raw_to_lamports(-300, Some((150, 1))), Some(-2));
         assert_eq!(raw_to_lamports(75, Some((150, 1))), Some(0));
+        // A fractional loss must not be rounded toward zero.
+        assert_eq!(raw_to_lamports(-75, Some((150, 1))), Some(-1));
     }
 }

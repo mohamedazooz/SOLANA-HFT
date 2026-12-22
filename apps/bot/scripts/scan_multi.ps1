@@ -87,6 +87,59 @@ function Invoke-ParallelJsonPages {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+
+# The standalone scan_multi binary intentionally does not load dotenv itself.
+# Import scanner/runtime settings into this child process only. Explicit process
+# variables win; wallet/signing keys and unrelated service secrets are never
+# imported. RPC URLs may still contain the provider credentials required for reads.
+$dotenvPath = Join-Path $repoRoot '.env'
+$dotenvLoaded = 0
+$dotenvSecretsSkipped = 0
+$blockedEnvKeyPattern = '(?i)(PRIVATE|SECRET|SEED|MNEMONIC|KEYPAIR|^TELEGRAM_|^WALLET_|^JWT_|^SENTINEL_WS_SECRET$|^DBI_)'
+if (Test-Path -LiteralPath $dotenvPath) {
+    $lineNumber = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($dotenvPath)) {
+        $lineNumber++
+        $entry = $line.Trim().TrimStart([char]0xFEFF)
+        if ([string]::IsNullOrWhiteSpace($entry) -or $entry.StartsWith('#')) { continue }
+        if ($entry.StartsWith('export ')) { $entry = $entry.Substring(7).TrimStart() }
+        $equalsAt = $entry.IndexOf('=')
+        if ($equalsAt -le 0) {
+            throw "Invalid .env assignment in repo .env at line $lineNumber; refusing an incomplete scanner configuration."
+        }
+        $name = $entry.Substring(0, $equalsAt).Trim()
+        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') {
+            throw "Invalid .env variable name in repo .env at line $lineNumber; refusing an incomplete scanner configuration."
+        }
+        if ($name -match $blockedEnvKeyPattern) {
+            $dotenvSecretsSkipped++
+            continue
+        }
+        if ($null -ne [Environment]::GetEnvironmentVariable($name, 'Process')) { continue }
+
+        $value = $entry.Substring($equalsAt + 1).Trim()
+        if ($value.Length -ge 2 -and
+            (($value.StartsWith('"') -and $value.EndsWith('"')) -or
+             ($value.StartsWith("'") -and $value.EndsWith("'")))) {
+            $value = $value.Substring(1, $value.Length - 2)
+        } elseif ($value.Contains(' #')) {
+            $value = $value.Substring(0, $value.IndexOf(' #')).TrimEnd()
+        }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+        $dotenvLoaded++
+    }
+}
+
+if ($env:SOLANA_CLUSTER -ne 'mainnet-beta') {
+    throw 'Mainnet inventory scan requires SOLANA_CLUSTER=mainnet-beta in the effective process environment.'
+}
+if ($env:APP_MODE -notin @('shadow', 'read-only') -or
+    $env:ENABLE_LIVE_SUBMIT -ne 'false' -or
+    $env:SIGNER_BACKEND -ne 'disabled') {
+    throw 'scan_multi.ps1 is read-only only: require APP_MODE=shadow/read-only, ENABLE_LIVE_SUBMIT=false, SIGNER_BACKEND=disabled.'
+}
+Write-Host "Loaded repo .env variables: $dotenvLoaded; sensitive/unneeded variables skipped: $dotenvSecretsSkipped (values redacted); cluster=mainnet-beta; mode=$($env:APP_MODE); live_submit=false; signer=disabled."
+
 $pools = [System.Collections.Generic.List[object]]::new()
 $reserves = [System.Collections.Generic.List[object]]::new()
 

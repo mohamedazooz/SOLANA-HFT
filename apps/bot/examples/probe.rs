@@ -4,7 +4,7 @@
 //! evaluation errors behind infeasible loan sizes. Read-only: no keys are
 //! read, loaded, or transmitted.
 
-use arb_config::Config;
+use arb_config::{Config, MIN_LOAN_AMOUNT};
 use arb_errors::ArbResult;
 use arb_errors::{self, ArbError};
 use arb_executor::engine::Engine;
@@ -29,8 +29,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE;
-
-const MIN_LOAN_AMOUNT: u64 = 2;
 
 struct NoSimulator;
 

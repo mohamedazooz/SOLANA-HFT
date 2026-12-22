@@ -655,12 +655,22 @@ pub(crate) fn bootstrap(
     let pnl_path = std::env::var("HFT_REALIZED_PNL_LEDGER")
         .unwrap_or_else(|_| "data/realized-pnl-ledger.json".to_string());
     let realized_pnl_ledger = RealizedPnlLedger::open(&pnl_path).map_err(ArbError::Executor)?;
-    let today = now_ms() / 86_400_000;
+    let now = now_ms();
     let mut realized_records = realized_pnl_ledger.records();
     realized_records.sort_by_key(|record| record.block_time_ms);
+    // Anchor the restored UTC-day ledger to the newer of the local clock and
+    // the latest finalized on-chain settlement. If the host clock moved back
+    // across midnight, future-to-host PnL records still belong to the active
+    // risk day and must not disappear after a process restart.
+    let risk_ledger_reference_ms = realized_records
+        .last()
+        .map(|record| record.block_time_ms)
+        .unwrap_or(now)
+        .max(now);
+    let risk_ledger_day = risk_ledger_reference_ms / 86_400_000;
     for record in realized_records
         .into_iter()
-        .filter(|record| record.block_time_ms / 86_400_000 == today)
+        .filter(|record| record.block_time_ms / 86_400_000 == risk_ledger_day)
     {
         risk_ledger.record_realized_pnl(record.block_time_ms, record.realized_pnl_lamports);
     }
@@ -668,7 +678,6 @@ pub(crate) fn bootstrap(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .pending();
-    let now = now_ms();
     let mut recent_submission_times: Vec<u64> = all_journal_records
         .iter()
         .map(|item| item.submitted_at_ms)

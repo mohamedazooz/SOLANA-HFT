@@ -92,7 +92,9 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "LAMPORTS_PER_SIGNATURE",
     "MAX_LAMPORTS_PER_SIGNATURE",
     "MAX_DAILY_LOSS_LAMPORTS",
+    "MAX_HOURLY_LOSS_LAMPORTS",
     "MAX_TRADES_PER_MINUTE",
+    "MAX_NOTIONAL_LAMPORTS",
     "MAX_POOL_EXPOSURE_RAW",
     "MIN_NET_PROFIT_RAW",
     "MIN_NET_PROFIT_LAMPORTS",
@@ -121,6 +123,16 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "DISCOVERY_INVENTORY_FILE",
     "DISCOVERY_MAX_POOLS_PER_DEX",
     "DISCOVERY_MAX_PAGES",
+    "SCAN_MAX_CYCLES_PER_RESERVE",
+    "SCAN_MAX_ROUTE_HOPS",
+    "SCAN_MAX_ROUTE_CANDIDATES",
+    "SCAN_MAX_POOLS_PER_DEX",
+    "SCAN_WS_MAX_ACCOUNTS",
+    "SCAN_WATCH_SECONDS",
+    "SCAN_WS_SHARD_SIZE",
+    "SCAN_MAX_REEVALS_PER_TICK",
+    "SCAN_PARALLEL_REEVAL_WORKERS",
+    "SCAN_RESCAN_SECONDS",
     "COST_ASSET_MINT",
     "OPTIMIZER_CANDIDATES",
     "BORROW_OPTIMIZER_MAX_EVALUATIONS",
@@ -246,10 +258,18 @@ fn enforce_canary_limits(cfg: &mut Config) {
         .risk
         .max_notional_raw
         .min(crate::CANARY_MAX_NOTIONAL_RAW);
+    cfg.risk.max_notional_lamports = cfg
+        .risk
+        .max_notional_lamports
+        .min(crate::CANARY_MAX_NOTIONAL_LAMPORTS);
     cfg.risk.max_daily_loss_lamports = cfg
         .risk
         .max_daily_loss_lamports
         .min(crate::CANARY_MAX_DAILY_LOSS_LAMPORTS);
+    cfg.risk.max_hourly_loss_lamports = cfg
+        .risk
+        .max_hourly_loss_lamports
+        .min(crate::CANARY_MAX_HOURLY_LOSS_LAMPORTS);
     cfg.risk.max_trades_per_minute = cfg
         .risk
         .max_trades_per_minute
@@ -769,10 +789,20 @@ fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
 }
 
 fn apply_risk_overrides(cfg: &mut Config) -> ArbResult<()> {
+    if let Some(v) = parse_cap_u64("MAX_NOTIONAL_LAMPORTS", "MAX_NOTIONAL_LAMPORTS")? {
+        cfg.risk.max_notional_lamports = v;
+        cfg.origins
+            .insert("risk.max_notional_lamports", ConfigOrigin::Env);
+    }
     if let Some(v) = parse_cap_u64("MAX_DAILY_LOSS_LAMPORTS", "MAX_DAILY_LOSS_LAMPORTS")? {
         cfg.risk.max_daily_loss_lamports = v;
         cfg.origins
             .insert("risk.max_daily_loss_lamports", ConfigOrigin::Env);
+    }
+    if let Some(v) = parse_cap_u64("MAX_HOURLY_LOSS_LAMPORTS", "MAX_HOURLY_LOSS_LAMPORTS")? {
+        cfg.risk.max_hourly_loss_lamports = v;
+        cfg.origins
+            .insert("risk.max_hourly_loss_lamports", ConfigOrigin::Env);
     }
     if let Some(v) = parse_cap_u32("MAX_TRADES_PER_MINUTE", "MAX_TRADES_PER_MINUTE")? {
         cfg.risk.max_trades_per_minute = v;

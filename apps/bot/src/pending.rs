@@ -791,6 +791,9 @@ impl Bot {
     /// invalidates the local view and rebuilds it from confirmed HTTP; the
     /// caller counts the event and may engage the kill switch on repetition.
     pub(crate) fn reconcile_once(&mut self) -> ArbResult<bool> {
+        if self.tracked_keys.is_empty() {
+            return Ok(true);
+        }
         let remote = self.finalized_fetcher.fetch_accounts(&self.tracked_keys)?;
         let mut report = reconcile(
             &self.store,
@@ -808,7 +811,14 @@ impl Bot {
         self.store.mark_uncertain_external(reason.clone());
         warn!(reason = %reason, "finalized state divergence detected; rebuilding");
         self.rebuild_snapshot()?;
-        self.store.set_live_feed_active(true);
+        if self.feed.is_healthy() {
+            self.store.set_live_feed_active(true);
+        } else {
+            self.store.mark_uncertain_external(
+                "WebSocket feed became unhealthy during reconciliation rebuild",
+            );
+        }
+        self.mark_all_loops_dirty();
         Ok(false)
     }
 }

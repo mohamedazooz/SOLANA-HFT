@@ -1021,6 +1021,8 @@ fn intern_inventory_dex(dex: &str) -> &'static str {
         "DAMM-V2" => "DAMM-V2",
         "Raydium-CLMM" => "Raydium-CLMM",
         "Raydium-CPMM" => "Raydium-CPMM",
+        "Orca-Whirlpool" => "Orca-Whirlpool",
+        "Pump" => "Pump",
         _ => "Unknown",
     }
 }

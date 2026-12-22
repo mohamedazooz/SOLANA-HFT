@@ -690,6 +690,10 @@ fn classify_dex(row: &Value) -> Option<String> {
         Some("Raydium-CPMM".to_string())
     } else if program == DammV2Adapter::DEFAULT_PROGRAM_ID {
         Some("DAMM-V2".to_string())
+    } else if program == arb_pump::PUMP_PROGRAM_ID {
+        Some("Pump".to_string())
+    } else if hint == "Meteora-DLMM" {
+        Some(hint.to_string())
     } else {
         None
     }

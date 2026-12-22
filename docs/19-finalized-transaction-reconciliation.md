@@ -40,9 +40,9 @@ For finalized failed transactions, all non-fee-payer lamport balances must be un
 
 The realized lamport result is:
 
-`conservative_signed_round(loan_token_delta_raw * valuation_den / valuation_num) - meta.fee - verified_jito_tip`
+`(loan_token_delta_raw * valuation_den / valuation_num, rounded conservatively) - meta.fee - verified_jito_tip`
 
-Positive token PnL rounds down; negative token PnL rounds its magnitude up (away from zero).
+Positive token PnL rounds down (floor); negative token PnL rounds its magnitude up (away from zero), i.e. the token-PnL magnitude is rounded up before subtraction.
 
 The loan-token delta already reflects flash-loan repayment, DEX fees, and spendable token transfer effects. ATA rent is treated as a recoverable balance movement, not automatically as an expense.
 

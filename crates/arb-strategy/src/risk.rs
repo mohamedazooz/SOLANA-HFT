@@ -13,6 +13,8 @@ use std::sync::{Arc, Mutex};
 
 /// One UTC day in milliseconds.
 const DAY_MS: u64 = 86_400_000;
+/// Rolling realized-PnL loss window.
+pub const HOURLY_LOSS_WINDOW_MS: u64 = 3_600_000;
 /// Rolling trade-rate window.
 pub const TRADE_WINDOW_MS: u64 = 60_000;
 
@@ -22,6 +24,7 @@ pub const TRADE_WINDOW_MS: u64 = 60_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiskLimits {
     pub max_daily_loss_lamports: u64,
+    pub max_hourly_loss_lamports: u64,
     pub max_trades_per_minute: u32,
 }
 
@@ -29,6 +32,7 @@ impl From<&RiskConfig> for RiskLimits {
     fn from(cfg: &RiskConfig) -> Self {
         Self {
             max_daily_loss_lamports: cfg.max_daily_loss_lamports,
+            max_hourly_loss_lamports: cfg.max_hourly_loss_lamports,
             max_trades_per_minute: cfg.max_trades_per_minute,
         }
     }
@@ -38,6 +42,9 @@ impl From<&RiskConfig> for RiskLimits {
 struct RiskLedgerState {
     day_start_ms: u64,
     daily_pnl_lamports: i64,
+    /// Individual realized deltas let us expire old PnL without discarding a
+    /// still-relevant portion of the trailing-hour window.
+    hourly_pnl: VecDeque<(u64, i64)>,
     trades: VecDeque<u64>,
 }
 
@@ -72,7 +79,12 @@ impl RiskLedger {
     }
 
     fn roll_day(state: &mut RiskLedgerState, now_ms: u64) {
-        if state.day_start_ms == 0 || now_ms / DAY_MS != state.day_start_ms / DAY_MS {
+        // A wall-clock rollback must never reset the daily loss stop. Keep the
+        // newer ledger epoch until time catches up; this is conservative and
+        // prevents an NTP/provider clock correction from reopening risk.
+        if state.day_start_ms == 0 {
+            state.day_start_ms = now_ms;
+        } else if now_ms >= state.day_start_ms && now_ms / DAY_MS != state.day_start_ms / DAY_MS {
             state.day_start_ms = now_ms;
             state.daily_pnl_lamports = 0;
         }
@@ -80,16 +92,39 @@ impl RiskLedger {
 
     fn prune_trades(state: &mut RiskLedgerState, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(TRADE_WINDOW_MS);
-        while state.trades.front().is_some_and(|ts| *ts < cutoff) {
-            state.trades.pop_front();
-        }
+        state.trades.retain(|timestamp_ms| *timestamp_ms >= cutoff);
+    }
+
+    fn prune_hourly_pnl(state: &mut RiskLedgerState, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(HOURLY_LOSS_WINDOW_MS);
+        state
+            .hourly_pnl
+            .retain(|(timestamp_ms, _)| *timestamp_ms >= cutoff);
     }
 
     /// Records a realized PnL delta in lamports (positive = profit).
     pub fn record_realized_pnl(&self, now_ms: u64, delta_lamports: i64) {
         let mut state = self.lock();
         Self::roll_day(&mut state, now_ms);
+        Self::prune_hourly_pnl(&mut state, now_ms);
         state.daily_pnl_lamports = state.daily_pnl_lamports.saturating_add(delta_lamports);
+        state.hourly_pnl.push_back((now_ms, delta_lamports));
+    }
+
+    /// Current loss across realized PnL deltas inside the trailing hour.
+    /// Profits in that same window offset losses; older deltas expire
+    /// independently from the UTC-day ledger.
+    pub fn hourly_loss_lamports(&self, now_ms: u64) -> u64 {
+        let mut state = self.lock();
+        Self::prune_hourly_pnl(&mut state, now_ms);
+        let net_pnl = state.hourly_pnl.iter().fold(0i128, |total, (_, delta)| {
+            total.saturating_add(i128::from(*delta))
+        });
+        if net_pnl < 0 {
+            u64::try_from(net_pnl.unsigned_abs()).unwrap_or(u64::MAX)
+        } else {
+            0
+        }
     }
 
     /// Records one submitted transaction in the rolling rate window.
@@ -114,17 +149,26 @@ impl RiskLedger {
     pub fn trades_in_window(&self, now_ms: u64, window_ms: u64) -> u32 {
         let mut state = self.lock();
         let cutoff = now_ms.saturating_sub(window_ms);
-        while state.trades.front().is_some_and(|ts| *ts < cutoff) {
-            state.trades.pop_front();
-        }
+        state.trades.retain(|timestamp_ms| *timestamp_ms >= cutoff);
         u32::try_from(state.trades.len()).unwrap_or(u32::MAX)
     }
 
-    /// Rejects when either limit would be exceeded. Only `UNLIMITED_CAP` / `u32::MAX`
-    /// bypasses the limit; `0` is a strict zero limit.
+    /// Rejects when either loss cap or the rolling trade-rate cap is reached.
+    /// All checks use one ledger snapshot under a single lock so a concurrent
+    /// reconciliation update cannot land between independent limit reads.
+    /// Only UNLIMITED_CAP / u32::MAX bypasses a cap; 0 is a strict zero limit.
     pub fn check(&self, now_ms: u64, limits: RiskLimits) -> ArbResult<()> {
+        let mut state = self.lock();
+        Self::roll_day(&mut state, now_ms);
+        Self::prune_hourly_pnl(&mut state, now_ms);
+        Self::prune_trades(&mut state, now_ms);
+
         if limits.max_daily_loss_lamports != UNLIMITED_CAP {
-            let loss = self.daily_loss_lamports(now_ms);
+            let loss = if state.daily_pnl_lamports < 0 {
+                state.daily_pnl_lamports.unsigned_abs()
+            } else {
+                0
+            };
             if loss >= limits.max_daily_loss_lamports {
                 return Err(ArbError::Risk(RiskRejection::DailyLossLimit {
                     loss,
@@ -132,8 +176,24 @@ impl RiskLedger {
                 }));
             }
         }
+        if limits.max_hourly_loss_lamports != UNLIMITED_CAP {
+            let net_pnl = state.hourly_pnl.iter().fold(0i128, |total, (_, delta)| {
+                total.saturating_add(i128::from(*delta))
+            });
+            let loss = if net_pnl < 0 {
+                u64::try_from(net_pnl.unsigned_abs()).unwrap_or(u64::MAX)
+            } else {
+                0
+            };
+            if loss >= limits.max_hourly_loss_lamports {
+                return Err(ArbError::Risk(RiskRejection::HourlyLossLimit {
+                    loss,
+                    limit: limits.max_hourly_loss_lamports,
+                }));
+            }
+        }
         if limits.max_trades_per_minute != u32::MAX {
-            let count = self.trades_in_window(now_ms, TRADE_WINDOW_MS);
+            let count = u32::try_from(state.trades.len()).unwrap_or(u32::MAX);
             if count >= limits.max_trades_per_minute {
                 return Err(ArbError::Risk(RiskRejection::TradeRateLimit {
                     count,
@@ -848,6 +908,49 @@ mod tests {
     }
 
     #[test]
+    fn daily_loss_does_not_reset_when_wall_clock_moves_backwards() {
+        let next_day = T0 + DAY_MS + 10;
+        let ledger = RiskLedger::new(T0);
+        ledger.record_realized_pnl(next_day, -1_250);
+
+        assert_eq!(ledger.daily_loss_lamports(next_day), 1_250);
+        assert_eq!(
+            ledger.daily_loss_lamports(T0 + DAY_MS - 1),
+            1_250,
+            "a backward UTC-day transition cannot clear realized loss"
+        );
+    }
+
+    #[test]
+    fn hourly_loss_uses_trailing_window_and_offsets_same_window_profits() {
+        let ledger = RiskLedger::new(T0);
+        ledger.record_realized_pnl(T0, -500);
+        ledger.record_realized_pnl(T0 + 30 * 60_000, -700);
+        ledger.record_realized_pnl(T0 + 40 * 60_000, 100);
+
+        assert_eq!(
+            ledger.hourly_loss_lamports(T0 + 40 * 60_000),
+            1_100,
+            "only net realized loss in the trailing hour is counted"
+        );
+        // The exact cutoff is inclusive, matching the rolling trade window.
+        assert_eq!(
+            ledger.hourly_loss_lamports(T0 + HOURLY_LOSS_WINDOW_MS),
+            1_100
+        );
+        // One millisecond later the first loss expires; the recent two deltas remain.
+        assert_eq!(
+            ledger.hourly_loss_lamports(T0 + HOURLY_LOSS_WINDOW_MS + 1),
+            600
+        );
+        // Once all realized deltas age out, the hourly loss returns to zero.
+        assert_eq!(
+            ledger.hourly_loss_lamports(T0 + 2 * HOURLY_LOSS_WINDOW_MS),
+            0
+        );
+    }
+
+    #[test]
     fn trade_rate_uses_a_rolling_minute() {
         let ledger = RiskLedger::new(T0);
         for offset in [0, 1_000, 2_000] {
@@ -866,6 +969,7 @@ mod tests {
         ledger.record_realized_pnl(T0, -10_000);
         let limits = RiskLimits {
             max_daily_loss_lamports: 10_000,
+            max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: u32::MAX,
         };
         assert!(matches!(
@@ -873,11 +977,33 @@ mod tests {
             Err(ArbError::Risk(RiskRejection::DailyLossLimit { .. }))
         ));
 
+        let hourly_ledger = RiskLedger::new(T0);
+        hourly_ledger.record_realized_pnl(T0, -5_000);
+        let hourly_limits = RiskLimits {
+            max_daily_loss_lamports: UNLIMITED_CAP,
+            max_hourly_loss_lamports: 5_000,
+            max_trades_per_minute: u32::MAX,
+        };
+        assert!(matches!(
+            hourly_ledger.check(T0, hourly_limits),
+            Err(ArbError::Risk(RiskRejection::HourlyLossLimit {
+                loss: 5_000,
+                limit: 5_000
+            }))
+        ));
+        assert!(
+            hourly_ledger
+                .check(T0 + HOURLY_LOSS_WINDOW_MS + 1, hourly_limits)
+                .is_ok(),
+            "the rolling hourly stop clears only after the realized loss expires"
+        );
+
         let ledger = RiskLedger::new(T0);
         ledger.record_trade(T0);
         ledger.record_trade(T0 + 1);
         let limits = RiskLimits {
             max_daily_loss_lamports: UNLIMITED_CAP,
+            max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: 2,
         };
         assert!(matches!(
@@ -887,12 +1013,14 @@ mod tests {
 
         let zero_cap = RiskLimits {
             max_daily_loss_lamports: 0,
+            max_hourly_loss_lamports: 0,
             max_trades_per_minute: 0,
         };
         assert!(ledger.check(T0 + 2, zero_cap).is_err());
 
         let unlimited = RiskLimits {
             max_daily_loss_lamports: UNLIMITED_CAP,
+            max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: u32::MAX,
         };
         assert!(ledger.check(T0 + 2, unlimited).is_ok());

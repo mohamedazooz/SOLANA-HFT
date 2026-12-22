@@ -489,6 +489,30 @@ pub struct TxConstraints {
     pub max_message_size: usize,
 }
 
+fn validate_composition_cost_caps(
+    priority_fee_lamports: u64,
+    tip_lamports: Option<u64>,
+    constraints: &TxConstraints,
+) -> ArbResult<()> {
+    if priority_fee_lamports > constraints.max_priority_fee_lamports {
+        return Err(ArbError::Transaction(TransactionError::Compile(format!(
+            "priority fee {priority_fee_lamports} exceeds max_priority_fee_lamports {}",
+            constraints.max_priority_fee_lamports
+        ))));
+    }
+
+    if let Some(tip_lamports) = tip_lamports {
+        if tip_lamports > constraints.max_tip_lamports {
+            return Err(ArbError::Transaction(TransactionError::Compile(format!(
+                "Jito tip {tip_lamports} exceeds max_tip_lamports {}",
+                constraints.max_tip_lamports
+            ))));
+        }
+    }
+
+    Ok(())
+}
+
 /// A newly-created intermediate SPL Token account that is expected to be
 /// empty after its downstream swap. It is closed only after flash repayment.
 /// Token-2022 accounts are deliberately excluded because extensions can add
@@ -889,10 +913,11 @@ pub fn compose_flash_arb_with_options(
     min_amount_out_b: u64,
     options: ComposeOptions,
 ) -> ArbResult<ComposedFlashArb> {
-    let _ = (
-        constraints.max_priority_fee_lamports,
-        constraints.max_tip_lamports,
-    );
+    validate_composition_cost_caps(
+        priority_fee_lamports,
+        tip.as_ref().map(|t| t.lamports),
+        constraints,
+    )?;
     if let Some(t) = &tip {
         if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
             return Err(ArbError::Protocol(format!(
@@ -1049,10 +1074,11 @@ pub fn compose_multi_hop_flash_arb(
             hop_count - 1
         )));
     }
-    let _ = (
-        constraints.max_priority_fee_lamports,
-        constraints.max_tip_lamports,
-    );
+    validate_composition_cost_caps(
+        priority_fee_lamports,
+        tip.as_ref().map(|t| t.lamports),
+        constraints,
+    )?;
     if let Some(t) = &tip {
         if t.lamports < MIN_BUNDLE_TIP_LAMPORTS {
             return Err(ArbError::Protocol(format!(
@@ -1306,6 +1332,32 @@ mod tests {
             max_tip_lamports: 1_000_000,
             max_message_size: TX_V1_MAX_SIZE,
         }
+    }
+
+    #[test]
+    fn composition_cost_caps_reject_excess_priority_fee_and_tip() {
+        let limits = TxConstraints {
+            max_priority_fee_lamports: 100,
+            max_tip_lamports: 200,
+            ..constraints()
+        };
+
+        assert!(validate_composition_cost_caps(100, Some(200), &limits).is_ok());
+        assert!(validate_composition_cost_caps(100, None, &limits).is_ok());
+
+        let priority_error = validate_composition_cost_caps(101, Some(200), &limits).unwrap_err();
+        assert!(
+            priority_error
+                .to_string()
+                .contains("max_priority_fee_lamports"),
+            "unexpected error: {priority_error}"
+        );
+
+        let tip_error = validate_composition_cost_caps(100, Some(201), &limits).unwrap_err();
+        assert!(
+            tip_error.to_string().contains("max_tip_lamports"),
+            "unexpected error: {tip_error}"
+        );
     }
 
     fn tip_transfer() -> Vec<Instruction> {

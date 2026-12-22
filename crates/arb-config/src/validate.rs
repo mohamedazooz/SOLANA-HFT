@@ -1,6 +1,7 @@
 use crate::{
     AppMode, Cluster, Config, ConfigError, SignerBackend, CANARY_MAX_DAILY_LOSS_LAMPORTS,
-    CANARY_MAX_NOTIONAL_RAW, CANARY_MAX_TRADES_PER_MINUTE,
+    CANARY_MAX_HOURLY_LOSS_LAMPORTS, CANARY_MAX_NOTIONAL_LAMPORTS, CANARY_MAX_NOTIONAL_RAW,
+    CANARY_MAX_TRADES_PER_MINUTE, MAX_BIN_ARRAYS_PER_SWAP_CEILING,
 };
 use arb_errors::ArbResult;
 use solana_pubkey::Pubkey;
@@ -110,11 +111,28 @@ pub(crate) fn validate_config_with_live_authorization(
         }
         .into());
     }
+    if cfg.cluster == Cluster::MainnetBeta
+        && cfg.enable_live_submit
+        && cfg.risk.max_notional_lamports == crate::UNLIMITED_CAP
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_notional_lamports",
+            reason: "live Mainnet requires a finite WSOL-equivalent notional cap so raw borrow sizing remains comparable across mints".to_string(),
+        }
+        .into());
+    }
 
     // Section 10: eliminate dual `0 = unlimited` ambiguity on caps.
     if cfg.risk.max_notional_raw == 0 {
         return Err(ConfigError::InvalidValue {
             field: "risk.max_notional_raw",
+            reason: "must be > 0 or UNLIMITED (0 is ambiguous and forbidden)".to_string(),
+        }
+        .into());
+    }
+    if cfg.risk.max_notional_lamports == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_notional_lamports",
             reason: "must be > 0 or UNLIMITED (0 is ambiguous and forbidden)".to_string(),
         }
         .into());
@@ -240,7 +258,9 @@ pub(crate) fn validate_config_with_live_authorization(
         }
         .into());
     }
-    if cfg.risk.max_bin_arrays_per_swap == 0 || cfg.risk.max_bin_arrays_per_swap > 32 {
+    if cfg.risk.max_bin_arrays_per_swap == 0
+        || cfg.risk.max_bin_arrays_per_swap > MAX_BIN_ARRAYS_PER_SWAP_CEILING
+    {
         return Err(ConfigError::InvalidValue {
             field: "risk.max_bin_arrays_per_swap",
             reason: "must be in 1..=32".to_string(),
@@ -405,6 +425,18 @@ fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
         }
         .into());
     }
+    if cfg.risk.max_notional_lamports > CANARY_MAX_NOTIONAL_LAMPORTS {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_notional_lamports",
+            reason: format!(
+                "APP_MODE=canary caps normalized notional at {CANARY_MAX_NOTIONAL_LAMPORTS} lamports, \
+                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
+                 which clamp it",
+                cfg.risk.max_notional_lamports
+            ),
+        }
+        .into());
+    }
     if cfg.risk.max_daily_loss_lamports > CANARY_MAX_DAILY_LOSS_LAMPORTS {
         return Err(ConfigError::InvalidValue {
             field: "risk.max_daily_loss_lamports",
@@ -413,6 +445,18 @@ fn validate_canary_exposure_limits(cfg: &Config) -> ArbResult<()> {
                  got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
                  which clamp it",
                 cfg.risk.max_daily_loss_lamports
+            ),
+        }
+        .into());
+    }
+    if cfg.risk.max_hourly_loss_lamports > CANARY_MAX_HOURLY_LOSS_LAMPORTS {
+        return Err(ConfigError::InvalidValue {
+            field: "risk.max_hourly_loss_lamports",
+            reason: format!(
+                "APP_MODE=canary caps hourly loss at {CANARY_MAX_HOURLY_LOSS_LAMPORTS} lamports, \
+                 got {}; lower the cap or load via CONFIG_PROFILE=canary / APP_MODE=canary, \
+                 which clamp it",
+                cfg.risk.max_hourly_loss_lamports
             ),
         }
         .into());

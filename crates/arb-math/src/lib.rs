@@ -94,6 +94,41 @@ pub fn mul_div_ceil(a: u128, b: u128, d: u128) -> MathResult<u128> {
     }
 }
 
+/// Converts a signed raw amount through a positive rational price while
+/// conservatively rounding the result:
+/// - positive values (profit) round down;
+/// - negative values (loss) round the magnitude up, away from zero.
+///
+/// The 256-bit intermediate is shared by all execution and reconciliation
+/// paths so expected and realized PnL cannot drift at fractional boundaries.
+pub fn signed_mul_div_conservative(value: i128, multiplier: u64, divisor: u64) -> MathResult<i128> {
+    if divisor == 0 {
+        return Err(MathError::DivByZero);
+    }
+
+    let magnitude = value.unsigned_abs();
+    let scaled = if value < 0 {
+        mul_div_ceil(magnitude, u128::from(multiplier), u128::from(divisor))?
+    } else {
+        mul_div_floor(magnitude, u128::from(multiplier), u128::from(divisor))?
+    };
+
+    if value < 0 {
+        let min_magnitude = (i128::MAX as u128) + 1;
+        if scaled > min_magnitude {
+            return Err(MathError::MulOverflow);
+        }
+        if scaled == min_magnitude {
+            Ok(i128::MIN)
+        } else {
+            let scaled = i128::try_from(scaled).map_err(|_| MathError::MulOverflow)?;
+            Ok(-scaled)
+        }
+    } else {
+        i128::try_from(scaled).map_err(|_| MathError::MulOverflow)
+    }
+}
+
 /// Round `n / 2^shift` to nearest, ties away from zero (matches the `fixed`
 /// crate `Fixed::round` / `to_round` semantics used by KLend's
 /// `Fraction::round`, not ties-to-even).
@@ -399,6 +434,32 @@ mod tests {
     fn div_by_zero_is_typed() {
         assert_eq!(mul_div_floor(1, 1, 0), Err(MathError::DivByZero));
         assert_eq!(mul_div_ceil(1, 1, 0), Err(MathError::DivByZero));
+    }
+
+    #[test]
+    fn signed_conversion_rounds_profit_down_and_loss_away_from_zero() {
+        assert_eq!(signed_mul_div_conservative(1, 2, 3).unwrap(), 0);
+        assert_eq!(signed_mul_div_conservative(-1, 2, 3).unwrap(), -1);
+        assert_eq!(signed_mul_div_conservative(5, 2, 3).unwrap(), 3);
+        assert_eq!(signed_mul_div_conservative(-5, 2, 3).unwrap(), -4);
+        assert_eq!(signed_mul_div_conservative(6, 2, 3).unwrap(), 4);
+        assert_eq!(signed_mul_div_conservative(-6, 2, 3).unwrap(), -4);
+    }
+
+    #[test]
+    fn signed_conversion_handles_i128_min_and_rejects_overflow() {
+        assert_eq!(
+            signed_mul_div_conservative(i128::MIN, 1, 1).unwrap(),
+            i128::MIN
+        );
+        assert_eq!(
+            signed_mul_div_conservative(i128::MAX, 2, 1),
+            Err(MathError::MulOverflow)
+        );
+        assert_eq!(
+            signed_mul_div_conservative(-1, 1, 0),
+            Err(MathError::DivByZero)
+        );
     }
 
     #[test]

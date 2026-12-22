@@ -698,6 +698,16 @@ mod transfer_hook_revocation_tests {
         Mint::pack(mint, &mut data).expect("pack mint");
         assert_eq!(transfer_fee(&data, 0, 1_000).expect("classic mint"), 0);
         assert!(transfer_fee(&[1, 2, 3], 0, 1_000).is_err());
+
+        // Present-but-undecodable TransferFeeConfig TLV must fail closed, not return Ok(0).
+        let mut truncated = data.clone();
+        truncated.resize(165, 0);
+        truncated.push(1); // AccountType::Mint
+        let ext_type = u16::from(spl_token_2022::extension::ExtensionType::TransferFeeConfig);
+        truncated.extend_from_slice(&ext_type.to_le_bytes());
+        truncated.extend_from_slice(&4u16.to_le_bytes());
+        truncated.extend_from_slice(&[0u8; 4]);
+        assert!(transfer_fee(&truncated, 0, 1_000).is_err());
     }
 
     #[test]
