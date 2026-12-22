@@ -25,7 +25,7 @@ data feeds that the sandbox cannot generate.
 | Devnet end-to-end realized PnL | +2,958,935 lamports, finalized tx `7Xj8vPGn…CyuNA` (fee 705,000 lamports) | `docs/reports/DEVNET-EXECUTION-REPORT-2026-12-06.md` |
 | Scanner WS re-evaluation latency percentiles | exported p50/p95/p99 in every scan report (`ws_reevaluation_latency_p{50,95,99}_us`) | `apps/bot/src/scanner/scan_multi/run.rs` |
 | Bellman sizing elapsed | exported per evaluation (`optimizer_elapsed_ns`, `states_visited`, `quotes_attempted`, `memoized_hits`) | `arb-strategy::graph::BellmanSizingReport` |
-| Candidate budgets | 128 default candidate inputs, 128 states/candidate, env-tunable (`SCAN_BELLMAN_MAX_CANDIDATES` 2..=512, `SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE` up to 4,096) | `evaluation.rs` |
+| Candidate budgets | Bellman API defaults 128 candidate inputs / 128 states per input; current `scan_multi` exact loan-size budget is `SCAN_MAX_LOAN_SIZE_EVALUATIONS` (default 1,024, accepted 64..=2,048) | `arb-strategy::graph` and `apps/bot/src/scanner/scan_multi/evaluation.rs` |
 
 The hot path exports its own latency evidence on every run rather than relying
 on a static document: latency histograms are computed from ring-buffer samples
@@ -73,9 +73,10 @@ Takeaways:
 
 - Cycle discovery over the indexed graph is effectively free (1 µs); the
   optimizer dominates at ~270 µs/candidate because each candidate re-quotes the
-  full 3-hop chain. The Bellman memoization and candidate-budget knobs
-  (`SCAN_BELLMAN_MAX_CANDIDATES`, `SCAN_BELLMAN_MAX_STATES_PER_CANDIDATE`) are
-  the right levers, not the quote math itself.
+  full 3-hop chain. Bellman API budgets are function-level inputs, not active
+  `SCAN_BELLMAN_*` environment controls. The current `scan_multi` environment
+  budget is `SCAN_MAX_LOAN_SIZE_EVALUATIONS`; raising it multiplies quote work
+  per selected route and must be measured against latency and CPU headroom.
 - Transaction planning (compose/seal/sign, ~165 µs) is ~3.5x cheaper than a
   single chained evaluation — re-planning without a material state change would
   be waste, matching the single-plan-per-cycle design.

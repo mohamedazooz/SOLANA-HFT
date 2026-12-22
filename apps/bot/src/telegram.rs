@@ -661,6 +661,16 @@ fn spawn_dashboard_poller(
                     }
                 };
                 let Some(updates) = parsed.get("result").and_then(Value::as_array) else {
+                    let description = parsed
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("missing result array");
+                    warn!(
+                        description,
+                        "telegram getUpdates returned non-array result; backing off"
+                    );
+                    std::thread::sleep(Duration::from_secs(backoff_secs));
+                    backoff_secs = (backoff_secs * 2).min(30);
                     continue;
                 };
                 for upd in updates {
@@ -797,21 +807,40 @@ fn toggle_kill_switch(shared: &Arc<Mutex<SharedDashboardState>>, engage: bool) -
     let ks = guard.kill_switch.as_ref().map(KillSwitch::clone_handle);
     let ks_file = guard.kill_switch_file.clone();
     if engage {
+        let mut marker_warning: Option<String> = None;
         if let Some(path) = &ks_file {
             if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    tracing::error!(path = %path.display(), error = %err, "failed to create kill-switch marker parent directory");
+                    marker_warning = Some(format!("تعذر إنشاء مجلد ملف الحماية: {err}"));
+                }
             }
-            let _ = std::fs::write(path, "engaged via Telegram dashboard\n");
+            if marker_warning.is_none() {
+                if let Err(err) = std::fs::write(path, "engaged via Telegram dashboard\n") {
+                    tracing::error!(path = %path.display(), error = %err, "failed to persist kill-switch marker file");
+                    marker_warning = Some(format!("تعذر حفظ ملف الحماية على القرص: {err}"));
+                }
+            }
         }
         if let Some(switch) = &ks {
             switch.engage_manual("engaged via Telegram dashboard");
         }
         guard.snapshot.kill_switch_engaged = true;
         guard.snapshot.kill_switch_reason = Some("engaged via Telegram dashboard".to_string());
-        "تم تفعيل Kill Switch".to_string()
+        match marker_warning {
+            Some(warn) => format!("تم تفعيل Kill Switch في الذاكرة فقط ({warn})"),
+            None => "تم تفعيل Kill Switch".to_string(),
+        }
     } else {
         if let Some(path) = &ks_file {
-            let _ = std::fs::remove_file(path);
+            if path.exists() {
+                if let Err(err) = std::fs::remove_file(path) {
+                    tracing::error!(path = %path.display(), error = %err, "failed to remove kill-switch marker file");
+                    return format!(
+                        "فشلت إزالة Kill Switch: تعذر حذف ملف الحماية على القرص ({err})"
+                    );
+                }
+            }
         }
         if let Some(switch) = &ks {
             switch.reset("cleared via Telegram dashboard");

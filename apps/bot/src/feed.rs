@@ -197,6 +197,8 @@ pub(crate) fn process_account_updates(
 
         let update_pubkey = update.pubkey;
         let update_slot = update.slot;
+        let update_owner = update.owner;
+        let update_data = std::sync::Arc::clone(&update.data);
         let prev_slot = if let Some(existing) = bot.store.get(&update_pubkey) {
             if update_slot < existing.slot.0 && existing.provider.0.starts_with("http:") {
                 // HTTP rebuild snapshot is newer than a lagging WS node notification;
@@ -240,10 +242,20 @@ pub(crate) fn process_account_updates(
                 error!(error = %err, "account feed state became unsafe; cycle continues");
                 return false;
             }
-            warn!(error = %err, "account update rejected");
+            warn!(
+                pubkey = %update_pubkey,
+                slot = update_slot,
+                owner = %update_owner,
+                source = ?source,
+                error = %err,
+                "account update rejected"
+            );
             continue;
         }
         Metrics::observe(&bot.metrics.state_update_latency, state_started.elapsed());
+        if source == StreamSourceKind::RpcWebSocket {
+            bot.record_ws_account_update(update_pubkey, update_owner, &update_data);
+        }
         if prev_slot.is_none_or(|s| update_slot >= s) {
             bot.dirty_keys.insert(update_pubkey);
         }
@@ -256,6 +268,72 @@ pub(crate) fn process_account_updates(
 
     if !changed {
         return false;
+    }
+
+    // Account notifications from a multiplexed WS stream can precede the Clock
+    // sysvar notification for that same slot by a few milliseconds. Wait briefly
+    // so `AccountStore::bundle_live` sees `clock_slot == head_slot`.
+    let apply_catchup_update = |bot: &mut Bot, update: AccountUpdate| {
+        if !bot.dedup.accept_identical(&update) {
+            return;
+        }
+        let source = if update.provider.0.as_ref() == "yellowstone-grpc" {
+            StreamSourceKind::YellowstoneGrpc
+        } else {
+            StreamSourceKind::RpcWebSocket
+        };
+        if bot.normalizer.ingest(source, update.clone()).is_some() {
+            let key = update.pubkey;
+            let slot = update.slot;
+            let owner = update.owner;
+            let data = std::sync::Arc::clone(&update.data);
+            if bot.store.apply(update).is_ok() {
+                if source == StreamSourceKind::RpcWebSocket {
+                    bot.record_ws_account_update(key, owner, &data);
+                }
+                if bot.store.get(&key).is_none_or(|s| slot >= s.slot.0) {
+                    bot.dirty_keys.insert(key);
+                }
+            }
+        }
+    };
+    let catchup_deadline = Instant::now() + std::time::Duration::from_millis(80);
+    while bot.feed.is_healthy()
+        && !bot.store.is_uncertain()
+        && bot
+            .store
+            .get(&solana_sdk::sysvar::clock::ID)
+            .is_some_and(|clock_snap| clock_snap.slot.0 < bot.store.head_slot())
+        && Instant::now() < catchup_deadline
+    {
+        match bot
+            .feed
+            .next_events(std::time::Duration::from_millis(15), 64)
+        {
+            Ok(extra_events) if !extra_events.is_empty() => {
+                for extra in extra_events {
+                    match extra {
+                        FeedEvent::Slot { .. }
+                        | FeedEvent::Connected { .. }
+                        | FeedEvent::ProgramLogs { .. } => {}
+                        FeedEvent::Disconnected { provider, reason } => {
+                            let msg = format!("{provider} disconnected: {reason}");
+                            bot.store.mark_uncertain_external(msg.clone());
+                            feed_state.degrade(msg);
+                            return try_recover_degraded(bot, feed_state, consecutive_failures);
+                        }
+                        FeedEvent::AccountBatch(batch) => {
+                            for update in batch {
+                                apply_catchup_update(bot, update);
+                            }
+                        }
+                        FeedEvent::Account(update) => apply_catchup_update(bot, update),
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
     }
 
     *cycles = (*cycles).saturating_add(1);
@@ -303,9 +381,18 @@ pub(crate) fn record_cycle_outcome(
     false
 }
 
-pub(crate) const WS_SHARD_SIZE: usize = 100;
+pub(crate) const WS_SHARD_SIZE: usize = 400;
+const HARD_MAX_WS_SHARD_SIZE: usize = 2_000;
 const DEFAULT_MAX_ACCOUNT_SUBS: usize = 1_024;
 const HARD_MAX_ACCOUNT_SUBS: usize = 10_000;
+
+fn clamp_ws_shard_size(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|size| *size > 0)
+        .unwrap_or(WS_SHARD_SIZE)
+        .clamp(1, HARD_MAX_WS_SHARD_SIZE)
+}
 
 fn clamp_account_subscription_limit(value: Option<&str>) -> usize {
     value
@@ -377,6 +464,7 @@ pub(crate) struct ShardedAccountFeed {
     counts: Vec<usize>,
     endpoints: Vec<String>,
     capacity: usize,
+    shard_size: usize,
     subscribed: BTreeSet<Pubkey>,
     shard_by_key: HashMap<Pubkey, usize>,
     max_account_subscriptions: usize,
@@ -400,11 +488,18 @@ impl ShardedAccountFeed {
             endpoints.clone(),
             capacity,
         )?;
+        let shard_size = clamp_ws_shard_size(
+            std::env::var("WS_SHARD_SIZE")
+                .ok()
+                .or_else(|| std::env::var("SCAN_WS_SHARD_SIZE").ok())
+                .as_deref(),
+        );
         Ok(Self {
             shards: vec![first],
             counts: vec![0],
             endpoints,
             capacity,
+            shard_size,
             subscribed: BTreeSet::new(),
             shard_by_key: HashMap::new(),
             max_account_subscriptions: clamp_account_subscription_limit(
@@ -455,7 +550,7 @@ impl ShardedAccountFeed {
 
         let mut rest = fresh.as_slice();
         while !rest.is_empty() {
-            let index = match last_available_shard(&self.counts, WS_SHARD_SIZE) {
+            let index = match last_available_shard(&self.counts, self.shard_size) {
                 Some(index) => index,
                 None => {
                     let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
@@ -467,9 +562,10 @@ impl ShardedAccountFeed {
                     self.shards.len() - 1
                 }
             };
-            let room = WS_SHARD_SIZE.saturating_sub(self.counts[index]);
-            // Acknowledge a small batch paced under 10 req/s (e.g. Helius free/basic tier).
-            let take = rest.len().min(room.max(1)).min(8);
+            let room = self.shard_size.saturating_sub(self.counts[index]);
+            // Keep accountSubscribe burst rate under 10 req/s (Helius free/basic tier)
+            // without forcing undersized 100-key shards that blow connection limits.
+            let take = rest.len().min(room.max(1)).min(4);
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
@@ -478,7 +574,7 @@ impl ShardedAccountFeed {
                 self.shard_by_key.insert(*key, index);
             }
             if !tail.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(1050));
+                std::thread::sleep(std::time::Duration::from_millis(450));
             }
             rest = tail;
         }
@@ -543,8 +639,9 @@ impl ShardedAccountFeed {
 
     pub(crate) fn describe(&self) -> String {
         format!(
-            "sharded-websocket(shards={}, size={WS_SHARD_SIZE}, accounts={}/{})",
+            "sharded-websocket(shards={}, size={}, accounts={}/{})",
             self.shards.len(),
+            self.shard_size,
             self.subscribed.len(),
             self.max_account_subscriptions
         )
@@ -588,6 +685,7 @@ impl ShardedAccountFeed {
             counts: Vec::new(),
             endpoints: Vec::new(),
             capacity: 0,
+            shard_size: WS_SHARD_SIZE,
             subscribed: BTreeSet::new(),
             shard_by_key: HashMap::new(),
             max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
@@ -618,6 +716,15 @@ mod feed_batch_barrier_tests {
         assert_eq!(clamp_account_subscription_limit(Some("512")), 512);
         assert_eq!(clamp_account_subscription_limit(Some("20000")), 10_000);
         assert_eq!(clamp_account_subscription_limit(Some("invalid")), 1_024);
+    }
+
+    #[test]
+    fn ws_shard_size_defaults_to_400_and_clamps_within_safe_bounds() {
+        assert_eq!(clamp_ws_shard_size(None), 400);
+        assert_eq!(clamp_ws_shard_size(Some("0")), 400);
+        assert_eq!(clamp_ws_shard_size(Some("320")), 320);
+        assert_eq!(clamp_ws_shard_size(Some("9999")), 2_000);
+        assert_eq!(clamp_ws_shard_size(Some("bad")), 400);
     }
 
     #[test]

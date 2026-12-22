@@ -111,17 +111,6 @@ pub(crate) fn validate_config_with_live_authorization(
         }
         .into());
     }
-    if cfg.cluster == Cluster::MainnetBeta
-        && cfg.enable_live_submit
-        && cfg.risk.max_notional_lamports == crate::UNLIMITED_CAP
-    {
-        return Err(ConfigError::InvalidValue {
-            field: "risk.max_notional_lamports",
-            reason: "live Mainnet requires a finite WSOL-equivalent notional cap so raw borrow sizing remains comparable across mints".to_string(),
-        }
-        .into());
-    }
-
     // Section 10: eliminate dual `0 = unlimited` ambiguity on caps.
     if cfg.risk.max_notional_raw == 0 {
         return Err(ConfigError::InvalidValue {
@@ -306,6 +295,43 @@ pub(crate) fn validate_config_with_live_authorization(
         return Err(ConfigError::InvalidValue {
             field: "strategy.priority_fee_percentile_bps",
             reason: "must be in 0..=10_000 bps".to_string(),
+        }
+        .into());
+    }
+    if cfg.strategy.jito_target_percentile_bps > 10_000 {
+        return Err(ConfigError::InvalidValue {
+            field: "strategy.jito_target_percentile_bps",
+            reason: "must be in 0..=10_000 bps".to_string(),
+        }
+        .into());
+    }
+    if cfg.strategy.jito_max_tip_share_bps > 10_000 {
+        return Err(ConfigError::InvalidValue {
+            field: "strategy.jito_max_tip_share_bps",
+            reason: "must be in 0..=10_000 bps of gross profit".to_string(),
+        }
+        .into());
+    }
+    if cfg.strategy.jito_tip_ema_weight_bps > 10_000 {
+        return Err(ConfigError::InvalidValue {
+            field: "strategy.jito_tip_ema_weight_bps",
+            reason: "must be in 0..=10_000 bps".to_string(),
+        }
+        .into());
+    }
+    if cfg.strategy.v1_priority_min_samples == 0 {
+        return Err(ConfigError::InvalidValue {
+            field: "strategy.v1_priority_min_samples",
+            reason: "must be >= 1".to_string(),
+        }
+        .into());
+    }
+    if cfg.risk.max_priority_fee_lamports > 0
+        && cfg.strategy.v1_priority_min_lamports > cfg.risk.max_priority_fee_lamports
+    {
+        return Err(ConfigError::InvalidValue {
+            field: "strategy.v1_priority_min_lamports",
+            reason: "must not exceed risk.max_priority_fee_lamports when a cap is set".to_string(),
         }
         .into());
     }

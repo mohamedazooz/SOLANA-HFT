@@ -8,7 +8,6 @@ use arb_errors::{ArbError, ArbResult, ConfigError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
 use arb_executor::metrics::Metrics;
-use arb_executor::priority_fee::PriorityFeeSource;
 use arb_executor::LandingDecision;
 use arb_executor::{
     ExecutionPolicy, Executor, JitoBundleDispatcher, SubmissionIntentSink, Submitter,
@@ -39,7 +38,6 @@ use crate::rpc::{
     build_pooled_transport, load_keypair, load_keypair_from_env, new_rpc, new_rpc_with_commitment,
     probe_rpc_endpoints, probe_timeout_from_env, redacted_url, rpc_pool, rpc_provider_id,
     FailoverRpcFetcher, JitoTipFloorSource, RpcFetcher, RpcLandingStatusSource,
-    RpcPriorityFeeSource,
 };
 use crate::transports::{
     DurableSubmissionObserver, KeypairSubmitter, RpcBlockhashSource, RpcSimulator,
@@ -223,6 +221,47 @@ pub(crate) fn bootstrap(
         return Ok(None);
     }
 
+    let mut rpc_urls = rpc_pool(&config)?;
+    let configured_primary_rpc = rpc_urls[0].clone();
+    if rpc_urls.len() > 1 {
+        rpc_urls = rank_rpc_urls_by_health_and_latency(&rpc_urls, Duration::from_secs(3));
+    }
+    let rpc_url = rpc_urls[0].clone();
+    let transport = build_pooled_transport(rpc_urls.clone(), &config.runtime)?;
+    let rpc_timeout = Duration::from_millis(config.runtime.rpc_request_timeout_ms);
+    let account_fetchers: Vec<Box<dyn AccountFetcher>> = rpc_urls
+        .iter()
+        .map(|url| {
+            Box::new(RpcFetcher {
+                rpc: new_rpc(url, rpc_timeout),
+                provider: rpc_provider_id(url),
+                commitment: CommitmentConfig::confirmed(),
+            }) as Box<dyn AccountFetcher>
+        })
+        .collect();
+    let fetcher = FailoverRpcFetcher::new(
+        account_fetchers,
+        config.runtime.rpc_max_failures_before_cooldown,
+        config.runtime.rpc_cooldown_ms,
+    )?;
+    info!(
+        account_rpc_providers = rpc_urls.len(),
+        execution_rpc = %redacted_url(&rpc_url),
+        "pooled HTTP RPC transport configured (WebSocket capture remains independent)"
+    );
+    probe_rpc_endpoints(
+        &rpc_urls[..1],
+        Duration::from_millis(config.runtime.startup_probe_timeout_ms),
+    );
+    let finalized_fetcher = RpcFetcher {
+        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized(), rpc_timeout),
+        provider: ProviderId::new("rpc-finalized"),
+        commitment: CommitmentConfig::finalized(),
+    };
+    let kamino_adapter =
+        KaminoKlendAdapter::new(config.kamino.program_id, config.risk.max_slot_skew)
+            .with_minimum_flash_loan_fee_sf(config.kamino.minimum_flash_loan_fee_sf)?;
+
     let inv_path = config
         .discovery
         .inventory_file
@@ -237,11 +276,63 @@ pub(crate) fn bootstrap(
     if std::path::Path::new(&inv_path).exists() {
         crate::universe::validate_inventory_cluster_file(&inv_path, config.cluster)?;
     }
+    let parsed_inventory = if std::path::Path::new(&inv_path).exists()
+        && inventory_has_pools(&inv_path)?
+    {
+        match std::fs::read_to_string(&inv_path)
+            .map_err(ArbError::from)
+            .and_then(|raw| crate::universe::parse_inventory(&raw))
+        {
+            Ok((pools, reserves)) => {
+                let ranked_reserves =
+                    rank_inventory_reserves_onchain(&fetcher, &kamino_adapter, &config, &reserves);
+                Some((pools, ranked_reserves))
+            }
+            Err(err) => {
+                warn!(error = %err, source = %inv_path, "inventory pool/reserve parse failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if config.strategy.loops.is_empty() {
-        config.strategy.loops = if inventory_has_pools(&inv_path)? {
-            crate::universe::loops_from_inventory_file(
+        let initial_loop_cap = match std::env::var("BOT_MAX_INITIAL_LOOPS") {
+            Ok(raw) => raw.trim().parse::<usize>().map_err(|err| {
+                ArbError::Config(ConfigError::InvalidValue {
+                    field: "BOT_MAX_INITIAL_LOOPS",
+                    reason: format!("invalid integer: {err}"),
+                })
+            })?,
+            Err(_) if config.discovery.max_pools_per_dex == 0 => 512,
+            Err(_) => 0,
+        };
+        config.strategy.loops = if let Some((ref pools, ref reserves)) = parsed_inventory {
+            let effective_max_loops = if initial_loop_cap == 0 {
+                usize::MAX
+            } else {
+                initial_loop_cap
+            };
+            let selected = crate::universe::select_routable(
+                pools.clone(),
+                reserves,
+                config.discovery.max_pools_per_dex,
+            );
+            crate::universe::two_leg_loops_bounded(&selected, reserves, effective_max_loops)
+                .into_iter()
+                .map(|loop_def| arb_config::ArbLoopSpec {
+                    flash_reserve: loop_def.flash_reserve,
+                    loan_mint: loop_def.loan_mint,
+                    pool_a: loop_def.pool_a,
+                    pool_b: loop_def.pool_b,
+                })
+                .collect()
+        } else if inventory_has_pools(&inv_path)? {
+            crate::universe::bounded_loops_from_inventory_file(
                 &inv_path,
                 config.discovery.max_pools_per_dex,
+                initial_loop_cap,
             )?
         } else {
             load_discovered_loops(&inv_path, config.discovery.max_pools_per_dex)?
@@ -249,6 +340,7 @@ pub(crate) fn bootstrap(
         config = config.validate()?;
         info!(
             count = config.strategy.loops.len(),
+            initial_loop_cap,
             source = %inv_path,
             "built two-leg loops from discovery inventory"
         );
@@ -260,7 +352,18 @@ pub(crate) fn bootstrap(
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(config.discovery.max_pools_per_dex);
-    let (pool_universe, flash_reserves) = if std::path::Path::new(&inv_path).exists() {
+    let (pool_universe, flash_reserves) = if let Some((pools, reserves)) = parsed_inventory {
+        let pool_universe = crate::universe::select_route_universe(pools, route_universe_limit);
+        let flash_reserves = crate::universe::select_route_starts(&pool_universe, &reserves);
+        info!(
+            source = %inv_path,
+            inventory_pools = pool_universe.len(),
+            flash_reserve_starts = flash_reserves.len(),
+            per_dex_limit = route_universe_limit,
+            "loaded full multi-hop pool universe and Kamino starts"
+        );
+        (pool_universe, flash_reserves)
+    } else if std::path::Path::new(&inv_path).exists() {
         match std::fs::read_to_string(&inv_path)
             .map_err(ArbError::from)
             .and_then(|raw| crate::universe::parse_inventory(&raw))
@@ -302,8 +405,6 @@ pub(crate) fn bootstrap(
         }));
     }
 
-    let rpc_urls = rpc_pool(&config)?;
-    let rpc_url = rpc_urls[0].clone();
     let landing = policy.decide();
     if landing == LandingDecision::LiveSubmit {
         warn!(
@@ -316,49 +417,12 @@ pub(crate) fn bootstrap(
     info!(
         cluster = ?config.cluster,
         app_mode = ?app_mode,
-        rpc = %redacted_url(&rpc_url),
+        rpc = %redacted_url(&configured_primary_rpc),
+        execution_rpc = %redacted_url(&rpc_url),
         loops = strategy.loops.len(),
         landing = ?landing,
         "starting bot"
     );
-
-    let mut rpc_urls = vec![rpc_url.clone()];
-    for url in &config.rpc_http_fallback_urls {
-        if !rpc_urls.contains(url) {
-            rpc_urls.push(url.clone());
-        }
-    }
-    let transport = build_pooled_transport(rpc_urls.clone(), &config.runtime)?;
-    let rpc_timeout = Duration::from_millis(config.runtime.rpc_request_timeout_ms);
-    let account_fetchers: Vec<Box<dyn AccountFetcher>> = rpc_urls
-        .iter()
-        .map(|url| {
-            Box::new(RpcFetcher {
-                rpc: new_rpc(url, rpc_timeout),
-                provider: rpc_provider_id(url),
-                commitment: CommitmentConfig::confirmed(),
-            }) as Box<dyn AccountFetcher>
-        })
-        .collect();
-    let fetcher = FailoverRpcFetcher::new(
-        account_fetchers,
-        config.runtime.rpc_max_failures_before_cooldown,
-        config.runtime.rpc_cooldown_ms,
-    )?;
-    info!(
-        account_rpc_providers = rpc_urls.len(),
-        execution_rpc = %redacted_url(&rpc_url),
-        "pooled HTTP RPC transport configured (WebSocket capture remains independent)"
-    );
-    probe_rpc_endpoints(
-        &rpc_urls[..1],
-        Duration::from_millis(config.runtime.startup_probe_timeout_ms),
-    );
-    let finalized_fetcher = RpcFetcher {
-        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized(), rpc_timeout),
-        provider: ProviderId::new("rpc-finalized"),
-        commitment: CommitmentConfig::finalized(),
-    };
     let metrics = Arc::new(Metrics::new());
     let risk_ledger = Arc::new(RiskLedger::new(now_ms()));
     let pool_exposure = Arc::new(PoolExposureLedger::new());
@@ -467,7 +531,6 @@ pub(crate) fn bootstrap(
     let submitter: Option<Box<dyn Submitter>> = keypair.map(|keypair| {
         Box::new(KeypairSubmitter {
             transport: Arc::clone(&transport),
-            rpc_url: rpc_url.clone(),
             keypair,
             skip_preflight: config.runtime.skip_preflight_on_send,
         }) as Box<dyn Submitter>
@@ -540,8 +603,6 @@ pub(crate) fn bootstrap(
         .map(|adapter| adapter.program_id())
         .collect();
     let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(dex_router);
-    let kamino_adapter = KaminoKlendAdapter::new(config.kamino.program_id, risk.max_slot_skew)
-        .with_minimum_flash_loan_fee_sf(config.kamino.minimum_flash_loan_fee_sf)?;
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(kamino_adapter.clone());
     let store = Arc::new(AccountStore::new());
     let mut engine_strategy = strategy.clone();
@@ -556,6 +617,7 @@ pub(crate) fn bootstrap(
         config.strategy.landing_min_samples,
         config.strategy.landing_fee_bucket_lamports,
     ));
+    let confirmed_live_keys = Arc::new(std::sync::RwLock::new(HashSet::new()));
     let mut engine = Engine::new(
         Arc::clone(&dex),
         Arc::clone(&flash),
@@ -565,11 +627,7 @@ pub(crate) fn bootstrap(
         executor,
         engine_tip_accounts,
     )
-    .with_priority_fee_source(Arc::new(RpcPriorityFeeSource {
-        transport: Arc::clone(&transport),
-        refresh_ms: config.strategy.priority_fee_refresh_ms,
-        cache: std::sync::Mutex::new(None),
-    }) as Arc<dyn PriorityFeeSource>)
+    .with_confirmed_live_keys(Arc::clone(&confirmed_live_keys))
     .with_risk_ledger(Arc::clone(&risk_ledger))
     .with_pool_exposure(pool_exposure)
     .with_landing_tracker(Arc::clone(&landing_tracker))
@@ -582,6 +640,17 @@ pub(crate) fn bootstrap(
     if config.jito.bundle_enabled {
         engine = engine.with_tip_floor_source(Arc::new(JitoTipFloorSource::new()));
     }
+    let v1_priority_estimator = Arc::new(
+        arb_executor::v1_priority::V1PriorityEstimator::with_configured_caps(
+            config.strategy.priority_fee_percentile_bps,
+            config.strategy.v1_priority_fallback_lamports,
+            config.strategy.v1_priority_min_lamports,
+            config.strategy.v1_priority_min_samples,
+            config.risk.max_priority_fee_lamports,
+        )
+        .with_max_age_slots(config.strategy.v1_priority_max_age_slots),
+    );
+    engine = engine.with_v1_priority_estimator(Arc::clone(&v1_priority_estimator));
 
     let landing_source = RpcLandingStatusSource::new(
         Arc::clone(&transport),
@@ -633,15 +702,16 @@ pub(crate) fn bootstrap(
             }
         }
     }
-    // Keep all Kamino reserve-price candidates hot so the oracle can select the
-    // freshest consensus-time price for WSOL and any loan mint.
+    // Keep all WSOL Kamino reserve candidates hot so the oracle always has a
+    // fresh lamport anchor, while leaving unused non-WSOL multi-hop reserves
+    // to lazy multi-hop subscription instead of saturating Shard 0 at startup.
     let mut wsol_price_reserves = 0usize;
     for reserve in &flash_reserves {
         if reserve.mint == WSOL_MINT {
             wsol_price_reserves += 1;
-        }
-        if tracked_key_set.insert(reserve.key) {
-            tracked_keys.push(reserve.key);
+            if tracked_key_set.insert(reserve.key) {
+                tracked_keys.push(reserve.key);
+            }
         }
     }
     info!(
@@ -728,6 +798,16 @@ pub(crate) fn bootstrap(
             }
         }
     }
+    let mut ws_pool_key_set: HashSet<Pubkey> = pool_universe.iter().map(|pool| pool.key).collect();
+    for loop_def in &loops {
+        ws_pool_key_set.insert(loop_def.pool_a);
+        ws_pool_key_set.insert(loop_def.pool_b);
+    }
+    let mut ws_reserve_key_set: HashSet<Pubkey> =
+        flash_reserves.iter().map(|reserve| reserve.key).collect();
+    for loop_def in &loops {
+        ws_reserve_key_set.insert(loop_def.flash_reserve);
+    }
     let pool_dex_map: std::collections::HashMap<Pubkey, String> = pool_universe
         .iter()
         .map(|pool| (pool.key, pool.dex.clone()))
@@ -749,11 +829,16 @@ pub(crate) fn bootstrap(
         pool_universe,
         flash_reserves,
         multi_hop_route_cursor: 0,
+        cached_multi_hop_routes: None,
         protected_subscription_keys,
         subscription_last_used_cycle: std::collections::HashMap::new(),
         multi_hop_cycle_count: 0,
+        ws_pool_key_set,
+        ws_reserve_key_set,
+        ws_tick_stats: crate::bot::WsTickRoleCounters::default(),
         tracked_keys,
         tracked_key_set,
+        confirmed_live_keys,
         optional_keys: HashSet::new(),
         dirty_keys: HashSet::new(),
         all_loops_dirty: true,
@@ -770,6 +855,7 @@ pub(crate) fn bootstrap(
         max_consecutive_failures: args.max_consecutive_failures,
         landing_source,
         landing_tracker,
+        v1_priority_estimator: Some(v1_priority_estimator),
         landing_poll_interval_ms: config.runtime.landing_poll_interval_ms,
         max_landing_polls_per_tick: config.runtime.max_landing_polls_per_tick,
         metrics,
@@ -827,4 +913,154 @@ pub(crate) fn bootstrap(
         cycle_limit,
         _grpc_worker: grpc_worker,
     }))
+}
+
+/// Rank configured HTTP RPC endpoints by `getMultipleAccounts` health and
+/// ascending round-trip latency so the fastest working endpoint leads the
+/// failover pool instead of a lagging or broken `getMultipleAccounts` node.
+fn rank_rpc_urls_by_health_and_latency(urls: &[String], timeout: Duration) -> Vec<String> {
+    let probes: Vec<(usize, String, bool, u128)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = urls
+            .iter()
+            .enumerate()
+            .map(|(idx, url)| {
+                scope.spawn(move || {
+                    let client = crate::rpc::new_rpc(url, timeout);
+                    // Warm TLS/HTTP2 first so cold handshake jitter does not skew ranking.
+                    let warmup_ok = client
+                        .get_multiple_accounts_with_commitment(
+                            &[solana_sdk::sysvar::clock::ID],
+                            CommitmentConfig::confirmed(),
+                        )
+                        .map(|resp| {
+                            resp.value
+                                .first()
+                                .and_then(|acc| acc.as_ref())
+                                .is_some_and(|acc| acc.data.len() >= 40)
+                        })
+                        .unwrap_or(false);
+                    if !warmup_ok {
+                        return (idx, url.clone(), false, u128::MAX);
+                    }
+                    let started = Instant::now();
+                    let ok = client
+                        .get_multiple_accounts_with_commitment(
+                            &[solana_sdk::sysvar::clock::ID],
+                            CommitmentConfig::confirmed(),
+                        )
+                        .map(|resp| {
+                            resp.value
+                                .first()
+                                .and_then(|acc| acc.as_ref())
+                                .is_some_and(|acc| acc.data.len() >= 40)
+                        })
+                        .unwrap_or(false);
+                    (idx, url.clone(), ok, started.elapsed().as_nanos())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(idx, handle)| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| (idx, urls[idx].clone(), false, u128::MAX))
+            })
+            .collect()
+    });
+    let mut sorted = probes;
+    sorted.sort_by_key(|(idx, _url, ok, latency_ns)| (!*ok, *latency_ns, *idx));
+    sorted.into_iter().map(|(_, url, _, _)| url).collect()
+}
+
+/// Fetch live Kamino reserve snapshots and Clock unix timestamp at startup so
+/// `two_leg_loops_bounded` and `select_route_starts` exclude stale isolated
+/// reserves (e.g. oracle age > protocol/local bound) and prioritize active
+/// high-liquidity reserves.
+fn rank_inventory_reserves_onchain(
+    fetcher: &FailoverRpcFetcher,
+    adapter: &KaminoKlendAdapter,
+    config: &Config,
+    reserves: &[crate::universe::InventoryReserve],
+) -> Vec<crate::universe::InventoryReserve> {
+    if reserves.is_empty() {
+        return Vec::new();
+    }
+    let clock_snap = match fetcher.fetch_accounts(&[solana_sdk::sysvar::clock::ID]) {
+        Ok(snaps) => {
+            match snaps.into_iter().next() {
+                Some(snap) => snap,
+                None => {
+                    warn!("startup reserve ranking skipped: clock sysvar missing; using inventory order");
+                    return reserves.to_vec();
+                }
+            }
+        }
+        Err(err) => {
+            warn!(error = %err, "startup reserve ranking skipped: failed to fetch clock; using inventory order");
+            return reserves.to_vec();
+        }
+    };
+    let clock = match crate::clock::parse_clock_payload(&clock_snap.data, clock_snap.slot) {
+        Ok(clock) => clock,
+        Err(err) => {
+            warn!(error = %err, "startup reserve ranking skipped: invalid clock payload; using inventory order");
+            return reserves.to_vec();
+        }
+    };
+
+    let mut keys: Vec<Pubkey> = reserves.iter().map(|r| r.key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+
+    let mut snapshots = std::collections::HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(80) {
+        match fetcher.fetch_accounts(chunk) {
+            Ok(batch) => {
+                for snap in batch {
+                    snapshots.insert(snap.pubkey, snap);
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, batch_len = chunk.len(), "Kamino reserve batch fetch failed during startup ranking");
+            }
+        }
+    }
+
+    if snapshots.is_empty() {
+        warn!(
+            "startup reserve ranking skipped: no reserve snapshots returned; using inventory order"
+        );
+        return reserves.to_vec();
+    }
+
+    let local_max_age_secs = config.strategy.max_price_age_ms / 1_000;
+    let (active, summary) = crate::universe::filter_and_sort_active_reserves_from_snapshots(
+        reserves,
+        &snapshots,
+        clock.unix_timestamp,
+        local_max_age_secs,
+        config.strategy.min_loan_amount,
+        adapter,
+    );
+    info!(
+        input_reserves = summary.input_reserves,
+        active_reserves = summary.active_reserves,
+        stale_or_zero_price_rejected = summary.stale_or_zero_price_rejected,
+        inactive_or_disabled = summary.inactive_or_disabled,
+        below_minimum_liquidity = summary.below_minimum_liquidity,
+        missing_snapshots = summary.missing_snapshots,
+        decode_failed = summary.decode_failed,
+        local_max_age_secs,
+        "filtered and ranked Kamino flash-loan reserves on-chain"
+    );
+    if active.is_empty() {
+        warn!(
+            "all Kamino reserves were filtered out at startup; retaining original inventory list"
+        );
+        reserves.to_vec()
+    } else {
+        active
+    }
 }

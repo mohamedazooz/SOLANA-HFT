@@ -38,6 +38,9 @@ pub struct DiscoveryFunnel {
     pub multi_hop_sizing_candidates_evaluated: AtomicU64,
     pub multi_hop_sizing_candidates_infeasible: AtomicU64,
     pub multi_hop_tip_convergence_passes: AtomicU64,
+    /// Bundles rejected because the tip budget could not clear the required
+    /// market/protocol floor (never dispatched).
+    pub jito_tip_reject: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,6 +74,7 @@ pub struct DiscoveryFunnelSnapshot {
     pub multi_hop_sizing_candidates_evaluated: u64,
     pub multi_hop_sizing_candidates_infeasible: u64,
     pub multi_hop_tip_convergence_passes: u64,
+    pub jito_tip_reject: u64,
 }
 
 impl DiscoveryFunnel {
@@ -105,6 +109,7 @@ impl DiscoveryFunnel {
             &self.multi_hop_sizing_candidates_evaluated,
             &self.multi_hop_sizing_candidates_infeasible,
             &self.multi_hop_tip_convergence_passes,
+            &self.jito_tip_reject,
         ] {
             c.store(0, Ordering::Relaxed);
         }
@@ -155,6 +160,7 @@ impl DiscoveryFunnel {
             multi_hop_tip_convergence_passes: self
                 .multi_hop_tip_convergence_passes
                 .load(Ordering::Relaxed),
+            jito_tip_reject: self.jito_tip_reject.load(Ordering::Relaxed),
         }
     }
 

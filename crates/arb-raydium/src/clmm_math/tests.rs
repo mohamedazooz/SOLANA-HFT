@@ -586,7 +586,7 @@ fn dynamic_fee_accumulator_persists_across_initialized_tick_boundaries() {
     // update_reference once at swap start, then carry the accumulator and
     // spacing index across each initialized tick.
     let mut expected_info = initial_dynamic_fee;
-    expected_info.update_reference(0, timestamp);
+    expected_info.update_reference(0, timestamp).unwrap();
     let mut remaining = amount;
     let mut sqrt = Q64;
     let mut expected_total_fee = 0u64;
@@ -656,33 +656,33 @@ fn dynamic_fee_reference_obeys_filter_decay_and_reset_windows() {
 
     // One second before filter_period: no reference update.
     let mut filtered = initial;
-    filtered.update_reference(9, 1_700_000_059);
+    filtered.update_reference(9, 1_700_000_059).unwrap();
     assert_eq!(filtered, initial);
 
     // Equality with filter_period starts the decay window on-chain.
     let mut filter_boundary = initial;
-    filter_boundary.update_reference(9, 1_700_000_060);
+    filter_boundary.update_reference(9, 1_700_000_060).unwrap();
     assert_eq!(filter_boundary.tick_spacing_index_reference, 9);
     assert_eq!(filter_boundary.volatility_reference, 20_000);
     assert_eq!(filter_boundary.last_update_timestamp, 1_700_000_060);
 
     // Decay continues strictly below decay_period.
     let mut decayed = initial;
-    decayed.update_reference(9, 1_700_000_061);
+    decayed.update_reference(9, 1_700_000_061).unwrap();
     assert_eq!(decayed.tick_spacing_index_reference, 9);
     assert_eq!(decayed.volatility_reference, 20_000);
     assert_eq!(decayed.last_update_timestamp, 1_700_000_061);
 
     // Equality with decay_period resets the reference on-chain.
     let mut decay_boundary = initial;
-    decay_boundary.update_reference(12, 1_700_003_600);
+    decay_boundary.update_reference(12, 1_700_003_600).unwrap();
     assert_eq!(decay_boundary.tick_spacing_index_reference, 12);
     assert_eq!(decay_boundary.volatility_reference, 0);
     assert_eq!(decay_boundary.last_update_timestamp, 1_700_003_600);
 
     // Reset continues strictly after decay_period.
     let mut reset = initial;
-    reset.update_reference(12, 1_700_003_601);
+    reset.update_reference(12, 1_700_003_601).unwrap();
     assert_eq!(reset.tick_spacing_index_reference, 12);
     assert_eq!(reset.volatility_reference, 0);
     assert_eq!(reset.last_update_timestamp, 1_700_003_601);

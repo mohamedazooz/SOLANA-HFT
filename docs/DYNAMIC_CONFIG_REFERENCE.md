@@ -7,7 +7,9 @@ Safety invariants (kill switch, coherence, staleness, checked arithmetic,
 nonnegative-gross and minimum-net validation, fee accounting, message
 integrity, signer policy) are **not** configurable and cannot be disabled by
 any environment value. `0` on a cap is a literal zero cap, never "unlimited";
-`UNLIMITED_CAP` exists only for explicit non-mainnet test configurations.
+use the explicit `UNLIMITED` token where the cap parser allows it. Shadow mode
+may use unlimited notional/exposure/loss caps for controlled observation;
+Mainnet live submission still rejects an unlimited normalized notional cap.
 
 ## Authoritative sources
 

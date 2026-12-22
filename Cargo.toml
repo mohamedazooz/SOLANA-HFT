@@ -11,8 +11,12 @@ members = [
     "crates/arb-state",
     "crates/arb-protocol-interface",
     "crates/arb-meteora-dlmm",
+    "crates/arb-meteora-dlmm-pro",
+    "crates/arb-meteora-damm-v1",
     "crates/arb-damm-v2",
     "crates/arb-raydium",
+    "crates/arb-raydium-amm-v4",
+    "crates/arb-raydium-stable",
     "crates/arb-pump",
     "crates/arb-kamino-klend",
     "crates/arb-strategy",
@@ -37,8 +41,12 @@ arb-ingestion = { path = "crates/arb-ingestion" }
 arb-state = { path = "crates/arb-state" }
 arb-protocol-interface = { path = "crates/arb-protocol-interface" }
 arb-meteora-dlmm = { path = "crates/arb-meteora-dlmm" }
+arb-meteora-damm-v1 = { path = "crates/arb-meteora-damm-v1" }
+arb-meteora-dlmm-pro = { path = "crates/arb-meteora-dlmm-pro" }
 arb-damm-v2 = { path = "crates/arb-damm-v2" }
 arb-raydium = { path = "crates/arb-raydium" }
+arb-raydium-amm-v4 = { path = "crates/arb-raydium-amm-v4" }
+arb-raydium-stable = { path = "crates/arb-raydium-stable" }
 arb-pump = { path = "crates/arb-pump" }
 arb-kamino-klend = { path = "crates/arb-kamino-klend" }
 klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "c3258aaab68c1820fb0e34cab33d0d5e09ebf118" }
@@ -79,6 +87,25 @@ bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "registry"] }
+
+# Registered SDKs (single source of truth for every crate; specs identical
+# to the previously scattered declarations so Cargo.lock is unchanged).
+commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8" }
+yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8" }
+anchor-lang = "0.31"
+anyhow = "1"
+crossbeam-channel = "0.5"
+futures = "0.3"
+proptest = "1"
+fixed = "1"
+ruint = "1"
+num-bigint = "0.2.6"
+num-integer = "0.1.47"
+num-rational = "0.2.4"
+num-traits = "0.2.19"
+solana-address = "2"
+spl-discriminator = "0.5"
 
 [profile.release]
 overflow-checks = true

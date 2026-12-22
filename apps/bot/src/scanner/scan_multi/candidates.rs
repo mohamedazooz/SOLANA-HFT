@@ -172,17 +172,35 @@ pub(super) fn build_global_candidates(
 
     let mut graph = RouteGraph::new();
     let mut pool_by_key = HashMap::with_capacity(pools.len());
-    // Do not sort graph edges by raw reserve balances: token decimals and
-    // price scales differ. The per-route exact quote remains the ranking source.
-    for pool in pools {
+    // Insert pools in descending executable-liquidity rank so DFS cycle
+    // discovery (insertion-ordered adjacency) explores the deepest pools
+    // first regardless of inventory file grouping by venue. Exact quotes
+    // remain the profitability authority; this only orders discovery.
+    let mut ordered_pools: Vec<&Pool> = pools.iter().collect();
+    ordered_pools.sort_by(|a, b| {
+        b.rank
+            .cmp(&a.rank)
+            .then_with(|| a.dex.cmp(b.dex))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    for pool in ordered_pools {
         pool_by_key.insert(pool.key, pool);
         let mechanism = match pool.dex {
             "Meteora-DLMM" => PoolMechanism::SingleBinLadder,
             "Raydium-CLMM" => PoolMechanism::ConcentratedTick,
             "Raydium-CPMM" => PoolMechanism::ConstantProduct,
+            "Raydium-AMMv4" => PoolMechanism::ConstantProduct,
+            // Stable lookup-table curve: no rational segment model; the
+            // hydrated adapter is authoritative at exact-quote time.
+            "Raydium-Stable" => PoolMechanism::Unknown,
             // DAMM v2 has mode-dependent curve shapes. The hydrated adapter
             // supplies the authoritative mechanism during exact evaluation.
             "DAMM-V2" => PoolMechanism::Unknown,
+            // DAMM v1 constant-product pools only: the adapter rejects
+            // Stable-curve pools at exact-quote time (fail-closed), so the
+            // graph may draft them but evaluation is authoritative.
+            "DAMM-V1" => PoolMechanism::ConstantProduct,
+            "DLMM-Pro" => PoolMechanism::ConcentratedTick,
             "Orca-Whirlpool" => PoolMechanism::ConcentratedTick,
             "Pump" => PoolMechanism::ConstantProduct,
             _ => continue,
@@ -217,7 +235,20 @@ pub(super) fn build_global_candidates(
     let mut reserve_search_truncated = false;
 
     for reserve in loan_reserves {
-        let routes = graph.discover_cycles(reserve.key, reserve.mint, max_hops, per_reserve_budget);
+        // Two-hop cycles first: same-pair two-pool loops are where
+        // cross-venue dislocations most often survive to exact quotes
+        // (and they pay only two swap fees). The unbounded DFS otherwise
+        // spends the per-reserve budget on deep paths through early
+        // pools before enumerating direct return edges.
+        let two_hop_routes =
+            graph.discover_cycles(reserve.key, reserve.mint, 2, per_reserve_budget);
+        let mut routes = two_hop_routes;
+        routes.extend(graph.discover_cycles(
+            reserve.key,
+            reserve.mint,
+            max_hops,
+            per_reserve_budget,
+        ));
         if routes.len() >= per_reserve_budget {
             reserve_search_truncated = true;
         }
@@ -276,29 +307,59 @@ pub(super) fn build_global_candidates(
         reserve_candidates.push(candidates_for_reserve);
     }
 
-    let mut cursors = vec![0usize; reserve_candidates.len()];
+    // Tiered merge: cycles whose pools all carry a positive liquidity
+    // rank are picked first (round-robin across reserves); dormant
+    // rank-0 cycles only fill leftover budget. Dead-inventory pools
+    // (majority of DLMM entries by count in targeted inventories)
+    // otherwise consume quote evaluations on pools whose active bin
+    // arrays sit outside any sane take range.
+    let mut active_tiers: Vec<Vec<Candidate>> = Vec::with_capacity(reserve_candidates.len());
+    let mut dormant_tiers: Vec<Vec<Candidate>> = Vec::with_capacity(reserve_candidates.len());
+    for routes in &reserve_candidates {
+        let (active, dormant): (Vec<Candidate>, Vec<Candidate>) = routes
+            .iter()
+            .cloned()
+            .partition(|c| c.route_ranks.iter().all(|rank| *rank > 0));
+        active_tiers.push(active);
+        dormant_tiers.push(dormant);
+    }
+    let unpicked = |tiers: &[Vec<Candidate>], cursors: &[usize]| -> bool {
+        tiers
+            .iter()
+            .zip(cursors.iter())
+            .any(|(routes, cursor)| *cursor < routes.len())
+    };
     let mut candidates = Vec::with_capacity(max_routes.min(reserve_candidates.len() * 2));
-    loop {
-        let mut appended = false;
-        for (index, reserve_routes) in reserve_candidates.iter().enumerate() {
-            if candidates.len() >= max_routes {
+    let mut candidates_skipped_by_global_budget = false;
+    for tiers in [active_tiers, dormant_tiers] {
+        let mut cursors = vec![0usize; tiers.len()];
+        loop {
+            let mut appended = false;
+            for (index, reserve_routes) in tiers.iter().enumerate() {
+                if candidates.len() >= max_routes {
+                    break;
+                }
+                if let Some(candidate) = reserve_routes.get(cursors[index]) {
+                    candidates.push(candidate.clone());
+                    cursors[index] = cursors[index].saturating_add(1);
+                    appended = true;
+                }
+            }
+            if !appended || candidates.len() >= max_routes {
                 break;
             }
-            if let Some(candidate) = reserve_routes.get(cursors[index]) {
-                candidates.push(candidate.clone());
-                cursors[index] = cursors[index].saturating_add(1);
-                appended = true;
-            }
         }
-        if !appended || candidates.len() >= max_routes {
+        if unpicked(&tiers, &cursors) {
+            candidates_skipped_by_global_budget = true;
+        }
+        if candidates.len() >= max_routes {
+            // Remaining tiers are entirely unpicked once the budget is
+            // exhausted; the flag above already reflects this tier, and
+            // later tiers only reinforce the same conclusion.
+            candidates_skipped_by_global_budget = true;
             break;
         }
     }
-
-    let candidates_skipped_by_global_budget = reserve_candidates
-        .iter()
-        .enumerate()
-        .any(|(index, routes)| cursors[index] < routes.len());
     let limit_reached = reserve_search_truncated
         || candidates_skipped_by_global_budget
         || candidates.len() >= max_routes;
@@ -440,9 +501,13 @@ pub(super) fn route_kind_for_dexes(dexes: &[&str]) -> &'static str {
 fn intern_dex(dex: &str) -> &'static str {
     match dex {
         "Meteora-DLMM" => "Meteora-DLMM",
+        "DAMM-V1" => "DAMM-V1",
+        "DLMM-Pro" => "DLMM-Pro",
         "DAMM-V2" => "DAMM-V2",
         "Raydium-CLMM" => "Raydium-CLMM",
         "Raydium-CPMM" => "Raydium-CPMM",
+        "Raydium-AMMv4" => "Raydium-AMMv4",
+        "Raydium-Stable" => "Raydium-Stable",
         "Orca-Whirlpool" => "Orca-Whirlpool",
         "Pump" => "Pump",
         "Raydium" => "Raydium",

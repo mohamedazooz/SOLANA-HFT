@@ -1,0 +1,15 @@
+[package]
+name = "arb-meteora-damm-v1"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meteora DAMM v1 (legacy Dynamic AMM) adapter: Pool/Vault decoding, constant-product exact-in quotes ported from pinned dynamic-amm-quote, swap instruction building. Stable-curve and partner-fee pools are rejected fail-closed (see crate docs)."
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }

@@ -1,0 +1,17 @@
+[package]
+name = "arb-meteora-dlmm-pro"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Meteora DLMM Pro adapter: Pool/TickArray decoding, tick-walk exact-in quotes ported from pinned dlmm-pro-sdk commons, swap instruction building with remaining accounts."
+
+[dependencies]
+arb-types = { workspace = true }
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+arb-protocol-interface = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-instruction = { workspace = true }
+spl-token-2022 = { workspace = true }
+ruint = { workspace = true }

@@ -13,6 +13,6 @@ solana-client = { workspace = true }
 solana-sdk = { workspace = true }
 solana-account-decoder-client-types = { workspace = true }
 tracing = { workspace = true }
-crossbeam-channel = "0.5"
+crossbeam-channel = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "sync", "net"] }
 futures-util = { workspace = true, features = ["std"] }

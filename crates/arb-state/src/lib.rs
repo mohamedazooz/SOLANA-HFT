@@ -182,20 +182,34 @@ impl AccountStore {
 
         let existing_chain = is_chain_provider(&existing.provider);
         let update_chain = is_chain_provider(&update.provider);
+        if existing_chain != update_chain {
+            return Ok(update_chain);
+        }
+        if existing_chain && update_chain {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
 
-        match (existing_chain, update_chain) {
-            (true, false) => Ok(false),
-            (false, true) => Ok(true),
-            (true, true) => Err(ArbError::State(StateError::Uncertain)),
-            (false, false) => {
-                let existing_key = (existing.received_at_ns, existing.write_version.0);
-                let update_key = (update.received_at_ns, update.write_version);
-                match update_key.cmp(&existing_key) {
-                    std::cmp::Ordering::Greater => Ok(true),
-                    std::cmp::Ordering::Less => Ok(false),
-                    std::cmp::Ordering::Equal => Err(ArbError::State(StateError::Uncertain)),
-                }
-            }
+        // Standard accountSubscribe updates are continuous live observations;
+        // HTTP getMultipleAccounts snapshots are point-in-time recovery/quote
+        // material. At the same slot, prefer WS over HTTP irrespective of local
+        // receive timestamps (an HTTP response may finish after a newer WS event).
+        let existing_ws = existing.provider.0.starts_with("ws:");
+        let update_ws = update.provider.0.starts_with("ws:");
+        if existing_ws != update_ws {
+            return Ok(update_ws);
+        }
+        if existing_ws && update_ws && existing.provider != update.provider {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+
+        let existing_key = (existing.received_at_ns, existing.write_version.0);
+        let update_key = (update.received_at_ns, update.write_version);
+        match update_key.cmp(&existing_key) {
+            std::cmp::Ordering::Greater => Ok(true),
+            std::cmp::Ordering::Less => Ok(false),
+            // Identical timestamps from two non-chain feeds are not enough to
+            // choose between different same-slot account bytes.
+            std::cmp::Ordering::Equal => Err(ArbError::State(StateError::Uncertain)),
         }
     }
 
@@ -342,6 +356,17 @@ impl AccountStore {
         self.len() == 0
     }
 
+    /// Returns true only when every required route dependency already has a
+    /// canonical snapshot in the store. Subscription acknowledgements alone
+    /// are not evidence that the initial account notification was received.
+    pub fn contains_all_snapshots(&self, keys: &[Pubkey]) -> bool {
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        keys.iter().all(|key| snapshots.contains_key(key))
+    }
+
     /// Build a coherent [`SnapshotView`] over the requested keys.
     ///
     /// Rejects when any key is missing, any snapshot is stale relative to the
@@ -405,18 +430,46 @@ impl AccountStore {
     /// disagreement with a chain-provider update is ambiguous and must fail
     /// closed rather than overwrite or quote against the RPC copy.
     pub fn validate_rpc_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
+        let max_head_lag = if self.live_feed_active.load(Ordering::SeqCst) {
+            0
+        } else {
+            Self::RPC_SLOT_LAG_TOLERANCE
+        };
+        self.validate_rpc_snapshot_view_with_head_lag(view, max_head_lag)
+    }
+
+    /// Validate an HTTP fallback for a route whose complete dependency set is
+    /// not confirmed on WebSocket. In that case a healthy WS Clock must not
+    /// force the unrelated RPC context to exactly equal the global live head.
+    /// The configured staleness limit bounds that global lag, while the
+    /// per-account checks below still reject any requested account for which
+    /// the AccountStore already has a newer WS update or a same-slot conflict.
+    pub fn validate_rpc_snapshot_view_for_route(
+        &self,
+        view: &SnapshotView,
+        max_staleness_slots: u64,
+        route_dependencies_fully_confirmed: bool,
+    ) -> ArbResult<()> {
+        let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
+        let max_head_lag = if live_feed_active && route_dependencies_fully_confirmed {
+            0
+        } else {
+            max_staleness_slots
+        };
+        self.validate_rpc_snapshot_view_with_head_lag(view, max_head_lag)
+    }
+
+    fn validate_rpc_snapshot_view_with_head_lag(
+        &self,
+        view: &SnapshotView,
+        max_head_lag: u64,
+    ) -> ArbResult<()> {
         if self.is_uncertain() {
             return Err(ArbError::State(StateError::Uncertain));
         }
         let head = self.head_slot();
         let rpc_slot = view.clock.slot.0;
-        let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
-        let rpc_is_behind_live_head = if live_feed_active {
-            rpc_slot < head
-        } else {
-            rpc_slot.saturating_add(Self::RPC_SLOT_LAG_TOLERANCE) < head
-        };
-        if rpc_is_behind_live_head {
+        if rpc_slot.saturating_add(max_head_lag) < head {
             return Err(ArbError::Snapshot(SnapshotRejection::Stale {
                 age_slots: head.saturating_sub(rpc_slot),
             }));
@@ -541,32 +594,44 @@ impl AccountStore {
                     pubkey: *clock_sysvar,
                 }))?;
         if clock_snapshot.data.len() < 40 {
-            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
-                age_slots: u64::MAX,
+            return Err(ArbError::Decode(arb_errors::DecodeError::TooShort {
+                need: 40,
+                got: clock_snapshot.data.len(),
             }));
         }
         let clock_slot = clock_snapshot.slot.0;
-        let sysvar_slot = u64::from_le_bytes(
-            clock_snapshot.data[0..8]
-                .try_into()
-                .map_err(|_| ArbError::State(StateError::Uncertain))?,
-        );
+        let sysvar_slot =
+            u64::from_le_bytes(clock_snapshot.data[0..8].try_into().map_err(|_| {
+                ArbError::Decode(arb_errors::DecodeError::Malformed {
+                    field: "clock.slot",
+                    reason: "expected 8-byte little-endian slot".into(),
+                })
+            })?);
         // Slot notifications can arrive before the Clock account update. Do
         // not manufacture a newer Clock context while that gap is unresolved,
         // and reject a Clock payload inconsistent with its account update slot.
         if clock_slot != self.head_slot() || sysvar_slot != clock_slot {
+            tracing::debug!(
+                clock_slot,
+                sysvar_slot,
+                head_slot = self.head_slot(),
+                "Clock sysvar slot inconsistent with store head or account update slot"
+            );
             return Err(ArbError::State(StateError::Uncertain));
         }
-        let epoch = u64::from_le_bytes(
-            clock_snapshot.data[16..24]
-                .try_into()
-                .map_err(|_| ArbError::State(StateError::Uncertain))?,
-        );
-        let unix_timestamp = i64::from_le_bytes(
-            clock_snapshot.data[32..40]
-                .try_into()
-                .map_err(|_| ArbError::State(StateError::Uncertain))?,
-        );
+        let epoch = u64::from_le_bytes(clock_snapshot.data[16..24].try_into().map_err(|_| {
+            ArbError::Decode(arb_errors::DecodeError::Malformed {
+                field: "clock.epoch",
+                reason: "expected 8-byte little-endian epoch".into(),
+            })
+        })?);
+        let unix_timestamp =
+            i64::from_le_bytes(clock_snapshot.data[32..40].try_into().map_err(|_| {
+                ArbError::Decode(arb_errors::DecodeError::Malformed {
+                    field: "clock.unix_timestamp",
+                    reason: "expected 8-byte little-endian unix_timestamp".into(),
+                })
+            })?);
         let clock = ClockContext {
             slot: arb_types::Slot(clock_slot),
             epoch,
@@ -635,6 +700,21 @@ mod tests {
             epoch: 0,
             unix_timestamp: 0,
         }
+    }
+
+    #[test]
+    fn contains_all_snapshots_requires_every_required_route_dependency() {
+        let store = AccountStore::new();
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+
+        assert!(!store.contains_all_snapshots(&[first, second]));
+        store.apply(update(first, 10, 1)).unwrap();
+        assert!(!store.contains_all_snapshots(&[first, second]));
+        store.apply(update(second, 10, 1)).unwrap();
+        assert!(store.contains_all_snapshots(&[first, second]));
+        assert!(store.contains_all_snapshots(&[first]));
+        assert!(store.contains_all_snapshots(&[]));
     }
 
     #[test]
@@ -910,6 +990,68 @@ mod tests {
     }
 
     #[test]
+    fn same_slot_websocket_update_wins_over_later_http_snapshot_timestamp() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(key, 12, 0, "ws:helius", 7, 10))
+            .unwrap();
+        // HTTP completed later, but it is not a continuous account feed and
+        // must not overwrite the already observed same-slot WebSocket state.
+        store
+            .apply(update_with_provider(
+                key,
+                12,
+                0,
+                "scanner-http-snapshot",
+                3,
+                99,
+            ))
+            .unwrap();
+        let snapshot = store.get(&key).unwrap();
+        assert_eq!(snapshot.data.as_ref(), &[7; 8]);
+        assert_eq!(snapshot.provider.0.as_ref(), "ws:helius");
+        assert!(!store.is_uncertain());
+    }
+
+    #[test]
+    fn same_slot_websocket_update_replaces_http_bootstrap_snapshot() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(
+                key,
+                12,
+                0,
+                "scanner-http-snapshot",
+                3,
+                99,
+            ))
+            .unwrap();
+        store
+            .apply(update_with_provider(key, 12, 0, "ws:helius", 7, 10))
+            .unwrap();
+        let snapshot = store.get(&key).unwrap();
+        assert_eq!(snapshot.data.as_ref(), &[7; 8]);
+        assert_eq!(snapshot.provider.0.as_ref(), "ws:helius");
+        assert!(!store.is_uncertain());
+    }
+
+    #[test]
+    fn conflicting_same_slot_updates_from_two_websocket_providers_fail_closed() {
+        let store = AccountStore::new();
+        let key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(key, 12, 0, "ws:helius", 3, 1))
+            .unwrap();
+        assert!(matches!(
+            store.apply(update_with_provider(key, 12, 1, "ws:alchemy", 4, 2)),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+        assert!(store.is_uncertain());
+    }
+
+    #[test]
     fn dual_chain_same_slot_conflict_marks_uncertain() {
         let store = AccountStore::new();
         let key = Pubkey::new_unique();
@@ -1070,6 +1212,60 @@ mod tests {
         assert!(matches!(
             store.validate_rpc_snapshot_view(&SnapshotView::new(clock(100), HashMap::new())),
             Err(ArbError::State(StateError::Uncertain))
+        ));
+    }
+
+    #[test]
+    fn route_rpc_fallback_uses_configured_lag_only_for_incompletely_watched_routes() {
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        store
+            .apply(update_with_provider(clock_key, 100, 1, "ws-clock", 7, 10))
+            .unwrap();
+        store.set_live_feed_active(true);
+
+        let rpc_snapshot = |slot| AccountSnapshot {
+            pubkey: pool_key,
+            owner: Pubkey::default(),
+            data: std::sync::Arc::from(vec![8u8; 8].into_boxed_slice()),
+            slot: Slot(slot),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("scanner-http-snapshot"),
+            received_at_ns: UnixTimestampNs(11),
+        };
+        let within_limit =
+            SnapshotView::new(clock(96), HashMap::from([(pool_key, rpc_snapshot(96))]));
+        assert!(store
+            .validate_rpc_snapshot_view_for_route(&within_limit, 4, false)
+            .is_ok());
+        assert!(matches!(
+            store.validate_rpc_snapshot_view_for_route(&within_limit, 4, true),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 4
+            }))
+        ));
+
+        let beyond_limit = SnapshotView::new(clock(95), HashMap::new());
+        assert!(matches!(
+            store.validate_rpc_snapshot_view_for_route(&beyond_limit, 4, false),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 5
+            }))
+        ));
+
+        // A newer live update for one of the requested accounts still blocks
+        // an older HTTP copy, even when the global head lag is within policy.
+        store
+            .apply(update_with_provider(pool_key, 99, 2, "ws-pool", 9, 12))
+            .unwrap();
+        let stale_account =
+            SnapshotView::new(clock(98), HashMap::from([(pool_key, rpc_snapshot(98))]));
+        assert!(matches!(
+            store.validate_rpc_snapshot_view_for_route(&stale_account, 4, false),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 1
+            }))
         ));
     }
 

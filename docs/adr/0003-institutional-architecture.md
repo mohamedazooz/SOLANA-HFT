@@ -13,7 +13,7 @@ The pre-institutional workspace had several operational and accounting gaps docu
 
 ## Decision
 1. **Security & CI (Phase 0)**: Deleted `antigravity-agent.yml`, enforced `contents: read` across all workflows, added `gitleaks`, `cargo-audit`, and `cargo-deny` (`deny.toml`), added `SignerBackend::EnvKeypair` (forbidding disk keypairs in mainnet production without explicit opt-in), and added `KILL_SWITCH_FILE` + `SignerPolicy` allowlist validation.
-2. **Unambiguous Caps & Env Contract (Audit §9–§10)**: Eliminated `0 = unlimited` dual semantics across `arb-config` and `arb-strategy::risk` (`UNLIMITED_CAP` = `u64::MAX` for explicit non-mainnet unbounded caps, rejected on live mainnet-beta; `0` rejected on live caps). Added `CONFIG_DUMP`, `CONFIG_STRICT`, `CONFIG_PROFILE`, and `CONFIG_PATH`.
+2. **Unambiguous Caps & Env Contract (Audit §9–§10)**: Eliminated `0 = unlimited` dual semantics across `arb-config` and `arb-strategy::risk` (`UNLIMITED_CAP` = `u64::MAX` for explicit unbounded caps; Production Live may use it only after the live mode, signer, and explicit human-authorization gates pass, Canary remains capped, and `0` is never an unlimited sentinel). Added `CONFIG_DUMP`, `CONFIG_STRICT`, `CONFIG_PROFILE`, and `CONFIG_PATH`.
 3. **Accounting & Oracle Layer (`arb-strategy::costs`, `arb-tx`, `apps/bot`)**:
    - Signature base fee computed from required signers + precompile signatures (`ed25519`/`secp256k1`/`secp256r1`) bounded by `MAX_LAMPORTS_PER_SIGNATURE`.
    - `PriceOracle` with freshness (`MAX_PRICE_AGE_MS`) and confidence (`MAX_PRICE_CONFIDENCE_BPS`) validation, frozen onto `PendingSubmission` at dispatch time, and **never** falling back to current config at reconciliation.

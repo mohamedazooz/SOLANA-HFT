@@ -39,6 +39,92 @@ type SnapshotProviderLatencyCache = std::sync::Mutex<HashMap<String, (u128, u64)
 static SNAPSHOT_PROVIDER_LATENCY: std::sync::OnceLock<SnapshotProviderLatencyCache> =
     std::sync::OnceLock::new();
 
+pub(super) fn warm_snapshot_providers(urls: &[String]) {
+    if urls.len() <= 1 {
+        return;
+    }
+    let pending: Vec<&String> = {
+        let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
+        let entries = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        urls.iter()
+            .filter(|url| !entries.contains_key(*url))
+            .collect()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for url in pending {
+            scope.spawn(move || {
+                let started = Instant::now();
+                let ok = shared_rpc_client(url, Duration::from_secs(4))
+                    .get_multiple_accounts_with_commitment(
+                        &[CLOCK_SYSVAR_ID],
+                        CommitmentConfig::confirmed(),
+                    )
+                    .map(|response| !response.value.is_empty())
+                    .unwrap_or(false);
+                record_snapshot_provider_latency(url, started.elapsed(), ok);
+            });
+        }
+    });
+}
+
+fn apply_batched_recovery_views(
+    store: &AccountStore,
+    mut views: Vec<SnapshotView>,
+) -> Result<(usize, u64), Box<dyn Error>> {
+    if views.is_empty() {
+        return Err("empty batched recovery snapshot set".into());
+    }
+    // replace_from_snapshot_view rejects any snapshot older than the live
+    // AccountStore watermark. Choose the newest batch as the replacement base;
+    // older batches may then fill disjoint keys only within the bounded RPC lag.
+    views.sort_by_key(|view| std::cmp::Reverse(view.clock.slot.0));
+    let mut iter = views.into_iter();
+    let first = iter.next().ok_or("missing primary recovery batch")?;
+    store.replace_from_snapshot_view(&first)?;
+    let mut latest_slot = first.clock.slot.0;
+    let mut unique_keys = first.keys().copied().collect::<HashSet<_>>();
+    for view in iter {
+        latest_slot = latest_slot.max(view.clock.slot.0);
+        unique_keys.extend(view.keys().copied());
+        store.cache_snapshot_view(&view)?;
+    }
+    Ok((unique_keys.len(), latest_slot))
+}
+
+pub(super) fn recover_account_store_batched(
+    urls: &[String],
+    requested_keys: &[Pubkey],
+    store: &AccountStore,
+) -> Result<(usize, u64), Box<dyn Error>> {
+    let batches = snapshot_batches(requested_keys);
+    let views = if batches.len() <= 1 {
+        vec![fetch_snapshot_view(urls, requested_keys)?]
+    } else {
+        std::thread::scope(|scope| {
+            let handles = batches
+                .iter()
+                .map(|batch| {
+                    scope.spawn(move || fetch_snapshot_view(urls, batch).map_err(|e| e.to_string()))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| "recovery batch worker panicked".to_string())?
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?
+    };
+    apply_batched_recovery_views(store, views)
+}
+
 fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
     let cache = SNAPSHOT_PROVIDER_LATENCY.get_or_init(Default::default);
     let entries = cache
@@ -145,37 +231,54 @@ pub(super) fn live_or_rpc_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
     optional_keys: &[Pubkey],
+    max_staleness_slots: u64,
     store: &AccountStore,
     confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<SnapshotView, Box<dyn Error>> {
-    {
+    let route_dependencies_fully_confirmed = {
         let confirmed = confirmed_ws_keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fully_confirmed = !requested_keys.is_empty()
+            && requested_keys.iter().all(|key| confirmed.contains(key))
+            && store.contains_all_snapshots(requested_keys);
         if let Ok(view) =
             store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &confirmed)
         {
             return Ok(view);
         }
-    }
+        fully_confirmed
+    };
 
     // A live-feed fault is not a reason to quote from an unrelated HTTP
     // snapshot. Recovery is performed by the scanner control loop using a
     // complete snapshot and replace_from_snapshot_view; quote workers fail
     // closed until that recovery succeeds.
     if store.is_uncertain() {
-        return Err(
-            "live account state is uncertain; RPC recovery is required before quoting".into(),
-        );
+        let reason = store
+            .uncertainty_reason()
+            .unwrap_or_else(|| "unspecified live-feed fault".to_string());
+        return Err(format!(
+            "live account state is uncertain ({reason}); RPC recovery is required before quoting"
+        )
+        .into());
     }
 
     let view = fetch_snapshot_view(urls, requested_keys)?;
-    store.validate_rpc_snapshot_view(&view)?;
+    store.validate_rpc_snapshot_view_for_route(
+        &view,
+        max_staleness_slots,
+        route_dependencies_fully_confirmed,
+    )?;
     store.cache_snapshot_view(&view)?;
     // The WS head can advance while the RPC batches are in flight. Recheck
     // after cache application so a racing fork/disconnect or stale response
     // cannot escape into exact quote evaluation.
-    store.validate_rpc_snapshot_view(&view)?;
+    store.validate_rpc_snapshot_view_for_route(
+        &view,
+        max_staleness_slots,
+        route_dependencies_fully_confirmed,
+    )?;
     Ok(view)
 }
 
@@ -490,5 +593,118 @@ mod shared_rpc_client_cache_eviction_tests {
         assert!(cache.get(&second).is_some());
         assert!(cache.get(&third).is_some());
         assert_eq!(cache.insertion_order.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod batched_recovery_tests {
+    use super::apply_batched_recovery_views;
+    use arb_state::AccountStore;
+    use arb_types::{
+        AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, UnixTimestampNs,
+        WriteVersion,
+    };
+    use solana_sdk::{pubkey::Pubkey, sysvar::clock::ID as CLOCK_SYSVAR_ID};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    fn clock_bytes(slot: u64, epoch: u64, unix_timestamp: i64) -> Arc<[u8]> {
+        let mut bytes = Vec::with_capacity(40);
+        bytes.extend_from_slice(&slot.to_le_bytes());
+        bytes.extend_from_slice(&0i64.to_le_bytes());
+        bytes.extend_from_slice(&epoch.to_le_bytes());
+        bytes.extend_from_slice(&(epoch + 1).to_le_bytes());
+        bytes.extend_from_slice(&unix_timestamp.to_le_bytes());
+        Arc::from(bytes.into_boxed_slice())
+    }
+
+    fn snapshot_view_for(keys: &[Pubkey], slot: u64) -> SnapshotView {
+        let mut entries = HashMap::new();
+        entries.insert(
+            CLOCK_SYSVAR_ID,
+            AccountSnapshot {
+                pubkey: CLOCK_SYSVAR_ID,
+                owner: solana_sdk::sysvar::ID,
+                data: clock_bytes(slot, 900, 1_770_000_000),
+                slot: Slot(slot),
+                write_version: WriteVersion(0),
+                provider: ProviderId::new("rpc-test"),
+                received_at_ns: UnixTimestampNs(1),
+            },
+        );
+        for key in keys {
+            entries.insert(
+                *key,
+                AccountSnapshot {
+                    pubkey: *key,
+                    owner: Pubkey::default(),
+                    data: Arc::from(vec![1u8; 8].into_boxed_slice()),
+                    slot: Slot(slot),
+                    write_version: WriteVersion(0),
+                    provider: ProviderId::new("rpc-test"),
+                    received_at_ns: UnixTimestampNs(1),
+                },
+            );
+        }
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(slot),
+                epoch: 900,
+                unix_timestamp: 1_770_000_000,
+            },
+            entries,
+        )
+    }
+
+    #[test]
+    fn batched_recovery_uses_newest_batch_when_oldest_is_behind_live_head() {
+        let store = AccountStore::new();
+        store.mark_uncertain_external("same-slot HTTP/WS merge conflict");
+        store.observe_slot(150);
+
+        let old_key = Pubkey::new_unique();
+        let latest_key = Pubkey::new_unique();
+        let old_view = snapshot_view_for(&[old_key], 145);
+        let latest_view = snapshot_view_for(&[latest_key], 151);
+
+        let (accounts, latest_slot) =
+            apply_batched_recovery_views(&store, vec![old_view, latest_view]).unwrap();
+        assert!(!store.is_uncertain());
+        assert_eq!(latest_slot, 151);
+        assert_eq!(accounts, 3);
+        assert_eq!(store.head_slot(), 151);
+        assert!(store.get(&old_key).is_some());
+        assert!(store.get(&latest_key).is_some());
+    }
+
+    #[test]
+    fn batched_recovery_clears_uncertainty_across_consecutive_slots() {
+        let store = AccountStore::new();
+        store.mark_uncertain_external("ws gap");
+        store.observe_slot(100);
+
+        let key_a = Pubkey::new_unique();
+        let key_b = Pubkey::new_unique();
+        let view_b = snapshot_view_for(&[key_b], 102);
+        let view_a = snapshot_view_for(&[key_a], 101);
+
+        let (accounts, latest_slot) =
+            apply_batched_recovery_views(&store, vec![view_b, view_a]).unwrap();
+        assert!(!store.is_uncertain());
+        assert_eq!(latest_slot, 102);
+        assert_eq!(accounts, 3);
+
+        store.set_live_feed_active(true);
+        let confirmed: HashSet<Pubkey> = [CLOCK_SYSVAR_ID, key_a, key_b].into_iter().collect();
+        let bundled = store
+            .bundle_live(
+                &[CLOCK_SYSVAR_ID, key_a, key_b],
+                &[],
+                &CLOCK_SYSVAR_ID,
+                &confirmed,
+            )
+            .unwrap();
+        assert!(bundled.get(&key_a).is_some());
+        assert!(bundled.get(&key_b).is_some());
     }
 }

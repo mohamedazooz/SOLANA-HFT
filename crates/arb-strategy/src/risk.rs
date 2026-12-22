@@ -374,12 +374,20 @@ impl KillSwitch {
     /// remains until its own recovery path runs).
     pub fn check_marker_file(&self, path: &Path) -> bool {
         if path.exists() {
-            let content = std::fs::read_to_string(path).unwrap_or_default();
-            let reason = content.trim();
-            if reason.is_empty() {
-                self.engage_manual("external kill switch marker file present");
-            } else {
-                self.engage_manual(&format!("external kill switch marker: {reason}"));
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    let reason = content.trim();
+                    if reason.is_empty() {
+                        self.engage_manual("external kill switch marker file present");
+                    } else {
+                        self.engage_manual(&format!("external kill switch marker: {reason}"));
+                    }
+                }
+                Err(err) => {
+                    self.engage_manual(&format!(
+                        "external kill switch marker file present (unreadable: {err})"
+                    ));
+                }
             }
             return true;
         }

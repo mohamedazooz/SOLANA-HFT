@@ -230,6 +230,14 @@ pub fn format_lamports_sol(lamports: i128) -> String {
     format!("{sol:.6} SOL ({lamports} lamports)")
 }
 
+fn format_cap_lamports_sol(lamports: u64) -> String {
+    if lamports == u64::MAX {
+        "Unlimited".to_string()
+    } else {
+        format_lamports_sol(i128::from(lamports))
+    }
+}
+
 pub fn format_duration_hms(secs: u64) -> String {
     let d = Duration::from_secs(secs).as_secs();
     let h = d / 3600;
@@ -766,13 +774,9 @@ pub fn format_dashboard_health(snap: &DashboardSnapshot) -> String {
             "معطل"
         },
         snap.min_net_profit_raw,
-        escape_html(&format_lamports_sol(i128::from(snap.max_notional_lamports))),
-        escape_html(&format_lamports_sol(i128::from(
-            snap.max_daily_loss_lamports
-        ))),
-        escape_html(&format_lamports_sol(i128::from(
-            snap.max_hourly_loss_lamports
-        ))),
+        escape_html(&format_cap_lamports_sol(snap.max_notional_lamports)),
+        escape_html(&format_cap_lamports_sol(snap.max_daily_loss_lamports)),
+        escape_html(&format_cap_lamports_sol(snap.max_hourly_loss_lamports)),
         snap.max_trades_per_minute,
         snap.max_priority_fee_lamports,
         snap.max_tip_lamports,
@@ -888,6 +892,12 @@ pub fn format_rejections_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_unlimited_risk_caps_as_text_not_a_huge_lamport_value() {
+        assert_eq!(format_cap_lamports_sol(u64::MAX), "Unlimited");
+        assert_eq!(format_cap_lamports_sol(10_000), format_lamports_sol(10_000));
+    }
 
     #[test]
     fn formats_sub_micro_sol_and_small_token_amounts_without_rounding_to_zero() {

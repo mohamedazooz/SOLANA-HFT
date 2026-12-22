@@ -138,15 +138,23 @@ impl ClmmDynamicFeeInfo {
         Ok(info)
     }
 
-    pub(super) fn update_reference(&mut self, tick_spacing_index: i32, timestamp: i64) {
-        let now = u64::try_from(timestamp).unwrap_or(0);
+    pub(super) fn update_reference(
+        &mut self,
+        tick_spacing_index: i32,
+        timestamp: i64,
+    ) -> ArbResult<()> {
+        let now = u64::try_from(timestamp).map_err(|_| {
+            ArbError::Protocol(format!(
+                "clmm dynamic fee: negative unix timestamp {timestamp}"
+            ))
+        })?;
         let elapsed = now.saturating_sub(self.last_update_timestamp);
         // Match Raydium's on-chain and SDK V2 strict time windows:
         // elapsed < filter_period => no update;
         // filter_period <= elapsed < decay_period => decay;
         // elapsed >= decay_period => reset.
         if elapsed < u64::from(self.filter_period) {
-            return;
+            return Ok(());
         }
         self.tick_spacing_index_reference = tick_spacing_index;
         if elapsed < u64::from(self.decay_period) {
@@ -157,6 +165,7 @@ impl ClmmDynamicFeeInfo {
             self.volatility_reference = 0;
         }
         self.last_update_timestamp = now;
+        Ok(())
     }
 
     pub(super) fn update_accumulator(&mut self, tick_spacing_index: i32) -> ArbResult<()> {

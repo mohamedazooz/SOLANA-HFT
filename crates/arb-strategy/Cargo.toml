@@ -13,17 +13,17 @@ arb-math = { workspace = true }
 arb-config = { workspace = true }
 arb-protocol-interface = { workspace = true }
 solana-pubkey = { workspace = true }
-num-bigint = "0.2.6"
-num-integer = "0.1.47"
-num-rational = "0.2.4"
-num-traits = "0.2.19"
+num-bigint = { workspace = true }
+num-integer = { workspace = true }
+num-rational = { workspace = true }
+num-traits = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
+proptest = { workspace = true }
 solana-instruction = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
-commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+commons = { workspace = true }
 klend-interface = { workspace = true }
 solana-sdk = { workspace = true }
 bytemuck = { workspace = true }

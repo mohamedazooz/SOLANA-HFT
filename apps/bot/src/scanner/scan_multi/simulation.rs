@@ -391,12 +391,17 @@ fn simulate_sealed_v1(
         &account_addresses,
     ) {
         Ok(value) => (value, true),
-        Err(_) => (
-            transport
-                .simulate_v1_wire(&sealed.unsigned_wire_base64(), "confirmed", true)
-                .map_err(|e| format!("simulateTransaction failed across providers: {e}"))?,
-            false,
-        ),
+        Err(err) => {
+            eprintln!(
+                "simulateTransaction with account return failed; falling back to basic simulation: {err}"
+            );
+            (
+                transport
+                    .simulate_v1_wire(&sealed.unsigned_wire_base64(), "confirmed", true)
+                    .map_err(|e| format!("simulateTransaction failed across providers: {e}"))?,
+                false,
+            )
+        }
     };
     let error = value.get("err").cloned().unwrap_or(Value::Null);
     let status = if error.is_null() { "passed" } else { "failed" };

@@ -9,8 +9,9 @@
 use crate::funnel::DiscoveryFunnel;
 use crate::landing::LandingTracker;
 use crate::loop_eval::{breakdown_from_plan, landing_ev_score_parts, PreparedLoop};
-use crate::priority_fee::{estimate_priority_fee, PriorityFeeSource};
-use crate::tip_floor::{clamp_tip_to_floor, TipFloorSource};
+use crate::tip_floor::{
+    clamp_tip_to_floor, select_jito_tip, JitoTipDecision, JitoTipStrategy, TipFloorSource,
+};
 use crate::{BlockhashContext, ExecutionOutcome, Executor};
 use arb_config::{ComputeUnitLimitMode, RiskConfig, StrategyConfig, MIN_LOAN_AMOUNT};
 use arb_errors::{ArbError, ArbResult, SimulationError};
@@ -123,9 +124,11 @@ pub struct Engine {
     /// Jito tip accounts; when the dynamic tip is positive, one of these is
     /// chosen pseudorandomly per cycle (by slot) for the trailing transfer.
     pub tip_accounts: Vec<solana_pubkey::Pubkey>,
-    /// Optional live priority-fee source. When absent, the configured
-    /// per-CU price is converted to a v1 total and capped.
-    pub priority_fee_source: Option<Arc<dyn PriorityFeeSource>>,
+    /// Landed-observation V1 priority-fee estimator: the single
+    /// authoritative source of the V1 total priority fee. When absent
+    /// (library/test engines), the configured flat V1 fallback applies.
+    /// Per-CU sample conversion is never used.
+    pub v1_priority_estimator: Option<Arc<crate::v1_priority::V1PriorityEstimator>>,
     /// Optional cached Jito market tip-floor source (lamports).
     pub tip_floor_source: Option<Arc<dyn TipFloorSource>>,
     /// Optional mutable risk ledger (daily loss + trade rate). When absent,
@@ -146,6 +149,10 @@ pub struct Engine {
     pub max_lamports_per_signature: u64,
     /// Optional Jito `jitodontfront` sandwich-protection account.
     pub dont_front_account: Option<solana_pubkey::Pubkey>,
+    /// Optional set of WebSocket-confirmed account subscriptions shared with the
+    /// runner so live unchanged accounts can be re-stamped at Clock slot.
+    pub confirmed_live_keys:
+        Option<Arc<std::sync::RwLock<std::collections::HashSet<solana_pubkey::Pubkey>>>>,
     /// Per-cycle discovery funnel counters (reset at cycle start).
     pub funnel: DiscoveryFunnel,
 }
@@ -259,7 +266,7 @@ impl Engine {
             strategy,
             executor,
             tip_accounts,
-            priority_fee_source: None,
+            v1_priority_estimator: None,
             tip_floor_source: None,
             risk_ledger: None,
             landing_tracker: None,
@@ -269,6 +276,7 @@ impl Engine {
             lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE,
             max_lamports_per_signature: BASE_FEE_LAMPORTS_PER_SIGNATURE.saturating_mul(2),
             dont_front_account: None,
+            confirmed_live_keys: None,
             funnel: DiscoveryFunnel::default(),
         }
     }
@@ -312,14 +320,71 @@ impl Engine {
         self
     }
 
+    pub fn with_confirmed_live_keys(
+        mut self,
+        keys: Arc<std::sync::RwLock<std::collections::HashSet<solana_pubkey::Pubkey>>>,
+    ) -> Self {
+        self.confirmed_live_keys = Some(keys);
+        self
+    }
+
+    /// Build a coherent [`SnapshotView`] over `keys` (plus optional keys),
+    /// preferring [`AccountStore::bundle_live`] when WebSocket subscriptions
+    /// are confirmed so unchanged accounts do not trip zero-skew rejection.
+    pub fn bundle_keys(
+        &self,
+        keys: &[solana_pubkey::Pubkey],
+        optional_keys: &[solana_pubkey::Pubkey],
+        clock: ClockContext,
+    ) -> ArbResult<SnapshotView> {
+        if let Some(confirmed) = &self.confirmed_live_keys {
+            let clock_id = solana_sdk::sysvar::clock::ID;
+            let mut with_clock = Vec::with_capacity(keys.len() + 1);
+            with_clock.push(clock_id);
+            for key in keys {
+                if *key != clock_id {
+                    with_clock.push(*key);
+                }
+            }
+            let guard = confirmed
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match self
+                .store
+                .bundle_live(&with_clock, optional_keys, &clock_id, &guard)
+            {
+                Ok(view) => return Ok(view),
+                Err(ArbError::State(arb_errors::StateError::Uncertain))
+                    if !self.store.is_uncertain() => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut fallback_keys = keys.to_vec();
+        for key in optional_keys {
+            if self.store.get(key).is_some() {
+                fallback_keys.push(*key);
+            }
+        }
+        self.store.bundle(
+            &fallback_keys,
+            clock,
+            self.risk.max_slot_skew,
+            self.effective_max_staleness_slots(),
+        )
+    }
+
     /// Current observed slot cadence EWMA in microseconds (M3 / Plan D2).
     pub fn cadence_us(&self) -> u64 {
         self.slot_cadence.cadence_us()
     }
 
-    /// Enables dynamic priority-fee estimation from recent cluster fees.
-    pub fn with_priority_fee_source(mut self, source: Arc<dyn PriorityFeeSource>) -> Self {
-        self.priority_fee_source = Some(source);
+    /// Installs the landed-observation V1 priority-fee estimator as the
+    /// authoritative V1 fee source (see `crate::v1_priority`).
+    pub fn with_v1_priority_estimator(
+        mut self,
+        estimator: Arc<crate::v1_priority::V1PriorityEstimator>,
+    ) -> Self {
+        self.v1_priority_estimator = Some(estimator);
         self
     }
 
@@ -330,9 +395,83 @@ impl Engine {
     }
 
     pub(crate) fn resolve_tip_floor_lamports(&self) -> Option<u64> {
-        self.tip_floor_source
-            .as_ref()
-            .and_then(|source| source.tip_floor_lamports().ok().flatten())
+        let source = self.tip_floor_source.as_ref()?;
+        match source.tip_floor_lamports() {
+            Ok(floor) => floor,
+            Err(err) => {
+                tracing::warn!(error = %err, "tip floor source failed while reading lamports floor");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn resolve_tip_floor_snapshot(&self) -> Option<crate::tip_floor::TipFloorSnapshot> {
+        let source = self.tip_floor_source.as_ref()?;
+        match source.tip_floor_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
+                tracing::warn!(error = %err, "tip floor source failed while reading snapshot");
+                None
+            }
+        }
+    }
+
+    /// Final Jito auction gate shared by the two-pool and multi-hop paths.
+    ///
+    /// Re-prices the tip against the freshest market snapshot under the
+    /// configured percentile and profit-share policy. A budget that cannot
+    /// clear the required floor is rejected instead of dispatching a
+    /// knowingly uncompetitive bundle.
+    fn gate_jito_tip(
+        &self,
+        tip_lamports: u64,
+        gross_profit_raw: i128,
+        raw_per_lamport: Option<(u64, u64)>,
+        cu_limit: u32,
+        now_ms: u64,
+    ) -> ArbResult<u64> {
+        if tip_lamports == 0 || self.executor.bundle_dispatcher.is_none() {
+            return Ok(tip_lamports);
+        }
+        let gross_lamports =
+            arb_strategy::costs::convert_loan_raw_to_lamports(gross_profit_raw, raw_per_lamport)
+                .ok_or_else(|| {
+                    ArbError::Risk(arb_errors::RiskRejection::UnknownFeeInput(format!(
+                        "failed to convert gross profit {gross_profit_raw} raw to lamports with ratio {raw_per_lamport:?}"
+                    )))
+                })?;
+        let tip_strategy = JitoTipStrategy {
+            target_percentile_bps: self.strategy.jito_target_percentile_bps,
+            min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+            max_tip_lamports: self.risk.max_tip_lamports,
+            max_profit_share_bps: self
+                .strategy
+                .jito_tip_profit_bps
+                .unwrap_or(0)
+                .min(self.strategy.jito_max_tip_share_bps),
+            min_tip_per_cu_micro_lamports: 0,
+            ema_weight_bps: self.strategy.jito_tip_ema_weight_bps,
+        };
+        let snapshot = self.resolve_tip_floor_snapshot();
+        match select_jito_tip(
+            snapshot.as_ref(),
+            &tip_strategy,
+            gross_lamports,
+            cu_limit,
+            now_ms,
+        ) {
+            JitoTipDecision::Tip(quote) => Ok(quote.tip_lamports),
+            JitoTipDecision::Rejected(reason) => {
+                self.funnel
+                    .jito_tip_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(ArbError::Risk(
+                    arb_errors::RiskRejection::TransactionConstraints(format!(
+                        "Jito tip rejected before dispatch: {reason:?}"
+                    )),
+                ))
+            }
+        }
     }
 
     /// Enables the mutable daily-loss and trade-rate ledger.
@@ -373,12 +512,7 @@ impl Engine {
             loop_def.pool_a,
             loop_def.pool_b,
         ];
-        let bootstrap = self.store.bundle(
-            &bootstrap_keys,
-            clock,
-            self.risk.max_slot_skew,
-            self.effective_max_staleness_slots(),
-        )?;
+        let bootstrap = self.bundle_keys(&bootstrap_keys, &[], clock)?;
 
         let mut keys = self.discover_keys(loop_def, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
@@ -433,12 +567,7 @@ impl Engine {
             );
             available_keys.sort_unstable();
             available_keys.dedup();
-            let view = self.store.bundle(
-                &available_keys,
-                bootstrap.clock,
-                self.risk.max_slot_skew,
-                self.effective_max_staleness_slots(),
-            )?;
+            let view = self.bundle_keys(&available_keys, &[], bootstrap.clock)?;
             let next_keys = self.discover_keys_once(loop_def, &view)?;
             if next_keys == keys {
                 return Ok(keys);
@@ -516,73 +645,58 @@ impl Engine {
         bootstrap: &SnapshotView,
         clock: ClockContext,
     ) -> ArbResult<SnapshotView> {
-        let mut all = keys.required.clone();
-        for key in &keys.optional {
-            if self.store.get(key).is_some() {
-                all.push(*key);
-            }
-        }
         let _ = bootstrap;
-        self.store.bundle(
-            &all,
-            clock,
-            self.risk.max_slot_skew,
-            self.effective_max_staleness_slots(),
-        )
+        self.bundle_keys(&keys.required, &keys.optional, clock)
     }
 
-    /// Resolves a v1 total priority fee using the CU limit that will be
-    /// requested by the transaction. RPC samples are retained with the quote
-    /// so measured-CU repricing can reuse the same route-scoped observation
-    /// without a second network request.
+    /// Resolves the V1 total priority fee for a route. The amount is
+    /// CU-independent (absolute lamports in the V1 message config), so
+    /// measured-CU repricing reuses this same resolution with the final
+    /// writable set — no per-CU RPC samples are fetched on any path.
     pub(crate) fn resolve_priority_fee_quote(
         &self,
         writable: &[solana_pubkey::Pubkey],
         compute_unit_limit: u32,
-    ) -> ArbResult<(u64, Vec<u64>)> {
-        let Some(source) = &self.priority_fee_source else {
-            return Ok((
-                self.priority_fee_for_compute_unit_limit(&[], compute_unit_limit)?,
-                Vec::new(),
-            ));
-        };
-        let samples = source.recent_priority_fees(writable)?;
-        let fee = self.priority_fee_for_compute_unit_limit(&samples, compute_unit_limit)?;
-        Ok((fee, samples))
+        head_slot: u64,
+    ) -> ArbResult<u64> {
+        self.priority_fee_for_compute_unit_limit(compute_unit_limit, writable, head_slot)
     }
 
-    /// Resolve a priority fee from already-fetched samples for a particular
-    /// CU limit. This is pure with respect to RPC and keeps the v1 fee total
-    /// synchronized with the final measured transaction budget.
+    /// Resolve the V1 total priority fee. Pure with respect to RPC.
     pub(crate) fn priority_fee_for_compute_unit_limit(
         &self,
-        samples: &[u64],
         compute_unit_limit: u32,
+        writable: &[solana_pubkey::Pubkey],
+        head_slot: u64,
     ) -> ArbResult<u64> {
         if compute_unit_limit == 0 || compute_unit_limit > MAX_COMPUTE_UNIT_LIMIT {
             return Err(ArbError::Math(arb_errors::MathError::InvalidFixedOperand));
         }
 
-        let configured_total = arb_math::mul_div_ceil(
-            u128::from(self.risk.max_compute_unit_price),
-            u128::from(compute_unit_limit),
-            1_000_000,
-        )?;
-        let configured_total = u64::try_from(configured_total)
-            .map_err(|_| ArbError::from(arb_errors::MathError::NotU64))?
-            .min(self.risk.max_priority_fee_lamports);
-
-        let fee = if samples.is_empty() {
-            configured_total
+        // V1-ONLY: the priority fee is an absolute lamport total in the
+        // message config. It is NEVER derived as
+        // `micro_lamports_per_CU * CU_limit / 1_000_000` (Legacy/V0).
+        let fee = if let Some(estimator) = &self.v1_priority_estimator {
+            // Authoritative V1 path: landed-observation estimator (raw
+            // totals, configured percentile, explicit bounds, flat
+            // fallback when observations are insufficient).
+            estimator
+                .estimate(writable, head_slot)
+                .applied_fee_lamports
+                .min(self.risk.max_priority_fee_lamports)
         } else {
-            // A non-empty sample set is authoritative even when its selected
-            // percentile is zero. Only an empty sample set uses the configured cap.
-            estimate_priority_fee(
-                samples,
-                self.strategy.priority_fee_percentile_bps,
-                compute_unit_limit,
-                configured_total,
-            )?
+            // No estimator installed (unit-test / library-only engines):
+            // flat configured V1 fallback, clamped by the risk cap and
+            // the configured minimum. Still no per-CU arithmetic.
+            self.strategy
+                .v1_priority_fallback_lamports
+                .clamp(
+                    self.strategy.v1_priority_min_lamports,
+                    self.risk
+                        .max_priority_fee_lamports
+                        .max(self.strategy.v1_priority_min_lamports),
+                )
+                .min(self.risk.max_priority_fee_lamports)
         };
         let bundle_tip_active = self.executor.bundle_dispatcher.is_some()
             && self.strategy.jito_tip_profit_bps.unwrap_or(0) > 0
@@ -598,9 +712,9 @@ impl Engine {
     pub(crate) fn resolve_priority_fee_lamports(
         &self,
         writable: &[solana_pubkey::Pubkey],
+        head_slot: u64,
     ) -> ArbResult<u64> {
-        self.resolve_priority_fee_quote(writable, self.risk.compute_unit_limit)
-            .map(|(fee, _)| fee)
+        self.resolve_priority_fee_quote(writable, self.risk.compute_unit_limit, head_slot)
     }
 
     /// Run one full cycle for `loop_def` and return the outcome, or `Ok(None)`
@@ -631,7 +745,6 @@ impl Engine {
             view,
             mut plan,
             mut priority_fee_lamports,
-            priority_fee_samples,
             tip_lamports,
             raw_per_lamport,
             min_required_profit_raw,
@@ -651,6 +764,14 @@ impl Engine {
         effective_risk.min_net_profit_raw = min_required_profit_raw;
         let limits = TxExecutionLimits::from(&effective_risk);
         let effective_staleness = self.effective_max_staleness_slots();
+
+        let tip_lamports = self.gate_jito_tip(
+            tip_lamports,
+            plan.gross_profit_raw,
+            raw_per_lamport,
+            limits.compute_unit_limit,
+            arb_types::now_unix_ns().0 / 1_000_000,
+        )?;
 
         let tip = if tip_lamports > 0 {
             let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
@@ -704,9 +825,11 @@ impl Engine {
         if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
             && measured_simulation.is_some()
         {
+            let route_writable = [plan.loop_def.pool_a, plan.loop_def.pool_b];
             let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
-                &priority_fee_samples,
                 budget.compute_unit_limit,
+                &route_writable,
+                clock.slot.0,
             )?;
             let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
             priority_fee_lamports = measured_priority_fee;
@@ -886,7 +1009,14 @@ impl Engine {
             None => {
                 // Surface the underlying decode, slot-skew, or reserve-disabled
                 // error instead of collapsing it to "available liquidity is unknown".
-                self.flash.flash_loan_terms(reserve, view, 1)?;
+                let terms = self.flash.flash_loan_terms(reserve, view, 1)?;
+                terms.validate()?;
+                if terms.principal != 1 {
+                    return Err(ArbError::Protocol(format!(
+                        "flash-loan principal {} does not match sizing probe amount 1",
+                        terms.principal
+                    )));
+                }
                 None
             }
         };
@@ -1065,12 +1195,7 @@ impl Engine {
         }
         bootstrap_keys.sort_unstable();
         bootstrap_keys.dedup();
-        let bootstrap = self.store.bundle(
-            &bootstrap_keys,
-            clock,
-            self.risk.max_slot_skew,
-            self.effective_max_staleness_slots(),
-        )?;
+        let bootstrap = self.bundle_keys(&bootstrap_keys, &[], clock)?;
 
         let mut keys = self.discover_route_keys(route, &bootstrap)?;
         let mut view = self.bundle_with_optionals(&keys, &bootstrap, clock)?;
@@ -1115,7 +1240,8 @@ impl Engine {
         // remaining conservative without adding one fee RPC request per route.
         let priority_fee_preselection_bound_lamports =
             if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                self.priority_fee_for_compute_unit_limit(&[], MAX_COMPUTE_UNIT_LIMIT)?
+                // Route-independent preselection bound: global-pool estimate.
+                self.priority_fee_for_compute_unit_limit(MAX_COMPUTE_UNIT_LIMIT, &[], 0)?
             } else {
                 0
             };
@@ -1180,7 +1306,17 @@ impl Engine {
                 Some(raw_per_lamport),
             ) {
                 Ok(bounds) => bounds,
-                Err(_) => {
+                Err(err) => {
+                    let classified = arb_errors::classify_rejection_text(&err.to_string());
+                    tracing::debug!(
+                        loan_mint = %route.loan_mint,
+                        flash_reserve = %route.flash_reserve,
+                        hops = route.hops.len(),
+                        stage = classified.stage.as_str(),
+                        code = classified.code,
+                        error = %err,
+                        "multi-hop route rejected during sizing-bounds resolution"
+                    );
                     self.funnel
                         .multi_hop_sizing_reject
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1194,7 +1330,17 @@ impl Engine {
                 Some(raw_per_lamport),
             ) {
                 Ok(value) => value,
-                Err(_) => {
+                Err(err) => {
+                    let classified = arb_errors::classify_rejection_text(&err.to_string());
+                    tracing::debug!(
+                        loan_mint = %route.loan_mint,
+                        flash_reserve = %route.flash_reserve,
+                        hops = route.hops.len(),
+                        stage = classified.stage.as_str(),
+                        code = classified.code,
+                        error = %err,
+                        "multi-hop route rejected during min-profit conversion"
+                    );
                     self.funnel
                         .multi_hop_oracle_reject
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1212,9 +1358,19 @@ impl Engine {
                 if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
                     priority_fee_preselection_bound_lamports
                 } else {
-                    match self.resolve_priority_fee_lamports(&unique_pools) {
+                    match self.resolve_priority_fee_lamports(&unique_pools, 0) {
                         Ok(fee) => fee,
-                        Err(_) => {
+                        Err(err) => {
+                            let classified = arb_errors::classify_rejection_text(&err.to_string());
+                            tracing::debug!(
+                                loan_mint = %route.loan_mint,
+                                flash_reserve = %route.flash_reserve,
+                                hops = route.hops.len(),
+                                stage = classified.stage.as_str(),
+                                code = classified.code,
+                                error = %err,
+                                "multi-hop route rejected during priority-fee resolution"
+                            );
                             self.funnel
                                 .multi_hop_priority_fee_reject
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1275,7 +1431,17 @@ impl Engine {
                 },
             ) {
                 Ok(convergence) => convergence,
-                Err(_) => {
+                Err(err) => {
+                    let classified = arb_errors::classify_rejection_text(&err.to_string());
+                    tracing::debug!(
+                        loan_mint = %route.loan_mint,
+                        flash_reserve = %route.flash_reserve,
+                        hops = route.hops.len(),
+                        stage = classified.stage.as_str(),
+                        code = classified.code,
+                        error = %err,
+                        "multi-hop route rejected during tip-convergence sizing"
+                    );
                     self.funnel
                         .multi_hop_sizing_reject
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1405,14 +1571,14 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let (quoted_priority_fee_lamports, priority_fee_samples) =
-            self.resolve_priority_fee_quote(&unique_pools, self.risk.compute_unit_limit)?;
-        let mut priority_fee_lamports =
-            if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured {
-                0
-            } else {
-                quoted_priority_fee_lamports
-            };
+        let quoted_priority_fee_lamports = self.resolve_priority_fee_quote(
+            &unique_pools,
+            self.risk.compute_unit_limit,
+            clock.slot.0,
+        )?;
+        // V1 fee is CU-independent: the quoted fee is final in both modes
+        // (no provisional zero during measured-mode sizing).
+        let mut priority_fee_lamports = quoted_priority_fee_lamports;
         let mut costs = ExternalCosts {
             network_fee_lamports: self.lamports_per_signature,
             priority_fee_lamports,
@@ -1487,6 +1653,14 @@ impl Engine {
             ledger.check(now_ms, RiskLimits::from(&self.risk))?;
         }
 
+        let tip_lamports = self.gate_jito_tip(
+            tip_lamports,
+            plan.gross_profit_raw,
+            raw_per_lamport,
+            limits.compute_unit_limit,
+            now_ms,
+        )?;
+
         let tip = if tip_lamports > 0 {
             if self.tip_accounts.is_empty() {
                 return Err(ArbError::Risk(
@@ -1552,9 +1726,12 @@ impl Engine {
         if self.risk.compute_unit_limit_mode == ComputeUnitLimitMode::Measured
             && measured_simulation.is_some()
         {
+            let route_writable: Vec<solana_pubkey::Pubkey> =
+                plan.route.hops.iter().map(|hop| hop.pool).collect();
             let measured_priority_fee = self.priority_fee_for_compute_unit_limit(
-                &priority_fee_samples,
                 budget.compute_unit_limit,
+                &route_writable,
+                clock.slot.0,
             )?;
             let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
             priority_fee_lamports = measured_priority_fee;
@@ -2117,30 +2294,42 @@ mod tests {
             ExecutionOutcome::BundleSubmitted { .. } => panic!("shadow mode must never dispatch"),
         }
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
-        // Measured mode simulates once at ceiling (350k -> tuned 395k), re-seals, and re-simulates.
+        // Measured mode: ceiling probe (350k -> tuned 395k). The V1 fee is
+        // CU-independent, so the quoted flat fallback (25_000) is already
+        // final during search — no fee-change re-simulation is needed.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(report.priority_fee_lamports, 25_000);
         assert_eq!(report.measured_cu_limit, 395_000);
     }
 
     #[test]
     fn measured_cu_preflight_uses_final_fee_instead_of_ceiling_fee() {
-        struct FixedPriorityFeeSource;
-        impl PriorityFeeSource for FixedPriorityFeeSource {
-            fn recent_priority_fees(&self, _writable_accounts: &[Pubkey]) -> ArbResult<Vec<u64>> {
-                Ok(vec![2_000_000])
-            }
-        }
-
+        // V1: fee is an absolute total from landed observations. The
+        // per-CU market signal (2_000_000 micro/CU) is NOT multiplied by
+        // any CU limit; the estimator's observed total (790_000) applies
+        // unchanged at both the ceiling and the measured CU limit.
         let mut h = build_engine(true);
         h.engine.risk.compute_unit_limit = 1_400_000;
         h.engine.risk.max_compute_unit_price = 2_000_000;
         h.engine.risk.max_priority_fee_lamports = 3_000_000;
-        h.engine.priority_fee_source = Some(Arc::new(FixedPriorityFeeSource));
-
-        assert_eq!(
-            crate::priority_fee::priority_fee_total_lamports(2_000_000, 1_400_000, 3_000_000),
-            2_800_000
+        let estimator = Arc::new(
+            crate::v1_priority::V1PriorityEstimator::with_configured_caps(
+                9_000, 25_000, 0, 1, 3_000_000,
+            ),
         );
+        estimator.observe(crate::v1_priority::V1PriorityObservation {
+            priority_fee_lamports: 790_000,
+            compute_units: 395_000,
+            slot: 1,
+            writable_fingerprint: crate::v1_priority::writable_fingerprint(&[]),
+        });
+        assert_eq!(
+            estimator.estimate(&[], 0).applied_fee_lamports,
+            790_000,
+            "V1 total must not scale with the CU limit"
+        );
+        assert_eq!(estimator.estimate(&[], 0).applied_fee_lamports, 790_000);
+        h.engine.v1_priority_estimator = Some(estimator);
 
         let bh = MockBlockhashSource;
         let report = h
@@ -2162,8 +2351,10 @@ mod tests {
             report.net_profit_raw >= h.engine.risk.min_net_profit_raw,
             "final measured fee must pass the configured profit floor"
         );
-        // Ceiling probe, tuned-limit probe, then the exact final-fee simulation.
-        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 3);
+        // Ceiling probe + tuned-limit probe only: the CU-independent V1
+        // fee (790_000) was already final during search, so no fee-change
+        // re-simulation runs.
+        assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
     }
 

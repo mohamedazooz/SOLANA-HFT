@@ -4,10 +4,14 @@
 use arb_config::{Cluster, Config};
 use arb_damm_v2::DammV2Adapter;
 use arb_errors::{ArbResult, ConfigError};
+use arb_meteora_damm_v1::DammV1Adapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_meteora_dlmm_pro::DlmmProAdapter;
 use arb_protocol_interface::MultiDexRouter;
 use arb_pump::PumpFunAdapter;
 use arb_raydium::{RaydiumClmmAdapter, RaydiumCpmmAdapter};
+use arb_raydium_amm_v4::AmmV4Adapter;
+use arb_raydium_stable::StableAdapter;
 use std::sync::Arc;
 
 /// Build the production DEX registry once from `Config`, wiring all configured
@@ -69,6 +73,16 @@ pub(crate) fn build_dex_router_from_config(config: &Config) -> ArbResult<MultiDe
         )?),
         Arc::new(clmm),
         Arc::new(PumpFunAdapter::new(max_slot_skew)),
+        Arc::new(DammV1Adapter::mainnet(max_slot_skew)),
+        Arc::new(DlmmProAdapter::new(
+            DlmmProAdapter::DEFAULT_PROGRAM_ID,
+            // Tick arrays hold 128 ticks each; floor at 16 so a small
+            // classic-DLMM bin-array take cannot truncate Pro walks.
+            usize::from(quote_bin_arrays_take).max(16),
+            max_slot_skew,
+        )),
+        Arc::new(AmmV4Adapter::mainnet(max_slot_skew)),
+        Arc::new(StableAdapter::mainnet(max_slot_skew)),
     ])
 }
 
@@ -111,7 +125,7 @@ mod dex_registry_tests {
         cfg.meteora.quote_bin_arrays_take = 3;
         cfg.risk.max_bin_arrays_per_swap = 4;
         let router = build_dex_router_from_config(&cfg).expect("production DEX registry");
-        assert_eq!(router.adapters().len(), 5); // Orca remains disabled pending written license approval.
+        assert_eq!(router.adapters().len(), 9); // Orca remains disabled pending written license approval.
 
         let dlmm_program = MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID;
         let damm_program = arb_config::pins::damm_program_id();
@@ -126,6 +140,34 @@ mod dex_registry_tests {
                 .iter()
                 .any(|adapter| adapter.program_id() == damm_program),
             "DAMM v2 must be explicitly bound in the production registry"
+        );
+        assert!(
+            router
+                .adapters()
+                .iter()
+                .any(|adapter| adapter.program_id() == arb_meteora_damm_v1::DAMM_V1_PROGRAM_ID),
+            "DAMM v1 must be explicitly bound in the production registry"
+        );
+        assert!(
+            router
+                .adapters()
+                .iter()
+                .any(|adapter| adapter.program_id() == arb_meteora_dlmm_pro::DLMM_PRO_PROGRAM_ID),
+            "DLMM Pro must be explicitly bound in the production registry"
+        );
+        assert!(
+            router
+                .adapters()
+                .iter()
+                .any(|adapter| adapter.program_id() == arb_raydium_amm_v4::AMM_V4_PROGRAM_ID),
+            "Raydium AMM v4 must be explicitly bound in the production registry"
+        );
+        assert!(
+            router
+                .adapters()
+                .iter()
+                .any(|adapter| adapter.program_id() == arb_raydium_stable::STABLE_PROGRAM_ID),
+            "Raydium Stable must be explicitly bound in the production registry"
         );
         assert!(router
             .adapters()

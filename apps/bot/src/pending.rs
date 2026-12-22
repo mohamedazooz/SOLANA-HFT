@@ -160,6 +160,15 @@ impl Bot {
         let Some(signature) = pending.transaction_signature.as_deref() else {
             return Ok(false);
         };
+        // Capture the route fingerprint before the exposure entry is
+        // released later in this function, so the landed observation is
+        // grouped by the same pool pair the estimator is queried with.
+        let estimator_fingerprint = match self.pending_exposures.get(signature) {
+            Some((pool_a, pool_b, _)) => {
+                arb_executor::v1_priority::writable_fingerprint(&[*pool_a, *pool_b])
+            }
+            None => arb_executor::v1_priority::writable_fingerprint(&[]),
+        };
         let response = self
             .transport
             .call_with_failover(
@@ -464,6 +473,26 @@ impl Bot {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .mark_reconciled(&pending.reference.key(), record.realized_pnl_lamports)
             .map_err(|e| format!("persist journal reconciliation: {e}"))?;
+        // Feed the landed-observation V1 priority estimator with this
+        // transaction's actual applied priority fee, grouped by the
+        // route pool-pair fingerprint captured above (the same writable
+        // set the engine queries with). The V1 total is absolute; it is
+        // never normalized by CU.
+        if let Some(estimator) = &self.v1_priority_estimator {
+            if let (Some(priority_fee), Some(cu_limit)) = (
+                reconciled.priority_fee_lamports,
+                reconciled.compute_unit_limit,
+            ) {
+                if let Ok(cu_limit) = u32::try_from(cu_limit) {
+                    estimator.observe(arb_executor::v1_priority::V1PriorityObservation {
+                        priority_fee_lamports: priority_fee,
+                        compute_units: cu_limit,
+                        slot: reconciled.slot,
+                        writable_fingerprint: estimator_fingerprint,
+                    });
+                }
+            }
+        }
         info!(signature = %signature, slot = reconciled.slot,
             loan_token_delta_raw = %reconciled.loan_token_delta_raw,
             fee_lamports = reconciled.meta_fee_lamports,
@@ -596,7 +625,13 @@ impl Bot {
                     Ok(true) => continue,
                     Ok(false) => remaining.push(pending),
                     Err(err) => {
-                        warn!(error = %err, "finalized transaction reconciliation deferred; record retained");
+                        warn!(
+                            reference = %pending.reference.key(),
+                            signature = ?pending.transaction_signature,
+                            bundle_id = ?pending.bundle_id,
+                            error = %err,
+                            "finalized transaction reconciliation deferred; record retained"
+                        );
                         remaining.push(pending);
                     }
                 }
@@ -616,7 +651,12 @@ impl Bot {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .set_transaction_signature(&pending.reference.key(), signature)
                     {
-                        error!(error = %err, "legacy signature journal migration failed");
+                        error!(
+                            reference = %pending.reference.key(),
+                            signature = %signature,
+                            error = %err,
+                            "legacy signature journal migration failed"
+                        );
                         remaining.push(pending);
                         continue;
                     }

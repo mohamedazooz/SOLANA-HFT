@@ -9,5 +9,5 @@ license.workspace = true
 arb-errors = { workspace = true }
 
 [dev-dependencies]
-proptest = "1"
-fixed = "1"
+proptest = { workspace = true }
+fixed = { workspace = true }

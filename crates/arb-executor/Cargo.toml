@@ -27,7 +27,7 @@ tracing = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-kamino-klend = { workspace = true }
 arb-ingestion = { workspace = true }
-commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+commons = { workspace = true }
 klend-interface = { workspace = true }
 bytemuck = { workspace = true }
 spl-token = { workspace = true }

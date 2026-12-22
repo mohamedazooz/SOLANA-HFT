@@ -554,10 +554,12 @@ impl DammV2Adapter {
             // walkable and the marginal rate is the reserve ratio. The
             // first-step depth solves `(r/(r+d))^2 = 1/(1+step)` for the
             // input `d`, i.e. `d = r*(sqrt(1+step)-1)`.
-            let first_step_depth = u256::mul_u128(u128::from(in_reserve), u)
+            let Some(first_step_depth) = u256::mul_u128(u128::from(in_reserve), u)
                 .shr64_to_u128()
                 .and_then(|v| u64::try_from(v).ok())
-                .unwrap_or(0);
+            else {
+                return empty;
+            };
             PoolDepth {
                 absorbable_input: u128::from(in_reserve),
                 marginal_rate: (u128::from(out_reserve), u128::from(in_reserve)),
@@ -568,16 +570,16 @@ impl DammV2Adapter {
             if state.liquidity == 0 || state.sqrt_price == 0 {
                 return empty;
             }
-            let absorbable_input = u128::from(
-                swap_math::max_absorbable_input_concentrated(
-                    state.sqrt_price,
-                    state.liquidity,
-                    state.sqrt_min_price,
-                    state.sqrt_max_price,
-                    a_to_b,
-                )
-                .unwrap_or(0),
-            );
+            let Some(absorbable_input) = swap_math::max_absorbable_input_concentrated(
+                state.sqrt_price,
+                state.liquidity,
+                state.sqrt_min_price,
+                state.sqrt_max_price,
+                a_to_b,
+            )
+            .map(u128::from) else {
+                return empty;
+            };
             // Marginal rates at the active price point. Let
             // `price = sqrt_price^2 = P * 2^128`, where `P` is the spot price of
             // token A denominated in token B (`P_A_in_B`). Then:
@@ -629,16 +631,17 @@ impl DammV2Adapter {
             // one `step_bps` step against the swapper.
             //   A to B: `d = floor(floor(L*u / 2^64) / sqrt_price)`
             //   B to A: `d = floor((L*sqrt_price) >> 128 * u / 2^64)`
-            let first_step_depth = if a_to_b {
+            let Some(first_step_depth) = (if a_to_b {
                 u256::mul_u128(state.liquidity, u)
                     .shr64_to_u128()
                     .map(|v| v / state.sqrt_price)
             } else {
                 let product = u256::mul_u128(state.liquidity, state.sqrt_price);
                 u256::mul_u128(product.high_half(), u).shr64_to_u128()
-            }
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(0);
+            })
+            .and_then(|v| u64::try_from(v).ok()) else {
+                return empty;
+            };
             PoolDepth {
                 absorbable_input,
                 marginal_rate,

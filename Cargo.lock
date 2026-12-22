@@ -526,6 +526,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "arb-meteora-damm-v1"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-math",
+ "arb-protocol-interface",
+ "arb-types",
+ "solana-instruction 2.3.3",
+ "solana-pubkey 2.4.0",
+]
+
+[[package]]
 name = "arb-meteora-dlmm"
 version = "0.1.0"
 dependencies = [
@@ -542,6 +554,20 @@ dependencies = [
  "solana-pubkey 2.4.0",
  "solana-sdk",
  "spl-token 7.0.0",
+ "spl-token-2022 8.0.1",
+]
+
+[[package]]
+name = "arb-meteora-dlmm-pro"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-math",
+ "arb-protocol-interface",
+ "arb-types",
+ "ruint",
+ "solana-instruction 2.3.3",
+ "solana-pubkey 2.4.0",
  "spl-token-2022 8.0.1",
 ]
 
@@ -592,6 +618,31 @@ dependencies = [
  "solana-pubkey 2.4.0",
  "spl-token 7.0.0",
  "spl-token-2022 8.0.1",
+]
+
+[[package]]
+name = "arb-raydium-amm-v4"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-math",
+ "arb-protocol-interface",
+ "arb-types",
+ "solana-instruction 2.3.3",
+ "solana-pubkey 2.4.0",
+]
+
+[[package]]
+name = "arb-raydium-stable"
+version = "0.1.0"
+dependencies = [
+ "arb-errors",
+ "arb-math",
+ "arb-protocol-interface",
+ "arb-types",
+ "ruint",
+ "solana-instruction 2.3.3",
+ "solana-pubkey 2.4.0",
 ]
 
 [[package]]
@@ -1384,11 +1435,15 @@ dependencies = [
  "arb-ingestion",
  "arb-kamino-klend",
  "arb-math",
+ "arb-meteora-damm-v1",
  "arb-meteora-dlmm",
+ "arb-meteora-dlmm-pro",
  "arb-protocol-interface",
  "arb-provider",
  "arb-pump",
  "arb-raydium",
+ "arb-raydium-amm-v4",
+ "arb-raydium-stable",
  "arb-state",
  "arb-strategy",
  "arb-tx",

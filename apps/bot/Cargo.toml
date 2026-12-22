@@ -34,20 +34,24 @@ arb-strategy = { workspace = true }
 arb-tx = { workspace = true }
 arb-executor = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
+arb-meteora-dlmm-pro = { workspace = true }
+arb-meteora-damm-v1 = { workspace = true }
 arb-damm-v2 = { workspace = true }
 arb-kamino-klend = { workspace = true }
 arb-raydium = { workspace = true }
+arb-raydium-amm-v4 = { workspace = true }
+arb-raydium-stable = { workspace = true }
 arb-pump = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-sdk = { workspace = true }
 solana-client = { workspace = true }
-solana-account-decoder-client-types = "2.3"
-commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+solana-account-decoder-client-types = { workspace = true }
+commons = { workspace = true }
 klend-interface = { workspace = true }
-anyhow = "1"
-crossbeam-channel = "0.5"
+anyhow = { workspace = true }
+crossbeam-channel = { workspace = true }
 arb-math = { workspace = true }
-spl-discriminator = "0.5"
+spl-discriminator = { workspace = true }
 serde = { workspace = true }
 base64 = { workspace = true }
 serde_json = { workspace = true }
@@ -57,10 +61,10 @@ clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # Pin matches workspace `solana-sdk` lock (2.3.x); v6.0.0+solana.2.2.0 tag does not exist upstream.
-yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8", optional = true }
-yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8", optional = true }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"], optional = true }
-futures = { version = "0.3", optional = true }
+yellowstone-grpc-client = { workspace = true, optional = true }
+yellowstone-grpc-proto = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"], optional = true }
+futures = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }

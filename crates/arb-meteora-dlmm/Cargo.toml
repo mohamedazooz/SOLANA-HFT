@@ -11,19 +11,19 @@ arb-types = { workspace = true }
 arb-errors = { workspace = true }
 arb-math = { workspace = true }
 arb-protocol-interface = { workspace = true }
-commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
+commons = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-instruction = { workspace = true }
-anchor-lang = "0.31"
+anchor-lang = { workspace = true }
 solana-sdk = { workspace = true }
 spl-token = { workspace = true }
 spl-token-2022 = { workspace = true }
-anyhow = "1"
+anyhow = { workspace = true }
 
 [dev-dependencies]
 solana-sdk = { workspace = true }
 bytemuck = { workspace = true }
-serde_json = "1"
+serde_json = { workspace = true }
 
 [[example]]
 name = "list_swap_bin_arrays"

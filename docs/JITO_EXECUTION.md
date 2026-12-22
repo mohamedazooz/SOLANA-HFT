@@ -5,10 +5,11 @@
 
 - **Block Engine Route (`<= 1,232` bytes per transaction):**
   Submits to `block_engine_url` (`sendBundle` JSON-RPC with `"encoding": "base64"`) and automatically fails over through `fallback_block_engine_urls` on transport/HTTP/RPC error.
-- **BAM DBI Route (`> 1,232` and `<= 4,096` bytes for V1 transactions `0x81`):**
+- **BAM DBI Route (`> 1,232` and `<= 4,096` bytes for V1 transactions `0x81`) — implementation-specific, operator-confirmed contract:**
   If ANY transaction in a bundle is V1 and exceeds `1,232` bytes, `JitoBundleDispatcher` routes the entire bundle exclusively to the configured `JitoDbiEndpoint` with the `x-jito-auth` header (`JITO_DBI_URL` + `JITO_DBI_UUID`).
   - Missing DBI configuration on a `> 1,232`B V1 wire fails fast before any network call.
   - Legacy / V0 wires exceeding `1,232`B or V1 wires exceeding `4,096`B are rejected pre-I/O.
+  - **Audit note (2026-12-22):** Jito public docs confirm bundle max 5 / atomic / `sendBundle` + tip-account methods and 1232-byte packet constraints in general Solana/Jito contexts, but this DBI endpoint contract is not described on the fetched public Jito docs page (`https://docs.jito.wtf/lowlatencytxnsend/`). Keep this route only when the operator's Jito integration contract requires it.
 
 ## 2. Multi-Transaction Bundles & Jito RPC Methods
 - **`MAX_JITO_BUNDLE_TXS = 5`:** `JitoBundleDispatcher::dispatch_bundle(&self, txs_b64: &[&str])` enforces `1..=5` transactions per bundle and validates base64 decoding + packet size limits for every transaction before issuing HTTP I/O.

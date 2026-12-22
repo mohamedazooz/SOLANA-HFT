@@ -26,6 +26,18 @@ use crate::rpc::RpcLandingStatusSource;
 use crate::rpc::{FailoverRpcFetcher, RpcFetcher};
 use crate::universe::{InventoryPool, InventoryReserve};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WsTickRoleCounters {
+    pub(crate) total: u64,
+    pub(crate) clock: u64,
+    pub(crate) pool: u64,
+    pub(crate) tick_array: u64,
+    pub(crate) bin_array: u64,
+    pub(crate) vault: u64,
+    pub(crate) reserve: u64,
+    pub(crate) other: u64,
+}
+
 pub(crate) struct Bot {
     pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) fetcher: FailoverRpcFetcher,
@@ -45,14 +57,22 @@ pub(crate) struct Bot {
     pub(crate) flash_reserves: Vec<InventoryReserve>,
     /// Round-robin cursor over bounded multi-hop route hydration work.
     pub(crate) multi_hop_route_cursor: usize,
+    /// Cached multi-hop topology discovered from the loaded `pool_universe`.
+    pub(crate) cached_multi_hop_routes: Option<Vec<arb_strategy::graph::MultiHopRoute>>,
     /// Keys that must never be evicted from the live WebSocket feed.
     pub(crate) protected_subscription_keys: HashSet<Pubkey>,
     /// Last hydration cycle that used each temporary account subscription.
     pub(crate) subscription_last_used_cycle: HashMap<Pubkey, u64>,
     /// Monotonic cycle counter used by subscription leases.
     pub(crate) multi_hop_cycle_count: u64,
+    pub(crate) ws_pool_key_set: HashSet<Pubkey>,
+    pub(crate) ws_reserve_key_set: HashSet<Pubkey>,
+    pub(crate) ws_tick_stats: WsTickRoleCounters,
     pub(crate) tracked_keys: Vec<Pubkey>,
     pub(crate) tracked_key_set: HashSet<Pubkey>,
+    /// Shared read-only view of subscribed accounts so `Engine::bundle_keys`
+    /// can safely re-stamp unchanged live keys via `AccountStore::bundle_live`.
+    pub(crate) confirmed_live_keys: Arc<std::sync::RwLock<HashSet<Pubkey>>>,
     /// Optional PDAs (e.g. uninitialized DLMM bitmap extensions / distant bin arrays)
     /// that may legitimately return `None` from `getMultipleAccounts` during rebuilds.
     pub(crate) optional_keys: HashSet<Pubkey>,
@@ -76,6 +96,7 @@ pub(crate) struct Bot {
     pub(crate) max_consecutive_failures: u32,
     pub(crate) landing_source: RpcLandingStatusSource,
     pub(crate) landing_tracker: Arc<LandingTracker>,
+    pub(crate) v1_priority_estimator: Option<Arc<arb_executor::v1_priority::V1PriorityEstimator>>,
     pub(crate) landing_poll_interval_ms: u64,
     pub(crate) max_landing_polls_per_tick: usize,
     pub(crate) metrics: Arc<Metrics>,
@@ -144,6 +165,13 @@ impl Bot {
         self.tracked_key_set.contains(key)
     }
 
+    pub(crate) fn sync_confirmed_live_keys(&self) {
+        if let Ok(mut guard) = self.confirmed_live_keys.write() {
+            guard.clear();
+            guard.extend(self.tracked_key_set.iter().copied());
+        }
+    }
+
     /// Appends newly tracked keys to both the ordered `tracked_keys` list and
     /// `tracked_key_set`, plus `grpc_tracked_keys` when configured.
     pub(crate) fn track_keys(&mut self, keys: &[Pubkey]) {
@@ -155,12 +183,70 @@ impl Bot {
             }
         }
         if added {
+            if let Ok(mut guard) = self.confirmed_live_keys.write() {
+                guard.extend(keys.iter().copied());
+            }
             if let Some(grpc_keys) = &self.grpc_tracked_keys {
                 if let Ok(mut guard) = grpc_keys.write() {
                     guard.extend(keys.iter().copied());
                 }
             }
         }
+    }
+
+    /// Classifies and increments live WebSocket account update counters by role
+    /// so logs directly verify incoming Clock, Pool, TickArray, BinArray, and
+    /// Vault updates on every tick.
+    pub(crate) fn record_ws_account_update(&mut self, pubkey: Pubkey, owner: Pubkey, data: &[u8]) {
+        const METEORA_BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+        self.ws_tick_stats.total = self.ws_tick_stats.total.saturating_add(1);
+        if pubkey == solana_sdk::sysvar::clock::ID {
+            self.ws_tick_stats.clock = self.ws_tick_stats.clock.saturating_add(1);
+            return;
+        }
+        if self.ws_pool_key_set.contains(&pubkey) {
+            self.ws_tick_stats.pool = self.ws_tick_stats.pool.saturating_add(1);
+            return;
+        }
+        if self.ws_reserve_key_set.contains(&pubkey) || owner == klend_interface::KLEND_PROGRAM_ID {
+            self.ws_tick_stats.reserve = self.ws_tick_stats.reserve.saturating_add(1);
+            return;
+        }
+        if owner == arb_config::pins::raydium_clmm_program_id()
+            && data.starts_with(&arb_raydium::CLMM_TICK_ARRAY_DISC)
+        {
+            self.ws_tick_stats.tick_array = self.ws_tick_stats.tick_array.saturating_add(1);
+            return;
+        }
+        if owner == arb_config::pins::dlmm_program_id() && data.starts_with(&METEORA_BIN_ARRAY_DISC)
+        {
+            self.ws_tick_stats.bin_array = self.ws_tick_stats.bin_array.saturating_add(1);
+            return;
+        }
+        if (owner == arb_config::pins::token_program_id()
+            || owner == arb_config::pins::token_2022_program_id())
+            && data.len() >= 165
+            && matches!(data.get(108), Some(1 | 2))
+        {
+            self.ws_tick_stats.vault = self.ws_tick_stats.vault.saturating_add(1);
+            return;
+        }
+        self.ws_tick_stats.other = self.ws_tick_stats.other.saturating_add(1);
+    }
+
+    pub(crate) fn log_ws_tick_summary(&self) {
+        tracing::info!(
+            subscribed_accounts = self.feed.account_subscription_count(),
+            total = self.ws_tick_stats.total,
+            clock = self.ws_tick_stats.clock,
+            pool = self.ws_tick_stats.pool,
+            tick_array = self.ws_tick_stats.tick_array,
+            bin_array = self.ws_tick_stats.bin_array,
+            vault = self.ws_tick_stats.vault,
+            reserve = self.ws_tick_stats.reserve,
+            other = self.ws_tick_stats.other,
+            "websocket tick update summary"
+        );
     }
 
     /// Removes evicted keys from `tracked_keys`, `tracked_key_set`, and `grpc_tracked_keys`.
@@ -171,6 +257,11 @@ impl Bot {
         self.tracked_keys.retain(|key| !evicted.contains(key));
         for key in evicted {
             self.tracked_key_set.remove(key);
+        }
+        if let Ok(mut guard) = self.confirmed_live_keys.write() {
+            for key in evicted {
+                guard.remove(key);
+            }
         }
         if let Some(grpc_keys) = &self.grpc_tracked_keys {
             if let Ok(mut guard) = grpc_keys.write() {

@@ -156,6 +156,21 @@ fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
     }
 }
 
+const MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS: usize = 128;
+const PRIORITY_FEE_SAMPLE_CACHE_CAPACITY: usize = 512;
+const DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS: u64 = 5_000;
+const DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS: u64 = 9_000;
+
+#[derive(Clone)]
+struct CachedPriorityFeeSamples {
+    fetched_at: std::time::Instant,
+    samples: Vec<u64>,
+}
+
+static SCAN_PRIORITY_FEE_SAMPLE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<Vec<Pubkey>, CachedPriorityFeeSamples>>,
+> = std::sync::OnceLock::new();
+
 struct PriorityFeeQuote {
     lamports: u64,
     source: String,
@@ -164,25 +179,117 @@ struct PriorityFeeQuote {
     configured: bool,
 }
 
-fn priority_fee_quote() -> Result<PriorityFeeQuote, Box<dyn Error>> {
+fn cache_priority_fee_samples(
+    accounts: &[Pubkey],
+    samples: Vec<u64>,
+    refresh: std::time::Duration,
+) {
+    let cache = SCAN_PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if entries.len() >= PRIORITY_FEE_SAMPLE_CACHE_CAPACITY {
+        entries.retain(|_, entry| entry.fetched_at.elapsed() < refresh);
+        if entries.len() >= PRIORITY_FEE_SAMPLE_CACHE_CAPACITY {
+            entries.clear();
+        }
+    }
+    entries.insert(
+        accounts.to_vec(),
+        CachedPriorityFeeSamples {
+            fetched_at: std::time::Instant::now(),
+            samples,
+        },
+    );
+}
+
+fn cached_priority_fee_samples(
+    accounts: &[Pubkey],
+    refresh: std::time::Duration,
+) -> Option<Vec<u64>> {
+    let cache = SCAN_PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
+    let entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries
+        .get(accounts)
+        .filter(|entry| entry.fetched_at.elapsed() < refresh)
+        .map(|entry| entry.samples.clone())
+}
+
+fn recent_priority_fee_samples(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    refresh: std::time::Duration,
+) -> (Vec<u64>, String) {
+    let mut accounts = writable_accounts.to_vec();
+    accounts.sort_unstable();
+    accounts.dedup();
+
+    if accounts.is_empty() {
+        return (
+            Vec::new(),
+            "configured-cap-no-writable-route-accounts".to_string(),
+        );
+    }
+    if accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+        return (
+            Vec::new(),
+            "configured-cap-over-128-writable-accounts".to_string(),
+        );
+    }
+    if let Some(samples) = cached_priority_fee_samples(&accounts, refresh) {
+        return (samples, "rpc-route-writable-cache".to_string());
+    }
+
+    let mut observed_empty_response = false;
+    for url in rpc_urls {
+        let rpc = super::snapshot::shared_rpc_client(url, std::time::Duration::from_secs(4));
+        if let Ok(fees) = rpc.get_recent_prioritization_fees(&accounts) {
+            let samples = fees
+                .into_iter()
+                .map(|sample| sample.prioritization_fee)
+                .collect::<Vec<_>>();
+            if samples.is_empty() {
+                observed_empty_response = true;
+                continue;
+            }
+            cache_priority_fee_samples(&accounts, samples.clone(), refresh);
+            return (samples, "rpc-route-writable".to_string());
+        }
+    }
+
+    let source = if observed_empty_response {
+        "configured-cap-rpc-empty-samples"
+    } else {
+        "configured-cap-rpc-unavailable"
+    };
+    cache_priority_fee_samples(&accounts, Vec::new(), refresh);
+    (Vec::new(), source.to_string())
+}
+
+fn priority_fee_quote(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+) -> Result<PriorityFeeQuote, Box<dyn Error>> {
     let (cap_lamports, cap_configured) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
     let (cu_limit_raw, cu_limit_configured) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
     let cu_limit = u32::try_from(cu_limit_raw).map_err(|_| "COMPUTE_UNIT_LIMIT exceeds u32")?;
     if cu_limit == 0 {
         return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
     }
-    let (max_cu_price, cu_price_configured) =
-        configured_lamports("MAX_COMPUTE_UNIT_PRICE", 500_000)?;
-    let conservative_cap = arb_executor::priority_fee::priority_fee_total_lamports(
-        max_cu_price,
-        cu_limit,
-        cap_lamports,
-    );
+    // V1-ONLY: getRecentPrioritizationFees samples are a per-CU market
+    // signal only. They are never multiplied by a CU limit to form the
+    // V1 fee (that formula is Legacy/V0). The scanner (no landed-V1
+    // observation store) applies the flat configured V1 fallback,
+    // capped by MAX_PRIORITY_FEE_LAMPORTS.
+    let (v1_fallback, v1_fallback_configured) =
+        configured_lamports("V1_PRIORITY_FALLBACK_LAMPORTS", 25_000)?;
+    let conservative_cap = v1_fallback.min(cap_lamports);
+    let _ = cu_limit;
 
-    // Opportunity evaluation must not poll HTTP RPC. Use an explicit fixed
-    // scan fee when configured; otherwise price at the configured CU-price
-    // ceiling. Code defaults remain diagnostic only and cannot make the
-    // economics report "complete".
+    // Preserve an explicit fixed scan fee for controlled experiments. Normal
+    // operation sets this to zero and uses route-scoped RPC samples below.
     let (fixed_scan_fee, fixed_scan_configured) =
         configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     if fixed_scan_fee > 0 {
@@ -195,12 +302,36 @@ fn priority_fee_quote() -> Result<PriorityFeeQuote, Box<dyn Error>> {
         });
     }
 
-    let configured = cap_configured && cu_limit_configured && cu_price_configured;
+    let (refresh_ms, _) = configured_lamports(
+        "SCAN_PRIORITY_FEE_REFRESH_MS",
+        DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS,
+    )?;
+    if refresh_ms == 0 || refresh_ms > 60_000 {
+        return Err("SCAN_PRIORITY_FEE_REFRESH_MS must be in 1..=60000".into());
+    }
+    let (percentile_raw, _) = configured_lamports(
+        "SCAN_PRIORITY_FEE_PERCENTILE_BPS",
+        DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS,
+    )?;
+    let percentile_bps = u16::try_from(percentile_raw)
+        .ok()
+        .filter(|value| *value <= 10_000)
+        .ok_or("SCAN_PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000")?;
+
+    let refresh = std::time::Duration::from_millis(refresh_ms);
+    let (samples, sample_source) =
+        recent_priority_fee_samples(rpc_urls, writable_accounts, refresh);
+    let sample_count = samples.len();
+    let configured = cap_configured && v1_fallback_configured;
+    let _ = cu_limit_configured;
+    // Samples inform provenance only; amount is the flat V1 fallback.
+    let (lamports, source) = (conservative_cap, sample_source);
+
     Ok(PriorityFeeQuote {
-        lamports: conservative_cap,
-        source: "configured-cu-price-cap-no-http-polling".to_string(),
-        sample_count: 0,
-        percentile_bps: 0,
+        lamports,
+        source,
+        sample_count,
+        percentile_bps,
         configured,
     })
 }
@@ -275,7 +406,7 @@ fn resolve_jito_tip_policy(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn external_costs(
-    _rpc_urls: &[String],
+    rpc_urls: &[String],
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     view: &SnapshotView,
@@ -294,7 +425,7 @@ pub(super) fn external_costs(
         sample_count: priority_fee_sample_count,
         percentile_bps: priority_fee_percentile_bps,
         configured: priority_fee_configured,
-    } = priority_fee_quote()?;
+    } = priority_fee_quote(rpc_urls, writable_pool_accounts)?;
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.
@@ -330,18 +461,22 @@ pub(super) fn external_costs(
     } else if let Some(wsol_reserve) = wsol_reserve {
         match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
             Ok(ratio) => (Some(ratio), "kamino-reserve"),
-            Err(_) => {
+            Err(kamino_err) => {
                 if let Some(ratio) =
                     infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT).or_else(|| {
                         quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts)
                     })
                 {
+                    eprintln!(
+                        "Kamino WSOL valuation failed for loan mint {}; falling back to route WSOL bridge: {kamino_err}",
+                        loop_def.loan_mint
+                    );
                     valuation_fallback_reason =
                         Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
                     (Some(ratio), "route-wsol-bridge-fallback")
                 } else {
                     return Err(format!(
-                        "Kamino WSOL valuation failed for loan mint {} and the route WSOL bridge could not produce a conservative rate",
+                        "Kamino WSOL valuation failed for loan mint {} ({kamino_err}) and the route WSOL bridge could not produce a conservative rate",
                         loop_def.loan_mint
                     ).into());
                 }
@@ -766,6 +901,42 @@ mod tests {
                 "jito_tip_not_explicitly_configured",
             ]
         );
+    }
+
+    #[test]
+    fn priority_fee_samples_are_cached_per_exact_writable_account_set() {
+        let first = Pubkey::new_unique();
+        let second = Pubkey::new_unique();
+        let accounts = vec![first, second];
+        let refresh = std::time::Duration::from_secs(60);
+        let samples = vec![0, 10, 20, 30];
+
+        cache_priority_fee_samples(&accounts, samples.clone(), refresh);
+
+        assert_eq!(
+            cached_priority_fee_samples(&accounts, refresh),
+            Some(samples)
+        );
+        assert_eq!(
+            cached_priority_fee_samples(&[first], refresh),
+            None,
+            "a different writable set must not reuse another route's fee market"
+        );
+    }
+
+    #[test]
+    fn priority_fee_lookup_falls_back_when_writable_account_set_is_invalid() {
+        let refresh = std::time::Duration::from_secs(1);
+        let (empty_samples, empty_source) = recent_priority_fee_samples(&[], &[], refresh);
+        assert!(empty_samples.is_empty());
+        assert_eq!(empty_source, "configured-cap-no-writable-route-accounts");
+
+        let too_many_accounts = (0..=MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS)
+            .map(|_| Pubkey::new_unique())
+            .collect::<Vec<_>>();
+        let (samples, source) = recent_priority_fee_samples(&[], &too_many_accounts, refresh);
+        assert!(samples.is_empty());
+        assert_eq!(source, "configured-cap-over-128-writable-accounts");
     }
 
     #[test]

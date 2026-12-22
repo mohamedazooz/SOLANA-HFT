@@ -113,6 +113,26 @@ pub struct ArbPlan {
 }
 
 impl ArbPlan {
+    /// Pre-flash-fee gross edge (`final_out - borrowed principal`):
+    /// `gross_profit_raw + origination_fee`. The waterfall deducts the
+    /// flash fee from this value exactly once.
+    pub fn gross_edge_raw(&self) -> Option<i128> {
+        self.gross_profit_raw
+            .checked_add(i128::from(self.flash_terms.origination_fee))
+    }
+
+    /// Canonical net profit in lamports (the single accounting currency
+    /// for cross-route ranking and thresholds). `None` when no fresh
+    /// valuation ratio is available — never treated as zero.
+    pub fn net_profit_lamports(&self, raw_per_lamport: Option<(u64, u64)>) -> Option<i128> {
+        costs::convert_loan_raw_to_lamports(self.net_profit_raw, raw_per_lamport)
+    }
+
+    /// Canonical gross profit in lamports (same conversion as net).
+    pub fn gross_profit_lamports(&self, raw_per_lamport: Option<(u64, u64)>) -> Option<i128> {
+        costs::convert_loan_raw_to_lamports(self.gross_profit_raw, raw_per_lamport)
+    }
+
     /// Reprice transaction-level lamport costs while preserving the exact AMM
     /// quotes, flash-loan terms and state provenance. Safe for dynamic tip
     /// changes because the tip does not alter either swap's input/output.
@@ -354,23 +374,6 @@ pub fn evaluate_loop(
     )
 }
 
-/// Reject a quote that did not debit the complete exact-in input. Multi-hop
-/// graph evaluation already enforces this contract; the fixed two-leg path
-/// must enforce the same invariant before composing repayment and PnL.
-fn validate_full_input_consumption(
-    leg: &str,
-    requested_input: u64,
-    quote: &ProtocolQuote,
-) -> ArbResult<()> {
-    if quote.consumed_input != requested_input {
-        return Err(ArbError::Routing(format!(
-            "{leg} exact-in quote consumed {} raw units, but the route supplied {requested_input}; partial input consumption is unsupported",
-            quote.consumed_input
-        )));
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_loop_with_directions(
     loop_def: &ArbLoop,
@@ -386,6 +389,13 @@ pub(crate) fn evaluate_loop_with_directions(
     }
 
     let flash_terms = flash_source.flash_loan_terms(&loop_def.flash_reserve, view, loan_amount)?;
+    flash_terms.validate()?;
+    if flash_terms.principal != loan_amount {
+        return Err(ArbError::Routing(format!(
+            "flash-loan principal {} does not match requested loan amount {loan_amount}",
+            flash_terms.principal
+        )));
+    }
     if flash_terms.mint != loop_def.loan_mint {
         return Err(ArbError::Routing(format!(
             "reserve liquidity mint {} does not match loop loan mint {}",
@@ -397,19 +407,19 @@ pub(crate) fn evaluate_loop_with_directions(
     let dir_b = resolved.dir_b;
 
     let leg_a = dex.quote_exact_in(&loop_def.pool_a, view, loan_amount, dir_a.swap_for_y)?;
-    validate_full_input_consumption("leg A", loan_amount, &leg_a)?;
-    if leg_a.amount_out == 0 {
-        return Err(ArbError::Routing(
-            "leg A produces zero output; pool has no liquidity in range".into(),
-        ));
-    }
+    leg_a.validate_exact_in(
+        loan_amount,
+        &dir_a.input_mint,
+        &dir_a.output_mint,
+        dir_a.swap_for_y,
+    )?;
     let leg_b = dex.quote_exact_in(&loop_def.pool_b, view, leg_a.amount_out, dir_b.swap_for_y)?;
-    validate_full_input_consumption("leg B", leg_a.amount_out, &leg_b)?;
-    if leg_b.amount_out == 0 {
-        return Err(ArbError::Routing(
-            "leg B produces zero output; swap size is below the executable minimum".into(),
-        ));
-    }
+    leg_b.validate_exact_in(
+        leg_a.amount_out,
+        &dir_b.input_mint,
+        &dir_b.output_mint,
+        dir_b.swap_for_y,
+    )?;
 
     let total_repayment = flash_terms.total_repayment().map_err(ArbError::from)?;
     let cost_lamports = costs.total_lamports()?;
@@ -420,7 +430,18 @@ pub(crate) fn evaluate_loop_with_directions(
     let gross = i128::from(leg_b.amount_out) - i128::from(total_repayment);
     let cost_in_loan_units =
         convert_costs_conservative(cost_lamports, &loop_def.loan_mint, costs.raw_per_lamport)?;
-    let net = gross - i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?;
+    // Canonical waterfall: gross_edge (pre-flash) - flash fee - external.
+    // gross_edge == gross + flash_fee, so this is algebraically the
+    // post-repayment gross minus external costs, with one subtraction path.
+    let gross_edge = gross
+        .checked_add(i128::from(flash_terms.origination_fee))
+        .ok_or(MathError::AddOverflow)?;
+    let net = costs::net_profit_waterfall(
+        gross_edge,
+        flash_terms.origination_fee,
+        i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?,
+    )
+    .ok_or(MathError::SubUnderflow)?;
 
     let mut fee_ledger = FeeLedger::new();
     for (quote, direction) in [(&leg_a, &dir_a), (&leg_b, &dir_b)] {
@@ -827,53 +848,5 @@ mod min_profit_floor_tests {
             effective_min_net_profit_raw(42, 0, &mint, None),
             Ok(value) if value == 42
         ));
-    }
-}
-
-#[cfg(test)]
-mod quote_input_contract_tests {
-    use super::{validate_full_input_consumption, ProtocolQuote, UnixTimestampNs};
-    use arb_types::{ProviderId, QuoteProvenance, Slot, SwapForY};
-    use solana_pubkey::Pubkey;
-
-    fn quote(consumed_input: u64) -> ProtocolQuote {
-        ProtocolQuote {
-            amount_out: 90,
-            consumed_input,
-            fee: 0,
-            fee_mint: Pubkey::default(),
-            protocol_fee: 0,
-            creator_fee: 0,
-            creator_fee_mint: Pubkey::default(),
-            creator_fee_on_output: false,
-            input_transfer_fee: 0,
-            output_transfer_fee: 0,
-            spot_price_x64: None,
-            execution_price_x64: None,
-            price_impact_bps: None,
-            next_initialized_tick: None,
-            swap_for_y: SwapForY::X_TO_Y,
-            end_bin: None,
-            traversed_aux_accounts: Vec::new(),
-            required_accounts: Vec::new(),
-            provenance: QuoteProvenance {
-                slot: Slot(1),
-                provider: ProviderId::new("quote-input-contract-test"),
-                account_digests: Vec::new(),
-                computed_at_ns: UnixTimestampNs(1),
-            },
-        }
-    }
-
-    #[test]
-    fn exact_in_quote_must_debit_the_complete_requested_input() {
-        assert!(validate_full_input_consumption("leg A", 100, &quote(100)).is_ok());
-
-        let error = validate_full_input_consumption("leg B", 100, &quote(99))
-            .expect_err("partial exact-in quote must be rejected");
-        let message = error.to_string();
-        assert!(message.contains("leg B"), "{message}");
-        assert!(message.contains("consumed 99"), "{message}");
-        assert!(message.contains("supplied 100"), "{message}");
     }
 }

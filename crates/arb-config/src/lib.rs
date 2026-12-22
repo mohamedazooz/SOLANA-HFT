@@ -11,7 +11,8 @@ use std::str::FromStr;
 mod env;
 mod validate;
 
-/// Sentinel representing an explicit `UNLIMITED` cap in non-mainnet modes.
+/// Sentinel representing an explicitly unlimited risk cap. Shadow accepts it;
+/// Canary remains capped; Production Live requires an enabled signer and explicit human authorization.
 /// Never use `0` as an unlimited sentinel for risk caps (see `docs/audit/DISCOVERY_AUDIT.md`).
 pub const UNLIMITED_CAP: u64 = u64::MAX;
 
@@ -37,7 +38,9 @@ pub const MIN_LOAN_AMOUNT: u64 = 2;
 pub const DEFAULT_LANDING_PRIOR_BPS: u16 = 2_500;
 
 /// Hard ceiling for `risk.max_bin_arrays_per_swap` (the default is 8).
-pub const MAX_BIN_ARRAYS_PER_SWAP_CEILING: usize = 32;
+/// Raised 32 -> 48 for wider DLMM quote coverage; the V1 message cap
+/// (64 addresses, enforced at seal time) remains the hard stop.
+pub const MAX_BIN_ARRAYS_PER_SWAP_CEILING: usize = 48;
 
 /// Canary exposure ceilings. `APP_MODE=canary` enforces these limits at every
 /// configuration path (env/profile clamping in `env.rs`), hard rejection in
@@ -300,7 +303,7 @@ pub struct RiskConfig {
     pub max_hourly_loss_lamports: u64,
     /// Maximum submissions in any rolling 60-second window.
     pub max_trades_per_minute: u32,
-    /// Per-pool notional exposure cap (raw units; `UNLIMITED_CAP` in non-mainnet defaults).
+    /// Per-pool notional exposure cap (raw units; may use explicit `UNLIMITED`).
     pub max_pool_exposure_raw: u64,
     /// Loaded-accounts-data cap submitted in the v1 message config. Unset
     /// budgets zero bytes on v1 and fails at account loading, so a positive
@@ -472,10 +475,9 @@ pub struct StrategyConfig {
     /// Cost asset into which lamport costs are conservatively converted.
     #[serde(with = "pubkey_opt_serde")]
     pub cost_asset_mint: Option<Pubkey>,
-    /// Candidate search granularity for the optimizer. `0` selects the
-    /// adaptive budget: the search terminates on convergence instead of a
-    /// fixed evaluation count (bounded to keep CPU/memory finite).
-    /// Legacy bounded-search compatibility setting; ignored by production analytical principal sizing.
+    /// Exact-quote candidate budget for two-pool and multi-hop principal sizing.
+    /// `0` selects the adaptive bounded budget; a positive value is the exact
+    /// per-route evaluation ceiling and is applied to net-profit maximization.
     pub optimizer_candidates: usize,
     /// Fraction (bps of 10_000) of the executable leg-A depth the sizing
     /// optimizer may target before exact quotes decide the winner.
@@ -503,8 +505,33 @@ pub struct StrategyConfig {
     /// configured `risk.max_tip_lamports` still bounds the value.
     pub jito_tip_profit_bps: Option<u16>,
     /// Percentile (bps, 0..=10_000) of recent prioritization fees used for the
-    /// dynamic priority-fee estimate. 7_500 = p75.
+    /// dynamic priority-fee estimate. 9_000 = p90 (preserved market-signal policy).
+    /// This is a per-CU *market signal* percentile only; it is never used
+    /// as a V1 priority fee amount (see `v1_priority_*` below).
     pub priority_fee_percentile_bps: u16,
+    /// Flat lamport fallback for the V1 priority-fee estimator when fewer
+    /// than `v1_priority_min_samples` landed V1 observations exist.
+    /// Policy default 25,000 lamports (live p95 total at typical CU,
+    /// audited 2026-12-22); env-tunable, never derived per-CU.
+    pub v1_priority_fallback_lamports: u64,
+    /// Lower bound applied to every V1 priority-fee estimate.
+    pub v1_priority_min_lamports: u64,
+    /// Minimum landed V1 observations (per writable-set fingerprint, else
+    /// global pool) before the estimator trusts its percentile.
+    pub v1_priority_min_samples: usize,
+    /// Maximum age (slots) of the newest landed V1 priority observation
+    /// before the estimator treats the data as stale and uses the flat
+    /// fallback. `0` disables staleness rejection.
+    pub v1_priority_max_age_slots: u64,
+    /// Percentile (bps) of the Jito tip-floor snapshot targeted for bundle
+    /// tips. `7_500` is the competitive p75 baseline; `>= 9_500` selects p95
+    /// for an explicitly aggressive strategy.
+    pub jito_target_percentile_bps: u16,
+    /// Maximum share (bps) of gross profit that may be spent on a bundle tip.
+    /// Acts as a ceiling on top of `jito_tip_profit_bps`.
+    pub jito_max_tip_share_bps: u16,
+    /// Weight (bps) of the newest observation in the tip-floor EMA.
+    pub jito_tip_ema_weight_bps: u16,
     /// Minimum interval between `getRecentPrioritizationFees` refreshes.
     pub priority_fee_refresh_ms: u64,
     /// Run a finalized-RPC reconciliation every N engine cycles. `0` disables.
@@ -544,7 +571,14 @@ impl Default for StrategyConfig {
             max_discovery_rounds: 8,
             eval_parallelism: 1,
             jito_tip_profit_bps: None,
-            priority_fee_percentile_bps: 7_500,
+            priority_fee_percentile_bps: 9_000,
+            v1_priority_fallback_lamports: 25_000,
+            v1_priority_min_lamports: 0,
+            v1_priority_min_samples: 20,
+            v1_priority_max_age_slots: 150,
+            jito_target_percentile_bps: 7_500,
+            jito_max_tip_share_bps: 3_000,
+            jito_tip_ema_weight_bps: 2_000,
             priority_fee_refresh_ms: 1_000,
             reconcile_every_n_cycles: 30,
             account_refresh_secs: 0,
@@ -1223,6 +1257,23 @@ mod tests {
         assert_eq!(cfg.strategy.optimizer_candidates, 128);
         assert_eq!(cfg.strategy.borrow_liquidity_utilization_bps, 5_000);
         assert_eq!(cfg.strategy.borrow_depth_safety_bps, 10_000);
+    }
+
+    #[test]
+    fn mainnet_shadow_accepts_explicit_unlimited_borrow_and_loss_caps() {
+        let mut cfg = Config {
+            cluster: Cluster::MainnetBeta,
+            app_mode: AppMode::Shadow,
+            enable_live_submit: false,
+            ..Config::default()
+        };
+        cfg.risk.max_notional_raw = UNLIMITED_CAP;
+        cfg.risk.max_notional_lamports = UNLIMITED_CAP;
+        cfg.risk.max_pool_exposure_raw = UNLIMITED_CAP;
+        cfg.risk.max_daily_loss_lamports = UNLIMITED_CAP;
+        cfg.risk.max_hourly_loss_lamports = UNLIMITED_CAP;
+
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]
@@ -2548,6 +2599,7 @@ mod tests {
     fn live_gate_requires_explicit_env_authorization() {
         let _env_guard = env_test_lock();
         let keys = [
+            "SOLANA_CLUSTER",
             "APP_MODE",
             "ENABLE_LIVE_SUBMIT",
             "RPC_HTTP_URL",
@@ -2564,12 +2616,15 @@ mod tests {
             for key in keys {
                 std::env::remove_var(key);
             }
+            std::env::set_var("SOLANA_CLUSTER", "mainnet-beta");
             std::env::set_var("APP_MODE", "production");
             std::env::set_var("ENABLE_LIVE_SUBMIT", "true");
             std::env::set_var("RPC_HTTP_URL", "https://rpc.example");
             std::env::set_var("SIGNER_BACKEND", "env");
             std::env::set_var("MIN_NET_PROFIT_RAW", "1");
-            std::env::set_var("MAX_NOTIONAL_LAMPORTS", "8000000000");
+            // Regression: an explicitly unlimited normalized cap is valid
+            // after every independent live-authorization gate has passed.
+            std::env::set_var("MAX_NOTIONAL_LAMPORTS", "UNLIMITED");
         }
         let without_ack = Config::default().with_env_overrides();
         assert!(
