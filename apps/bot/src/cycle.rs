@@ -1671,9 +1671,7 @@ impl Bot {
             return Vec::new();
         }
 
-        if allow_http_hydration {
-            self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
-        }
+        self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
         let cycle = self.multi_hop_cycle_count;
         let mut active_route_keys = std::collections::HashSet::new();
         let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
