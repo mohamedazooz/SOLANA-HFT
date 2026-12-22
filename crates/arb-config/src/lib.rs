@@ -2614,3 +2614,13 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod default_kamino_flash_fee_tests {
+    #[test]
+    fn default_flash_loan_fee_is_a_conservative_zero_point_zero_zero_one_percent_floor() {
+        const SF_ONE: u128 = 1u128 << 60;
+        let expected_ceil = SF_ONE.div_ceil(100_000);
+        assert_eq!(super::DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
+    }
+}

@@ -86,7 +86,6 @@ pub(super) fn select_active_kamino_reserves(
             } else {
                 stale_or_zero_price += 1;
             }
-
             active.insert(
                 reserve.key,
                 LoanReserve {

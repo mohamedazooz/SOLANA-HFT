@@ -1527,6 +1527,29 @@ pub struct RouteRankingScore {
 }
 
 impl MultiHopArbPlan {
+    /// Product of each hop's pre-trade marginal spot rate, in Q64.64 raw units.
+    /// Missing spot data in any hop keeps the composed route price unknown.
+    pub fn route_spot_price_x64(&self) -> Option<u128> {
+        const Q64: u128 = 1u128 << 64;
+        self.legs.iter().try_fold(Q64, |composed, leg| {
+            let hop_spot = leg.spot_price_x64?;
+            arb_math::mul_div_floor(composed, hop_spot, Q64).ok()
+        })
+    }
+
+    /// Actual end-to-end output/input price, including each hop's fees and transfer fees.
+    pub fn route_execution_price_x64(&self) -> Option<u128> {
+        let final_output = self.legs.last()?.amount_out;
+        arb_math::execution_price_x64(final_output, self.loan_amount)
+    }
+
+    /// End-to-end execution shortfall against the composed spot path.
+    /// This composes rates; it does not sum per-hop impact percentages.
+    pub fn route_price_impact_bps(&self) -> Option<i32> {
+        let execution = self.route_execution_price_x64()?;
+        let spot = self.route_spot_price_x64()?;
+        arb_math::price_impact_bps_from_prices(execution, spot)
+    }
     /// Reprice transaction-level lamport costs without changing the exact
     /// protocol quotes, flash-loan terms, or route provenance. External fee
     /// entries are rebuilt so repeated repricing never double-counts them.
@@ -1792,6 +1815,10 @@ pub struct MultiHopSizingReport {
     pub max_safe_input: u64,
     pub evaluated: usize,
     pub infeasible: usize,
+    /// Exact-quoted candidates rejected because one or more hops exceeded the configured impact cap.
+    pub price_impact_rejected: usize,
+    /// Exact-quoted candidates rejected because one or more hops had no impact measurement.
+    pub price_impact_unknown: usize,
 }
 
 const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
@@ -1896,6 +1923,37 @@ pub fn optimize_multi_hop_loan_amount_scored<F>(
 where
     F: Fn(&MultiHopArbPlan) -> (i128, i128),
 {
+    optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        costs,
+        None,
+        score,
+    )
+}
+
+/// Bounded multi-hop sizing that applies a per-hop impact cap to every exact
+/// candidate before scoring it. The quote remains authoritative: this is a
+/// candidate admissibility constraint, not a continuous-curve extrapolation.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_multi_hop_loan_amount_scored_with_impact_limit<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &ExternalCosts,
+    price_impact_limit_bps: Option<u32>,
+    score: F,
+) -> ArbResult<MultiHopSizingReport>
+where
+    F: Fn(&MultiHopArbPlan) -> (i128, i128),
+{
     if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
         return Err(ArbError::Optimizer(format!(
             "invalid multi-hop sizing bounds [{}, {}]",
@@ -1969,6 +2027,8 @@ where
         max_safe_input: u64,
         evaluated: usize,
         infeasible: usize,
+        price_impact_rejected: usize,
+        price_impact_unknown: usize,
         budget: usize,
     }
     let mut state = SearchState {
@@ -1980,6 +2040,8 @@ where
         max_safe_input: 0,
         evaluated: 0,
         infeasible: 0,
+        price_impact_rejected: 0,
+        price_impact_unknown: 0,
         // The coarse grid is capped at coarse_budget, leaving the remainder
         // of the total evaluation budget available for local refinement.
         budget: budget_total,
@@ -2008,6 +2070,31 @@ where
         match evaluate_multi_hop_route_validated(route, flash_source, dex, view, amount, costs) {
             Ok(plan) => {
                 st.evaluated += 1;
+                if let Some(limit_bps) = price_impact_limit_bps {
+                    let impacts = plan
+                        .legs
+                        .iter()
+                        .map(|leg| leg.price_impact_bps)
+                        .collect::<Vec<_>>();
+                    if let Err(rejection) = crate::risk::check_price_impact_bps(
+                        &impacts,
+                        plan.route.hops.len(),
+                        limit_bps,
+                    ) {
+                        match rejection {
+                            arb_errors::RiskRejection::PriceImpactLimit { .. } => {
+                                st.price_impact_rejected += 1;
+                            }
+                            arb_errors::RiskRejection::PriceImpactUnavailable { .. } => {
+                                st.price_impact_unknown += 1;
+                            }
+                            _ => {}
+                        }
+                        st.infeasible += 1;
+                        st.memo.insert(amount, None);
+                        return;
+                    }
+                }
                 st.max_safe_input = st.max_safe_input.max(amount);
                 let (expected_value, scored_net_profit) = score(&plan);
                 // The scorer's net value includes caller-modeled costs (for
@@ -2218,11 +2305,13 @@ where
                 .collect::<Vec<_>>()
                 .join(" | ");
             return Err(ArbError::Optimizer(format!(
-                "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}; first failure: {}; failure histogram: {}",
+                "no feasible multi-hop loan amount in [{}, {}]: evaluated {}, infeasible {}, impact_rejected {}, impact_unknown {}; first failure: {}; failure histogram: {}",
                 bounds.min_loan_amount,
                 bounds.max_loan_amount,
                 state.evaluated,
                 state.infeasible,
+                state.price_impact_rejected,
+                state.price_impact_unknown,
                 first_failure,
                 reason_summary
             )));
@@ -2245,6 +2334,8 @@ where
         max_safe_input: state.max_safe_input.max(chosen),
         evaluated: state.evaluated,
         infeasible: state.infeasible,
+        price_impact_rejected: state.price_impact_rejected,
+        price_impact_unknown: state.price_impact_unknown,
     })
 }
 
@@ -2257,6 +2348,10 @@ pub struct MultiHopTipConvergence {
     pub candidates_evaluated: usize,
     /// Infeasible candidates in the last sizing pass.
     pub candidates_infeasible: usize,
+    /// Exact candidates rejected by the configured per-hop price-impact cap.
+    pub price_impact_rejected: usize,
+    /// Exact candidates rejected because one or more hop impact values were unknown.
+    pub price_impact_unknown: usize,
     /// Re-sizing passes executed (0 when the initial sizing already converged).
     pub passes: usize,
     /// Number of exact adapter curve segments composed by the analytical solver.
@@ -2351,6 +2446,8 @@ pub fn converge_multi_hop_tip_analytical(
         tip_lamports,
         candidates_evaluated: 1,
         candidates_infeasible: 0,
+        price_impact_rejected: 0,
+        price_impact_unknown: 0,
         passes: 0,
         analytical_curve_segments: sizing.curve_segments,
         continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
@@ -2412,9 +2509,43 @@ pub fn converge_multi_hop_tip_with_sizing_scored<F>(
 where
     F: Fn(&MultiHopArbPlan, u64) -> (i128, i128),
 {
+    converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        costs,
+        compute_tip,
+        max_passes,
+        None,
+        score,
+    )
+}
+
+/// Dynamic-tip convergence with an exact-quote per-hop price-impact constraint.
+/// Each sizing pass re-applies the same cap after repricing tip-inclusive costs.
+#[allow(clippy::too_many_arguments)]
+pub fn converge_multi_hop_tip_with_sizing_scored_and_impact_limit<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &mut ExternalCosts,
+    compute_tip: impl Fn(i128) -> ArbResult<u64>,
+    max_passes: usize,
+    price_impact_limit_bps: Option<u32>,
+    score: F,
+) -> ArbResult<MultiHopTipConvergence>
+where
+    F: Fn(&MultiHopArbPlan, u64) -> (i128, i128),
+{
     let size = |costs: &ExternalCosts| {
         let modeled_tip_lamports = costs.tip_lamports;
-        optimize_multi_hop_loan_amount_scored(
+        optimize_multi_hop_loan_amount_scored_with_impact_limit(
             route,
             flash_source,
             dex,
@@ -2422,6 +2553,7 @@ where
             bounds,
             max_candidates,
             costs,
+            price_impact_limit_bps,
             |plan| score(plan, modeled_tip_lamports),
         )
     };
@@ -2448,6 +2580,8 @@ where
         tip_lamports: tip,
         candidates_evaluated: sizing.evaluated,
         candidates_infeasible: sizing.infeasible,
+        price_impact_rejected: sizing.price_impact_rejected,
+        price_impact_unknown: sizing.price_impact_unknown,
         passes,
         analytical_curve_segments: 0,
         continuous_model_maximum_proven: false,
@@ -2466,6 +2600,7 @@ mod tests {
         program: Pubkey,
         pools: HashMap<Pubkey, (Pubkey, Pubkey, u128, u128)>,
         boundaries: HashMap<(Pubkey, bool), Vec<arb_protocol_interface::DepthBoundary>>,
+        impact_threshold: Option<(u64, i32, i32)>,
     }
 
     impl DexAdapter for GraphMockDex {
@@ -2551,7 +2686,17 @@ mod tests {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: Some((rate << 64) / 10_000),
-                price_impact_bps: Some(10),
+                spot_price_x64: None,
+                price_impact_bps: Some(self.impact_threshold.map_or(
+                    10,
+                    |(threshold, within, beyond)| {
+                        if amount_in <= threshold {
+                            within
+                        } else {
+                            beyond
+                        }
+                    },
+                )),
                 next_initialized_tick: None,
                 swap_for_y,
                 end_bin: None,
@@ -2655,6 +2800,7 @@ mod tests {
                 input_transfer_fee: 0,
                 output_transfer_fee: 0,
                 execution_price_x64: Some(1u128 << 64),
+                spot_price_x64: None,
                 price_impact_bps: Some(0),
                 next_initialized_tick: None,
                 swap_for_y,
@@ -2927,6 +3073,77 @@ mod tests {
     }
 
     #[test]
+    fn impact_limited_multi_hop_sizing_rejects_oversized_exact_quotes() {
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let reserve = Pubkey::new_unique();
+        let program = Pubkey::new_unique();
+        let p_ab = Pubkey::new_unique();
+        let p_bc = Pubkey::new_unique();
+        let p_ca = Pubkey::new_unique();
+
+        let mut pools = HashMap::new();
+        pools.insert(p_ab, (mint_a, mint_b, 11_000, 9_000));
+        pools.insert(p_bc, (mint_b, mint_c, 11_000, 9_000));
+        pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
+        let dex = GraphMockDex {
+            program,
+            impact_threshold: Some((120_000, 100, 1_200)),
+            pools,
+            boundaries: HashMap::new(),
+        };
+        let flash = ZeroFlash {
+            program,
+            mint: mint_a,
+        };
+        let view = view_for(&[p_ab, p_bc, p_ca], program);
+
+        let mut graph = RouteGraph::new();
+        graph.add_pool_from_view(p_ab, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_bc, &dex, &view).unwrap();
+        graph.add_pool_from_view(p_ca, &dex, &view).unwrap();
+        let route = graph
+            .discover_cycles(reserve, mint_a, 3, 10)
+            .into_iter()
+            .find(|route| route.hops[0].pool == p_ab)
+            .expect("forward A->B->C->A route");
+        let mut costs = ExternalCosts {
+            network_fee_lamports: 5_000,
+            priority_fee_lamports: 0,
+            tip_lamports: 0,
+            raw_per_lamport: Some((1, 1)),
+        };
+
+        let report = converge_multi_hop_tip_with_sizing_scored_and_impact_limit(
+            &route,
+            &flash,
+            &dex,
+            &view,
+            SizingBounds {
+                min_loan_amount: 10_000,
+                max_loan_amount: 200_000,
+            },
+            64,
+            &mut costs,
+            |_| Ok(0),
+            1,
+            Some(500),
+            |plan, _modeled_tip| (plan.net_profit_raw, plan.net_profit_raw),
+        )
+        .expect("smaller impact-safe quote should remain searchable");
+
+        assert!(report.plan.net_profit_raw > 0);
+        assert!(report.plan.loan_amount < 100_000);
+        assert!(report.price_impact_rejected > 0);
+        assert_eq!(report.price_impact_unknown, 0);
+        assert!(report.plan.legs.iter().all(|leg| {
+            leg.price_impact_bps
+                .is_some_and(|impact| (0..=500).contains(&impact))
+        }));
+    }
+
+    #[test]
     fn tip_convergence_resizes_under_tip_inclusive_costs_and_stays_consistent() {
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
@@ -2944,6 +3161,7 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3066,6 +3284,7 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3137,6 +3356,7 @@ mod tests {
         pools.insert(p_ca, (mint_c, mint_a, 10_000, 9_000));
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3324,6 +3544,7 @@ mod tests {
         )]);
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries,
         };
@@ -3453,6 +3674,7 @@ mod tests {
         pools.insert(p_ab_slow, (mint_a, mint_b, 9_000, 10_500));
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3567,6 +3789,7 @@ mod tests {
 
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools: HashMap::from([
                 (first_pool, (mint_a, mint_b, 20_000, 5_000)),
                 (closing_pool, (mint_a, mint_b, 5_000, 6_000)),
@@ -3634,6 +3857,7 @@ mod tests {
 
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools: HashMap::from([
                 (pool_ab, (mint_a, mint_b, 11_000, 9_000)),
                 (pool_bc, (mint_b, mint_c, 11_000, 9_000)),
@@ -3798,6 +4022,7 @@ mod tests {
         pools.insert(pool, (mint_a, mint_b, 10_000, 10_000));
         let dex = GraphMockDex {
             program,
+            impact_threshold: None,
             pools,
             boundaries: HashMap::new(),
         };
@@ -3868,6 +4093,7 @@ mod tests {
             swap_for_y: SwapForY::X_TO_Y,
             end_bin: None,
             execution_price_x64: None,
+            spot_price_x64: None,
             price_impact_bps: Some(0),
             next_initialized_tick: None,
             traversed_aux_accounts: Vec::new(),

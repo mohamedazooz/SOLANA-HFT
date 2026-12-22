@@ -7,7 +7,10 @@
 //! from fully confirmed subscriptions and use HTTP only for bootstrap/recovery.
 //! This tool never submits transactions.
 
-use arb_damm_v2::DammV2Adapter;
+use arb_damm_v2::{
+    DammV2Adapter, POOL_ACCOUNT_LEN as DAMM_V2_POOL_ACCOUNT_LEN,
+    POOL_DISCRIMINATOR as DAMM_V2_POOL_DISC,
+};
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
@@ -16,8 +19,8 @@ use arb_protocol_interface::{
 };
 use arb_pump::PumpFunAdapter;
 use arb_raydium::{
-    RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CPMM_POOL_DISC,
-    CPMM_POOL_STATE_LEN,
+    RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CLMM_PROGRAM_ID,
+    CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
 };
 use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
@@ -272,9 +275,10 @@ use candidates::{build_candidates_bounded, prioritize_candidates, route_kind};
 #[cfg(test)]
 use discovery::take_dirty_budget;
 use discovery::{
-    discover_devnet_inventory, load_inventory, mark_routes_dirty, monitored_pools_per_dex,
-    route_monitor_keys, select_monitored_pools, select_route_universe, take_dirty_budget_excluding,
-    take_dirty_budget_preferring_events, validate_cached_devnet_inventory,
+    discover_devnet_inventory, discover_mainnet_inventory, load_inventory, load_targeted_inventory,
+    mark_routes_dirty, monitored_pools_per_dex, route_monitor_keys, select_monitored_pools,
+    select_route_universe, take_dirty_budget_excluding, take_dirty_budget_preferring_events,
+    validate_cached_devnet_inventory,
 };
 use env::{
     configured_clmm_tick_arrays, env_urls, env_urls_or_default, execution_quote_depth,
@@ -293,7 +297,6 @@ use simulation::{
 use smoke::run_devnet_smoke;
 use snapshot::{
     ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
-    shared_rpc_client,
 };
 
 #[cfg(test)]

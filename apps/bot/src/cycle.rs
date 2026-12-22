@@ -36,9 +36,29 @@ const MAX_MULTI_HOP_SCAN_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
 const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 32;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
+const MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE: usize = 100;
 const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
 type ExpectedWalletTokenAccount = (Pubkey, Pubkey, Pubkey);
 type LoopAccountBuild = (FlashArbAccounts, Vec<ExpectedWalletTokenAccount>);
+
+fn bounded_multi_hop_http_batch(
+    required: &std::collections::BTreeSet<Pubkey>,
+    optional: &std::collections::BTreeSet<Pubkey>,
+    attempted: &HashSet<Pubkey>,
+    limit: usize,
+) -> Vec<Pubkey> {
+    let mut batch = Vec::with_capacity(limit);
+    let mut selected = HashSet::with_capacity(limit);
+    for key in required.iter().chain(optional.iter()) {
+        if batch.len() >= limit {
+            break;
+        }
+        if !attempted.contains(key) && selected.insert(*key) {
+            batch.push(*key);
+        }
+    }
+    batch
+}
 
 fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
     let mut graph = RouteGraph::new();
@@ -55,6 +75,7 @@ fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
     graph
 }
 
+#[cfg(test)]
 fn advance_route_cursor(start: usize, scanned_routes: usize, route_count: usize) -> usize {
     if route_count == 0 {
         0
@@ -1634,27 +1655,14 @@ impl Bot {
         accepted
     }
 
-    /// Hydrate candidate route dependencies over bounded WebSocket batches.
-    /// A route becomes quote-ready only after every required account exists,
-    /// the complete bundle is slot-coherent, and dependency discovery reaches
-    /// a fixpoint. Missing optional accounts are subscribed when capacity
-    /// allows, but never turn into fabricated required state.
+    /// Hydrate route dependencies with bounded HTTP batches before falling
+    /// back to WebSocket subscriptions. Each batch is capped at Solana's
+    /// getMultipleAccounts limit and is applied atomically; a route is ready
+    /// only after a fresh coherent bundle and dependency fixpoint.
     fn hydrate_multi_hop_routes(
         &mut self,
         routes: &[MultiHopRoute],
         clock: ClockContext,
-    ) -> Vec<MultiHopRoute> {
-        self.hydrate_multi_hop_routes_pass(routes, clock, true)
-    }
-
-    /// One bounded discovery pass. The first pass may fill missing accounts
-    /// through HTTP and retry once; the retry never performs another HTTP
-    /// round, so unavailable/uninitialized PDAs cannot create a fetch loop.
-    fn hydrate_multi_hop_routes_pass(
-        &mut self,
-        routes: &[MultiHopRoute],
-        clock: ClockContext,
-        allow_http_hydration: bool,
     ) -> Vec<MultiHopRoute> {
         if routes.is_empty() {
             return Vec::new();
@@ -1665,230 +1673,210 @@ impl Bot {
         let mut active_route_keys = std::collections::HashSet::new();
         let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
         let start = self.multi_hop_route_cursor % routes.len();
-        let mut scanned_routes = 0usize;
+        let route_indices: Vec<usize> = (0..scan_count)
+            .map(|offset| (start + offset) % routes.len())
+            .collect();
+        let scanned_routes = route_indices.len();
+
         let mut required_subscriptions = std::collections::BTreeSet::new();
         let mut optional_subscriptions = std::collections::BTreeSet::new();
-        // Missing account bytes are hydrated independently from the WS
-        // subscription set. A subscribed key may still have no initial value.
-        let mut missing_hydration_keys = std::collections::BTreeSet::new();
+        let mut attempted_http_keys = std::collections::HashSet::new();
         let mut ready = Vec::with_capacity(MAX_MULTI_HOP_READY_PER_CYCLE);
+        let max_rounds = self
+            .engine
+            .strategy
+            .max_discovery_rounds
+            .clamp(1, MAX_MULTI_HOP_DEPENDENCY_ROUNDS);
 
-        for offset in 0..scan_count {
-            if ready.len() >= MAX_MULTI_HOP_READY_PER_CYCLE
-                || required_subscriptions.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
-            {
-                break;
-            }
-            let route = &routes[(start + offset) % routes.len()];
-            scanned_routes += 1;
-            let bootstrap_keys = Self::multi_hop_bootstrap_keys(route);
-            for key in &bootstrap_keys {
-                if self.feed.is_subscribed(key) {
-                    active_route_keys.insert(*key);
-                    self.subscription_last_used_cycle.insert(*key, cycle);
+        let mut dependency_rounds = 0usize;
+        let mut http_batches = 0usize;
+        let mut http_keys_requested = 0usize;
+        let mut http_accounts_returned = 0usize;
+        let mut http_accounts_missing = 0usize;
+        let mut http_fetch_errors = 0usize;
+        let mut http_apply_errors = 0usize;
+        let mut bootstrap_missing_routes = 0usize;
+        let mut snapshot_rejects = 0usize;
+        let mut route_mismatches = 0usize;
+        let mut discovery_errors = 0usize;
+        let mut dependency_non_convergence = 0usize;
+
+        for hydration_round in 0..=max_rounds {
+            dependency_rounds = dependency_rounds.saturating_add(1);
+            let mut missing_required_this_round = std::collections::BTreeSet::new();
+            let mut missing_optional_this_round = std::collections::BTreeSet::new();
+            let mut round_ready = Vec::with_capacity(MAX_MULTI_HOP_READY_PER_CYCLE);
+
+            for route_index in &route_indices {
+                let Some(route) = routes.get(*route_index) else {
+                    continue;
+                };
+                let bootstrap_keys = Self::multi_hop_bootstrap_keys(route);
+                for key in &bootstrap_keys {
+                    if self.feed.is_subscribed(key) {
+                        active_route_keys.insert(*key);
+                        self.subscription_last_used_cycle.insert(*key, cycle);
+                    }
                 }
-            }
-            let missing_base: Vec<Pubkey> = bootstrap_keys
-                .iter()
-                .filter(|key| self.store.get(key).is_none())
-                .copied()
-                .collect();
-            for key in &missing_base {
-                if !self.is_tracked_key(key)
-                    && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
-                {
-                    required_subscriptions.insert(*key);
-                }
-            }
-            if !missing_base.is_empty() {
-                missing_hydration_keys.extend(missing_base.iter().copied());
-                continue;
-            }
-
-            let mut view = match self.store.bundle(
-                &bootstrap_keys,
-                clock,
-                self.engine.risk.max_slot_skew,
-                self.engine.effective_max_staleness_slots(),
-            ) {
-                Ok(view) => view,
-                Err(_) => continue,
-            };
-            if !self.route_matches_snapshot(route, &view) {
-                continue;
-            }
-
-            let mut discovered = match self.engine.discover_route_keys(route, &view) {
-                Ok(keys) => keys,
-                Err(_) => continue,
-            };
-            for key in discovered.required.iter().chain(discovered.optional.iter()) {
-                if self.feed.is_subscribed(key) {
-                    active_route_keys.insert(*key);
-                    self.subscription_last_used_cycle.insert(*key, cycle);
-                }
-            }
-            // Prefetch optional dependencies when they are already allocated
-            // on-chain (e.g. wider DLMM BinArrays); absence remains optional.
-            missing_hydration_keys.extend(
-                discovered
-                    .optional
-                    .iter()
-                    .filter(|key| self.store.get(key).is_none())
-                    .copied(),
-            );
-            let max_rounds = self
-                .engine
-                .strategy
-                .max_discovery_rounds
-                .clamp(1, MAX_MULTI_HOP_DEPENDENCY_ROUNDS);
-            let mut converged = false;
-
-            for _ in 0..max_rounds {
-                let missing_required: Vec<Pubkey> = discovered
-                    .required
+                let missing_bootstrap: Vec<Pubkey> = bootstrap_keys
                     .iter()
                     .filter(|key| self.store.get(key).is_none())
                     .copied()
                     .collect();
-                for key in &missing_required {
-                    if !self.is_tracked_key(key)
-                        && required_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
-                    {
-                        required_subscriptions.insert(*key);
-                    }
-                }
-                for key in &discovered.optional {
-                    if self.store.get(key).is_none()
-                        && !self.is_tracked_key(key)
-                        && optional_subscriptions.len() < MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE
-                    {
-                        optional_subscriptions.insert(*key);
-                    }
-                }
-                if !missing_required.is_empty() {
-                    missing_hydration_keys.extend(missing_required.iter().copied());
-                    break;
+                if !missing_bootstrap.is_empty() {
+                    bootstrap_missing_routes = bootstrap_missing_routes.saturating_add(1);
+                    missing_required_this_round.extend(missing_bootstrap);
+                    continue;
                 }
 
+                let bootstrap_view = match self.store.bundle(
+                    &bootstrap_keys,
+                    clock,
+                    self.engine.risk.max_slot_skew,
+                    self.engine.effective_max_staleness_slots(),
+                ) {
+                    Ok(view) => view,
+                    Err(_) => {
+                        snapshot_rejects = snapshot_rejects.saturating_add(1);
+                        continue;
+                    }
+                };
+                if !self.route_matches_snapshot(route, &bootstrap_view) {
+                    route_mismatches = route_mismatches.saturating_add(1);
+                    continue;
+                }
+
+                let mut discovered = match self.engine.discover_route_keys(route, &bootstrap_view) {
+                    Ok(keys) => keys,
+                    Err(_) => {
+                        discovery_errors = discovery_errors.saturating_add(1);
+                        continue;
+                    }
+                };
                 for key in discovered.required.iter().chain(discovered.optional.iter()) {
                     if self.feed.is_subscribed(key) {
                         active_route_keys.insert(*key);
                         self.subscription_last_used_cycle.insert(*key, cycle);
                     }
                 }
-                let mut view_keys = bootstrap_keys.clone();
-                view_keys.extend(discovered.required.iter().copied());
-                view_keys.extend(
-                    discovered
+
+                let mut converged = false;
+                let mut waiting_on_required_accounts = false;
+                for _ in 0..max_rounds {
+                    let missing_required: Vec<Pubkey> = discovered
+                        .required
+                        .iter()
+                        .filter(|key| self.store.get(key).is_none())
+                        .copied()
+                        .collect();
+                    missing_required_this_round.extend(missing_required.iter().copied());
+
+                    let missing_optional: Vec<Pubkey> = discovered
                         .optional
                         .iter()
-                        .filter(|key| self.store.get(key).is_some())
-                        .copied(),
-                );
-                view_keys.sort_unstable();
-                view_keys.dedup();
-                let next_view = match self.store.bundle(
-                    &view_keys,
-                    clock,
-                    self.engine.risk.max_slot_skew,
-                    self.engine.effective_max_staleness_slots(),
-                ) {
-                    Ok(view) => view,
-                    Err(_) => break,
-                };
-                let next_discovered = match self.engine.discover_route_keys(route, &next_view) {
-                    Ok(keys) => keys,
-                    Err(_) => break,
-                };
-                if next_discovered == discovered {
-                    converged = true;
-                    view = next_view;
-                    break;
+                        .filter(|key| self.store.get(key).is_none())
+                        .copied()
+                        .collect();
+                    missing_optional_this_round.extend(missing_optional);
+
+                    if !missing_required.is_empty() {
+                        waiting_on_required_accounts = true;
+                        break;
+                    }
+
+                    for key in discovered.required.iter().chain(discovered.optional.iter()) {
+                        if self.feed.is_subscribed(key) {
+                            active_route_keys.insert(*key);
+                            self.subscription_last_used_cycle.insert(*key, cycle);
+                        }
+                    }
+
+                    let mut view_keys = bootstrap_keys.clone();
+                    view_keys.extend(discovered.required.iter().copied());
+                    view_keys.extend(
+                        discovered
+                            .optional
+                            .iter()
+                            .filter(|key| self.store.get(key).is_some())
+                            .copied(),
+                    );
+                    view_keys.sort_unstable();
+                    view_keys.dedup();
+
+                    let next_view = match self.store.bundle(
+                        &view_keys,
+                        clock,
+                        self.engine.risk.max_slot_skew,
+                        self.engine.effective_max_staleness_slots(),
+                    ) {
+                        Ok(view) => view,
+                        Err(_) => {
+                            snapshot_rejects = snapshot_rejects.saturating_add(1);
+                            break;
+                        }
+                    };
+                    let next_discovered = match self.engine.discover_route_keys(route, &next_view) {
+                        Ok(keys) => keys,
+                        Err(_) => {
+                            discovery_errors = discovery_errors.saturating_add(1);
+                            break;
+                        }
+                    };
+                    if next_discovered == discovered {
+                        converged = true;
+                        break;
+                    }
+                    discovered = next_discovered;
                 }
-                discovered = next_discovered;
-                view = next_view;
+
+                if converged {
+                    if round_ready.len() < MAX_MULTI_HOP_READY_PER_CYCLE {
+                        round_ready.push(route.clone());
+                    }
+                } else if !waiting_on_required_accounts {
+                    dependency_non_convergence = dependency_non_convergence.saturating_add(1);
+                }
             }
 
-            if converged && self.route_matches_snapshot(route, &view) {
-                ready.push(route.clone());
-            }
-        }
+            required_subscriptions.extend(missing_required_this_round.iter().copied());
+            optional_subscriptions.extend(missing_optional_this_round.iter().copied());
 
-        self.multi_hop_route_cursor = advance_route_cursor(start, scanned_routes, routes.len());
+            ready = round_ready;
 
-        let required_subscription_count = required_subscriptions.len();
-        let optional_subscription_count = optional_subscriptions.len();
-        let mut fresh: Vec<Pubkey> = required_subscriptions
-            .into_iter()
-            .take(MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE)
-            .collect();
-        for key in optional_subscriptions {
-            if fresh.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE {
+            // The final pass re-evaluates the last HTTP batch but does not
+            // start another request wave. Required keys are always prioritized.
+            if hydration_round == max_rounds {
                 break;
             }
-            if !fresh.contains(&key) {
-                fresh.push(key);
-            }
-        }
-        fresh.retain(|key| !self.is_tracked_key(key));
-        fresh = self.admit_multi_hop_subscriptions(fresh, &active_route_keys, cycle);
-        if !fresh.is_empty() {
-            match self.feed.subscribe(&fresh) {
-                Ok(()) => {
-                    self.track_keys(&fresh);
-                    for key in &fresh {
-                        self.subscription_last_used_cycle.insert(*key, cycle);
-                    }
-                    debug!(
-                        count = fresh.len(),
-                        required_candidates = required_subscription_count,
-                        optional_candidates = optional_subscription_count,
-                        ready_routes = ready.len(),
-                        scanned_routes,
-                        route_cursor = self.multi_hop_route_cursor,
-                        tracked_accounts = self.tracked_keys.len(),
-                        ws_subscriptions = self.feed.account_subscription_count(),
-                        ws_subscription_limit = self.feed.max_account_subscriptions(),
-                        "multi-hop dependency subscriptions installed; initial account state is HTTP-hydrated"
-                    );
-                }
-                Err(err) => warn!(
-                    error = %err,
-                    requested = fresh.len(),
-                    ready_routes = ready.len(),
-                    "multi-hop dependency subscription batch rejected"
-                ),
-            }
-        } else {
-            debug!(
-                required_candidates = required_subscription_count,
-                optional_candidates = optional_subscription_count,
-                ready_routes = ready.len(),
-                scanned_routes,
-                route_cursor = self.multi_hop_route_cursor,
-                tracked_accounts = self.tracked_keys.len(),
-                ws_subscriptions = self.feed.account_subscription_count(),
-                ws_subscription_limit = self.feed.max_account_subscriptions(),
-                "multi-hop dependency hydration scan complete"
-            );
-        }
-
-        // Install new subscriptions and, in parallel with that live stream,
-        // load first account bytes through HTTP. The second pass consumes the
-        // hydrated Store snapshots immediately instead of waiting for a
-        // WebSocket notification that might never arrive for an old account.
-        if allow_http_hydration && !missing_hydration_keys.is_empty() {
-            const MAX_HTTP_HYDRATION_KEYS: usize = 96;
-            let hydrate_keys = missing_hydration_keys
+            let missing_required: std::collections::BTreeSet<Pubkey> = missing_required_this_round
                 .into_iter()
-                .take(MAX_HTTP_HYDRATION_KEYS)
-                .collect::<Vec<_>>();
-            match self.fetcher.fetch_accounts(&hydrate_keys) {
+                .filter(|key| self.store.get(key).is_none())
+                .collect();
+            let missing_optional: std::collections::BTreeSet<Pubkey> = missing_optional_this_round
+                .into_iter()
+                .filter(|key| self.store.get(key).is_none())
+                .collect();
+            let http_batch = bounded_multi_hop_http_batch(
+                &missing_required,
+                &missing_optional,
+                &attempted_http_keys,
+                MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE,
+            );
+            for key in &http_batch {
+                attempted_http_keys.insert(*key);
+            }
+
+            if http_batch.is_empty() {
+                break;
+            }
+
+            http_batches = http_batches.saturating_add(1);
+            http_keys_requested = http_keys_requested.saturating_add(http_batch.len());
+            match self.fetcher.fetch_accounts(&http_batch) {
                 Ok(snapshots) => {
-                    let mut hydrated = 0usize;
-                    for snapshot in snapshots {
-                        let update = AccountUpdate {
+                    let updates: Vec<AccountUpdate> = snapshots
+                        .into_iter()
+                        .map(|snapshot| AccountUpdate {
                             pubkey: snapshot.pubkey,
                             owner: snapshot.owner,
                             data: snapshot.data,
@@ -1899,40 +1887,121 @@ impl Bot {
                                 .saturating_add(1),
                             provider: snapshot.provider,
                             received_at_ns: snapshot.received_at_ns,
-                        };
-                        if self.store.apply(update).is_ok() {
-                            hydrated = hydrated.saturating_add(1);
+                        })
+                        .collect();
+                    let returned = updates.len();
+                    http_accounts_returned = http_accounts_returned.saturating_add(returned);
+                    http_accounts_missing = http_accounts_missing
+                        .saturating_add(http_batch.len().saturating_sub(returned));
+
+                    if !updates.is_empty() {
+                        if let Err(err) = self.store.apply_batch(updates) {
+                            http_apply_errors = http_apply_errors.saturating_add(1);
+                            warn!(
+                                error = %err,
+                                requested = http_batch.len(),
+                                returned,
+                                "multi-hop HTTP hydration rejected by the coherent account store"
+                            );
+                            ready.clear();
+                            break;
                         }
                     }
-                    let still_missing = hydrate_keys
-                        .iter()
-                        .filter(|key| self.store.get(key).is_none())
-                        .count();
-                    if hydrated > 0 {
-                        info!(
-                            requested = hydrate_keys.len(),
-                            hydrated,
-                            still_missing,
-                            "multi-hop HTTP hydration completed; retrying dependency discovery before WS updates"
-                        );
-                        self.multi_hop_route_cursor = start;
-                        return self.hydrate_multi_hop_routes_pass(routes, clock, false);
-                    }
-                    if still_missing > 0 {
-                        warn!(
-                            requested = hydrate_keys.len(),
-                            still_missing,
-                            "multi-hop required/optional dependencies were not returned by HTTP; route remains quote-ineligible"
-                        );
+
+                    // No progress means missing accounts are not present at the
+                    // selected RPC context. Keep them unresolved for WS fallback.
+                    if returned == 0 {
+                        break;
                     }
                 }
-                Err(err) => warn!(
-                    error = %err,
-                    requested = hydrate_keys.len(),
-                    "multi-hop HTTP hydration failed; route remains quote-ineligible"
-                ),
+                Err(err) => {
+                    http_fetch_errors = http_fetch_errors.saturating_add(1);
+                    warn!(
+                        error = %err,
+                        requested = http_batch.len(),
+                        "multi-hop HTTP dependency hydration failed; falling back to WebSocket"
+                    );
+                    break;
+                }
             }
         }
+
+        // The next cycle continues from the first route not fully scanned.
+        self.multi_hop_route_cursor = (start + scanned_routes) % routes.len();
+
+        let unresolved_required: Vec<Pubkey> = required_subscriptions
+            .iter()
+            .filter(|key| self.store.get(key).is_none())
+            .copied()
+            .collect();
+        let unresolved_optional: Vec<Pubkey> = optional_subscriptions
+            .iter()
+            .filter(|key| self.store.get(key).is_none())
+            .copied()
+            .collect();
+
+        let mut requested = Vec::with_capacity(MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE);
+        for key in &unresolved_required {
+            if requested.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE {
+                break;
+            }
+            if !self.is_tracked_key(key) {
+                requested.push(*key);
+            }
+        }
+        for key in &unresolved_optional {
+            if requested.len() >= MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE {
+                break;
+            }
+            if !self.is_tracked_key(key) && !requested.contains(key) {
+                requested.push(*key);
+            }
+        }
+
+        let fresh = self.admit_multi_hop_subscriptions(requested, &active_route_keys, cycle);
+        if !fresh.is_empty() {
+            match self.feed.subscribe(&fresh) {
+                Ok(()) => {
+                    self.track_keys(&fresh);
+                    for key in &fresh {
+                        self.subscription_last_used_cycle.insert(*key, cycle);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        requested = fresh.len(),
+                        "failed to subscribe to unresolved multi-hop dependencies after HTTP hydration"
+                    );
+                }
+            }
+        }
+
+        info!(
+            routes_available = routes.len(),
+            routes_scanned = scanned_routes,
+            routes_ready = ready.len(),
+            dependency_rounds,
+            max_dependency_rounds = max_rounds,
+            max_http_hydration_batches = max_rounds,
+            http_batch_limit = MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE,
+            http_batches,
+            http_keys_requested,
+            http_accounts_returned,
+            http_accounts_missing,
+            http_fetch_errors,
+            http_apply_errors,
+            bootstrap_missing_routes,
+            unresolved_required_accounts = unresolved_required.len(),
+            unresolved_optional_accounts = unresolved_optional.len(),
+            ws_subscriptions_added = fresh.len(),
+            snapshot_rejects,
+            route_mismatches,
+            discovery_errors,
+            dependency_non_convergence,
+            "multi-hop dependency hydration funnel"
+        );
+
         ready
     }
 
@@ -1958,11 +2027,6 @@ impl Bot {
         validate_wallet_token_account_set(wallet, expected, &by_key)
     }
 
-    /// Derives the wallet ATAs for one multi-hop route: the loan ATA plus one
-    /// intermediate ATA per non-closing hop output mint, each under the
-    /// mint's owning token program. A single batched RPC preflight verifies
-    /// mint, authority, program owner and initialized state for existing ATAs;
-    /// missing ATAs are returned as setup instructions.
     fn build_multi_hop_accounts(
         &self,
         route: &MultiHopRoute,
@@ -2506,6 +2570,29 @@ impl Bot {
 #[cfg(test)]
 mod route_universe_graph_tests {
     use super::*;
+
+    #[test]
+    fn multi_hop_http_hydration_prioritizes_required_and_deduplicates_keys() {
+        let required_a = Pubkey::new_unique();
+        let required_b = Pubkey::new_unique();
+        let optional_a = Pubkey::new_unique();
+        let required = [required_a, required_b].into_iter().collect();
+        let optional = [required_a, optional_a].into_iter().collect();
+        let attempted = [required_b].into_iter().collect();
+
+        let batch = bounded_multi_hop_http_batch(&required, &optional, &attempted, 2);
+        assert_eq!(batch.len(), 2);
+        assert!(batch.contains(&required_a));
+        assert!(batch.contains(&optional_a));
+        assert!(!batch.contains(&required_b));
+        assert_eq!(
+            batch.iter().copied().collect::<HashSet<_>>().len(),
+            batch.len()
+        );
+
+        let required_only = bounded_multi_hop_http_batch(&required, &optional, &attempted, 1);
+        assert_eq!(required_only, vec![required_a]);
+    }
 
     fn wallet_token_snapshot(
         ata: Pubkey,

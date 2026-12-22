@@ -1162,15 +1162,10 @@ impl DexAdapter for RaydiumClmmAdapter {
             .map(|key| view.require(key))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let execution_price_x64 = if amount_in == 0 {
-            None
-        } else {
-            Some(((u128::from(amount_out)) << 64) / u128::from(amount_in))
-        };
+        let execution_price_x64 = arb_math::execution_price_x64(amount_out, amount_in);
+        let spot_price_x64 = clmm_spot_price_x64(loaded.pool.sqrt_price_x64, zero_for_one);
         // Raydium SDK V2 defines CLMM price impact from the pool's terminal
         // sqrt price versus its initial spot price, not from average amountOut/amountIn.
-        // Compute |(terminal_sqrt^2 - init_sqrt^2) / init_sqrt^2| in exact U256 integer
-        // math (with 1/P inversion when !zero_for_one, so denominator is terminal_sqrt^2).
         let price_impact_bps = clmm_price_impact_bps(
             loaded.pool.sqrt_price_x64,
             outcome.sqrt_price_end_x64,
@@ -1192,6 +1187,7 @@ impl DexAdapter for RaydiumClmmAdapter {
             input_transfer_fee: in_transfer_fee,
             output_transfer_fee: out_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: outcome.next_initialized_tick,
             swap_for_y,
@@ -1531,6 +1527,27 @@ fn gcd(a: u128, b: u128) -> u128 {
         a
     } else {
         gcd(b, a % b)
+    }
+}
+
+/// Pre-swap marginal output/input price in Q64.64 from the initial sqrt price.
+fn clmm_spot_price_x64(initial_sqrt_price_x64: u128, zero_for_one: bool) -> Option<u128> {
+    if initial_sqrt_price_x64 == 0 {
+        return None;
+    }
+    let squared =
+        U256::from_u128(initial_sqrt_price_x64).checked_mul_u128(initial_sqrt_price_x64)?;
+    if zero_for_one {
+        let shifted = squared.checked_shr(64)?;
+        (shifted.hi == 0).then_some(shifted.lo)
+    } else {
+        let two_pow_192 = U256 {
+            lo: 0,
+            hi: 1u128 << 64,
+        };
+        two_pow_192
+            .checked_div_rem(squared)
+            .and_then(|(quotient, _)| (quotient.hi == 0).then_some(quotient.lo))
     }
 }
 
@@ -2148,6 +2165,15 @@ mod tests {
     }
 
     #[test]
+    fn clmm_spot_price_is_directional_and_uses_initial_sqrt_price() {
+        const Q64: u128 = 1u128 << 64;
+        assert_eq!(clmm_spot_price_x64(Q64, true), Some(Q64));
+        assert_eq!(clmm_spot_price_x64(2 * Q64, true), Some(4 * Q64));
+        assert_eq!(clmm_spot_price_x64(2 * Q64, false), Some(Q64 / 4));
+        assert_eq!(clmm_spot_price_x64(0, true), None);
+    }
+
+    #[test]
     fn quote_end_to_end_matches_direct_walk() {
         for (zero_for_one, fee_on) in [(true, 0u8), (false, 0u8), (true, 1u8), (false, 2u8)] {
             let (fx, entries) = fixture(zero_for_one, fee_on);
@@ -2161,6 +2187,9 @@ mod tests {
             assert_eq!(quote.consumed_input, amount_in);
             assert!(quote.amount_out > 0);
             assert!(quote.fee > 0);
+            assert!(quote.execution_price_x64.is_some());
+            assert!(quote.spot_price_x64.is_some());
+            assert!(quote.price_impact_bps.is_some());
             assert_eq!(quote.swap_for_y, swap_for_y);
             assert_eq!(quote.end_bin, None);
             assert!(!quote.traversed_aux_accounts.is_empty());

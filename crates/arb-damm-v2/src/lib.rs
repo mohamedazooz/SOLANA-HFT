@@ -1013,6 +1013,12 @@ impl DexAdapter for DammV2Adapter {
             ))));
         }
 
+        let marginal_depth = self.depth_from_state(&state, swap_for_y);
+        let spot_price_x64 = arb_math::price_x64_from_ratio(
+            marginal_depth.marginal_rate.0,
+            marginal_depth.marginal_rate.1,
+        );
+
         let required_accounts = Self::required_account_list(pool, &state);
         let snapshot_refs: Vec<&AccountSnapshot> = required_accounts
             .iter()
@@ -1034,6 +1040,7 @@ impl DexAdapter for DammV2Adapter {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,

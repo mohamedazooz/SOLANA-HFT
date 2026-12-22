@@ -101,89 +101,6 @@ pub(super) fn configured_minimum_profit_raw(
     )
     .map_err(Into::into)
 }
-
-type PriorityFeeCacheEntry = (Instant, Result<Vec<u64>, String>);
-type PriorityFeeSampleCache = std::sync::Mutex<HashMap<Vec<Pubkey>, PriorityFeeCacheEntry>>;
-
-static PRIORITY_FEE_SAMPLE_CACHE: std::sync::OnceLock<PriorityFeeSampleCache> =
-    std::sync::OnceLock::new();
-
-fn cached_priority_fee_samples(
-    rpc_urls: &[String],
-    writable_accounts: &[Pubkey],
-    refresh_ms: u64,
-    max_providers: usize,
-    timeout_ms: u64,
-) -> Result<Vec<u64>, String> {
-    let mut accounts = writable_accounts.to_vec();
-    accounts.sort_unstable();
-    accounts.dedup();
-    if accounts.is_empty() || accounts.len() > 128 {
-        return Err(format!(
-            "priority fee account set must contain 1..=128 writable accounts (got {})",
-            accounts.len()
-        ));
-    }
-
-    let cache = PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
-    if let Ok(guard) = cache.lock() {
-        if let Some((fetched_at, samples)) = guard.get(&accounts) {
-            if fetched_at.elapsed() < Duration::from_millis(refresh_ms.max(1)) {
-                return samples.clone();
-            }
-        }
-    }
-
-    let mut errors = Vec::new();
-    for (provider_index, url) in rpc_urls.iter().take(max_providers).enumerate() {
-        let rpc = shared_rpc_client(url, Duration::from_millis(timeout_ms));
-        match rpc.get_recent_prioritization_fees(&accounts) {
-            Ok(entries) => {
-                let samples = entries
-                    .into_iter()
-                    .map(|entry| entry.prioritization_fee)
-                    .collect::<Vec<_>>();
-                if samples.is_empty() {
-                    errors.push(format!(
-                        "provider #{} returned no recent prioritization-fee samples",
-                        provider_index + 1
-                    ));
-                    continue;
-                }
-                if let Ok(mut guard) = cache.lock() {
-                    if guard.len() >= 1_024 {
-                        guard.clear();
-                    }
-                    guard.insert(accounts.clone(), (Instant::now(), Ok(samples.clone())));
-                }
-                return Ok(samples);
-            }
-            Err(error) => errors.push(format!(
-                "provider #{}: {}",
-                provider_index + 1,
-                error.to_string().replace(url, "<redacted-rpc-endpoint>")
-            )),
-        }
-    }
-    let error = if errors.is_empty() {
-        "no HTTP RPC endpoint is configured for priority-fee sampling".to_string()
-    } else {
-        format!(
-            "priority-fee sampling failed across the bounded provider set: {}",
-            errors.join("; ")
-        )
-    };
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= 1_024 {
-            guard.clear();
-        }
-        // Negative-cache provider failures for the same short refresh window.
-        // This prevents every dirty-route reevaluation from retrying a dead RPC.
-        guard.insert(accounts, (Instant::now(), Err(error.clone())));
-    }
-    Err(error)
-}
-
 fn env_bool(name: &str, default: bool) -> Result<bool, Box<dyn Error>> {
     match std::env::var(name) {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
@@ -204,95 +121,53 @@ fn optional_u16_env(name: &str) -> Result<Option<u16>, Box<dyn Error>> {
     }
 }
 
-fn validate_priority_fee_rpc_policy(
-    max_providers_raw: u64,
-    timeout_ms: u64,
-) -> Result<(usize, u64), &'static str> {
-    let max_providers =
-        usize::try_from(max_providers_raw).map_err(|_| "provider limit exceeds usize")?;
-    if !(1..=8).contains(&max_providers) {
-        return Err("PRIORITY_FEE_MAX_PROVIDERS must be in 1..=8");
-    }
-    if !(250..=10_000).contains(&timeout_ms) {
-        return Err("PRIORITY_FEE_RPC_TIMEOUT_MS must be in 250..=10000");
-    }
-    Ok((max_providers, timeout_ms))
+struct PriorityFeeQuote {
+    lamports: u64,
+    source: String,
+    sample_count: usize,
+    percentile_bps: u16,
+    configured: bool,
 }
 
-fn priority_fee_quote(
-    rpc_urls: &[String],
-    writable_accounts: &[Pubkey],
-) -> Result<(u64, String, usize, u16), Box<dyn Error>> {
-    let (cap_lamports, _) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
-    let (cu_limit_raw, _) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
+fn priority_fee_quote() -> Result<PriorityFeeQuote, Box<dyn Error>> {
+    let (cap_lamports, cap_configured) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
+    let (cu_limit_raw, cu_limit_configured) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
     let cu_limit = u32::try_from(cu_limit_raw).map_err(|_| "COMPUTE_UNIT_LIMIT exceeds u32")?;
     if cu_limit == 0 {
         return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
     }
-    let (max_cu_price, _) = configured_lamports("MAX_COMPUTE_UNIT_PRICE", 500_000)?;
-    let (percentile_raw, _) = configured_lamports("PRIORITY_FEE_PERCENTILE_BPS", 7_500)?;
-    let percentile_bps =
-        u16::try_from(percentile_raw).map_err(|_| "PRIORITY_FEE_PERCENTILE_BPS exceeds u16")?;
-    if percentile_bps > 10_000 {
-        return Err("PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000".into());
-    }
-    let (refresh_ms, _) = configured_lamports("PRIORITY_FEE_REFRESH_MS", 1_000)?;
-    let (max_providers_raw, _) = configured_lamports("PRIORITY_FEE_MAX_PROVIDERS", 2)?;
-    let (timeout_raw, _) = configured_lamports("PRIORITY_FEE_RPC_TIMEOUT_MS", 2_000)?;
-    let (max_providers, timeout_ms) =
-        validate_priority_fee_rpc_policy(max_providers_raw, timeout_raw)?;
+    let (max_cu_price, cu_price_configured) =
+        configured_lamports("MAX_COMPUTE_UNIT_PRICE", 500_000)?;
     let conservative_cap = arb_executor::priority_fee::priority_fee_total_lamports(
         max_cu_price,
         cu_limit,
         cap_lamports,
     );
 
-    // A positive SCAN override is an explicit fixed test value. The template's
-    // zero means "auto", so it cannot silently disable live sampling.
-    let (fixed_scan_fee, _) = configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
+    // Opportunity evaluation must not poll HTTP RPC. Use an explicit fixed
+    // scan fee when configured; otherwise price at the configured CU-price
+    // ceiling. Code defaults remain diagnostic only and cannot make the
+    // economics report "complete".
+    let (fixed_scan_fee, fixed_scan_configured) =
+        configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     if fixed_scan_fee > 0 {
-        return Ok((
-            fixed_scan_fee.min(cap_lamports),
-            "scan-fixed-override".to_string(),
-            0,
-            percentile_bps,
-        ));
+        return Ok(PriorityFeeQuote {
+            lamports: fixed_scan_fee.min(cap_lamports),
+            source: "scan-fixed-override".to_string(),
+            sample_count: 0,
+            percentile_bps: 0,
+            configured: fixed_scan_configured && cap_configured,
+        });
     }
 
-    match cached_priority_fee_samples(
-        rpc_urls,
-        writable_accounts,
-        refresh_ms,
-        max_providers,
-        timeout_ms,
-    ) {
-        Ok(samples) if !samples.is_empty() => {
-            let fee = arb_executor::priority_fee::estimate_priority_fee(
-                &samples,
-                percentile_bps,
-                cu_limit,
-                cap_lamports,
-            )?;
-            Ok((
-                fee,
-                "rpc-getRecentPrioritizationFees".to_string(),
-                samples.len(),
-                percentile_bps,
-            ))
-        }
-        Ok(_) => Ok((
-            conservative_cap,
-            "configured-cu-price-cap-no-rpc-samples".to_string(),
-            0,
-            percentile_bps,
-        )),
-        Err(_) => Ok((
-            conservative_cap,
-            "configured-cu-price-cap-rpc-unavailable".to_string(),
-            0,
-            percentile_bps,
-        )),
-    }
+    let configured = cap_configured && cu_limit_configured && cu_price_configured;
+    Ok(PriorityFeeQuote {
+        lamports: conservative_cap,
+        source: "configured-cu-price-cap-no-http-polling".to_string(),
+        sample_count: 0,
+        percentile_bps: 0,
+        configured,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +240,7 @@ fn resolve_jito_tip_policy(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn external_costs(
-    rpc_urls: &[String],
+    _rpc_urls: &[String],
     dex: &dyn DexAdapter,
     flash: &KaminoKlendAdapter,
     view: &SnapshotView,
@@ -378,18 +253,13 @@ pub(super) fn external_costs(
         "SCAN_BASE_FEE_LAMPORTS",
         arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
     )?;
-    let fallback_writable_accounts = [loop_def.pool_a, loop_def.pool_b];
-    let priority_fee_accounts = if writable_pool_accounts.is_empty() {
-        fallback_writable_accounts.as_slice()
-    } else {
-        writable_pool_accounts
-    };
-    let (
-        priority_fee_lamports,
-        priority_fee_source,
-        priority_fee_sample_count,
-        priority_fee_percentile_bps,
-    ) = priority_fee_quote(rpc_urls, priority_fee_accounts)?;
+    let PriorityFeeQuote {
+        lamports: priority_fee_lamports,
+        source: priority_fee_source,
+        sample_count: priority_fee_sample_count,
+        percentile_bps: priority_fee_percentile_bps,
+        configured: priority_fee_configured,
+    } = priority_fee_quote()?;
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.
@@ -460,13 +330,14 @@ pub(super) fn external_costs(
         raw_per_lamport,
     };
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
-    let costs_complete = base_fee_configured && tip_configured && conversion_complete;
+    let costs_complete =
+        base_fee_configured && priority_fee_configured && tip_configured && conversion_complete;
     Ok(ExternalCostQuote {
         costs,
         costs_complete,
         valuation_source,
         base_fee_configured,
-        priority_fee_configured: true,
+        priority_fee_configured,
         tip_configured,
         conversion_complete,
         priority_fee_source,
@@ -750,16 +621,6 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bounds_priority_fee_rpc_provider_fanout_and_timeout() {
-        assert_eq!(validate_priority_fee_rpc_policy(2, 2_000), Ok((2, 2_000)));
-        assert_eq!(validate_priority_fee_rpc_policy(1, 250), Ok((1, 250)));
-        assert!(validate_priority_fee_rpc_policy(0, 2_000).is_err());
-        assert!(validate_priority_fee_rpc_policy(9, 2_000).is_err());
-        assert!(validate_priority_fee_rpc_policy(2, 249).is_err());
-        assert!(validate_priority_fee_rpc_policy(2, 10_001).is_err());
-    }
 
     #[test]
     fn parses_and_reduces_configured_loan_mint_ratio() {

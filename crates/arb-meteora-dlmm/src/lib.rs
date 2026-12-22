@@ -1933,27 +1933,10 @@ impl DexAdapter for MeteoraDlmmAdapter {
         };
         let _ = bitmap_ext;
 
-        let execution_price_x64 = arb_math::mul_div_floor(
-            u128::from(quote.amount_out),
-            1u128 << 64,
-            u128::from(amount_in),
-        )
-        .ok();
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 => {
-                let diff = exec.abs_diff(spot);
-                let num = diff
-                    .checked_mul(10_000)
-                    .and_then(|v| v.checked_add(spot / 2));
-                match num {
-                    Some(n) => i32::try_from(n / spot).ok(),
-                    None => arb_math::mul_div_floor(diff, 10_000, spot)
-                        .ok()
-                        .and_then(|v| i32::try_from(v).ok()),
-                }
-            }
-            _ => None,
-        };
+        let execution_price_x64 = arb_math::execution_price_x64(quote.amount_out, amount_in);
+        let price_impact_bps = execution_price_x64
+            .zip(spot_price_x64)
+            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
 
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
             (lb_pair.token_x_mint, lb_pair.token_y_mint, &mint_x, &mint_y)
@@ -2000,6 +1983,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
             input_transfer_fee,
             output_transfer_fee,
             execution_price_x64,
+            spot_price_x64,
             price_impact_bps,
             next_initialized_tick: None,
             swap_for_y,
