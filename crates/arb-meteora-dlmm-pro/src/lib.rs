@@ -413,7 +413,7 @@ pub fn decode_tick_array(data: &[u8], with_rewards: bool) -> ArbResult<TickArray
         TICK_INIT_SPACE
     };
     let tail = &data[8 + TICK_ARRAY_INIT_SPACE..];
-    if tail.len() % stride != 0 {
+    if !tail.len().is_multiple_of(stride) {
         return Err(malformed(
             "tick_array_tail",
             format!(
