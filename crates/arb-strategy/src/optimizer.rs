@@ -1683,9 +1683,17 @@ fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64
     (estimate > 0).then_some(estimate)
 }
 
-/// Global candidate set: endpoints, a geometric doubling ladder from `lo`,
+/// Global candidate set: endpoints, a reserve-wide geometric scale ladder,
 /// then a linear grid filling the remaining budget. Sorted, deduplicated,
 /// and never exceeding the evaluation budget (endpoints always kept).
+///
+/// The ladder uses integer doubling and continues until it reaches `hi` or
+/// consumes half the budget. This deliberately trades dense low-end probing
+/// for guaranteed scale coverage: when the reserve bound spans many orders
+/// of magnitude, a ×1.1 ladder can exhaust its quota near dust and leave the
+/// economically relevant middle sizes represented only by a sparse linear
+/// grid. Protocol breakpoints and interval samples are added/prioritized by
+/// the caller separately; this global set is a scale-coverage backstop.
 pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     if lo == hi {
         return vec![lo];
@@ -1703,18 +1711,16 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     let lo_u = u128::from(lo);
     let mut set: Vec<u64> = vec![lo, hi];
-    // Geometric (x1.1) ladder instead of doubling: sampling density must be
-    // scale-invariant so a narrow profitable window is not missed when the
-    // domain widens (e.g. reserve-liquidity-bound sizing with no arbitrary
-    // borrow cap). Integer-only steps; progress guaranteed (+1 minimum).
-    // The ladder may consume at most ~2/3 of the budget so the linear grid
-    // below still covers the upper range.
-    let ladder_budget = budget.saturating_mul(2) / 3;
-    let mut ladder = lo;
-    while ladder <= hi / 2 && set.len() < ladder_budget {
-        let step = (u128::from(ladder) * 11 / 10).max(u128::from(ladder) + 1);
-        ladder = u64::try_from(step.min(u128::from(hi))).unwrap_or(hi);
-        set.push(ladder);
+    // Reserve half the budget for geometric scales and half for global
+    // coverage. u128 arithmetic keeps doubling safe near the u64 ceiling.
+    let ladder_budget = (budget / 2).max(2);
+    let mut ladder = u128::from(lo);
+    while ladder < u128::from(hi) && set.len() < ladder_budget {
+        ladder = (ladder.saturating_mul(2)).min(u128::from(hi));
+        let next = u64::try_from(ladder).unwrap_or(hi);
+        if set.last().copied() != Some(next) {
+            set.push(next);
+        }
     }
 
     set.sort_unstable();
@@ -1810,8 +1816,13 @@ mod tests {
         assert_eq!(c.last(), Some(&64_000));
         assert!(c.windows(2).all(|w| w[0] < w[1]));
         assert!(c.len() <= 32, "len {}", c.len());
-        // Geometric ladder: dense sampling near the low end (scale-invariant).
-        assert!(c.iter().filter(|&&v| v < 4_000).count() >= 4);
+        // Preserve useful low-size coverage and bounded candidate count.
+        assert!(c.iter().filter(|&&v| v < 4_000).count() >= 2);
+        // A reserve-wide domain must still contain geometric probes at
+        // economically relevant scales, not spend the entire ladder on dust.
+        let wide = generate_candidates(2, 514_000_000_000_000, 128);
+        assert!(wide.iter().any(|&v| v >= 1_000_000_000 && v <= 2_000_000_000));
+        assert!(wide.len() <= 128);
     }
 
     #[test]
