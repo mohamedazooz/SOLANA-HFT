@@ -3,8 +3,8 @@
 //! DLMM profit as a function of loan size is NOT assumed unimodal or smooth
 //! (bin boundaries and dynamic fees create discontinuities). The search is a
 //! bounded candidate evaluation over the full caller domain: inverted
-//! breakpoints, both integer neighbors, interior interval samples, a geometric
-//! doubling ladder plus a linear grid, then a shrinking-step local refinement
+//! breakpoints, both integer neighbors, interior interval samples, a
+//! multiplicatively spaced global grid, then a shrinking-step local refinement
 //! around the best feasible candidate. Depth is a reported hint, not a search
 //! ceiling. Every evaluation budget unit is spent on a full `evaluate_loop`;
 //! infeasible candidates are counted and recorded, never silently dropped.
@@ -1090,16 +1090,27 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
         }
     }
 
-    // Interval interiors are inserted before breakpoint thinning and the
-    // global grid so they keep a reserved share of a tight budget.
-    let interval_budget = if interval_samples.is_empty() {
-        0
-    } else {
-        interval_samples
-            .len()
-            .min(MAX_INTERVAL_SAMPLES)
-            .min((budget / 2).max(1))
-    };
+    // Reserve a deterministic share for the global multiplicative grid
+    // before any state-derived candidate family can consume the entire budget.
+    // The grid is the only source guaranteed to span the full caller domain.
+    let global_interior = global.get(1..global.len().saturating_sub(1)).unwrap_or(&[]);
+    let global_budget = budget.saturating_sub(ordered.len()).div_ceil(5).max(1);
+    push_reserved_share(
+        &mut ordered,
+        &mut seen,
+        global_interior,
+        lo,
+        hi,
+        global_budget,
+    );
+
+    // Preserve exact interval samples and structural breakpoints, but allocate
+    // only from the budget left after the global coverage reservation.
+    let remaining = budget.saturating_sub(ordered.len());
+    let interval_budget = interval_samples
+        .len()
+        .min(MAX_INTERVAL_SAMPLES)
+        .min(remaining.saturating_mul(2) / 3);
     push_reserved_share(
         &mut ordered,
         &mut seen,
@@ -1109,7 +1120,8 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
         interval_budget,
     );
 
-    let segment_budget = (budget / 3).max(1);
+    let remaining = budget.saturating_sub(ordered.len());
+    let segment_budget = segment_analytic.len().min(remaining / 2);
     push_reserved_share(
         &mut ordered,
         &mut seen,
@@ -1119,13 +1131,59 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
         segment_budget,
     );
 
-    let boundary_budget = (budget / 3).max(1);
+    let remaining = budget.saturating_sub(ordered.len());
+    let boundary_budget = boundaries.len().min(remaining);
     push_reserved_share(&mut ordered, &mut seen, boundaries, lo, hi, boundary_budget);
-    for &amount in global {
-        push_unique(&mut ordered, &mut seen, amount);
+
+    // Fill unused reserved capacity in deterministic family order. This keeps
+    // small candidate sets fully represented without sacrificing the global
+    // grid reservation when one structural family is very dense.
+    for family in [segment_analytic, boundaries, interval_samples, global] {
+        if ordered.len() >= budget {
+            break;
+        }
+        for &amount in family {
+            if ordered.len() >= budget {
+                break;
+            }
+            if amount >= lo && amount <= hi {
+                push_unique(&mut ordered, &mut seen, amount);
+            }
+        }
     }
 
-    let total = ordered.len();
+    // Report the complete distinct proposal set, not only the candidates
+    // retained by the budget-aware ordering. This keeps
+    // `skipped_by_budget` and `candidate_set_fully_evaluated` honest when a
+    // dense bin/tick boundary set competes with the global grid.
+    let mut total_candidates = HashSet::new();
+    total_candidates.insert(lo);
+    total_candidates.insert(hi);
+    if let Some(estimate) = analytic {
+        for amount in [
+            estimate,
+            estimate.saturating_sub(1),
+            estimate.saturating_add(1),
+            estimate / 2,
+            estimate.saturating_mul(2),
+        ] {
+            if amount >= lo && amount <= hi {
+                total_candidates.insert(amount);
+            }
+        }
+    }
+    for amount in segment_analytic
+        .iter()
+        .chain(boundaries)
+        .chain(interval_samples)
+        .chain(global)
+    {
+        if *amount >= lo && *amount <= hi {
+            total_candidates.insert(*amount);
+        }
+    }
+
+    let total = total_candidates.len();
     ordered.truncate(budget);
     (ordered, total)
 }
@@ -1683,9 +1741,98 @@ fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64
     (estimate > 0).then_some(estimate)
 }
 
-/// Global candidate set: endpoints, a geometric doubling ladder from `lo`,
-/// then a linear grid filling the remaining budget. Sorted, deduplicated,
-/// and never exceeding the evaluation budget (endpoints always kept).
+/// Integer square root, rounded down. The input is a u128 product of two
+/// u64 loan amounts, so no floating-point conversion or precision loss occurs.
+fn integer_sqrt_u128(value: u128) -> u128 {
+    if value < 2 {
+        return value;
+    }
+    let mut current = value;
+    let mut next = (current >> 1) + (current & 1);
+    while next < current {
+        current = next;
+        next = (current + value / current) >> 1;
+    }
+    current
+}
+
+/// Build a multiplicatively spaced grid over the complete loan domain.
+///
+/// At every step, split the interval with the largest upper/lower ratio at
+/// its integer geometric midpoint. This gives a scale-aware global grid: a
+/// multi-order-of-magnitude reserve range does not leave an unmeasured linear
+/// gap between dust-sized and trade-sized principals. It is still bounded by
+/// `budget`; exact protocol quotes and structural breakpoints remain the
+/// authority for ranking and discontinuity handling.
+fn multiplicative_candidate_grid(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
+    if lo == hi {
+        return vec![lo];
+    }
+
+    let budget = budget.max(2);
+    let span = u128::from(hi - lo);
+    if span + 1 <= budget as u128 {
+        return (lo..=hi).collect();
+    }
+
+    let mut points = vec![lo, hi];
+    while points.len() < budget {
+        let mut best_index: Option<usize> = None;
+        let mut best_num = 0u64;
+        let mut best_den = 1u64;
+
+        for (index, pair) in points.windows(2).enumerate() {
+            let lower = pair[0];
+            let upper = pair[1];
+            if upper <= lower.saturating_add(1) {
+                continue;
+            }
+
+            // A zero lower bound is not a valid ratio denominator. Treat its
+            // interval as [upper / 1] for priority and use arithmetic bisection.
+            let (ratio_num, ratio_den) = if lower == 0 {
+                (upper, 1)
+            } else {
+                (upper, lower)
+            };
+            if best_index.is_none()
+                || u128::from(ratio_num) * u128::from(best_den)
+                    > u128::from(best_num) * u128::from(ratio_den)
+            {
+                best_index = Some(index);
+                best_num = ratio_num;
+                best_den = ratio_den;
+            }
+        }
+
+        let Some(index) = best_index else {
+            break;
+        };
+        let lower = points[index];
+        let upper = points[index + 1];
+        let product = u128::from(lower) * u128::from(upper);
+        let mut midpoint = if lower == 0 {
+            u128::from(lower) + u128::from(upper - lower) / 2
+        } else {
+            integer_sqrt_u128(product)
+        };
+        if midpoint <= u128::from(lower) || midpoint >= u128::from(upper) {
+            midpoint = u128::from(lower) + u128::from(upper - lower) / 2;
+        }
+        let Ok(midpoint) = u64::try_from(midpoint) else {
+            break;
+        };
+        if midpoint <= lower || midpoint >= upper {
+            break;
+        }
+        points.insert(index + 1, midpoint);
+    }
+    points
+}
+
+/// Global candidate set spanning the full caller domain with multiplicative
+/// spacing. Sorted, deduplicated, and never exceeding the evaluation budget
+/// (endpoints always kept).
 pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     if lo == hi {
         return vec![lo];
@@ -1701,52 +1848,11 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
         return (lo..=hi).collect();
     }
 
-    let lo_u = u128::from(lo);
-    let mut set: Vec<u64> = vec![lo, hi];
-    // Geometric (x1.1) ladder instead of doubling: sampling density must be
-    // scale-invariant so a narrow profitable window is not missed when the
-    // domain widens (e.g. reserve-liquidity-bound sizing with no arbitrary
-    // borrow cap). Integer-only steps; progress guaranteed (+1 minimum).
-    // The ladder may consume at most ~2/3 of the budget so the linear grid
-    // below still covers the upper range.
-    let ladder_budget = budget.saturating_mul(2) / 3;
-    let mut ladder = lo;
-    while ladder <= hi / 2 && set.len() < ladder_budget {
-        let step = (u128::from(ladder) * 11 / 10).max(u128::from(ladder) + 1);
-        ladder = u64::try_from(step.min(u128::from(hi))).unwrap_or(hi);
-        set.push(ladder);
-    }
-
-    set.sort_unstable();
-    set.dedup();
-
-    if set.len() < budget {
-        let remaining = budget - set.len();
-        for i in 1..remaining {
-            let offset =
-                arb_math::mul_div_floor(span, u128::from(i as u64), u128::from(remaining as u64))
-                    .unwrap_or(span)
-                    .min(span);
-            set.push(u64::try_from(lo_u + offset).unwrap_or(hi));
-        }
-        set.sort_unstable();
-        set.dedup();
-    }
-
-    if set.len() <= budget {
-        return set;
-    }
-
-    let stride = set.len().div_ceil(budget);
-    let mut thinned: Vec<u64> = Vec::with_capacity(budget);
-    for (idx, amount) in set.iter().enumerate() {
-        if idx % stride == 0 || idx + 1 == set.len() {
-            thinned.push(*amount);
-        }
-    }
-    thinned.sort_unstable();
-    thinned.dedup();
-    thinned
+    let mut set = multiplicative_candidate_grid(lo, hi, budget);
+    // The grid is already bounded, sorted, and includes both endpoints.
+    // Keep this defensive clamp if the generator is changed in the future.
+    set.truncate(budget);
+    set
 }
 
 #[cfg(test)]
@@ -1798,6 +1904,40 @@ mod tests {
         assert_eq!(top.len(), LANDING_EV_RERANK_K);
         assert_eq!(top[0], (20, 20));
         assert_eq!(top[7], (13, 13));
+    }
+
+    #[test]
+    fn integer_square_root_is_exact_at_boundaries() {
+        for value in [0, 1, 2, 3, 4, 15, 16, 17, u128::MAX] {
+            let root = integer_sqrt_u128(value);
+            assert!(root * root <= value);
+            let next_square = root.checked_add(1).and_then(|next| next.checked_mul(next));
+            assert!(
+                next_square.is_none_or(|square| square > value),
+                "root {root} is not the floor square root of {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_grid_covers_a_wide_domain_multiplicatively() {
+        // A 514k-SOL upper bound with a 128-quote budget must still inspect
+        // trade-sized principals instead of jumping from raw-unit dust to
+        // the reserve ceiling through a linear grid.
+        let hi = 514_000u64 * 1_000_000_000;
+        let candidates = generate_candidates(2, hi, 128);
+        assert_eq!(candidates.len(), 128);
+        assert_eq!(candidates.first(), Some(&2));
+        assert_eq!(candidates.last(), Some(&hi));
+        assert!(candidates
+            .windows(2)
+            .all(|pair| { pair[0] < pair[1] && u128::from(pair[1]) <= u128::from(pair[0]) * 2 }));
+        assert!(
+            candidates
+                .iter()
+                .any(|amount| (700_000_000..=1_300_000_000).contains(amount)),
+            "grid omitted the 1-SOL neighborhood"
+        );
     }
 
     #[test]
@@ -1968,6 +2108,14 @@ mod tests {
         assert_eq!(values.first(), Some(&1));
         assert_eq!(values.get(1), Some(&1_000_000));
         assert!(values.len() <= 128);
+        let kept_global = global
+            .iter()
+            .filter(|candidate| values.contains(candidate))
+            .count();
+        assert!(
+            kept_global >= 26,
+            "dense breakpoints starved the global multiplicative grid: kept {kept_global} of 128"
+        );
         let kept = interval_samples
             .iter()
             .filter(|sample| values.contains(sample))
