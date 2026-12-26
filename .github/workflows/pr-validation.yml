@@ -62,6 +62,8 @@ jobs:
       - name: Formatting Check
         run: cargo fmt --all -- --check
       - name: Clippy
+        env:
+          RUSTFLAGS: --cfg ci
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Workspace Tests
         run: cargo test --workspace --all-features --locked

@@ -332,7 +332,7 @@ pub(super) fn get_bitmap_offset(tick_index: i32, tick_spacing: u16) -> ArbResult
     let ticks_in_one_bitmap = max_tick_in_tickarray_bitmap(tick_spacing);
     let abs = tick_index.unsigned_abs();
     let mut offset = abs / ticks_in_one_bitmap.unsigned_abs() - 1;
-    if tick_index < 0 && abs % ticks_in_one_bitmap.unsigned_abs() == 0 {
+    if tick_index < 0 && abs.is_multiple_of(ticks_in_one_bitmap.unsigned_abs()) {
         offset -= 1;
     }
     usize::try_from(offset).map_err(|_| ArbError::Protocol("bitmap offset underflow".into()))
@@ -360,7 +360,9 @@ pub(super) fn get_bitmap_tick_boundary(
     let ticks_in_one_bitmap = max_tick_in_tickarray_bitmap(tick_spacing);
     let mut m = tick_array_start_index.unsigned_abs() / ticks_in_one_bitmap.unsigned_abs();
     if tick_array_start_index < 0
-        && tick_array_start_index.unsigned_abs() % ticks_in_one_bitmap.unsigned_abs() != 0
+        && !tick_array_start_index
+            .unsigned_abs()
+            .is_multiple_of(ticks_in_one_bitmap.unsigned_abs())
     {
         m += 1;
     }

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Production entry point: config-driven arbitrage engine over blocking RPC
 //! transports. The binary owns only I/O and process lifecycle; every protocol,
 //! math, risk, and execution decision lives in the library crates (AGENTS.md).

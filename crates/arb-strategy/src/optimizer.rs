@@ -1703,10 +1703,18 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     let lo_u = u128::from(lo);
     let mut set: Vec<u64> = vec![lo, hi];
+    // Geometric (x1.1) ladder instead of doubling: sampling density must be
+    // scale-invariant so a narrow profitable window is not missed when the
+    // domain widens (e.g. reserve-liquidity-bound sizing with no arbitrary
+    // borrow cap). Integer-only steps; progress guaranteed (+1 minimum).
+    // The ladder may consume at most ~2/3 of the budget so the linear grid
+    // below still covers the upper range.
+    let ladder_budget = budget.saturating_mul(2) / 3;
     let mut ladder = lo;
-    while ladder <= hi / 2 && set.len() < budget {
-        ladder = ladder.saturating_mul(2);
-        set.push(ladder.min(hi));
+    while ladder <= hi / 2 && set.len() < ladder_budget {
+        let step = (u128::from(ladder) * 11 / 10).max(u128::from(ladder) + 1);
+        ladder = u64::try_from(step.min(u128::from(hi))).unwrap_or(hi);
+        set.push(ladder);
     }
 
     set.sort_unstable();
@@ -1801,8 +1809,9 @@ mod tests {
         assert_eq!(c.first(), Some(&1_000));
         assert_eq!(c.last(), Some(&64_000));
         assert!(c.windows(2).all(|w| w[0] < w[1]));
-        assert!(c.contains(&2_000));
-        assert!(c.contains(&32_000));
+        assert!(c.len() <= 32, "len {}", c.len());
+        // Geometric ladder: dense sampling near the low end (scale-invariant).
+        assert!(c.iter().filter(|&&v| v < 4_000).count() >= 4);
     }
 
     #[test]

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Flash-loan arbitrage transaction composition — Solana Transaction v1
 //! (SIMD-0296 / SIMD-0385).
 //!
@@ -777,11 +780,14 @@ impl SealedV1 {
             }));
         }
         let mut signatures = Vec::with_capacity(usize::from(num_signatures));
-        for chunk in wire[msg_end..].chunks_exact(SIGNATURE_SIZE) {
-            let arr: [u8; 64] = chunk.try_into().map_err(|_| {
-                ArbError::Transaction(TransactionError::Compile("invalid signature chunk".into()))
-            })?;
-            signatures.push(Signature::from(arr));
+        let (sig_chunks, sig_remainder) = wire[msg_end..].as_chunks::<SIGNATURE_SIZE>();
+        if !sig_remainder.is_empty() {
+            return Err(ArbError::Transaction(TransactionError::Compile(
+                "invalid signature chunk".into(),
+            )));
+        }
+        for chunk in sig_chunks {
+            signatures.push(Signature::from(*chunk));
         }
         Ok(DeserializedV1 {
             message: msg,

@@ -60,7 +60,7 @@ const MAX_DYNAMIC_TIP_SIZING_PASSES: usize = 4;
 /// unbounded or zero-fee loan.
 pub(crate) fn reserve_capped_sizing_bounds(
     min_loan_amount: u64,
-    max_notional_raw: u64,
+    _max_notional_raw: u64,
     reserve_available: Option<u64>,
 ) -> ArbResult<SizingBounds> {
     let reserve_available = reserve_available.ok_or_else(|| {
@@ -68,10 +68,16 @@ pub(crate) fn reserve_capped_sizing_bounds(
             "flash reserve available liquidity is unknown; refusing loan sizing".into(),
         )
     })?;
-    let max_loan_amount = max_notional_raw.min(reserve_available);
+    // No arbitrary strategic borrow cap: the sizing domain tops out at the
+    // reserve's real available liquidity. Pool depth, CU, loaded-accounts,
+    // and transaction-size limits are enforced by the quote optimizer and
+    // V1 builder downstream. `_max_notional_raw` is retained (ignored) for
+    // call-site compatibility; a finite configured value must never shrink
+    // the domain below real liquidity.
+    let max_loan_amount = reserve_available;
     if min_loan_amount == 0 || min_loan_amount > max_loan_amount {
         return Err(ArbError::Optimizer(format!(
-            "no legal loan-size range: minimum {min_loan_amount}, risk cap {max_notional_raw}, reserve available {reserve_available}"
+            "no legal loan-size range: minimum {min_loan_amount}, reserve available {reserve_available}"
         )));
     }
     Ok(SizingBounds {
@@ -96,13 +102,15 @@ mod reserve_sizing_bounds_tests {
     use super::reserve_capped_sizing_bounds;
 
     #[test]
-    fn loan_size_is_capped_by_the_smaller_of_risk_and_live_reserve() {
+    fn loan_size_is_bounded_only_by_live_reserve_liquidity() {
         let by_reserve = reserve_capped_sizing_bounds(100, 1_000, Some(600)).expect("bounds");
         assert_eq!(by_reserve.min_loan_amount, 100);
         assert_eq!(by_reserve.max_loan_amount, 600);
 
-        let by_risk = reserve_capped_sizing_bounds(100, 500, Some(900)).expect("bounds");
-        assert_eq!(by_risk.max_loan_amount, 500);
+        // A finite legacy configured notional must not shrink the domain
+        // below real reserve liquidity (no arbitrary borrow cap).
+        let by_reserve_only = reserve_capped_sizing_bounds(100, 500, Some(900)).expect("bounds");
+        assert_eq!(by_reserve_only.max_loan_amount, 900);
     }
 
     #[test]
@@ -1988,7 +1996,8 @@ mod tests {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
-            for chunk in wire[start..].chunks_exact_mut(64) {
+            let (sig_chunks, _) = wire[start..].as_chunks_mut::<64>();
+            for chunk in sig_chunks {
                 chunk.copy_from_slice(&[9u8; 64]);
             }
             Ok(base64::engine::general_purpose::STANDARD.encode(wire))
@@ -2218,6 +2227,7 @@ mod tests {
                 arb_config::AppMode::Canary
             },
             enable_live_submit: true,
+            cluster_is_mainnet_beta: false,
         };
         let executor = Executor::new(
             policy,
@@ -2756,6 +2766,7 @@ mod discovery_tests {
             crate::ExecutionPolicy {
                 app_mode: AppMode::Shadow,
                 enable_live_submit: false,
+                cluster_is_mainnet_beta: false,
             },
             Box::new(NoopSim),
             None,

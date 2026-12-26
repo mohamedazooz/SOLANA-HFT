@@ -82,7 +82,7 @@ struct BoundedExactSizingReport {
 
 struct LiveSnapshotContext<'a> {
     account_store: &'a AccountStore,
-    confirmed_ws_keys: &'a RwLock<HashSet<Pubkey>>,
+    observed_ws_account_keys: &'a RwLock<HashSet<Pubkey>>,
     max_staleness_slots: u64,
 }
 
@@ -233,12 +233,12 @@ pub(super) fn evaluate_candidate(
     max_price_impact_limit_bps: u32,
     max_staleness_slots: u64,
     account_store: &AccountStore,
-    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+    observed_ws_account_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let live_snapshot = LiveSnapshotContext {
         account_store,
-        confirmed_ws_keys,
+        observed_ws_account_keys,
         max_staleness_slots,
     };
     let mut monitored_keys = HashSet::new();
@@ -533,7 +533,7 @@ fn evaluate_candidate_inner(
         &[],
         live_snapshot.max_staleness_slots,
         live_snapshot.account_store,
-        live_snapshot.confirmed_ws_keys,
+        live_snapshot.observed_ws_account_keys,
     )?;
     let bootstrap_snapshot_elapsed_us =
         u64::try_from(bootstrap_snapshot_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -594,7 +594,7 @@ fn evaluate_candidate_inner(
             &initial_all.optional,
             live_snapshot.max_staleness_slots,
             live_snapshot.account_store,
-            live_snapshot.confirmed_ws_keys,
+            live_snapshot.observed_ws_account_keys,
         )?
     };
     let discovery_snapshot_elapsed_us = if discovery_view_reused_bootstrap {
@@ -659,7 +659,7 @@ fn evaluate_candidate_inner(
             &final_optional_keys,
             live_snapshot.max_staleness_slots,
             live_snapshot.account_store,
-            live_snapshot.confirmed_ws_keys,
+            live_snapshot.observed_ws_account_keys,
         )?
     };
     let final_snapshot_elapsed_us = if final_snapshot_reused_discovery_view {

@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Shared foundational types: slots, provenance, snapshots, directions, fee ledger.
 //!
 //! Rules (see AGENTS.md):

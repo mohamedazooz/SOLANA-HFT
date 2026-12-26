@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Simulation-first executor (docs/05, docs/07, docs/09).
 //!
 //! Every plan passes, in order: landing-window safety, the deterministic risk
@@ -645,10 +648,19 @@ pub enum LandingDecision {
 pub struct ExecutionPolicy {
     pub app_mode: AppMode,
     pub enable_live_submit: bool,
+    /// True when the configured cluster is mainnet-beta. Hard guard: mainnet
+    /// live submission is always refused at the executor boundary
+    /// (`MAINNET_LIVE_EXECUTION_DISABLED`), independent of config/env.
+    pub cluster_is_mainnet_beta: bool,
 }
 
 impl ExecutionPolicy {
     pub fn decide(&self) -> LandingDecision {
+        if self.cluster_is_mainnet_beta && self.enable_live_submit {
+            return LandingDecision::SimulateOnly {
+                reason: "MAINNET_LIVE_EXECUTION_DISABLED",
+            };
+        }
         // Fail closed: live submission requires BOTH an app mode on the live
         // rung of the ladder AND an explicit configuration opt-in. ReadOnly,
         // Shadow, and any disabled config stay simulation-only. The kill
@@ -958,7 +970,8 @@ mod tests {
             let mut wire = sealed.unsigned_wire();
             let count = usize::from(sealed.num_signatures);
             let start = wire.len().saturating_sub(count * 64);
-            for chunk in wire[start..].chunks_exact_mut(64) {
+            let (sig_chunks, _) = wire[start..].as_chunks_mut::<64>();
+            for chunk in sig_chunks {
                 chunk.copy_from_slice(&[7u8; 64]);
             }
             Ok(BASE64.encode(wire))
@@ -977,6 +990,7 @@ mod tests {
         ExecutionPolicy {
             app_mode,
             enable_live_submit: live,
+            cluster_is_mainnet_beta: false,
         }
     }
 
@@ -1142,6 +1156,24 @@ mod tests {
                 LandingDecision::SimulateOnly { .. }
             ));
             assert_eq!(policy(mode, true).decide(), LandingDecision::LiveSubmit);
+        }
+    }
+
+    #[test]
+    fn mainnet_live_is_always_refused_at_executor_boundary() {
+        for mode in [AppMode::Canary, AppMode::Production] {
+            let p = ExecutionPolicy {
+                app_mode: mode,
+                enable_live_submit: true,
+                cluster_is_mainnet_beta: true,
+            };
+            assert_eq!(
+                p.decide(),
+                LandingDecision::SimulateOnly {
+                    reason: "MAINNET_LIVE_EXECUTION_DISABLED",
+                },
+                "mainnet live must be refused even with production mode + live flag"
+            );
         }
     }
 

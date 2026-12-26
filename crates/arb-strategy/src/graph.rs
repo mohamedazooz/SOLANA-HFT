@@ -2005,10 +2005,10 @@ fn multi_hop_quote_segment_signature(plan: &MultiHopArbPlan) -> u64 {
         mix(u64::from(quote.swap_for_y.0));
         mix(quote.traversed_aux_accounts.len() as u64);
         for key in &quote.traversed_aux_accounts {
-            for chunk in key.to_bytes().chunks_exact(8) {
-                let mut bytes = [0u8; 8];
-                bytes.copy_from_slice(chunk);
-                mix(u64::from_le_bytes(bytes));
+            let bytes = key.to_bytes();
+            let (chunks, _) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                mix(u64::from_le_bytes(*chunk));
             }
         }
     }
@@ -3499,7 +3499,7 @@ mod tests {
             static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let base = if gross > 0 { gross as u64 / 4 } else { 0 };
-            Ok(if n % 2 == 0 { base } else { base + 7 })
+            Ok(if n.is_multiple_of(2) { base } else { base + 7 })
         };
 
         let error = converge_multi_hop_tip_with_sizing(

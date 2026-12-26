@@ -1036,7 +1036,10 @@ fn risk_gate_enforces_mint_allowlist_including_mid() {
 }
 
 #[test]
-fn risk_gate_enforces_notional_cap() {
+fn risk_gate_ignores_legacy_notional_cap() {
+    // Arbitrary borrow caps were removed: a legacy `max_notional_raw` below
+    // the loan amount must not reject an otherwise-valid plan. Loan size is
+    // bounded by real reserve liquidity / pool depth upstream.
     let f = build_fixture(1u128 << 63, Some(None));
     let plan = evaluate_loop(
         &loop_of(&f),
@@ -1053,10 +1056,9 @@ fn risk_gate_enforces_notional_cap() {
         ..gate_cfg()
     };
     let ks = KillSwitch::new();
-    assert!(matches!(
-        RiskGate::new(&cfg, &ks).admit(&plan, &f.view, SLOT),
-        Err(ArbError::Risk(RiskRejection::NotionalCap { .. }))
-    ));
+    RiskGate::new(&cfg, &ks)
+        .admit(&plan, &f.view, SLOT)
+        .expect("legacy notional cap is ignored");
 }
 
 #[test]

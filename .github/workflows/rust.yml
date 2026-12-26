@@ -19,7 +19,7 @@ jobs:
     name: Format, locked workspace check, release build, tests, and Clippy
     runs-on: ubuntu-24.04
     env:
-      RUSTFLAGS: "-D warnings"
+      RUSTFLAGS: "--cfg ci -D warnings"
       CARGO_TERM_COLOR: never
       CARGO_TERM_PROGRESS_WHEN: never
     steps:

@@ -285,22 +285,9 @@ pub(crate) fn apply_profile(cfg: &mut Config, profile: ConfigProfile) {
 /// whenever the effective `app_mode` is Canary so the limits follow `APP_MODE`
 /// itself, not just `CONFIG_PROFILE`.
 fn enforce_canary_limits(cfg: &mut Config) {
-    cfg.risk.max_notional_raw = cfg
-        .risk
-        .max_notional_raw
-        .min(crate::CANARY_MAX_NOTIONAL_RAW);
-    cfg.risk.max_notional_lamports = cfg
-        .risk
-        .max_notional_lamports
-        .min(crate::CANARY_MAX_NOTIONAL_LAMPORTS);
-    cfg.risk.max_daily_loss_lamports = cfg
-        .risk
-        .max_daily_loss_lamports
-        .min(crate::CANARY_MAX_DAILY_LOSS_LAMPORTS);
-    cfg.risk.max_hourly_loss_lamports = cfg
-        .risk
-        .max_hourly_loss_lamports
-        .min(crate::CANARY_MAX_HOURLY_LOSS_LAMPORTS);
+    // Borrow-notional and daily/hourly financial-loss caps were intentionally
+    // removed: those fields are deprecated/ignored. Only the rolling
+    // trade-rate technical throttle is clamped for canary mode.
     cfg.risk.max_trades_per_minute = cfg
         .risk
         .max_trades_per_minute

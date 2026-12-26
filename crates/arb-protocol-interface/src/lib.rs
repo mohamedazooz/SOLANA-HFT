@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Protocol-agnostic DEX adapter surface.
 //!
 //! Contract (docs/06 + AGENTS.md):

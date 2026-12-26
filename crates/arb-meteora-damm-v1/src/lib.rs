@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Meteora DAMM v1 (legacy Dynamic AMM) adapter.
 //!
 //! Source of truth (pinned, retrieved 2026-12-22):

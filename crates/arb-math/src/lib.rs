@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Checked integer and fixed-point math primitives.
 //!
 //! Hard rules (AGENTS.md #8, docs/04):

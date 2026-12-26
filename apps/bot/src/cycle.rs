@@ -1793,8 +1793,9 @@ impl Bot {
                     Ok(view) => view,
                     Err(err) => {
                         snapshot_rejects = snapshot_rejects.saturating_add(1);
+                        let err_text = err.to_string();
+                        let classified = arb_errors::classify_rejection_text(&err_text);
                         if snapshot_rejects <= 5 {
-                            let classified = arb_errors::classify_rejection_text(&err.to_string());
                             warn!(
                                 loan_mint = %route.loan_mint,
                                 flash_reserve = %route.flash_reserve,
@@ -1804,6 +1805,12 @@ impl Bot {
                                 error = %err,
                                 "multi-hop bootstrap snapshot rejected"
                             );
+                        }
+                        if classified.code == "stale_or_incoherent_state" {
+                            // Existing cached keys are separated across slots; re-fetch the
+                            // entire bootstrap set together in one HTTP batch so it can
+                            // converge to a coherent snapshot instead of staying stuck.
+                            missing_required_this_round.extend(bootstrap_keys.iter().copied());
                         }
                         required_subscriptions.extend(
                             bootstrap_keys

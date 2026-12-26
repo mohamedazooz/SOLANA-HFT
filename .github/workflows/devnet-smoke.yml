@@ -44,7 +44,7 @@ jobs:
       inventory_ready: ${{ steps.validate-inventory.outputs.ready }}
     timeout-minutes: 20
     env:
-      RUSTFLAGS: "-D warnings"
+      RUSTFLAGS: "--cfg ci -D warnings"
       CARGO_TERM_COLOR: never
       CARGO_TERM_PROGRESS_WHEN: never
       npm_config_engine_strict: "true"
@@ -219,7 +219,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      RUSTFLAGS: "-D warnings"
+      RUSTFLAGS: "--cfg ci -D warnings"
       CARGO_TERM_COLOR: never
       CARGO_TERM_PROGRESS_WHEN: never
     steps:

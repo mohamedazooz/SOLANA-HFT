@@ -224,30 +224,32 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
         .collect()
 }
 
-/// Prefer a confirmed live AccountStore bundle; use HTTP only for bootstrap,
-/// missing dependencies or recovery. RPC snapshots are cached for subsequent
-/// WS-driven quotes, but never overwrite a state already ahead of the RPC head.
+/// Prefer a live AccountStore bundle only when every route dependency has
+/// delivered an actual accountNotification payload in the current WS epoch.
+/// Subscription acknowledgements alone are not state observations. Use HTTP
+/// for bootstrap, missing dependencies or recovery, without overwriting any
+/// state already ahead of the RPC head.
 pub(super) fn live_or_rpc_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
     optional_keys: &[Pubkey],
     max_staleness_slots: u64,
     store: &AccountStore,
-    confirmed_ws_keys: &RwLock<HashSet<Pubkey>>,
+    observed_ws_account_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<SnapshotView, Box<dyn Error>> {
-    let route_dependencies_fully_confirmed = {
-        let confirmed = confirmed_ws_keys
+    let route_dependencies_fully_observed = {
+        let observed = observed_ws_account_keys
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let fully_confirmed = !requested_keys.is_empty()
-            && requested_keys.iter().all(|key| confirmed.contains(key))
+        let fully_observed = !requested_keys.is_empty()
+            && requested_keys.iter().all(|key| observed.contains(key))
             && store.contains_all_snapshots(requested_keys);
         if let Ok(view) =
-            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &confirmed)
+            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &observed)
         {
             return Ok(view);
         }
-        fully_confirmed
+        fully_observed
     };
 
     // A live-feed fault is not a reason to quote from an unrelated HTTP
@@ -268,7 +270,7 @@ pub(super) fn live_or_rpc_snapshot_view(
     store.validate_rpc_snapshot_view_for_route(
         &view,
         max_staleness_slots,
-        route_dependencies_fully_confirmed,
+        route_dependencies_fully_observed,
     )?;
     store.cache_snapshot_view(&view)?;
     // The WS head can advance while the RPC batches are in flight. Recheck
@@ -277,7 +279,7 @@ pub(super) fn live_or_rpc_snapshot_view(
     store.validate_rpc_snapshot_view_for_route(
         &view,
         max_staleness_slots,
-        route_dependencies_fully_confirmed,
+        route_dependencies_fully_observed,
     )?;
     Ok(view)
 }
@@ -695,14 +697,15 @@ mod batched_recovery_tests {
         assert_eq!(accounts, 3);
 
         store.set_live_feed_active(true);
-        let confirmed: HashSet<Pubkey> = [CLOCK_SYSVAR_ID, key_a, key_b].into_iter().collect();
+        let required_keys = [CLOCK_SYSVAR_ID, key_a, key_b];
+        let clock_only_observed: HashSet<Pubkey> = [CLOCK_SYSVAR_ID].into_iter().collect();
+        assert!(store
+            .bundle_live(&required_keys, &[], &CLOCK_SYSVAR_ID, &clock_only_observed,)
+            .is_err());
+
+        let observed: HashSet<Pubkey> = required_keys.into_iter().collect();
         let bundled = store
-            .bundle_live(
-                &[CLOCK_SYSVAR_ID, key_a, key_b],
-                &[],
-                &CLOCK_SYSVAR_ID,
-                &confirmed,
-            )
+            .bundle_live(&required_keys, &[], &CLOCK_SYSVAR_ID, &observed)
             .unwrap();
         assert!(bundled.get(&key_a).is_some());
         assert!(bundled.get(&key_b).is_some());

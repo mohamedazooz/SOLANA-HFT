@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(ci), warn(missing_docs))]
+#![allow(unexpected_cfgs)]
 //! Composition and exact profit evaluation of a two-pool DLMM flash-loan
 //! arbitrage loop (docs/04).
 //!
