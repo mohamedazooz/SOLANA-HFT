@@ -41,7 +41,7 @@ use arb_types::{
 use commons::dlmm::accounts::LbPair;
 use klend_interface::state::Reserve;
 use serde_json::Value;
-use solana_account_decoder_client_types::UiAccountEncoding;
+use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
 use solana_client::rpc_client::RpcClient;
 use solana_client::rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig};
 use solana_client::rpc_filter::{Memcmp, RpcFilterType};
@@ -297,7 +297,7 @@ use simulation::{
 use smoke::run_devnet_smoke;
 use snapshot::{
     ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
-    recover_account_store_batched, warm_snapshot_providers,
+    recover_account_store_watermark, warm_snapshot_providers,
 };
 
 #[cfg(test)]

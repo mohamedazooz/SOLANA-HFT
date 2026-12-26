@@ -73,15 +73,6 @@ pub(crate) fn validate_config_with_live_authorization(
             .into());
         }
     }
-    if let Some(grpc) = &cfg.runtime.grpc_endpoint {
-        if !(grpc.starts_with("https://") || grpc.starts_with("http://")) {
-            return Err(ConfigError::InvalidValue {
-                field: "GRPC_ENDPOINT",
-                reason: "must use http:// or https://".to_string(),
-            }
-            .into());
-        }
-    }
     // Profit thresholds are raw units of the borrowed mint and ultimately
     // become the closing swap's u64 min_amount_out. Reject invalid values
     // before any strategy evaluation or transaction composition.

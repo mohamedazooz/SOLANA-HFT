@@ -1,5 +1,17 @@
 # Analytical Dynamic Loan Sizing
 
+> **Implementation status (verified 2026-12-26):** `arb-strategy::analytical::optimize_analytical_route`
+> is implemented and unit-tested, **but it is not the sole production sizing path**.
+> In production, `arb-executor/src/loop_eval.rs` (`optimize_loan_amount_with_tip`),
+> `arb-executor/src/engine.rs` (`converge_multi_hop_tip_with_sizing_scored_and_impact_limit`),
+> and `apps/bot/src/scanner/scan_multi/evaluation.rs` (`converge_multi_hop_tip_with_sizing_scored_and_impact_limit`)
+> all run bounded multi-size **exact-quote** searches with pure-integer log-space
+> geometric grids, liquidity-boundary candidates, analytical seeds, and local
+> refinement (shrinking-step hill climbing in `optimizer.rs`; multi-peak
+> segment-signature-guarded integer Golden Section search in `graph.rs`).
+> The analytical solver acts as a **candidate seed generator** (and standalone
+> API), never bypassing exact integer quoting.
+
 ## Objective
 
 Choose one principal amount from the current coherent pool snapshot by maximizing modeled net route profit. Production sizing does not build a candidate-amount ladder, issue quotes at alternative amounts, run a grid, or refine a quote-derived interval. After the derivative solve, the ordinary protocol quote is requested once for the selected principal; transaction composition and simulation remain the final execution gates.

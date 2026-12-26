@@ -16,6 +16,7 @@ use arb_tx::{
 };
 use arb_types::ClockContext;
 use arb_types::OpportunityStage;
+use arb_types::SnapshotRejection;
 use solana_pubkey::Pubkey;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -29,11 +30,28 @@ use crate::route_identity::RouteIdentity;
 use crate::telegram_format::short_key;
 use crate::transports::derive_ata;
 use crate::universe::InventoryPool;
-use crate::util::{is_fatal_state_error, is_incoherent_snapshot_error, log_cycle_report};
+use crate::util::{
+    is_fatal_state_error, is_incoherent_snapshot_error, is_routine_rejection, log_cycle_report,
+};
 
 const MAX_MULTI_HOP_ROUTES_PER_LOOP: usize = 8;
 const MAX_MULTI_HOP_CANDIDATES: usize = 2_048;
 const MAX_MULTI_HOP_SCAN_PER_CYCLE: usize = 128;
+
+/// Per-cycle multi-hop route scan budget: `MULTI_HOP_SCAN_PER_CYCLE` env
+/// override (clamped 1..=4096, parsed once), defaulting to the historical
+/// rotating-cursor budget of 128. Routes beyond the budget are deferred
+/// to later cycles via the cursor, never dropped.
+fn multi_hop_scan_per_cycle() -> usize {
+    static SCAN_PER_CYCLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SCAN_PER_CYCLE.get_or_init(|| {
+        std::env::var("MULTI_HOP_SCAN_PER_CYCLE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 4096))
+            .unwrap_or(MAX_MULTI_HOP_SCAN_PER_CYCLE)
+    })
+}
 const MAX_MULTI_HOP_READY_PER_CYCLE: usize = 24;
 const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
@@ -41,6 +59,27 @@ const MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE: usize = 100;
 const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
 type ExpectedWalletTokenAccount = (Pubkey, Pubkey, Pubkey);
 type LoopAccountBuild = (FlashArbAccounts, Vec<ExpectedWalletTokenAccount>);
+
+/// WS-update → route invalidation (incremental evaluation): map the keys
+/// changed by applied WebSocket payloads to exactly the loop indices that
+/// depend on them via `loop_account_index`. The Clock sysvar is skipped
+/// (it changes every slot and would dirty every loop); unknown keys affect
+/// nothing. Unaffected loops are not re-evaluated this cycle.
+pub(crate) fn affected_loop_indices(
+    dirty_keys: &HashSet<Pubkey>,
+    loop_account_index: &std::collections::HashMap<Pubkey, Vec<usize>>,
+) -> std::collections::HashSet<usize> {
+    let mut affected = std::collections::HashSet::new();
+    for key in dirty_keys {
+        if *key == solana_sdk::sysvar::clock::ID {
+            continue;
+        }
+        if let Some(indices) = loop_account_index.get(key) {
+            affected.extend(indices.iter().copied());
+        }
+    }
+    affected
+}
 
 fn bounded_multi_hop_http_batch(
     required: &std::collections::BTreeSet<Pubkey>,
@@ -714,7 +753,7 @@ impl Bot {
             (clock_result, clock_elapsed, blockhash_result)
         });
 
-        let clock = match clock_result {
+        let mut clock = match clock_result {
             Ok(clock) => clock,
             Err(err) => return self.classify_cycle_error(err),
         };
@@ -733,16 +772,10 @@ impl Bot {
         let dirty_loop_set: Option<std::collections::HashSet<usize>> = if full_sweep {
             None
         } else {
-            let mut affected = std::collections::HashSet::new();
-            for key in &self.dirty_keys {
-                if *key == solana_sdk::sysvar::clock::ID {
-                    continue;
-                }
-                if let Some(indices) = self.loop_account_index.get(key) {
-                    affected.extend(indices.iter().copied());
-                }
-            }
-            Some(affected)
+            Some(affected_loop_indices(
+                &self.dirty_keys,
+                &self.loop_account_index,
+            ))
         };
         self.all_loops_dirty = false;
         self.dirty_keys.clear();
@@ -759,6 +792,9 @@ impl Bot {
         let mut pending_subscribe: Vec<Pubkey> = Vec::new();
         let mut pending_subscribe_set: HashSet<Pubkey> = HashSet::new();
         let mut deferred_loop_indices: Vec<usize> = Vec::new();
+        // Per-cycle cap for repetitive per-loop warnings: routine
+        // state churn across hundreds of loops must not flood the log.
+        let mut loop_warn_budget: u32 = 0;
         self.relieve_feed_pressure();
         for (loop_idx, loop_def) in loops.iter().enumerate() {
             if let Some(ref dirty_set) = dirty_loop_set {
@@ -815,7 +851,19 @@ impl Bot {
                         ));
                         return Ok(true);
                     }
-                    warn!(error = %err, "loop bootstrap incomplete");
+                    if matches!(err, ArbError::Snapshot(SnapshotRejection::Missing { .. })) {
+                        for key in &bootstrap_keys {
+                            if pending_hydrate_set.insert(*key) {
+                                pending_hydrate.push(*key);
+                            }
+                        }
+                        deferred_loop_indices.push(loop_idx);
+                        continue;
+                    }
+                    if loop_warn_budget < 5 {
+                        loop_warn_budget += 1;
+                        warn!(error = %err, "loop bootstrap incomplete");
+                    }
                     cycle_had_error = true;
                     continue;
                 }
@@ -840,7 +888,36 @@ impl Bot {
                                 ));
                                 return Ok(true);
                             }
-                            warn!(error = %err, "loop key discovery failed");
+                            if is_incoherent_snapshot_error(&err) {
+                                // Same deferral as the bootstrap stage:
+                                // re-fetch this loop's bundle over HTTP
+                                // in the deferred pass instead of
+                                // skipping it with a warning flood.
+                                Metrics::inc(&self.metrics.incoherent_refreshes_total);
+                                for key in &bootstrap_keys {
+                                    if pending_hydrate_set.insert(*key) {
+                                        pending_hydrate.push(*key);
+                                    }
+                                }
+                                let cache_key = pool_bundle_cache_key(loop_def);
+                                let fingerprint = loop_discovery_fingerprint(&self.store, loop_def);
+                                if let Some(cached_keys) = self
+                                    .pool_bundle_cache
+                                    .keys_if_fresh(&cache_key, fingerprint)
+                                {
+                                    for key in &cached_keys {
+                                        if pending_hydrate_set.insert(*key) {
+                                            pending_hydrate.push(*key);
+                                        }
+                                    }
+                                }
+                                deferred_loop_indices.push(loop_idx);
+                                continue;
+                            }
+                            if loop_warn_budget < 5 {
+                                loop_warn_budget += 1;
+                                warn!(error = %err, "loop key discovery failed");
+                            }
                             cycle_had_error = true;
                             continue;
                         }
@@ -925,22 +1002,64 @@ impl Bot {
                         ));
                         return Ok(true);
                     }
-                    warn!(error = %err, "loop account derivation failed");
+                    if loop_warn_budget < 5 {
+                        loop_warn_budget += 1;
+                        warn!(error = %err, "loop account derivation failed");
+                    }
                     cycle_had_error = true;
                 }
             }
         }
 
         if !pending_subscribe.is_empty() {
-            if let Err(err) = self.feed.subscribe(&pending_subscribe) {
-                warn!(
-                    error = %err,
-                    count = pending_subscribe.len(),
-                    "failed to batch-subscribe to newly discovered accounts"
+            // Bound one cycle's subscription burst: a 512-loop cold
+            // discovery otherwise queues ~900 keys into a single call
+            // that takes minutes of paced ACKs and destabilizes the
+            // provider session before any quoting happens. Unadmitted
+            // keys stay untracked and are retried next cycle through
+            // the discovery cache.
+            const MAX_DISCOVERY_SUBSCRIBE_PER_CYCLE: usize = 256;
+            let subscribe_batch: Vec<Pubkey> = pending_subscribe
+                .iter()
+                .take(MAX_DISCOVERY_SUBSCRIBE_PER_CYCLE)
+                .copied()
+                .collect();
+            if subscribe_batch.len() < pending_subscribe.len() {
+                info!(
+                    admitted = subscribe_batch.len(),
+                    deferred = pending_subscribe.len() - subscribe_batch.len(),
+                    "discovery subscription batch capped for this cycle; remainder deferred"
                 );
-                cycle_had_error = true;
-            } else {
-                self.track_keys(&pending_subscribe);
+            }
+            match self.feed.subscribe(&subscribe_batch) {
+                Ok(()) => {
+                    self.track_keys(&subscribe_batch);
+                }
+                Err(err)
+                    if matches!(
+                        err,
+                        ArbError::Ingestion(arb_errors::IngestionError::Backpressure)
+                    ) =>
+                {
+                    // Budget/limit deferral (deadline or shard capacity):
+                    // keys subscribed before the cutoff stay subscribed
+                    // inside the feed (retries filter them out); the
+                    // remainder stays untracked and retries next cycle.
+                    // Not an error.
+                    info!(
+                        error = %err,
+                        count = subscribe_batch.len(),
+                        "discovery subscription batch deferred by feed backpressure"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        count = subscribe_batch.len(),
+                        "failed to batch-subscribe to newly discovered accounts"
+                    );
+                    cycle_had_error = true;
+                }
             }
         }
 
@@ -971,8 +1090,14 @@ impl Bot {
                             provider: snapshot.provider,
                             received_at_ns: snapshot.received_at_ns,
                         };
-                        if self.store.apply(update).is_ok() {
-                            hydrated_count += 1;
+                        let pubkey = update.pubkey;
+                        match self.store.apply(update) {
+                            Ok(()) => hydrated_count += 1,
+                            Err(err) => warn!(
+                                pubkey = %pubkey,
+                                error = %err,
+                                "batch-hydrated account rejected by store; keeping existing snapshot"
+                            ),
                         }
                     }
                     debug!(
@@ -986,6 +1111,30 @@ impl Bot {
                                 let cache_key = pool_bundle_cache_key(loop_def);
                                 self.pool_bundle_cache.invalidate(&cache_key);
                             }
+                        }
+                        // Multi-wave hydration leaves the Clock sysvar
+                        // behind the store head slot (each wave carries
+                        // its own RPC context slot), which makes
+                        // `bundle_live` reject every bundle and drops
+                        // quoting onto the zero-skew fallback, where the
+                        // wave spread rejects all deferred loops.
+                        // Re-fetch the Clock alone, last, so its slot
+                        // equals the head, and adopt it as cycle clock.
+                        if let Err(err) =
+                            self.apply_fetched_accounts(&[solana_sdk::sysvar::clock::ID])
+                        {
+                            warn!(
+                                error = %err,
+                                "clock refetch after hydration failed; keeping previous cycle clock"
+                            );
+                        }
+                        if let Ok(fresh_clock) = self.clock_from_store() {
+                            info!(
+                                slot = fresh_clock.slot.0,
+                                previous_slot = clock.slot.0,
+                                "refreshed cycle clock after batch hydration"
+                            );
+                            clock = fresh_clock;
                         }
                     }
                     const MAX_DEFERRED_HTTP_REBUILDS_PER_CYCLE: usize = 16;
@@ -1008,7 +1157,18 @@ impl Bot {
                             }
                             Err(err) if is_incoherent_snapshot_error(&err) => {
                                 if http_rebuilds_used >= MAX_DEFERRED_HTTP_REBUILDS_PER_CYCLE {
-                                    cycle_had_error = true;
+                                    // Per-cycle rebuild capacity bound:
+                                    // remaining loops retry next cycle by
+                                    // design. This is routine deferral,
+                                    // not an engine fault — it must not
+                                    // count toward consecutive failures.
+                                    if loop_warn_budget < 5 {
+                                        loop_warn_budget += 1;
+                                        info!(
+                                            used = http_rebuilds_used,
+                                            "deferred HTTP rebuild budget exhausted; remaining loops retry next cycle"
+                                        );
+                                    }
                                     continue;
                                 }
                                 http_rebuilds_used += 1;
@@ -1019,25 +1179,41 @@ impl Bot {
                                         ready_receive_accounts.push(receive_accounts);
                                     }
                                     Err(retry_err) if is_incoherent_snapshot_error(&retry_err) => {
-                                        warn!(
-                                            error = %retry_err,
-                                            pool_a = %loop_def.pool_a,
-                                            pool_b = %loop_def.pool_b,
-                                            "skipping loop; snapshot remained incoherent after HTTP rebuild"
-                                        );
-                                        cycle_had_error = true;
+                                        // Still incoherent after one HTTP
+                                        // rebuild: routine state churn at
+                                        // 512-loop scale. Skip this cycle
+                                        // (retried next cycle), count it,
+                                        // and log capped at INFO — it must
+                                        // not trip consecutive-failure
+                                        // accounting.
+                                        Metrics::inc(&self.metrics.incoherent_refreshes_total);
+                                        if loop_warn_budget < 5 {
+                                            loop_warn_budget += 1;
+                                            info!(
+                                                error = %retry_err,
+                                                pool_a = %loop_def.pool_a,
+                                                pool_b = %loop_def.pool_b,
+                                                "skipping loop; snapshot remained incoherent after HTTP rebuild (retry next cycle)"
+                                            );
+                                        }
                                     }
                                     Err(retry_err) => {
-                                        warn!(
-                                            error = %retry_err,
-                                            "deferred loop HTTP rebuild failed"
-                                        );
+                                        if loop_warn_budget < 5 {
+                                            loop_warn_budget += 1;
+                                            warn!(
+                                                error = %retry_err,
+                                                "deferred loop HTTP rebuild failed"
+                                            );
+                                        }
                                         cycle_had_error = true;
                                     }
                                 }
                             }
                             Err(err) => {
-                                warn!(error = %err, "deferred loop hydration incomplete");
+                                if loop_warn_budget < 5 {
+                                    loop_warn_budget += 1;
+                                    warn!(error = %err, "deferred loop hydration incomplete");
+                                }
                                 cycle_had_error = true;
                             }
                         }
@@ -1052,6 +1228,13 @@ impl Bot {
                     cycle_had_error = true;
                 }
             }
+        }
+
+        // Deferred hydration/rebuilds may have advanced the store head;
+        // evaluate against the freshest store clock, not the cycle-start
+        // snapshot, so quote slots and staleness checks use live state.
+        if let Ok(fresh_clock) = self.clock_from_store() {
+            clock = fresh_clock;
         }
 
         if !self.feed.is_healthy() {
@@ -1351,19 +1534,34 @@ impl Bot {
                         err.to_string(),
                     );
                     let classified = arb_errors::classify_rejection_text(&err.to_string());
-                    warn!(
-                        dex_a,
-                        dex_b,
-                        pool_a = %loop_def.pool_a,
-                        pool_b = %loop_def.pool_b,
-                        loan_mint = %loop_def.loan_mint,
-                        slot = clock.slot.0,
-                        stage = classified.stage.as_str(),
-                        code = classified.code,
-                        error = %err,
-                        "loop cycle rejected"
-                    );
-                    cycle_had_error = true;
+                    if is_routine_rejection(&err, &classified) {
+                        info!(
+                            dex_a,
+                            dex_b,
+                            pool_a = %loop_def.pool_a,
+                            pool_b = %loop_def.pool_b,
+                            loan_mint = %loop_def.loan_mint,
+                            slot = clock.slot.0,
+                            stage = classified.stage.as_str(),
+                            code = classified.code,
+                            error = %err,
+                            "loop cycle rejected (routine)"
+                        );
+                    } else {
+                        warn!(
+                            dex_a,
+                            dex_b,
+                            pool_a = %loop_def.pool_a,
+                            pool_b = %loop_def.pool_b,
+                            loan_mint = %loop_def.loan_mint,
+                            slot = clock.slot.0,
+                            stage = classified.stage.as_str(),
+                            code = classified.code,
+                            error = %err,
+                            "loop cycle rejected"
+                        );
+                        cycle_had_error = true;
+                    }
                 }
             }
         }
@@ -1520,16 +1718,35 @@ impl Bot {
             .copied()
             .collect();
         if !missing.is_empty() {
-            return Err(ArbError::Provider(ProviderError::Transport(format!(
-                "recovery snapshot missing {} tracked account(s): {}",
-                missing.len(),
-                missing
+            // The selected provider returned no account for these
+            // tracked keys. Derived PDAs that were never initialized
+            // (bitmap extensions, support mints, tick/bin arrays
+            // outside the initialized range) can enter the tracked
+            // set via hydration batches and would otherwise make
+            // every rebuild fail forever. Untrack RPC-confirmed
+            // nonexistent keys (rediscovery re-adds real accounts
+            // next cycle) and let the rebuild proceed.
+            let missing_set: std::collections::HashSet<Pubkey> = missing.iter().copied().collect();
+            warn!(
+                missing = missing.len(),
+                accounts = %missing
                     .iter()
                     .take(8)
                     .map(ToString::to_string)
                     .collect::<Vec<_>>()
-                    .join(", ")
-            ))));
+                    .join(", "),
+                "tracked accounts do not exist on-chain (RPC returned none); untracking them so snapshot rebuild can proceed"
+            );
+            self.tracked_keys.retain(|key| !missing_set.contains(key));
+            self.tracked_key_set
+                .retain(|key| !missing_set.contains(key));
+            self.optional_keys.retain(|key| !missing_set.contains(key));
+            if let Err(err) = self.feed.unsubscribe(&missing) {
+                warn!(
+                    error = %err,
+                    "failed to unsubscribe nonexistent tracked accounts; worker will drop them on reconnect"
+                );
+            }
         }
 
         let updates = snapshots
@@ -1716,7 +1933,7 @@ impl Bot {
     fn hydrate_multi_hop_routes(
         &mut self,
         routes: &[MultiHopRoute],
-        clock: ClockContext,
+        mut clock: ClockContext,
     ) -> Vec<MultiHopRoute> {
         if routes.is_empty() {
             return Vec::new();
@@ -1724,8 +1941,14 @@ impl Bot {
 
         self.multi_hop_cycle_count = self.multi_hop_cycle_count.saturating_add(1);
         let cycle = self.multi_hop_cycle_count;
+        // The stage clock was captured before two-leg evaluation; adopt
+        // the freshest store clock so downstream freshness checks and
+        // bundle views use live state.
+        if let Ok(fresh_clock) = self.clock_from_store() {
+            clock = fresh_clock;
+        }
         let mut active_route_keys = std::collections::HashSet::new();
-        let scan_count = routes.len().min(MAX_MULTI_HOP_SCAN_PER_CYCLE);
+        let scan_count = routes.len().min(multi_hop_scan_per_cycle());
         let start = self.multi_hop_route_cursor % routes.len();
         let route_indices: Vec<usize> = (0..scan_count)
             .map(|offset| (start + offset) % routes.len())
@@ -1796,15 +2019,31 @@ impl Bot {
                         let err_text = err.to_string();
                         let classified = arb_errors::classify_rejection_text(&err_text);
                         if snapshot_rejects <= 5 {
-                            warn!(
-                                loan_mint = %route.loan_mint,
-                                flash_reserve = %route.flash_reserve,
-                                hops = route.hops.len(),
-                                stage = classified.stage.as_str(),
-                                code = classified.code,
-                                error = %err,
-                                "multi-hop bootstrap snapshot rejected"
-                            );
+                            // Stale/incoherent bootstrap state is an
+                            // expected transient while rotating route
+                            // slices: the branch below re-fetches the
+                            // whole bootstrap set this same hydrate call.
+                            if classified.code == "stale_or_incoherent_state" {
+                                info!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop bootstrap snapshot deferred for HTTP refetch"
+                                );
+                            } else {
+                                warn!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop bootstrap snapshot rejected"
+                                );
+                            }
                         }
                         if classified.code == "stale_or_incoherent_state" {
                             // Existing cached keys are separated across slots; re-fetch the
@@ -1832,15 +2071,27 @@ impl Bot {
                         discovery_errors = discovery_errors.saturating_add(1);
                         if discovery_errors <= 5 {
                             let classified = arb_errors::classify_rejection_text(&err.to_string());
-                            warn!(
-                                loan_mint = %route.loan_mint,
-                                flash_reserve = %route.flash_reserve,
-                                hops = route.hops.len(),
-                                stage = classified.stage.as_str(),
-                                code = classified.code,
-                                error = %err,
-                                "multi-hop route key discovery failed"
-                            );
+                            if classified.code == "insufficient_bin_array_coverage" {
+                                info!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop route key discovery skipped (pool has no bin-array liquidity in range)"
+                                );
+                            } else {
+                                warn!(
+                                    loan_mint = %route.loan_mint,
+                                    flash_reserve = %route.flash_reserve,
+                                    hops = route.hops.len(),
+                                    stage = classified.stage.as_str(),
+                                    code = classified.code,
+                                    error = %err,
+                                    "multi-hop route key discovery failed"
+                                );
+                            }
                         }
                         continue;
                     }
@@ -1869,9 +2120,23 @@ impl Bot {
                         .filter(|key| self.store.get(key).is_none())
                         .copied()
                         .collect();
-                    missing_optional_this_round.extend(missing_optional);
+                    missing_optional_this_round.extend(missing_optional.iter().copied());
 
                     if !missing_required.is_empty() {
+                        waiting_on_required_accounts = true;
+                        break;
+                    }
+
+                    // Optional accounts the quote walk may require (e.g.
+                    // CLMM tick arrays) must be fetched before the route
+                    // can converge; ones already attempted this cycle and
+                    // absent on-chain stay genuinely optional. Without
+                    // this gate routes converged with missing tick arrays
+                    // and every sizing quote failed on a missing snapshot.
+                    if missing_optional
+                        .iter()
+                        .any(|key| !attempted_http_keys.contains(key))
+                    {
                         waiting_on_required_accounts = true;
                         break;
                     }
@@ -1902,15 +2167,27 @@ impl Bot {
                             if snapshot_rejects <= 5 {
                                 let classified =
                                     arb_errors::classify_rejection_text(&err.to_string());
-                                warn!(
-                                    loan_mint = %route.loan_mint,
-                                    flash_reserve = %route.flash_reserve,
-                                    hops = route.hops.len(),
-                                    stage = classified.stage.as_str(),
-                                    code = classified.code,
-                                    error = %err,
-                                    "multi-hop converged snapshot rejected"
-                                );
+                                if classified.code == "stale_or_incoherent_state" {
+                                    info!(
+                                        loan_mint = %route.loan_mint,
+                                        flash_reserve = %route.flash_reserve,
+                                        hops = route.hops.len(),
+                                        stage = classified.stage.as_str(),
+                                        code = classified.code,
+                                        error = %err,
+                                        "multi-hop converged snapshot deferred for refetch"
+                                    );
+                                } else {
+                                    warn!(
+                                        loan_mint = %route.loan_mint,
+                                        flash_reserve = %route.flash_reserve,
+                                        hops = route.hops.len(),
+                                        stage = classified.stage.as_str(),
+                                        code = classified.code,
+                                        error = %err,
+                                        "multi-hop converged snapshot rejected"
+                                    );
+                                }
                             }
                             break;
                         }
@@ -1975,10 +2252,6 @@ impl Bot {
                 &attempted_http_keys,
                 MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE,
             );
-            for key in &http_batch {
-                attempted_http_keys.insert(*key);
-            }
-
             if http_batch.is_empty() {
                 break;
             }
@@ -1987,6 +2260,12 @@ impl Bot {
             http_keys_requested = http_keys_requested.saturating_add(http_batch.len());
             match self.fetcher.fetch_accounts(&http_batch) {
                 Ok(snapshots) => {
+                    // Only successful fetches count as attempted: a
+                    // transport failure must not mark keys as fetched-
+                    // but-absent for the convergence gate above.
+                    for key in &http_batch {
+                        attempted_http_keys.insert(*key);
+                    }
                     let updates: Vec<AccountUpdate> = snapshots
                         .into_iter()
                         .map(|snapshot| AccountUpdate {
@@ -2019,13 +2298,46 @@ impl Bot {
                             ready.clear();
                             break;
                         }
+                        // Hydrated keys must become tracked/confirmed
+                        // immediately: otherwise `bundle_live` rejects
+                        // every bootstrap/converged view (keys absent
+                        // from the observed set) and quoting falls back
+                        // to the zero-skew bundle over mixed-age slots.
+                        // Optional-origin keys (tick/bin arrays, bitmap
+                        // extensions that may not exist on-chain) are
+                        // registered optional so snapshot rebuilds do
+                        // not treat never-initialized PDAs as required.
+                        self.track_keys(&http_batch);
+                        for key in &http_batch {
+                            if missing_optional.contains(key) && !missing_required.contains(key) {
+                                self.optional_keys.insert(*key);
+                            }
+                        }
+                        // The batch advanced the store head past the
+                        // Clock sysvar; re-fetch it alone, last, so
+                        // clock_slot == head_slot for `bundle_live`.
+                        if let Err(err) =
+                            self.apply_fetched_accounts(&[solana_sdk::sysvar::clock::ID])
+                        {
+                            warn!(
+                                error = %err,
+                                "clock refetch after hydration failed; keeping previous cycle clock"
+                            );
+                        }
+                        if let Ok(fresh_clock) = self.clock_from_store() {
+                            clock = fresh_clock;
+                        }
                     }
 
-                    // No progress means missing accounts are not present at the
-                    // selected RPC context. Keep them unresolved for WS fallback.
-                    if returned == 0 {
-                        break;
-                    }
+                    // A zero-return batch usually means the requested
+                    // optional accounts do not exist on-chain (e.g.
+                    // uninitialized bitmap extensions/support PDAs).
+                    // They are now marked attempted, so the next round
+                    // can converge past them; required accounts that
+                    // stay missing keep the route unresolved for the
+                    // WebSocket fallback below. Rounds are bounded and
+                    // an empty follow-up batch still terminates the loop.
+                    let _ = returned;
                 }
                 Err(err) => {
                     http_fetch_errors = http_fetch_errors.saturating_add(1);
@@ -2316,9 +2628,13 @@ impl Bot {
             return Ok(false);
         }
 
+        // Hydration may have taken seconds; select against the freshest
+        // store clock (oracle freshness and bundle views), not the
+        // stage-start snapshot.
+        let selection_clock = self.clock_from_store().unwrap_or(clock);
         let selection_result = self
             .engine
-            .select_best_multi_hop_route(&ready_routes, clock);
+            .select_best_multi_hop_route(&ready_routes, selection_clock);
         let selection_funnel = self.engine.funnel_snapshot();
         info!(
             ready_routes = ready_routes.len(),
@@ -2398,10 +2714,14 @@ impl Bot {
                 count = fresh.len(),
                 "subscribed multi-hop accounts; waiting for WebSocket notifications before quoting"
             );
-            return Ok(true);
+            // Waiting for first notifications is routine progress,
+            // not a soft error: Ok(false) keeps it out of
+            // consecutive-failure accounting.
+            return Ok(false);
         }
 
-        let accounts = match self.build_multi_hop_accounts(&selected, clock, wallet) {
+        let accounts_clock = self.clock_from_store().unwrap_or(selection_clock);
+        let accounts = match self.build_multi_hop_accounts(&selected, accounts_clock, wallet) {
             Ok(accounts) => accounts,
             Err(err) => {
                 if is_fatal_state_error(&err) {
@@ -2631,6 +2951,41 @@ impl Bot {
         exhausted
     }
 
+    /// Diagnostic for incoherent-bundle failures: dump each key's stored
+    /// slot/provider so stale keys (not refreshed by the latest fetch
+    /// round) are identifiable from logs alone.
+    fn log_snapshot_slots(&self, keys: &[Pubkey], context: &str) {
+        let mut present: Vec<(u64, String)> = Vec::new();
+        let mut missing = 0usize;
+        for key in keys {
+            match self.store.get(key) {
+                Some(snap) => present.push((snap.slot.0, format!("{key}:{}", snap.provider.0))),
+                None => missing += 1,
+            }
+        }
+        present.sort();
+        let (min_slot, max_slot) = present
+            .first()
+            .map(|(lo, _)| (*lo, present.last().map(|(hi, _)| *hi).unwrap_or(*lo)))
+            .unwrap_or((0, 0));
+        let oldest: Vec<String> = present
+            .iter()
+            .take(5)
+            .map(|(slot, label)| format!("{label}@{slot}"))
+            .collect();
+        warn!(
+            context,
+            keys = keys.len(),
+            present = present.len(),
+            missing,
+            min_slot,
+            max_slot,
+            spread = max_slot.saturating_sub(min_slot),
+            oldest = %oldest.join(" "),
+            "snapshot slots at bundle failure"
+        );
+    }
+
     fn apply_fetched_accounts(&self, keys: &[Pubkey]) -> ArbResult<usize> {
         if keys.is_empty() {
             return Ok(0);
@@ -2647,8 +3002,14 @@ impl Bot {
                 provider: snapshot.provider,
                 received_at_ns: snapshot.received_at_ns,
             };
-            if self.store.apply(update).is_ok() {
-                hydrated += 1;
+            let pubkey = update.pubkey;
+            match self.store.apply(update) {
+                Ok(()) => hydrated += 1,
+                Err(err) => warn!(
+                    pubkey = %pubkey,
+                    error = %err,
+                    "fetched account rejected by store; keeping existing snapshot"
+                ),
             }
         }
         Ok(hydrated)
@@ -2673,7 +3034,16 @@ impl Bot {
         initial_keys.sort_unstable();
         initial_keys.dedup();
         self.apply_fetched_accounts(&initial_keys)?;
-        let bootstrap = self.engine.bundle_keys(&bootstrap_keys, &[], clock)?;
+        // The fetch above included the Clock sysvar at a fresh RPC slot;
+        // quote against that slot, not the (by now stale) cycle clock.
+        let clock = self.clock_from_store().unwrap_or(clock);
+        let bootstrap = match self.engine.bundle_keys(&bootstrap_keys, &[], clock) {
+            Ok(view) => view,
+            Err(err) => {
+                self.log_snapshot_slots(&bootstrap_keys, "bootstrap bundle incoherent");
+                return Err(err);
+            }
+        };
         let mut discovered = self.engine.discover_keys(loop_def, &bootstrap)?;
         for _ in 0..4 {
             let mut keys = bootstrap_keys.to_vec();
@@ -2683,20 +3053,59 @@ impl Bot {
             keys.sort_unstable();
             keys.dedup();
             self.apply_fetched_accounts(&keys)?;
+            let clock = self.clock_from_store().unwrap_or(clock);
             let mut required_with_bootstrap = bootstrap_keys.to_vec();
             required_with_bootstrap.extend(discovered.required.iter().copied());
             required_with_bootstrap.sort_unstable();
             required_with_bootstrap.dedup();
-            let view = self
+            let view = match self
                 .engine
-                .bundle_keys(&required_with_bootstrap, &[], clock)?;
+                .bundle_keys(&required_with_bootstrap, &[], clock)
+            {
+                Ok(view) => view,
+                Err(err) => {
+                    self.log_snapshot_slots(&required_with_bootstrap, "loop bundle incoherent");
+                    return Err(err);
+                }
+            };
             let next = self.engine.discover_keys(loop_def, &view)?;
             if next == discovered {
+                // Atomic final fetch: one getMultipleAccounts chunk
+                // (<=100 keys) carries a single RPC context slot for
+                // every account, so the zero-skew fallback bundle is
+                // coherent even though `bundle_live` now rejects
+                // HTTP-provider snapshots. Clearing the keys first
+                // prevents lagging confirmed fetches from mixing
+                // with newer WebSocket snapshots in the store.
+                let clock = self.atomic_refresh_accounts(&keys, clock)?;
                 return self.build_loop_accounts(loop_def, clock, wallet);
             }
             discovered = next;
         }
+        let mut keys = bootstrap_keys.to_vec();
+        keys.push(solana_sdk::sysvar::clock::ID);
+        keys.extend(discovered.required.iter().copied());
+        keys.extend(discovered.optional.iter().copied());
+        keys.sort_unstable();
+        keys.dedup();
+        let clock = self.atomic_refresh_accounts(&keys, clock)?;
         self.build_loop_accounts(loop_def, clock, wallet)
+    }
+
+    /// Re-fetch `keys` atomically: when the set fits one
+    /// `getMultipleAccounts` chunk (<=100), clear stored snapshots
+    /// first so every returned account shares the single RPC context
+    /// slot, then apply. Returns the freshest store clock.
+    fn atomic_refresh_accounts(
+        &self,
+        keys: &[Pubkey],
+        fallback_clock: ClockContext,
+    ) -> ArbResult<ClockContext> {
+        if keys.len() <= 100 {
+            self.store.remove_many(keys);
+        }
+        self.apply_fetched_accounts(keys)?;
+        Ok(self.clock_from_store().unwrap_or(fallback_clock))
     }
 
     fn build_loop_accounts(
@@ -2705,7 +3114,27 @@ impl Bot {
         clock: ClockContext,
         wallet: &Pubkey,
     ) -> ArbResult<LoopAccountBuild> {
-        let view = self.engine.build_view(loop_def, clock)?;
+        let view = match self.engine.build_view(loop_def, clock) {
+            Ok(view) => view,
+            Err(err) => {
+                // Identify the stale keys poisoning this loop's bundle:
+                // dump stored slots for the loop's discovered key set.
+                let bootstrap_keys = [
+                    loop_def.flash_reserve,
+                    loop_def.loan_mint,
+                    loop_def.pool_a,
+                    loop_def.pool_b,
+                ];
+                if let Ok(bootstrap) = self.engine.bundle_keys(&bootstrap_keys, &[], clock) {
+                    if let Ok(discovered) = self.engine.discover_keys(loop_def, &bootstrap) {
+                        let mut keys = discovered.required.clone();
+                        keys.extend(discovered.optional.iter().copied());
+                        self.log_snapshot_slots(&keys, "build_view bundle incoherent");
+                    }
+                }
+                return Err(err);
+            }
+        };
         let pair_a = self.engine.dex.pool_mints(&loop_def.pool_a, &view)?;
         let mid_mint = pair_a.other(&loop_def.loan_mint).ok_or_else(|| {
             ArbError::Routing(format!(
@@ -2993,6 +3422,38 @@ mod route_universe_graph_tests {
         assert!((pa - 150.0).abs() < 1e-9);
         assert!((pb - (150.0 / 1.002)).abs() < 1e-6);
         assert!((spread - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ws_dirty_key_invalidates_only_dependent_loops() {
+        // WS -> RouteGraph propagation: a pool/vault/bin-array update must
+        // invalidate exactly the loops registered against that key.
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let bin_array = Pubkey::new_unique();
+        let index: std::collections::HashMap<Pubkey, Vec<usize>> = [
+            (pool_a, vec![0usize, 3]),
+            (pool_b, vec![1usize]),
+            (bin_array, vec![3usize, 7]),
+        ]
+        .into_iter()
+        .collect();
+
+        let one = affected_loop_indices(&HashSet::from([pool_a]), &index);
+        assert_eq!(one, HashSet::from([0usize, 3]));
+
+        let many = affected_loop_indices(&HashSet::from([bin_array, pool_b]), &index);
+        assert_eq!(many, HashSet::from([1usize, 3, 7]));
+
+        // Clock-only churn dirties no loop (it fires every slot).
+        let clock_only =
+            affected_loop_indices(&HashSet::from([solana_sdk::sysvar::clock::ID]), &index);
+        assert!(clock_only.is_empty());
+
+        // Unknown keys (not registered to any loop) affect nothing, and an
+        // empty dirty set re-evaluates nothing.
+        assert!(affected_loop_indices(&HashSet::from([Pubkey::new_unique()]), &index).is_empty());
+        assert!(affected_loop_indices(&HashSet::new(), &index).is_empty());
     }
 
     #[test]

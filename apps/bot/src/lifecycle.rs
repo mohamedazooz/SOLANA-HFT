@@ -15,6 +15,17 @@ use crate::feed::{
 use crate::live_submit::LIVE_SUBMIT_CONFIRM_WAIT;
 use crate::util::now_ms;
 
+/// Whether the configured `--max-cycles` budget has been consumed.
+/// `cycles` counts completed cycles (the initial bootstrap cycle is 1).
+/// This must be checked before *every* cycle, including cycles triggered
+/// by individual events inside one feed tick: previously it was only
+/// checked at the outer tick boundary, so a batch containing several
+/// account events ran one cycle per event and overshot the limit
+/// (RUN14: `--max-cycles 4` exited reporting `cycles=5`).
+pub(crate) fn cycle_limit_reached(limit: Option<u64>, cycles: u64) -> bool {
+    limit.is_some_and(|limit| cycles >= limit)
+}
+
 pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let crate::bootstrap::Runtime {
         mut bot,
@@ -22,14 +33,52 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         wallet,
         feed_programs,
         cycle_limit,
-        _grpc_worker: _,
     } = runtime;
 
     if cycle_limit == Some(0) {
         return Ok(0);
     }
 
-    bot.feed.subscribe(&bot.tracked_keys)?;
+    // Bound subscription bursts by the same max-runtime budget the loop
+    // checks between cycles, so hydration cannot park the engine for
+    // minutes inside subscribe calls after the budget has elapsed.
+    bot.feed = bot.feed.with_subscribe_deadline(
+        bot.max_runtime
+            .and_then(|limit| bot.search_started_at.checked_add(limit)),
+    );
+    // Initial subscriptions must survive transient provider connect/ACK
+    // failures: the feed worker already reconnects internally, so retry
+    // here with bounded backoff instead of exiting on the first failure.
+    // Every failed attempt is logged at INFO with its cause (never
+    // silent); exhausting the patience window or the runtime budget is
+    // a fatal startup error carrying the last failure as its cause.
+    let subscribe_started = std::time::Instant::now();
+    let mut backoff = std::time::Duration::from_millis(500);
+    let mut attempt = 0u32;
+    loop {
+        match bot.feed.subscribe(&bot.tracked_keys) {
+            Ok(()) => break,
+            Err(err) => {
+                attempt += 1;
+                let elapsed = subscribe_started.elapsed();
+                let budget_exceeded = bot
+                    .max_runtime
+                    .is_some_and(|limit| bot.search_started_at.elapsed() >= limit);
+                if budget_exceeded || elapsed >= std::time::Duration::from_secs(120) {
+                    return Err(err);
+                }
+                info!(
+                    attempt,
+                    error = %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    elapsed_secs = elapsed.as_secs(),
+                    "initial WebSocket subscription attempt failed; retrying"
+                );
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(15));
+            }
+        }
+    }
     bot.sync_confirmed_live_keys();
     info!(
         accounts = bot.tracked_keys.len(),
@@ -110,7 +159,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         bot.log_ws_tick_summary();
         return Ok(0);
     }
-    if cycle_limit.is_some_and(|limit| cycles >= limit) {
+    if cycle_limit_reached(cycle_limit, cycles) {
         bot.log_ws_tick_summary();
         info!(cycles, "cycle limit reached; exiting");
         return Ok(0);
@@ -119,12 +168,10 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let mut feed_state = FeedState::Live;
     let max_events_per_tick = bot.max_feed_events_per_tick;
     loop {
-        if let Some(limit) = cycle_limit {
-            if cycles >= limit {
-                bot.log_ws_tick_summary();
-                info!(cycles, "cycle limit reached; exiting");
-                return Ok(0);
-            }
+        if cycle_limit_reached(cycle_limit, cycles) {
+            bot.log_ws_tick_summary();
+            info!(cycles, "cycle limit reached; exiting");
+            return Ok(0);
         }
         if let Some(marker_path) = &bot.kill_switch_file {
             let was_engaged = bot.kill_switch.is_engaged();
@@ -196,6 +243,14 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             .collect();
 
         for (index, event) in events.into_iter().enumerate() {
+            // Each Account/AccountBatch/Connected event below can run a
+            // full engine cycle (incrementing `cycles`). Enforce the
+            // budget before every such cycle, not just at tick start.
+            if cycle_limit_reached(cycle_limit, cycles) {
+                bot.log_ws_tick_summary();
+                info!(cycles, "cycle limit reached; exiting");
+                return Ok(0);
+            }
             match event {
                 FeedEvent::Disconnected { provider, reason } => {
                     bot.store.mark_uncertain_external(format!(
@@ -364,5 +419,26 @@ impl Bot {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod cycle_limit_tests {
+    use super::cycle_limit_reached;
+
+    #[test]
+    fn max_cycles_budget_is_not_overshot() {
+        // RUN14 regression: `--max-cycles 4` reported cycles=5 because the
+        // check ran only at tick boundaries while one tick could run
+        // several event-driven cycles. The predicate itself must be
+        // exact at the boundary the in-loop check now uses.
+        assert!(!cycle_limit_reached(None, u64::MAX));
+        assert!(!cycle_limit_reached(Some(4), 0));
+        assert!(!cycle_limit_reached(Some(4), 1));
+        assert!(!cycle_limit_reached(Some(4), 3));
+        assert!(cycle_limit_reached(Some(4), 4));
+        assert!(cycle_limit_reached(Some(4), 5));
+        assert!(cycle_limit_reached(Some(1), 1));
+        assert!(!cycle_limit_reached(Some(1), 0));
     }
 }

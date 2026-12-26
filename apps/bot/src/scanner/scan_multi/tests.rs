@@ -1580,3 +1580,150 @@ fn dead_pool_blacklist_quarantines_only_offending_pool_and_expires() {
     ));
     assert!(blacklist.is_empty());
 }
+
+#[test]
+fn ws_initial_confirmation_waits_for_async_reconnect_and_isolates_failed_shards() {
+    let mut polls = 0usize;
+    let ready = super::run::wait_for_ws_shard_confirmations(
+        2,
+        Duration::from_millis(250),
+        Duration::from_millis(5),
+        || {
+            polls = polls.saturating_add(1);
+            polls >= 3
+        },
+    );
+    assert!(ready);
+    assert_eq!(polls, 3);
+
+    // Zero shards returns immediately without polling.
+    let mut zero_polls = 0usize;
+    assert!(super::run::wait_for_ws_shard_confirmations(
+        0,
+        Duration::from_millis(50),
+        Duration::from_millis(5),
+        || {
+            zero_polls = zero_polls.saturating_add(1);
+            false
+        }
+    ));
+    assert_eq!(zero_polls, 0);
+
+    // Timeout returns false when shards never confirm.
+    assert!(!super::run::wait_for_ws_shard_confirmations(
+        1,
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+        || false
+    ));
+
+    // Partial shard confirmation preserves healthy shard keys only.
+    let k1 = Pubkey::new_unique();
+    let k2 = Pubkey::new_unique();
+    let k3 = Pubkey::new_unique();
+    let confirmed =
+        super::run::confirmed_ws_keys_for_shards(&[vec![k1], vec![k2, k3]], &[false, true]);
+    assert!(!confirmed.contains(&k1));
+    assert!(confirmed.contains(&k2));
+    assert!(confirmed.contains(&k3));
+    assert_eq!(confirmed.len(), 2);
+}
+
+#[test]
+fn helius_gpa_v2_builds_cursor_request_and_parses_base64_page() {
+    use base64::Engine as _;
+
+    let program = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let account_key = Pubkey::new_unique();
+    let disc = [33u8, 11, 49, 98, 181, 101, 177, 13];
+
+    let req = super::discovery::build_gpa_v2_request(&program, &disc, 904, 2_500, Some("cursor-1"));
+    assert_eq!(req["method"], "getProgramAccountsV2");
+    assert_eq!(req["params"][0], program.to_string());
+    assert_eq!(req["params"][1]["limit"], 2_500);
+    assert_eq!(req["params"][1]["paginationKey"], "cursor-1");
+    assert_eq!(req["params"][1]["filters"][1]["dataSize"], 904);
+    assert!(super::discovery::is_helius_rpc_url(
+        "https://mainnet.helius-rpc.com/?api-key=redacted"
+    ));
+    assert!(!super::discovery::is_helius_rpc_url(
+        "https://api.mainnet-beta.solana.com"
+    ));
+
+    let payload = vec![1u8, 2, 3, 4, 5];
+    let page = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "accounts": [{
+                "pubkey": account_key.to_string(),
+                "account": {
+                    "lamports": 123456,
+                    "owner": owner.to_string(),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "data": [base64::engine::general_purpose::STANDARD.encode(&payload), "base64"]
+                }
+            }],
+            "paginationKey": "cursor-2"
+        }
+    });
+    let (accounts, next) = super::discovery::parse_gpa_v2_page(&page).expect("parse gpaV2 page");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].0, account_key);
+    assert_eq!(accounts[0].1.owner, owner);
+    assert_eq!(accounts[0].1.lamports, 123456);
+    assert_eq!(accounts[0].1.data, payload);
+    assert_eq!(next.as_deref(), Some("cursor-2"));
+
+    let rpc_err = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}});
+    assert!(super::discovery::parse_gpa_v2_page(&rpc_err).is_err());
+}
+
+#[test]
+fn helius_priority_fee_level_parser_uses_integer_ceil_without_floats() {
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554)),
+        Some(2554)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554.0)),
+        Some(2554)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554.01)),
+        Some(2555)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(-1)),
+        None
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!("1e5")),
+        None
+    );
+
+    let levels = serde_json::json!({
+        "low": 0.0,
+        "medium": 2554.0,
+        "high": 5943.2,
+        "veryHigh": 1000000.0
+    });
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 2_000),
+        Some(("low", 0))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 5_000),
+        Some(("medium", 2554))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 9_000),
+        Some(("high", 5944))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 9_500),
+        Some(("veryHigh", 1_000_000))
+    );
+}

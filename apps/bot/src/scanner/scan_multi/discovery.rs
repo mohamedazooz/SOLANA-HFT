@@ -480,6 +480,401 @@ fn configured_program_account_rpc_limits() -> Result<(Duration, u32), Box<dyn Er
         .map_err(Into::into)
 }
 
+/// Detect hard provider quota exhaustion (distinct from transient burst 429s)
+/// so discovery fails over immediately instead of burning retry budget.
+fn is_quota_exhausted_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("max usage reached")
+        || lower.contains("quota exceeded")
+        || lower.contains("credits exhausted")
+        || lower.contains("limit reached for your plan")
+}
+
+/// Detect errors caused by oversized/truncated unpaginated `getProgramAccounts`
+/// responses where official `dataSlice` (pubkey-only) + batched
+/// `getMultipleAccounts` is expected to succeed.
+fn is_large_response_or_decode_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("error decoding response body")
+        || lower.contains("response too large")
+        || lower.contains("deprioritized")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("eof while parsing")
+        || lower.contains("connection reset")
+}
+
+fn configured_discovery_max_hydrated_accounts() -> usize {
+    std::env::var("DISCOVERY_MAX_HYDRATED_ACCOUNTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+/// Official two-phase Solana discovery fallback:
+/// 1. `getProgramAccounts` with `dataSlice: { offset: 0, length: 0 }` (pubkey-only).
+/// 2. Batched `getMultipleAccounts` (100/batch) with provider rotation, pacing,
+///    and exact `owner` / `data_size` / `discriminator` re-validation.
+fn fetch_program_accounts_via_dataslice_and_gma(
+    rpc_urls: &[String],
+    skip_providers: &[bool],
+    program_id: Pubkey,
+    discriminator: &[u8],
+    data_size: usize,
+    request_timeout: Duration,
+    label: &str,
+) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, String> {
+    const GMA_BATCH_SIZE: usize = 100;
+    const GMA_MAX_ATTEMPTS_PER_PROVIDER: u32 = 2;
+
+    let mut local_skip = skip_providers.to_vec();
+    let pubkey_config = RpcProgramAccountsConfig {
+        filters: Some(vec![
+            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
+            RpcFilterType::DataSize(data_size as u64),
+        ]),
+        account_config: RpcAccountInfoConfig {
+            encoding: Some(UiAccountEncoding::Base64),
+            data_slice: Some(UiDataSliceConfig {
+                offset: 0,
+                length: 0,
+            }),
+            commitment: Some(CommitmentConfig::confirmed()),
+            min_context_slot: None,
+        },
+        with_context: Some(false),
+        sort_results: None,
+    };
+
+    let mut pubkeys: Option<Vec<Pubkey>> = None;
+    let mut phase1_errors = Vec::new();
+    for (provider_index, url) in rpc_urls.iter().enumerate() {
+        if local_skip.get(provider_index).copied().unwrap_or(false) {
+            continue;
+        }
+        let rpc = RpcClient::new_with_timeout_and_commitment(
+            url.clone(),
+            request_timeout,
+            CommitmentConfig::confirmed(),
+        );
+        match rpc.get_program_accounts_with_config(&program_id, pubkey_config.clone()) {
+            Ok(rows) => {
+                let keys = rows.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+                eprintln!(
+                    "{label}: dataSlice phase-1 via provider #{} returned {} matching pubkeys",
+                    provider_index + 1,
+                    keys.len()
+                );
+                pubkeys = Some(keys);
+                break;
+            }
+            Err(error) => {
+                let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                if is_quota_exhausted_error(&safe_error) {
+                    if let Some(flag) = local_skip.get_mut(provider_index) {
+                        *flag = true;
+                    }
+                }
+                phase1_errors.push(format!("provider #{}: {safe_error}", provider_index + 1));
+            }
+        }
+    }
+
+    let mut keys = pubkeys
+        .ok_or_else(|| format!("dataSlice phase-1 failed: {}", phase1_errors.join(" | ")))?;
+    let total_discovered = keys.len();
+    let max_hydrated = configured_discovery_max_hydrated_accounts();
+    if max_hydrated > 0 && keys.len() > max_hydrated {
+        eprintln!(
+            "{label}: DISCOVERY_MAX_HYDRATED_ACCOUNTS={max_hydrated} bounds hydration ({max_hydrated}/{total_discovered} pubkeys)"
+        );
+        keys.truncate(max_hydrated);
+    }
+
+    let mut hydrated = Vec::with_capacity(keys.len());
+    let mut missing = 0usize;
+    let mut mismatched = 0usize;
+    let mut provider_cursor = 0usize;
+    let total_batches = keys.len().div_ceil(GMA_BATCH_SIZE);
+
+    for (batch_idx, chunk) in keys.chunks(GMA_BATCH_SIZE).enumerate() {
+        let mut batch_done = false;
+        let mut batch_errors = Vec::new();
+        for offset in 0..rpc_urls.len() {
+            let provider_index = (provider_cursor + offset) % rpc_urls.len();
+            if local_skip.get(provider_index).copied().unwrap_or(false) {
+                continue;
+            }
+            let url = &rpc_urls[provider_index];
+            let rpc = RpcClient::new_with_timeout_and_commitment(
+                url.clone(),
+                request_timeout,
+                CommitmentConfig::confirmed(),
+            );
+            for attempt in 0..GMA_MAX_ATTEMPTS_PER_PROVIDER {
+                match rpc
+                    .get_multiple_accounts_with_commitment(chunk, CommitmentConfig::confirmed())
+                {
+                    Ok(response) => {
+                        for (idx, key) in chunk.iter().enumerate() {
+                            match response.value.get(idx).and_then(Option::as_ref) {
+                                Some(account)
+                                    if account.owner == program_id
+                                        && account.data.len() == data_size
+                                        && account.data.starts_with(discriminator) =>
+                                {
+                                    hydrated.push((*key, account.clone()));
+                                }
+                                Some(_) => mismatched += 1,
+                                None => missing += 1,
+                            }
+                        }
+                        provider_cursor = (provider_index + 1) % rpc_urls.len().max(1);
+                        batch_done = true;
+                        break;
+                    }
+                    Err(error) => {
+                        let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                        batch_errors.push(format!(
+                            "provider #{} attempt {}: {safe_error}",
+                            provider_index + 1,
+                            attempt + 1
+                        ));
+                        if is_quota_exhausted_error(&safe_error) {
+                            if let Some(flag) = local_skip.get_mut(provider_index) {
+                                *flag = true;
+                            }
+                            break;
+                        }
+                        if attempt + 1 < GMA_MAX_ATTEMPTS_PER_PROVIDER {
+                            std::thread::sleep(Duration::from_millis(400 * u64::from(attempt + 1)));
+                        }
+                    }
+                }
+            }
+            if batch_done {
+                break;
+            }
+        }
+        if !batch_done {
+            return Err(format!(
+                "dataSlice phase-2 getMultipleAccounts batch {}/{total_batches} failed: {}",
+                batch_idx + 1,
+                batch_errors.join(" | ")
+            ));
+        }
+        if (batch_idx + 1) % 20 == 0 || batch_idx + 1 == total_batches {
+            eprintln!(
+                "{label}: hydrated batch {}/{total_batches} (valid={}, missing={missing}, mismatched={mismatched})",
+                batch_idx + 1,
+                hydrated.len()
+            );
+        }
+        if batch_idx + 1 < total_batches {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    eprintln!(
+        "{label}: dataSlice+getMultipleAccounts complete: discovered={total_discovered}, requested={}, valid={}, missing={missing}, mismatched={mismatched}",
+        keys.len(),
+        hydrated.len()
+    );
+    Ok(hydrated)
+}
+
+const MAX_GPA_V2_PAGES: usize = 400;
+const DEFAULT_GPA_V2_PAGE_LIMIT: usize = 250;
+const GPA_V2_PAGE_PACING: Duration = Duration::from_millis(120);
+
+fn configured_gpa_v2_page_limit() -> usize {
+    std::env::var("HELIUS_GPA_V2_PAGE_LIMIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 10_000))
+        .unwrap_or(DEFAULT_GPA_V2_PAGE_LIMIT)
+}
+
+fn helius_gpa_v2_enabled() -> bool {
+    matches!(
+        std::env::var("HELIUS_GPA_V2_ENABLED")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+pub(super) fn is_helius_rpc_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("helius-rpc.com")
+}
+
+pub(super) fn build_gpa_v2_request(
+    program_id: &Pubkey,
+    discriminator: &[u8],
+    data_size: usize,
+    limit: usize,
+    pagination_key: Option<&str>,
+) -> Value {
+    let mut cfg = serde_json::json!({
+        "encoding": "base64",
+        "commitment": "confirmed",
+        "limit": limit,
+        "filters": [
+            {
+                "memcmp": {
+                    "offset": 0,
+                    "bytes": solana_sdk::bs58::encode(discriminator).into_string(),
+                }
+            },
+            {
+                "dataSize": data_size as u64,
+            }
+        ],
+    });
+    if let Some(key) = pagination_key.filter(|k| !k.is_empty()) {
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("paginationKey".to_string(), Value::String(key.to_string()));
+        }
+    }
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getProgramAccountsV2",
+        "params": [program_id.to_string(), cfg],
+    })
+}
+
+type AccountRow = (Pubkey, solana_sdk::account::Account);
+type GpaV2Page = (Vec<AccountRow>, Option<String>);
+
+pub(super) fn parse_gpa_v2_page(response: &Value) -> Result<GpaV2Page, String> {
+    use base64::Engine as _;
+
+    if let Some(err) = response.get("error") {
+        return Err(format!("RPC error: {err}"));
+    }
+    let result = response
+        .get("result")
+        .ok_or_else(|| "getProgramAccountsV2 response missing result".to_string())?;
+    let rows = result
+        .get("accounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "getProgramAccountsV2 response missing result.accounts array".to_string())?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pubkey_str = row
+            .get("pubkey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "getProgramAccountsV2 entry missing pubkey".to_string())?;
+        let pubkey = Pubkey::from_str(pubkey_str)
+            .map_err(|err| format!("invalid pubkey {pubkey_str}: {err}"))?;
+        let acc = row
+            .get("account")
+            .ok_or_else(|| format!("entry {pubkey} missing account object"))?;
+        let lamports = acc
+            .get("lamports")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("entry {pubkey} missing lamports"))?;
+        let owner_str = acc
+            .get("owner")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("entry {pubkey} missing owner"))?;
+        let owner = Pubkey::from_str(owner_str)
+            .map_err(|err| format!("entry {pubkey} invalid owner {owner_str}: {err}"))?;
+        let executable = acc
+            .get("executable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rent_epoch = acc.get("rentEpoch").and_then(Value::as_u64).unwrap_or(0);
+        let data_arr = acc
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("entry {pubkey} missing data tuple"))?;
+        let b64 = data_arr
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("entry {pubkey} missing base64 data string"))?;
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|err| format!("entry {pubkey} invalid base64 payload: {err}"))?;
+        parsed.push((
+            pubkey,
+            solana_sdk::account::Account {
+                lamports,
+                data,
+                owner,
+                executable,
+                rent_epoch,
+            },
+        ));
+    }
+    let next_key = result
+        .get("paginationKey")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((parsed, next_key))
+}
+
+fn fetch_program_accounts_v2(
+    url: &str,
+    program_id: Pubkey,
+    discriminator: &[u8],
+    data_size: usize,
+    request_timeout: Duration,
+) -> Result<(Vec<(Pubkey, solana_sdk::account::Account)>, usize), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(request_timeout))
+        .build()
+        .into();
+    let mut accounts = Vec::new();
+    let mut pagination_key: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        if pages >= MAX_GPA_V2_PAGES {
+            return Err(format!(
+                "getProgramAccountsV2 exceeded safety limit of {MAX_GPA_V2_PAGES} pages"
+            ));
+        }
+        let body = build_gpa_v2_request(
+            &program_id,
+            discriminator,
+            data_size,
+            configured_gpa_v2_page_limit(),
+            pagination_key.as_deref(),
+        );
+        let resp = agent
+            .post(url)
+            .send_json(&body)
+            .map_err(|err| err.to_string().replace(url, "<redacted-rpc-endpoint>"))?;
+        let json: Value = resp
+            .into_body()
+            .read_json()
+            .map_err(|err| err.to_string().replace(url, "<redacted-rpc-endpoint>"))?;
+        let (page, next_key) = parse_gpa_v2_page(&json)?;
+        let page_len = page.len();
+        accounts.extend(page);
+        pages = pages.saturating_add(1);
+        match next_key {
+            None => break,
+            Some(ref k) if pagination_key.as_deref() == Some(k.as_str()) => {
+                return Err("getProgramAccountsV2 repeated the same paginationKey cursor".into());
+            }
+            Some(_) if page_len == 0 => break,
+            Some(k) => {
+                pagination_key = Some(k);
+                if !GPA_V2_PAGE_PACING.is_zero() {
+                    std::thread::sleep(GPA_V2_PAGE_PACING);
+                }
+            }
+        }
+    }
+    Ok((accounts, pages))
+}
+
 pub(super) fn fetch_program_accounts(
     rpc_urls: &[String],
     program_id: Pubkey,
@@ -493,6 +888,46 @@ pub(super) fn fetch_program_accounts(
         rpc_urls.len(),
         request_timeout.as_millis()
     );
+    let mut failures = Vec::new();
+    let mut skip_providers = vec![false; rpc_urls.len()];
+    if helius_gpa_v2_enabled() {
+        for (provider_index, url) in rpc_urls.iter().enumerate() {
+            if !is_helius_rpc_url(url) {
+                continue;
+            }
+            match fetch_program_accounts_v2(
+                url,
+                program_id,
+                discriminator,
+                data_size,
+                request_timeout,
+            ) {
+                Ok((accounts, pages)) => {
+                    eprintln!(
+                        "{label}: provider #{} (getProgramAccountsV2) returned {} filtered accounts across {pages} page(s)",
+                        provider_index + 1,
+                        accounts.len()
+                    );
+                    return Ok(accounts);
+                }
+                Err(error) => {
+                    let safe_error = error.replace(url, "<redacted-rpc-endpoint>");
+                    let quota_exhausted = is_quota_exhausted_error(&safe_error);
+                    failures.push(format!(
+                        "provider #{} (gpaV2): {safe_error}",
+                        provider_index + 1
+                    ));
+                    if quota_exhausted {
+                        skip_providers[provider_index] = true;
+                        eprintln!(
+                            "{label}: provider #{} quota exhausted on getProgramAccountsV2; skipping retries on this provider",
+                            provider_index + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
     let config = RpcProgramAccountsConfig {
         filters: Some(vec![
             RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
@@ -507,8 +942,11 @@ pub(super) fn fetch_program_accounts(
         with_context: Some(false),
         sort_results: None,
     };
-    let mut failures = Vec::new();
+    let mut saw_large_or_decode_error = false;
     for (provider_index, url) in rpc_urls.iter().enumerate() {
+        if skip_providers[provider_index] {
+            continue;
+        }
         let rpc = RpcClient::new_with_timeout_and_commitment(
             url.clone(),
             request_timeout,
@@ -526,15 +964,46 @@ pub(super) fn fetch_program_accounts(
                 }
                 Err(error) => {
                     let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                    let quota_exhausted = is_quota_exhausted_error(&safe_error);
+                    if is_large_response_or_decode_error(&safe_error) {
+                        saw_large_or_decode_error = true;
+                    }
                     failures.push(format!(
                         "provider #{} attempt {}: {safe_error}",
                         provider_index + 1,
                         attempt + 1
                     ));
+                    if quota_exhausted {
+                        skip_providers[provider_index] = true;
+                        eprintln!(
+                            "{label}: provider #{} quota exhausted; skipping remaining retries on this provider",
+                            provider_index + 1
+                        );
+                        break;
+                    }
                     if attempt + 1 < attempts_per_provider {
                         std::thread::sleep(Duration::from_millis(750 * u64::from(attempt + 1)));
                     }
                 }
+            }
+        }
+    }
+    if saw_large_or_decode_error && skip_providers.iter().any(|skipped| !skipped) {
+        eprintln!(
+            "{label}: falling back to official dataSlice(0,0) + batched getMultipleAccounts discovery"
+        );
+        match fetch_program_accounts_via_dataslice_and_gma(
+            rpc_urls,
+            &skip_providers,
+            program_id,
+            discriminator,
+            data_size,
+            request_timeout,
+            label,
+        ) {
+            Ok(accounts) => return Ok(accounts),
+            Err(fallback_err) => {
+                failures.push(format!("dataSlice_fallback: {fallback_err}"));
             }
         }
     }
@@ -625,7 +1094,12 @@ pub(super) fn fetch_token_account_amounts(
                         break;
                     }
                     Err(error) => {
-                        last_error = Some(error.to_string());
+                        let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                        let quota_exhausted = is_quota_exhausted_error(&safe_error);
+                        last_error = Some(safe_error);
+                        if quota_exhausted {
+                            break;
+                        }
                         if attempt + 1 < MAX_ATTEMPTS_PER_PROVIDER {
                             let delay_ms = 500u64.saturating_mul(1u64 << attempt);
                             std::thread::sleep(Duration::from_millis(delay_ms));
@@ -673,17 +1147,41 @@ pub(super) fn fetch_token_account_amounts(
 enum VaultLiquidity {
     Funded { rank: u128 },
     Empty,
+    Dust,
     Unknown,
 }
 
+#[cfg(test)]
+#[cfg(test)]
 fn classify_vault_liquidity(x: Option<u64>, y: Option<u64>) -> VaultLiquidity {
+    classify_vault_liquidity_with_min(x, y, 0)
+}
+
+fn classify_vault_liquidity_with_min(
+    x: Option<u64>,
+    y: Option<u64>,
+    min_vault_raw: u64,
+) -> VaultLiquidity {
     match (x, y) {
-        (Some(x), Some(y)) if x > 0 && y > 0 => VaultLiquidity::Funded {
-            rank: u128::from(x) + u128::from(y),
-        },
+        (Some(x), Some(y)) if x > 0 && y > 0 => {
+            if min_vault_raw > 0 && (x < min_vault_raw || y < min_vault_raw) {
+                VaultLiquidity::Dust
+            } else {
+                VaultLiquidity::Funded {
+                    rank: u128::from(x) + u128::from(y),
+                }
+            }
+        }
         (Some(0), _) | (_, Some(0)) => VaultLiquidity::Empty,
         _ => VaultLiquidity::Unknown,
     }
+}
+
+fn configured_min_vault_raw() -> u64 {
+    std::env::var("SCAN_MIN_VAULT_RAW")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
 }
 
 fn vault_prefilter_fits_budget(unique_vault_accounts: usize, max_accounts: usize) -> bool {
@@ -728,11 +1226,10 @@ pub(super) fn filter_pools_without_vault_liquidity(
         }
     }
 
-    // Avoid turning a broad on-chain inventory scan into hundreds of
-    // sequential RPC round trips. If the prefilter domain is too large, defer
-    // balance validation to the bounded exact-quote path, which already loads
-    // and validates each route's actual vault accounts from one coherent view.
-    const DEFAULT_MAX_PREFILTER_KEYS: usize = 1_000;
+    // Raise default prefilter cap so broad on-chain inventories actually drop
+    // confirmed-empty and dust pools in bounded 100-account batches instead of
+    // deferring the entire filter at >500 pools.
+    const DEFAULT_MAX_PREFILTER_KEYS: usize = 20_000;
     const MAX_PREFILTER_KEYS: usize = 50_000;
     let max_prefilter_keys = std::env::var("SCAN_TOKEN_ACCOUNT_PREFILTER_MAX_KEYS")
         .ok()
@@ -740,6 +1237,7 @@ pub(super) fn filter_pools_without_vault_liquidity(
         .filter(|value| *value > 0)
         .unwrap_or(DEFAULT_MAX_PREFILTER_KEYS)
         .min(MAX_PREFILTER_KEYS);
+    let min_vault_raw = configured_min_vault_raw();
     let prefilter_pool_count = checked.iter().filter(|needs_check| **needs_check).count();
     vault_keys.sort_unstable();
     vault_keys.dedup();
@@ -761,9 +1259,10 @@ pub(super) fn filter_pools_without_vault_liquidity(
         .clamp(1, 100);
     let batch_count = vault_keys.len().div_ceil(batch_size);
     eprintln!(
-        "On-chain vault liquidity prefilter starting: pools_to_check={}, unique_vault_accounts={}, batch_size={}, batches={}, timeout_per_batch=20s",
+        "On-chain vault liquidity prefilter starting: pools_to_check={}, unique_vault_accounts={}, min_vault_raw={}, batch_size={}, batches={}, timeout_per_batch=20s",
         prefilter_pool_count,
         vault_keys.len(),
+        min_vault_raw,
         batch_size,
         batch_count
     );
@@ -771,17 +1270,19 @@ pub(super) fn filter_pools_without_vault_liquidity(
     let amounts = fetch_token_account_amounts(rpc_urls, &vault_keys)?;
     let mut kept = Vec::with_capacity(pools.len());
     let mut dropped_empty = 0usize;
+    let mut dropped_dust = 0usize;
     let mut unknown_vaults = 0usize;
     for (mut pool, needs_check) in pools.into_iter().zip(checked) {
         if needs_check {
             let x = amounts.get(&pool.vault_x).copied().flatten();
             let y = amounts.get(&pool.vault_y).copied().flatten();
-            match classify_vault_liquidity(x, y) {
+            match classify_vault_liquidity_with_min(x, y, min_vault_raw) {
                 VaultLiquidity::Funded { rank } => {
                     pool.rank = rank;
                     kept.push(pool);
                 }
                 VaultLiquidity::Empty => dropped_empty += 1,
+                VaultLiquidity::Dust => dropped_dust += 1,
                 VaultLiquidity::Unknown => {
                     unknown_vaults += 1;
                     kept.push(pool);
@@ -791,7 +1292,14 @@ pub(super) fn filter_pools_without_vault_liquidity(
             kept.push(pool);
         }
     }
-    Ok((kept, dropped_empty, unknown_vaults))
+    eprintln!(
+        "On-chain vault liquidity prefilter complete: kept={}, dropped_empty={}, dropped_dust={}, unknown_vaults={}",
+        kept.len(),
+        dropped_empty,
+        dropped_dust,
+        unknown_vaults
+    );
+    Ok((kept, dropped_empty + dropped_dust, unknown_vaults))
 }
 
 /// Keep at most `limit` pools per DEX family, prioritized by measured
@@ -1266,7 +1774,8 @@ mod program_account_rpc_limit_tests {
 #[cfg(test)]
 mod vault_liquidity_tests {
     use super::{
-        classify_vault_liquidity, decode_initialized_token_account_amount, VaultLiquidity,
+        classify_vault_liquidity, classify_vault_liquidity_with_min,
+        decode_initialized_token_account_amount, VaultLiquidity,
     };
     use solana_pubkey::Pubkey;
 
@@ -1291,6 +1800,14 @@ mod vault_liquidity_tests {
         assert_eq!(
             classify_vault_liquidity(Some(10), Some(20)),
             VaultLiquidity::Funded { rank: 30 }
+        );
+        assert_eq!(
+            classify_vault_liquidity_with_min(Some(10), Some(20), 15),
+            VaultLiquidity::Dust
+        );
+        assert_eq!(
+            classify_vault_liquidity_with_min(Some(20), Some(20), 15),
+            VaultLiquidity::Funded { rank: 40 }
         );
     }
 
@@ -1323,7 +1840,10 @@ mod vault_liquidity_tests {
 
 #[cfg(test)]
 mod devnet_inventory_cache_tests {
-    use super::validate_devnet_inventory_cache_age;
+    use super::{
+        is_large_response_or_decode_error, is_quota_exhausted_error,
+        validate_devnet_inventory_cache_age,
+    };
     use serde_json::json;
 
     fn valid_manifest(generated_at: u64) -> serde_json::Value {
@@ -1364,5 +1884,23 @@ mod devnet_inventory_cache_tests {
 
         let stale = valid_manifest(9_000);
         assert!(validate_devnet_inventory_cache_age(&stale, 10_000, 120).is_err());
+    }
+
+    #[test]
+    fn classifies_quota_exhaustion_and_large_gpa_errors() {
+        assert!(is_quota_exhausted_error(
+            "HTTP status client error (429 Too Many Requests): max usage reached"
+        ));
+        assert!(is_quota_exhausted_error("credits exhausted for plan"));
+        assert!(!is_quota_exhausted_error(
+            "429 rate limited, retry after 1s"
+        ));
+        assert!(is_large_response_or_decode_error(
+            "error decoding response body"
+        ));
+        assert!(is_large_response_or_decode_error(
+            "operation timed out after 20s"
+        ));
+        assert!(!is_large_response_or_decode_error("Invalid param: Invalid"));
     }
 }

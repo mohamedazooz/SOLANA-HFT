@@ -94,6 +94,30 @@ fn token_2022_mint_bytes_with_unmodeled_extension(
     data
 }
 
+fn token_2022_mint_bytes_paused() -> Vec<u8> {
+    use spl_token_2022::extension::{
+        pausable::PausableConfig, BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use spl_token_2022::state::Mint;
+
+    let len = ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::Pausable])
+        .expect("mint len");
+    let mut data = vec![0u8; len];
+    {
+        let mut state =
+            StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninitialized");
+        state.base.is_initialized = true;
+        state.base.decimals = 6;
+        state.pack_base();
+        state.init_account_type().expect("account type");
+        let config = state
+            .init_extension::<PausableConfig>(true)
+            .expect("pausable config");
+        config.paused = true.into();
+    }
+    data
+}
+
 fn token_2022_mint_bytes_with_transfer_hook(supply: u64, decimals: u8) -> Vec<u8> {
     let mut data = classic_mint_bytes(supply, decimals);
     data.extend_from_slice(&[0u8; 83]);
@@ -1153,6 +1177,45 @@ fn quote_crosses_the_minus_seventy_to_minus_seventy_one_array_boundary_downward(
 }
 
 #[test]
+fn boundary_truncated_walk_requires_bitmap_extension_instead_of_illiquidity() {
+    // RUN14 follow-up: active array is 511 (last internal array). A Y->X
+    // quote larger than array 511's Y liquidity exhausts the loaded arrays
+    // because commons stops at the internal bitmap edge without an
+    // extension. The adapter must demand the extension account (whose
+    // arrays 512+ may hold the missing liquidity), not report the pool
+    // as illiquid.
+    let active_bin = 70 * 511;
+    let f = custom_fixture(
+        active_bin,
+        &[(511, vec![(active_bin, 0, 100, Q64_64_ONE)])],
+        |_| {},
+        None,
+        None,
+    );
+    let ext_key = commons::derive_bin_array_bitmap_extension(f.pool).0;
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_000, SwapForY::Y_TO_X)
+        .expect_err("exhausting the boundary array without extension must reject");
+    assert!(
+        err.to_string().contains(&ext_key.to_string()),
+        "expected MissingAccount for bitmap extension {ext_key}, got: {err}"
+    );
+
+    // Same shape away from the boundary stays a plain liquidity rejection:
+    // active array 0, quote exceeds its liquidity, no truncation involved.
+    let f = custom_fixture(0, &[(0, vec![(0, 0, 100, Q64_64_ONE)])], |_| {}, None, None);
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_000, SwapForY::Y_TO_X)
+        .expect_err("exhausting internal liquidity must reject");
+    assert!(
+        !err.to_string().contains("required account"),
+        "internal exhaustion must not demand the extension account, got: {err}"
+    );
+}
+
+#[test]
 fn bitmap_extension_serves_negative_arrays_below_the_base_bitmap() {
     // Active id -35910 is the first bin of array -513, outside the base
     // bitmap (which covers arrays -512..=511). The extension's negative
@@ -1812,7 +1875,11 @@ fn token_2022_unsupported_extensions_and_malformed_tlv_are_rejected() {
 }
 
 #[test]
-fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
+fn token_2022_pausable_and_scaled_ui_extensions_are_supported_in_live_state() {
+    // Pausable (unpaused) and ScaledUiAmount are passive for raw-amount
+    // quoting: ScaledUiAmount scales display amounts only, and an
+    // unpaused mint transfers normally. Both must quote. A *paused* mint
+    // rejects every transfer on-chain, so it stays fail-closed.
     let f = build_fixture(false);
     let lb_pair = f
         .adapter
@@ -1823,11 +1890,7 @@ fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
     let mut lb_data = LB_PAIR_DISC.to_vec();
     lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair_mod));
 
-    for ext in [
-        spl_token_2022::extension::ExtensionType::Pausable,
-        spl_token_2022::extension::ExtensionType::ScaledUiAmount,
-    ] {
-        let mint_data = token_2022_mint_bytes_with_unmodeled_extension(ext);
+    let view_with_mint = |mint_data: Vec<u8>| {
         let mut snaps = f
             .view
             .keys()
@@ -1843,17 +1906,35 @@ fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
                 snapshot.owner = spl_token_2022::ID;
             }
         }
+        view_from(snaps)
+    };
 
-        let error = f
+    for ext in [
+        spl_token_2022::extension::ExtensionType::Pausable,
+        spl_token_2022::extension::ExtensionType::ScaledUiAmount,
+    ] {
+        let mint_data = token_2022_mint_bytes_with_unmodeled_extension(ext);
+        let quote = f
             .adapter
-            .quote_exact_in(&f.pool, &view_from(snaps), 1_000, SwapForY::X_TO_Y)
-            .expect_err("unmodeled Token-2022 extensions must fail closed");
-        let message = error.to_string();
-        assert!(
-            message.contains("unsupported Token-2022 extension") && message.contains(&format!("{ext:?}")),
-            "extension must be decoded and rejected by name, not treated as malformed TLV: {message}"
-        );
+            .quote_exact_in(&f.pool, &view_with_mint(mint_data), 1_000, SwapForY::X_TO_Y)
+            .unwrap_or_else(|e| panic!("{ext:?} in live state must be supported: {e}"));
+        assert!(quote.amount_out > 0, "{ext:?} quote must produce output");
     }
+
+    let error = f
+        .adapter
+        .quote_exact_in(
+            &f.pool,
+            &view_with_mint(token_2022_mint_bytes_paused()),
+            1_000,
+            SwapForY::X_TO_Y,
+        )
+        .expect_err("a paused mint must fail closed");
+    let message = error.to_string();
+    assert!(
+        message.contains("paused (Pausable extension)"),
+        "paused mint must be rejected by name: {message}"
+    );
 }
 
 #[test]

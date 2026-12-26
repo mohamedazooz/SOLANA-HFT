@@ -186,6 +186,19 @@ fn raydium_mint_extension_allowed(extension: ExtensionType) -> bool {
             | ExtensionType::TokenMetadata
             | ExtensionType::InterestBearingConfig
             | ExtensionType::ScaledUiAmount
+            // Passive capabilities that never alter transfer amounts or
+            // quote math for ordinary token accounts (mirrors the DLMM
+            // adapter): PermanentDelegate (delegate may move tokens,
+            // amounts unchanged), ConfidentialTransferMint (mint-level
+            // config only; ordinary accounts stay non-confidential),
+            // CpiGuard (privileged-op restriction, transfers unaffected).
+            // Pausable/DefaultAccountState are allowed here but gated on
+            // their decoded state in `decode_mint_with_registry`.
+            | ExtensionType::PermanentDelegate
+            | ExtensionType::ConfidentialTransferMint
+            | ExtensionType::CpiGuard
+            | ExtensionType::Pausable
+            | ExtensionType::DefaultAccountState
     )
 }
 
@@ -275,6 +288,42 @@ fn decode_mint_with_registry<'a>(
                 )));
             }
         }
+        // State-carrying extensions are admitted only in their live state,
+        // in every registry mode: a paused mint rejects all transfers, and
+        // a non-initialized default account state would strand the swap
+        // composer's freshly created ATAs.
+        if extension_types.contains(&ExtensionType::Pausable) {
+            let config = unpacked
+                .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_pausable_config",
+                        reason: format!("{}: {error}", snap.pubkey),
+                    })
+                })?;
+            if config.paused.0 != 0 {
+                return Err(ArbError::Protocol(format!(
+                    "mint {} is paused (Pausable extension); transfers would fail",
+                    snap.pubkey
+                )));
+            }
+        }
+        if extension_types.contains(&ExtensionType::DefaultAccountState) {
+            let state = unpacked
+                .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_default_account_state",
+                        reason: format!("{}: {error}", snap.pubkey),
+                    })
+                })?;
+            if state.state != AccountState::Initialized as u8 {
+                return Err(ArbError::Protocol(format!(
+                    "mint {} creates non-initialized Token-2022 accounts; the swap composer cannot thaw the user's token account",
+                    snap.pubkey
+                )));
+            }
+        }
         if !registry_ok {
             if let Some(blocked) = extension_types
                 .iter()
@@ -282,7 +331,7 @@ fn decode_mint_with_registry<'a>(
                 .find(|extension| !raydium_mint_extension_allowed(*extension))
             {
                 return Err(ArbError::Protocol(format!(
-                    "mint {} has unsupported Token-2022 extension {blocked:?}; Raydium allow-list is TransferFeeConfig, MetadataPointer, TokenMetadata, InterestBearingConfig, ScaledUiAmount",
+                    "mint {} has unsupported Token-2022 extension {blocked:?}; Raydium allow-list is TransferFeeConfig, MetadataPointer, TokenMetadata, InterestBearingConfig, ScaledUiAmount, PermanentDelegate, ConfidentialTransferMint, CpiGuard, plus Pausable/DefaultAccountState in their live (unpaused/initialized) states",
                     snap.pubkey
                 )));
             }
@@ -445,7 +494,11 @@ mod transfer_hook_revocation_tests {
     }
 
     #[test]
-    fn decode_mint_rejects_disallowed_token2022_extensions() {
+    fn decode_mint_rejects_non_transferable_and_accepts_passive_extensions() {
+        // NonTransferable actively blocks every transfer and stays rejected.
+        // ConfidentialTransferMint/PermanentDelegate/Pausable(unpaused) are
+        // passive for raw-amount quoting and are accepted (paused is
+        // covered by its own rejection path in decode).
         use crate::decode_mint;
         use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
         use spl_token_2022::extension::{
@@ -501,10 +554,17 @@ mod transfer_hook_revocation_tests {
                 provider: ProviderId::new("test"),
                 received_at_ns: UnixTimestampNs(0),
             };
-            assert!(
-                decode_mint(&snap, &spl_token_2022::ID).is_err(),
-                "expected {ext:?} to be rejected"
-            );
+            if ext == ExtensionType::NonTransferable {
+                assert!(
+                    decode_mint(&snap, &spl_token_2022::ID).is_err(),
+                    "expected {ext:?} to be rejected"
+                );
+            } else {
+                assert!(
+                    decode_mint(&snap, &spl_token_2022::ID).is_ok(),
+                    "expected passive {ext:?} (live state) to be accepted"
+                );
+            }
         }
     }
 
@@ -575,7 +635,10 @@ mod transfer_hook_revocation_tests {
     }
 
     #[test]
-    fn decode_mint_rejects_default_account_state_without_registry() {
+    fn decode_mint_accepts_initialized_default_account_state_with_and_without_registry() {
+        // DefaultAccountState=Initialized is live-state-safe (new ATAs are
+        // created initialized), so it is accepted even without the
+        // SupportMintAssociated registry; the registry path stays ok.
         use crate::decode_mint;
         use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
         use spl_token_2022::extension::{
@@ -611,7 +674,7 @@ mod transfer_hook_revocation_tests {
             provider: ProviderId::new("test"),
             received_at_ns: UnixTimestampNs(0),
         };
-        assert!(decode_mint(&snap, &spl_token_2022::ID).is_err());
+        assert!(decode_mint(&snap, &spl_token_2022::ID).is_ok());
 
         let registry_key = crate::support_mint_pda(&crate::CPMM_PROGRAM_ID, &mint);
         let mut registry = vec![0u8; crate::SUPPORT_MINT_ASSOCIATED_LEN];

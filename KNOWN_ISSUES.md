@@ -4,6 +4,38 @@ Each finding: ID, severity, file/line, evidence, status. Baseline `1c11b813`.
 Earlier-session findings (fixed at prior baselines) are kept at the bottom for
 history; their baselines are noted inline.
 
+## Engines review 2026-12-24 (vs solana-info plan of record)
+
+Full matrix: `docs/audit/ENGINES-REVIEW-2026-12-24.md`. Shadow-only pass;
+no signing/submission code paths enabled; mainnet-live remains hard-blocked.
+
+### O-002 · S3 · `FeeLedger` totals used unchecked `sum()` — **RESOLVED**
+- **Where:** `crates/arb-types/src/lib.rs::FeeLedger::{total_for,total_lamports}`.
+- **Evidence:** Plain `Iterator::sum()` over `u128` wraps on overflow in
+  release builds, so a corrupt/hostile ledger could total to a small
+  "cheap" value downstream. Same shape as the solana-info ledger audit fix.
+- **Fix:** Saturating accumulation (`u128::MAX` clamp, fail-visible).
+- **Test:** `fee_ledger_totals_saturate_instead_of_wrapping` (arb-types, passes).
+
+### L-005 · DW-B fee-decay has no live trigger evidence (carried)
+- **Where:** `crates/arb-strategy/src/fee_decay.rs` (new this pass).
+- **Evidence:** Scheduling model is unit-proven (3-regime decay, watchlist
+  eviction/pop) against KB `04-dynamic-fees.md`; solana-info's bounded live
+  runs found zero profitable routes, so no decay trigger has fired live in
+  either repo. Projections remain scheduling heuristics only — the
+  authoritative fee is always a fresh adapter requote at trigger time.
+
+### Verified-in-this-pass (no code change; analogues absent in HFT)
+- Flash fee subtracted exactly once at plan level — regression test
+  `flash_fee_is_subtracted_exactly_once_in_plan_net` (arb-strategy).
+- `borrow_index` via `u8::try_from` in both arb-tx composers (no truncation).
+- Kamino `lending_market_authority` derived directly; no silent fallback.
+- V1 priority fee from landed totals (`arb-executor/src/v1_priority.rs`);
+  CU limit is never an input.
+- Scanner FIFO caches + funnel counts: regression tests pass
+  (`cargo test -p bot evict` 3 passed; `funnel` 1 passed). Live-evidence
+  gates in `docs/SCANNER_RELIABILITY_TODO.md` remain OPEN by design.
+
 ## Fixed 2026-12-22 (all-adapters/canary execution, gate G1)
 
 ### O-001 · S1 · `sendTransaction` blind-retried after ambiguous failure — **FIXED**

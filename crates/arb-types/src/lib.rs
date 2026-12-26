@@ -279,19 +279,20 @@ impl FeeLedger {
     }
 
     pub fn total_for(&self, mint: &Pubkey) -> u128 {
+        // Saturating accumulation: an overflowing ledger must clamp at
+        // u128::MAX (fail-visible in callers' comparisons), never wrap
+        // around to a small total that looks cheap.
         self.entries
             .iter()
             .filter(|e| &e.mint == mint)
-            .map(|e| e.raw)
-            .sum()
+            .fold(0u128, |acc, e| acc.saturating_add(e.raw))
     }
 
     pub fn total_lamports(&self) -> u128 {
         self.entries
             .iter()
             .filter(|e| e.component.lamports_denominated())
-            .map(|e| e.raw)
-            .sum()
+            .fold(0u128, |acc, e| acc.saturating_add(e.raw))
     }
 
     /// Remove only lamport-denominated entries so external costs can be
@@ -427,5 +428,35 @@ mod tests {
         ledger.add(FeeComponent::PriorityFeeLamports, 5_000, Pubkey::default());
         assert_eq!(ledger.total_for(&mint), 1_001);
         assert_eq!(ledger.total_lamports(), 5_000);
+    }
+
+    #[test]
+    fn fee_ledger_totals_saturate_instead_of_wrapping() {
+        // Two near-max raw entries must clamp at u128::MAX, never wrap to a
+        // small total that downstream profit math would read as "cheap".
+        let mint = Pubkey::new_unique();
+        let mut ledger = FeeLedger::new();
+        ledger.push(FeeEntry {
+            component: FeeComponent::Other,
+            raw: u128::MAX,
+            mint,
+        });
+        ledger.push(FeeEntry {
+            component: FeeComponent::Other,
+            raw: 1,
+            mint,
+        });
+        ledger.push(FeeEntry {
+            component: FeeComponent::NetworkFeeLamports,
+            raw: u128::MAX,
+            mint: Pubkey::default(),
+        });
+        ledger.push(FeeEntry {
+            component: FeeComponent::NetworkFeeLamports,
+            raw: u128::MAX,
+            mint: Pubkey::default(),
+        });
+        assert_eq!(ledger.total_for(&mint), u128::MAX);
+        assert_eq!(ledger.total_lamports(), u128::MAX);
     }
 }

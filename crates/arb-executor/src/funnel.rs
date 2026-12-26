@@ -115,6 +115,37 @@ impl DiscoveryFunnel {
         }
     }
 
+    /// Saturating decrement used when a later, more authoritative
+    /// repricing (measured-CU priority fee in `run_once`) revokes a
+    /// verdict previously counted by `evaluate_loop_opportunity`.
+    /// Without this, `above_min_profit`/`execution_eligible` stay
+    /// positive for a route whose final net profit is below the
+    /// threshold, contradicting the cycle's `best_net_profit_raw`
+    /// (RUN14 funnel inconsistency).
+    fn decrement(counter: &AtomicU64) {
+        let mut current = counter.load(Ordering::Relaxed);
+        while current > 0 {
+            match counter.compare_exchange_weak(
+                current,
+                current.saturating_sub(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Revoke the three counters incremented when a plan was first
+    /// judged profitable + risk-passed + execution-eligible, after a
+    /// measured-CU reprice drops its net profit below the minimum.
+    pub fn revoke_execution_eligible(&self) {
+        Self::decrement(&self.above_min_profit);
+        Self::decrement(&self.risk_pass);
+        Self::decrement(&self.execution_eligible);
+    }
+
     pub fn snapshot(&self) -> DiscoveryFunnelSnapshot {
         DiscoveryFunnelSnapshot {
             loops_ready: self.loops_ready.load(Ordering::Relaxed),
@@ -171,5 +202,34 @@ impl DiscoveryFunnel {
             self.exact_priced.load(Ordering::Relaxed),
             self.above_min_profit.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscoveryFunnel, Ordering};
+
+    #[test]
+    fn revoke_execution_eligible_decrements_and_saturates() {
+        let funnel = DiscoveryFunnel::default();
+        // Revoking an empty funnel must saturate at zero, never wrap.
+        funnel.revoke_execution_eligible();
+        let snap = funnel.snapshot();
+        assert_eq!(snap.above_min_profit, 0);
+        assert_eq!(snap.risk_pass, 0);
+        assert_eq!(snap.execution_eligible, 0);
+
+        funnel.above_min_profit.store(2, Ordering::Relaxed);
+        funnel.risk_pass.store(2, Ordering::Relaxed);
+        funnel.execution_eligible.store(2, Ordering::Relaxed);
+        funnel.revoke_execution_eligible();
+        let snap = funnel.snapshot();
+        assert_eq!(snap.above_min_profit, 1);
+        assert_eq!(snap.risk_pass, 1);
+        assert_eq!(snap.execution_eligible, 1);
+        // Invariant: eligible can never exceed risk-passed can never
+        // exceed above-min-profit on the same cohort.
+        assert!(snap.execution_eligible <= snap.risk_pass);
+        assert!(snap.risk_pass <= snap.above_min_profit);
     }
 }

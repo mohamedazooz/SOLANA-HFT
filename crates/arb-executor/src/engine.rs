@@ -359,7 +359,7 @@ impl Engine {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match self
                 .store
-                .bundle_live(&with_clock, optional_keys, &clock_id, &guard)
+                .bundle_live(&with_clock, optional_keys, &clock_id, &guard, 0)
             {
                 Ok(view) => return Ok(view),
                 Err(ArbError::State(arb_errors::StateError::Uncertain))
@@ -367,10 +367,34 @@ impl Engine {
                 Err(err) => return Err(err),
             }
         }
+        // Optional accounts must never poison a coherent required bundle:
+        // a stale optional snapshot hydrated by an earlier batch (minutes
+        // and hundreds of slots old) previously made every same-slot
+        // bundle reject as incoherent even though the required set was
+        // fetched atomically this round. Include an optional key only
+        // when its stored slot lies inside the required keys' slot range,
+        // so inclusion can never widen the spread. Excluded optionals are
+        // simply absent from the view; adapters that truly need them
+        // reject at quote time with a classified missing-account reason.
         let mut fallback_keys = keys.to_vec();
+        let required_slot_range = keys
+            .iter()
+            .filter_map(|key| self.store.get(key).map(|snap| snap.slot.0))
+            .fold(None::<(u64, u64)>, |acc, slot| {
+                Some(match acc {
+                    None => (slot, slot),
+                    Some((min, max)) => (min.min(slot), max.max(slot)),
+                })
+            });
         for key in optional_keys {
-            if self.store.get(key).is_some() {
-                fallback_keys.push(*key);
+            if let Some(snap) = self.store.get(key) {
+                let slot_consistent = match required_slot_range {
+                    Some((min, max)) => (min..=max).contains(&snap.slot.0),
+                    None => false,
+                };
+                if slot_consistent && !fallback_keys.contains(key) {
+                    fallback_keys.push(*key);
+                }
             }
         }
         self.store.bundle(
@@ -402,17 +426,6 @@ impl Engine {
         self
     }
 
-    pub(crate) fn resolve_tip_floor_lamports(&self) -> Option<u64> {
-        let source = self.tip_floor_source.as_ref()?;
-        match source.tip_floor_lamports() {
-            Ok(floor) => floor,
-            Err(err) => {
-                tracing::warn!(error = %err, "tip floor source failed while reading lamports floor");
-                None
-            }
-        }
-    }
-
     pub(crate) fn resolve_tip_floor_snapshot(&self) -> Option<crate::tip_floor::TipFloorSnapshot> {
         let source = self.tip_floor_source.as_ref()?;
         match source.tip_floor_snapshot() {
@@ -421,6 +434,34 @@ impl Engine {
                 tracing::warn!(error = %err, "tip floor source failed while reading snapshot");
                 None
             }
+        }
+    }
+
+    /// Returns the configured market percentile floor only when the snapshot
+    /// is fresh at `now_ms`. Stale or unavailable snapshots yield `None` so
+    /// sizing never mistakes old auction data for a competitive bid.
+    pub(crate) fn resolve_fresh_tip_floor_lamports(&self, now_ms: u64) -> Option<u64> {
+        let snapshot = self.resolve_tip_floor_snapshot()?;
+        if snapshot.is_stale(now_ms) {
+            return None;
+        }
+        Some(snapshot.percentile_lamports(self.strategy.jito_target_percentile_bps))
+    }
+
+    /// Shared Jito tip policy used consistently across loop evaluation,
+    /// multi-hop selection, and pre-dispatch `gate_jito_tip`.
+    pub(crate) fn jito_tip_strategy(&self) -> JitoTipStrategy {
+        JitoTipStrategy {
+            target_percentile_bps: self.strategy.jito_target_percentile_bps,
+            min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
+            max_tip_lamports: self.risk.max_tip_lamports,
+            max_profit_share_bps: self
+                .strategy
+                .jito_tip_profit_bps
+                .unwrap_or(0)
+                .min(self.strategy.jito_max_tip_share_bps),
+            min_tip_per_cu_micro_lamports: 0,
+            ema_weight_bps: self.strategy.jito_tip_ema_weight_bps,
         }
     }
 
@@ -448,18 +489,7 @@ impl Engine {
                         "failed to convert gross profit {gross_profit_raw} raw to lamports with ratio {raw_per_lamport:?}"
                     )))
                 })?;
-        let tip_strategy = JitoTipStrategy {
-            target_percentile_bps: self.strategy.jito_target_percentile_bps,
-            min_tip_lamports: MIN_BUNDLE_TIP_LAMPORTS,
-            max_tip_lamports: self.risk.max_tip_lamports,
-            max_profit_share_bps: self
-                .strategy
-                .jito_tip_profit_bps
-                .unwrap_or(0)
-                .min(self.strategy.jito_max_tip_share_bps),
-            min_tip_per_cu_micro_lamports: 0,
-            ema_weight_bps: self.strategy.jito_tip_ema_weight_bps,
-        };
+        let tip_strategy = self.jito_tip_strategy();
         let snapshot = self.resolve_tip_floor_snapshot();
         match select_jito_tip(
             snapshot.as_ref(),
@@ -560,22 +590,53 @@ impl Engine {
         // optional: once hydrated, that account reveals the directional
         // TickArrays required by the exact quote.
         for _ in 0..max_rounds {
-            let mut available_keys = vec![
+            let mut available_required = vec![
                 loop_def.flash_reserve,
                 loop_def.loan_mint,
                 loop_def.pool_a,
                 loop_def.pool_b,
             ];
-            available_keys.extend(
+            available_required.extend(
                 keys.required
                     .iter()
-                    .chain(keys.optional.iter())
                     .filter(|key| self.store.get(key).is_some())
                     .copied(),
             );
-            available_keys.sort_unstable();
-            available_keys.dedup();
-            let view = self.bundle_keys(&available_keys, &[], bootstrap.clock)?;
+            available_required.sort_unstable();
+            available_required.dedup();
+            // Present optional accounts are offered as optional (slot-
+            // consistency filtered inside `bundle_keys`), so a stale
+            // optional snapshot from an earlier hydration batch cannot
+            // make the required bundle incoherent; fresh optionals still
+            // expand discovery exactly as before.
+            let available_optional: Vec<solana_pubkey::Pubkey> = keys
+                .optional
+                .iter()
+                .filter(|key| self.store.get(key).is_some())
+                .copied()
+                .collect();
+            let view = match self.bundle_keys(
+                &available_required,
+                &available_optional,
+                bootstrap.clock,
+            ) {
+                Ok(view) => view,
+                // Enrichment is best-effort: present-in-store keys may span
+                // hydration batches at very different slots (initial
+                // snapshot vs per-loop rebuild waves), which is incoherent
+                // as a bundle but says nothing about the bootstrap-derived
+                // key set. Return that set; HTTP fetch rounds unify the
+                // slots and a later discovery call can enrich then.
+                // Genuine missing/uncertain errors still propagate.
+                Err(err @ ArbError::Snapshot(arb_types::SnapshotRejection::Incoherent { .. })) => {
+                    tracing::debug!(
+                        error = %err,
+                        "discovery enrichment bundle incoherent; continuing with bootstrap-derived keys"
+                    );
+                    return Ok(keys);
+                }
+                Err(err) => return Err(err),
+            };
             let next_keys = self.discover_keys_once(loop_def, &view)?;
             if next_keys == keys {
                 return Ok(keys);
@@ -773,13 +834,50 @@ impl Engine {
         let limits = TxExecutionLimits::from(&effective_risk);
         let effective_staleness = self.effective_max_staleness_slots();
 
-        let tip_lamports = self.gate_jito_tip(
+        let gated_tip_lamports = self.gate_jito_tip(
             tip_lamports,
             plan.gross_profit_raw,
             raw_per_lamport,
             limits.compute_unit_limit,
             arb_types::now_unix_ns().0 / 1_000_000,
         )?;
+        // `gate_jito_tip` may raise the tip to the market floor after
+        // `evaluate_loop_opportunity` already repriced and counted the
+        // plan. Reprice immediately (all CU modes, not only Measured)
+        // and revoke the funnel verdict if the gated tip breaks the
+        // floor — otherwise execution proceeds on a stale net profit.
+        if gated_tip_lamports != tip_lamports {
+            let gated_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports: gated_tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&gated_costs)?;
+            if plan.net_profit_raw <= 0 || plan.net_profit_raw < min_required_profit_raw {
+                self.funnel.revoke_execution_eligible();
+                evaluation.stage = OpportunityStage::ProfitCalculated;
+                evaluation.breakdown = breakdown_from_plan(
+                    &plan,
+                    self.lamports_per_signature,
+                    priority_fee_lamports,
+                    gated_tip_lamports,
+                    min_required_profit_raw,
+                    plan.provenance.slot.0,
+                    "below_min_profit_after_gated_tip_reprice",
+                    Some(format!(
+                        "gated-tip net profit {} below threshold {}",
+                        plan.net_profit_raw, min_required_profit_raw
+                    )),
+                );
+                return Ok(RunOnceResult {
+                    discovery: evaluation,
+                    report: None,
+                });
+            }
+            (min_out_a, min_out_b) = limits.closing_min_outputs(&plan)?;
+        }
+        let tip_lamports = gated_tip_lamports;
 
         let tip = if tip_lamports > 0 {
             let len = u64::try_from(self.tip_accounts.len()).unwrap_or(1);
@@ -850,6 +948,12 @@ impl Engine {
             plan.reprice_external_costs(&measured_costs)?;
 
             if plan.net_profit_raw < min_required_profit_raw {
+                // `evaluate_loop_opportunity` already counted this plan
+                // as above-min-profit / risk-passed / execution-eligible.
+                // The measured-CU reprice is authoritative: revoke those
+                // counts so the funnel cannot report eligible routes
+                // while every calculated net profit is negative.
+                self.funnel.revoke_execution_eligible();
                 evaluation.stage = OpportunityStage::ProfitCalculated;
                 evaluation.breakdown = breakdown_from_plan(
                     &plan,
@@ -1291,17 +1395,37 @@ impl Engine {
             // Use the same freshness-validated reserve oracle and priority-fee
             // source as the execution path; normalized notional caps require it.
             let now_ms = arb_types::now_unix_ns().0 / 1_000_000;
-            let raw_per_lamport = self
-                .resolve_oracle_quote(
-                    &route.loan_mint,
-                    &route.flash_reserve,
-                    clock.slot.0,
-                    now_ms,
-                    view.clock.unix_timestamp,
-                )
-                .ok()
-                .and_then(|resolved| resolved.raw_per_lamport);
+            let oracle_result = self.resolve_oracle_quote(
+                &route.loan_mint,
+                &route.flash_reserve,
+                clock.slot.0,
+                now_ms,
+                view.clock.unix_timestamp,
+            );
+            let raw_per_lamport = match &oracle_result {
+                Ok(resolved) => resolved.raw_per_lamport,
+                Err(err) => {
+                    tracing::debug!(
+                        loan_mint = %route.loan_mint,
+                        flash_reserve = %route.flash_reserve,
+                        hops = route.hops.len(),
+                        slot = clock.slot.0,
+                        error = %err,
+                        "multi-hop route rejected during oracle valuation"
+                    );
+                    None
+                }
+            };
             let Some(raw_per_lamport) = raw_per_lamport else {
+                if oracle_result.is_ok() {
+                    tracing::debug!(
+                        loan_mint = %route.loan_mint,
+                        flash_reserve = %route.flash_reserve,
+                        hops = route.hops.len(),
+                        slot = clock.slot.0,
+                        "multi-hop route rejected during oracle valuation: no raw-per-lamport quote resolved"
+                    );
+                }
                 self.funnel
                     .multi_hop_oracle_reject
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1603,7 +1727,7 @@ impl Engine {
         )?;
         let tip_cap = self.risk.max_tip_lamports;
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
-        let tip_floor = self.resolve_tip_floor_lamports();
+        let tip_floor = self.resolve_fresh_tip_floor_lamports(now_ms);
         let compute_tip = |gross_profit_raw: i128| -> ArbResult<u64> {
             let tip = dynamic_tip_lamports(
                 gross_profit_raw,
@@ -1661,13 +1785,49 @@ impl Engine {
             ledger.check(now_ms, RiskLimits::from(&self.risk))?;
         }
 
-        let tip_lamports = self.gate_jito_tip(
+        let gated_tip_lamports = self.gate_jito_tip(
             tip_lamports,
             plan.gross_profit_raw,
             raw_per_lamport,
             limits.compute_unit_limit,
             now_ms,
         )?;
+        // `gate_jito_tip` may raise the tip to the market floor after
+        // convergence sizing; always reprice net profit, re-run risk
+        // admission, and recompute min outputs before composing.
+        if gated_tip_lamports != tip_lamports {
+            let gated_costs = ExternalCosts {
+                network_fee_lamports: self.lamports_per_signature,
+                priority_fee_lamports,
+                tip_lamports: gated_tip_lamports,
+                raw_per_lamport,
+            };
+            plan.reprice_external_costs(&gated_costs)?;
+            if plan.net_profit_raw <= 0 || plan.net_profit_raw < min_required_profit_raw {
+                self.funnel
+                    .multi_hop_post_measured_profit_reject
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    route_hops = route.hops.len(),
+                    loan_amount = plan.loan_amount,
+                    gross_profit_raw = plan.gross_profit_raw,
+                    net_profit_after_gated_tip_raw = plan.net_profit_raw,
+                    priority_fee_lamports,
+                    previous_tip_lamports = tip_lamports,
+                    gated_tip_lamports,
+                    min_net_profit_raw = min_required_profit_raw,
+                    "multi-hop route rejected after gated Jito tip repricing; no transaction submitted"
+                );
+                return Ok(None);
+            }
+            RiskGate::new(&effective_risk, &self.executor.kill_switch).admit_multi_hop(
+                &plan,
+                &view,
+                clock.slot.0,
+            )?;
+            min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+        }
+        let tip_lamports = gated_tip_lamports;
 
         let tip = if tip_lamports > 0 {
             if self.tip_accounts.is_empty() {
@@ -2366,6 +2526,153 @@ mod tests {
         // re-simulation runs.
         assert_eq!(h.sim_calls.load(Ordering::SeqCst), 2);
         assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Simulator that injects a landed priority-fee observation on its
+    /// first call. In production a concurrent cycle's landed observation
+    /// can arrive between the sizing search and the measured-CU reprice;
+    /// injecting it from `simulate` (which runs during sealing, before
+    /// the measured branch) reproduces that ordering deterministically.
+    struct ObservingSimulator {
+        estimator: Arc<crate::v1_priority::V1PriorityEstimator>,
+        fee_lamports: u64,
+        slot: u64,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Simulator for ObservingSimulator {
+        fn simulate(&self, _sealed: &arb_tx::SealedV1) -> ArbResult<SimulationReport> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.estimator
+                    .observe(crate::v1_priority::V1PriorityObservation {
+                        priority_fee_lamports: self.fee_lamports,
+                        compute_units: 395_000,
+                        slot: self.slot,
+                        writable_fingerprint: crate::v1_priority::writable_fingerprint(&[]),
+                    });
+            }
+            Ok(SimulationReport {
+                units_consumed: 350_000,
+                logs: vec![],
+            })
+        }
+    }
+
+    #[test]
+    fn measured_cu_reprice_revokes_funnel_verdict_when_net_drops_below_floor() {
+        // RUN14 funnel regression, end to end through `run_once`: the plan
+        // is profitable + risk-passed + execution-eligible at search time
+        // (fallback fee), then a landed V1 fee observation arrives before
+        // the measured-CU reprice and pushes net below the floor. The
+        // outcome must downgrade to ProfitCalculated with a negative net
+        // and the funnel must not retain the stale eligible counts.
+        let mut h = build_engine(true);
+        h.engine.risk.compute_unit_limit = 1_400_000;
+        h.engine.risk.max_priority_fee_lamports = 200_000_000_000;
+        let estimator = Arc::new(
+            crate::v1_priority::V1PriorityEstimator::with_configured_caps(
+                9_000,
+                25_000,
+                0,
+                1,
+                1_000_000_000_000,
+            ),
+        );
+        h.engine.v1_priority_estimator = Some(Arc::clone(&estimator));
+        let sim_calls = Arc::new(AtomicUsize::new(0));
+        h.engine.executor.simulator = Box::new(ObservingSimulator {
+            estimator,
+            fee_lamports: 100_000_000_000,
+            slot: SLOT,
+            calls: Arc::clone(&sim_calls),
+        });
+
+        let bh = MockBlockhashSource;
+        let result = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect("measured reprice downgrade is a normal outcome, not an error");
+
+        assert!(result.report.is_none(), "downgraded plan must not execute");
+        assert_eq!(
+            result.discovery.stage,
+            arb_types::OpportunityStage::ProfitCalculated
+        );
+        let bd = &result.discovery.breakdown;
+        assert!(
+            bd.net_profit_raw < bd.min_required_profit_raw,
+            "final net {} must be below floor {}: {bd:?}",
+            bd.net_profit_raw,
+            bd.min_required_profit_raw
+        );
+        assert_eq!(bd.decision, "below_min_profit_after_measured_cu_reprice");
+        let funnel = h.engine.funnel_snapshot();
+        assert_eq!(
+            funnel.exact_priced, 1,
+            "search did price the plan: {funnel:?}"
+        );
+        assert_eq!(
+            funnel.above_min_profit, 0,
+            "stale verdict revoked: {funnel:?}"
+        );
+        assert_eq!(funnel.risk_pass, 0, "stale verdict revoked: {funnel:?}");
+        assert_eq!(
+            funnel.execution_eligible, 0,
+            "negative-net route must never remain execution eligible: {funnel:?}"
+        );
+        assert_eq!(h.submit_calls.load(Ordering::SeqCst), 0);
+        assert!(sim_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn bundle_keys_excludes_slot_inconsistent_optional_keys() {
+        // Optional accounts hydrated by an earlier batch carry old slots;
+        // including them made same-slot required bundles reject as
+        // incoherent (RUN14 shadow: ready=0 under MAX_SLOT_SKEW=0 despite
+        // atomic required fetches). Stale optionals are now excluded;
+        // slot-consistent optionals are still included.
+        let mut h = build_engine(true);
+        h.engine.risk.max_slot_skew = 0;
+        let required = Pubkey::new_unique();
+        let stale_optional = Pubkey::new_unique();
+        let fresh_optional = Pubkey::new_unique();
+        let apply = |key: Pubkey, slot: u64| {
+            h.engine
+                .store
+                .apply(arb_ingestion::AccountUpdate {
+                    pubkey: key,
+                    owner: Pubkey::default(),
+                    data: std::sync::Arc::from(vec![7u8; 8].into_boxed_slice()),
+                    slot,
+                    write_version: slot,
+                    provider: arb_types::ProviderId::new("fixture"),
+                    received_at_ns: arb_types::UnixTimestampNs(0),
+                })
+                .expect("apply fixture account");
+        };
+        apply(stale_optional, SLOT - 100);
+        apply(required, SLOT);
+        apply(fresh_optional, SLOT);
+
+        let view = h
+            .engine
+            .bundle_keys(&[required], &[stale_optional, fresh_optional], h.clock)
+            .expect("required bundle must not be poisoned by stale optional");
+        assert!(view.get(&required).is_some());
+        assert!(
+            view.get(&fresh_optional).is_some(),
+            "consistent optional included"
+        );
+        assert!(
+            view.get(&stale_optional).is_none(),
+            "slot-inconsistent optional must be excluded, not poison the bundle"
+        );
+        assert!(view.coherent(0).is_ok());
     }
 
     #[test]

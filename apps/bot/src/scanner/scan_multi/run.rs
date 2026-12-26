@@ -229,6 +229,62 @@ fn connect_ws_shard(
     SolanaWebSocketProvider::connect(endpoints)
 }
 
+const DEFAULT_WS_INITIAL_CONFIRM_WAIT_MS: u64 = 15_000;
+const MAX_WS_INITIAL_CONFIRM_WAIT_MS: u64 = 60_000;
+const WS_INITIAL_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+fn parse_ws_initial_confirm_wait_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|ms| ms.min(MAX_WS_INITIAL_CONFIRM_WAIT_MS))
+        .unwrap_or(DEFAULT_WS_INITIAL_CONFIRM_WAIT_MS)
+}
+
+pub(super) fn wait_for_ws_shard_confirmations<F>(
+    expected_shards: usize,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut all_confirmed: F,
+) -> bool
+where
+    F: FnMut() -> bool,
+{
+    if expected_shards == 0 || all_confirmed() {
+        return true;
+    }
+    if timeout.is_zero() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let step = if poll_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        poll_interval
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return all_confirmed();
+        }
+        std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
+        if all_confirmed() {
+            return true;
+        }
+    }
+}
+
+pub(super) fn confirmed_ws_keys_for_shards(
+    shard_keys: &[Vec<Pubkey>],
+    shard_confirmed: &[bool],
+) -> HashSet<Pubkey> {
+    let mut confirmed = HashSet::new();
+    for (keys, is_confirmed) in shard_keys.iter().zip(shard_confirmed.iter().copied()) {
+        if is_confirmed {
+            confirmed.extend(keys.iter().copied());
+        }
+    }
+    confirmed
+}
+
 fn confirmed_ws_subscription_keys(
     account_keys: &[Pubkey],
     shard_confirmation: &[(bool, usize)],
@@ -312,6 +368,39 @@ fn ws_feed_set_is_healthy(feed_count: usize, all_feeds_healthy: bool) -> bool {
     // degraded, never healthy; otherwise a failed WS setup can be mistaken for
     // a live feed and route refreshes silently stop.
     feed_count > 0 && all_feeds_healthy
+}
+
+fn feed_set_ready_for_quote_drain(
+    feed_count: usize,
+    all_feeds_healthy: bool,
+    all_subscriptions_confirmed: bool,
+) -> bool {
+    ws_feed_set_is_healthy(feed_count, all_feeds_healthy) && all_subscriptions_confirmed
+}
+
+fn should_recover_account_store(
+    watch_expired: bool,
+    all_feeds_healthy: bool,
+    feed_healthy: bool,
+    store_uncertain: bool,
+) -> bool {
+    (all_feeds_healthy && (!feed_healthy || store_uncertain)) || (watch_expired && store_uncertain)
+}
+
+fn final_drain_timeout_seconds_from_value(configured: Option<&str>) -> u64 {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .clamp(30, 1_800)
+}
+
+fn configured_final_drain_timeout_seconds() -> u64 {
+    final_drain_timeout_seconds_from_value(
+        std::env::var("SCAN_FINAL_DRAIN_TIMEOUT_SECONDS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
@@ -501,6 +590,21 @@ where
     }
 }
 
+fn has_atomic_snapshot_check(evaluation: &Value) -> bool {
+    evaluation
+        .get("all_quote_accounts_same_slot")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn has_atomic_exact_quote(evaluation: &Value) -> bool {
+    has_atomic_snapshot_check(evaluation)
+        && evaluation
+            .get("exact_quote_attempted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
 fn route_quote_covers_update(evaluation: &Value, update_slot: u64) -> bool {
     evaluation
         .get("status")
@@ -623,13 +727,38 @@ fn queue_post_deadline_retry(
 #[cfg(test)]
 mod quote_revision_tests {
     use super::{
-        bump_route_revisions, invalidate_route_evaluations,
-        invalidate_route_evaluations_for_update, queue_post_deadline_retry, quote_result_freshness,
-        quote_result_is_current, record_route_update_slots, route_quote_covers_update,
-        QuoteResultFreshness,
+        bump_route_revisions, has_atomic_exact_quote, has_atomic_snapshot_check,
+        invalidate_route_evaluations, invalidate_route_evaluations_for_update,
+        queue_post_deadline_retry, quote_result_freshness, quote_result_is_current,
+        record_route_update_slots, route_quote_covers_update, QuoteResultFreshness,
     };
     use serde_json::json;
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn atomic_route_check_metrics_count_only_coherent_latest_snapshots() {
+        let coherent_quote = json!({
+            "all_quote_accounts_same_slot": true,
+            "exact_quote_attempted": true
+        });
+        let coherent_early_reject = json!({
+            "all_quote_accounts_same_slot": true,
+            "exact_quote_attempted": false
+        });
+        let incoherent = json!({
+            "all_quote_accounts_same_slot": false,
+            "exact_quote_attempted": true
+        });
+        let rejected_before_snapshot = json!({"status": "quote_rejected"});
+
+        assert!(has_atomic_snapshot_check(&coherent_quote));
+        assert!(has_atomic_snapshot_check(&coherent_early_reject));
+        assert!(!has_atomic_snapshot_check(&incoherent));
+        assert!(!has_atomic_snapshot_check(&rejected_before_snapshot));
+        assert!(has_atomic_exact_quote(&coherent_quote));
+        assert!(!has_atomic_exact_quote(&coherent_early_reject));
+        assert!(!has_atomic_exact_quote(&incoherent));
+    }
 
     #[test]
     fn quote_results_are_accepted_only_for_the_current_route_revision() {
@@ -1783,7 +1912,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         ws_urls.len()
     );
     let mut feeds: Vec<SolanaWebSocketProvider> = Vec::new();
-    let mut feed_shard_sizes: Vec<usize> = Vec::new();
+    let mut feed_shard_indices: Vec<usize> = Vec::new();
+    let mut feed_shard_keys: Vec<Vec<Pubkey>> = Vec::new();
     eprintln!(
         "Opening WebSocket account feeds: accounts={}, budget={}, shards={}, shard_size={}, max_connections={}, endpoints={}, cluster={}",
         ws_account_keys.len(),
@@ -1807,14 +1937,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
                 }
                 eprintln!(
-                    "WebSocket shard {}/{} unavailable (accounts={}, endpoints={}): {}; continuing with RPC quote queue",
+                    "WebSocket shard {}/{} unavailable (accounts={}, endpoints={}): {}; continuing with remaining shards / RPC quote queue",
                     shard_index + 1,
                     expected_ws_shards,
                     chunk.len(),
                     ws_urls.len(),
                     safe_error
                 );
-                break;
+                continue;
             }
         };
         if let Err(error) = feed.subscribe(chunk) {
@@ -1823,56 +1953,77 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
             }
             eprintln!(
-                "WebSocket shard {}/{} subscription failed (accounts={}): {}; continuing with RPC quote queue",
+                "WebSocket shard {}/{} subscription failed (accounts={}): {}; continuing with remaining shards / RPC quote queue",
                 shard_index + 1,
                 expected_ws_shards,
                 chunk.len(),
                 safe_error
             );
-            break;
+            continue;
         }
         feeds.push(feed);
-        feed_shard_sizes.push(chunk.len());
+        feed_shard_indices.push(shard_index);
+        feed_shard_keys.push(chunk.to_vec());
     }
-    let shard_confirmation = feeds
-        .iter()
-        .zip(feed_shard_sizes.iter())
-        .map(|(feed, shard_size)| {
-            (
-                feed.is_healthy() && feed.confirmed_subscription_count() == *shard_size,
-                *shard_size,
-            )
-        })
-        .collect::<Vec<_>>();
-    let confirmed_account_count = feed_shard_sizes.iter().sum::<usize>();
-    let confirmed_keys = confirmed_ws_subscription_keys(
-        &ws_account_keys[..confirmed_account_count.min(ws_account_keys.len())],
-        &shard_confirmation,
+    // data_feed.rs retains subscription intent and rotates endpoints on
+    // session-level failures while returning Ok(()). Wait briefly for any
+    // in-progress reconnect + resubscribe before dropping unconfirmed shards.
+    let ws_confirm_wait_ms = parse_ws_initial_confirm_wait_ms(
+        std::env::var("WS_INITIAL_CONFIRM_WAIT_MS").ok().as_deref(),
     );
-    // Remove unconfirmed shards before compacting the account-key vector. The
-    // shard-size vector is a positional partition of ws_account_keys; retaining
-    // only confirmed keys while keeping failed shard sizes corrupts that
-    // partition and used to panic in confirmed_ws_subscription_keys().
+    let _ = wait_for_ws_shard_confirmations(
+        feeds.len(),
+        Duration::from_millis(ws_confirm_wait_ms),
+        WS_INITIAL_CONFIRM_POLL_INTERVAL,
+        || {
+            feeds
+                .iter()
+                .zip(feed_shard_keys.iter())
+                .all(|(feed, keys)| {
+                    feed.is_healthy() && feed.confirmed_subscription_count() == keys.len()
+                })
+        },
+    );
+    let shard_confirmed = feeds
+        .iter()
+        .zip(feed_shard_keys.iter())
+        .map(|(feed, keys)| feed.is_healthy() && feed.confirmed_subscription_count() == keys.len())
+        .collect::<Vec<_>>();
+    let confirmed_keys = confirmed_ws_keys_for_shards(&feed_shard_keys, &shard_confirmed);
     let mut healthy_feeds = Vec::with_capacity(feeds.len());
-    let mut healthy_shard_sizes = Vec::with_capacity(feed_shard_sizes.len());
-    for (feed, (is_confirmed, shard_size)) in std::mem::take(&mut feeds)
+    let mut healthy_shard_sizes = Vec::with_capacity(feed_shard_keys.len());
+    let mut healthy_account_keys = Vec::with_capacity(confirmed_keys.len());
+    for ((feed, (shard_index, shard_keys)), is_confirmed) in std::mem::take(&mut feeds)
         .into_iter()
-        .zip(shard_confirmation.iter().copied())
+        .zip(feed_shard_indices.into_iter().zip(feed_shard_keys))
+        .zip(shard_confirmed)
     {
         if is_confirmed {
+            healthy_shard_sizes.push(shard_keys.len());
+            healthy_account_keys.extend(shard_keys);
             healthy_feeds.push(feed);
-            healthy_shard_sizes.push(shard_size);
+        } else {
+            eprintln!(
+                "WebSocket shard {}/{} not confirmed after {}ms (healthy={}, confirmed={}/{}); dropping unconfirmed shard",
+                shard_index + 1,
+                expected_ws_shards,
+                ws_confirm_wait_ms,
+                feed.is_healthy(),
+                feed.confirmed_subscription_count(),
+                shard_keys.len()
+            );
+            // Dropping an unconfirmed provider sends Shutdown through Drop. Its
+            // account subscriptions are not considered live and RPC remains the
+            // exact-quote fallback for those routes.
         }
-        // Dropping an unconfirmed provider sends Shutdown through Drop. Its
-        // account subscriptions are not considered live and RPC remains the
-        // exact-quote fallback for those routes.
     }
     feeds = healthy_feeds;
-    feed_shard_sizes = healthy_shard_sizes;
+    let mut feed_shard_sizes = healthy_shard_sizes;
 
-    // Keep only keys belonging to acknowledged healthy shards. This also lets
-    // a later inventory refresh retry keys left behind by a failed WS shard.
-    ws_account_keys.retain(|key| confirmed_keys.contains(key));
+    // Rebuild ws_account_keys directly from confirmed healthy shards so the
+    // contiguous shard_offset partition stays valid even if an earlier shard
+    // failed connect/subscribe while a later shard succeeded.
+    ws_account_keys = healthy_account_keys;
     subscribed_keys = confirmed_keys;
 
     // Rebuild shard ownership against the compacted feed/key vectors. Healthy
@@ -1936,13 +2087,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut last_slot_advance_at = Instant::now();
     let mut slot_stall_warned = false;
     const SLOT_STALL_WARN_SECS: u64 = 30;
-    const SLOT_STALL_DRAIN_ABORT_SECS: u64 = 90;
     let mut exact_route_reevaluations = 0usize;
     let mut queued_exact_quotes = 0usize;
     let mut websocket_triggered_route_refreshes = 0usize;
     let mut ws_route_trigger_events = 0usize;
     let mut ws_routes_marked_dirty = 0usize;
     let mut ws_coalesced_dirty_marks = 0usize;
+    let mut final_http_routes_marked_dirty = 0usize;
+    let mut final_http_routes_coalesced_dirty_marks = 0usize;
     let mut deferred_route_queue_depth_accumulator = 0usize;
     let mut ws_max_event_batch = 0usize;
     let mut ws_loop_iterations = 0usize;
@@ -1955,6 +2107,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
     let mut last_account_store_recovery: Option<Instant> = None;
+    let mut watch_cutoff_reconciled = false;
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut dead_pools: HashMap<Pubkey, Instant> = HashMap::new();
     let mut dead_pool_skipped_reevals = 0usize;
@@ -2019,11 +2172,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         })
     );
     let deadline = Instant::now() + Duration::from_secs(watch_seconds);
-    // Hard cap for the drain phase: a frozen provider stream can keep
-    // routes perpetually stale/dirty, and the queue-nonempty clause
-    // below would otherwise spin forever past the watch window. The
-    // bounded measurement always terminates and reports what it has.
-    let hard_deadline = deadline + Duration::from_secs(300);
+    // Hard cap for the drain phase. A frozen WS slot is expected after a
+    // finite watch cutoff because no further WS revisions are applied; the
+    // HTTP-only queue drain therefore terminates on this independent deadline.
+    let final_drain_timeout_seconds = configured_final_drain_timeout_seconds();
+    let hard_deadline = deadline + Duration::from_secs(final_drain_timeout_seconds);
     let mut next_rescan = Instant::now() + Duration::from_secs(rescan_seconds);
     let websocket_watch_started_at = Instant::now();
 
@@ -2040,22 +2193,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     {
         ws_loop_iterations += 1;
         let slot_stall_elapsed = last_slot_advance_at.elapsed();
-        if !slot_stall_warned && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_WARN_SECS) {
+        if (watch_seconds == 0 || Instant::now() < deadline)
+            && !slot_stall_warned
+            && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_WARN_SECS)
+        {
             slot_stall_warned = true;
             eprintln!(
-                "WebSocket slot stall detected: head_slot={ws_head_slot} stalled_secs={} feed_healthy={feed_healthy}",
+                "WebSocket slot stall detected during active watch: head_slot={ws_head_slot} stalled_secs={} feed_healthy={feed_healthy}",
                 slot_stall_elapsed.as_secs()
             );
-        }
-        if watch_seconds > 0
-            && Instant::now() >= deadline
-            && slot_stall_elapsed >= Duration::from_secs(SLOT_STALL_DRAIN_ABORT_SECS)
-        {
-            eprintln!(
-                "aborting scanner drain phase due to frozen WebSocket slot: head_slot={ws_head_slot} stalled_secs={}",
-                slot_stall_elapsed.as_secs()
-            );
-            break;
         }
         if !targeted_mainnet_inventory
             && (watch_seconds == 0 || Instant::now() < deadline)
@@ -2401,6 +2547,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             // Disable the live snapshot path before final RPC reconciliation.
             account_store.set_live_feed_active(false);
             events.clear();
+            if !watch_cutoff_reconciled {
+                watch_cutoff_reconciled = true;
+                if !account_store.is_uncertain() {
+                    let route_count = exact_evaluations.len();
+                    let cutoff_slot = account_store.head_slot();
+                    invalidate_route_evaluations(
+                        &mut exact_evaluations,
+                        0..route_count,
+                        "watch_cutoff_http_final_pass",
+                    );
+                    record_route_update_slots(
+                        0..route_count,
+                        cutoff_slot,
+                        &mut route_latest_update_slots,
+                    );
+                    bump_route_revisions(0..route_count, &mut route_revisions);
+                    let (marked, coalesced) = mark_routes_dirty(
+                        0..route_count,
+                        &mut dirty_routes,
+                        &mut dirty_since,
+                        Instant::now(),
+                    );
+                    final_http_routes_marked_dirty += marked;
+                    final_http_routes_coalesced_dirty_marks += coalesced;
+                    eprintln!(
+                        "watch cutoff: queued final HTTP-only route pass: routes={route_count}, marked={marked}, coalesced={coalesced}, watermark_slot={cutoff_slot}"
+                    );
+                }
+            }
         }
         for event in events {
             match event {
@@ -2644,63 +2819,83 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // Subscription ACK coverage is kept separate from actual account
         // payload observation. observed_ws_account_keys is populated only by
         // FeedEvent::Account/AccountBatch above.
-        let all_feeds_healthy = !watch_expired
-            && ws_feed_set_is_healthy(
-                feeds.len(),
-                feeds.iter().all(SolanaWebSocketProvider::is_healthy),
-            )
-            && all_subscriptions_confirmed;
+        // The watch deadline stops admitting new live work; it must not
+        // mark a still-connected feed unhealthy while the final quote queue
+        // drains. Keep the last coherent account view usable until the hard
+        // drain deadline, and recover it after reconnects during that period.
+        let all_feeds_healthy = feed_set_ready_for_quote_drain(
+            feeds.len(),
+            feeds.iter().all(SolanaWebSocketProvider::is_healthy),
+            all_subscriptions_confirmed,
+        );
 
-        if (watch_seconds == 0 || Instant::now() < deadline)
-            && all_feeds_healthy
-            && (!feed_healthy || account_store.is_uncertain())
-            && last_account_store_recovery
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+        // During the active watch window, an uncertain account store may
+        // recover only after every WS shard and subscription is healthy.
+        // After the watch cutoff no new WS revisions are applied, so a small
+        // coherent HTTP watermark snapshot is sufficient to re-establish the
+        // store. Each route then gets its own complete same-provider/same-slot
+        // HTTP snapshot before exact quoting, even if a WS socket stays down.
+        if should_recover_account_store(
+            watch_expired,
+            all_feeds_healthy,
+            feed_healthy,
+            account_store.is_uncertain(),
+        ) && last_account_store_recovery
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
         {
             last_account_store_recovery = Some(Instant::now());
-            match recover_account_store_batched(&rpc_urls, &ws_account_keys, &account_store) {
-                Ok((recovered_accounts, recovered_slot)) => {
+            let mut recovered_slot = None;
+            match recover_account_store_watermark(
+                &rpc_urls,
+                &ws_account_keys,
+                &account_store,
+                max_staleness_slots,
+            ) {
+                Ok((anchor_accounts, slot)) => {
                     last_account_store_recovery = None;
-                    account_store.set_live_feed_active(true);
+                    account_store.set_live_feed_active(all_feeds_healthy && !watch_expired);
+                    recovered_slot = Some(slot);
                     eprintln!(
-                        "live AccountStore recovered from coherent batched RPC snapshot: accounts={recovered_accounts}, slot={recovered_slot}"
+                        "AccountStore watermark recovered from coherent HTTP anchor snapshot: anchor_accounts={anchor_accounts}, slot={slot}, live_ws_active={}",
+                        all_feeds_healthy && !watch_expired
                     );
                 }
                 Err(error) => {
                     account_store.set_live_feed_active(false);
                     account_store.mark_uncertain_external(format!(
-                        "live AccountStore recovery snapshot failed: {error}"
+                        "AccountStore HTTP watermark recovery failed: {error}"
                     ));
-                    eprintln!("live AccountStore recovery snapshot failed: {error}");
+                    eprintln!("AccountStore HTTP watermark recovery failed: {error}");
                 }
             }
-            let quoteable_route_count = exact_evaluations.len();
-            invalidate_route_evaluations(
-                &mut exact_evaluations,
-                0..quoteable_route_count,
-                "websocket_feed_recovered",
-            );
-            record_route_update_slots(
-                0..quoteable_route_count,
-                ws_head_slot,
-                &mut route_latest_update_slots,
-            );
-            bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
-            let (marked, coalesced) = mark_routes_dirty(
-                0..quoteable_route_count,
-                &mut dirty_routes,
-                &mut dirty_since,
-                Instant::now(),
-            );
-            ws_routes_marked_dirty += marked;
-            ws_coalesced_dirty_marks += coalesced;
-            eprintln!("all WebSocket shards recovered; reconciling every tracked route");
+            if let Some(recovered_slot) = recovered_slot {
+                let quoteable_route_count = exact_evaluations.len();
+                invalidate_route_evaluations(
+                    &mut exact_evaluations,
+                    0..quoteable_route_count,
+                    "account_store_recovered",
+                );
+                record_route_update_slots(
+                    0..quoteable_route_count,
+                    recovered_slot,
+                    &mut route_latest_update_slots,
+                );
+                bump_route_revisions(0..quoteable_route_count, &mut route_revisions);
+                let (marked, coalesced) = mark_routes_dirty(
+                    0..quoteable_route_count,
+                    &mut dirty_routes,
+                    &mut dirty_since,
+                    Instant::now(),
+                );
+                final_http_routes_marked_dirty += marked;
+                final_http_routes_coalesced_dirty_marks += coalesced;
+                eprintln!(
+                    "AccountStore reconciled; queued final HTTP route pass (watch_expired={watch_expired}, all_ws_healthy={all_feeds_healthy}, watermark_slot={recovered_slot}, marked={marked}, coalesced={coalesced})"
+                );
+            }
         }
-        if all_feeds_healthy && !account_store.is_uncertain() {
-            account_store.set_live_feed_active(true);
-        } else {
-            account_store.set_live_feed_active(false);
-        }
+        let live_feed_active = all_feeds_healthy && !watch_expired && !account_store.is_uncertain();
+        account_store.set_live_feed_active(live_feed_active);
         feed_healthy = all_feeds_healthy && !account_store.is_uncertain();
         if last_health_log.elapsed() >= Duration::from_secs(30) {
             println!(
@@ -3185,6 +3380,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             evaluation.get("status").and_then(Value::as_str) == Some("marginal_spread_rejected")
         })
         .count();
+    // Count final unique routes whose latest evaluation passed the strict
+    // same-slot snapshot gate. This is a route-state consistency check, not
+    // evidence of an on-chain execution.
+    let route_checks_atomic = exact_evaluations
+        .iter()
+        .filter(|evaluation| has_atomic_snapshot_check(evaluation))
+        .count();
+    let route_checks_atomic_exact_quote = exact_evaluations
+        .iter()
+        .filter(|evaluation| has_atomic_exact_quote(evaluation))
+        .count();
+    let route_checks_atomic_unchecked =
+        evaluated_exact_route_count.saturating_sub(route_checks_atomic);
 
     // These are final per-route states, not event counts: a route re-evaluated
     // many times contributes only its latest state to the opportunity totals.
@@ -3651,6 +3859,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         route_candidate_limit_reached
     );
     put!("exact_evaluated_route_count", evaluated_exact_route_count);
+    put!("route_checks_atomic", route_checks_atomic);
+    put!(
+        "route_checks_atomic_exact_quote",
+        route_checks_atomic_exact_quote
+    );
+    put!(
+        "route_checks_atomic_unchecked",
+        route_checks_atomic_unchecked
+    );
+    put!(
+        "route_checks_atomic_definition",
+        "final unique routes whose latest evaluation passed SnapshotView::coherent(0); not on-chain execution count"
+    );
     put!(
         "marginal_spread_rejected_route_count",
         marginal_spread_rejected_route_count
@@ -3730,7 +3951,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "per_tick_evaluation_limit": max_reevals_per_tick,
             "requested_per_tick_evaluation_limit": requested_max_reevals_per_tick,
             "parallel_reeval_workers": parallel_reeval_workers,
-            "max_parallel_reeval_workers": 4,
+            "max_parallel_reeval_workers": 8,
             "worker_completion_channel": "unbounded_drained_each_event_loop_turn",
             "stale_result_policy": "discard_on_route_revision_mismatch_and_requeue",
             "ordering": "round_robin_by_complete_directional_dex_path_then_bottleneck_liquidity",
@@ -3894,6 +4115,14 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("ws_route_trigger_events", ws_route_trigger_events);
     put!("ws_routes_marked_dirty", ws_routes_marked_dirty);
     put!("ws_coalesced_dirty_marks", ws_coalesced_dirty_marks);
+    put!(
+        "final_http_routes_marked_dirty",
+        final_http_routes_marked_dirty
+    );
+    put!(
+        "final_http_routes_coalesced_dirty_marks",
+        final_http_routes_coalesced_dirty_marks
+    );
     put!(
         "quote_worker_queued_jobs_at_shutdown",
         quote_workers.queued_jobs()
@@ -4074,6 +4303,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "ws_connection_count": feeds.len(),
             "ws_subscription_keys_skipped_by_limit": ws_subscription_keys_skipped.len(),
             "websocket_watch_elapsed_us": websocket_watch_elapsed_us,
+            "final_drain_timeout_seconds": final_drain_timeout_seconds,
             "scanner_elapsed_us": scanner_elapsed_us,
             "exact_route_reevaluations": exact_route_reevaluations,
             "queued_exact_quotes": queued_exact_quotes,
@@ -4118,9 +4348,10 @@ mod route_queue_tests {
         configured_parallel_reeval_workers, configured_ws_account_budget,
         configured_ws_connection_limit, configured_ws_subscription_limit,
         confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
+        feed_set_ready_for_quote_drain, final_drain_timeout_seconds_from_value,
         order_candidate_batch_results, positive_cost_coverage_counts,
         release_unused_route_dependencies, route_monitor_dependencies_accepted,
-        route_rejection_reason, shift_ws_shard_indices_after_removal,
+        route_rejection_reason, shift_ws_shard_indices_after_removal, should_recover_account_store,
         targeted_mainnet_inventory_mode, try_queue_ws_account_key,
         ws_connection_capacity_available, ws_feed_set_is_healthy, DEFAULT_SCAN_WS_MAX_CONNECTIONS,
         MAX_SCAN_WS_MAX_CONNECTIONS,
@@ -4342,6 +4573,32 @@ mod route_queue_tests {
                 .collect::<Vec<_>>(),
             vec![100, 200, 300]
         );
+    }
+
+    #[test]
+    fn final_http_drain_timeout_is_configurable_and_bounded() {
+        assert_eq!(final_drain_timeout_seconds_from_value(None), 300);
+        assert_eq!(final_drain_timeout_seconds_from_value(Some("600")), 600);
+        assert_eq!(final_drain_timeout_seconds_from_value(Some("1")), 30);
+        assert_eq!(final_drain_timeout_seconds_from_value(Some("99999")), 1_800);
+        assert_eq!(final_drain_timeout_seconds_from_value(Some("invalid")), 300);
+    }
+
+    #[test]
+    fn account_store_recovery_uses_http_after_watch_cutoff_even_if_ws_is_down() {
+        assert!(should_recover_account_store(true, false, false, true));
+        assert!(!should_recover_account_store(true, false, false, false));
+        assert!(should_recover_account_store(true, true, false, true));
+        assert!(!should_recover_account_store(false, false, false, true));
+        assert!(!should_recover_account_store(false, true, true, false));
+    }
+
+    #[test]
+    fn quote_drain_readiness_requires_every_live_subscription() {
+        assert!(feed_set_ready_for_quote_drain(4, true, true));
+        assert!(!feed_set_ready_for_quote_drain(4, true, false));
+        assert!(!feed_set_ready_for_quote_drain(4, false, true));
+        assert!(!feed_set_ready_for_quote_drain(0, true, true));
     }
 
     #[test]

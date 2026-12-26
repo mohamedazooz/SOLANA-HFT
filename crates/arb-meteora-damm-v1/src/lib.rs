@@ -39,12 +39,18 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth,
-    PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, DepthBoundary, DexAdapter, DiscoveredKeys,
+    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
+
+/// Explicit differential-verification gate status.
+/// Pinned `dynamic-amm-quote` math is reference-tested in raw integer units,
+/// but on-chain processor parity (e.g. LiteSVM) has not been executed yet.
+pub const VERIFICATION_STATUS: AdapterVerificationStatus =
+    AdapterVerificationStatus::ReferenceTested;
 
 /// Meteora DAMM v1 mainnet program (`declare_id!` of `dynamic-amm` 0.6.1).
 pub const DAMM_V1_PROGRAM_ID: Pubkey =
@@ -648,6 +654,10 @@ impl DammV1Adapter {
 impl DexAdapter for DammV1Adapter {
     fn program_id(&self) -> Pubkey {
         self.program_id
+    }
+
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        VERIFICATION_STATUS
     }
 
     fn mechanism(&self, pool: &Pubkey, view: &SnapshotView) -> PoolMechanism {

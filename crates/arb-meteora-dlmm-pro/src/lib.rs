@@ -39,8 +39,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, DexAdapter, DiscoveredKeys, MintIdentity,
+    PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use ruint::aliases::{U1024, U256, U320, U512};
@@ -52,6 +52,13 @@ use spl_token_2022::extension::{
     BaseStateWithExtensions, ExtensionType, StateWithExtensions,
 };
 use spl_token_2022::state::Mint;
+
+/// Explicit differential-verification gate status.
+/// Local port of pinned `dlmm-pro-commons` is reference-tested in raw integer
+/// units; same-slot on-chain BPF/LiteSVM replay of this Rust crate has not been
+/// executed yet.
+pub const VERIFICATION_STATUS: AdapterVerificationStatus =
+    AdapterVerificationStatus::ReferenceTested;
 
 /// DLMM Pro mainnet program (`declare_id!` in the pinned IDL).
 pub const DLMM_PRO_PROGRAM_ID: Pubkey =
@@ -2494,22 +2501,30 @@ fn load_mint(mint: &Pubkey, view: &SnapshotView) -> ArbResult<(MintLoad, Pubkey,
             ))));
         }
     }
-    if extension_types.contains(&ExtensionType::PermanentDelegate) {
-        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-            "mint {mint} has a permanent-delegate extension; refusing to quote"
-        ))));
-    }
+    // PermanentDelegate is passive for raw-amount quoting (amounts/fees
+    // unchanged); mirrored from the classic DLMM/Raydium policy.
     if extension_types.contains(&ExtensionType::NonTransferable) {
         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
             "mint {mint} is non-transferable; cannot be swapped"
         ))));
     }
-    if extension_types.contains(&ExtensionType::Pausable)
-        || extension_types.contains(&ExtensionType::ScaledUiAmount)
-    {
-        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-            "mint {mint} has Pausable or ScaledUiAmount extension; unsupported"
-        ))));
+    // ScaledUiAmount scales display amounts only (raw math unaffected);
+    // Pausable is admitted only while unpaused, since a paused mint
+    // rejects every transfer on-chain.
+    if extension_types.contains(&ExtensionType::Pausable) {
+        let config = unpacked
+            .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
+            .map_err(|error| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "mint_pausable_config",
+                    reason: format!("{mint}: {error}"),
+                })
+            })?;
+        if config.paused.0 != 0 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} is paused (Pausable extension); transfers would fail"
+            ))));
+        }
     }
     if extension_types.contains(&ExtensionType::DefaultAccountState) {
         let default_state = unpacked
@@ -2748,6 +2763,10 @@ impl DlmmProAdapter {
 impl DexAdapter for DlmmProAdapter {
     fn program_id(&self) -> Pubkey {
         self.program_id
+    }
+
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        VERIFICATION_STATUS
     }
 
     fn mechanism(&self, pool: &Pubkey, view: &SnapshotView) -> PoolMechanism {

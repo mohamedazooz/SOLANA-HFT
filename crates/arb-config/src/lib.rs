@@ -228,6 +228,20 @@ pub enum DiscoveryMode {
     Auto,
 }
 
+/// Fee-bucketing strategy for measured landing probability tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LandingBucketScheme {
+    /// Legacy v1 uniform fixed-width buckets (`LANDING_FEE_BUCKET_LAMPORTS`).
+    Fixed,
+    /// Constant-relative-width logarithmic buckets (500-lamport base, 4 sub-buckets/doubling).
+    Logarithmic,
+    /// Default v2 hybrid buckets: fine 250-lamport grid (`0..5k`),
+    /// mid 2,500-lamport grid (`5k..25k`), logarithmic tail (`25k+`).
+    #[default]
+    Hybrid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProfile {
     Shadow,
@@ -556,8 +570,10 @@ pub struct StrategyConfig {
     /// Conservative cold-start landing prior (basis points) used until the
     /// fee-bucket/global EWMA has enough finalized observations.
     pub landing_prior_bps: u16,
-    /// Fee-bucket granularity (lamports) for landing EWMA tracking.
+    /// Fee-bucket granularity (lamports) for legacy Fixed landing EWMA tracking.
     pub landing_fee_bucket_lamports: u64,
+    /// Fee-bucketing scheme for landing EWMA tracking (defaults to `hybrid` v2).
+    pub landing_bucket_scheme: LandingBucketScheme,
     /// Optional `host:port` Prometheus metrics endpoint. `None` disables it.
     pub metrics_bind: Option<String>,
     /// Candidate loops to evaluate each cycle.
@@ -594,6 +610,7 @@ impl Default for StrategyConfig {
             landing_min_samples: 8,
             landing_prior_bps: DEFAULT_LANDING_PRIOR_BPS,
             landing_fee_bucket_lamports: 10_000,
+            landing_bucket_scheme: LandingBucketScheme::default(),
             metrics_bind: None,
             loops: Vec::new(),
         }
@@ -683,15 +700,9 @@ impl Default for DiscoveryConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RuntimeConfig {
-    pub grpc_endpoint: Option<String>,
-    pub grpc_token: Option<SecretString>,
     pub pipeline_capacity: usize,
     pub poll_ms: u64,
     pub max_feed_events_per_tick: usize,
-    /// Minimum gRPC account events attempted each tick before WS drain (ADR 0004 §3).
-    pub grpc_event_reserve_min: usize,
-    /// Basis points of `max_feed_events_per_tick` reserved for gRPC (e.g. 3_000 = 30%).
-    pub grpc_event_reserve_bps: u32,
     pub landing_poll_interval_ms: u64,
     pub max_landing_polls_per_tick: usize,
     pub startup_probe_timeout_ms: u64,
@@ -714,13 +725,9 @@ pub struct RuntimeConfig {
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
-            grpc_endpoint: None,
-            grpc_token: None,
             pipeline_capacity: 16_384,
             poll_ms: 1_000,
             max_feed_events_per_tick: 256,
-            grpc_event_reserve_min: 4,
-            grpc_event_reserve_bps: 3_000,
             landing_poll_interval_ms: 1_000,
             max_landing_polls_per_tick: 4,
             startup_probe_timeout_ms: 5_000,
@@ -935,7 +942,6 @@ impl Config {
                 "poll_ms": self.runtime.poll_ms,
                 "lamports_per_signature": self.runtime.lamports_per_signature,
                 "kill_switch_file": self.runtime.kill_switch_file,
-                "grpc_configured": self.runtime.grpc_endpoint.is_some(),
             }
         })
     }

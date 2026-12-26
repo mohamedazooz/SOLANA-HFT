@@ -40,13 +40,19 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
-    ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, DexAdapter, DiscoveredKeys, MintIdentity,
+    PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use ruint::aliases::U256;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
+
+/// Explicit differential-verification gate status.
+/// Remains `UNVERIFIED` because the on-chain Stable program source is not
+/// public, the official SDK uses JS floats, and integer rounding parity is
+/// explicitly classified `UNVERIFIED_INTEGER` pending same-slot simulation.
+pub const VERIFICATION_STATUS: AdapterVerificationStatus = AdapterVerificationStatus::Unverified;
 
 /// Raydium Stable AMM mainnet program id.
 pub const STABLE_PROGRAM_ID: Pubkey =
@@ -705,6 +711,10 @@ impl StableAdapter {
 impl DexAdapter for StableAdapter {
     fn program_id(&self) -> Pubkey {
         self.program_id
+    }
+
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        VERIFICATION_STATUS
     }
 
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {

@@ -466,6 +466,7 @@ fn marginal_spread_rejected_report(
         "priority_fee_lamports": null,
         "jito_tip_lamports": null,
         "quote_slot": quote_slot,
+        "all_quote_accounts_same_slot": true,
         "loan_mint": candidate.loan_mint,
         "flash_reserve": candidate.flash_reserve,
         "route_hop_count": candidate.route_hops.len(),
@@ -540,12 +541,14 @@ fn evaluate_candidate_inner(
     bootstrap.coherent(0)?;
 
     // Validate the complete directed cycle against decoded on-chain mints and
-    // hydrate both directions of each pool. This captures both possible
-    // direction-specific bin/tick dependencies before the analytical quote.
+    // hydrate only the forward swap direction of each hop (the exact-in quote
+    // and composer never traverse the reverse direction). Skipping reverse
+    // discovery halves BinArray/TickArray load and keeps routes inside the WS
+    // subscription budget and single getMultipleAccounts batches.
     let initial_discovery_started_at = Instant::now();
-    let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    let mut initial_sets = Vec::with_capacity(candidate.route_hops.len());
     for (index, hop) in candidate.route_hops.iter().enumerate() {
-        let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
+        let _pair = dex.pool_mints(&hop.pool, &bootstrap)?;
         let verified = derive_leg_direction(
             dex,
             &hop.pool,
@@ -559,14 +562,11 @@ fn evaluate_candidate_inner(
             )
             .into());
         }
-        let reverse_input = hop.direction.output_mint;
-        let reverse = swap_for_input(pair, reverse_input)?;
         initial_sets.push(dex.discover_account_keys(
             &hop.pool,
             &bootstrap,
             hop.direction.swap_for_y,
         )?);
-        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
     }
     let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
@@ -615,16 +615,14 @@ fn evaluate_candidate_inner(
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
     let refined_discovery_started_at = Instant::now();
-    let mut refined_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    let mut refined_sets = Vec::with_capacity(candidate.route_hops.len());
     for hop in &candidate.route_hops {
-        let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
-        let reverse = swap_for_input(pair, hop.direction.output_mint)?;
+        let _pair = dex.pool_mints(&hop.pool, &discovery_view)?;
         refined_sets.push(dex.discover_account_keys(
             &hop.pool,
             &discovery_view,
             hop.direction.swap_for_y,
         )?);
-        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
     }
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
@@ -1210,18 +1208,31 @@ fn evaluate_candidate_inner(
         }
     });
 
+    let optimality_status = if bounded.continuous_model_maximum_proven {
+        "continuous_model_seed_proven_exact_quote_ranked"
+    } else if bounded.evaluation_budget_exhausted {
+        "bounded_exact_search_budget_exhausted"
+    } else {
+        "bounded_exact_search_completed"
+    };
     let exact_candidate_search_diagnostics = serde_json::json!({
-        "algorithm": "depth_aware_coarse_grid_boundary_sampling_segment_guarded_golden_refinement",
-        "golden_section_max_iterations": 12,
+        "algorithm": "depth_aware_log_grid_boundary_sampling_multipeak_segment_guarded_golden_refinement",
+        "golden_section_max_iterations": null,
+        "golden_section_bound": "evaluation_budget_and_interval_width_gt_3",
         "golden_section_integer_arithmetic": true,
         "golden_section_requires_stable_tick_bin_signature": true,
+        "golden_section_multi_peak_brackets": true,
         "candidate_budget": max_loan_size_evaluations,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
-            "price_impact_rejected_candidates": bounded.price_impact_rejected,
-            "price_impact_unknown_candidates": bounded.price_impact_unknown,
+        "price_impact_rejected_candidates": bounded.price_impact_rejected,
+        "price_impact_unknown_candidates": bounded.price_impact_unknown,
         "tip_convergence_passes": bounded.tip_convergence_passes,
         "exact_selected_route_quotes": bounded.exact_selected_route_quotes,
+        "analytical_seed": bounded.analytical_seed,
+        "continuous_model_maximum_proven": bounded.continuous_model_maximum_proven,
+        "evaluation_budget_exhausted": bounded.evaluation_budget_exhausted,
+        "optimality_status": optimality_status,
         "raw_integer_domain_exhaustively_proven": false
     });
 

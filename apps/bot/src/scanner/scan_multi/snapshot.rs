@@ -39,6 +39,102 @@ type SnapshotProviderLatencyCache = std::sync::Mutex<HashMap<String, (u128, u64)
 static SNAPSHOT_PROVIDER_LATENCY: std::sync::OnceLock<SnapshotProviderLatencyCache> =
     std::sync::OnceLock::new();
 
+type SnapshotProviderCooldownCache = std::sync::Mutex<HashMap<String, Instant>>;
+static SNAPSHOT_PROVIDER_COOLDOWNS: std::sync::OnceLock<SnapshotProviderCooldownCache> =
+    std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotRpcFailureClass {
+    RateLimited,
+    Forbidden,
+    Transient,
+}
+
+fn classify_snapshot_rpc_failure(error: &str) -> SnapshotRpcFailureClass {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("too many requests") || lower.contains("rate limit")
+    {
+        SnapshotRpcFailureClass::RateLimited
+    } else if lower.contains("403")
+        || lower.contains("forbidden")
+        || lower.contains("unauthorized")
+        || lower.contains("access denied")
+    {
+        SnapshotRpcFailureClass::Forbidden
+    } else {
+        SnapshotRpcFailureClass::Transient
+    }
+}
+
+fn snapshot_provider_cooldown_remaining(url: &str) -> Option<Duration> {
+    let now = Instant::now();
+    let cache = SNAPSHOT_PROVIDER_COOLDOWNS.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.retain(|_, until| *until > now);
+    entries
+        .get(url)
+        .map(|until| until.saturating_duration_since(now))
+}
+
+fn cool_down_snapshot_provider(url: &str, duration: Duration) {
+    let cache = SNAPSHOT_PROVIDER_COOLDOWNS.get_or_init(Default::default);
+    let mut entries = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    entries.insert(url.to_owned(), Instant::now() + duration);
+    if entries.len() > 64 {
+        let now = Instant::now();
+        entries.retain(|_, until| *until > now);
+    }
+}
+
+fn snapshot_parallelism_from_value(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 8)
+}
+
+fn configured_snapshot_parallelism() -> usize {
+    snapshot_parallelism_from_value(
+        std::env::var("SCAN_HTTP_SNAPSHOT_MAX_PARALLEL")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn snapshot_timeout_ms_from_value(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(4_000)
+        .clamp(1_000, 15_000)
+}
+
+fn configured_snapshot_timeout() -> Duration {
+    Duration::from_millis(snapshot_timeout_ms_from_value(
+        std::env::var("SCAN_HTTP_SNAPSHOT_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    ))
+}
+
+fn snapshot_attempts_from_value(value: Option<&str>) -> u32 {
+    value
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(2)
+        .clamp(1, 3)
+}
+
+fn configured_snapshot_attempts_per_provider() -> u32 {
+    snapshot_attempts_from_value(
+        std::env::var("SCAN_HTTP_SNAPSHOT_MAX_ATTEMPTS_PER_PROVIDER")
+            .ok()
+            .as_deref(),
+    )
+}
+
 pub(super) fn warm_snapshot_providers(urls: &[String]) {
     if urls.len() <= 1 {
         return;
@@ -59,70 +155,95 @@ pub(super) fn warm_snapshot_providers(urls: &[String]) {
         for url in pending {
             scope.spawn(move || {
                 let started = Instant::now();
-                let ok = shared_rpc_client(url, Duration::from_secs(4))
+                let result = shared_rpc_client(url, Duration::from_secs(4))
                     .get_multiple_accounts_with_commitment(
                         &[CLOCK_SYSVAR_ID],
-                        CommitmentConfig::confirmed(),
-                    )
-                    .map(|response| !response.value.is_empty())
-                    .unwrap_or(false);
+                        CommitmentConfig::processed(),
+                    );
+                let ok = match result {
+                    Ok(response) => !response.value.is_empty(),
+                    Err(error) => {
+                        match classify_snapshot_rpc_failure(&error.to_string()) {
+                            SnapshotRpcFailureClass::RateLimited => {
+                                cool_down_snapshot_provider(url, Duration::from_secs(30));
+                            }
+                            SnapshotRpcFailureClass::Forbidden => {
+                                cool_down_snapshot_provider(url, Duration::from_secs(300));
+                            }
+                            SnapshotRpcFailureClass::Transient => {}
+                        }
+                        false
+                    }
+                };
                 record_snapshot_provider_latency(url, started.elapsed(), ok);
             });
         }
     });
 }
 
-fn apply_batched_recovery_views(
-    store: &AccountStore,
-    mut views: Vec<SnapshotView>,
-) -> Result<(usize, u64), Box<dyn Error>> {
-    if views.is_empty() {
-        return Err("empty batched recovery snapshot set".into());
+fn recovery_anchor_keys(requested_keys: &[Pubkey]) -> Result<Vec<Pubkey>, &'static str> {
+    if requested_keys.is_empty() {
+        Err("cannot establish an AccountStore watermark without tracked route accounts")
+    } else {
+        // Clock is the only global watermark needed to reopen the store. Route
+        // dependencies are fetched separately in one coherent snapshot each.
+        Ok(vec![CLOCK_SYSVAR_ID])
     }
-    // replace_from_snapshot_view rejects any snapshot older than the live
-    // AccountStore watermark. Choose the newest batch as the replacement base;
-    // older batches may then fill disjoint keys only within the bounded RPC lag.
-    views.sort_by_key(|view| std::cmp::Reverse(view.clock.slot.0));
-    let mut iter = views.into_iter();
-    let first = iter.next().ok_or("missing primary recovery batch")?;
-    store.replace_from_snapshot_view(&first)?;
-    let mut latest_slot = first.clock.slot.0;
-    let mut unique_keys = first.keys().copied().collect::<HashSet<_>>();
-    for view in iter {
-        latest_slot = latest_slot.max(view.clock.slot.0);
-        unique_keys.extend(view.keys().copied());
-        store.cache_snapshot_view(&view)?;
-    }
-    Ok((unique_keys.len(), latest_slot))
 }
 
-pub(super) fn recover_account_store_batched(
+pub(super) fn recover_account_store_watermark(
     urls: &[String],
     requested_keys: &[Pubkey],
     store: &AccountStore,
+    max_staleness_slots: u64,
 ) -> Result<(usize, u64), Box<dyn Error>> {
-    let batches = snapshot_batches(requested_keys);
-    let views = if batches.len() <= 1 {
-        vec![fetch_snapshot_view(urls, requested_keys)?]
-    } else {
-        std::thread::scope(|scope| {
-            let handles = batches
-                .iter()
-                .map(|batch| {
-                    scope.spawn(move || fetch_snapshot_view(urls, batch).map_err(|e| e.to_string()))
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| "recovery batch worker panicked".to_string())?
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?
-    };
-    apply_batched_recovery_views(store, views)
+    // A global snapshot of hundreds of accounts cannot reliably share one
+    // RPC context slot across multiple requests. Re-establish only the Clock
+    // watermark with one same-provider request; every route is then fetched
+    // and validated as its own complete same-provider, same-slot view.
+    let anchor_keys = recovery_anchor_keys(requested_keys).map_err(str::to_string)?;
+    let providers = ordered_snapshot_providers(urls)
+        .into_iter()
+        .filter(|(_, url)| snapshot_provider_cooldown_remaining(url).is_none())
+        .collect::<Vec<_>>();
+    let mut failures = Vec::new();
+    for (provider_index, url) in providers {
+        let view = match fetch_snapshot_view(std::slice::from_ref(url), &anchor_keys) {
+            Ok(view) => view,
+            Err(error) => {
+                failures.push(format!(
+                    "provider #{} Clock fetch failed: {error}",
+                    provider_index + 1
+                ));
+                continue;
+            }
+        };
+        let recovered_accounts = view.len();
+        if recovered_accounts != 1 {
+            failures.push(format!(
+                "provider #{} returned {recovered_accounts} Clock watermark accounts instead of one",
+                provider_index + 1
+            ));
+            cool_down_snapshot_provider(url, Duration::from_secs(2));
+            continue;
+        }
+        let recovered_slot = view.clock.slot.0;
+        match store.replace_from_snapshot_view_with_max_head_lag(&view, max_staleness_slots) {
+            Ok(()) => return Ok((recovered_accounts, recovered_slot)),
+            Err(error) => {
+                cool_down_snapshot_provider(url, Duration::from_secs(2));
+                failures.push(format!(
+                    "provider #{} Clock watermark rejected at slot {recovered_slot}: {error}",
+                    provider_index + 1
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "no HTTP provider produced a current Clock watermark: {}",
+        failures.join("; ")
+    )
+    .into())
 }
 
 fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
@@ -131,13 +252,20 @@ fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut providers = urls.iter().enumerate().collect::<Vec<_>>();
-    // Stable ordering preserves configured priority for providers not measured yet.
-    providers.sort_by_key(|(_, url)| {
-        entries
-            .get(*url)
-            .map(|(latency_ns, _samples)| *latency_ns)
-            .unwrap_or(u128::MAX)
-    });
+    // Keep the configured primary aligned with the primary WS feed so its
+    // HTTP context slot does not lag a different provider's account updates.
+    // Once the primary is cooled down, the caller filters it out and the
+    // measured-latency order among independent fallbacks takes over.
+    if providers.len() > 1 {
+        let primary = providers.remove(0);
+        providers.sort_by_key(|(_, url)| {
+            entries
+                .get(*url)
+                .map(|(latency_ns, _samples)| *latency_ns)
+                .unwrap_or(u128::MAX)
+        });
+        providers.insert(0, primary);
+    }
     providers
 }
 
@@ -154,7 +282,9 @@ fn record_snapshot_provider_latency(url: &str, elapsed: Duration, success: bool)
         Duration::from_secs(12).as_nanos()
     };
     let entry = entries.entry(url.to_owned()).or_insert((sample, 0));
-    if entry.1 == 0 {
+    if !success || entry.1 == 0 {
+        // A current failure must demote an endpoint immediately; smoothing a
+        // 429/403 behind historical low latency would keep hammering it.
         entry.0 = sample;
     } else {
         // EWMA (7/8 previous, 1/8 latest) avoids route-order oscillation.
@@ -189,7 +319,7 @@ pub(super) fn shared_rpc_client(url: &str, timeout: Duration) -> Arc<RpcClient> 
     let client = Arc::new(RpcClient::new_with_timeout_and_commitment(
         url.to_owned(),
         timeout,
-        CommitmentConfig::confirmed(),
+        CommitmentConfig::processed(),
     ));
     let mut entries = match cache.lock() {
         Ok(entries) => entries,
@@ -229,6 +359,53 @@ pub(super) fn snapshot_batches(requested_keys: &[Pubkey]) -> Vec<Vec<Pubkey>> {
 /// Subscription acknowledgements alone are not state observations. Use HTTP
 /// for bootstrap, missing dependencies or recovery, without overwriting any
 /// state already ahead of the RPC head.
+fn fetch_validated_snapshot_view(
+    urls: &[String],
+    requested_keys: &[Pubkey],
+    max_staleness_slots: u64,
+    route_dependencies_fully_observed: bool,
+    store: &AccountStore,
+) -> Result<SnapshotView, Box<dyn Error>> {
+    let providers = ordered_snapshot_providers(urls)
+        .into_iter()
+        .filter(|(_, url)| snapshot_provider_cooldown_remaining(url).is_none())
+        .collect::<Vec<_>>();
+    if providers.is_empty() {
+        return Err("all HTTP snapshot providers are cooling down".into());
+    }
+    let mut failures = Vec::new();
+    for (provider_index, url) in providers {
+        match fetch_snapshot_view(std::slice::from_ref(url), requested_keys) {
+            Ok(view) => match store.validate_rpc_snapshot_view_for_route(
+                &view,
+                max_staleness_slots,
+                route_dependencies_fully_observed,
+            ) {
+                Ok(()) => return Ok(view),
+                Err(error) => {
+                    // A successful RPC response can still be behind a WS
+                    // account update. Demote it briefly and try another
+                    // provider rather than rejecting the route immediately.
+                    cool_down_snapshot_provider(url, Duration::from_secs(2));
+                    failures.push(format!(
+                        "provider #{} route snapshot rejected: {error}",
+                        provider_index + 1
+                    ));
+                }
+            },
+            Err(error) => failures.push(format!(
+                "provider #{} route snapshot fetch failed: {error}",
+                provider_index + 1
+            )),
+        }
+    }
+    Err(format!(
+        "no HTTP provider produced a fresh coherent route snapshot: {}",
+        failures.join("; ")
+    )
+    .into())
+}
+
 pub(super) fn live_or_rpc_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
@@ -244,18 +421,22 @@ pub(super) fn live_or_rpc_snapshot_view(
         let fully_observed = !requested_keys.is_empty()
             && requested_keys.iter().all(|key| observed.contains(key))
             && store.contains_all_snapshots(requested_keys);
-        if let Ok(view) =
-            store.bundle_live(requested_keys, optional_keys, &CLOCK_SYSVAR_ID, &observed)
-        {
+        if let Ok(view) = store.bundle_live(
+            requested_keys,
+            optional_keys,
+            &CLOCK_SYSVAR_ID,
+            &observed,
+            max_staleness_slots,
+        ) {
             return Ok(view);
         }
         fully_observed
     };
 
     // A live-feed fault is not a reason to quote from an unrelated HTTP
-    // snapshot. Recovery is performed by the scanner control loop using a
-    // complete snapshot and replace_from_snapshot_view; quote workers fail
-    // closed until that recovery succeeds.
+    // snapshot. The scanner control loop first restores a coherent Clock
+    // watermark; quote workers then fetch a complete same-provider/same-slot
+    // snapshot for each route and fail closed until watermark recovery succeeds.
     if store.is_uncertain() {
         let reason = store
             .uncertainty_reason()
@@ -266,11 +447,12 @@ pub(super) fn live_or_rpc_snapshot_view(
         .into());
     }
 
-    let view = fetch_snapshot_view(urls, requested_keys)?;
-    store.validate_rpc_snapshot_view_for_route(
-        &view,
+    let view = fetch_validated_snapshot_view(
+        urls,
+        requested_keys,
         max_staleness_slots,
         route_dependencies_fully_observed,
+        store,
     )?;
     store.cache_snapshot_view(&view)?;
     // The WS head can advance while the RPC batches are in flight. Recheck
@@ -294,46 +476,82 @@ pub(super) fn fetch_snapshot_view(
     // merged into a synthetic "coherent" view.
     let batches = snapshot_batches(requested_keys);
     let mut failures = Vec::new();
-    for (provider_index, url) in ordered_snapshot_providers(urls) {
+    let providers = ordered_snapshot_providers(urls)
+        .into_iter()
+        .filter(|(_, url)| snapshot_provider_cooldown_remaining(url).is_none())
+        .collect::<Vec<_>>();
+    if providers.is_empty() {
+        return Err("all configured HTTP snapshot providers are cooling down after rate-limit or access-denied responses".into());
+    }
+    for (provider_index, url) in providers {
         let provider_started_at = Instant::now();
-        for attempt in 0..3u32 {
+        let max_attempts = configured_snapshot_attempts_per_provider();
+        for attempt in 0..max_attempts {
             let responses = std::thread::scope(|scope| {
-                let handles = batches
-                    .iter()
-                    .map(|batch| {
-                        let batch = batch.clone();
-                        let url = url.clone();
-                        scope.spawn(move || {
-                            let rpc = shared_rpc_client(&url, Duration::from_secs(12));
-                            rpc.get_multiple_accounts_with_commitment(
-                                &batch,
-                                CommitmentConfig::confirmed(),
-                            )
-                            .map(|response| (batch, response))
-                            .map_err(|error| error.to_string())
+                let mut all_responses = Vec::with_capacity(batches.len());
+                for wave in batches.chunks(configured_snapshot_parallelism()) {
+                    let handles = wave
+                        .iter()
+                        .map(|batch| {
+                            let batch = batch.clone();
+                            let url = url.clone();
+                            scope.spawn(move || {
+                                let rpc = shared_rpc_client(&url, configured_snapshot_timeout());
+                                rpc.get_multiple_accounts_with_commitment(
+                                    &batch,
+                                    CommitmentConfig::processed(),
+                                )
+                                .map(|response| (batch, response))
+                                .map_err(|error| error.to_string())
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle
-                            .join()
-                            .map_err(|_| "snapshot batch worker panicked".to_string())?
-                    })
-                    .collect::<Result<Vec<_>, String>>()
+                        .collect::<Vec<_>>();
+                    let wave_responses = handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .map_err(|_| "snapshot batch worker panicked".to_string())?
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    all_responses.extend(wave_responses);
+                }
+                Ok::<_, String>(all_responses)
             });
 
             let responses = match responses {
                 Ok(responses) => responses,
                 Err(error) => {
-                    let safe_error = redact_snapshot_error(&error.to_string(), url);
+                    let failure_class = classify_snapshot_rpc_failure(&error);
+                    let safe_error = redact_snapshot_error(&error, url);
                     failures.push(format!(
-                        "provider #{} attempt {}: {safe_error}",
+                        "provider #{} attempt {} class={failure_class:?}: {safe_error}",
                         provider_index + 1,
                         attempt + 1
                     ));
-                    continue;
+                    match failure_class {
+                        SnapshotRpcFailureClass::RateLimited => {
+                            // Do not retry the same throttled endpoint three times
+                            // in one quote wave. Rotate immediately and cool it down.
+                            cool_down_snapshot_provider(url, Duration::from_secs(30));
+                            break;
+                        }
+                        SnapshotRpcFailureClass::Forbidden => {
+                            // 403 is an auth/permission/configuration failure, not
+                            // a transient network error. Stop retrying this endpoint.
+                            cool_down_snapshot_provider(url, Duration::from_secs(300));
+                            break;
+                        }
+                        SnapshotRpcFailureClass::Transient => {
+                            if attempt + 1 < max_attempts {
+                                let backoff_ms = 150u64.saturating_mul(1u64 << attempt);
+                                std::thread::sleep(Duration::from_millis(backoff_ms));
+                            } else {
+                                cool_down_snapshot_provider(url, Duration::from_secs(5));
+                            }
+                            continue;
+                        }
+                    }
                 }
             };
             let Some((_, first_response)) = responses.first() else {
@@ -520,17 +738,20 @@ mod rpc_client_cache_tests {
     }
 
     #[test]
-    fn snapshot_provider_order_prefers_measured_lower_latency_and_keeps_unknowns_last() {
-        let fast = "http://snapshot-fast.invalid".to_string();
-        let slow = "http://snapshot-slow.invalid".to_string();
-        super::record_snapshot_provider_latency(&slow, Duration::from_millis(900), true);
+    fn snapshot_provider_order_keeps_primary_then_sorts_measured_fallbacks() {
+        let primary = "http://snapshot-primary.invalid".to_string();
+        let slow = "http://snapshot-slow-fallback.invalid".to_string();
+        let fast = "http://snapshot-fast-fallback.invalid".to_string();
+        let unknown = "http://snapshot-unknown-fallback.invalid".to_string();
+        super::record_snapshot_provider_latency(&primary, Duration::from_millis(900), true);
+        super::record_snapshot_provider_latency(&slow, Duration::from_millis(800), true);
         super::record_snapshot_provider_latency(&fast, Duration::from_millis(40), true);
-        let unknown = "http://snapshot-unknown.invalid".to_string();
-        let urls = [slow.clone(), unknown.clone(), fast.clone()];
+        let urls = [primary.clone(), slow.clone(), unknown.clone(), fast.clone()];
         let ordered = super::ordered_snapshot_providers(&urls);
-        assert_eq!(ordered[0].1, &fast);
-        assert_eq!(ordered[1].1, &slow);
-        assert_eq!(ordered[2].1, &unknown);
+        assert_eq!(ordered[0].1, &primary);
+        assert_eq!(ordered[1].1, &fast);
+        assert_eq!(ordered[2].1, &slow);
+        assert_eq!(ordered[3].1, &unknown);
     }
 
     #[test]
@@ -541,6 +762,57 @@ mod rpc_client_cache_tests {
         assert!(redacted.contains("<redacted-rpc-endpoint>"));
         assert!(!redacted.contains("super-secret"));
         assert!(!redacted.contains("rpc.example"));
+    }
+
+    #[test]
+    fn snapshot_rpc_failures_distinguish_rate_limit_access_denial_and_transient_errors() {
+        use super::{classify_snapshot_rpc_failure, SnapshotRpcFailureClass};
+
+        assert_eq!(
+            classify_snapshot_rpc_failure("HTTP 429 Too Many Requests"),
+            SnapshotRpcFailureClass::RateLimited
+        );
+        assert_eq!(
+            classify_snapshot_rpc_failure("HTTP 403 Forbidden"),
+            SnapshotRpcFailureClass::Forbidden
+        );
+        assert_eq!(
+            classify_snapshot_rpc_failure("connection timed out"),
+            SnapshotRpcFailureClass::Transient
+        );
+    }
+
+    #[test]
+    fn rate_limited_snapshot_provider_is_temporarily_cooled_down() {
+        let endpoint = "https://snapshot-rate-limited.invalid";
+        super::cool_down_snapshot_provider(endpoint, Duration::from_secs(30));
+        assert!(super::snapshot_provider_cooldown_remaining(endpoint)
+            .is_some_and(|remaining| remaining >= Duration::from_secs(29)));
+    }
+
+    #[test]
+    fn snapshot_batch_parallelism_is_bounded_and_configurable() {
+        assert_eq!(super::snapshot_parallelism_from_value(None), 4);
+        assert_eq!(super::snapshot_parallelism_from_value(Some("1")), 1);
+        assert_eq!(super::snapshot_parallelism_from_value(Some("99")), 8);
+        assert_eq!(super::snapshot_parallelism_from_value(Some("0")), 1);
+        assert_eq!(super::snapshot_parallelism_from_value(Some("invalid")), 4);
+    }
+
+    #[test]
+    fn snapshot_timeout_and_provider_attempts_are_bounded() {
+        assert_eq!(super::snapshot_timeout_ms_from_value(None), 4_000);
+        assert_eq!(super::snapshot_timeout_ms_from_value(Some("500")), 1_000);
+        assert_eq!(super::snapshot_timeout_ms_from_value(Some("99999")), 15_000);
+        assert_eq!(
+            super::snapshot_timeout_ms_from_value(Some("invalid")),
+            4_000
+        );
+        assert_eq!(super::snapshot_attempts_from_value(None), 2);
+        assert_eq!(super::snapshot_attempts_from_value(Some("1")), 1);
+        assert_eq!(super::snapshot_attempts_from_value(Some("99")), 3);
+        assert_eq!(super::snapshot_attempts_from_value(Some("0")), 1);
+        assert_eq!(super::snapshot_attempts_from_value(Some("invalid")), 2);
     }
 }
 
@@ -599,115 +871,21 @@ mod shared_rpc_client_cache_eviction_tests {
 }
 
 #[cfg(test)]
-mod batched_recovery_tests {
-    use super::apply_batched_recovery_views;
-    use arb_state::AccountStore;
-    use arb_types::{
-        AccountSnapshot, ClockContext, ProviderId, Slot, SnapshotView, UnixTimestampNs,
-        WriteVersion,
-    };
+mod recovery_anchor_tests {
+    use super::recovery_anchor_keys;
     use solana_sdk::{pubkey::Pubkey, sysvar::clock::ID as CLOCK_SYSVAR_ID};
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
 
-    fn clock_bytes(slot: u64, epoch: u64, unix_timestamp: i64) -> Arc<[u8]> {
-        let mut bytes = Vec::with_capacity(40);
-        bytes.extend_from_slice(&slot.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&epoch.to_le_bytes());
-        bytes.extend_from_slice(&(epoch + 1).to_le_bytes());
-        bytes.extend_from_slice(&unix_timestamp.to_le_bytes());
-        Arc::from(bytes.into_boxed_slice())
-    }
-
-    fn snapshot_view_for(keys: &[Pubkey], slot: u64) -> SnapshotView {
-        let mut entries = HashMap::new();
-        entries.insert(
-            CLOCK_SYSVAR_ID,
-            AccountSnapshot {
-                pubkey: CLOCK_SYSVAR_ID,
-                owner: solana_sdk::sysvar::ID,
-                data: clock_bytes(slot, 900, 1_770_000_000),
-                slot: Slot(slot),
-                write_version: WriteVersion(0),
-                provider: ProviderId::new("rpc-test"),
-                received_at_ns: UnixTimestampNs(1),
-            },
+    #[test]
+    fn recovery_anchor_uses_only_the_clock_sysvar() {
+        let requested = [Pubkey::new_unique(), Pubkey::new_unique()];
+        assert_eq!(
+            recovery_anchor_keys(&requested).expect("tracked route accounts"),
+            vec![CLOCK_SYSVAR_ID]
         );
-        for key in keys {
-            entries.insert(
-                *key,
-                AccountSnapshot {
-                    pubkey: *key,
-                    owner: Pubkey::default(),
-                    data: Arc::from(vec![1u8; 8].into_boxed_slice()),
-                    slot: Slot(slot),
-                    write_version: WriteVersion(0),
-                    provider: ProviderId::new("rpc-test"),
-                    received_at_ns: UnixTimestampNs(1),
-                },
-            );
-        }
-        SnapshotView::new(
-            ClockContext {
-                slot: Slot(slot),
-                epoch: 900,
-                unix_timestamp: 1_770_000_000,
-            },
-            entries,
-        )
     }
 
     #[test]
-    fn batched_recovery_uses_newest_batch_when_oldest_is_behind_live_head() {
-        let store = AccountStore::new();
-        store.mark_uncertain_external("same-slot HTTP/WS merge conflict");
-        store.observe_slot(150);
-
-        let old_key = Pubkey::new_unique();
-        let latest_key = Pubkey::new_unique();
-        let old_view = snapshot_view_for(&[old_key], 145);
-        let latest_view = snapshot_view_for(&[latest_key], 151);
-
-        let (accounts, latest_slot) =
-            apply_batched_recovery_views(&store, vec![old_view, latest_view]).unwrap();
-        assert!(!store.is_uncertain());
-        assert_eq!(latest_slot, 151);
-        assert_eq!(accounts, 3);
-        assert_eq!(store.head_slot(), 151);
-        assert!(store.get(&old_key).is_some());
-        assert!(store.get(&latest_key).is_some());
-    }
-
-    #[test]
-    fn batched_recovery_clears_uncertainty_across_consecutive_slots() {
-        let store = AccountStore::new();
-        store.mark_uncertain_external("ws gap");
-        store.observe_slot(100);
-
-        let key_a = Pubkey::new_unique();
-        let key_b = Pubkey::new_unique();
-        let view_b = snapshot_view_for(&[key_b], 102);
-        let view_a = snapshot_view_for(&[key_a], 101);
-
-        let (accounts, latest_slot) =
-            apply_batched_recovery_views(&store, vec![view_b, view_a]).unwrap();
-        assert!(!store.is_uncertain());
-        assert_eq!(latest_slot, 102);
-        assert_eq!(accounts, 3);
-
-        store.set_live_feed_active(true);
-        let required_keys = [CLOCK_SYSVAR_ID, key_a, key_b];
-        let clock_only_observed: HashSet<Pubkey> = [CLOCK_SYSVAR_ID].into_iter().collect();
-        assert!(store
-            .bundle_live(&required_keys, &[], &CLOCK_SYSVAR_ID, &clock_only_observed,)
-            .is_err());
-
-        let observed: HashSet<Pubkey> = required_keys.into_iter().collect();
-        let bundled = store
-            .bundle_live(&required_keys, &[], &CLOCK_SYSVAR_ID, &observed)
-            .unwrap();
-        assert!(bundled.get(&key_a).is_some());
-        assert!(bundled.get(&key_b).is_some());
+    fn recovery_anchor_rejects_an_empty_tracked_account_set() {
+        assert!(recovery_anchor_keys(&[]).is_err());
     }
 }

@@ -515,9 +515,21 @@ where
         }
         None => None,
     };
+    // Reserve a slice of the evaluation budget for Stage-2 shrinking-step
+    // local refinement around the best Stage-1 candidate. Without this
+    // reservation, a full coarse grid consumes 100% of `max_candidates` and
+    // leaves `budget == 0`, silently disabling refinement on every wide route.
+    let refinement_budget =
+        if max_candidates >= 16 && hi.saturating_sub(lo) >= max_candidates as u64 {
+            (max_candidates / 5).max(8)
+        } else {
+            0
+        };
+    let stage1_budget = max_candidates.saturating_sub(refinement_budget).max(2);
+
     // Depth utilization still scales the reported hint, but the candidate
     // grid always covers the caller's full [min_loan_amount, max_loan_amount].
-    let global_candidates = generate_candidates(lo, hi, max_candidates);
+    let global_candidates = generate_candidates(lo, hi, stage1_budget);
 
     let mut boundary_candidates = hint
         .as_ref()
@@ -566,7 +578,7 @@ where
     let (candidates, total_candidates) = prioritize_candidates(CandidatePriorityInputs {
         lo,
         hi,
-        budget: max_candidates,
+        budget: stage1_budget,
         analytic: hint.as_ref().and_then(|h| h.analytic_estimate),
         segment_analytic: &segment_analytic_candidates,
         boundaries: &boundary_candidates,
@@ -686,15 +698,15 @@ where
 
     if budget > 0 && best_amount.is_some() {
         let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
-        let mut improved_locally = true;
-        while budget > 0 && step >= 1 && improved_locally {
-            improved_locally = false;
-            // Re-read the best point each iteration. The previous version
-            // captured the initial best amount and kept probing around it
-            // even after a better point had been found.
+        while budget > 0 && step >= 1 {
+            // Re-read the best point each iteration so hill-climbing follows
+            // the current winner. When neither neighbor improves, halve `step`
+            // and continue down to 1 raw unit (previously `&& improved_locally`
+            // exited immediately on the first non-improving step at `span / 4`).
             let Some(current) = best_amount else {
                 break;
             };
+            let mut improved_locally = false;
             let upsides = [
                 current.saturating_sub(step).max(bounds.min_loan_amount),
                 current.saturating_add(step).min(bounds.max_loan_amount),
@@ -1109,20 +1121,63 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
         interval_budget,
     );
 
-    let segment_budget = (budget / 3).max(1);
+    // Partition remaining budget disjointly across segment-analytic hints,
+    // liquidity boundaries, and global domain coverage so dense breakpoints
+    // or segments can never starve global coverage to zero.
+    let remaining_after_intervals = budget.saturating_sub(ordered.len());
+    let has_segments = !segment_analytic.is_empty();
+    let has_boundaries = !boundaries.is_empty();
+    let has_global = !global.is_empty();
+    let active_pools =
+        usize::from(has_segments) + usize::from(has_boundaries) + usize::from(has_global);
+    let fair_share = remaining_after_intervals
+        .checked_div(active_pools)
+        .map_or(0, |share| share.max(1));
+    let segment_budget = if has_segments {
+        segment_analytic.len().min((budget / 3).max(1))
+    } else {
+        0
+    };
+    let segment_cap = if has_boundaries && has_global {
+        segment_budget.min(remaining_after_intervals.saturating_sub(fair_share))
+    } else {
+        segment_budget
+    };
     push_reserved_share(
         &mut ordered,
         &mut seen,
         segment_analytic,
         lo,
         hi,
-        segment_budget,
+        segment_cap,
     );
 
-    let boundary_budget = (budget / 3).max(1);
+    let remaining_after_segments = budget.saturating_sub(ordered.len());
+    let boundary_budget = if has_boundaries {
+        if has_global {
+            boundaries.len().min((remaining_after_segments / 2).max(1))
+        } else {
+            boundaries.len().min(remaining_after_segments)
+        }
+    } else {
+        0
+    };
     push_reserved_share(&mut ordered, &mut seen, boundaries, lo, hi, boundary_budget);
+
+    // Global grid gets its reserved share first, then backfill unused slots
+    // from segments and boundaries so no budget is ever wasted.
     for &amount in global {
         push_unique(&mut ordered, &mut seen, amount);
+    }
+    for &amount in segment_analytic {
+        if amount >= lo && amount <= hi {
+            push_unique(&mut ordered, &mut seen, amount);
+        }
+    }
+    for &amount in boundaries {
+        if amount >= lo && amount <= hi {
+            push_unique(&mut ordered, &mut seen, amount);
+        }
     }
 
     let total = ordered.len();
@@ -1683,9 +1738,27 @@ fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64
     (estimate > 0).then_some(estimate)
 }
 
-/// Global candidate set: endpoints, a geometric doubling ladder from `lo`,
-/// then a linear grid filling the remaining budget. Sorted, deduplicated,
-/// and never exceeding the evaluation budget (endpoints always kept).
+/// Pure-integer geometric midpoint `floor(sqrt(a * b))` with overflow-free
+/// `BigUint` arithmetic (zero floating point). Returns `None` when no strictly
+/// interior integer exists between `a` and `b`.
+fn integer_geo_mid(a: u64, b: u64) -> Option<u64> {
+    if b <= a.saturating_add(1) {
+        return None;
+    }
+    if a == 0 {
+        return Some(a + (b - a) / 2);
+    }
+    let prod = num_bigint::BigUint::from(a) * num_bigint::BigUint::from(b);
+    let mid = prod.sqrt().to_u64().unwrap_or(a);
+    let clamped = mid.clamp(a + 1, b - 1);
+    Some(clamped)
+}
+
+/// Global candidate set: endpoints, a scale-invariant pure-integer geometric
+/// subdivision spanning the ENTIRE `[lo, hi]` domain (eliminating the blind
+/// gap produced by fixed-multiplier ladders on wide reserve domains), plus a
+/// linear fill for any remaining budget. Sorted, deduplicated, and never
+/// exceeding `budget` (endpoints always kept).
 pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     if lo == hi {
         return vec![lo];
@@ -1703,18 +1776,46 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     let lo_u = u128::from(lo);
     let mut set: Vec<u64> = vec![lo, hi];
-    // Geometric (x1.1) ladder instead of doubling: sampling density must be
-    // scale-invariant so a narrow profitable window is not missed when the
-    // domain widens (e.g. reserve-liquidity-bound sizing with no arbitrary
-    // borrow cap). Integer-only steps; progress guaranteed (+1 minimum).
-    // The ladder may consume at most ~2/3 of the budget so the linear grid
-    // below still covers the upper range.
+    let mut seen: HashSet<u64> = HashSet::with_capacity(budget);
+    seen.insert(lo);
+    seen.insert(hi);
+
+    // Pure-integer log-space BFS subdivision: split the interval with the
+    // largest relative ratio `upper / lower` (tie-break by wider absolute
+    // span). Unlike a fixed 1.1x ladder, this spans `[lo, hi]` evenly across
+    // every order of magnitude even when `hi` is 10^13 or `u64::MAX`.
     let ladder_budget = budget.saturating_mul(2) / 3;
-    let mut ladder = lo;
-    while ladder <= hi / 2 && set.len() < ladder_budget {
-        let step = (u128::from(ladder) * 11 / 10).max(u128::from(ladder) + 1);
-        ladder = u64::try_from(step.min(u128::from(hi))).unwrap_or(hi);
-        set.push(ladder);
+    let mut intervals: Vec<(u64, u64)> = vec![(lo, hi)];
+    while set.len() < ladder_budget && !intervals.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_key = (0u128, 0u128);
+        for (idx, &(a, b)) in intervals.iter().enumerate() {
+            // Exact pure-integer relative-ratio metric: scaled ratio
+            // `floor(b * 1_000_000 / max(a, 1))`, capped at u128::MAX.
+            // Splits intervals uniformly in log-space across the entire domain
+            // without falling back to absolute width prematurely.
+            let denom = u128::from(a.max(1));
+            let scaled_ratio = u128::from(b).saturating_mul(1_000_000) / denom;
+            let width = u128::from(b - a);
+            let key = (scaled_ratio, width);
+            if key > best_key {
+                best_key = key;
+                best_idx = idx;
+            }
+        }
+        let (a, b) = intervals.swap_remove(best_idx);
+        let Some(mid) = integer_geo_mid(a, b) else {
+            continue;
+        };
+        if seen.insert(mid) {
+            set.push(mid);
+        }
+        if mid > a + 1 {
+            intervals.push((a, mid));
+        }
+        if b > mid + 1 {
+            intervals.push((mid, b));
+        }
     }
 
     set.sort_unstable();
@@ -1722,12 +1823,21 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
 
     if set.len() < budget {
         let remaining = budget - set.len();
-        for i in 1..remaining {
-            let offset =
-                arb_math::mul_div_floor(span, u128::from(i as u64), u128::from(remaining as u64))
-                    .unwrap_or(span)
-                    .min(span);
-            set.push(u64::try_from(lo_u + offset).unwrap_or(hi));
+        for i in 1..=remaining {
+            if set.len() >= budget {
+                break;
+            }
+            let offset = arb_math::mul_div_floor(
+                span,
+                u128::from(i as u64),
+                u128::from((remaining + 1) as u64),
+            )
+            .unwrap_or(span)
+            .min(span);
+            let point = u64::try_from(lo_u + offset).unwrap_or(hi);
+            if seen.insert(point) {
+                set.push(point);
+            }
         }
         set.sort_unstable();
         set.dedup();
@@ -1834,6 +1944,58 @@ mod tests {
     #[test]
     fn candidates_single_point_domain() {
         assert_eq!(generate_candidates(7, 7, 1), vec![7]);
+    }
+
+    #[test]
+    fn candidates_cover_wide_domains_without_blind_gap() {
+        // On [1, 1e13] with budget 256, the old 1.1x ladder stopped near ~1e7
+        // and jumped linearly to ~1.16e11 (a 10,000x blind gap). The new
+        // pure-integer geometric subdivision must cover every decade.
+        let c = generate_candidates(1, 10_000_000_000_000, 256);
+        assert_eq!(c.first(), Some(&1));
+        assert_eq!(c.last(), Some(&10_000_000_000_000));
+        assert!(c.len() <= 256);
+        assert!(c.windows(2).all(|w| w[0] < w[1]));
+        for decade in 0u32..13 {
+            let lo = 10u64.pow(decade);
+            let hi = 10u64.pow(decade + 1);
+            assert!(
+                c.iter().any(|&v| v >= lo && v < hi),
+                "missing candidate in decade [{lo}, {hi})"
+            );
+        }
+
+        // Also verify u64::MAX does not overflow and stays sorted/bounded.
+        let wide = generate_candidates(1, u64::MAX, 256);
+        assert_eq!(wide.first(), Some(&1));
+        assert_eq!(wide.last(), Some(&u64::MAX));
+        assert!(wide.len() <= 256);
+        assert!(wide.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn prioritize_candidates_does_not_starve_global_grid_when_dense() {
+        let global: Vec<u64> = (1..=100).map(|i| i * 1_000_000).collect();
+        let segment: Vec<u64> = (1..=80).map(|i| i * 10 + 5).collect();
+        let boundaries: Vec<u64> = (1..=80).map(|i| i * 100 + 3).collect();
+        let interval_samples: Vec<u64> = (1..=20).map(|i| i * 5_000).collect();
+        let (values, _) = prioritize_candidates(CandidatePriorityInputs {
+            lo: 1,
+            hi: 100_000_000,
+            budget: 96,
+            analytic: None,
+            segment_analytic: &segment,
+            boundaries: &boundaries,
+            interval_samples: &interval_samples,
+            global: &global,
+        });
+        assert!(values.len() <= 96);
+        let global_kept = global.iter().filter(|v| values.contains(v)).count();
+        assert!(
+            global_kept >= 8,
+            "global grid starved: only {global_kept} kept out of {}",
+            values.len()
+        );
     }
 
     #[test]

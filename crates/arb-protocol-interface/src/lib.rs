@@ -221,6 +221,42 @@ impl ProtocolQuote {
     }
 }
 
+/// Explicit verification gate for each DEX adapter before live eligibility.
+///
+/// Unit tests or synthetic formulas alone NEVER qualify an adapter for
+/// [`Self::OnchainDifferentialVerified`] or [`Self::LiveApproved`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AdapterVerificationStatus {
+    /// No same-slot on-chain or public integer-exact reference proof yet.
+    Unverified,
+    /// Verified in raw integer units against an independent reference
+    /// implementation of the pinned official SDK/program formula, without
+    /// same-slot on-chain program execution parity.
+    ReferenceTested,
+    /// Verified in raw integer units against the deployed on-chain program
+    /// (or exact BPF artifact via LiteSVM/simulation) at the same slot.
+    OnchainDifferentialVerified,
+    /// Explicitly approved for live execution after passing all required gates.
+    LiveApproved,
+}
+
+impl AdapterVerificationStatus {
+    /// Canonical uppercase label used in reports, logs, and readiness gates.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "UNVERIFIED",
+            Self::ReferenceTested => "REFERENCE_TESTED",
+            Self::OnchainDifferentialVerified => "ONCHAIN_DIFFERENTIAL_VERIFIED",
+            Self::LiveApproved => "LIVE_APPROVED",
+        }
+    }
+
+    /// Returns `true` only when the adapter passed every gate required for live trading.
+    pub const fn is_live_eligible(self) -> bool {
+        matches!(self, Self::LiveApproved)
+    }
+}
+
 /// Fail reasons that are intrinsic to adapter/pool compatibility, surfaced as
 /// typed rejections so the router can blacklist a pool deterministically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,6 +524,12 @@ pub struct AnalyticCurveProfile {
 pub trait DexAdapter: Send + Sync {
     /// On-chain program this adapter builds instructions for.
     fn program_id(&self) -> Pubkey;
+
+    /// Current differential-verification gate status for this adapter.
+    /// Defaults to [`AdapterVerificationStatus::Unverified`] (fail-closed).
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        AdapterVerificationStatus::Unverified
+    }
 
     /// Pricing mechanism of `pool` (docs/11). Adapters that serve one program
     /// with a single mechanism may ignore the arguments; the router dispatches

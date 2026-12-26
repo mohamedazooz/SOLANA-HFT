@@ -91,12 +91,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "regis
 # Registered SDKs (single source of truth for every crate; specs identical
 # to the previously scattered declarations so Cargo.lock is unchanged).
 commons = { git = "https://github.com/MeteoraAg/dlmm-sdk", rev = "1532e540db41ac405dbf4c5bb2ddfceaa1f98ff1" }
-yellowstone-grpc-client = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8" }
-yellowstone-grpc-proto = { git = "https://github.com/rpcpool/yellowstone-grpc.git", tag = "v9.0.1+solana.2.3.8" }
 anchor-lang = "0.31"
 anyhow = "1"
 crossbeam-channel = "0.5"
-futures = "0.3"
 proptest = "1"
 fixed = "1"
 ruint = "1"

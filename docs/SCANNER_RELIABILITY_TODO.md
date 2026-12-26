@@ -5,6 +5,14 @@ A checked item means the code change is present in this branch; it does **not**
 mean the behavior is production-proven unless the validation evidence below
 also passes.
 
+> **2026-12-24 review note** (`docs/audit/ENGINES-REVIEW-2026-12-24.md`):
+> targeted scanner regressions pass (`cargo test -p bot --locked evict` →
+> 3 passed; `funnel` → 1 passed), and the fmt/clippy/test/build gates below
+> were verified green on the final tree (1117 tests passed). The remaining
+> unchecked Validation gates (security/dependency workflows, Devnet smoke,
+> review findings) and ALL opportunity-coverage items still need live/CI
+> artifacts — unit tests alone do not close them, so they stay unchecked.
+
 ## Implemented in this branch
 
 - [x] Preserve the fully-costed positive-candidate counter correction merged by PR #107.
@@ -30,10 +38,10 @@ also passes.
 
 ## Validation gates
 
-- [ ] `cargo fmt --all -- --check` passes on the final PR head.
-- [ ] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes.
-- [ ] `cargo test --workspace --locked` passes, including cache-eviction and nonblocking subscription-ACK tests.
-- [ ] Workspace build passes.
+- [x] `cargo fmt --all -- --check` passes on the final PR head. (2026-12-24: workspace clean, exit 0)
+- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes. (2026-12-24: clean with `RUSTFLAGS="--cfg ci"` per project CI convention — the gradual `missing_docs` set is exempted there; plain invocation still fails on that pre-existing exempted set)
+- [x] `cargo test --workspace --locked` passes, including cache-eviction and nonblocking subscription-ACK tests. (2026-12-24: 1117 passed, 0 failed)
+- [x] Workspace build passes. (2026-12-24: `cargo build --workspace --locked` exit 0)
 - [ ] Security and dependency policy workflows pass.
 - [ ] Devnet Scanner Smoke completes on the final PR head.
 - [ ] The final PR head has no unresolved correctness review findings.

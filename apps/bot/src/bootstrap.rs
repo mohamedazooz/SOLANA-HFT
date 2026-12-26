@@ -53,7 +53,6 @@ pub(crate) struct Runtime {
     pub(crate) wallet: Pubkey,
     pub(crate) feed_programs: Vec<Pubkey>,
     pub(crate) cycle_limit: Option<u64>,
-    pub(crate) _grpc_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 fn inventory_has_pools(path: &str) -> ArbResult<bool> {
@@ -235,7 +234,7 @@ pub(crate) fn bootstrap(
             Box::new(RpcFetcher {
                 rpc: new_rpc(url, rpc_timeout),
                 provider: rpc_provider_id(url),
-                commitment: CommitmentConfig::confirmed(),
+                commitment: CommitmentConfig::processed(),
             }) as Box<dyn AccountFetcher>
         })
         .collect();
@@ -451,23 +450,10 @@ pub(crate) fn bootstrap(
         pipeline_capacity = config.runtime.pipeline_capacity,
         "WebSocket pubsub endpoints configured (HTTP RPC pool remains separate)"
     );
-    let mut feed =
-        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?
-            .with_grpc_feed_budget(
-                config.runtime.grpc_event_reserve_min,
-                config.runtime.grpc_event_reserve_bps,
-            );
-    let mut grpc_worker = None;
-    let mut grpc_tx = None;
-    let mut grpc_tracked_keys = None;
-    if config.runtime.grpc_endpoint.is_some() {
-        let (tx, grpc_rx) = crossbeam_channel::bounded(config.runtime.pipeline_capacity.max(64));
-        feed = feed.with_grpc_updates(grpc_rx);
-        grpc_tx = Some(tx);
-        grpc_tracked_keys = Some(Arc::new(std::sync::RwLock::new(
-            std::collections::BTreeSet::new(),
-        )));
-    }
+    // The scanner is WebSocket-only: no Yellowstone/gRPC worker or reserved
+    // gRPC queue capacity is started in this runtime.
+    let feed =
+        crate::feed::ShardedAccountFeed::connect(ws_endpoints, config.runtime.pipeline_capacity)?;
 
     let keypair = match config.signer_backend {
         SignerBackend::FileKeypair => {
@@ -616,11 +602,23 @@ pub(crate) fn bootstrap(
         engine_strategy.jito_tip_profit_bps = None;
         Vec::new()
     };
-    let landing_tracker = Arc::new(LandingTracker::with_fee_bucket_lamports(
-        config.strategy.landing_ewma_alpha_bps,
-        config.strategy.landing_min_samples,
-        config.strategy.landing_fee_bucket_lamports,
-    ));
+    let landing_tracker = Arc::new(match config.strategy.landing_bucket_scheme {
+        arb_config::LandingBucketScheme::Fixed => LandingTracker::with_fee_bucket_lamports(
+            config.strategy.landing_ewma_alpha_bps,
+            config.strategy.landing_min_samples,
+            config.strategy.landing_fee_bucket_lamports,
+        ),
+        arb_config::LandingBucketScheme::Logarithmic => LandingTracker::with_scheme(
+            config.strategy.landing_ewma_alpha_bps,
+            config.strategy.landing_min_samples,
+            arb_executor::landing::BucketScheme::default_logarithmic(),
+        ),
+        arb_config::LandingBucketScheme::Hybrid => LandingTracker::with_scheme(
+            config.strategy.landing_ewma_alpha_bps,
+            config.strategy.landing_min_samples,
+            arb_executor::landing::BucketScheme::default_hybrid(),
+        ),
+    });
     let confirmed_live_keys = Arc::new(std::sync::RwLock::new(HashSet::new()));
     let mut engine = Engine::new(
         Arc::clone(&dex),
@@ -777,15 +775,6 @@ pub(crate) fn bootstrap(
         .collect();
     let jito_tip_allowlist: HashSet<String> = jito_tip_accounts.iter().cloned().collect();
 
-    if let Some(keys) = grpc_tracked_keys.as_ref() {
-        if let Ok(mut guard) = keys.write() {
-            guard.extend(tracked_keys.iter().copied());
-        }
-    }
-    if let (Some(tx), Some(keys)) = (grpc_tx, grpc_tracked_keys.clone()) {
-        grpc_worker = crate::yellowstone_grpc::spawn_grpc_worker(&config, tx, keys);
-    }
-
     let protected_subscription_keys = tracked_keys.iter().copied().collect();
     let mut loop_account_index: std::collections::HashMap<Pubkey, Vec<usize>> =
         std::collections::HashMap::new();
@@ -826,7 +815,6 @@ pub(crate) fn bootstrap(
         store,
         engine,
         dedup: DedupTracker::new(),
-        normalizer: arb_ingestion::MultiSourceNormalizer::new(),
         pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
         loops: loops.into(),
@@ -848,7 +836,6 @@ pub(crate) fn bootstrap(
         all_loops_dirty: true,
         loop_account_index,
         cycle_sweep_counter: 0,
-        grpc_tracked_keys,
         write_version_counter: AtomicU64::new(0),
         kill_switch,
         kill_switch_file: config.runtime.kill_switch_file.map(PathBuf::from),
@@ -915,7 +902,6 @@ pub(crate) fn bootstrap(
         wallet,
         feed_programs,
         cycle_limit,
-        _grpc_worker: grpc_worker,
     }))
 }
 
@@ -934,7 +920,7 @@ fn rank_rpc_urls_by_health_and_latency(urls: &[String], timeout: Duration) -> Ve
                     let warmup_ok = client
                         .get_multiple_accounts_with_commitment(
                             &[solana_sdk::sysvar::clock::ID],
-                            CommitmentConfig::confirmed(),
+                            CommitmentConfig::processed(),
                         )
                         .map(|resp| {
                             resp.value
@@ -950,7 +936,7 @@ fn rank_rpc_urls_by_health_and_latency(urls: &[String], timeout: Duration) -> Ve
                     let ok = client
                         .get_multiple_accounts_with_commitment(
                             &[solana_sdk::sysvar::clock::ID],
-                            CommitmentConfig::confirmed(),
+                            CommitmentConfig::processed(),
                         )
                         .map(|resp| {
                             resp.value

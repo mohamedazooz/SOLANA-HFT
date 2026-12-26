@@ -637,6 +637,31 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
     if has("insufficient") && has("liquidity") {
         return ClassifiedRejection::new(RejectionStage::Quote, "insufficient_liquidity", raw);
     }
+    // Commons reports pool exhaustion as "Pool out of liquidity" (no
+    // "insufficient"): the sizing optimizer embeds this as the first
+    // failure of a `no feasible loan amount` error, so it must be
+    // classified before that generic fallback or every exhausted pool
+    // looks like an unexplained sizing failure (RUN14).
+    if has("pool out of liquidity") {
+        return ClassifiedRejection::new(RejectionStage::Quote, "insufficient_liquidity", raw);
+    }
+    if has("price impact unavailable") || has("price_impact_unavailable") {
+        return ClassifiedRejection::new(RejectionStage::Sizing, "price_impact_unavailable", raw);
+    }
+    if has("price impact limit exceeded") || has("price_impact_limit_exceeded") {
+        return ClassifiedRejection::new(
+            RejectionStage::Sizing,
+            "price_impact_limit_exceeded",
+            raw,
+        );
+    }
+    if has("insufficient funds") {
+        return ClassifiedRejection::new(
+            RejectionStage::Simulation,
+            "insufficient_funds_token_flow",
+            raw,
+        );
+    }
     if has("valuation failed") || (has("kamino") && has("price")) || has("no fresh") && has("price")
     {
         return ClassifiedRejection::new(

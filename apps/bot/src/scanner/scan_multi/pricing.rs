@@ -209,9 +209,94 @@ fn cached_priority_fee_samples(
         .map(|entry| entry.samples.clone())
 }
 
+/// Parse a JSON priority-fee number into a conservative integer (ceil)
+/// using pure string/integer arithmetic — no `f32`/`f64` math in fee paths.
+pub(super) fn parse_priority_fee_level_ceil_u64(raw: &Value) -> Option<u64> {
+    if let Some(n) = raw.as_u64() {
+        return Some(n);
+    }
+    let text = raw.to_string();
+    let text = text.trim().trim_matches('"');
+    if text.is_empty() || text.starts_with('-') || text.contains(['e', 'E']) {
+        return None;
+    }
+    let (int_part, frac_part) = match text.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (text, None),
+    };
+    let base = int_part.parse::<u64>().ok()?;
+    let has_nonzero_frac = frac_part
+        .map(|f| f.bytes().any(|b| matches!(b, b'1'..=b'9')))
+        .unwrap_or(false);
+    if has_nonzero_frac {
+        base.checked_add(1)
+    } else {
+        Some(base)
+    }
+}
+
+pub(super) fn select_helius_priority_fee_level(
+    levels: &Value,
+    percentile_bps: u16,
+) -> Option<(&'static str, u64)> {
+    let key = if percentile_bps <= 2_500 {
+        "low"
+    } else if percentile_bps <= 5_000 {
+        "medium"
+    } else if percentile_bps <= 9_000 {
+        "high"
+    } else {
+        "veryHigh"
+    };
+    let raw = levels.get(key)?;
+    parse_priority_fee_level_ceil_u64(raw).map(|value| (key, value))
+}
+
+fn resolve_helius_priority_fee_url(rpc_urls: &[String]) -> Option<String> {
+    if let Ok(explicit) = std::env::var("HELIUS_PRIORITY_FEE_API_URL") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    rpc_urls
+        .iter()
+        .find(|u| u.to_ascii_lowercase().contains("helius-rpc.com"))
+        .cloned()
+}
+
+fn helius_priority_fee_estimate(
+    url: &str,
+    accounts: &[Pubkey],
+    percentile_bps: u16,
+) -> Option<(&'static str, u64)> {
+    let account_keys = accounts.iter().map(Pubkey::to_string).collect::<Vec<_>>();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getPriorityFeeEstimate",
+        "params": [{
+            "accountKeys": account_keys,
+            "options": { "includeAllPriorityFeeLevels": true },
+        }],
+    });
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(4)))
+        .build()
+        .into();
+    let resp = agent.post(url).send_json(&body).ok()?;
+    let json: Value = resp.into_body().read_json().ok()?;
+    if json.get("error").is_some() {
+        return None;
+    }
+    let levels = json.get("result")?.get("priorityFeeLevels")?;
+    select_helius_priority_fee_level(levels, percentile_bps)
+}
+
 fn recent_priority_fee_samples(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
+    percentile_bps: u16,
     refresh: std::time::Duration,
 ) -> (Vec<u64>, String) {
     let mut accounts = writable_accounts.to_vec();
@@ -232,6 +317,16 @@ fn recent_priority_fee_samples(
     }
     if let Some(samples) = cached_priority_fee_samples(&accounts, refresh) {
         return (samples, "rpc-route-writable-cache".to_string());
+    }
+
+    if let Some(helius_url) = resolve_helius_priority_fee_url(rpc_urls) {
+        if let Some((level, estimate)) =
+            helius_priority_fee_estimate(&helius_url, &accounts, percentile_bps)
+        {
+            let samples = vec![estimate];
+            cache_priority_fee_samples(&accounts, samples.clone(), refresh);
+            return (samples, format!("helius-priority-fee-api-{level}"));
+        }
     }
 
     let mut observed_empty_response = false;
@@ -312,7 +407,7 @@ fn priority_fee_quote(
 
     let refresh = std::time::Duration::from_millis(refresh_ms);
     let (samples, sample_source) =
-        recent_priority_fee_samples(rpc_urls, writable_accounts, refresh);
+        recent_priority_fee_samples(rpc_urls, writable_accounts, percentile_bps, refresh);
     let sample_count = samples.len();
     let configured = cap_configured && v1_fallback_configured;
     let _ = cu_limit_configured;
@@ -919,14 +1014,15 @@ mod tests {
     #[test]
     fn priority_fee_lookup_falls_back_when_writable_account_set_is_invalid() {
         let refresh = std::time::Duration::from_secs(1);
-        let (empty_samples, empty_source) = recent_priority_fee_samples(&[], &[], refresh);
+        let (empty_samples, empty_source) = recent_priority_fee_samples(&[], &[], 9_000, refresh);
         assert!(empty_samples.is_empty());
         assert_eq!(empty_source, "configured-cap-no-writable-route-accounts");
 
         let too_many_accounts = (0..=MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS)
             .map(|_| Pubkey::new_unique())
             .collect::<Vec<_>>();
-        let (samples, source) = recent_priority_fee_samples(&[], &too_many_accounts, refresh);
+        let (samples, source) =
+            recent_priority_fee_samples(&[], &too_many_accounts, 9_000, refresh);
         assert!(samples.is_empty());
         assert_eq!(source, "configured-cap-over-128-writable-accounts");
     }

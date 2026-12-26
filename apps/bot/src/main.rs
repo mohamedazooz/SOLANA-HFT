@@ -16,8 +16,6 @@ mod bot;
 mod clock;
 mod cycle;
 mod feed;
-#[cfg(feature = "geyser")]
-mod geyser_impl;
 mod lifecycle;
 mod live_submit;
 mod metrics_server;
@@ -35,7 +33,6 @@ mod transaction_reconciliation;
 mod transports;
 mod universe;
 mod util;
-mod yellowstone_grpc;
 
 use clap::Parser;
 use std::sync::Arc;

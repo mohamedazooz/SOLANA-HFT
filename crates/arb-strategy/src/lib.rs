@@ -26,6 +26,7 @@ pub mod bamos;
 pub mod clmm_dlmm;
 pub mod costs;
 pub mod evaluation;
+pub mod fee_decay;
 pub mod graph;
 pub mod optimizer;
 pub mod risk;
@@ -627,6 +628,25 @@ mod external_cost_repricing_tests {
             fee_ledger,
             provenance: provenance(),
         }
+    }
+
+    #[test]
+    fn flash_fee_is_subtracted_exactly_once_in_plan_net() {
+        // Regression (solana-info A1 analogue): final_out=2000,
+        // principal=1000, flash fee=10, no external costs =>
+        // net = 2000 - 1000 - 10 = 990. gross_profit_raw is already
+        // post-repayment (2000 - 1010 = 990); gross_edge_raw() re-adds
+        // the fee (back to the principal basis, 1000) so the single
+        // waterfall deduction lands exactly once. A double subtraction
+        // would report 980 instead.
+        let mut plan = plan();
+        plan.flash_terms.principal = 1_000;
+        plan.flash_terms.repay_amount = 1_010;
+        plan.flash_terms.origination_fee = 10;
+        plan.gross_profit_raw = 990;
+        assert_eq!(plan.gross_edge_raw(), Some(1_000));
+        let net = costs::net_profit_waterfall(plan.gross_edge_raw().unwrap(), 10, 0);
+        assert_eq!(net, Some(990));
     }
 
     #[test]

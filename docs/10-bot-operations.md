@@ -1,7 +1,7 @@
 # Bot Operations Runbook
 
-apps/bot wires the library crates to confirmed HTTP JSON-RPC and one live
-Solana PubSub WebSocket connection at a time. Protocol math, risk policy and
+apps/bot wires the library crates to processed HTTP JSON-RPC snapshots and
+sharded Solana PubSub WebSocket connections. Protocol math, risk policy and
 execution decisions remain in library crates.
 
 ## Build and run
@@ -20,6 +20,60 @@ PowerShell setup:
 Run initially in read-only or shadow. Live signing/submission remains
 disabled by default. The process loads `.env` from the working directory and
 ignores a leading UTF-8 BOM.
+
+### Continuous multi-DEX scanner
+
+The standalone scanner has an explicit watch mode and does not sign or submit:
+
+    cargo run --release -p bot --bin scan_multi -- --watch
+    cargo run --release -p bot --bin scan_multi -- --watch-seconds 120
+
+`--watch` sets `SCAN_WATCH_SECONDS=0` for an indefinite service loop. A finite
+window stops new watch work and drains the bounded quote queue before reporting.
+`--watch` and `--watch-seconds` are mutually exclusive. The scanner's two
+commitment levels are deliberately different (corrected 2026-12-24; the code
+is the authority): HTTP route snapshots (`RPC_HTTP_URL`) are fetched at
+`processed`, discovery reads use `confirmed`, and JSON-RPC PubSub account
+subscriptions (`WS_URL`) run at `confirmed` — slot notifications report the
+`processed` head and are used only as a liveness watermark, never mixed into
+the confirmed snapshot watermark (see `run.rs` FeedEvent::Slot). The runtime is
+WebSocket-only and does not include a Yellowstone/gRPC worker. HTTP
+`getMultipleAccounts` batches are limited by `SCAN_HTTP_SNAPSHOT_MAX_PARALLEL`
+(default 4, hard range 1..8). A 429 response cools that provider for 30 seconds;
+a 403/access-denied response cools it for 5 minutes and moves to the next
+configured endpoint. Transient transport errors use bounded exponential
+backoff. The configured HTTP primary stays first to align snapshot context
+with the primary WS feed; measured latency orders only the independent
+fallbacks. Every quote still requires one provider and a coherent same-slot
+snapshot; failover never merges accounts from different providers.
+
+The conservative WebSocket layout is `SCAN_WS_SHARD_SIZE=200` and
+`SCAN_WS_MAX_CONNECTIONS=4` (800 subscription slots), leaving one spare
+connection on a provider tier limited to five concurrent WSS connections.
+Raise these only after checking the actual provider plan and measuring
+subscription stability. For Helius, the Z2 Cloudflare WSS host can be used as
+an alternate network route; keep the same API-key query string. Alchemy Solana
+PubSub uses its separate `streaming.alchemy.com` host (the Frankfurt regional
+endpoint is `wss://solana-mainnet-fra.streaming.alchemy.com/v2/[API_KEY]`), not
+the HTTP `solana-mainnet.g.alchemy.com` host. PublicNode's public WSS endpoint
+is shared and rate-limited, so treat it as emergency fallback rather than a
+dedicated production feed. At the watch deadline the scanner stops admitting
+new live work, but keeps healthy feeds active and continues HTTP recovery until
+the bounded final queue drain completes. If a WS shard remains disconnected
+at the cutoff, the control loop may recover the uncertain store from a small
+single Clock-sysvar HTTP anchor snapshot to establish a current watermark.
+Each route is then fetched as its own complete same-provider, same-slot
+`processed` HTTP snapshot; the
+scanner does not resume WS-based live quoting until all shards are healthy.
+At the cutoff, all tracked routes are invalidated and queued for this final
+HTTP-only pass. A frozen WS slot is expected after cutoff and cannot abort the
+drain; `SCAN_FINAL_DRAIN_TIMEOUT_SECONDS` bounds it (default 300 seconds,
+clamped to 30..1800).
+
+The scanner report's `route_checks_atomic` counts final unique route evaluations
+that passed `SnapshotView::coherent(0)` (all quote accounts from the same slot).
+`route_checks_atomic_exact_quote` is the subset that reached exact quote sizing.
+Neither metric means a transaction was built, simulated, landed, or executed.
 
 | Flag | Default | Meaning |
 |---|---:|---|
@@ -93,9 +147,9 @@ missing key invalidates the local view and triggers a confirmed-HTTP rebuild.
 
 ## Data and engine lifecycle
 
-1. Connect one WebSocket PubSub client. Subscribe the configured base account
-   set with accountSubscribe and keep slotSubscribe on the same socket.
-2. Fetch the initial confirmed account snapshot over HTTP. Run the first
+1. Connect the WebSocket PubSub shards. Subscribe the configured base account
+   set with accountSubscribe and keep slotSubscribe on the same commitment.
+2. Fetch the initial processed account snapshot over HTTP. Run the first
    bootstrap/evaluation cycle and then enable live-feed state semantics.
 3. For every account notification, update the canonical store and evaluate
    routes against the latest stored account values. The bot does not poll all
@@ -121,7 +175,7 @@ not provide durable replay; every detected feed gap invalidates the state.
 - Soft errors (transport failures, missing newly discovered accounts,
   unprofitable/risk rejections): logged and counted; repeated consecutive
   failures engage the kill switch.
-- Incoherent loop snapshot: the bot rebuilds that loop from one confirmed
+- Incoherent loop snapshot: the bot rebuilds that loop from one processed
   HTTP snapshot. If the rebuilt bundle is still mixed-slot, that loop is
   skipped. One incoherent loop does not abort the rest of the cycle.
 - Admission requires both `net_profit_raw` and landing-adjusted expected
@@ -151,8 +205,9 @@ material.
 ## Known scope limits (honest)
 
 - The live feed is Solana JSON-RPC PubSub (`accountSubscribe`/`slotSubscribe`)
-  at confirmed commitment plus confirmed HTTP recovery. It is not Yellowstone
-  Geyser gRPC, so sub-slot signals and provider-side replay are unavailable.
+  at `processed` commitment with matching processed HTTP recovery. There is no
+  Yellowstone/Geyser gRPC runtime, so sub-slot signals and provider-side replay
+  are unavailable.
 - WebSocket reconnect/fork/queue-overflow tests against multiple real
   providers and a long-running shadow soak are still required.
 - Jito bundle dispatch is implemented with version-aware routing (<=1,232

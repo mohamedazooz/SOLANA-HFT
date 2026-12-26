@@ -65,6 +65,15 @@ fn account_subscribe_pacing_ms() -> u64 {
     })
 }
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for the synchronous `subscribe` acknowledgement wait. This
+/// only covers bursts submitted while the session is connected (the bot
+/// layer chunks requests to a few keys), where two worst-case
+/// `ACCOUNT_SUBSCRIBE_TIMEOUT` windows plus margin are ample. The previous
+/// 180s bound let a dead/reconnecting session park the caller's thread for
+/// minutes, blowing past any caller-side runtime budget; on timeout the
+/// caller defers the keys and retries them on a later cycle, while the
+/// worker retains subscription intent internally.
+const ACCOUNT_SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 // A timed-out accountSubscribe future must not be retried on the same
 // PubSubClient session: Solana's multiplexer retains the request ID, and
@@ -286,15 +295,16 @@ impl DataFeedProvider for SolanaWebSocketProvider {
             .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
             .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
 
-        match ack_rx.recv_timeout(Duration::from_secs(180)) {
+        match ack_rx.recv_timeout(ACCOUNT_SUBSCRIBE_ACK_TIMEOUT) {
             Ok(Ok(())) => {
                 self.subscribed.extend(fresh);
                 Ok(())
             }
             Ok(Err(reason)) => Err(transport_error(reason)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
-                "timed out waiting for accountSubscribe acknowledgements (180 seconds)",
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(format!(
+                "timed out waiting for accountSubscribe acknowledgements ({} seconds)",
+                ACCOUNT_SUBSCRIBE_ACK_TIMEOUT.as_secs()
+            ))),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(transport_error("WebSocket subscription worker stopped"))
             }
@@ -458,7 +468,9 @@ fn run_worker(
                         ));
                         tracing::warn!(
                             endpoint = %redact_url(&endpoint),
-                            "WebSocket connection timed out; trying next endpoint"
+                            timeout_secs = 10,
+                            cause = "PubsubClient::new exceeded the 10s connect timeout",
+                            "WebSocket connection timed out after 10s; trying next endpoint"
                         );
                     }
                 }

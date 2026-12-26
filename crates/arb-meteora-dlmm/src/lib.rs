@@ -39,6 +39,7 @@ use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use solana_sdk::clock::Clock;
 use spl_token_2022::extension::default_account_state::DefaultAccountState;
+use spl_token_2022::extension::pausable::PausableConfig;
 use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{AccountState, Mint};
@@ -470,10 +471,11 @@ impl MeteoraDlmmAdapter {
         ) {
             Ok(keys) => keys,
             Err(e) => {
-                let msg = e.to_string();
-                if bitmap_ext.is_none()
-                    && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
-                {
+                // The pinned commons helper never emits a
+                // "BitmapExtensionAccountIsNotProvided" text; the active
+                // array outside the base bitmap is the derivation-failure
+                // signal that the extension account is required.
+                if bitmap_ext.is_none() && active_needs_ext {
                     let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                     return Err(ArbError::Risk(RiskRejection::MissingAccount(
                         ext_key.to_string(),
@@ -490,7 +492,15 @@ impl MeteoraDlmmAdapter {
             }));
         }
         if keys.is_empty() {
-            if bitmap_ext.is_none() && active_needs_ext {
+            if bitmap_ext.is_none() {
+                // Direction-aware (RUN14): the commons walk breaks at the
+                // internal bitmap boundary when no extension is supplied,
+                // so an empty internal result does NOT prove the pool has
+                // no liquidity in the swap direction — liquidity may live
+                // in extension-only arrays beyond ±512, even when the
+                // active array itself is inside the base range. Require
+                // the extension account to prove either way instead of
+                // mislabeling this `insufficient_bin_array_coverage`.
                 let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                 return Err(ArbError::Risk(RiskRejection::MissingAccount(
                     ext_key.to_string(),
@@ -557,7 +567,44 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroup
                 | ExtensionType::GroupMemberPointer
                 | ExtensionType::TokenGroupMember
-                | ExtensionType::InterestBearingConfig => {}
+                | ExtensionType::InterestBearingConfig
+                // Passive capabilities that never alter transfer amounts,
+                // fees, or quote math for ordinary (non-confidential)
+                // token accounts, so supported explicitly (RUN14 follow-up:
+                // tokenized-stock mints such as MU carry several at once):
+                // - PermanentDelegate: a delegate *may* move holders'
+                //   tokens; it does not change what a swap transfers.
+                //   Exposure is bounded by the atomic transaction plus
+                //   pre-submission simulation of the exact state.
+                // - ConfidentialTransferMint: mint-level configuration
+                //   only; transfers to/from ordinary accounts stay
+                //   non-confidential (vaults/ATAs have no account-level
+                //   confidential extension), so raw amounts are exact.
+                // - ScaledUiAmount: scales *displayed* UI amounts only;
+                //   all pool/accounting math here is raw units.
+                // - CpiGuard: restricts privileged mint operations via
+                //   CPI; ordinary transfers are unaffected.
+                | ExtensionType::PermanentDelegate
+                | ExtensionType::ConfidentialTransferMint
+                | ExtensionType::ScaledUiAmount
+                | ExtensionType::CpiGuard => {}
+                ExtensionType::Pausable => {
+                    let config =
+                        unpacked
+                            .get_extension::<PausableConfig>()
+                            .map_err(|error| {
+                                ArbError::Decode(DecodeError::Malformed {
+                                    field: "mint_pausable_config",
+                                    reason: format!("{}: {error}", snap.pubkey),
+                                })
+                            })?;
+                    if config.paused.0 != 0 {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} is paused (Pausable extension); transfers would fail",
+                            snap.pubkey
+                        ))));
+                    }
+                }
                 ExtensionType::DefaultAccountState => {
                     let state =
                         unpacked
@@ -1812,6 +1859,18 @@ impl DexAdapter for MeteoraDlmmAdapter {
             {
                 required.push(bitmap_ext_key);
             }
+            Err(ArbError::Risk(RiskRejection::PoolState(ref msg)))
+                if bitmap_ext.is_none()
+                    && msg.contains("no bin array with liquidity within take range") =>
+            {
+                // One-sided pool (RUN14): no initialized array in this
+                // swap direction. Discovery must not hard-fail — the
+                // scanner probes the reverse direction for every hop and
+                // a route-direction quote will reject with the same
+                // classified reason. Return base keys with the extension
+                // optional so hydration can still prove coverage.
+                optional.push(bitmap_ext_key);
+            }
             Err(other) => return Err(other),
         }
 
@@ -1870,6 +1929,23 @@ impl DexAdapter for MeteoraDlmmAdapter {
             };
 
             let loaded_count = state.bin_array_keys.len();
+            // Boundary-truncated walk (RUN14): commons silently stops at
+            // the internal bitmap edge (-512 / 511) when no extension is
+            // supplied, so a quote that exhausts the loaded arrays may
+            // simply have run out of *loaded* coverage, not pool
+            // liquidity. Detect that shape from the loaded indices: fewer
+            // arrays than requested and the extreme array in the swap
+            // direction sits exactly on the internal bitmap edge.
+            let boundary_truncated =
+                bitmap_ext.is_none() && loaded_count < usize::from(take_count) && {
+                    let indices: Vec<i64> =
+                        state.bin_arrays.values().map(|arr| arr.index).collect();
+                    if swap_for_y.0 {
+                        indices.iter().min() == Some(&-512)
+                    } else {
+                        indices.iter().max() == Some(&511)
+                    }
+                };
             let QuoteState {
                 lb_pair,
                 bitmap_ext_key,
@@ -1919,7 +1995,16 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    if bitmap_ext.is_none() && msg.contains("BitmapExtensionAccountIsNotProvided") {
+                    // Replaces the dead "BitmapExtensionAccountIsNotProvided"
+                    // string match (that text does not exist in the pinned
+                    // commons revision): exhaustion after a boundary-
+                    // truncated walk means the extension arrays were never
+                    // loaded, so require the extension account instead of
+                    // reporting pool illiquidity.
+                    if boundary_truncated
+                        && (msg.contains("Pool out of liquidity")
+                            || msg.contains("not enough liquidity"))
+                    {
                         return Err(ArbError::Risk(RiskRejection::MissingAccount(
                             bitmap_ext_key.to_string(),
                         )));

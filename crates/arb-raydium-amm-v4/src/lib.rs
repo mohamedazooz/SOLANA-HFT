@@ -31,12 +31,21 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary, DexAdapter,
-    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, AnalyticCurveProfile, AnalyticCurveSegment,
+    DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
+    ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
+
+/// Explicit differential-verification gate status.
+/// Math is reference-tested against the `raydium-io/raydium-amm` spec
+/// (ceil gross swap fee, floor constant-product out, PnL-net reserves), but
+/// upstream is unpinned (`master`) and same-slot on-chain parity has not been
+/// executed here.
+pub const VERIFICATION_STATUS: AdapterVerificationStatus =
+    AdapterVerificationStatus::ReferenceTested;
 
 /// Raydium AMM v4 mainnet program id.
 pub const AMM_V4_PROGRAM_ID: Pubkey =
@@ -359,6 +368,10 @@ impl DexAdapter for AmmV4Adapter {
 
     fn program_id(&self) -> Pubkey {
         self.program_id
+    }
+
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        VERIFICATION_STATUS
     }
 
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {

@@ -39,10 +39,18 @@ impl TxExecutionLimits {
         Self::from(&RiskConfig::default())
     }
 
-    /// Slippage-only floors for both legs plus the risk-derived profit floor
-    /// on the closing leg, combined with `max`. The closing swap therefore
-    /// reverts atomically unless it covers repayment, every modeled external
-    /// cost, and the configured minimum net profit.
+    /// Exact floor for the non-closing leg plus slippage/profit floors on
+    /// the closing leg. The intermediate leg's on-chain `min_amount_out`
+    /// must be at least the *next* hop's fixed input, and the next hop is
+    /// built with input exactly `leg_a.amount_out` (exact-in chaining):
+    /// discounting `min_out_a` by slippage lets a first-hop delivery in
+    /// `[floor, amount_out)` pass hop 1 and then fail hop 2's first token
+    /// transfer with `insufficient funds` (RUN14, both CLMM→DLMM and
+    /// DLMM→CLMM). The intermediate floor is therefore exact; drift now
+    /// fails cleanly as hop-1 slippage. The closing swap keeps the
+    /// slippage floor combined (`max`) with the risk-derived profit floor
+    /// and reverts atomically unless it covers repayment, every modeled
+    /// external cost, and the configured minimum net profit.
     pub fn closing_min_outputs(&self, plan: &ArbPlan) -> ArbResult<(u64, u64)> {
         let slippage_num = 10_000u64
             .checked_sub(self.max_slippage_bps)
@@ -51,7 +59,9 @@ impl TxExecutionLimits {
                     "max_slippage_bps >= 10000".into(),
                 ))
             })?;
-        let min_out_a = ratio_floor_u64(plan.leg_a.amount_out, slippage_num, 10_000)?;
+        // Exact intermediate floor: >= next hop's fixed consumed input
+        // (`leg_b.consumed_input == leg_a.amount_out` by construction).
+        let min_out_a = plan.leg_a.amount_out.max(plan.leg_b.consumed_input);
         let min_out_b_slippage = ratio_floor_u64(plan.leg_b.amount_out, slippage_num, 10_000)?;
         let min_out_b_profit = required_final_leg_output(
             plan.total_repayment,
@@ -62,10 +72,11 @@ impl TxExecutionLimits {
         Ok((min_out_a, min_out_b_slippage.max(min_out_b_profit)))
     }
 
-    /// Slippage floors for every multi-hop leg plus the risk-derived profit
-    /// floor on the closing hop, combined with `max`. Intermediate floors stay
-    /// slippage-only: a shortfall upstream propagates into the closing hop's
-    /// actual output, which the closing floor reverts atomically.
+    /// Exact floors for every intermediate multi-hop leg plus the
+    /// risk-derived profit floor on the closing hop, combined with `max`.
+    /// Intermediate floors are exact (never slippage-discounted) for the
+    /// same token-flow reason as `closing_min_outputs`: each following
+    /// hop consumes the full quoted output as a fixed input.
     pub fn multi_hop_min_outputs(&self, plan: &MultiHopArbPlan) -> ArbResult<Vec<u64>> {
         let slippage_num = 10_000u64
             .checked_sub(self.max_slippage_bps)
@@ -77,8 +88,8 @@ impl TxExecutionLimits {
         let hop_count = plan.legs.len();
         let mut min_amounts_out = Vec::with_capacity(hop_count);
         for (idx, leg) in plan.legs.iter().enumerate() {
-            let floor = ratio_floor_u64(leg.amount_out, slippage_num, 10_000)?;
             let min_out = if idx + 1 == hop_count {
+                let floor = ratio_floor_u64(leg.amount_out, slippage_num, 10_000)?;
                 let profit_floor = required_final_leg_output(
                     plan.total_repayment,
                     plan.gross_profit_raw,
@@ -87,7 +98,9 @@ impl TxExecutionLimits {
                 )?;
                 floor.max(profit_floor)
             } else {
-                floor
+                // Exact: next hop's fixed input is this leg's full output
+                // (and at least its recorded consumed input).
+                leg.amount_out.max(plan.legs[idx + 1].consumed_input)
             };
             min_amounts_out.push(min_out);
         }
@@ -209,7 +222,10 @@ mod tests {
     }
 
     #[test]
-    fn multi_hop_floors_are_slippage_only_upstream_and_profit_floored_on_closing_hop() {
+    fn multi_hop_floors_are_exact_upstream_and_profit_floored_on_closing_hop() {
+        // RUN14 regression: intermediate floors must be exact, not
+        // slippage-discounted (100 bps here), or hop N+1 fails with
+        // insufficient funds when hop N delivers below the fixed input.
         let limits = TxExecutionLimits {
             max_slippage_bps: 100,
             min_net_profit_raw: 20,
@@ -219,8 +235,8 @@ mod tests {
         let plan = multi_hop_plan(&[900, 800, 1_050], 1_010, 40, 20);
         let floors = limits.multi_hop_min_outputs(&plan).unwrap();
         assert_eq!(floors.len(), 3);
-        assert_eq!(floors[0], 891);
-        assert_eq!(floors[1], 792);
+        assert_eq!(floors[0], 900);
+        assert_eq!(floors[1], 800);
         assert_eq!(floors[2], 1_050);
     }
 
@@ -229,8 +245,27 @@ mod tests {
         let limits = TxExecutionLimits::scanner_defaults();
         let plan = multi_hop_plan(&[900, 1_000], 1_010, 0, 0);
         let floors = limits.multi_hop_min_outputs(&plan).unwrap();
-        assert_eq!(floors[0], 897);
+        assert_eq!(floors[0], 900);
         assert_eq!(floors[1], 1_010);
+    }
+
+    #[test]
+    fn closing_min_out_a_is_exact_at_30bps_slippage() {
+        // RUN14: at 30 bps the old floor was 99.7% of leg_a output while
+        // leg_b consumes 100% — delivery in [99.7%, 100%) failed hop 2.
+        let limits = TxExecutionLimits {
+            max_slippage_bps: 30,
+            min_net_profit_raw: 0,
+            compute_unit_limit: 1_400_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        };
+        let plan = multi_hop_plan(&[900, 1_000], 1_010, 0, 0);
+        // Build a 2-leg ArbPlan sharing the same legs shape via shim:
+        // intermediate floor must equal the full first-leg output.
+        let shim = plan.execution_shim();
+        let (min_a, _min_b) = limits.closing_min_outputs(&shim).unwrap();
+        assert_eq!(min_a, 900);
+        assert!(min_a >= shim.leg_b.consumed_input.max(900));
     }
     #[test]
     fn scanner_defaults_match_risk_config_defaults() {
