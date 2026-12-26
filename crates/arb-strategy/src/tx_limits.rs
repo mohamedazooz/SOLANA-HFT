@@ -140,7 +140,7 @@ pub fn required_final_leg_output(
 mod tests {
     use super::*;
     use crate::graph::{MultiHopRoute, RouteHop};
-    use crate::{ArbLoop, FlashLoanTerms, LegDirection, ProtocolQuote};
+    use crate::{ArbLoop, ExternalCosts, FlashLoanTerms, LegDirection, ProtocolQuote};
     use arb_types::{FeeLedger, ProviderId, QuoteProvenance, Slot, SwapForY, UnixTimestampNs};
     use solana_pubkey::Pubkey;
 
@@ -222,6 +222,33 @@ mod tests {
         assert_eq!(floors[0], 891);
         assert_eq!(floors[1], 792);
         assert_eq!(floors[2], 1_050);
+    }
+
+    #[test]
+    fn final_tip_repricing_raises_the_closing_min_out_floor() {
+        let limits = TxExecutionLimits {
+            max_slippage_bps: 100,
+            min_net_profit_raw: 20,
+            compute_unit_limit: 1_400_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+        };
+        let mut plan = multi_hop_plan(&[900, 800, 1_050], 1_010, 40, 30);
+
+        let sizing_floor = limits.multi_hop_min_outputs(&plan).unwrap();
+        assert_eq!(sizing_floor[2], 1_040);
+
+        plan.reprice_external_costs(&ExternalCosts {
+            network_fee_lamports: 0,
+            priority_fee_lamports: 0,
+            tip_lamports: 20,
+            raw_per_lamport: Some((1, 1)),
+        })
+        .unwrap();
+
+        assert_eq!(plan.net_profit_raw, 20);
+        let final_floor = limits.multi_hop_min_outputs(&plan).unwrap();
+        assert_eq!(final_floor[2], 1_050);
+        assert!(final_floor[2] > sizing_floor[2]);
     }
 
     #[test]

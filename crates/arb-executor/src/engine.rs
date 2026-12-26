@@ -1669,6 +1669,19 @@ impl Engine {
             now_ms,
         )?;
 
+        // The final auction gate may replace the sizing-time tip with a
+        // fresher market-floor quote. Reprice before composing the transaction
+        // so the admission decision and on-chain closing min-out use the exact
+        // tip that will actually be transferred.
+        costs.tip_lamports = tip_lamports;
+        plan.reprice_external_costs(&costs)?;
+        RiskGate::new(&effective_risk, &self.executor.kill_switch).admit_multi_hop(
+            &plan,
+            &view,
+            clock.slot.0,
+        )?;
+        min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
+
         let tip = if tip_lamports > 0 {
             if self.tip_accounts.is_empty() {
                 return Err(ArbError::Risk(
