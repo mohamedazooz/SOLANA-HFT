@@ -23,13 +23,16 @@ use solana_sdk::signature::Signature;
 /// One simulation result as reported by the transport layer.
 #[derive(Debug, Clone)]
 pub struct SimulationReport {
+    /// Compute units consumed by the simulated transaction, when reported by the transport.
     pub units_consumed: u64,
+    /// Program logs emitted by the simulated transaction.
     pub logs: Vec<String>,
 }
 
 /// Transport-level simulation (RPC `simulateTransaction` on the unsigned v1
 /// wire envelope with `sigVerify: false`, or a replay harness).
 pub trait Simulator: Send + Sync {
+    /// Simulates the sealed v1 transaction and returns its [`SimulationReport`].
     fn simulate(&self, sealed: &SealedV1) -> ArbResult<SimulationReport>;
 }
 
@@ -89,7 +92,9 @@ pub trait Submitter: Send + Sync {
 /// Durable intent hook invoked after signing but before any network dispatch.
 /// Implementations must synchronously persist the signature or reject submission.
 pub trait SubmissionIntentSink: Send + Sync {
+    /// Persistently records the intent for `signature` after signing and before any network dispatch; returning an error rejects the submission.
     fn before_dispatch(&self, signature: &str) -> ArbResult<()>;
+    /// Records that the bundle carrying `signature` was dispatched as `bundle_id`, after dispatch returns that bundle id.
     fn after_bundle_dispatch(&self, signature: &str, bundle_id: &str) -> ArbResult<()>;
 }
 
@@ -99,10 +104,15 @@ pub const MAX_JITO_BUNDLE_TXS: usize = 5;
 /// Decoded bundle status entry from Jito `getBundleStatuses` / `getInflightBundleStatuses`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JitoBundleStatus {
+    /// Jito bundle id reported by the status source.
     pub bundle_id: String,
+    /// Confirmation status reported for the bundle (for example `processed`, `confirmed`, or `finalized`), when present.
     pub confirmation_status: Option<String>,
+    /// Slot reported for the bundle (`slot` or `landed_slot`), when present.
     pub slot: Option<u64>,
+    /// Bundle error reported by Jito, when the status entry carries a non-null `err`.
     pub err: Option<serde_json::Value>,
+    /// Transaction signatures included in the bundle, as reported by the status source.
     pub transactions: Vec<String>,
 }
 
@@ -111,6 +121,7 @@ pub struct JitoBundleStatus {
 /// string is the bundle id (`received` does not imply `landed`; status must
 /// be polled via `getBundleStatuses`).
 pub trait BundleDispatcher: Send + Sync {
+    /// Dispatches the already-signed base64 v1 transaction as a Jito bundle and returns its bundle id.
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
 }
 
@@ -134,6 +145,7 @@ pub struct JitoRateLimiter {
 }
 
 impl JitoRateLimiter {
+    /// Creates a rate limiter with the given minimum request interval and 429 cooldown; loopback endpoints are not skipped.
     pub fn new(min_interval: std::time::Duration, cooldown_on_429: std::time::Duration) -> Self {
         Self {
             min_interval,
@@ -143,6 +155,7 @@ impl JitoRateLimiter {
         }
     }
 
+    /// Creates a rate limiter with the Jito Block Engine defaults: 1s minimum interval, 2s cooldown on HTTP 429, and loopback endpoints skipped.
     pub fn block_engine_default() -> Self {
         Self {
             min_interval: DEFAULT_JITO_MIN_INTERVAL,
@@ -270,6 +283,7 @@ fn classify_bundle_wire(wire: &[u8]) -> ArbResult<JitoBundleRoute> {
 }
 
 impl JitoBundleDispatcher {
+    /// Creates a dispatcher for `block_engine_url` with no fallback URLs, Block Engine auth, or DBI endpoint, and default Jito rate limiting.
     pub fn new(block_engine_url: String) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
@@ -627,26 +641,38 @@ impl BundleDispatcher for JitoBundleDispatcher {
 /// Transport-level blockhash context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockhashContext {
+    /// Latest blockhash available for signing a new transaction version.
     pub hash: solana_sdk::hash::Hash,
+    /// Last block height at which `hash` remains valid.
     pub last_valid_block_height: u64,
 }
 
+/// Transport interface for fetching the latest blockhash context and the current block height.
 pub trait BlockhashSource: Send + Sync {
+    /// Returns the latest blockhash and its last valid block height.
     fn latest_blockhash(&self) -> ArbResult<BlockhashContext>;
+    /// Returns the current block height.
     fn block_height(&self) -> ArbResult<u64>;
 }
 
 /// What the current configuration permits for one candidate transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingDecision {
+    /// Configuration permits live submission of this candidate.
     LiveSubmit,
-    SimulateOnly { reason: &'static str },
+    /// Only simulation is permitted; live submission is refused for the reason carried by this variant.
+    SimulateOnly {
+        /// Static explanation of why live submission is refused.
+        reason: &'static str,
+    },
 }
 
 /// Mode-based submission policy (docs/09 mode ladder).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionPolicy {
+    /// Application mode on the mode ladder consulted by [`ExecutionPolicy::decide`].
     pub app_mode: AppMode,
+    /// Explicit configuration opt-in required (together with a live-allowing app mode) for live submission.
     pub enable_live_submit: bool,
     /// True when the configured cluster is mainnet-beta. Hard guard: mainnet
     /// live submission is always refused at the executor boundary
@@ -655,6 +681,7 @@ pub struct ExecutionPolicy {
 }
 
 impl ExecutionPolicy {
+    /// Decides whether this candidate may be live-submitted: mainnet-beta live submission is always refused, live submission also requires `enable_live_submit` and an app mode that allows it, and every other case is simulation-only with a reason.
     pub fn decide(&self) -> LandingDecision {
         if self.cluster_is_mainnet_beta && self.enable_live_submit {
             return LandingDecision::SimulateOnly {
@@ -686,6 +713,7 @@ pub mod landing;
 pub mod loop_eval;
 pub mod metrics;
 pub mod tip_floor;
+pub mod tx_budget;
 pub mod v1_priority;
 
 pub use engine::RunOnceResult;
@@ -695,17 +723,27 @@ pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
 /// Terminal result of one execution attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionOutcome {
+    /// The transaction was submitted directly by RPC and accepted with `signature`.
     Submitted {
+        /// Signature of the submitted transaction.
         signature: String,
+        /// Compute units consumed by the submitted transaction, from simulation.
         units_consumed: u64,
     },
+    /// The transaction was dispatched as a Jito bundle and accepted with `bundle_id`.
     BundleSubmitted {
+        /// Jito bundle id returned for the dispatched bundle.
         bundle_id: String,
+        /// Signature of the transaction carried in the bundle.
         signature: String,
+        /// Compute units consumed by the bundled transaction, from simulation.
         units_consumed: u64,
     },
+    /// The transaction was only simulated and was not submitted.
     SimulatedOnly {
+        /// Compute units consumed by the simulated transaction.
         units_consumed: u64,
+        /// Why no live submission was attempted for this candidate.
         reason: String,
     },
 }
@@ -716,17 +754,26 @@ pub const MIN_BLOCKHASH_MARGIN: u64 = 2;
 
 /// Simulation-first executor.
 pub struct Executor {
+    /// Submission policy deciding whether live submission is permitted.
     pub policy: ExecutionPolicy,
+    /// Transport that simulates sealed v1 transactions before any submission.
     pub simulator: Box<dyn Simulator>,
+    /// Optional transport that signs and submits transactions directly, when live submission is permitted.
     pub submitter: Option<Box<dyn Submitter>>,
+    /// Optional Jito bundle dispatcher used instead of direct RPC submission when configured.
     pub bundle_dispatcher: Option<Box<dyn BundleDispatcher>>,
+    /// Optional durable intent sink invoked around network dispatch.
     pub submission_intent_sink: Option<std::sync::Arc<dyn SubmissionIntentSink>>,
+    /// Optional signer policy enforced before any signing material touches the transaction.
     pub signer_policy: Option<arb_tx::SignerPolicy>,
+    /// Minimum margin, in blocks, between the current block height and the blockhash expiry required before submission.
     pub min_blockhash_margin: u64,
+    /// Kill switch consulted before live submission is attempted.
     pub kill_switch: KillSwitch,
 }
 
 impl Executor {
+    /// Creates an executor from `policy`, `simulator`, `submitter`, and `kill_switch`, with no bundle dispatcher, intent sink, or signer policy and the default minimum blockhash margin.
     pub fn new(
         policy: ExecutionPolicy,
         simulator: Box<dyn Simulator>,

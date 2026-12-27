@@ -20,16 +20,32 @@ use solana_pubkey::Pubkey;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Divergence {
     /// Finalized state has an account the local store never saw.
-    MissingLocal { pubkey: Pubkey },
+    MissingLocal {
+        /// Account present in finalized state but absent locally.
+        pubkey: Pubkey,
+    },
     /// Local state has an account the finalized fetch did not return.
-    MissingRemote { pubkey: Pubkey },
+    MissingRemote {
+        /// Account present locally but not returned by the finalized fetch.
+        pubkey: Pubkey,
+    },
     /// Same slot but different owner or account bytes.
-    DataMismatch { pubkey: Pubkey, slot: u64 },
+    DataMismatch {
+        /// Account whose owner or bytes differ at the shared slot.
+        pubkey: Pubkey,
+        /// Shared slot at which local and finalized state disagree.
+        slot: u64,
+    },
     /// Local state is behind finalized state beyond the tolerated gap.
     SlotLag {
+        /// Account whose local snapshot lags finalized state.
         pubkey: Pubkey,
+        /// Slot of the local snapshot.
         local_slot: u64,
+        /// Slot of the finalized snapshot.
         remote_slot: u64,
+        /// `remote_slot - local_slot`; reported only when it exceeds the
+        /// tolerated `max_slot_delta`.
         delta: u64,
     },
 }
@@ -37,11 +53,14 @@ pub enum Divergence {
 /// Result of one reconciliation pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconciliationReport {
+    /// Number of finalized (remote) snapshots compared in this pass.
     pub checked: usize,
+    /// Structural divergences found, in comparison order.
     pub divergences: Vec<Divergence>,
 }
 
 impl ReconciliationReport {
+    /// True when the pass found no divergences.
     pub fn is_clean(&self) -> bool {
         self.divergences.is_empty()
     }

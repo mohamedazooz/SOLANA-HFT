@@ -89,36 +89,64 @@ const ACTIVATION_TYPE_TIMESTAMP: u8 = 1;
 /// Decoded subset of the DAMM v1 `Pool` account needed for quoting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolState {
+    /// Mint of token A, the first side of the pair.
     pub token_a_mint: Pubkey,
+    /// Mint of token B, the second side of the pair.
     pub token_b_mint: Pubkey,
+    /// Dynamic Vault account holding token A for this pool.
     pub a_vault: Pubkey,
+    /// Dynamic Vault account holding token B for this pool.
     pub b_vault: Pubkey,
+    /// LP mint of the token A vault.
     pub a_vault_lp: Pubkey,
+    /// LP mint of the token B vault.
     pub b_vault_lp: Pubkey,
+    /// Whether the pool is enabled for swaps.
     pub enabled: bool,
+    /// Token account receiving protocol fees in token A.
     pub protocol_token_a_fee: Pubkey,
+    /// Token account receiving protocol fees in token B.
     pub protocol_token_b_fee: Pubkey,
+    /// Numerator of the pool trade-fee fraction.
     pub trade_fee_numerator: u64,
+    /// Denominator of the pool trade-fee fraction.
     pub trade_fee_denominator: u64,
+    /// Numerator of the protocol share of the trade fee.
     pub protocol_fee_numerator: u64,
+    /// Denominator of the protocol share of the trade fee.
     pub protocol_fee_denominator: u64,
+    /// Slot or timestamp (per `activation_type`) at which the pool activates.
     pub activation_point: u64,
+    /// `ActivationType` tag: whether `activation_point` is a slot or a timestamp.
     pub activation_type: u8,
+    /// Partner-fee numerator; non-zero values are rejected fail-closed
+    /// because partner fees are not modelled by this adapter.
     pub partner_fee_numerator: u64,
+    /// Whether the pool uses the stable curve (`CurveType` tag 1) rather
+    /// than the constant-product curve; stable pools are rejected.
     pub is_stable_curve: bool,
 }
 
 /// Decoded subset of the Dynamic Vault `Vault` account needed for quoting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultState {
+    /// Total tokens held by the vault's token account as last reported.
     pub total_amount: u64,
+    /// Token account holding the vault's underlying tokens.
     pub token_vault: Pubkey,
+    /// Mint of the vault's underlying token.
     pub token_mint: Pubkey,
+    /// LP mint representing shares of this vault.
     pub lp_mint: Pubkey,
+    /// Vault layout version; version 1 tracks LP supply internally.
     pub version: u8,
+    /// Tracked LP supply for version-1 vaults.
     pub total_lp_supply: u64,
+    /// Locked profit recorded at the last report, still degrading linearly.
     pub last_updated_locked_profit: u64,
+    /// Unix timestamp of the last locked-profit report.
     pub last_report: u64,
+    /// Per-second locked-profit degradation numerator over the 1e12 window.
     pub locked_profit_degradation: u64,
 }
 
@@ -434,8 +462,10 @@ pub struct DammV1Adapter {
 }
 
 impl DammV1Adapter {
+    /// Mainnet Meteora DAMM v1 (dynamic-amm) program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = DAMM_V1_PROGRAM_ID;
 
+    /// Creates an adapter for `program_id` with the given snapshot slot-skew cap.
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> Self {
         Self {
             program_id,
@@ -448,6 +478,7 @@ impl DammV1Adapter {
         Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew)
     }
 
+    /// Decode and validate a raw DAMM v1 `Pool` account snapshot.
     pub fn decode_pool_snapshot(&self, snap: &AccountSnapshot) -> ArbResult<PoolState> {
         if snap.owner != self.program_id {
             return Err(DecodeError::Owner {

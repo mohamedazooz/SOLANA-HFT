@@ -10,9 +10,16 @@ use std::time::UNIX_EPOCH;
 use tracing::warn;
 
 #[derive(Debug, Clone)]
+/// Timeout and endpoint-cooldown policy for [`PooledRpcTransport`].
 pub struct RpcTransportPolicy {
+    /// Global per-request timeout applied to the pooled HTTP agent.
     pub request_timeout: Duration,
+    /// Consecutive failures after which an endpoint enters cooldown. A
+    /// rate-limit response always cools down immediately, regardless.
     pub max_failures_before_cooldown: u32,
+    /// Duration an endpoint stays out of rotation once it cools down.
+    /// Rate-limit cooldowns last at least this long (and at least 5 seconds,
+    /// or an explicit `Retry-After` delay when longer).
     pub cooldown: Duration,
 }
 
@@ -51,6 +58,8 @@ pub struct PooledRpcTransport {
 }
 
 impl PooledRpcTransport {
+    /// Create a transport over `endpoints` without quota management.
+    /// Rejects an empty endpoint list.
     pub fn new(endpoints: Vec<String>, policy: RpcTransportPolicy) -> ArbResult<Self> {
         Self::build(endpoints, policy, None)
     }
@@ -97,6 +106,8 @@ impl PooledRpcTransport {
         })
     }
 
+    /// Configured endpoint URLs in failover order, with blank entries
+    /// removed at construction.
     pub fn endpoints(&self) -> &[String] {
         &self.endpoints
     }
@@ -203,7 +214,7 @@ impl PooledRpcTransport {
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
-            "params": params,
+            "params": with_v1_read_support(method, params),
         });
         self.call_url_body(url, method, &body)
     }
@@ -273,7 +284,7 @@ impl PooledRpcTransport {
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
-            "params": params,
+            "params": with_v1_read_support(method, params),
         });
         let now = Self::now_ms();
         let mut last_err = None;
@@ -371,6 +382,53 @@ impl PooledRpcTransport {
     }
 }
 
+/// Highest transaction version this workspace reads (SIMD-0385 Transaction
+/// V1). Mirrors `arb_tx::MAX_SUPPORTED_TRANSACTION_VERSION` (kept as a
+/// literal here to avoid an `arb-provider -> arb-tx` dependency edge for a
+/// read-side RPC option).
+pub const MAX_SUPPORTED_TRANSACTION_VERSION: u8 = 1;
+
+/// Ensure transaction-reading RPC methods request V1 support.
+///
+/// `getTransaction` and `getBlock` reject V1 transactions with `-32015`
+/// unless `maxSupportedTransactionVersion` covers them. This transport is
+/// otherwise method-agnostic (callers pass params verbatim), so the option
+/// is injected here when absent:
+///
+/// - `[id]` -> `[id, {"maxSupportedTransactionVersion": 1}]`
+/// - `[id, {...}]` -> the option is added to the config object
+/// - an explicit caller value (including `0`) is always respected
+/// - non-array params, or a non-object second element, are left untouched
+///   (malformed caller input stays the caller's error, never rewritten)
+/// - all other methods (including `simulateTransaction`/`sendTransaction`,
+///   where the option is not valid) pass through unchanged
+pub fn with_v1_read_support(method: &str, params: Value) -> Value {
+    if !matches!(method, "getTransaction" | "getBlock") {
+        return params;
+    }
+    let mut params = params;
+    let Some(arr) = params.as_array_mut() else {
+        return params;
+    };
+    match arr.len() {
+        0 => params,
+        1 => {
+            arr.push(json!({
+                "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION
+            }));
+            params
+        }
+        _ => {
+            if let Some(config) = arr[1].as_object_mut() {
+                config
+                    .entry("maxSupportedTransactionVersion")
+                    .or_insert_with(|| json!(MAX_SUPPORTED_TRANSACTION_VERSION));
+            }
+            params
+        }
+    }
+}
+
 /// Parses an HTTP `Retry-After` header in delta-seconds form. HTTP-date forms
 /// are intentionally not parsed: without a date library they would be
 /// guessed. Unparseable values yield `None` and the caller falls back to its
@@ -381,7 +439,58 @@ fn parse_retry_after_seconds(header: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_retry_after_seconds;
+    use super::{parse_retry_after_seconds, with_v1_read_support};
+    use serde_json::json;
+
+    #[test]
+    fn v1_read_support_injected_for_get_transaction_and_get_block() {
+        // Config object without the option gets it added; other keys kept.
+        let out = with_v1_read_support(
+            "getTransaction",
+            json!(["sig", {"commitment": "finalized", "encoding": "jsonParsed"}]),
+        );
+        assert_eq!(out[1]["maxSupportedTransactionVersion"], 1);
+        assert_eq!(out[1]["commitment"], "finalized");
+        assert_eq!(out[1]["encoding"], "jsonParsed");
+        // Bare [id] form gains a config object.
+        let out = with_v1_read_support("getBlock", json!([42]));
+        assert_eq!(out[1]["maxSupportedTransactionVersion"], 1);
+    }
+
+    #[test]
+    fn v1_read_support_respects_explicit_caller_value() {
+        let out = with_v1_read_support(
+            "getTransaction",
+            json!(["sig", {"maxSupportedTransactionVersion": 0}]),
+        );
+        assert_eq!(out[1]["maxSupportedTransactionVersion"], 0);
+        let out = with_v1_read_support(
+            "getTransaction",
+            json!(["sig", {"maxSupportedTransactionVersion": 1}]),
+        );
+        assert_eq!(out[1]["maxSupportedTransactionVersion"], 1);
+    }
+
+    #[test]
+    fn v1_read_support_leaves_other_methods_and_malformed_params_untouched() {
+        for method in ["simulateTransaction", "sendTransaction", "getAccountInfo"] {
+            let params = json!(["x", {"commitment": "finalized"}]);
+            assert_eq!(with_v1_read_support(method, params.clone()), params);
+        }
+        // Non-object second element / non-array params are not rewritten.
+        let params = json!(["sig", "not-an-object"]);
+        assert_eq!(
+            with_v1_read_support("getTransaction", params.clone()),
+            params
+        );
+        let params = json!({"sig": "x"});
+        assert_eq!(
+            with_v1_read_support("getTransaction", params.clone()),
+            params
+        );
+        let params = json!([]);
+        assert_eq!(with_v1_read_support("getBlock", params.clone()), params);
+    }
 
     #[test]
     fn retry_after_parses_delta_seconds_only() {

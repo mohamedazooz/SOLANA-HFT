@@ -26,7 +26,12 @@
 //!   the 9-account layout canonical (token, amm, authority, coin vault,
 //!   pc vault, model data, user source, user destination, user signer).
 //!   The 18-account legacy layout still parses on-chain; this adapter
-//!   emits the 9-account form only.
+//!   emits the 9-account form only. This program is non-Anchor lineage:
+//!   instruction data is the u8 tag `9` followed by two LE u64s (17
+//!   bytes), not an 8-byte Anchor discriminator. Live-verified
+//!   2026-12-27 (read-only RPC) against mainnet-beta swaps on pool
+//!   `9DTY3rv8xRa3CnoPoWJCMcQUSY7kUHZAoFKNsBhx8DDz`, whose swap data
+//!   starts `0x09` and carries exactly the 9 accounts above.
 //!
 //! Scope limits (fail-closed):
 //! - Classic SPL Token only (the program does not support Token-2022).
@@ -75,34 +80,54 @@ const AUTHORITY_SEED: &[u8] = b"amm authority";
 /// Decoded subset of the Stable `AmmInfo` (V5 layout).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmmInfoState {
+    /// `AmmStatus` word; zero is uninitialized and rejected at decode.
     pub status: u64,
+    /// Authority bump seed (`nonce`) for the pool's amm-authority PDA.
     pub nonce: u64,
+    /// Numerator of the swap-fee fraction charged on the input amount.
     pub swap_fee_numerator: u64,
+    /// Denominator of the swap-fee fraction.
     pub swap_fee_denominator: u64,
+    /// Numerator of the PnL fee fraction applied to the swap fee.
     pub pnl_numerator: u64,
+    /// Denominator of the PnL fee fraction.
     pub pnl_denominator: u64,
+    /// Coin-side PnL amount accrued but not yet taken from the coin vault,
+    /// subtracted from the coin reserve before pricing.
     pub need_take_pnl_coin: u64,
+    /// PC-side PnL amount accrued but not yet taken, subtracted from the PC reserve.
     pub need_take_pnl_pc: u64,
+    /// Unix time at which the pool opens for trading.
     pub pool_open_time: u64,
+    /// Vault account holding coin (token X) reserves.
     pub coin_vault: Pubkey,
+    /// Vault account holding PC (token Y) reserves.
     pub pc_vault: Pubkey,
+    /// Mint of the coin vault's token.
     pub coin_vault_mint: Pubkey,
+    /// Mint of the PC vault's token.
     pub pc_vault_mint: Pubkey,
+    /// `ModelDataInfo` lookup-table account pricing this Stable pool.
     pub model_data_key: Pubkey,
 }
 
 /// One lookup-table entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataElement {
+    /// Coin amount at this lookup-table point (table sorted ascending in x).
     pub x: u64,
+    /// PC amount paired with `x` (table sorted descending in y).
     pub y: u64,
+    /// Interpolated price at this point (table sorted ascending in price).
     pub price: u64,
 }
 
 /// Decoded `ModelDataInfo` (header + valid elements only).
 #[derive(Debug, Clone)]
 pub struct ModelDataState {
+    /// Model multiplier scaling lookup-table amounts/prices; zero is rejected.
     pub multiplier: u64,
+    /// Valid lookup-table entries in sorted order (x asc, y desc, price asc).
     pub elements: Vec<DataElement>,
 }
 
@@ -613,8 +638,10 @@ struct QuoteContext {
 }
 
 impl StableAdapter {
+    /// Mainnet Raydium Stable AMM program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = STABLE_PROGRAM_ID;
 
+    /// Creates an adapter for `program_id`, deriving its amm-authority PDA.
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> Self {
         let (authority, _) = Pubkey::find_program_address(&[AUTHORITY_SEED], &program_id);
         Self {
@@ -629,6 +656,7 @@ impl StableAdapter {
         Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew)
     }
 
+    /// Decode and validate a raw Stable `AmmInfo` account snapshot.
     pub fn decode_pool_snapshot(&self, snap: &AccountSnapshot) -> ArbResult<AmmInfoState> {
         if snap.owner != self.program_id {
             return Err(DecodeError::Owner {
@@ -1233,12 +1261,14 @@ mod tests {
     #[test]
     fn build_swap_base_in_9_account_layout() {
         let fx = fixture();
-        let view = view_of(fx.entries);
+        let view = view_of(fx.entries.clone());
         let quote = fx
             .adapter
             .quote_exact_in(&fx.pool, &view, 10_000, SwapForY::X_TO_Y)
             .unwrap();
         let user = Pubkey::new_unique();
+        let user_token_in = Pubkey::new_unique();
+        let user_token_out = Pubkey::new_unique();
         let ix = fx
             .adapter
             .build_swap_instruction(
@@ -1247,21 +1277,49 @@ mod tests {
                 &quote,
                 1,
                 &user,
-                &Pubkey::new_unique(),
-                &Pubkey::new_unique(),
+                &user_token_in,
+                &user_token_out,
             )
             .expect("swap ix");
         assert_eq!(ix.program_id, STABLE_PROGRAM_ID);
+        // Post-2026-06-22 9-account layout (no OpenBook/Serum accounts):
+        // 0 spl_token, 1 amm (W), 2 amm_authority, 3 amm_coin_vault (W),
+        // 4 amm_pc_vault (W), 5 model_data_account, 6 user_source (W),
+        // 7 user_destination (W), 8 user_source_owner (S).
+        // Source: `main-knowledge/knowledge/raydium/products/stable/
+        // instructions.md` SwapBaseIn table; live-verified 2026-12-27
+        // against mainnet-beta swaps on Stable pool
+        // `9DTY3rv8xRa3CnoPoWJCMcQUSY7kUHZAoFKNsBhx8DDz` (sigs
+        // `5rcvhbdz…`, `9MCmAhbW…`, `53RLnxCu…`), which carry exactly
+        // these 9 accounts and 17-byte data `0x09 || amount_in || min_out`.
         assert_eq!(ix.accounts.len(), 9);
-        assert_eq!(ix.accounts[0].pubkey, SPL_TOKEN_PROGRAM_ID);
-        assert_eq!(ix.accounts[1].pubkey, fx.pool);
-        assert_eq!(ix.accounts[2].pubkey, fx.adapter.authority);
-        assert!(ix.accounts[8].is_signer);
-        assert_eq!(ix.accounts[8].pubkey, user);
+        let expected_keys = [
+            SPL_TOKEN_PROGRAM_ID,
+            fx.pool,
+            fx.adapter.authority,
+            fx.entries[3].0,
+            fx.entries[4].0,
+            fx.entries[5].0,
+            user_token_in,
+            user_token_out,
+            user,
+        ];
+        let expected_writable = [false, true, false, true, true, false, true, true, false];
+        for (i, meta) in ix.accounts.iter().enumerate() {
+            assert_eq!(meta.pubkey, expected_keys[i], "account {i}");
+            assert_eq!(meta.is_writable, expected_writable[i], "writable {i}");
+            assert_eq!(meta.is_signer, i == 8, "signer {i}");
+        }
+        // Legacy u8 tag 9, NOT the Anchor discriminator
+        // `sha256("global:swap_base_in")[0..8]` (`2aec48a2f2182754`):
+        // the Stable program is a non-Anchor AMM-program lineage and
+        // live swaps use the 0x09 tag (see above).
+        assert_eq!(ix.data.len(), 17);
         assert_eq!(ix.data[0], SWAP_BASE_IN_TAG);
         assert_eq!(
             u64::from_le_bytes(ix.data[1..9].try_into().unwrap()),
             10_000
         );
+        assert_eq!(u64::from_le_bytes(ix.data[9..17].try_into().unwrap()), 1);
     }
 }

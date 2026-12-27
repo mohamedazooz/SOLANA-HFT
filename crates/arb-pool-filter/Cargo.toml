@@ -1,0 +1,19 @@
+[package]
+name = "arb-pool-filter"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Two-stage pool/route filter for Kamino flash-loan Solana Transaction v1 arbitrage (WebSocket-fed, zero-alloc hot gate)"
+
+[dependencies]
+arb-errors = { workspace = true }
+arb-math = { workspace = true }
+solana-pubkey = { workspace = true }
+solana-program-pack = { workspace = true }
+spl-token = { workspace = true }
+spl-token-2022 = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

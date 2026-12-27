@@ -73,3 +73,34 @@ formula pages.
     `commons::quote_exact_in` succeed. Fixture tests cover single-array,
     two-array, and limit-order crossings. This is quote/SDK account parity,
     not on-chain `simulateTransaction` evidence.
+
+13. **DLMM Pro tick-array PDA seed endianness — UNVERIFIED (2026-12-27).**
+    Code uses `i32` little-endian at
+    `crates/arb-meteora-dlmm-pro/src/lib.rs:1750-1755`
+    (`derive_tick_array`: `&tick_array_index.to_le_bytes()`). No upstream
+    `dlmm-pro-commons` source is in this repo to cross-check the byte order
+    (BE vs LE) or sign handling. Needs differential vectors / upstream
+    cross-check for negative indexes (e.g. `-1`, `-300`) before tick-array
+    PDA derivation for negative ranges can be called verified. This KB
+    covers classic `lb_clmm` only; DLMM Pro endianness is recorded here at
+    the evidence pass's direction and does not change any `lb_clmm` claim.
+    **Resolution 2026-12-27 — VERIFIED_IN_OFFICIAL_SDK (closed).** Upstream
+    `MeteoraAg/dlmm-pro-sdk@908b1d8c46c26b86b0b42ad3ce2a6db787a238a8`
+    `commons/src/pda.rs::derive_tick_array` is
+    `[TICK_ARRAY_PREFIX, pool, tick_array_index.to_le_bytes()]` under
+    `dlmm_pro::ID` (LE), with
+    `TICK_ARRAY_PREFIX = b"tick_array"` in `commons/src/constants.rs`;
+    TS mirror `src/helpers/pda.ts::deriveTickArray` uses
+    `writeInt32LE`. Local LE code was correct; no seed change. Pinned by
+    `derive_tick_array_uses_upstream_i32_le_seed` in
+    `crates/arb-meteora-dlmm-pro/src/lib.rs` (indexes -300, -1, 0, 1,
+    expected PDAs rebuilt from literal seeds). Sources:
+    https://github.com/MeteoraAg/dlmm-pro-sdk/blob/908b1d8c46c26b86b0b42ad3ce2a6db787a238a8/commons/src/pda.rs
+    and
+    https://github.com/MeteoraAg/dlmm-pro-sdk/blob/908b1d8c46c26b86b0b42ad3ce2a6db787a238a8/commons/src/constants.rs
+    Tick-index math also checked same pin: upstream
+    `commons/src/extensions.rs::TickArray::get_tick_index_from_tick_id`
+    (`div_euclid(spacing).div_rem(128)`, truncated remainder, -1 when
+    negative with non-zero remainder) and TS `tickIndexFromId` in
+    `src/helpers/tick_array.ts` match local `get_tick_index_from_tick_id`;
+    no change.

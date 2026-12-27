@@ -19,7 +19,9 @@ pub struct U1024 {
 }
 
 impl U512 {
+    /// 512-bit zero.
     pub const ZERO: Self = Self { limbs: [0; 4] };
+    /// 512-bit one.
     pub const ONE: Self = Self {
         limbs: [1, 0, 0, 0],
     };
@@ -29,20 +31,24 @@ impl U512 {
         limbs: [0, 0, 1, 0],
     };
 
+    /// Embeds `value` as limb 0, zero-extending to a 512-bit integer.
     pub const fn from_u128(value: u128) -> Self {
         Self {
             limbs: [value, 0, 0, 0],
         }
     }
 
+    /// Returns `true` iff all four limbs are zero.
     pub const fn is_zero(self) -> bool {
         self.limbs[0] == 0 && self.limbs[1] == 0 && self.limbs[2] == 0 && self.limbs[3] == 0
     }
 
+    /// Returns the limbs in little-endian order: index 0 is the least significant 128 bits.
     pub const fn limbs(self) -> [u128; 4] {
         self.limbs
     }
 
+    /// Checked 512-bit addition; `None` on carry out past `2^512 - 1` (never wraps).
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         let mut limbs = [0u128; 4];
         let mut carry = 0u128;
@@ -55,6 +61,7 @@ impl U512 {
         (carry == 0).then_some(Self { limbs })
     }
 
+    /// Checked 512-bit subtraction; `None` when `rhs > self`.
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
         let mut limbs = [0u128; 4];
         let mut borrow = 0u128;
@@ -67,6 +74,7 @@ impl U512 {
         (borrow == 0).then_some(Self { limbs })
     }
 
+    /// Checked multiplication by a `u128` factor; `None` when the product needs more than 512 bits. A zero factor or zero `self` yields zero.
     pub fn checked_mul_u128(self, factor: u128) -> Option<Self> {
         if factor == 0 || self.is_zero() {
             return Some(Self::ZERO);
@@ -151,14 +159,17 @@ impl Ord for U512 {
 }
 
 impl U1024 {
+    /// 1024-bit zero.
     pub const ZERO: Self = Self { limbs: [0; 8] };
 
+    /// Embeds `value` as limb 0, zero-extending to a 1024-bit integer.
     pub const fn from_u128(value: u128) -> Self {
         Self {
             limbs: [value, 0, 0, 0, 0, 0, 0, 0],
         }
     }
 
+    /// Zero-extends a `U512` into the low 512 bits of a `U1024`.
     pub const fn from_u512(value: U512) -> Self {
         Self {
             limbs: [
@@ -190,6 +201,7 @@ impl U1024 {
         }
     }
 
+    /// Returns `true` iff all eight limbs are zero.
     pub const fn is_zero(self) -> bool {
         let mut i = 0;
         while i < 8 {
@@ -201,6 +213,7 @@ impl U1024 {
         true
     }
 
+    /// Narrows to `u128` (limb 0) iff limbs 1..8 are all zero; otherwise `None`.
     pub fn try_to_u128(self) -> Option<u128> {
         if self.limbs[1..].iter().any(|limb| *limb != 0) {
             None
@@ -209,6 +222,7 @@ impl U1024 {
         }
     }
 
+    /// Narrows to the low 512 bits iff limbs 4..8 are all zero; otherwise `None`.
     pub fn try_to_u512(self) -> Option<U512> {
         if self.limbs[4..].iter().any(|limb| *limb != 0) {
             None
@@ -219,6 +233,7 @@ impl U1024 {
         }
     }
 
+    /// Checked 1024-bit addition; `None` on carry out past `2^1024 - 1` (never wraps).
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         let mut limbs = [0u128; 8];
         let mut carry = 0u128;
@@ -231,6 +246,7 @@ impl U1024 {
         (carry == 0).then_some(Self { limbs })
     }
 
+    /// Checked 1024-bit subtraction; `None` when `rhs > self`.
     pub fn checked_sub(self, rhs: Self) -> Option<Self> {
         let mut limbs = [0u128; 8];
         let mut borrow = 0u128;
@@ -243,6 +259,7 @@ impl U1024 {
         (borrow == 0).then_some(Self { limbs })
     }
 
+    /// Checked multiplication by a `u128` factor; `None` when the product needs more than 1024 bits. A zero factor or zero `self` yields zero.
     pub fn checked_mul_u128(self, factor: u128) -> Option<Self> {
         if factor == 0 || self.is_zero() {
             return Some(Self::ZERO);
@@ -278,6 +295,7 @@ impl U1024 {
         })
     }
 
+    /// Compares `self` against `rhs` widened to 1024 bits: any nonzero limb in 4..8 makes `self` greater (such a value is at least `2^512`, above every `U512`); otherwise the low limbs compare most-significant first.
     pub fn cmp_u512(self, rhs: &U512) -> Ordering {
         if self.limbs[4..].iter().any(|limb| *limb != 0) {
             return Ordering::Greater;

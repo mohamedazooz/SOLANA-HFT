@@ -58,34 +58,52 @@ pub struct DlmmWalkBin {
 pub struct ClmmToDlmmRoute<'a> {
     /// Mint borrowed, paid into the CLMM, and received back from the DLMM.
     pub profit_mint: Pubkey,
+    /// Raydium CLMM pool token 0 mint.
     pub clmm_token_0: Pubkey,
+    /// Raydium CLMM pool token 1 mint.
     pub clmm_token_1: Pubkey,
+    /// Meteora DLMM pool token X mint.
     pub dlmm_token_x: Pubkey,
+    /// Meteora DLMM pool token Y mint.
     pub dlmm_token_y: Pubkey,
+    /// CLMM sqrt price at walk start, Q64.64.
     pub clmm_start_sqrt_q64: u128,
     /// CLMM trade fee over [`CLMM_FEE_DENOMINATOR`].
     pub clmm_fee_rate: u32,
+    /// Whether the CLMM fee is charged on the input amount (`true`) or taken from the output.
     pub clmm_fee_on_input: bool,
     /// Dynamic-fee CLMM pools are outside this hint.
     pub clmm_dynamic_fee: bool,
+    /// CLMM liquidity ranges in walk order starting at `clmm_start_sqrt_q64`.
     pub ticks: &'a [ClmmTickRange],
+    /// Whether each DLMM bin's fee is charged on the input (`true`) or taken from the output.
     pub dlmm_fee_on_input: bool,
+    /// DLMM bins in walk order.
     pub bins: &'a [DlmmWalkBin],
     /// Flash-loan fee fraction `num / den`. A known zero fee is `(0, den)`.
     pub flash_fee_num: u64,
+    /// Denominator of the flash-loan fee fraction `flash_fee_num / flash_fee_den`.
     pub flash_fee_den: u64,
 }
 
 /// Why a route cannot produce a candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClmmDlmmReject {
+    /// No CLMM ticks or no DLMM bins were supplied.
     Empty,
+    /// Token mints do not line up as profit mint to mid mint on the CLMM then mid mint back to the profit mint on the DLMM, or a pool's two mints coincide.
     MintMismatch,
+    /// A fee input is missing, out of range, or invalid (CLMM fee rate, a bin fee, or the flash-fee fraction).
     Fee,
+    /// A price input is zero or otherwise invalid (CLMM sqrt price or DLMM bin price).
     Price,
+    /// A required CLMM range or DLMM bin has no liquidity / output reserve.
     Liquidity,
+    /// Tick or bin prices are not strictly ordered in walk direction.
     Order,
+    /// Checked integer arithmetic overflowed.
     Overflow,
+    /// Input uses an unsupported feature (dynamic CLMM fee, or an unsupported DLMM bin).
     Unsupported,
 }
 
@@ -103,8 +121,11 @@ pub struct ClmmDlmmCandidate {
 /// Candidate, a sound no-trade, or a rejected input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClmmDlmmOutcome {
+    /// A modelled candidate size was found; the payload holds the modelled amounts.
     Candidate(ClmmDlmmCandidate),
+    /// Inputs are valid but the marginal product never beats flash-loan repayment, so no size is profitable.
     NoOpportunity,
+    /// Inputs cannot produce a candidate; the payload is the precise rejection reason.
     Reject(ClmmDlmmReject),
 }
 

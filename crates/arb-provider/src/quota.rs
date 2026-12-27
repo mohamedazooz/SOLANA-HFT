@@ -105,6 +105,8 @@ pub struct QuotaPolicy {
     /// `None` means no verified documented rate: the conservative default is
     /// used and `assumption` is reported.
     pub requests_per_sec: Option<u64>,
+    /// Fraction of the documented rate held back, in basis points
+    /// subtracted from the base rate before use.
     pub safety_margin_bps: u64,
     /// True when the policy is an assumption, not a verified document value.
     pub assumption: bool,

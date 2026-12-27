@@ -25,9 +25,13 @@ use std::sync::Mutex;
 /// One landed V1 transaction's actual priority-fee observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V1PriorityObservation {
+    /// Actual `transactionConfig.priorityFee` paid by the landed V1 transaction, in lamports.
     pub priority_fee_lamports: u64,
+    /// Compute units requested by the landed V1 transaction.
     pub compute_units: u32,
+    /// Slot in which the V1 transaction landed.
     pub slot: u64,
+    /// Fingerprint of the transaction's writable account set.
     pub writable_fingerprint: u64,
 }
 
@@ -109,6 +113,7 @@ pub struct V1PriorityEstimator {
 }
 
 impl V1PriorityEstimator {
+    /// Creates an estimator from `config`, clamping the percentile to at most 10,000 bps and the minimum sample count to at least one.
     pub fn new(config: V1PriorityConfig) -> Self {
         Self {
             config: V1PriorityConfig {
@@ -120,6 +125,7 @@ impl V1PriorityEstimator {
         }
     }
 
+    /// Creates an estimator with the given percentile, fallback, minimum, minimum-sample count, and maximum cap, using defaults for the remaining policy fields.
     pub fn with_configured_caps(
         percentile_bps: u16,
         fallback_lamports: u64,
@@ -160,6 +166,7 @@ impl V1PriorityEstimator {
         }
     }
 
+    /// Returns the number of observations currently retained.
     pub fn observation_count(&self) -> usize {
         self.observations
             .lock()

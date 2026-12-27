@@ -2725,3 +2725,160 @@ fn dlmm_swap_boundary_capacities_into_enumerates_6_16_20_32_40_bins_and_reports_
         assert_eq!(&legacy[..], &exact[..4]);
     }
 }
+
+// ---------------------------------------------------------------------------
+// P0 differential fixture: negative bin-id -> (array index, offset) mapping.
+//
+// Claimed defect: Rust `/` truncates toward zero, so bin -1 would land in
+// array 0 (offset -1, invalid) instead of array -1 offset 69 via floor
+// division (`div_euclid`/`rem_euclid` by 70). The adapter delegates this
+// mapping to pinned commons `BinArray::bin_id_to_bin_array_index`; these
+// tests fail if either layer regresses to truncating division.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn negative_bin_ids_map_to_floor_array_index_and_offset() {
+    // (bin_id, array_index, offset_in_array)
+    let cases = [
+        (-1i32, -1i32, 69usize),
+        (-69, -1, 1),
+        (-70, -1, 0),
+        (-71, -2, 69),
+        (-140, -2, 0),
+        (-141, -3, 69),
+        (0, 0, 0),
+        (69, 0, 69),
+        (70, 1, 0),
+    ];
+    for (bin_id, expected_index, expected_offset) in cases {
+        let index = BinArray::bin_id_to_bin_array_index(bin_id)
+            .unwrap_or_else(|e| panic!("bin {bin_id}: {e}"));
+        assert_eq!(index, expected_index, "bin {bin_id} array index");
+        assert_eq!(
+            index,
+            bin_id.div_euclid(70),
+            "bin {bin_id} must use floor division, not truncating `/`"
+        );
+        let (lower, upper) = BinArray::get_bin_array_lower_upper_bin_id(index)
+            .unwrap_or_else(|e| panic!("array {index}: {e}"));
+        assert!(
+            (lower..=upper).contains(&bin_id),
+            "bin {bin_id} must lie in array {index} range [{lower}, {upper}]"
+        );
+        let offset = usize::try_from(bin_id - lower).expect("offset within array");
+        assert_eq!(offset, expected_offset, "bin {bin_id} offset");
+        assert_eq!(
+            offset,
+            bin_id.rem_euclid(70) as usize,
+            "bin {bin_id} offset must equal rem_euclid(70)"
+        );
+    }
+
+    // Full sweep: index/offset must agree with euclid division everywhere.
+    for bin_id in -2_000..2_000i32 {
+        let index = BinArray::bin_id_to_bin_array_index(bin_id).expect("index in range");
+        assert_eq!(index, bin_id.div_euclid(70), "bin {bin_id}");
+        let offset = bin_id.rem_euclid(70);
+        assert!((0..70).contains(&offset), "bin {bin_id} offset {offset}");
+    }
+
+    // Multi-array coverage across the negative boundaries.
+    assert_eq!(
+        BinArray::get_bin_array_indexes_coverage(-71, -1).expect("coverage"),
+        vec![-2, -1]
+    );
+    assert_eq!(
+        BinArray::get_bin_array_indexes_coverage(-70, 69).expect("coverage"),
+        vec![-1, 0]
+    );
+    assert_eq!(
+        BinArray::get_bin_array_lower_upper_bin_id(-1).expect("range"),
+        (-70, -1)
+    );
+    assert_eq!(
+        BinArray::get_bin_array_lower_upper_bin_id(-2).expect("range"),
+        (-140, -71)
+    );
+}
+
+#[test]
+fn quote_at_bin_minus_one_uses_array_minus_one() {
+    // Bin -1 is the LAST bin (offset 69) of array -1. Truncating division
+    // would look in array 0 and fail to find liquidity.
+    let f = custom_fixture(
+        -1,
+        &[(-1, vec![(-1, 0, 1_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
+        },
+        None,
+        None,
+    );
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 500, SwapForY::X_TO_Y)
+        .expect("quote at bin -1 must resolve array -1");
+    assert_eq!(quote.amount_out, 500);
+    assert_eq!(quote.consumed_input, 500);
+    assert_eq!(
+        quote.traversed_aux_accounts,
+        vec![commons::derive_bin_array_pda(f.pool, -1).0],
+        "bin -1 must load array -1, not array 0"
+    );
+}
+
+#[test]
+fn quote_at_bin_minus_70_uses_array_minus_one() {
+    // Bin -70 is the FIRST bin (offset 0) of array -1.
+    let f = custom_fixture(
+        -70,
+        &[(-1, vec![(-70, 0, 1_000, Q64_64_ONE)])],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= 1u64 << 63; // array -1 initialized
+        },
+        None,
+        None,
+    );
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 500, SwapForY::X_TO_Y)
+        .expect("quote at bin -70 must resolve array -1 offset 0");
+    assert_eq!(quote.amount_out, 500);
+    assert_eq!(quote.consumed_input, 500);
+    assert_eq!(
+        quote.traversed_aux_accounts,
+        vec![commons::derive_bin_array_pda(f.pool, -1).0]
+    );
+}
+
+#[test]
+fn quote_crosses_from_bin_minus_one_to_minus_71_across_arrays() {
+    // X->Y drains bin -1 (last bin of array -1), walks the empty remainder
+    // of array -1, then crosses into bin -71 (last bin of array -2).
+    let f = custom_fixture(
+        -1,
+        &[
+            (-1, vec![(-1, 0, 100, Q64_64_ONE)]),
+            (-2, vec![(-71, 0, 100, Q64_64_ONE)]),
+        ],
+        |lb_pair| {
+            lb_pair.bin_array_bitmap[7] |= (1u64 << 63) | (1u64 << 62); // arrays -1, -2
+        },
+        None,
+        None,
+    );
+    let quote = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 150, SwapForY::X_TO_Y)
+        .expect("quote must cross array -1 -> array -2 at bin -71");
+    assert_eq!(quote.amount_out, 150, "100 from bin -1 + 50 from bin -71");
+    assert_eq!(quote.consumed_input, 150);
+    assert_eq!(
+        quote.traversed_aux_accounts,
+        vec![
+            commons::derive_bin_array_pda(f.pool, -1).0,
+            commons::derive_bin_array_pda(f.pool, -2).0,
+        ],
+        "traversal must visit array -1 then array -2 in walk order"
+    );
+}

@@ -81,6 +81,7 @@ pub enum DecayStage {
 /// A projected fee-drop window (scheduling heuristic, never a quote).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeeDecayWindow {
+    /// Which decay boundary this window targets (filter decay or full decay).
     pub stage: DecayStage,
     /// Unix-second boundary at which the lower fee first applies.
     pub t_trigger_s: i64,
@@ -246,22 +247,32 @@ pub fn decay_candidate_eligible(
 /// mandatory fresh requote at trigger time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecayWatchCandidate {
+    /// Stable identifier of the watched arbitrage cycle; the watchlist deduplication key.
     pub cycle_id: String,
+    /// Human-readable pool path of the watched cycle.
     pub cycle_path: String,
     /// The DLMM pool whose fee is expected to decay.
     pub dlmm_pool: Pubkey,
     /// Every pool in the cycle; an update to ANY leg evicts.
     pub leg_pools: Vec<Pubkey>,
+    /// Unix-second time the candidate was detected and enqueued.
     pub t_detected_s: i64,
+    /// Unix-second decay boundary at which the lower projected fee first applies.
     pub t_trigger_s: i64,
     /// Millisecond fire time (typically a small transport lead before
     /// `t_trigger_s`); never a fee-model assumption.
     pub t_fire_ms: i64,
+    /// Decay boundary being watched for this candidate.
     pub stage: DecayStage,
+    /// Total DLMM fee rate (1e9 precision) projected at detection time.
     pub fee_now_1e9: u128,
+    /// Total DLMM fee rate (1e9 precision) projected at `t_trigger_s`.
     pub fee_at_trigger_1e9: u128,
+    /// Projected loan size in raw loan-mint units at trigger time.
     pub projected_loan_raw: u64,
+    /// Projected gross profit in raw loan-mint units at trigger time (scheduling projection, not a quote).
     pub projected_gross_raw: i128,
+    /// Projected net profit in raw loan-mint units at trigger time (scheduling projection, not a quote).
     pub projected_net_raw: i128,
     /// Assigned by [`ShadowWatchlist::enqueue`] (generation guard).
     pub generation: u64,
@@ -270,8 +281,11 @@ pub struct DecayWatchCandidate {
 /// Integer telemetry counters for the shadow watchlist.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecayTelemetry {
+    /// Candidates ever enqueued as new cycle ids.
     pub detected: u64,
+    /// Candidates evicted before their trigger time.
     pub evicted_before_trigger: u64,
+    /// Candidates that reached their trigger time.
     pub triggered: u64,
 }
 
@@ -287,18 +301,22 @@ pub struct ShadowWatchlist {
 }
 
 impl ShadowWatchlist {
+    /// Empty watchlist with zeroed telemetry.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Number of currently active (not yet triggered or evicted) candidates.
     pub fn len(&self) -> usize {
         self.active.len()
     }
 
+    /// Whether no candidate is currently active.
     pub fn is_empty(&self) -> bool {
         self.active.is_empty()
     }
 
+    /// Snapshot of the integer telemetry counters.
     pub fn telemetry(&self) -> DecayTelemetry {
         self.telemetry
     }

@@ -1,2 +1,11 @@
 [net]
 git-fetch-with-cli = true
+
+# Server-only tuning (documentation only — intentionally NOT active here):
+# Do NOT hardcode target-cpu=native in this repo file. It breaks portability
+# and CI (binaries built on one host may SIGILL on another).
+# On a known bare-metal host (e.g. AMD EPYC), build with an explicit
+# per-invocation override instead, e.g. in a shell profile or CI job that
+# targets that exact host class only:
+#   RUSTFLAGS="-C target-cpu=native" cargo build --release -p bot
+# Never commit an active `-C target-cpu=native` rustflags entry to this file.

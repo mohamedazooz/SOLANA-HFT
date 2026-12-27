@@ -66,12 +66,16 @@ pub const DLMM_PRO_PROGRAM_ID: Pubkey =
 
 /// Anchor discriminators (`sha256("account:<Name>")[:8]` from the IDL).
 pub const POOL_DISCRIMINATOR: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
+/// Anchor discriminator for the `TickArray` account.
 pub const TICK_ARRAY_DISCRIMINATOR: [u8; 8] = [69, 97, 189, 190, 110, 7, 66, 187];
+/// Anchor discriminator for the `TickArrayBitmapExtension` account.
 pub const BITMAP_EXTENSION_DISCRIMINATOR: [u8; 8] = [60, 150, 36, 219, 97, 128, 139, 153];
 /// `sha256("global:swap")[:8]` (IDL `swap` discriminator).
 const SWAP_DISCRIMINATOR: [u8; 8] = [248, 198, 158, 145, 225, 117, 135, 200];
 
+/// Size in bytes of the `Pool` header account layout.
 pub const POOL_INIT_SPACE: usize = 640;
+/// Size in bytes of the `TickArray` header preceding the tick tail.
 pub const TICK_ARRAY_INIT_SPACE: usize = 56;
 const POOL_REWARD_INIT_SPACE: usize = 352;
 const POOL_ACTIVATION_INIT_SPACE: usize = 128;
@@ -208,66 +212,118 @@ fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
 /// Decoded DLMM Pro `Pool` header (640 B) plus extension tails presence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolState {
+    /// Mint account for token X, the first token of this tick-based pair.
     pub token_x_mint: Pubkey,
+    /// Mint account for token Y, the second token of this tick-based pair.
     pub token_y_mint: Pubkey,
+    /// Reserve (vault) account holding token X for this pool.
     pub reserve_x: Pubkey,
+    /// Reserve (vault) account holding token Y for this pool.
     pub reserve_y: Pubkey,
     /// Raw `BaseFeeConfig` bytes (mode byte + 31 data bytes).
     pub base_fee_config: [u8; 32],
+    /// Cap applied to the dynamic-fee volatility accumulator.
     pub dyn_max_volatility_accumulator: u32,
+    /// Control coefficient multiplied by the squared volatility accumulator
+    /// to derive the variable (dynamic) fee component.
     pub dyn_variable_fee_control: u32,
+    /// Filter period after which the dynamic-fee regime check refreshes the
+    /// sqrt-price reference.
     pub dyn_filter_period: u16,
+    /// Decay period within which the volatility reference is reduced rather
+    /// than reset.
     pub dyn_decay_period: u16,
+    /// Reduction factor, scaled by `MAX_BASIS_POINT`, applied to the
+    /// volatility accumulator to produce the decayed volatility reference.
     pub dyn_reduction_factor: u16,
+    /// Non-zero when the dynamic (variable) fee is initialized for this pool.
     pub dyn_initialized: u8,
+    /// Reference sqrt price captured for dynamic-fee volatility tracking.
     pub var_sqrt_price_reference: u128,
+    /// Timestamp of the last significant swap seen by dynamic-fee tracking.
     pub var_last_significant_swap_timestamp: u64,
+    /// Timestamp at which the dynamic-fee reference values were last refreshed.
     pub var_last_reference_timestamp: u64,
+    /// Accumulated volatility used to compute the dynamic fee component.
     pub var_volatility_accumulator: u32,
+    /// Stored volatility reference folded into the dynamic-fee accumulator
+    /// update.
     pub var_volatility_reference: u32,
+    /// Partner account entitled to the partner fee share; the default pubkey
+    /// means the pool has no partner.
     pub pool_partner: Pubkey,
+    /// Partner fee share, in basis points of the applicable fee.
     pub partner_fee_bps: u16,
+    /// Active liquidity aggregated across this pool's initialized ticks.
     pub liquidity: u128,
+    /// Sqrt price at pool initialization.
     pub init_sqrt_price: u128,
+    /// Current sqrt price of the pool.
     pub sqrt_price: u128,
+    /// Cumulative fee growth per unit of liquidity for token X.
     pub fee_growth_global_x: u128,
+    /// Cumulative fee growth per unit of liquidity for token Y.
     pub fee_growth_global_y: u128,
+    /// Bitmap of initialized tick-array indexes in the range covered by the
+    /// pool header; farther indexes live in the bitmap extension.
     pub tick_array_bitmap: [u64; 16],
+    /// Slot or timestamp at which the pool activates, per `activation_type`.
     pub activation_point: u64,
+    /// Tick ID nearest the current sqrt price.
     pub tick_current_id: i32,
+    /// Spacing between initialized tick IDs.
     pub tick_spacing: u16,
+    /// Bit-packed pool status; bit 0 clear means swaps are enabled.
     pub pool_status: u16,
+    /// Pool type discriminator; value 2 denotes a launch pool.
     pub pool_type: u8,
+    /// Raw token-X flag byte decoded from the `Pool` header.
     pub token_x_flag: u8,
+    /// Raw token-Y flag byte decoded from the `Pool` header.
     pub token_y_flag: u8,
+    /// Unit of `activation_point`: 0 selects slot, 1 selects timestamp.
     pub activation_type: u8,
+    /// Fee-collection mode: 0 collects fees on the output token, 1 only on
+    /// token Y.
     pub collect_fee_mode: u8,
+    /// Extension-gated feature bitmask (bit 0: LiquidityMining, bit 1:
+    /// ActivationAccess).
     pub extensions: u8,
+    /// Flag byte equal to 1 when the tick-array bitmap extension account has
+    /// been initialized for this pool.
     pub is_bitmap_extension_initialized: u8,
     /// `PoolActivation` tail (present iff ActivationAccess extension set).
     pub activation: Option<PoolActivation>,
 }
 
+/// Decoded `PoolActivation` tail, present when the ActivationAccess
+/// extension is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolActivation {
+    /// Pubkey recorded as the whitelisted swapper in the activation tail.
     pub whitelisted_swap: Pubkey,
     /// Two 16-byte activation infos (mode byte + pod data).
     pub activations: [[u8; 16]; 2],
 }
 
 impl PoolState {
+    /// Returns true when the LiquidityMining extension bit is set.
     pub fn supports_liquidity_mining(&self) -> bool {
         self.extensions & EXTENSION_LIQUIDITY_MINING != 0
     }
+    /// Returns true when the ActivationAccess extension bit is set.
     pub fn supports_activation_access(&self) -> bool {
         self.extensions & EXTENSION_ACTIVATION_ACCESS != 0
     }
+    /// Returns true when the bitmap-extension flag byte equals 1.
     pub fn is_bitmap_extension_initialized(&self) -> bool {
         self.is_bitmap_extension_initialized == 1
     }
+    /// Returns true when `pool_partner` is not the default pubkey.
     pub fn has_partner(&self) -> bool {
         self.pool_partner != Pubkey::default()
     }
+    /// Returns true when `pool_type` is 2 (launch pool).
     pub fn is_launch_pool(&self) -> bool {
         self.pool_type == 2
     }
@@ -371,21 +427,37 @@ pub fn decode_pool(data: &[u8]) -> ArbResult<PoolState> {
 /// One initialized tick inside a `TickArray` tail (160 B layout).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Tick {
+    /// Sqrt price at this tick.
     pub sqrt_price: u128,
+    /// Signed net liquidity change applied when a swap crosses this tick.
     pub liquidity_net: i128,
+    /// Total gross liquidity referencing this tick.
     pub liquidity_gross: u128,
+    /// Cumulative fee growth per unit of liquidity for token X below this tick.
     pub fee_growth_outside_x: u128,
+    /// Cumulative fee growth per unit of liquidity for token Y below this tick.
     pub fee_growth_outside_y: u128,
+    /// Number of positions or orders referencing this tick.
     pub ref_count: u64,
+    /// Tick index this entry describes within its tick array.
     pub tick_id: i32,
+    /// Flag equal to 1 when this tick's limit order is on the ask side.
     pub limit_order_ask_side: u8,
+    /// Open (unfilled) limit-order amount at this tick.
     pub open_order_amount: u64,
+    /// Total limit-order amount currently processing at this tick.
     pub total_processing_order_amount: u64,
+    /// Remaining amount of the processed limit order still to be filled.
     pub processed_order_remaining_amount: u64,
+    /// Age recorded for this tick's limit order.
     pub order_age: u64,
+    /// Cumulative fulfilled limit-order amount in token X at this tick.
     pub fulfilled_order_amount_x: u64,
+    /// Cumulative fulfilled limit-order amount in token Y at this tick.
     pub fulfilled_order_amount_y: u64,
+    /// Limit-order fees accrued on the ask side at this tick.
     pub limit_order_fee_ask_side: u64,
+    /// Limit-order fees accrued on the bid side at this tick.
     pub limit_order_fee_bid_side: u64,
 }
 
@@ -411,6 +483,8 @@ impl Tick {
         })
     }
 
+    /// Returns true when this tick carries gross liquidity or any open or
+    /// processed limit-order amount.
     pub fn is_non_zero_liquidity(&self) -> bool {
         !(self.liquidity_gross == 0
             && self.open_order_amount == 0
@@ -421,11 +495,17 @@ impl Tick {
 /// Decoded `TickArray` header + ticks.
 #[derive(Debug, Clone)]
 pub struct TickArrayState {
+    /// Pool account this tick array belongs to.
     pub pool: Pubkey,
+    /// Index of this tick array; its first tick ID follows from the pool's
+    /// tick spacing.
     pub tick_index: i32,
+    /// Ticks decoded from the tick-array tail in account order.
     pub ticks: Vec<Tick>,
 }
 
+/// Decode a `TickArray` account, checking its discriminator and decoding
+/// each tick with the reward or no-reward stride selected by `with_rewards`.
 pub fn decode_tick_array(data: &[u8], with_rewards: bool) -> ArbResult<TickArrayState> {
     if data.len() < 8 + TICK_ARRAY_INIT_SPACE {
         return Err(ArbError::Decode(DecodeError::TooShort {
@@ -468,11 +548,18 @@ pub fn decode_tick_array(data: &[u8], with_rewards: bool) -> ArbResult<TickArray
 /// Decoded `TickArrayBitmapExtension` header (800 B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitmapExtensionState {
+    /// Pool account this tick-array bitmap extension belongs to.
     pub pool: Pubkey,
+    /// Bitmap words marking initialized tick arrays at non-negative indexes
+    /// beyond the range covered by the pool header bitmap.
     pub positive_bitmap: [[u64; 8]; 6],
+    /// Bitmap words marking initialized tick arrays at negative indexes
+    /// beyond the range covered by the pool header bitmap.
     pub negative_bitmap: [[u64; 8]; 6],
 }
 
+/// Decode a `TickArrayBitmapExtension` account, checking its discriminator
+/// and minimum length.
 pub fn decode_bitmap_extension(data: &[u8]) -> ArbResult<BitmapExtensionState> {
     if data.len() < 8 + BITMAP_EXTENSION_INIT_SPACE {
         return Err(ArbError::Decode(DecodeError::TooShort {
@@ -1759,14 +1846,17 @@ pub fn derive_tick_array(pool: &Pubkey, tick_array_index: i32) -> Pubkey {
     .0
 }
 
+/// Derive the tick-array bitmap extension PDA for `pool`.
 pub fn derive_bitmap_extension(pool: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"bitmap", pool.as_ref()], &DLMM_PRO_PROGRAM_ID).0
 }
 
+/// Derive the oracle PDA for `pool`.
 pub fn derive_oracle(pool: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(&[b"oracle", pool.as_ref()], &DLMM_PRO_PROGRAM_ID).0
 }
 
+/// Derive the reserve PDA for token `mint` held by `pool`.
 pub fn derive_reserve(mint: &Pubkey, pool: &Pubkey) -> Pubkey {
     Pubkey::find_program_address(
         &[b"reserve", mint.as_ref(), pool.as_ref()],
@@ -1775,10 +1865,12 @@ pub fn derive_reserve(mint: &Pubkey, pool: &Pubkey) -> Pubkey {
     .0
 }
 
+/// Derive the pool authority PDA for the DLMM Pro program.
 pub fn derive_pool_authority() -> Pubkey {
     Pubkey::find_program_address(&[b"pool_auth"], &DLMM_PRO_PROGRAM_ID).0
 }
 
+/// Derive the event authority PDA for the DLMM Pro program.
 pub fn derive_event_authority() -> Pubkey {
     Pubkey::find_program_address(&[b"__event_authority"], &DLMM_PRO_PROGRAM_ID).0
 }
@@ -2691,8 +2783,12 @@ struct QuoteContext {
 }
 
 impl DlmmProAdapter {
+    /// Default DLMM Pro program ID used by the `mainnet` adapter.
     pub const DEFAULT_PROGRAM_ID: Pubkey = DLMM_PRO_PROGRAM_ID;
 
+    /// Create an adapter bound to `program_id`, capping each quote walk at
+    /// `max_tick_arrays_per_quote` tick arrays (values below 1 are raised to
+    /// 1) and accepting snapshot views with at most `max_slot_skew` slot spread.
     pub fn new(program_id: Pubkey, max_tick_arrays_per_quote: usize, max_slot_skew: u64) -> Self {
         Self {
             program_id,
@@ -2706,6 +2802,8 @@ impl DlmmProAdapter {
         Self::new(Self::DEFAULT_PROGRAM_ID, 16, max_slot_skew)
     }
 
+    /// Decode a pool account snapshot after verifying its owner is this
+    /// adapter's program ID.
     pub fn decode_pool_snapshot(&self, snap: &AccountSnapshot) -> ArbResult<PoolState> {
         if snap.owner != self.program_id {
             return Err(DecodeError::Owner {
@@ -3297,6 +3395,49 @@ mod tests {
         assert_eq!(get_tick_index_from_tick_id(256, 2).unwrap(), 1);
         assert_eq!(get_tick_index_from_tick_id(-300, 1).unwrap(), -3);
         assert!(get_tick_index_from_tick_id(0, 0).is_err());
+    }
+
+    #[test]
+    fn derive_tick_array_uses_upstream_i32_le_seed() {
+        // Upstream dlmm-pro-commons @ 908b1d8c46c26b86b0b42ad3ce2a6db787a238a8:
+        // `commons/src/pda.rs::derive_tick_array` seeds
+        // `[TICK_ARRAY_PREFIX, pool, tick_array_index.to_le_bytes()]` with
+        // `TICK_ARRAY_PREFIX = b"tick_array"` (`commons/src/constants.rs`).
+        // Expected PDAs are rebuilt here from those literal seeds with
+        // `to_le_bytes()` written out per index, not via `derive_tick_array`.
+        let pool = Pubkey::new_unique();
+        assert_eq!(
+            derive_tick_array(&pool, -300),
+            Pubkey::find_program_address(
+                &[b"tick_array", pool.as_ref(), &(-300i32).to_le_bytes()],
+                &DLMM_PRO_PROGRAM_ID,
+            )
+            .0
+        );
+        assert_eq!(
+            derive_tick_array(&pool, -1),
+            Pubkey::find_program_address(
+                &[b"tick_array", pool.as_ref(), &(-1i32).to_le_bytes()],
+                &DLMM_PRO_PROGRAM_ID,
+            )
+            .0
+        );
+        assert_eq!(
+            derive_tick_array(&pool, 0),
+            Pubkey::find_program_address(
+                &[b"tick_array", pool.as_ref(), &(0i32).to_le_bytes()],
+                &DLMM_PRO_PROGRAM_ID,
+            )
+            .0
+        );
+        assert_eq!(
+            derive_tick_array(&pool, 1),
+            Pubkey::find_program_address(
+                &[b"tick_array", pool.as_ref(), &(1i32).to_le_bytes()],
+                &DLMM_PRO_PROGRAM_ID,
+            )
+            .0
+        );
     }
 
     #[test]

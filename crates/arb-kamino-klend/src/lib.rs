@@ -8,8 +8,13 @@
 //!   exact path this adapter exercises (exclusive calculation, no referrer),
 //!   using the official `klend-interface` `Fraction` (U68F60) — bit-identical
 //!   to the program's own arithmetic. The live rate is reserve
-//!   `flash_loan_fee_sf` (`flashLoanFeeSf`). 0.001% is a market example, not a
-//!   global constant. An optional local floor may raise the modelled rate.
+//!   `flash_loan_fee_sf` (`flashLoanFeeSf`). 0.001% is a historical market
+//!   example only (USDC on the SOL/BTC market), not a global constant and
+//!   never a fallback: a missing/undecodable reserve or the `u64::MAX`
+//!   disabled sentinel fails closed (`None`/reject). An optional local
+//!   floor may only raise the modelled rate via
+//!   `max(live_reserve_sf, minimum_flash_loan_fee_sf)`; the adapter's own
+//!   default floor is 0 (no assumed rate).
 //! - Reserves with `flash_loan_fee_sf == u64::MAX` (flash loans disabled),
 //!   emergency mode, non-active status, or insufficient available liquidity
 //!   are rejected explicitly — never silently assumed tradable.
@@ -56,6 +61,7 @@ pub struct KaminoKlendAdapter {
 }
 
 impl KaminoKlendAdapter {
+    /// Returns the configured kLend program id for this adapter.
     pub fn program_id(&self) -> Pubkey {
         self.program_id
     }
@@ -65,6 +71,7 @@ impl KaminoKlendAdapter {
         KLEND_PROGRAM_ID
     }
 
+    /// Creates an adapter for `program_id` with no modeled fee floor.
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> Self {
         Self {
             program_id,
@@ -75,6 +82,9 @@ impl KaminoKlendAdapter {
 
     /// Apply a conservative minimum fee rate to modeled repayment.
     /// The actual on-chain program still reads its reserve configuration.
+    /// This floor is only ever combined with a decoded live reserve rate as
+    /// `max(live_sf, floor)`; it is never substituted when the reserve is
+    /// missing, undecodable, or disabled (`u64::MAX` sentinel).
     pub fn with_minimum_flash_loan_fee_sf(mut self, fee_sf: u64) -> ArbResult<Self> {
         const SF_ONE: u64 = 1u64 << 60;
         if fee_sf > SF_ONE {
@@ -86,10 +96,15 @@ impl KaminoKlendAdapter {
         Ok(self)
     }
 
+    /// Returns the conservative modeled flash-loan fee floor (U68F60), if any.
     pub fn minimum_flash_loan_fee_sf(&self) -> u64 {
         self.minimum_flash_loan_fee_sf
     }
 
+    /// Effective modelled rate for an already-validated reserve:
+    /// `max(live_reserve_sf, floor)`. Callers must run
+    /// `validate_flash_loanable` first so the `u64::MAX` disabled sentinel
+    /// never reaches here as a usable rate.
     fn applied_flash_loan_fee_sf(&self, reserve: &Reserve) -> u64 {
         reserve
             .config
@@ -165,13 +180,24 @@ impl KaminoKlendAdapter {
         amount: u64,
         minimum_flash_loan_fee_sf: u64,
     ) -> ArbResult<u64> {
-        let flash_loan_fee_sf = u128::from(
-            reserve
-                .config
-                .fees
-                .flash_loan_fee_sf
-                .max(minimum_flash_loan_fee_sf),
-        );
+        // Fail closed on the live per-reserve field itself, independent of
+        // callers: the disabled sentinel and any rate above 100% are never
+        // modelled, and there is no assumed-rate fallback (the historical
+        // 0.001% docs example is not a fee). Only then apply the optional
+        // local floor as `max(live_sf, floor)`.
+        const SF_ONE: u64 = 1u64 << 60;
+        let live_sf = reserve.config.fees.flash_loan_fee_sf;
+        if live_sf == FLASH_LOAN_DISABLED_SENTINEL {
+            return Err(ArbError::FlashLoan(FlashLoanError::Decode(
+                "flash loans are disabled on this reserve (fee sentinel)".into(),
+            )));
+        }
+        if live_sf > SF_ONE {
+            return Err(ArbError::FlashLoan(FlashLoanError::Decode(format!(
+                "reserve flash_loan_fee_sf {live_sf} exceeds 2^60 (100%); refusing to model fee"
+            ))));
+        }
+        let flash_loan_fee_sf = u128::from(live_sf.max(minimum_flash_loan_fee_sf));
         let amount_f = Fraction::from_num(amount);
 
         if flash_loan_fee_sf == 0 || amount == 0 {
@@ -193,7 +219,8 @@ impl KaminoKlendAdapter {
     /// `fee ≈ amount * flash_loan_fee_sf / 2^60` before the on-chain minimum
     /// (1 unit) and rounding are applied, so it slightly underestimates the
     /// fee on tiny borrows. Returns `Some((0, 1 << 60))` when the reserve is
-    /// flash-loanable at 0% fee, and `None` when disabled/inactive/emergency.
+    /// flash-loanable at 0% fee, and `None` when disabled/inactive/emergency
+    /// or the live effective rate exceeds 100% (never an assumed fallback).
     fn flash_fee_fraction_for(
         reserve: &Reserve,
         minimum_flash_loan_fee_sf: u64,
@@ -204,6 +231,11 @@ impl KaminoKlendAdapter {
             .fees
             .flash_loan_fee_sf
             .max(minimum_flash_loan_fee_sf);
+        // A live rate above 100% cannot be sized; fail closed (`None`)
+        // rather than handing sizing a >1 fraction or any assumed rate.
+        if sf > (1u64 << 60) {
+            return None;
+        }
         Some((sf, 1u64 << 60))
     }
 

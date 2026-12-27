@@ -210,10 +210,16 @@ pub fn signature_fee(
 /// Signer allowlist policy enforced before any signing key touches a transaction (Phase 5 §10.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignerPolicy {
+    /// Programs an instruction may target; SystemProgram transfers are
+    /// additionally constrained to tip transfers (see `validate`).
     pub allowed_programs: Vec<Pubkey>,
+    /// Permitted destination accounts for the SystemProgram Jito tip transfer.
     pub allowed_tip_accounts: Vec<Pubkey>,
+    /// Cap on total committed value: base fee + priority fee + tips.
     pub max_tx_value_lamports: u64,
+    /// Cap on the total priority fee in lamports.
     pub max_priority_fee_lamports: u64,
+    /// Cap on any single tip transfer, in lamports.
     pub max_tip_lamports: u64,
 }
 
@@ -428,8 +434,12 @@ impl SignerPolicy {
 /// Optional composition flags beyond the minimal flash-arb chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComposeOptions {
+    /// Base fee charged per required signature, in lamports.
     pub lamports_per_signature: u64,
+    /// Upper bound the per-signature fee must not exceed to be accepted.
     pub max_lamports_per_signature: u64,
+    /// Optional Jito dont-front account appended read-only to swap
+    /// instructions; must be a `jitodontfront…` account when set.
     pub dont_front_account: Option<Pubkey>,
 }
 
@@ -463,6 +473,8 @@ pub struct V1Budget {
 }
 
 impl V1Budget {
+    /// Validates the compute-unit limit, loaded-accounts cap, and optional
+    /// heap size against the v1 limits, rejecting unset (zero) budgets.
     pub fn validate(&self) -> ArbResult<()> {
         if self.compute_unit_limit == 0 || self.compute_unit_limit > MAX_COMPUTE_UNIT_LIMIT {
             return Err(ArbError::Transaction(TransactionError::ComputeBudget {
@@ -531,7 +543,9 @@ fn validate_composition_cost_caps(
 /// withheld balances and additional close-account preconditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TemporaryTokenAccount {
+    /// Address of the newly-created temporary token account.
     pub address: Pubkey,
+    /// Classic SPL Token program owning the account (Token-2022 excluded).
     pub token_program: Pubkey,
 }
 
@@ -639,20 +653,25 @@ fn append_temporary_token_account_closures(
 /// Optional validator tip transfer included in the transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TipTransfer {
+    /// Validator tip destination account receiving the transfer.
     pub tip_account: Pubkey,
+    /// Tip amount in lamports.
     pub lamports: u64,
 }
 
 /// Fully composed instruction list plus the fee numbers it commits to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposedFlashArb {
+    /// Fully composed instruction list in execution order.
     pub instructions: Vec<Instruction>,
     /// Position of the flash-borrow instruction (and of the matching repay's
     /// borrow-index argument).
     pub borrow_index: u8,
     /// Total priority fee (lamports) carried in the v1 message config.
     pub priority_fee_lamports: u64,
+    /// Total validator tip in lamports (zero when no tip was included).
     pub tip_lamports: u64,
+    /// Estimated base network (signature) fee in lamports.
     pub network_fee_lamports: u64,
 }
 
@@ -670,6 +689,7 @@ impl ComposedFlashArb {
 /// A sealed v1 message: compiled, validated and size-checked, not yet signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedV1 {
+    /// Compiled, validated v1 message awaiting signatures.
     pub message: VersionedMessageV1,
     /// Number of required signatures (and of tail signature slots).
     pub num_signatures: u8,
@@ -696,6 +716,7 @@ impl SealedV1 {
         wire
     }
 
+    /// Base64 encoding of [`Self::unsigned_wire`], for simulation RPCs.
     pub fn unsigned_wire_base64(&self) -> String {
         base64::engine::general_purpose::STANDARD.encode(self.unsigned_wire())
     }
@@ -720,6 +741,7 @@ impl SealedV1 {
         Ok(wire)
     }
 
+    /// Signs with `keypair` and returns the signed wire envelope base64-encoded.
     pub fn signed_wire_base64(&self, keypair: &KeypairV1) -> ArbResult<String> {
         Ok(base64::engine::general_purpose::STANDARD.encode(self.sign(keypair)?))
     }
@@ -799,7 +821,9 @@ impl SealedV1 {
 /// Deserialized V1 wire transaction envelope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeserializedV1 {
+    /// Parsed v1 message carried by the wire envelope.
     pub message: v1::Message,
+    /// Signature tail, one 64-byte signature per required signer.
     pub signatures: Vec<Signature>,
 }
 
@@ -1136,8 +1160,13 @@ pub fn compose_flash_arb_with_options(
 /// `0 <= i < hops.len() - 1`; the final hop writes directly into `user_loan_ata`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiHopFlashArbAccounts {
+    /// Fee payer and swap authority for every hop.
     pub user: Pubkey,
+    /// User's loan-mint token account receiving the flash principal and the
+    /// final hop's output.
     pub user_loan_ata: Pubkey,
+    /// Intermediate token accounts; entry `i` holds hop `i`'s output mint
+    /// for all but the final hop.
     pub intermediate_atas: Vec<Pubkey>,
     /// ATA setup instructions for missing loan/intermediate ATAs. Persistent
     /// loan accounts use idempotent creation; closable intermediates use Create.

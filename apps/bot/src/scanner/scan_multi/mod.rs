@@ -63,17 +63,24 @@ use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
 const DEFAULT_MAX_PRICE_AGE_MS: u64 = arb_config::DEFAULT_MAX_PRICE_AGE_MS;
-/// Hard ceiling for Kamino reserve oracle-price age in the scanner. A
-/// configured `MAX_PRICE_AGE_MS` above this is clamped, never honored:
-/// stale reserve prices must reject valuation instead of being silently
-/// accepted at a looser bound.
+/// Single shared hard ceiling for Kamino reserve oracle-price age in the
+/// scanner. This is a hard cap on top of (never a replacement for) the
+/// per-reserve protocol `max_age_price_seconds` and the optional
+/// `SCAN_MAX_KAMINO_PRICE_AGE_SECS` env cap, which can only lower it; a
+/// configured `MAX_PRICE_AGE_MS` above this is clamped, never honored.
+/// NOTE: 120s is the committed safety value. A 300s loosening was
+/// reverted on 2026-12-27 for lack of operator confirmation; stale
+/// oracle prices create phantom shadow profit, so fail-closed wins.
 const MAX_KAMINO_PRICE_AGE_SECS: u64 = 120;
 const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
-/// Resolve the local conservative Kamino flash-fee floor used by scan and
-/// simulation paths. The reserve's on-chain fee remains authoritative when
-/// it is higher; this value never changes the on-chain program configuration.
+/// Resolve the local Kamino flash-fee floor used by scan and simulation
+/// paths. Unset `MIN_FLASH_LOAN_FEE_SF` falls back to the config default
+/// (`0`, no assumed minimum), so the modeled fee is the reserve's live
+/// `flash_loan_fee_sf` only; an explicitly set env var is honored as an
+/// opt-in floor. The reserve's on-chain fee remains authoritative when it
+/// is higher; this value never changes the on-chain program configuration.
 fn configured_minimum_kamino_flash_fee_sf() -> Result<u64, Box<dyn Error>> {
     const SF_ONE: u64 = 1u64 << 60;
 
@@ -262,6 +269,7 @@ mod cu_probe;
 mod discovery;
 mod env;
 mod evaluation;
+mod filter_gate;
 mod kamino;
 mod pricing;
 mod providers;
@@ -301,8 +309,9 @@ use kamino::{
 };
 use pricing::{classify_profit, external_costs, swap_for_input};
 use simulation::{
-    associated_token_address, ensure_multi_hop_simulation_prerequisites,
-    ensure_simulation_prerequisites, simulate_flash_plan, simulate_multi_hop_plan,
+    associated_token_address, ensure_multi_hop_simulation_prerequisites_with_pre_balance,
+    ensure_simulation_prerequisites_with_pre_balance, simulate_flash_plan,
+    simulate_flash_plan_with_pre_balance, simulate_multi_hop_plan_with_pre_balance,
     simulation_limits,
 };
 use smoke::run_devnet_smoke;

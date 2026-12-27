@@ -54,9 +54,17 @@ use spl_token_2022::state::{Account as TokenAccountState, AccountState, Mint};
 pub const DAMM_V2_PROGRAM_ID: Pubkey =
     Pubkey::from_str_const("cpamdpZCGKUy5JxQXB4dcpGPiikHawvSWAd6mEn1sGG");
 
-/// `sha256("global:swap")[:8]` — anchor discriminator of the `swap`
-/// instruction (`SwapCtx` + `SwapParameters`).
-const SWAP_DISCRIMINATOR: [u8; 8] = [0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+/// `sha256("global:swap2")[:8]` — anchor discriminator of the `swap2`
+/// instruction (`SwapCtx` + `SwapParameters2 { amount_0, amount_1, swap_mode }`).
+/// Cross-checked against the cp-amm IDL mirrored at
+/// `Solana-DeFi-Knowledge/04-REFERENCES/meteora-damm-v2-idl.json`
+/// (`swap2.discriminator == [65, 75, 63, 76, 235, 91, 91, 136]`, and the
+/// `SwapParameters2` fields `amount_0: u64`, `amount_1: u64`, `swap_mode: u8`).
+const SWAP2_DISCRIMINATOR: [u8; 8] = [65, 75, 63, 76, 235, 91, 91, 136];
+
+/// `SwapMode::ExactIn` as the `swap_mode: u8` wire byte (the IDL declares
+/// the field as a bare `u8` without enumerating variants; 0 = ExactIn).
+const SWAP_MODE_EXACT_IN: u8 = 0;
 
 /// `constants::seeds::POOL_AUTHORITY_PREFIX`.
 const POOL_AUTHORITY_SEED: &[u8] = b"pool_authority";
@@ -66,9 +74,12 @@ const TOKEN_VAULT_SEED: &[u8] = b"token_vault";
 /// `const_pda::EVENT_AUTHORITY_SEEDS` (`#[event_cpi]` authority PDA).
 const EVENT_AUTHORITY_SEED: &[u8] = b"__event_authority";
 
-/// The swap instruction's fixed account count: 12 `SwapCtx` accounts (with
+/// The `swap2` instruction's fixed account count: 12 `SwapCtx` accounts (with
 /// the referral account set to `program_id` when absent) plus the `#[event_cpi]`
-/// authority and program accounts.
+/// authority and program accounts. Per the cp-amm IDL above, `swap2` uses the
+/// same `SwapCtx` fixed list, in the same order, as the legacy `swap` — so the
+/// account order is unchanged by the migration (no remaining accounts are
+/// appended for non-RateLimiter pools).
 pub const SWAP_INSTRUCTION_ACCOUNTS: usize = 14;
 
 /// `2^64` scaling of DAMM v2's Q64.64 sqrt-price representation.
@@ -102,8 +113,11 @@ struct MintInfo {
 }
 
 impl DammV2Adapter {
+    /// Mainnet DAMM v2 (cp-amm) program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = DAMM_V2_PROGRAM_ID;
 
+    /// Creates an adapter for `program_id`, rejecting a zero or over-100%
+    /// `depth_step_bps` and deriving the pool/event authority PDAs.
     pub fn new(program_id: Pubkey, max_slot_skew: u64, depth_step_bps: u16) -> ArbResult<Self> {
         if depth_step_bps == 0 || depth_step_bps > MAX_DEPTH_STEP_BPS {
             return Err(ArbError::Protocol(
@@ -1179,6 +1193,21 @@ impl DexAdapter for DammV2Adapter {
         }
 
         let state = self.decode_pool_snapshot(view.require(pool)?)?;
+        // Defense in depth: quote-time rejects RateLimiter pools (see
+        // `fees::FeeParams::base_fee_numerator`), but a fabricated or stale
+        // `ProtocolQuote` must not glide past build time either. The `swap2`
+        // emitted below carries no remaining accounts, while on-chain
+        // RateLimiter swaps require the instructions sysvar first among the
+        // remaining accounts (and are single-swap constrained), so fail
+        // closed here instead of building an instruction the program only
+        // rejects (or misprices) at execution. Reject-only: RateLimiter
+        // support via `swap2` remaining accounts is out of scope.
+        if state.fees.base_fee_mode == fees::BASE_FEE_MODE_RATE_LIMITER {
+            return Err(ArbError::Protocol(format!(
+                "pool {pool} uses RateLimiter base-fee mode; refusing to build \
+                 the swap2 instruction for it (re-quote required)"
+            )));
+        }
         if !quote.required_accounts.iter().any(|key| key == pool) {
             return Err(ArbError::Protocol(
                 "quote was not produced for this pool".into(),
@@ -1205,10 +1234,13 @@ impl DexAdapter for DammV2Adapter {
         ];
         debug_assert_eq!(accounts.len(), SWAP_INSTRUCTION_ACCOUNTS);
 
-        let mut data = Vec::with_capacity(8 + 16);
-        data.extend_from_slice(&SWAP_DISCRIMINATOR);
+        // `swap2` data (25 bytes): discriminator || amount_0 (amount_in,
+        // ExactIn) || amount_1 (minimum_amount_out) || swap_mode (ExactIn).
+        let mut data = Vec::with_capacity(8 + 16 + 1);
+        data.extend_from_slice(&SWAP2_DISCRIMINATOR);
         data.extend_from_slice(&amount_in.to_le_bytes());
         data.extend_from_slice(&min_amount_out.to_le_bytes());
+        data.push(SWAP_MODE_EXACT_IN);
 
         Ok(Instruction {
             program_id: self.program_id,
@@ -1473,6 +1505,223 @@ mod tests {
         );
         let initialized_view = view_with_mint(mint, initialized);
         assert!(adapter.load_mint(mint, &initialized_view).is_ok());
+    }
+
+    fn write_u64_at(d: &mut [u8], at: usize, v: u64) {
+        d[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_u128_at(d: &mut [u8], at: usize, v: u128) {
+        d[at..at + 16].copy_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_pubkey_at(d: &mut [u8], at: usize, v: &Pubkey) {
+        d[at..at + 32].copy_from_slice(&v.to_bytes());
+    }
+
+    /// Pool bytes for builder-guard tests, mirroring the synthetic fixtures
+    /// in `tests/fixtures.rs`: sqrt price 1.0 (Q64.64), 10^6 tracked on both
+    /// sides, cliff fee 400_000 over 1e9. Only the fee-mode bytes vary.
+    fn builder_guard_pool_bytes(
+        mint_a: &Pubkey,
+        mint_b: &Pubkey,
+        vault_a: &Pubkey,
+        vault_b: &Pubkey,
+        collect_fee_mode: u8,
+        base_fee_mode: u8,
+    ) -> Vec<u8> {
+        let q64: u128 = 1u128 << 64;
+        let mut d = vec![0u8; POOL_ACCOUNT_LEN];
+        d[..8].copy_from_slice(&POOL_DISCRIMINATOR);
+        write_u64_at(&mut d, state::off::BASE_FEE_CLIFF_NUMERATOR, 400_000);
+        d[state::off::BASE_FEE_MODE] = base_fee_mode;
+        d[state::off::PROTOCOL_FEE_PERCENT] = 20;
+        write_u128_at(&mut d, state::off::INIT_SQRT_PRICE, q64);
+        write_pubkey_at(&mut d, state::off::TOKEN_A_MINT, mint_a);
+        write_pubkey_at(&mut d, state::off::TOKEN_B_MINT, mint_b);
+        write_pubkey_at(&mut d, state::off::TOKEN_A_VAULT, vault_a);
+        write_pubkey_at(&mut d, state::off::TOKEN_B_VAULT, vault_b);
+        write_u128_at(&mut d, state::off::LIQUIDITY, 1_000_000u128 * q64);
+        write_u128_at(&mut d, state::off::SQRT_MIN_PRICE, q64 / 2);
+        write_u128_at(&mut d, state::off::SQRT_MAX_PRICE, 2 * q64);
+        write_u128_at(&mut d, state::off::SQRT_PRICE, q64);
+        write_u64_at(&mut d, state::off::ACTIVATION_POINT, 1);
+        d[state::off::ACTIVATION_TYPE] = state::ACTIVATION_TYPE_TIMESTAMP;
+        d[state::off::POOL_STATUS] = state::POOL_STATUS_ENABLE;
+        d[state::off::COLLECT_FEE_MODE] = collect_fee_mode;
+        write_u64_at(&mut d, state::off::TOKEN_A_AMOUNT, 1_000_000);
+        write_u64_at(&mut d, state::off::TOKEN_B_AMOUNT, 1_000_000);
+        d[state::off::LAYOUT_VERSION] = state::LAYOUT_VERSION_TRACKED_AMOUNTS;
+        d
+    }
+
+    fn builder_guard_snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> AccountSnapshot {
+        AccountSnapshot {
+            pubkey: *pubkey,
+            owner: *owner,
+            data: Arc::from(data),
+            slot: Slot(100),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("test"),
+            received_at_ns: UnixTimestampNs(0),
+        }
+    }
+
+    /// Adapter, pool key, view, and a fabricated quote whose provenance
+    /// digests honestly match the supplied account bytes — exactly what an
+    /// attacker who observed the accounts could produce, so the builder's
+    /// digest-parity check alone would let it through.
+    fn builder_guard_fixture(
+        collect_fee_mode: u8,
+        base_fee_mode: u8,
+    ) -> (DammV2Adapter, Pubkey, SnapshotView, ProtocolQuote) {
+        let adapter = DammV2Adapter::mainnet(10).expect("adapter");
+        let pool = Pubkey::new_unique();
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let vault_a = Pubkey::find_program_address(
+            &[TOKEN_VAULT_SEED, mint_a.as_ref(), pool.as_ref()],
+            &DAMM_V2_PROGRAM_ID,
+        )
+        .0;
+        let vault_b = Pubkey::find_program_address(
+            &[TOKEN_VAULT_SEED, mint_b.as_ref(), pool.as_ref()],
+            &DAMM_V2_PROGRAM_ID,
+        )
+        .0;
+        let pool_bytes = builder_guard_pool_bytes(
+            &mint_a,
+            &mint_b,
+            &vault_a,
+            &vault_b,
+            collect_fee_mode,
+            base_fee_mode,
+        );
+        let snaps = vec![
+            builder_guard_snap(&pool, &DAMM_V2_PROGRAM_ID, pool_bytes),
+            builder_guard_snap(&mint_a, &spl_token::ID, vec![0u8; 82]),
+            builder_guard_snap(&mint_b, &spl_token::ID, vec![0u8; 82]),
+            builder_guard_snap(&vault_a, &spl_token::ID, vec![0u8; 165]),
+            builder_guard_snap(&vault_b, &spl_token::ID, vec![0u8; 165]),
+        ];
+        let clock = ClockContext {
+            slot: Slot(100),
+            epoch: 1,
+            unix_timestamp: 1_700_000_000,
+        };
+        let provenance = QuoteProvenance::from_snapshots(&clock, UnixTimestampNs(0), snaps.iter());
+        let required_accounts: Vec<Pubkey> = snaps.iter().map(|s| s.pubkey).collect();
+        let entries: HashMap<Pubkey, AccountSnapshot> =
+            snaps.into_iter().map(|s| (s.pubkey, s)).collect();
+        let view = SnapshotView::new(clock, entries);
+        let quote = ProtocolQuote {
+            amount_out: 1,
+            consumed_input: 100_000,
+            fee: 0,
+            fee_mint: mint_a,
+            protocol_fee: 0,
+            creator_fee: 0,
+            creator_fee_mint: mint_a,
+            creator_fee_on_output: false,
+            input_transfer_fee: 0,
+            output_transfer_fee: 0,
+            execution_price_x64: Some(1),
+            spot_price_x64: Some(1),
+            price_impact_bps: Some(0),
+            next_initialized_tick: None,
+            swap_for_y: SwapForY(true),
+            end_bin: None,
+            traversed_aux_accounts: Vec::new(),
+            required_accounts,
+            provenance,
+        };
+        (adapter, pool, view, quote)
+    }
+
+    #[test]
+    fn build_swap_instruction_rejects_rate_limiter_pools() {
+        // RateLimiter is the deprecated base-fee mode rejected at quote time
+        // (`fees::base_fee_numerator`); orthogonal to collect-fee mode, so it
+        // must reject at build time for every collect-fee mode too.
+        for collect_fee_mode in [
+            state::COLLECT_FEE_MODE_BOTH_TOKEN,
+            state::COLLECT_FEE_MODE_ONLY_B,
+            state::COLLECT_FEE_MODE_COMPOUNDING,
+        ] {
+            let (adapter, pool, view, quote) =
+                builder_guard_fixture(collect_fee_mode, fees::BASE_FEE_MODE_RATE_LIMITER);
+            let err = adapter
+                .build_swap_instruction(
+                    &pool,
+                    &view,
+                    &quote,
+                    1,
+                    &Pubkey::new_unique(),
+                    &Pubkey::new_unique(),
+                    &Pubkey::new_unique(),
+                )
+                .expect_err("RateLimiter pool must reject at build time");
+            assert!(
+                err.to_string().contains("RateLimiter"),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Supported collect-fee modes on a supported base-fee mode must
+        // still build the `swap2` 14-account / 25-byte instruction.
+        for collect_fee_mode in [
+            state::COLLECT_FEE_MODE_BOTH_TOKEN,
+            state::COLLECT_FEE_MODE_ONLY_B,
+            state::COLLECT_FEE_MODE_COMPOUNDING,
+        ] {
+            let (adapter, pool, view, quote) =
+                builder_guard_fixture(collect_fee_mode, fees::BASE_FEE_MODE_TIME_LINEAR);
+            let ix = adapter
+                .build_swap_instruction(
+                    &pool,
+                    &view,
+                    &quote,
+                    1,
+                    &Pubkey::new_unique(),
+                    &Pubkey::new_unique(),
+                    &Pubkey::new_unique(),
+                )
+                .expect("supported pool must still build");
+            assert_eq!(ix.accounts.len(), SWAP_INSTRUCTION_ACCOUNTS);
+            assert_eq!(ix.data.len(), 25);
+            assert_eq!(&ix.data[..8], SWAP2_DISCRIMINATOR.as_slice());
+            assert_eq!(ix.data[24], SWAP_MODE_EXACT_IN);
+        }
+    }
+
+    #[test]
+    fn build_swap_instruction_emits_exact_swap2_bytes() {
+        // `builder_guard_fixture` quotes consumed_input = 100_000.
+        // Expected: swap2 disc || 100_000 u64 LE || 74_000 u64 LE || mode 0.
+        let (adapter, pool, view, quote) = builder_guard_fixture(
+            state::COLLECT_FEE_MODE_BOTH_TOKEN,
+            fees::BASE_FEE_MODE_TIME_LINEAR,
+        );
+        assert_eq!(quote.consumed_input, 100_000);
+        let ix = adapter
+            .build_swap_instruction(
+                &pool,
+                &view,
+                &quote,
+                74_000,
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+                &Pubkey::new_unique(),
+            )
+            .expect("supported pool must build swap2");
+        assert_eq!(ix.accounts.len(), SWAP_INSTRUCTION_ACCOUNTS);
+        let expected: [u8; 25] = [
+            65, 75, 63, 76, 235, 91, 91, 136, // sha256("global:swap2")[..8]
+            0xa0, 0x86, 0x01, 0, 0, 0, 0, 0, // amount_0 = 100_000 LE
+            0x10, 0x21, 0x01, 0, 0, 0, 0, 0, // amount_1 = 74_000 LE
+            0, // swap_mode = ExactIn
+        ];
+        assert_eq!(ix.data.as_slice(), expected.as_slice());
     }
 
     #[test]

@@ -99,11 +99,73 @@ struct Args {
     max_consecutive_failures: u32,
 }
 
+/// Dependency log targets capped below the level requested via `RUST_LOG`.
+///
+/// `ureq` logs the full request URI (method + `DebugUri`) at DEBUG, and
+/// provider endpoints carry API keys in the path (Alchemy) or query string
+/// (Solami `api_key=`, Helius `api-key=`), so a bare `RUST_LOG=debug` would
+/// otherwise write credential-bearing URLs to stdout and `bot.log`. `rustls`
+/// is capped alongside it (handshake DEBUG output). App/workspace targets
+/// keep the requested level; only these dependency targets are capped
+/// (D1). `warn` keeps ureq's sole URL-free `warn!` usable while dropping
+/// every DEBUG/TRACE line that can embed a URI.
+const CAPPED_DEPENDENCY_LOG_TARGETS: &[&str] = &["ureq", "rustls"];
+const CAPPED_DEPENDENCY_LOG_LEVEL: &str = "warn";
+
+/// Whether one comma-separated `RUST_LOG` directive targets a capped
+/// dependency (bare target, or `target=level` / `target[span]=level` /
+/// `target::sub=level` forms).
+fn is_capped_dependency_directive(directive: &str) -> bool {
+    let target = directive
+        .split(['=', '[', '/'])
+        .next()
+        .unwrap_or(directive)
+        .trim();
+    CAPPED_DEPENDENCY_LOG_TARGETS.iter().any(|capped| {
+        target == *capped
+            || target
+                .strip_prefix(capped)
+                .is_some_and(|rest| rest.starts_with("::"))
+    })
+}
+
+/// Append the dependency caps to a `RUST_LOG` directive spec, dropping any
+/// operator directive that would re-enable a capped target above the cap
+/// (e.g. `ureq=trace`). Blank segments are dropped; the remaining spec is
+/// parsed by [`tracing_subscriber::EnvFilter`] and falls back to `info`
+/// (plus caps) when it does not parse.
+fn capped_log_directives(raw: &str) -> String {
+    let mut directives: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|directive| !directive.is_empty() && !is_capped_dependency_directive(directive))
+        .map(ToString::to_string)
+        .collect();
+    for target in CAPPED_DEPENDENCY_LOG_TARGETS {
+        directives.push(format!("{target}={CAPPED_DEPENDENCY_LOG_LEVEL}"));
+    }
+    directives.join(",")
+}
+
+/// Build the log filter from the raw `RUST_LOG` value (`None` when unset,
+/// matching the historical `info` default). Capped dependency targets never
+/// exceed `warn`, regardless of the requested level.
+fn build_log_filter(raw_rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    let fallback = || tracing_subscriber::EnvFilter::new(capped_log_directives("info"));
+    match raw_rust_log
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => tracing_subscriber::EnvFilter::try_new(capped_log_directives(value))
+            .unwrap_or_else(|_| fallback()),
+        None => fallback(),
+    }
+}
+
 /// Mirrors the tracing stream to stdout and a rotating `bot.log` file. The
 /// file layer shares the audit directory and never propagates write errors.
 fn init_logging(config: &AuditConfig) -> anyhow::Result<FileLogWriter> {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let filter = build_log_filter(std::env::var("RUST_LOG").ok().as_deref());
     let file_writer = FileLogWriter::open(&config.dir, "bot.log", config)?;
     tracing_subscriber::registry()
         .with(
@@ -130,13 +192,31 @@ fn load_dotenv_file() -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
 
-    for (key, value) in dotenv_assignments(&raw)? {
-        if std::env::var_os(&key).is_some() {
-            continue;
-        }
+    let process_env =
+        |key: &str| std::env::var_os(key).map(|value| value.to_string_lossy().into_owned());
+    for (key, value) in select_dotenv_assignments(dotenv_assignments(&raw)?, process_env) {
         std::env::set_var(key, value);
     }
     Ok(())
+}
+
+/// Select the `.env` assignments that may be applied to the process
+/// environment: a key already present in the process environment always
+/// wins over the file value, including when the process value is the
+/// *explicit empty string* (`Some("")`). That is the supported way to
+/// disable a `.env`-supplied secret such as `TELEGRAM_BOT_TOKEN` /
+/// `TELEGRAM_CHAT_ID` for one launch without editing `.env`: set the
+/// variable to empty upstream and the file value is not loaded (D3b).
+/// Unset keys take the file value exactly as before; non-empty process
+/// values are likewise untouched.
+fn select_dotenv_assignments(
+    assignments: Vec<(String, String)>,
+    process_env: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    assignments
+        .into_iter()
+        .filter(|(key, _)| process_env(key).is_none())
+        .collect()
 }
 
 /// Parse `.env` text into assignments. A leading UTF-8 BOM (common when
@@ -250,8 +330,10 @@ fn main() {
 }
 
 #[cfg(test)]
-mod dotenv_tests {
-    use super::dotenv_assignments;
+mod startup_env_tests {
+    use super::{
+        build_log_filter, capped_log_directives, dotenv_assignments, select_dotenv_assignments,
+    };
 
     #[test]
     fn utf8_bom_does_not_reject_a_leading_comment() {
@@ -271,5 +353,59 @@ mod dotenv_tests {
     fn assignment_without_equals_is_still_rejected() {
         let err = dotenv_assignments("NOT_AN_ASSIGNMENT\n").expect_err("missing equals");
         assert!(err.to_string().contains("line 1 is missing '='"));
+    }
+
+    #[test]
+    fn explicit_empty_process_env_wins_over_dotenv_value() {
+        // `TELEGRAM_*` present-but-empty upstream must suppress the `.env`
+        // secrets (D3b); a non-empty process value (`APP_MODE`) likewise
+        // wins, and only an unset key (`OTHER_KEY`) takes the file value.
+        let process_env = |key: &str| match key {
+            "TELEGRAM_BOT_TOKEN" | "TELEGRAM_CHAT_ID" => Some(String::new()),
+            "APP_MODE" => Some("live".to_string()),
+            _ => None,
+        };
+        let assignments = vec![
+            ("TELEGRAM_BOT_TOKEN".to_string(), "file-token".to_string()),
+            ("TELEGRAM_CHAT_ID".to_string(), "12345".to_string()),
+            ("APP_MODE".to_string(), "shadow".to_string()),
+            ("OTHER_KEY".to_string(), "from-file".to_string()),
+        ];
+        assert_eq!(
+            select_dotenv_assignments(assignments, process_env),
+            vec![("OTHER_KEY".to_string(), "from-file".to_string())]
+        );
+    }
+
+    #[test]
+    fn rust_log_debug_keeps_app_level_but_caps_credential_bearing_deps() {
+        assert_eq!(
+            capped_log_directives("debug"),
+            "debug,ureq=warn,rustls=warn"
+        );
+        // Operator directives that would re-enable a capped target (bare,
+        // leveled, or submodule forms) are dropped and replaced by the cap;
+        // unrelated app directives are preserved verbatim.
+        assert_eq!(
+            capped_log_directives("debug,ureq=trace,rustls::crypto=debug,bot=debug"),
+            "debug,bot=debug,ureq=warn,rustls=warn"
+        );
+        assert_eq!(capped_log_directives("ureq"), "ureq=warn,rustls=warn");
+    }
+
+    #[test]
+    fn log_filter_defaults_to_info_with_caps_and_recovers_from_invalid_spec() {
+        let unset = build_log_filter(None).to_string();
+        assert!(unset.contains("info"), "unset filter: {unset}");
+        assert!(unset.contains("ureq=warn"), "unset filter: {unset}");
+        assert!(unset.contains("rustls=warn"), "unset filter: {unset}");
+
+        let debug = build_log_filter(Some("debug")).to_string();
+        assert!(debug.contains("debug"), "debug filter: {debug}");
+        assert!(debug.contains("ureq=warn"), "debug filter: {debug}");
+
+        let invalid = build_log_filter(Some("=oops")).to_string();
+        assert!(invalid.contains("info"), "invalid filter: {invalid}");
+        assert!(invalid.contains("ureq=warn"), "invalid filter: {invalid}");
     }
 }

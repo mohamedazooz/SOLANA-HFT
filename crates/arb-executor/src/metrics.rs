@@ -49,6 +49,7 @@ impl Default for LatencyHistogram {
 }
 
 impl LatencyHistogram {
+    /// Records one duration observation in this histogram.
     pub fn observe(&self, duration: Duration) {
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
         let index = LATENCY_BUCKETS_NS
@@ -88,76 +89,128 @@ fn format_seconds(nanos: u64) -> String {
 /// Counters and gauges exported by the bot.
 #[derive(Debug, Default)]
 pub struct Metrics {
+    /// Engine cycles started.
     pub cycles: AtomicU64,
+    /// Profitable plans found.
     pub opportunities: AtomicU64,
+    /// Plans rejected by risk or execution.
     pub plans_rejected: AtomicU64,
+    /// Successful simulations.
     pub simulations_ok: AtomicU64,
+    /// Failed simulations.
     pub simulations_failed: AtomicU64,
+    /// Typed risk-gate rejections.
     pub risk_rejections: AtomicU64,
+    /// Direct RPC submissions.
     pub submissions: AtomicU64,
+    /// Jito bundle dispatches.
     pub bundles: AtomicU64,
+    /// Confirmed landings.
     pub landed: AtomicU64,
+    /// Failed or expired submissions.
     pub failed: AtomicU64,
+    /// State-uncertainty events.
     pub state_uncertain: AtomicU64,
+    /// Finalized reconciliation divergences.
     pub reconcile_mismatches: AtomicU64,
+    /// DEX program-log notifications received.
     pub program_log_events: AtomicU64,
+    /// Snapshot incoherent HTTP refreshes.
     pub incoherent_refreshes_total: AtomicU64,
+    /// Internal HTTP rebuilds triggered by backpressure or uncertainty.
     pub backpressure_rebuilds_total: AtomicU64,
+    /// RPC or feed provider failover events.
     pub provider_failovers_total: AtomicU64,
+    /// Reconciled expected-vs-actual deviation observations.
     pub deviation_count: AtomicU64,
+    /// Most recent total priority fee paid, in lamports.
     pub priority_fee_lamports: AtomicU64,
+    /// Observed slot-cadence EWMA, in microseconds.
     pub slot_cadence_us: AtomicU64,
+    /// Most recently evaluated net profit, in loan-mint raw units.
     pub net_profit_raw: AtomicI64,
+    /// Most recent reconciled actual-minus-expected net deviation, in lamports.
     pub deviation_last_lamports: AtomicI64,
+    /// Cumulative reconciled actual-minus-expected net deviation, in lamports.
     pub deviation_cumulative_lamports: AtomicI64,
+    /// Most recent reconciled fee-component actual-minus-predicted deviation, in lamports.
     pub deviation_fee_lamports: AtomicI64,
+    /// Cumulative reconciled fee-component actual-minus-predicted deviation, in lamports.
     pub deviation_fee_cumulative_lamports: AtomicI64,
+    /// Most recent reconciled tip-component actual-minus-predicted deviation, in lamports.
     pub deviation_tip_lamports: AtomicI64,
+    /// Cumulative reconciled tip-component actual-minus-predicted deviation, in lamports.
     pub deviation_tip_cumulative_lamports: AtomicI64,
+    /// Most recent reconciled rent-component actual-minus-predicted deviation, in lamports.
     pub deviation_rent_lamports: AtomicI64,
+    /// Cumulative reconciled rent-component actual-minus-predicted deviation, in lamports.
     pub deviation_rent_cumulative_lamports: AtomicI64,
 
+    /// Clock and bootstrap RPC duration histogram.
     pub rpc_bootstrap_latency: LatencyHistogram,
+    /// Blockhash and block-height fetch duration histogram.
     pub blockhash_latency: LatencyHistogram,
+    /// Per-loop account-discovery duration histogram.
     pub discovery_latency: LatencyHistogram,
+    /// Newly discovered account-fetch duration histogram.
     pub account_fetch_latency: LatencyHistogram,
+    /// Transaction account-derivation duration histogram.
     pub account_derivation_latency: LatencyHistogram,
+    /// Quote, sizing, risk, transaction-preparation, and execution duration histogram.
     pub evaluation_execution_latency: LatencyHistogram,
+    /// Finalized reconciliation duration histogram.
     pub reconciliation_latency: LatencyHistogram,
+    /// Ingestion normalization and store-application duration histogram.
     pub ingest_normalize_latency: LatencyHistogram,
+    /// WebSocket batch receive-to-process latency histogram.
     pub ws_receive_latency: LatencyHistogram,
+    /// Account-update normalization duration histogram.
     pub account_decode_latency: LatencyHistogram,
+    /// Account-store apply duration histogram.
     pub state_update_latency: LatencyHistogram,
+    /// Snapshot-bundle publish duration histogram.
     pub snapshot_publish_latency: LatencyHistogram,
+    /// Exact-quote evaluation duration histogram.
     pub quote_latency: LatencyHistogram,
+    /// Net-profit calculation duration histogram.
     pub profit_calculation_latency: LatencyHistogram,
+    /// Risk-gate admission duration histogram.
     pub risk_check_latency: LatencyHistogram,
+    /// Quote and sizing evaluation duration histogram.
     pub quote_size_latency: LatencyHistogram,
+    /// Transaction composition and simulation duration histogram.
     pub compose_simulate_latency: LatencyHistogram,
+    /// Signing and dispatch duration histogram.
     pub sign_send_latency: LatencyHistogram,
 }
 
 impl Metrics {
+    /// Creates a metrics set with every counter, gauge, and histogram at zero.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Increments `counter` by one.
     pub fn inc(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Adds `delta` to `counter`.
     pub fn add(counter: &AtomicU64, delta: u64) {
         counter.fetch_add(delta, Ordering::Relaxed);
     }
 
+    /// Stores `value` in the `AtomicU64` gauge.
     pub fn set(gauge: &AtomicU64, value: u64) {
         gauge.store(value, Ordering::Relaxed);
     }
 
+    /// Stores `value` in the `AtomicI64` gauge.
     pub fn set_i64(gauge: &AtomicI64, value: i64) {
         gauge.store(value, Ordering::Relaxed);
     }
 
+    /// Records `duration` in `histogram`.
     pub fn observe(histogram: &LatencyHistogram, duration: Duration) {
         histogram.observe(duration);
     }

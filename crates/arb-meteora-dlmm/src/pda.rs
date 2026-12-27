@@ -15,9 +15,13 @@ use std::sync::{Arc, RwLock};
 
 const DEFAULT_CACHE_CAPACITY: usize = 16_384;
 
+/// A program-derived address together with the canonical bump used to
+/// derive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DerivedPda {
+    /// The derived program-derived address.
     pub address: Pubkey,
+    /// The canonical bump byte used to derive `address`.
     pub bump: u8,
 }
 
@@ -88,10 +92,15 @@ struct CacheInner {
 /// Lightweight cache counters, useful for benchmarks and operational metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PdaCacheStats {
+    /// Number of PDA entries currently held in the cache.
     pub entries: usize,
+    /// Maximum number of entries the cache will hold (at least 1).
     pub capacity: usize,
+    /// Cumulative cache hits since deriver creation or the last clear.
     pub hits: u64,
+    /// Cumulative cache misses since deriver creation or the last clear.
     pub misses: u64,
+    /// Cumulative oldest-entry evictions caused by the capacity bound.
     pub evictions: u64,
 }
 
@@ -106,10 +115,13 @@ pub struct PdaDeriver {
 }
 
 impl PdaDeriver {
+    /// Create a deriver bound to `program_id` with the default cache capacity.
     pub fn new(program_id: Pubkey) -> Self {
         Self::with_capacity(program_id, DEFAULT_CACHE_CAPACITY)
     }
 
+    /// Create a deriver bound to `program_id` with an explicit cache
+    /// capacity (values below 1 are raised to 1).
     pub fn with_capacity(program_id: Pubkey, capacity: usize) -> Self {
         Self {
             program_id,
@@ -118,6 +130,7 @@ impl PdaDeriver {
         }
     }
 
+    /// Return the program ID this deriver is bound to.
     pub fn program_id(&self) -> Pubkey {
         self.program_id
     }
@@ -260,6 +273,7 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the `PresetParameter2` PDA for preset `index`.
     pub fn preset_parameter_v2(&self, index: u16) -> DerivedPda {
         let index_le = index.to_le_bytes();
         self.get_or_derive(
@@ -268,6 +282,7 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the reward vault PDA for reward `index` of `lb_pair`.
     pub fn reward_vault(&self, lb_pair: Pubkey, index: u64) -> DerivedPda {
         let index_le = index.to_le_bytes();
         self.get_or_derive(
@@ -276,14 +291,18 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the token badge PDA for `mint`.
     pub fn token_badge(&self, mint: Pubkey) -> DerivedPda {
         self.get_or_derive(PdaKey::TokenBadge { mint }, &[TOKEN_BADGE, mint.as_ref()])
     }
 
+    /// Derive the oracle PDA for the classic DLMM bin pair `lb_pair`.
     pub fn oracle(&self, lb_pair: Pubkey) -> DerivedPda {
         self.get_or_derive(PdaKey::Oracle { lb_pair }, &[ORACLE, lb_pair.as_ref()])
     }
 
+    /// Derive the reserve PDA holding `mint` for the classic DLMM bin pair
+    /// `lb_pair`.
     pub fn reserve(&self, lb_pair: Pubkey, mint: Pubkey) -> DerivedPda {
         self.get_or_derive(
             PdaKey::Reserve { lb_pair, mint },
@@ -291,6 +310,8 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the bin-array PDA for bin array `index` of the classic DLMM
+    /// bin pair `lb_pair`.
     pub fn bin_array(&self, lb_pair: Pubkey, index: i64) -> DerivedPda {
         let index_le = index.to_le_bytes();
         self.get_or_derive(
@@ -299,6 +320,8 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the bin-array bitmap extension PDA for the classic DLMM bin
+    /// pair `lb_pair`.
     pub fn bitmap_extension(&self, lb_pair: Pubkey) -> DerivedPda {
         self.get_or_derive(
             PdaKey::BitmapExtension { lb_pair },
@@ -306,10 +329,13 @@ impl PdaDeriver {
         )
     }
 
+    /// Derive the event authority PDA for this deriver's program.
     pub fn event_authority(&self) -> DerivedPda {
         self.get_or_derive(PdaKey::EventAuthority, &[b"__event_authority"])
     }
 
+    /// Snapshot the current cache entry count, capacity, and cumulative
+    /// hit, miss, and eviction counters.
     pub fn cache_stats(&self) -> PdaCacheStats {
         let entries = self
             .cache

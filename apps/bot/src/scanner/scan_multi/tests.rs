@@ -580,12 +580,14 @@ fn build_global_candidates_deduplicates_multiple_kamino_reserves_per_mint() {
         .iter()
         .map(|c| c.flash_reserve)
         .collect::<HashSet<_>>();
-    // Pareto invariant: low_liq_key is dominated by best_key (same fee, lower liq)
-    // and MUST be dropped; expensive_key has strictly greater liquidity (10M > 5M)
-    // and MUST be retained alongside best_key so large borrows are never lost.
+    // Strict per-mint discovery dedup (best-fee/freshest first, after the
+    // Pareto sort): exactly one WSOL reserve reaches cycle discovery, so
+    // multi-reserve WSOL cannot burn the candidate budget per cycle. The
+    // Pareto frontier itself is covered by its own unit test.
     assert!(seen_reserves.contains(&best_key));
-    assert!(seen_reserves.contains(&expensive_key));
+    assert!(!seen_reserves.contains(&expensive_key));
     assert!(!seen_reserves.contains(&low_liq_key));
+    assert_eq!(seen_reserves.len(), 1);
     // Every (reserve, pool-cycle) pair must still be unique.
     let unique_cycles = candidates
         .iter()

@@ -39,10 +39,14 @@ encoded as U68F60. `u64::MAX` disables flash loans. The published 0.001% figure
 is a USDC / SOL-BTC market example, not a global Kamino constant.
 `MIN_FLASH_LOAN_FEE_SF` is a local conservative modelling floor only. The
 adapter models `max(on-chain flash_loan_fee_sf, MIN_FLASH_LOAN_FEE_SF)` for sizing
-and profitability; the default floor is `11529215046069`
-(`ceil(2^60 / 100_000)`). Setting it to zero disables the local floor. It never
-mutates Reserve state and never replaces the fee calculated by KLend on-chain.
-The runtime, scanner, and CU probe must all use the same configured floor.
+and profitability; the default minimum floor is `0` (no assumed floor), so the
+effective modelled fee is the live reserve `flash_loan_fee_sf` rate only
+(round-half, Q60.60). The historical 0.001% floor `11529215046069`
+(`ceil(2^60 / 100_000)`, a USDC / SOL-BTC market example) is now opt-in only,
+via an explicit `MIN_FLASH_LOAN_FEE_SF`; with it unset (or set to zero) there
+is no local floor. It never mutates Reserve state and never replaces the fee
+calculated by KLend on-chain. The runtime, scanner, and CU probe must all use
+the same configured floor.
 Captured `flash_ixs.rs` checks constraints and forbids CPI for flash borrow and
 flash repay; it does not compute the fee. Flash borrow and repay must be
 top-level instructions.

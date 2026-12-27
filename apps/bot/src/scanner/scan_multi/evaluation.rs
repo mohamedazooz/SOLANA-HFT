@@ -210,7 +210,30 @@ fn contains_all_sorted(available: &[Pubkey], requested: &[Pubkey]) -> bool {
         .all(|key| available.binary_search(key).is_ok())
 }
 
+/// Retry budget for transient route failures (pool-snapshot drift and
+/// typed provider/state errors). Hot pools drift legitimately while their
+/// quote account set is discovered; each retry re-runs the whole inner
+/// evaluation, which re-fetches the bootstrap, discovery and final-quote
+/// snapshot views, so a retry never re-quotes from the stale view that
+/// drifted. Three retries cover a pool moving on consecutive slots without
+/// masking a permanently moving pool (the exhaustion path still rejects).
+const MAX_DRIFT_RETRIES: usize = 3;
+
+fn drift_retry_should_continue(retryable: bool, retries_used: usize) -> bool {
+    retryable && retries_used < MAX_DRIFT_RETRIES
+}
+
 fn is_retryable_route_error(error: &(dyn Error + 'static)) -> bool {
+    // Pool drift from `ensure_pool_unchanged` is explicitly retryable: it
+    // arrives as a typed `ArbError::State` (matched below) and carries the
+    // `DRIFT_ERROR_PREFIX` tag, which also matches if the error was
+    // re-boxed as plain text anywhere upstream.
+    if error
+        .to_string()
+        .contains(super::snapshot::DRIFT_ERROR_PREFIX)
+    {
+        return true;
+    }
     matches!(
         error.downcast_ref::<arb_errors::ArbError>(),
         Some(
@@ -339,13 +362,13 @@ pub(super) fn evaluate_candidate_with_provenance(
                     classified.code
                 };
                 let rejection_stage = classified.stage.as_str();
-                let snapshot_drift =
-                    raw_reason.contains("changed while discovering its quote account set");
+                let snapshot_drift = raw_reason.contains(super::snapshot::DRIFT_ERROR_PREFIX)
+                    || raw_reason.contains("changed while discovering its quote account set");
                 let retryable = is_retryable_route_error(error.as_ref());
-                if retryable && drift_retries < 1 {
+                if drift_retry_should_continue(retryable, drift_retries) {
                     drift_retries += 1;
                     eprintln!(
-                        "retryable route state/provider failure ({drift_retries}/1) pool_a={} pool_b={} stage={rejection_stage} code={rejection_code}: {raw_reason}",
+                        "retryable route state/provider failure ({drift_retries}/{MAX_DRIFT_RETRIES}) pool_a={} pool_b={} stage={rejection_stage} code={rejection_code}: {raw_reason}",
                         candidate.pool_a, candidate.pool_b
                     );
                     // Do not sleep in the quote worker: provider backoff and
@@ -473,7 +496,6 @@ fn validate_candidate_route(candidate: &Candidate) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-#[derive(Clone, Copy)]
 struct MarginalSpreadRejectContext {
     reserve_available: u64,
     reserve_flash_loan_fee_sf: u64,
@@ -482,6 +504,48 @@ struct MarginalSpreadRejectContext {
     quote_slot: u64,
     forward_verdict: SpreadVerdict,
     reverse_verdict: SpreadVerdict,
+    route_marginal_verdict: SpreadVerdict,
+    adapter_verification_statuses: Vec<Value>,
+}
+
+/// Per-hop adapter verification status for the evaluation JSON. The
+/// `MultiDexRouter` trait object does not dispatch `verification_status`
+/// per pool, so the four expansion adapters that override it are resolved
+/// from their pinned `VERIFICATION_STATUS` constants by route DEX name;
+/// every other venue reports the evaluated adapter's own status (the trait
+/// default `Unverified` unless overridden).
+fn adapter_verification_status_for_dex(
+    dex_name: &str,
+    dex: &dyn DexAdapter,
+) -> AdapterVerificationStatus {
+    match dex_name {
+        "DAMM-V1" => arb_meteora_damm_v1::VERIFICATION_STATUS,
+        "DLMM-Pro" => arb_meteora_dlmm_pro::VERIFICATION_STATUS,
+        "Raydium-AMMv4" => arb_raydium_amm_v4::VERIFICATION_STATUS,
+        "Raydium-Stable" => arb_raydium_stable::VERIFICATION_STATUS,
+        _ => dex.verification_status(),
+    }
+}
+
+fn adapter_verification_statuses(candidate: &Candidate, dex: &dyn DexAdapter) -> Vec<Value> {
+    candidate
+        .route_hops
+        .iter()
+        .enumerate()
+        .map(|(index, hop)| {
+            let dex_name = candidate
+                .route_dexes
+                .get(index)
+                .copied()
+                .unwrap_or("unknown");
+            serde_json::json!({
+                "dex": dex_name,
+                "pool": hop.pool.to_string(),
+                "verification_status":
+                    adapter_verification_status_for_dex(dex_name, dex).as_str(),
+            })
+        })
+        .collect()
 }
 fn marginal_spread_rejected_report(
     candidate: &Candidate,
@@ -504,6 +568,8 @@ fn marginal_spread_rejected_report(
         "marginal_spread_verdict": "Reject",
         "marginal_spread_forward_verdict": format!("{:?}", context.forward_verdict),
         "marginal_spread_reverse_verdict": format!("{:?}", context.reverse_verdict),
+        "route_marginal_verdict": format!("{:?}", context.route_marginal_verdict),
+        "adapter_verification_statuses": context.adapter_verification_statuses,
         "marginal_spread_reject_reason": reason,
         "marginal_spread_evaluated_before_sizing": true,
         "optimizer_attempted": false,
@@ -553,6 +619,7 @@ fn marginal_spread_rejected_report(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_inner(
     urls: &[String],
     candidate: &Candidate,
@@ -826,6 +893,28 @@ fn evaluate_candidate_inner(
         )
         .into());
     }
+    // Ordered segment hops for the multi-hop marginal verdict. This runs for
+    // every 2..=6 hop route before `external_costs()`; `Unknown` (missing
+    // depth rate / fee input) never rejects and fails open to exact quoting,
+    // while a `Reject` is a mathematical upper-bound proof that only the
+    // two-hop bidirectional combination or this ordered verdict can produce.
+    let segment_hops = candidate
+        .route_hops
+        .iter()
+        .map(|hop| arb_strategy::segments::SegmentHop {
+            pool: hop.pool,
+            swap_for_y: hop.direction.swap_for_y,
+        })
+        .collect::<Vec<_>>();
+    let route_marginal_verdict = if (2..=arb_strategy::graph::MAX_ROUTE_HOPS)
+        .contains(&segment_hops.len())
+    {
+        flash_fee_fraction.map_or(SpreadVerdict::Unknown, |fee| {
+            arb_strategy::segments::route_marginal_verdict(dex, &view, &segment_hops, Some(fee), 0)
+        })
+    } else {
+        SpreadVerdict::Unknown
+    };
     let (marginal_spread_verdict, forward_verdict, reverse_verdict) =
         if candidate.route_hops.len() == 2 {
             if let Some(fee) = flash_fee_fraction {
@@ -847,6 +936,12 @@ fn evaluate_candidate_inner(
                     SpreadVerdict::Unknown,
                 )
             }
+        } else if segment_hops.len() >= 2 {
+            (
+                route_marginal_verdict,
+                route_marginal_verdict,
+                SpreadVerdict::Unknown,
+            )
         } else {
             (
                 SpreadVerdict::Unknown,
@@ -866,6 +961,8 @@ fn evaluate_candidate_inner(
                 quote_slot: view.clock.slot.0,
                 forward_verdict,
                 reverse_verdict,
+                route_marginal_verdict,
+                adapter_verification_statuses: adapter_verification_statuses(candidate, dex),
             },
         ));
     }
@@ -1173,7 +1270,7 @@ fn evaluate_candidate_inner(
             match std::env::var("SCAN_SIMULATION_PAYER") {
                 Ok(payer) if !payer.trim().is_empty() => {
                     if selected_route_hop_count > 2 {
-                        match ensure_multi_hop_simulation_prerequisites(
+                        match ensure_multi_hop_simulation_prerequisites_with_pre_balance(
                             urls,
                             &payer,
                             &bounded.plan.route,
@@ -1183,8 +1280,8 @@ fn evaluate_candidate_inner(
                                 status = "positive_candidate_simulation_failed";
                                 serde_json::json!({"status": "failed", "reason": error.to_string()})
                             }
-                            Ok(accounts) => {
-                                match simulate_multi_hop_plan(
+                            Ok((accounts, pre_balance)) => {
+                                match simulate_multi_hop_plan_with_pre_balance(
                                     urls,
                                     &accounts,
                                     flash,
@@ -1192,6 +1289,7 @@ fn evaluate_candidate_inner(
                                     &view,
                                     &bounded.plan,
                                     costs,
+                                    Some(pre_balance),
                                 ) {
                                     Ok(result) => {
                                         if result["status"].as_str() == Some("passed") {
@@ -1209,10 +1307,19 @@ fn evaluate_candidate_inner(
                             }
                         }
                     } else {
-                        match ensure_simulation_prerequisites(urls, &payer, &plan, &view) {
-                            Ok(accounts) => {
-                                match simulate_flash_plan(
-                                    urls, flash, dex, &view, &plan, costs, &accounts,
+                        match ensure_simulation_prerequisites_with_pre_balance(
+                            urls, &payer, &plan, &view,
+                        ) {
+                            Ok((accounts, pre_balance)) => {
+                                match simulate_flash_plan_with_pre_balance(
+                                    urls,
+                                    flash,
+                                    dex,
+                                    &view,
+                                    &plan,
+                                    costs,
+                                    &accounts,
+                                    Some(pre_balance),
                                 ) {
                                     Ok(result) => {
                                         if result["status"].as_str() == Some("passed") {
@@ -1289,10 +1396,22 @@ fn evaluate_candidate_inner(
         }
     }
     let rejection_reason = rejection_reasons.first().copied();
+    // Anomaly-1 audit fields: ratio + ceiled cost conversion actually
+    // subtracted in the winning plan. `bounded.plan.cost_lamports` is the
+    // lamport total priced into that plan and `costs.raw_per_lamport` is
+    // the valuation ratio its economics used, so
+    // `net_profit_raw == gross_profit_raw - cost_in_loan_raw` (gross is
+    // already post-repayment) is reconstructable from the report alone.
+    let (raw_per_lamport_num, raw_per_lamport_den, cost_in_loan_raw) = report_audit_cost_fields(
+        bounded.plan.cost_lamports,
+        &candidate.loan_mint,
+        costs.raw_per_lamport,
+    );
     let rejection_diagnostics = serde_json::json!({
         "best_evaluated_loan_amount_raw": plan.loan_amount,
         "best_evaluated_profit_after_modeled_costs_raw": plan.net_profit_raw.to_string(),
         "optimizer_candidate_budget": max_loan_size_evaluations,
+        "optimizer_effective_candidate_budget": bounded.evaluation_budget,
         "optimizer_candidates_evaluated": bounded.candidates_evaluated,
         "optimizer_candidates_infeasible": bounded.candidates_infeasible,
         "optimizer_price_impact_rejected_candidates": bounded.price_impact_rejected,
@@ -1333,7 +1452,13 @@ fn evaluate_candidate_inner(
         "golden_section_integer_arithmetic": true,
         "golden_section_requires_stable_tick_bin_signature": true,
         "golden_section_multi_peak_brackets": true,
-        "candidate_budget": max_loan_size_evaluations,
+        // Effective last-pass budget reported by the sizing engine
+        // (arb-strategy clamps the configured value on its fast/fallback
+        // paths); `configured_candidate_budget` preserves the raw config
+        // input so `candidate_budget` never claims the unclamped value.
+        "candidate_budget": bounded.evaluation_budget,
+        "effective_candidate_budget": bounded.evaluation_budget,
+        "configured_candidate_budget": max_loan_size_evaluations,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
         "price_impact_rejected_candidates": bounded.price_impact_rejected,
@@ -1485,6 +1610,18 @@ fn evaluate_candidate_inner(
             .gross_profit_lamports(costs.raw_per_lamport)
             .map(|value| value.to_string())
     );
+    // Anomaly-1 audit fields (additive): the valuation ratio and the
+    // ceiled external cost actually subtracted, so
+    // `net_profit_raw == gross_profit_raw - cost_in_loan_raw` holds from
+    // the report alone (gross is post-repayment, i.e. the flash fee is
+    // already inside it; equivalently
+    // `net == (gross + flash_fee) - flash_fee - cost_in_loan_raw`).
+    // WSOL loans carry the pricing identity ratio (1, 1) here; when no
+    // valuation exists both fields are null rather than a fabricated 1/1,
+    // matching the null lamport profits above.
+    put!("raw_per_lamport_num", raw_per_lamport_num);
+    put!("raw_per_lamport_den", raw_per_lamport_den);
+    put!("cost_in_loan_raw", cost_in_loan_raw);
     put!("accounting_currency", "lamports");
     put!(
         "net_profit_sol",
@@ -1542,6 +1679,14 @@ fn evaluate_candidate_inner(
     put!(
         "marginal_spread_verdict",
         format!("{marginal_spread_verdict:?}")
+    );
+    put!(
+        "route_marginal_verdict",
+        format!("{route_marginal_verdict:?}")
+    );
+    put!(
+        "adapter_verification_statuses",
+        adapter_verification_statuses(candidate, dex)
     );
     put!(
         "marginal_spread_reject_reason",
@@ -1874,6 +2019,33 @@ fn resolve_dynamic_tip(
         .into());
     }
     Ok(calculated_tip.max(cost_quote.min_jito_tip_lamports))
+}
+
+/// Audit projection for the Anomaly-1 report fields: the exact
+/// `raw_per_lamport` valuation ratio and the ceiled lamport->raw cost
+/// conversion that the winning plan's net profit already subtracted.
+/// `cost_lamports` must be the plan's own `cost_lamports` (the total whose
+/// conversion was subtracted), and `raw_per_lamport` the same ratio the
+/// plan economics used — this helper only re-runs the canonical
+/// `convert_costs_conservative` ceiling conversion for display, it never
+/// feeds back into any decision. Returns `(num, den, cost_in_loan_raw)`;
+/// the ratio pair is `None` when no valuation was available (the report
+/// then also carries null lamport profits), and the cost is `None` when a
+/// nonzero cost could not be valued, `Some("0")` for a zero cost.
+fn report_audit_cost_fields(
+    cost_lamports: u64,
+    loan_mint: &solana_pubkey::Pubkey,
+    raw_per_lamport: Option<(u64, u64)>,
+) -> (Option<u64>, Option<u64>, Option<String>) {
+    let (num, den) = match raw_per_lamport {
+        Some((num, den)) => (Some(num), Some(den)),
+        None => (None, None),
+    };
+    let cost_in_loan_raw =
+        arb_strategy::convert_costs_conservative(cost_lamports, loan_mint, raw_per_lamport)
+            .ok()
+            .map(|value| value.to_string());
+    (num, den, cost_in_loan_raw)
 }
 
 fn edge_bps(profit_raw: i128, loan_amount: u64) -> Option<i128> {
@@ -2287,6 +2459,8 @@ mod evaluation_helper_tests {
                 quote_slot: 99,
                 forward_verdict: SpreadVerdict::Reject,
                 reverse_verdict: SpreadVerdict::Reject,
+                route_marginal_verdict: SpreadVerdict::Reject,
+                adapter_verification_statuses: Vec::new(),
             },
         );
 
@@ -2407,8 +2581,8 @@ mod evaluation_helper_tests {
 
 #[cfg(test)]
 mod retry_classification_tests {
-    use super::is_retryable_route_error;
-    use arb_errors::{ArbError, ProviderError};
+    use super::{drift_retry_should_continue, is_retryable_route_error, MAX_DRIFT_RETRIES};
+    use arb_errors::{ArbError, ProviderError, StateError};
     use std::error::Error;
 
     #[test]
@@ -2423,6 +2597,96 @@ mod retry_classification_tests {
     fn protocol_rejections_are_not_retried() {
         let error: Box<dyn Error> = Box::new(ArbError::Protocol("unsupported pool state".into()));
         assert!(!is_retryable_route_error(error.as_ref()));
+    }
+
+    #[test]
+    fn typed_pool_drift_error_is_retryable() {
+        // Mirrors the producer in `snapshot::ensure_pool_unchanged`.
+        let error: Box<dyn Error> = Box::new(ArbError::State(StateError::Incoherent(format!(
+            "{} pool {} changed while discovering its quote account set; retry on the next WebSocket update",
+            super::super::snapshot::DRIFT_ERROR_PREFIX,
+            solana_pubkey::Pubkey::new_unique()
+        ))));
+        assert!(is_retryable_route_error(error.as_ref()));
+    }
+
+    #[test]
+    fn string_reboxed_pool_drift_error_is_retryable_via_prefix() {
+        let error: Box<dyn Error> = format!(
+            "{} pool X changed while discovering its quote account set",
+            super::super::snapshot::DRIFT_ERROR_PREFIX
+        )
+        .into();
+        assert!(is_retryable_route_error(error.as_ref()));
+    }
+
+    #[test]
+    fn drift_retry_budget_allows_two_drifts_then_success_and_exhausts_after_three_retries() {
+        assert_eq!(MAX_DRIFT_RETRIES, 3);
+        // Two consecutive drifts: both failures are retried, and the third
+        // attempt (a fresh inner evaluation) may succeed.
+        let mut retries_used = 0usize;
+        for _drift in 0..2 {
+            assert!(drift_retry_should_continue(true, retries_used));
+            retries_used += 1;
+        }
+        // Third drift still within budget (last retry); a fourth failure
+        // at retries_used == MAX_DRIFT_RETRIES is exhausted and rejected.
+        assert!(drift_retry_should_continue(true, retries_used));
+        retries_used += 1;
+        assert_eq!(retries_used, MAX_DRIFT_RETRIES);
+        assert!(!drift_retry_should_continue(true, retries_used));
+        // Non-retryable errors never consume the loop, at any count.
+        assert!(!drift_retry_should_continue(false, 0));
+        assert!(!drift_retry_should_continue(false, MAX_DRIFT_RETRIES));
+    }
+}
+
+#[cfg(test)]
+mod report_audit_cost_tests {
+    use super::report_audit_cost_fields;
+    use solana_pubkey::Pubkey;
+
+    #[test]
+    fn audit_fields_project_ratio_and_ceiled_cost_with_net_identity() {
+        let loan_mint = Pubkey::new_unique();
+        // 101 lamports at 3/2 raw per lamport ceils to 152 raw units.
+        let (num, den, cost) = report_audit_cost_fields(101, &loan_mint, Some((3, 2)));
+        assert_eq!(num, Some(3));
+        assert_eq!(den, Some(2));
+        assert_eq!(cost.as_deref(), Some("152"));
+        // Identity reconstructable from report fields: gross is
+        // post-repayment, so net == gross - cost, and equivalently
+        // net == (gross + flash_fee) - flash_fee - cost.
+        let gross_profit_raw: i128 = 1_000;
+        let flash_fee_raw: i128 = 30;
+        let cost_in_loan_raw: i128 = cost.expect("valued cost").parse().expect("numeric cost");
+        let net_profit_raw = gross_profit_raw - cost_in_loan_raw;
+        assert_eq!(net_profit_raw, 848);
+        assert_eq!(
+            net_profit_raw,
+            (gross_profit_raw + flash_fee_raw) - flash_fee_raw - cost_in_loan_raw
+        );
+    }
+
+    #[test]
+    fn audit_fields_wsol_identity_ratio_passes_lamports_through() {
+        let (num, den, cost) = report_audit_cost_fields(1_234, &Pubkey::new_unique(), Some((1, 1)));
+        assert_eq!((num, den), (Some(1), Some(1)));
+        assert_eq!(cost.as_deref(), Some("1234"));
+    }
+
+    #[test]
+    fn audit_fields_missing_valuation_is_null_not_fabricated() {
+        let loan_mint = Pubkey::new_unique();
+        let (num, den, cost) = report_audit_cost_fields(101, &loan_mint, None);
+        assert_eq!(num, None);
+        assert_eq!(den, None);
+        assert_eq!(cost, None);
+        // A zero cost needs no valuation and stays an explicit zero.
+        let (num, den, cost) = report_audit_cost_fields(0, &loan_mint, None);
+        assert_eq!((num, den), (None, None));
+        assert_eq!(cost.as_deref(), Some("0"));
     }
 }
 

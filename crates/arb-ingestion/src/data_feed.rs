@@ -206,11 +206,10 @@ fn endpoint_salt(endpoint: &str) -> u64 {
     }
     hash
 }
-const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for the synchronous `subscribe` acknowledgement wait. This
 /// only covers bursts submitted while the session is connected (the bot
-/// layer chunks requests to a few keys), where two worst-case
-/// `ACCOUNT_SUBSCRIBE_TIMEOUT` windows plus margin are ample. The previous
+/// layer chunks requests to a few keys), where the wait window plus margin
+/// is ample. The previous
 /// 180s bound let a dead/reconnecting session park the caller's thread for
 /// minutes, blowing past any caller-side runtime budget; on timeout the
 /// caller defers the keys and retries them on a later cycle, while the
@@ -232,26 +231,48 @@ pub enum FeedEvent {
     /// No account updates are dropped or reordered when forming this batch.
     AccountBatch(Vec<AccountUpdate>),
     /// The WebSocket is connected and all retained subscriptions are restored.
-    Connected { provider: String },
+    Connected {
+        /// Provider identity of the WebSocket connection that was established.
+        provider: String,
+    },
     /// The previous WebSocket session ended; account state must be rebuilt.
-    Disconnected { provider: String, reason: String },
+    Disconnected {
+        /// Provider identity of the session that ended.
+        provider: String,
+        /// Why the session ended (transport failure or a reconnect that
+        /// replaced the session, after which subscriptions were restored).
+        reason: String,
+    },
     /// Slot heartbeat. It is not an account update and must not change account state.
-    Slot { slot: u64 },
+    Slot {
+        /// Slot reported by the heartbeat. Not account state.
+        slot: u64,
+    },
     /// DEX program log notification. Telemetry only: it must never change
     /// account state or invalidate a snapshot.
     ProgramLogs {
+        /// Program whose logs were emitted.
         program: Pubkey,
+        /// Bank slot at which the logged instruction executed.
         slot: u64,
+        /// Signature of the transaction that emitted the logs.
         signature: String,
+        /// True when the logged transaction failed on-chain.
         failed: bool,
     },
 }
 
 /// Push-capable account feed. Subscription intent is retained across reconnects.
 pub trait DataFeedProvider: Send {
+    /// Add account subscriptions for `keys`. Subscription intent is retained
+    /// across reconnects where the implementation supports them.
     fn subscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
+    /// Drop account subscriptions for `keys`.
     fn unsubscribe(&mut self, keys: &[Pubkey]) -> ArbResult<()>;
+    /// Wait up to `timeout` for the next feed event; returns `None` when the
+    /// timeout elapses with no event.
     fn next_event(&mut self, timeout: Duration) -> ArbResult<Option<FeedEvent>>;
+    /// Short human-readable identity of this feed, for logs and diagnostics.
     fn describe(&self) -> String;
 }
 
@@ -282,6 +303,8 @@ impl SolanaWebSocketProvider {
         Self::connect_with_capacity(endpoints, 16_384)
     }
 
+    /// Connect like `connect`, but size the internal event channel to
+    /// `capacity` buffered events instead of the default.
     pub fn connect_with_capacity(endpoints: Vec<String>, capacity: usize) -> ArbResult<Self> {
         let endpoints: Vec<String> = endpoints
             .into_iter()

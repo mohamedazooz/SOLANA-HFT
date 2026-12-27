@@ -26,7 +26,9 @@ pub const SPL_MINT_DECIMALS_OFFSET: usize = 44;
 /// Token program and decimals of one mint, as one pool records them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MintIdentity {
+    /// Token program that owns accounts of this mint, as recorded by the pool.
     pub token_program: Pubkey,
+    /// Decimal places reported by the mint account.
     pub decimals: u8,
 }
 
@@ -332,6 +334,7 @@ impl FlashLoanTerms {
 /// One flash-loan source (Kamino kLend today). Borrow and repay instructions
 /// must be placed inside a single transaction, with the arb trades in between.
 pub trait FlashLoanSource: Send + Sync {
+    /// On-chain program implementing this flash-loan source.
     fn program_id(&self) -> Pubkey;
 
     /// Validate reserve state (enabled, active, liquidity present) and compute
@@ -390,7 +393,9 @@ pub trait FlashLoanSource: Send + Sync {
 /// refine the quote when present (e.g. bitmap extensions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredKeys {
+    /// Keys that must be present in every view used for quoting or building.
     pub required: Vec<Pubkey>,
+    /// Keys included when available; they refine the quote when present (e.g. bitmap extensions).
     pub optional: Vec<Pubkey>,
 }
 
@@ -479,6 +484,7 @@ impl BoundaryFill {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One segment of a pool's discrete liquidity-depth profile for one swap direction.
 pub struct DepthBoundary {
     /// Cumulative raw input consumed through this segment.
     pub cumulative_input: u128,
@@ -502,10 +508,15 @@ pub struct DepthBoundary {
 /// that Bin received its particular variable fee rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AnalyticVolatilityFeeState {
+    /// Id of the DLMM bin whose volatility fee this state describes.
     pub active_bin_id: i32,
+    /// Index-reference bin from the pool's volatility parameters, against which bin drift is measured.
     pub index_reference: i32,
+    /// Baseline volatility reference from the pool's volatility parameters.
     pub volatility_reference: u32,
+    /// Volatility accumulator after updating it for the active bin.
     pub volatility_accumulator: u32,
+    /// Unix timestamp of the last volatility-accumulator update, as stored in the pool parameters.
     pub last_update_timestamp: i64,
 }
 /// A zero virtual-reserve numerator denotes a linear segment (DLMM bin).
@@ -522,12 +533,19 @@ pub struct AnalyticCurveSegment {
     /// DLMM state at this segment's Bin; None for fixed-fee curves or
     /// protocols whose dynamic fee state is represented differently.
     pub volatility_fee_state: Option<AnalyticVolatilityFeeState>,
+    /// Cumulative raw input at the start of this segment.
     pub input_start: u128,
+    /// Cumulative raw output produced before this segment starts.
     pub output_start: u128,
+    /// Gross raw-input width of this segment, including input-side fees.
     pub input_capacity: u128,
+    /// Numerator of the segment's exact marginal output-per-input rate.
     pub marginal_rate_num: u128,
+    /// Denominator of `marginal_rate_num`.
     pub marginal_rate_den: u128,
+    /// Numerator of the virtual input reserve `R` in this segment's curve; zero denotes a linear segment.
     pub virtual_input_reserve_num: u128,
+    /// Denominator of `virtual_input_reserve_num`.
     pub virtual_input_reserve_den: u128,
 }
 
@@ -536,9 +554,12 @@ pub struct AnalyticCurveSegment {
 /// repayment slope before that boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalyticCurveProfile {
+    /// Ordered analytical segments for this swap direction, in ascending cumulative input.
     pub segments: Vec<AnalyticCurveSegment>,
     /// True only when the adapter certifies non-increasing marginal output.
     pub monotone_concave: bool,
+    /// True only when the adapter certifies the segments cover the pool's entire reachable
+    /// depth for this direction; false when coverage ends at the hydrated boundary.
     pub complete: bool,
 }
 

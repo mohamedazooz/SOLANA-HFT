@@ -41,7 +41,9 @@ use arb_math::{
 /// Used for fees and bin rates in raw token units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fraction {
+    /// Numerator of the fraction, with `0 <= num < den`.
     pub num: u128,
+    /// Denominator of the fraction, with `den > 0`.
     pub den: u128,
 }
 
@@ -91,7 +93,9 @@ pub struct SingleBinLeg {
 /// Complete closed-form model of one loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SingleBinModel {
+    /// Constant-product leg the loan is first sold on.
     pub amm: AmmLeg,
+    /// Single DLMM bin the mid mint is then sold into.
     pub bin: SingleBinLeg,
     /// Flash-loan origination-fee fraction.
     pub flash_fee: Fraction,

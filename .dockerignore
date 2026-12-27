@@ -1,6 +1,14 @@
-target
-.git
-artifacts
+# Build context exclusions — keep minimal. Secrets and heavy local corpora
+# must never enter the Docker build context.
+target/
+.git/
+artifacts/
+# Large knowledge corpus present in this checkout (verified: directory exists);
+# it is documentation, not build input.
+Solana-DeFi-Knowledge/
+.cursor/
+**/*.log
+# Secrets / local env (example template stays available for docs only via .git)
 .env
 .env.*
 !.env.example

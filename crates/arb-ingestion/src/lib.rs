@@ -33,16 +33,25 @@ pub use yellowstone::{
 /// Standard PubSub has no write-version field; the feed assigns a local sequence.
 #[derive(Debug, Clone)]
 pub struct AccountUpdate {
+    /// Account that changed.
     pub pubkey: Pubkey,
+    /// Program that owns the account at `slot`.
     pub owner: Pubkey,
+    /// Raw account data bytes at `slot`.
     pub data: std::sync::Arc<[u8]>,
+    /// Bank slot at which this account state was observed.
     pub slot: u64,
+    /// Chain write version when the provider supplies one; for standard
+    /// PubSub feeds, a feed-local sequence assigned per notification.
     pub write_version: u64,
+    /// Provider that delivered this update.
     pub provider: ProviderId,
+    /// Local receive time of this notification, in Unix nanoseconds.
     pub received_at_ns: UnixTimestampNs,
 }
 
 impl AccountUpdate {
+    /// Consume this update into a canonical `AccountSnapshot`, preserving every field.
     pub fn into_snapshot(self) -> AccountSnapshot {
         AccountSnapshot {
             pubkey: self.pubkey,
@@ -72,6 +81,8 @@ pub struct IngestionPipeline {
 }
 
 impl IngestionPipeline {
+    /// Create a bounded pipeline buffering up to `capacity` updates before
+    /// publishers see backpressure.
     pub fn new(capacity: usize) -> Self {
         let (sender, receiver) = bounded(capacity);
         Self {
@@ -82,10 +93,13 @@ impl IngestionPipeline {
         }
     }
 
+    /// Maximum number of buffered updates before `publish` reports backpressure.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
+    /// Count of updates suppressed as duplicates by `publish_deduped` or
+    /// recorded via `record_duplicate_dropped`.
     pub fn duplicates_dropped(&self) -> u64 {
         self.duplicates_dropped
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -164,6 +178,7 @@ pub struct ReplaySource {
 }
 
 impl ReplaySource {
+    /// Create a replay source that yields `updates` in order, then ends.
     pub fn new(updates: Vec<AccountUpdate>) -> Self {
         Self {
             updates: updates.into_iter(),
@@ -200,6 +215,7 @@ pub struct DedupTracker {
 }
 
 impl DedupTracker {
+    /// Create an empty tracker with no previously observed keys.
     pub fn new() -> Self {
         Self::default()
     }

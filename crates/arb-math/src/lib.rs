@@ -14,19 +14,23 @@ mod wide;
 
 pub use wide::{sqrt_ratio_q256, U1024, U512};
 
+/// Result alias for checked math operations; every failure is a typed [`MathError`], never wrapping or panic.
 pub type MathResult<T> = Result<T, MathError>;
 
 /// 1.0 in SF60 fixed point.
 pub const SF60_ONE: u128 = 1u128 << 60;
 
+/// Checked `u64` addition `a + b`; [`MathError::AddOverflow`] when the sum exceeds `u64::MAX`.
 pub fn checked_add(a: u64, b: u64) -> MathResult<u64> {
     a.checked_add(b).ok_or(MathError::AddOverflow)
 }
 
+/// Checked `u64` subtraction `a - b`; [`MathError::SubUnderflow`] when `b > a`.
 pub fn checked_sub(a: u64, b: u64) -> MathResult<u64> {
     a.checked_sub(b).ok_or(MathError::SubUnderflow)
 }
 
+/// Checked `u64` multiplication `a * b`; [`MathError::MulOverflow`] when the product exceeds `u64::MAX`.
 pub fn checked_mul(a: u64, b: u64) -> MathResult<u64> {
     a.checked_mul(b).ok_or(MathError::MulOverflow)
 }
@@ -199,7 +203,9 @@ pub fn referral_share_floor(fee: u64, referral_fee_bps: u16) -> u64 {
 /// 256-bit unsigned integer as two 128-bit limbs (`hi * 2^128 + lo`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct U256 {
+    /// High 128 bits of the value `hi * 2^128 + lo`.
     pub hi: u128,
+    /// Low 128 bits of the value.
     pub lo: u128,
 }
 
@@ -216,6 +222,7 @@ impl Ord for U256 {
 }
 
 impl U256 {
+    /// Returns `true` iff both limbs are zero (the value is 0).
     pub const fn is_zero(&self) -> bool {
         self.hi == 0 && self.lo == 0
     }

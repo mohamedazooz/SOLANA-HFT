@@ -146,10 +146,15 @@ pub(super) fn build_candidates_bounded(
             route_dexes: vec![pool_a.dex, pool_b.dex],
             route_ranks: vec![pool_a.rank, pool_b.rank],
         });
-        if candidates.len() >= max_candidates {
-            break;
-        }
     }
+    // Rank by bottleneck depth BEFORE applying the candidate cap, so under
+    // budget pressure the deepest routes survive. The loop budget above is
+    // only 2x the candidate budget and (after universe depth-first pair
+    // emission) already front-loads deep pairs; this stable sort is the
+    // second guard and preserves emission order — including cheapest-first
+    // reserve order — whenever depths tie (e.g. all-zero unknown ranks).
+    candidates.sort_by_key(|a| std::cmp::Reverse(candidate_liquidity_score(a)));
+    candidates.truncate(max_candidates);
     let limit_reached = loop_limit_reached || candidates.len() >= max_candidates;
     (candidates, limit_reached)
 }
@@ -183,7 +188,23 @@ pub(super) fn build_global_candidates(
             .then_with(|| a.dex.cmp(b.dex))
             .then_with(|| a.key.cmp(&b.key))
     });
+    // Per-pair pool cap (`SCAN_MAX_POOLS_PER_PAIR`, default 8): rank order
+    // above keeps the deepest pools of each mint pair, so a saturated
+    // SOL/USDC pair cannot occupy every graph edge while mid-cap pairs are
+    // starved of adjacency. Zero disables the cap.
+    let max_pools_per_pair = configured_max_pools_per_pair();
+    let mut pools_per_pair: HashMap<(Pubkey, Pubkey), usize> = HashMap::new();
     for pool in ordered_pools {
+        let pair = if pool.mint_x < pool.mint_y {
+            (pool.mint_x, pool.mint_y)
+        } else {
+            (pool.mint_y, pool.mint_x)
+        };
+        let pair_count = pools_per_pair.entry(pair).or_default();
+        if *pair_count >= max_pools_per_pair {
+            continue;
+        }
+        *pair_count = pair_count.saturating_add(1);
         pool_by_key.insert(pool.key, pool);
         let mechanism = match pool.dex {
             "Meteora-DLMM" => PoolMechanism::SingleBinLadder,
@@ -233,33 +254,88 @@ pub(super) fn build_global_candidates(
     // profit, whereas a higher-fee reserve with strictly higher liquidity IS
     // preserved so large-borrow opportunities are never dropped.
     loan_reserves = filter_pareto_reserves_per_mint(loan_reserves);
+    // Cycle-discovery reserve dedup: exactly one loan reserve per loan mint
+    // (freshest, then lowest flash fee, then deepest — the sort order above)
+    // drives graph discovery, so several Kamino reserves for one mint (WSOL
+    // typically has four) cannot burn 4x the discovery budget rediscovering
+    // the same cycles. Exact evaluation still prices the chosen reserve's
+    // on-chain fee terms; Pareto-kept deeper-but-pricier reserves are the
+    // documented trade-off of this dedup (see `dedup_best_reserve_per_mint`).
+    loan_reserves = dedup_best_reserve_per_mint(loan_reserves);
 
     // Generate a small, deterministic route set for each non-dominated reserve
     // first, then merge round-robin. This prevents the first reserve with many
     // graph cycles from consuming the entire global route budget.
     let per_reserve_budget = max_routes.min(max_cycles_per_reserve);
+    let max_routes_per_pair = configured_max_routes_per_pair();
     let mut reserve_candidates = Vec::with_capacity(loan_reserves.len());
     let mut seen_routes = HashSet::new();
+    let mut seen_two_leg_identities = HashSet::new();
+    let mut routes_per_pair: HashMap<(Pubkey, (Pubkey, Pubkey)), usize> = HashMap::new();
     let mut reserve_search_truncated = false;
 
     for reserve in loan_reserves {
-        // Two-hop cycles first: same-pair two-pool loops are where
-        // cross-venue dislocations most often survive to exact quotes
-        // (and they pay only two swap fees). The unbounded DFS otherwise
-        // spends the per-reserve budget on deep paths through early
-        // pools before enumerating direct return edges.
-        let two_hop_routes =
-            graph.discover_cycles(reserve.key, reserve.mint, 2, per_reserve_budget);
-        let mut routes = two_hop_routes;
-        routes.extend(graph.discover_cycles(
-            reserve.key,
-            reserve.mint,
-            max_hops,
-            per_reserve_budget,
-        ));
-        if routes.len() >= per_reserve_budget {
+        // Explicit two-hop vs 3+ hop budget split. Two-hop cycles first:
+        // same-pair two-pool loops are where cross-venue dislocations most
+        // often survive to exact quotes (and they pay only two swap fees).
+        // The unbounded DFS otherwise spends the per-reserve budget on deep
+        // paths through early pools before enumerating direct return edges.
+        // When `max_hops >= 3`, ~40% of the per-reserve budget is reserved
+        // for 3+ hop triangular routes (floor division, so tiny budgets of
+        // 1-2 stay entirely two-hop); unused two-hop budget backfills the
+        // multi-hop share. The multi-hop fetch over-requests by the two-hop
+        // budget because `discover_cycles` has no minimum-hop parameter and
+        // its head can be saturated with the already-discovered two-hop
+        // routes, which are then filtered out by hop count.
+        let multi_hop_reserve = if max_hops >= 3 {
+            per_reserve_budget.saturating_mul(40) / 100
+        } else {
+            0
+        };
+        let two_hop_budget = per_reserve_budget.saturating_sub(multi_hop_reserve);
+        let two_hop_routes = graph.discover_cycles(reserve.key, reserve.mint, 2, two_hop_budget);
+        let mut routes = two_hop_routes.clone();
+        let mut multi_fetch_truncated = false;
+        if max_hops > 2 {
+            let unused_two_hop = two_hop_budget.saturating_sub(two_hop_routes.len());
+            let multi_hop_budget = multi_hop_reserve.saturating_add(unused_two_hop);
+            let multi_fetch_budget = multi_hop_budget.saturating_add(two_hop_budget);
+            let multi_fetch =
+                graph.discover_cycles(reserve.key, reserve.mint, max_hops, multi_fetch_budget);
+            multi_fetch_truncated = multi_fetch.len() >= multi_fetch_budget;
+            routes.extend(
+                multi_fetch
+                    .into_iter()
+                    .filter(|route| route.hops.len() > 2)
+                    .take(multi_hop_budget),
+            );
+        }
+        if routes.len() >= per_reserve_budget || multi_fetch_truncated {
             reserve_search_truncated = true;
         }
+        // Rank routes by DEPTH before the per-pair route cap below is
+        // applied: bottleneck (weakest-pool) rank desc, then aggregate rank
+        // desc, then distinct-DEX count desc as the tiebreak. Depth-first
+        // ordering means the cap retains the deepest routes per pair; routes
+        // across several venues survive whenever their pools are deep enough
+        // to rank inside the cap, so venue diversity is preserved among
+        // deep routes rather than by admitting shallow cross-venue routes
+        // ahead of deep same-venue ones (the previous cross-DEX-first key).
+        // Unknown depth (rank 0 / pool missing from the map) sorts last.
+        // Stable sort keeps graph discovery order on full ties.
+        routes.sort_by(|a, b| {
+            let distinct_dexes = |route: &arb_strategy::graph::MultiHopRoute| {
+                route
+                    .hops
+                    .iter()
+                    .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.dex))
+                    .collect::<HashSet<&str>>()
+                    .len()
+            };
+            route_depth_key(&b.hops, &pool_by_key)
+                .cmp(&route_depth_key(&a.hops, &pool_by_key))
+                .then_with(|| distinct_dexes(b).cmp(&distinct_dexes(a)))
+        });
 
         let mut candidates_for_reserve = Vec::with_capacity(routes.len());
         for route in routes {
@@ -283,6 +359,41 @@ pub(super) fn build_global_candidates(
             if !seen_routes.insert((reserve.key, reserve.mint, route_identity)) {
                 continue;
             }
+            // Two-hop cycles are also direction-symmetric: the reversed
+            // loan->mid->loan traversal over the same two pools is the same
+            // economic candidate (the exact optimizer explores both pool
+            // directions itself), so collapse it via the shared two-leg
+            // identity instead of spending a second exact quote on it.
+            if route.hops.len() == 2 {
+                let identity = two_leg_candidate_identity(
+                    reserve.key,
+                    reserve.mint,
+                    wsol_reserve,
+                    first.pool,
+                    last.pool,
+                );
+                if !seen_two_leg_identities.insert(identity) {
+                    continue;
+                }
+            }
+            // Per-pair route cap (`SCAN_MAX_ROUTES_PER_PAIR`, default 16),
+            // keyed by the loan mint plus the unordered mint pair of the
+            // route's first leg (for two-hop routes that is exactly the
+            // loan/mid pair). Cross-DEX routes were sorted ahead above, so
+            // the cap retains them before same-DEX routes of the same pair.
+            let pair_key = (
+                reserve.mint,
+                if first.direction.input_mint < first.direction.output_mint {
+                    (first.direction.input_mint, first.direction.output_mint)
+                } else {
+                    (first.direction.output_mint, first.direction.input_mint)
+                },
+            );
+            let pair_route_count = routes_per_pair.entry(pair_key).or_default();
+            if *pair_route_count >= max_routes_per_pair {
+                continue;
+            }
+            *pair_route_count = pair_route_count.saturating_add(1);
             let route_dexes = route
                 .hops
                 .iter()
@@ -374,6 +485,49 @@ pub(super) fn build_global_candidates(
     (candidates, limit_reached)
 }
 
+/// `SCAN_MAX_POOLS_PER_PAIR` (default 8): maximum graph pools kept per
+/// unordered mint pair. Zero disables the cap.
+pub(super) fn configured_max_pools_per_pair() -> usize {
+    configured_pair_cap("SCAN_MAX_POOLS_PER_PAIR", 8)
+}
+
+/// `SCAN_MAX_ROUTES_PER_PAIR` (default 16): maximum materialized routes per
+/// (loan mint, first-leg mint pair). Zero disables the cap.
+pub(super) fn configured_max_routes_per_pair() -> usize {
+    configured_pair_cap("SCAN_MAX_ROUTES_PER_PAIR", 16)
+}
+
+fn configured_pair_cap(env_name: &str, default: usize) -> usize {
+    match std::env::var(env_name) {
+        Ok(raw) => match raw.trim().parse::<usize>() {
+            Ok(0) => usize::MAX,
+            Ok(value) => value,
+            Err(_) => default,
+        },
+        Err(_) => default,
+    }
+}
+
+/// Keep only the best reserve per loan mint from an input already ordered
+/// by (mint, price_fresh desc, flash_fee_sf asc, available_liquidity desc):
+/// the freshest, then cheapest-fee, then deepest reserve wins. This is the
+/// cycle-discovery dedup — the Pareto frontier kept by
+/// [`filter_pareto_reserves_per_mint`] is collapsed to its head so multiple
+/// reserves of one mint cannot multiply graph-discovery work. Trade-off,
+/// documented for the supervisor: a pricier-but-deeper reserve that could
+/// fund a larger borrow than the cheapest reserve is no longer discovered
+/// here; relaxing this is a one-line removal of the call site.
+pub(super) fn dedup_best_reserve_per_mint(reserves: Vec<LoanReserve>) -> Vec<LoanReserve> {
+    let mut kept: Vec<LoanReserve> = Vec::with_capacity(reserves.len());
+    let mut seen_mints: HashSet<Pubkey> = HashSet::new();
+    for reserve in reserves {
+        if seen_mints.insert(reserve.mint) {
+            kept.push(reserve);
+        }
+    }
+    kept
+}
+
 /// Filter Kamino reserves per loan mint to the non-dominated Pareto frontier
 /// over `(price_fresh, flash_fee_sf, available_liquidity)`.
 ///
@@ -453,9 +607,11 @@ pub(super) fn prioritize_candidates(candidates: &mut Vec<Candidate>) {
     prioritize_candidates_with_reserves(candidates, &HashMap::new());
 }
 
-/// Within each DEX path, evaluate the lowest-fee Reserve alternatives first.
-/// Exact sizing still decides the winner; this only prevents the candidate cap
-/// from discarding cheaper Reserve variants before they reach the optimizer.
+/// Within each DEX path, evaluate fresh-priced, deepest routes first, then
+/// the lowest-fee Reserve alternatives. Exact sizing still decides the
+/// winner; this only prevents the candidate cap from discarding deep routes
+/// (or, at equal depth, cheaper Reserve variants) before they reach the
+/// optimizer.
 pub(super) fn prioritize_candidates_with_reserves(
     candidates: &mut Vec<Candidate>,
     reserves: &HashMap<Pubkey, LoanReserve>,
@@ -489,10 +645,37 @@ pub(super) fn prioritize_candidates_with_reserves(
                 let b_price_fresh = b_reserve
                     .map(|reserve| reserve.price_fresh)
                     .unwrap_or(false);
+                // Absent reserve = unknown fee/freshness/liquidity inputs,
+                // never a known zero fee. The fee fallback above is already
+                // `u64::MAX` (unknown sorts last on the ascending fee key,
+                // so a present zero fee still wins an equal-depth tie), and
+                // absent freshness/liquidity fall back to `false`/`0`, the
+                // last-sort sentinels on their descending keys. The explicit
+                // known-reserve tier below closes the remaining gap: depth
+                // precedes fee, so without it a deep absent-reserve route
+                // could outrank a shallow present-reserve route and consume
+                // downstream truncate/exact-quote budget on a candidate the
+                // exact evaluator must reject for its missing reserve. This
+                // mirrors `spot_filter`'s `Unknown` verdict tier (retained
+                // for fail-closed exact evaluation, after every known-input
+                // route) and this file's dormant-tier retention — absent
+                // routes are sorted last within their freshness tier, not
+                // excluded. A present reserve with fee 0 is known (`is_some`)
+                // and keeps its exact prior behaviour: it joins the known
+                // tier and still wins the fee tiebreak at equal depth.
+                let a_reserve_known = a_reserve.is_some();
+                let b_reserve_known = b_reserve.is_some();
+                // Depth before fee: under the downstream exact-quote cap a
+                // deep route must survive even when its reserve is pricier
+                // than a shallow route's. Price freshness stays first (a
+                // stale-priced route cannot be costed correctly at any
+                // depth), then known-reserve, and fee still decides whenever
+                // depths tie — including same-pool reserve alternatives.
                 b_price_fresh
                     .cmp(&a_price_fresh)
-                    .then(a_fee.cmp(&b_fee))
+                    .then_with(|| b_reserve_known.cmp(&a_reserve_known))
                     .then_with(|| candidate_liquidity_score(b).cmp(&candidate_liquidity_score(a)))
+                    .then(a_fee.cmp(&b_fee))
                     .then_with(|| b_available.cmp(&a_available))
                     .then_with(|| a.loan_mint.cmp(&b.loan_mint))
                     .then_with(|| a.flash_reserve.cmp(&b.flash_reserve))
@@ -516,6 +699,30 @@ pub(super) fn prioritize_candidates_with_reserves(
         }
     }
     *candidates = ordered;
+}
+
+/// `(bottleneck_rank, aggregate_rank)` for a discovered route: the weaker
+/// pool's depth rank first (a route is only as executable as its shallowest
+/// hop), then the sum of hop ranks. `(0, 0)` when any hop pool is missing
+/// from the ranked map or carries unknown (zero) depth, so unknown-depth
+/// routes always sort behind known-deep routes.
+fn route_depth_key(hops: &[RouteHop], pool_by_key: &HashMap<Pubkey, &Pool>) -> (u128, u128) {
+    if hops.is_empty() {
+        return (0, 0);
+    }
+    let mut bottleneck = u128::MAX;
+    let mut aggregate = 0u128;
+    for hop in hops {
+        let Some(pool) = pool_by_key.get(&hop.pool) else {
+            return (0, 0);
+        };
+        if pool.rank == 0 {
+            return (0, 0);
+        }
+        bottleneck = bottleneck.min(pool.rank);
+        aggregate = aggregate.saturating_add(pool.rank);
+    }
+    (bottleneck, aggregate)
 }
 
 fn candidate_liquidity_score(candidate: &Candidate) -> (u128, u128) {
@@ -590,4 +797,241 @@ pub(super) fn count_multi_pool_pairs(pools: &[Pool]) -> usize {
         *counts.entry(pair).or_default() += 1;
     }
     counts.values().filter(|count| **count > 1).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ranked_pool(mint_x: Pubkey, mint_y: Pubkey, dex: &'static str, rank: u128) -> Pool {
+        Pool {
+            key: Pubkey::new_unique(),
+            mint_x,
+            mint_y,
+            dex,
+            vault_x: Pubkey::default(),
+            vault_y: Pubkey::default(),
+            rank,
+        }
+    }
+
+    fn reserve(key: Pubkey, mint: Pubkey, fee: u64, fresh: bool) -> LoanReserve {
+        LoanReserve {
+            key,
+            mint,
+            flash_fee_sf: fee,
+            available_liquidity: 10_000_000,
+            price_fresh: fresh,
+        }
+    }
+
+    #[test]
+    fn bounded_candidates_keep_deepest_pair_under_cap_pressure() {
+        // (ii) With a one-candidate budget, the deep CLMM/CLMM pair
+        // (300k/200k) must survive instead of a shallow cross-venue pair
+        // involving the 100k DLMM pool.
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let deep_a = ranked_pool(mint_x, mint_y, "Raydium-CLMM", 300_000);
+        let deep_b = ranked_pool(mint_x, mint_y, "Raydium-CLMM", 200_000);
+        let shallow = ranked_pool(mint_x, mint_y, "Meteora-DLMM", 100_000);
+        let reserve_key = Pubkey::new_unique();
+        let reserves = HashMap::from([(reserve_key, reserve(reserve_key, mint_x, 10, true))]);
+        let (candidates, _) = build_candidates_bounded(
+            &[shallow, deep_a.clone(), deep_b.clone()],
+            &reserves,
+            None,
+            1,
+        );
+        assert_eq!(candidates.len(), 1);
+        let mut kept = vec![candidates[0].pool_a, candidates[0].pool_b];
+        kept.sort();
+        let mut expected = vec![deep_a.key, deep_b.key];
+        expected.sort();
+        assert_eq!(kept, expected, "deepest pair retained under the cap");
+        assert_eq!(route_bottleneck_liquidity_rank(&candidates[0]), 200_000);
+    }
+
+    #[test]
+    fn prioritize_orders_deeper_route_before_cheaper_shallow_route() {
+        // (ii) Depth outranks flash fee in exact-quote scheduling: the deep
+        // route on the pricier reserve is evaluated before the shallow route
+        // on the cheap reserve.
+        let mint = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let deep_reserve_key = Pubkey::new_unique();
+        let cheap_reserve_key = Pubkey::new_unique();
+        let make = |id: u8, flash_reserve: Pubkey, rank: u128| Candidate {
+            flash_reserve,
+            wsol_reserve: None,
+            loan_mint: mint,
+            mid_mint: mid,
+            pool_a: Pubkey::new_from_array([id; 32]),
+            pool_a_dex: "Meteora-DLMM",
+            pool_a_rank: rank,
+            pool_b: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+            pool_b_dex: "Raydium-CLMM",
+            pool_b_rank: rank,
+            route_hops: vec![
+                RouteHop {
+                    pool: Pubkey::new_from_array([id; 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint,
+                        output_mint: mid,
+                    },
+                },
+                RouteHop {
+                    pool: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid,
+                        output_mint: mint,
+                    },
+                },
+            ],
+            route_dexes: vec!["Meteora-DLMM", "Raydium-CLMM"],
+            route_ranks: vec![rank, rank],
+        };
+        let reserves = HashMap::from([
+            (
+                deep_reserve_key,
+                reserve(deep_reserve_key, mint, 1_000, true),
+            ),
+            (
+                cheap_reserve_key,
+                reserve(cheap_reserve_key, mint, 10, true),
+            ),
+        ]);
+        let mut candidates = vec![
+            make(1, cheap_reserve_key, 100_000),
+            make(3, deep_reserve_key, 500_000),
+        ];
+        prioritize_candidates_with_reserves(&mut candidates, &reserves);
+        assert_eq!(candidates[0].flash_reserve, deep_reserve_key);
+        assert_eq!(route_bottleneck_liquidity_rank(&candidates[0]), 500_000);
+    }
+
+    #[test]
+    fn absent_reserve_never_outranks_present_zero_fee_but_present_zero_unchanged() {
+        // Absent reserve = unknown fee, not a known zero fee: the candidate
+        // must land in the unknown tier after every present-reserve
+        // candidate in its bucket (mirroring `spot_filter`'s `Unknown`
+        // verdict), even when it is deeper. A present zero fee is a known
+        // zero and keeps the prior behaviour exactly.
+        let mint = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let make = |id: u8, flash_reserve: Pubkey, rank: u128| Candidate {
+            flash_reserve,
+            wsol_reserve: None,
+            loan_mint: mint,
+            mid_mint: mid,
+            pool_a: Pubkey::new_from_array([id; 32]),
+            pool_a_dex: "Meteora-DLMM",
+            pool_a_rank: rank,
+            pool_b: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+            pool_b_dex: "Raydium-CLMM",
+            pool_b_rank: rank,
+            route_hops: vec![
+                RouteHop {
+                    pool: Pubkey::new_from_array([id; 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::X_TO_Y,
+                        input_mint: mint,
+                        output_mint: mid,
+                    },
+                },
+                RouteHop {
+                    pool: Pubkey::new_from_array([id.wrapping_add(1); 32]),
+                    direction: LegDirection {
+                        swap_for_y: SwapForY::Y_TO_X,
+                        input_mint: mid,
+                        output_mint: mint,
+                    },
+                },
+            ],
+            route_dexes: vec!["Meteora-DLMM", "Raydium-CLMM"],
+            route_ranks: vec![rank, rank],
+        };
+
+        // Deep absent-reserve route vs shallow present reserve with a known
+        // zero fee (stale-priced, so both share the freshness tier and only
+        // the known-reserve tier separates them). Before the known-reserve
+        // tier, depth decided first and the absent route sorted ahead.
+        let absent_key = Pubkey::new_unique();
+        let present_zero_key = Pubkey::new_unique();
+        let reserves =
+            HashMap::from([(present_zero_key, reserve(present_zero_key, mint, 0, false))]);
+        let mut candidates = vec![
+            make(1, absent_key, 500_000),
+            make(3, present_zero_key, 100_000),
+        ];
+        prioritize_candidates_with_reserves(&mut candidates, &reserves);
+        assert_eq!(
+            candidates[0].flash_reserve, present_zero_key,
+            "present zero-fee reserve must outrank a deeper absent-reserve route"
+        );
+        assert_eq!(candidates[1].flash_reserve, absent_key);
+
+        // At equal depth and freshness, a present zero fee still wins the
+        // fee tiebreak over a present nonzero fee — unchanged behaviour.
+        let nonzero_key = Pubkey::new_unique();
+        let fresh_reserves = HashMap::from([
+            (present_zero_key, reserve(present_zero_key, mint, 0, true)),
+            (nonzero_key, reserve(nonzero_key, mint, 10, true)),
+        ]);
+        let mut candidates = vec![
+            make(5, nonzero_key, 100_000),
+            make(7, absent_key, 100_000),
+            make(9, present_zero_key, 100_000),
+        ];
+        prioritize_candidates_with_reserves(&mut candidates, &fresh_reserves);
+        assert_eq!(
+            candidates[0].flash_reserve, present_zero_key,
+            "present zero fee keeps the prior equal-depth fee win"
+        );
+        assert_eq!(
+            candidates[2].flash_reserve, absent_key,
+            "absent reserve sorts last, never as a zero-fee tie winner"
+        );
+    }
+
+    #[test]
+    fn route_depth_key_treats_unknown_depth_as_last() {
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let deep = ranked_pool(mint_x, mint_y, "Raydium-CLMM", 700_000);
+        let shallow = ranked_pool(mint_x, mint_y, "Raydium-CLMM", 5_000);
+        let unknown = ranked_pool(mint_x, mint_y, "Raydium-CLMM", 0);
+        let by_key: HashMap<Pubkey, &Pool> = [
+            (deep.key, &deep),
+            (shallow.key, &shallow),
+            (unknown.key, &unknown),
+        ]
+        .into_iter()
+        .collect();
+        let hop = |pool: Pubkey| RouteHop {
+            pool,
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: mint_x,
+                output_mint: mint_y,
+            },
+        };
+        assert_eq!(
+            route_depth_key(&[hop(deep.key), hop(shallow.key)], &by_key),
+            (5_000, 705_000),
+            "bottleneck is the weaker (shallower) hop"
+        );
+        assert_eq!(
+            route_depth_key(&[hop(deep.key), hop(unknown.key)], &by_key),
+            (0, 0),
+            "unknown depth is never treated as deep"
+        );
+        assert_eq!(
+            route_depth_key(&[hop(deep.key), hop(Pubkey::new_unique())], &by_key),
+            (0, 0),
+            "a hop missing from the ranked map sorts last"
+        );
+    }
 }

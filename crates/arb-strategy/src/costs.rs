@@ -13,12 +13,19 @@ pub const WSOL_MINT: Pubkey = Pubkey::from_str_const("So111111111111111111111111
 /// Provenance-stamped exchange rate from 1 lamport to loan-mint raw units (`num / den`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OracleQuote {
+    /// Numerator of the ratio of raw loan-mint units per lamport (`price_num / price_den`).
     pub price_num: u64,
+    /// Denominator of the ratio of raw loan-mint units per lamport.
     pub price_den: u64,
+    /// Confidence width of this quote, in basis points.
     pub confidence_bps: u64,
+    /// Snapshot slot at which this quote was observed.
     pub slot: u64,
+    /// Observation time of this quote, Unix milliseconds.
     pub timestamp_ms: u64,
+    /// Name of the provider or source that produced this quote.
     pub source: String,
+    /// Stable identifier of this oracle quote (source, mint, and ratio), frozen onto ledger lines.
     pub oracle_id: String,
 }
 
@@ -36,6 +43,7 @@ impl OracleQuote {
         }
     }
 
+    /// Validated `(price_num, price_den)` ratio; rejects a zero numerator or denominator as an unknown fee input.
     pub fn ratio(&self) -> ArbResult<(u64, u64)> {
         if self.price_num == 0 || self.price_den == 0 {
             return Err(ArbError::Risk(RiskRejection::UnknownFeeInput(
@@ -74,6 +82,7 @@ pub fn validate_oracle_quote(
 
 /// Abstract oracle for lamports -> loan-mint conversion.
 pub trait PriceOracle: Send + Sync {
+    /// Value lamports in `loan_mint` raw units for `loan_reserve` at `slot`/`now_ms`, using `cluster_unix_timestamp` as the cluster clock.
     fn quote_lamports_to_loan(
         &self,
         loan_mint: &Pubkey,
@@ -87,13 +96,18 @@ pub trait PriceOracle: Send + Sync {
 /// Deterministic oracle backed by explicit operator configuration and WSOL identity.
 #[derive(Debug, Clone)]
 pub struct StaticConfigOracle {
+    /// Configured raw loan-mint units per lamport as `(num, den)`; `None` rejects every non-WSOL loan mint.
     pub configured_raw_per_lamport: Option<(u64, u64)>,
+    /// Timestamp (Unix ms) the configured ratio was observed; `0` falls back to the caller's `now_ms`.
     pub observed_at_ms: u64,
+    /// Slot the configured ratio was observed at; `0` falls back to the caller's slot.
     pub observed_slot: u64,
+    /// Confidence width (bps) stamped onto every quote produced by this oracle.
     pub confidence_bps: u64,
 }
 
 impl StaticConfigOracle {
+    /// Build a static oracle from an explicit `(num, den)` ratio (or `None`), its observation slot, and observation time; confidence starts at 0 bps.
     pub fn new(
         configured_raw_per_lamport: Option<(u64, u64)>,
         observed_slot: u64,
@@ -172,17 +186,26 @@ pub fn token2022_transfer_fee_ceil(
 /// Accounts in the institutional double-entry ledger (Plan §6.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedgerAccount {
+    /// Loan-token asset account holding the loan-token delta of a settlement.
     AssetLoanToken,
+    /// Flash-loan origination-fee expense, in loan-token raw units.
     ExpenseFlashFee,
+    /// Base network (signature) fee expense, in lamports.
     ExpenseNetworkFee,
+    /// Compute-unit priority-fee expense, in lamports.
     ExpensePriorityFee,
+    /// Validator/Jito tip expense, in lamports.
     ExpenseJitoTip,
+    /// Associated-token-account rent asset (delta), in lamports.
     AssetAtaRent,
+    /// Realized-PnL income account (credited when realized PnL is positive), in lamports.
     IncomeRealizedPnl,
+    /// Counterparty clearing account that balances the journal to zero in each unit.
     ClearingCounterparty,
 }
 
 impl LedgerAccount {
+    /// Stable ledger string for this account (for example `expense:flash_fee`), persisted with journal lines.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AssetLoanToken => "asset:loan_token",
@@ -200,7 +223,9 @@ impl LedgerAccount {
 /// Currency unit for a double-entry posting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LedgerUnit {
+    /// Amounts denominated in lamports.
     Lamports,
+    /// Amounts denominated in raw loan-mint units.
     LoanTokenRaw,
 }
 
@@ -209,13 +234,21 @@ pub enum LedgerUnit {
 /// (and after conversion using the frozen `oracle_id`/`price_num`/`price_den`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoubleEntryLine {
+    /// Transaction signature this line belongs to.
     pub signature: String,
+    /// Ledger account debited or credited by this line.
     pub account: LedgerAccount,
+    /// Currency unit of `signed_amount`.
     pub unit: LedgerUnit,
+    /// Signed amount: positive is a debit, negative a credit, in `unit`.
     pub signed_amount: i128,
+    /// Oracle quote identifier frozen at posting time.
     pub oracle_id: String,
+    /// Numerator of the frozen lamport valuation ratio used for this line.
     pub oracle_price_num: u64,
+    /// Denominator of the frozen lamport valuation ratio used for this line.
     pub oracle_price_den: u64,
+    /// Slot the transaction landed in.
     pub slot: u64,
 }
 

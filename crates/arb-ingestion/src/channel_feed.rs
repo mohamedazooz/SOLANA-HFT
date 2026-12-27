@@ -16,6 +16,8 @@ pub struct ChannelAccountFeed {
 }
 
 impl ChannelAccountFeed {
+    /// Create a feed draining `receiver`, labelled `label` in `describe`.
+    /// Subscription filtering stays off until `subscribe` is first called.
     pub fn new(receiver: Receiver<AccountUpdate>, label: impl Into<String>) -> Self {
         Self {
             receiver,

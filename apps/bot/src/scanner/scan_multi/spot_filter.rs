@@ -8,7 +8,7 @@
 
 use super::*;
 use arb_math::{mul_u256, u256_mul_u128, U256, U512};
-use commons::types::PairStatus as DlmmPairStatus;
+use commons::dlmm::types::PairStatus as DlmmPairStatus;
 use commons::{get_price_from_id, LbPairExtension, FEE_PRECISION as DLMM_FEE_PRECISION};
 
 const DEFAULT_PREFILTER_MAX_POOLS: usize = 2_500;
@@ -82,9 +82,20 @@ impl SpotRate {
 
 #[derive(Debug, Clone)]
 pub(super) struct PoolSpotEntry {
+    /// Venue label retained for diagnostics/future WS re-screening.
+    #[allow(dead_code)]
     pub dex: &'static str,
     pub rate_xy: Option<SpotRate>,
     pub rate_yx: Option<SpotRate>,
+    /// Hydrated directional depth (`PoolDepth::absorbable_input`, raw
+    /// input-mint units) from the same `depth_profile` read that produced
+    /// the rate. `None` = depth unknown for that direction (e.g. rate came
+    /// from a sqrt-price fallback): unknown depth is never treated as deep
+    /// and sorts behind every known-deep route. Raw units are only ever
+    /// compared within a candidate's own bottleneck computation and for
+    /// ordering, never converted to a USD value here.
+    pub depth_xy: Option<u128>,
+    pub depth_yx: Option<u128>,
     pub dependencies: Vec<Pubkey>,
 }
 
@@ -117,9 +128,64 @@ impl PoolSpotTable {
                 dex,
                 rate_xy,
                 rate_yx,
+                depth_xy: None,
+                depth_yx: None,
                 dependencies: vec![pool],
             },
         );
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_test_entry_with_depth(
+        &mut self,
+        pool: Pubkey,
+        dex: &'static str,
+        rate_xy: Option<SpotRate>,
+        rate_yx: Option<SpotRate>,
+        depth_xy: Option<u128>,
+        depth_yx: Option<u128>,
+    ) {
+        self.set_entry(
+            pool,
+            PoolSpotEntry {
+                dex,
+                rate_xy,
+                rate_yx,
+                depth_xy,
+                depth_yx,
+                dependencies: vec![pool],
+            },
+        );
+    }
+
+    /// Weakest-hop directional absorbable depth along the candidate's
+    /// directed hops, or `None` when any hop's depth in its direction is
+    /// unknown (no entry, or the rate came from a depth-less fallback).
+    /// Ordering signal only — verdicts are unaffected.
+    pub(super) fn bottleneck_depth(&self, candidate: &Candidate) -> Option<u128> {
+        if candidate.route_hops.is_empty() {
+            return None;
+        }
+        let mut bottleneck: Option<u128> = None;
+        for hop in &candidate.route_hops {
+            let entry = self.entries.get(&hop.pool)?;
+            let depth = if hop.direction.swap_for_y.0 {
+                entry.depth_xy
+            } else {
+                entry.depth_yx
+            }?;
+            bottleneck = Some(bottleneck.map_or(depth, |current| current.min(depth)));
+        }
+        bottleneck
+    }
+
+    /// Stable-sort routes by descending bottleneck hydrated depth: known-deep
+    /// routes first, unknown-depth routes (`None`) last. Used for the
+    /// `Unknown`-verdict tier, whose members were neither proven dead nor
+    /// proven spread-positive, so depth is the only signal left to spend
+    /// downstream exact-quote budget on.
+    pub(super) fn sort_by_bottleneck_depth_desc(&self, candidates: &mut [Candidate]) {
+        candidates.sort_by_key(|c| std::cmp::Reverse(self.bottleneck_depth(c)));
     }
 
     pub(super) fn hydrated_pool_count(&self) -> usize {
@@ -183,9 +249,10 @@ impl PoolSpotTable {
             );
             return match (forward, reverse) {
                 (PreScreenVerdict::Pass, _) | (_, PreScreenVerdict::Pass) => PreScreenVerdict::Pass,
-                (PreScreenVerdict::RejectNegativeSpread, PreScreenVerdict::RejectNegativeSpread) => {
-                    PreScreenVerdict::RejectNegativeSpread
-                }
+                (
+                    PreScreenVerdict::RejectNegativeSpread,
+                    PreScreenVerdict::RejectNegativeSpread,
+                ) => PreScreenVerdict::RejectNegativeSpread,
                 _ => PreScreenVerdict::Unknown,
             };
         }
@@ -203,10 +270,25 @@ impl PoolSpotTable {
         reserves: &HashMap<Pubkey, LoanReserve>,
         tolerance_bps: u64,
     ) -> PreScreenVerdict {
-        let fee_sf = reserves
+        // Absent reserve = unknown flash-fee input, not a known zero fee.
+        // Follow this screen's existing tier semantics for unverifiable
+        // inputs (missing spot rate in `screen_hops`, threshold overflow in
+        // `rate_product_beats_threshold`): return `Unknown`, deferring to
+        // exact evaluation, which fails closed on the missing reserve.
+        // `RejectNegativeSpread` is reserved for a proven
+        // product <= threshold with a known fee (including a known
+        // >= 100% fee), so it must not be used here. Modelling the absent
+        // fee as 0 (`unwrap_or(0)`) would let a marginally profitable
+        // route screen as `Pass` on an assumed-free loan, inconsistent
+        // with the live-fee-only model (`live_flash_fee_sf`). A reserve
+        // present with fee 0 is a legitimately known zero fee and keeps
+        // the existing behaviour exactly.
+        let Some(fee_sf) = reserves
             .get(&candidate.flash_reserve)
             .map(|reserve| reserve.flash_fee_sf)
-            .unwrap_or(0);
+        else {
+            return PreScreenVerdict::Unknown;
+        };
         self.screen_candidate(candidate, fee_sf, tolerance_bps)
     }
 
@@ -264,7 +346,10 @@ impl PoolSpotTable {
 
         let pool_dex_by_key = collect_candidate_pool_dex_map(pools, candidates, max_pools);
         let unique_pools_considered = pool_dex_by_key.len();
-        let pool_keys = pool_dex_by_key.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        let pool_keys = pool_dex_by_key
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
         table.hydrate_pool_keys(
             rpc_urls,
             &pool_keys,
@@ -290,6 +375,9 @@ impl PoolSpotTable {
         }
         let passed_count = passed.len();
         let unknown_count = unknown.len();
+        // Unknown-verdict routes go to exact quotes anyway; spend that budget
+        // deepest-first (unknown depth last) instead of in input order.
+        table.sort_by_bottleneck_depth_desc(&mut unknown);
         candidates.extend(passed);
         candidates.extend(unknown);
 
@@ -326,7 +414,11 @@ impl PoolSpotTable {
         let total_routes = candidates.len();
         if max_total_pools > self.entries.len() && !rpc_urls.is_empty() && !candidates.is_empty() {
             let budget = max_total_pools - self.entries.len();
-            let all_candidate_pools = collect_candidate_pool_dex_map(pools, candidates, budget.saturating_add(self.entries.len()));
+            let all_candidate_pools = collect_candidate_pool_dex_map(
+                pools,
+                candidates,
+                budget.saturating_add(self.entries.len()),
+            );
             let missing = all_candidate_pools
                 .into_iter()
                 .filter(|(key, _)| !self.entries.contains_key(key))
@@ -360,6 +452,7 @@ impl PoolSpotTable {
         }
         let passed_count = passed.len();
         let unknown_count = unknown.len();
+        self.sort_by_bottleneck_depth_desc(&mut unknown);
         candidates.extend(passed);
         candidates.extend(unknown);
         SpotPreScreenSummary {
@@ -374,7 +467,9 @@ impl PoolSpotTable {
     }
 
     /// Incrementally refresh spot rates for pools affected by live WebSocket
-    /// updates in `AccountStore`.
+    /// updates in `AccountStore`. Not yet wired into the WS loop (startup
+    /// and rescan screening only); retained for that integration.
+    #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update_from_store(
         &mut self,
@@ -502,10 +597,8 @@ impl PoolSpotTable {
                 self.snapshots.insert(*pool_key, pool_snap.clone());
                 match dex {
                     "DAMM-V2" | "DLMM-Pro" | "Pump" | "Meteora-DLMM" => {
-                        let single_view = SnapshotView::new(
-                            view.clock,
-                            HashMap::from([(*pool_key, pool_snap)]),
-                        );
+                        let single_view =
+                            SnapshotView::new(view.clock, HashMap::from([(*pool_key, pool_snap)]));
                         let entry = compute_entry_from_view(
                             pool_key,
                             dex,
@@ -725,6 +818,7 @@ fn collect_candidate_pool_dex_map(
     ordered
 }
 
+#[allow(clippy::type_complexity)]
 fn pack_coherent_pool_groups(
     groups: Vec<(Pubkey, &'static str, Vec<Pubkey>)>,
     max_keys_per_chunk: usize,
@@ -738,7 +832,8 @@ fn pack_coherent_pool_groups(
             continue;
         }
         let additional = deps.iter().filter(|k| !current_keys.contains(*k)).count();
-        if !current_pools.is_empty() && current_keys.len().saturating_add(additional) > max_keys_per_chunk
+        if !current_pools.is_empty()
+            && current_keys.len().saturating_add(additional) > max_keys_per_chunk
         {
             batches.push((current_keys.into_iter().collect(), current_pools));
             current_keys = BTreeSet::new();
@@ -764,8 +859,10 @@ fn compute_entry_from_view(
     cpmm: &RaydiumCpmmAdapter,
     _max_slot_skew: u64,
 ) -> PoolSpotEntry {
-    let mut rate_xy = spot_rate_from_depth_profile(pool_key, dex, view, dex_router, SwapForY::X_TO_Y);
-    let mut rate_yx = spot_rate_from_depth_profile(pool_key, dex, view, dex_router, SwapForY::Y_TO_X);
+    let (mut rate_xy, depth_xy) =
+        spot_rate_from_depth_profile(pool_key, dex, view, dex_router, SwapForY::X_TO_Y);
+    let (mut rate_yx, depth_yx) =
+        spot_rate_from_depth_profile(pool_key, dex, view, dex_router, SwapForY::Y_TO_X);
 
     match dex {
         "Meteora-DLMM" => {
@@ -829,10 +926,13 @@ fn compute_entry_from_view(
                 if let Ok(state) = cpmm.decode_pool(snap) {
                     if let Some(cfg_snap) = view.get(&state.amm_config) {
                         if let Ok(cfg) = cpmm.decode_config(cfg_snap) {
-                            let trade_keep = FEE_DENOM_1E6.checked_sub(u128::from(cfg.trade_fee_rate));
+                            let trade_keep =
+                                FEE_DENOM_1E6.checked_sub(u128::from(cfg.trade_fee_rate));
                             if let Some(keep) = trade_keep {
-                                rate_xy = rate_xy.and_then(|r| r.apply_fee_keep(keep, FEE_DENOM_1E6));
-                                rate_yx = rate_yx.and_then(|r| r.apply_fee_keep(keep, FEE_DENOM_1E6));
+                                rate_xy =
+                                    rate_xy.and_then(|r| r.apply_fee_keep(keep, FEE_DENOM_1E6));
+                                rate_yx =
+                                    rate_yx.and_then(|r| r.apply_fee_keep(keep, FEE_DENOM_1E6));
                             }
                             if state.enable_creator_fee && cfg.creator_fee_rate > 0 {
                                 if let Some(c_keep) =
@@ -872,29 +972,45 @@ fn compute_entry_from_view(
         dex,
         rate_xy,
         rate_yx,
+        // Fallback rates (DLMM/CLMM sqrt-price paths above) have no measured
+        // directional depth, so depth stays None = unknown for those pools
+        // rather than being inferred from the rate.
+        depth_xy,
+        depth_yx,
         dependencies: vec![*pool_key],
     }
 }
 
+/// `(spot rate, directional absorbable depth)` from one `depth_profile`
+/// read. The depth is returned even when the rate is degenerate, and is
+/// `None` only when no profile could be read at all.
 fn spot_rate_from_depth_profile(
     pool_key: &Pubkey,
     dex: &'static str,
     view: &SnapshotView,
     dex_router: &MultiDexRouter,
     swap_for_y: SwapForY,
-) -> Option<SpotRate> {
-    let depth = dex_router.depth_profile(pool_key, view, swap_for_y)?;
-    let (num, den) = depth.rate()?;
-    let rate = SpotRate::new(num, den)?;
+) -> (Option<SpotRate>, Option<u128>) {
+    let Some(depth) = dex_router.depth_profile(pool_key, view, swap_for_y) else {
+        return (None, None);
+    };
+    let absorbable = Some(depth.absorbable_input);
+    let Some((num, den)) = depth.rate() else {
+        return (None, absorbable);
+    };
+    let Some(rate) = SpotRate::new(num, den) else {
+        return (None, absorbable);
+    };
     let mech = dex_router.mechanism(pool_key, view);
     // ConcentratedTick (Raydium-CLMM, DLMM-Pro) reports a 1-tick secant rather than
     // instantaneous spot; widen upward by (10_000 + step_bps + 1)/10_000 so
     // `RejectNegativeSpread` remains a sound upper bound.
-    if matches!(mech, PoolMechanism::ConcentratedTick) || dex == "DLMM-Pro" {
+    let rate = if matches!(mech, PoolMechanism::ConcentratedTick) || dex == "DLMM-Pro" {
         rate.widen_bps(u128::from(depth.step_bps).saturating_add(1))
     } else {
         Some(rate)
-    }
+    };
+    (rate, absorbable)
 }
 
 fn dlmm_spot_rates(
@@ -943,7 +1059,9 @@ fn clmm_spot_rates(
 
 /// Exact integer upper-bound rates `(rate_xy, rate_yx)` from Q64.64 `sqrt_price_x64`.
 /// `P = sqrt_price^2 / 2^128` (Y raw per X raw).
-pub(super) fn clmm_spot_rates_from_sqrt_price(sqrt_price_x64: u128) -> Option<(SpotRate, SpotRate)> {
+pub(super) fn clmm_spot_rates_from_sqrt_price(
+    sqrt_price_x64: u128,
+) -> Option<(SpotRate, SpotRate)> {
     if sqrt_price_x64 == 0 {
         return None;
     }
@@ -1326,6 +1444,61 @@ mod tests {
     }
 
     #[test]
+    fn absent_reserve_fee_is_unknown_not_zero_fee_pass_but_present_zero_passes() {
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+
+        let mut table = PoolSpotTable::new();
+        // Same profitable reverse direction as
+        // `screen_two_hop_checks_both_directions_before_rejecting`:
+        // 105 * (1/100) = 1.05 > 1, so with a known zero fee this passes.
+        table.insert_test_entry(
+            pool_a,
+            "Raydium-CPMM",
+            SpotRate::new(100, 1),
+            SpotRate::new(1, 100),
+        );
+        table.insert_test_entry(
+            pool_b,
+            "Raydium-AMMv4",
+            SpotRate::new(105, 1),
+            SpotRate::new(1, 105),
+        );
+        let candidate = make_candidate_hops(vec![
+            (pool_a, SwapForY::X_TO_Y, loan, mid),
+            (pool_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+
+        // Absent from the reserve map: fee is unknown, so the verdict must
+        // defer as `Unknown` (exact evaluation fails closed) rather than
+        // `Pass` on an assumed 0 fee.
+        assert_eq!(
+            table.screen_candidate_with_reserves(&candidate, &HashMap::new(), 10),
+            PreScreenVerdict::Unknown,
+            "absent reserve fee must not screen as zero-fee Pass"
+        );
+
+        // Present with a legitimately known 0 live fee: unchanged Pass path.
+        let known_zero = HashMap::from([(
+            candidate.flash_reserve,
+            LoanReserve {
+                key: candidate.flash_reserve,
+                mint: loan,
+                flash_fee_sf: 0,
+                available_liquidity: 1,
+                price_fresh: true,
+            },
+        )]);
+        assert_eq!(
+            table.screen_candidate_with_reserves(&candidate, &known_zero, 10),
+            PreScreenVerdict::Pass,
+            "present zero fee keeps the existing Pass path"
+        );
+    }
+
+    #[test]
     fn clmm_sqrt_price_upper_bounds_hold_across_full_price_range() {
         // Test P = 1 (sqrt = 2^64), P < 1 (sqrt = 2^60), P > 1 (sqrt = 2^70),
         // and extreme P < 2^-64 (sqrt = 2^20).
@@ -1360,6 +1533,72 @@ mod tests {
         assert_eq!(parse_speculative_pool_watch_pct(None), 0);
         assert_eq!(parse_speculative_pool_watch_pct(Some("50")), 50);
         assert_eq!(parse_speculative_pool_watch_pct(Some("200")), 100);
+    }
+
+    #[test]
+    fn bottleneck_depth_orders_unknown_routes_deepest_first_unknown_last() {
+        // (ii) Among routes the spot screen cannot verdict (no rates here),
+        // hydrated depth orders exact-quote priority: deepest bottleneck
+        // first, shallow next, unknown depth last — never treated as deep.
+        let loan = Pubkey::new_unique();
+        let mid = Pubkey::new_unique();
+        let deep_a = Pubkey::new_unique();
+        let deep_b = Pubkey::new_unique();
+        let shallow_a = Pubkey::new_unique();
+        let shallow_b = Pubkey::new_unique();
+        let unknown_a = Pubkey::new_unique();
+        let unknown_b = Pubkey::new_unique();
+
+        let mut table = PoolSpotTable::new();
+        table.insert_test_entry_with_depth(
+            deep_a,
+            "Raydium-CPMM",
+            None,
+            None,
+            Some(900_000),
+            Some(1_000),
+        );
+        table.insert_test_entry_with_depth(
+            deep_b,
+            "Raydium-CPMM",
+            None,
+            None,
+            Some(1_000),
+            Some(800_000),
+        );
+        table.insert_test_entry_with_depth(shallow_a, "Raydium-CPMM", None, None, Some(10), None);
+        table.insert_test_entry_with_depth(shallow_b, "Raydium-CPMM", None, None, None, Some(20));
+        table.insert_test_entry(unknown_a, "Raydium-Stable", None, None);
+        table.insert_test_entry(unknown_b, "Raydium-Stable", None, None);
+
+        let deep = make_candidate_hops(vec![
+            (deep_a, SwapForY::X_TO_Y, loan, mid),
+            (deep_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+        let shallow = make_candidate_hops(vec![
+            (shallow_a, SwapForY::X_TO_Y, loan, mid),
+            (shallow_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+        let unknown = make_candidate_hops(vec![
+            (unknown_a, SwapForY::X_TO_Y, loan, mid),
+            (unknown_b, SwapForY::Y_TO_X, mid, loan),
+        ]);
+
+        assert_eq!(table.bottleneck_depth(&deep), Some(800_000));
+        assert_eq!(table.bottleneck_depth(&shallow), Some(10));
+        assert_eq!(table.bottleneck_depth(&unknown), None);
+
+        let mut routes = vec![unknown.clone(), shallow.clone(), deep.clone()];
+        table.sort_by_bottleneck_depth_desc(&mut routes);
+        assert_eq!(
+            routes[0].pool_a, deep.pool_a,
+            "deepest unknown-verdict route first"
+        );
+        assert_eq!(routes[1].pool_a, shallow.pool_a);
+        assert_eq!(
+            routes[2].pool_a, unknown.pool_a,
+            "unknown depth sorts last, never as deep"
+        );
     }
 
     #[test]

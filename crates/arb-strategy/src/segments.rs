@@ -40,7 +40,9 @@ pub const MAX_INTERVAL_SAMPLES: usize = 48;
 /// One hop in loan-flow order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentHop {
+    /// Pool of this hop.
     pub pool: Pubkey,
+    /// Direction swapped on `pool`.
     pub swap_for_y: SwapForY,
 }
 
@@ -48,8 +50,11 @@ pub struct SegmentHop {
 /// buffer for the candidate list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StackBreakpoints {
+    /// Fixed-capacity stack array of inverted breakpoints; only the first `len` entries are valid.
     pub points: [u64; STACK_CAP],
+    /// Number of valid entries in `points`.
     pub len: usize,
+    /// Hop boundaries that could not be inverted into loan-input amounts.
     pub inverse_rejections: usize,
     /// True when either an adapter or the fixed stack cap truncated boundaries.
     pub truncated: bool,
@@ -71,6 +76,7 @@ impl StackBreakpoints {
         }
     }
 
+    /// Valid breakpoints as a slice (`points[..len]`), in stored order.
     pub fn as_slice(&self) -> &[u64] {
         &self.points[..self.len]
     }
@@ -179,13 +185,16 @@ pub enum SegmentPrep {
     MarginalReject,
     /// No certified interior breakpoint inside the loan window.
     NoBreakpoints,
+    /// Certified breakpoints are available in the payload for evaluation and refinement.
     Ready(StackBreakpoints),
 }
 
 /// Lexicographic rank of one exact quote, plus whether that quote is profitable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Objective {
+    /// Lexicographic rank of the evaluated quote; larger tuples win under the caller's objective ordering.
     pub key: (i128, i128, i128),
+    /// Whether this quote is profitable under the caller's objective closure.
     pub profitable: bool,
 }
 
@@ -212,14 +221,21 @@ impl BreakpointCollection {
 /// Result of evaluating the breakpoint set and, when certified, refining it.
 #[derive(Debug)]
 pub struct BreakpointSearch<T> {
+    /// Winning evaluated value, re-quoted at `amount` so it is the admission number.
     pub value: T,
+    /// Winning loan-input amount, in raw loan-mint units.
     pub amount: u64,
+    /// Candidate amounts evaluated, including refinement probes and the winner re-quote.
     pub evaluated: usize,
+    /// Candidate amounts whose evaluation was infeasible or rejected.
     pub infeasible: usize,
+    /// Whether the winner lies strictly inside an interval between breakpoints (found by refinement) rather than on a breakpoint.
     pub refined: bool,
     /// True when the evaluated breakpoint slice represents all certified boundaries.
     pub boundaries_complete: bool,
+    /// Smallest evaluated amount whose objective was profitable, if any.
     pub min_profitable_input: Option<u64>,
+    /// Largest evaluated amount that produced a feasible value.
     pub max_safe_input: u64,
 }
 
@@ -943,6 +959,7 @@ pub fn discrete_ladder_fallback(mechanism: PoolMechanism, real_count: usize) -> 
     real_count == 0 && mechanism == PoolMechanism::SingleBinLadder
 }
 
+/// True unless `verdict` is `SpreadVerdict::Pass`: a marginal reject or an unknown rate is never treated as profitable.
 pub fn marginal_reject_is_not_profit(verdict: SpreadVerdict) -> bool {
     !matches!(verdict, SpreadVerdict::Pass)
 }
@@ -1475,7 +1492,7 @@ mod tests {
             })
         });
         let (amount, _) = best.expect("monotone probe");
-        assert!(amount >= 60 && amount < 90, "amount={amount}");
+        assert!((60..90).contains(&amount), "amount={amount}");
     }
 
     fn route_refines_between_real_breakpoints(

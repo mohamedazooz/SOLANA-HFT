@@ -23,13 +23,16 @@ pub const UNLIMITED_CAP: u64 = u64::MAX;
 /// max_age_price_seconds remains an additional hard bound.
 pub const DEFAULT_MAX_PRICE_AGE_MS: u64 = 30_000;
 
-/// Local conservative modelling floor for Kamino flash-loan sizing, encoded as
-/// U68F60 (`ceil(2^60 / 100_000)`). This is **not** a global Kamino protocol
-/// fee. The live reserve field `flash_loan_fee_sf` is authoritative; `u64::MAX`
-/// disables flash loans. 0.001% is only the USDC / SOL-BTC market example used
-/// to choose this optional floor. The adapter models
-/// `max(on-chain flash_loan_fee_sf, this floor)` and never mutates reserve state.
-pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 11_529_215_046_069;
+/// Default local modelling floor for Kamino flash-loan sizing, encoded as
+/// U68F60. The default is `0`: no assumed minimum, so the modeled fee comes
+/// only from each reserve's live `flash_loan_fee_sf` field, which is
+/// authoritative. An operator may explicitly set `MIN_FLASH_LOAN_FEE_SF` in
+/// the environment to opt in to a floor; the adapter then models
+/// `max(on-chain flash_loan_fee_sf, that explicit floor)` and never mutates
+/// reserve state. The historical 0.001% floor
+/// (`ceil(2^60 / 100_000) = 11529215046069`, a USDC / SOL-BTC market example)
+/// is now opt-in via that env var only, not the default.
+pub const DEFAULT_MIN_FLASH_LOAN_FEE_SF: u64 = 0;
 
 /// Minimum legal flash-loan principal (raw loan-mint units). The kLend
 /// minimum origination fee of one raw unit requires `amount > fee`, so
@@ -49,10 +52,15 @@ pub const MAX_BIN_ARRAYS_PER_SWAP_CEILING: usize = 48;
 /// configuration path (env/profile clamping in `env.rs`), hard rejection in
 /// `validate.rs`), so no profile, JSON file, or override can run canary mode
 /// with production-scale exposure.
+/// Canary ceiling: maximum borrowed principal in loan-mint raw units (see the group note above).
 pub const CANARY_MAX_NOTIONAL_RAW: u64 = 100_000_000;
+/// Canary ceiling: maximum borrowed notional in WSOL lamports (see the group note above).
 pub const CANARY_MAX_NOTIONAL_LAMPORTS: u64 = 2_000_000_000;
+/// Canary ceiling: maximum daily loss in lamports (see the group note above).
 pub const CANARY_MAX_DAILY_LOSS_LAMPORTS: u64 = 100_000_000;
+/// Canary ceiling: maximum hourly loss in lamports (see the group note above).
 pub const CANARY_MAX_HOURLY_LOSS_LAMPORTS: u64 = 25_000_000;
+/// Canary ceiling: maximum trades per rolling minute; the one canary limit still clamped by `env.rs` and hard-rejected by `validate.rs`.
 pub const CANARY_MAX_TRADES_PER_MINUTE: u32 = 10;
 
 /// Secret configuration value whose Debug representation is always redacted.
@@ -61,10 +69,12 @@ pub const CANARY_MAX_TRADES_PER_MINUTE: u32 = 10;
 pub struct SecretString(String);
 
 impl SecretString {
+    /// Wraps `value` as a secret. The `Debug` output stays `[REDACTED]` regardless of the wrapped text.
     pub fn new(value: String) -> Self {
         Self(value)
     }
 
+    /// Returns the wrapped plaintext. Call only at the point of use (e.g. signing or DBI auth); never log the result.
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
@@ -80,10 +90,12 @@ impl fmt::Debug for SecretString {
 pub mod pubkey_serde {
     use super::*;
 
+    /// Serializes `pk` as its base58 string.
     pub fn serialize<S: Serializer>(pk: &Pubkey, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(pk)
     }
 
+    /// Deserializes a base58 string into a `Pubkey`; an invalid string is a serde error.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Pubkey, D::Error> {
         let raw = String::deserialize(d)?;
         Pubkey::from_str(&raw).map_err(serde::de::Error::custom)
@@ -114,117 +126,154 @@ pub mod pins {
     // Byte forms of the pinned program IDs (source of truth: the base58
     // strings above). Constructing from these constants avoids a
     // parse-time panic.
+    /// Byte form (32 bytes) of [`DLMM_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const DLMM_PROGRAM_ID_BYTES: [u8; 32] = [
         4, 233, 225, 47, 188, 132, 232, 38, 201, 50, 204, 233, 226, 100, 12, 206, 21, 89, 12, 28,
         98, 115, 176, 146, 87, 8, 186, 59, 133, 32, 176, 188,
     ];
+    /// Byte form (32 bytes) of [`KLEND_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const KLEND_PROGRAM_ID_BYTES: [u8; 32] = [
         4, 178, 172, 177, 18, 88, 204, 227, 104, 44, 65, 139, 168, 114, 255, 61, 249, 17, 2, 113,
         47, 21, 175, 18, 182, 190, 105, 179, 67, 91, 0, 8,
     ];
+    /// Byte form (32 bytes) of [`DAMM_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const DAMM_PROGRAM_ID_BYTES: [u8; 32] = [
         9, 45, 33, 53, 101, 122, 21, 156, 43, 135, 212, 182, 106, 112, 219, 142, 151, 82, 56, 159,
         247, 106, 175, 32, 108, 237, 6, 58, 56, 249, 90, 237,
     ];
+    /// Byte form (32 bytes) of [`RAYDIUM_CPMM_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const RAYDIUM_CPMM_PROGRAM_ID_BYTES: [u8; 32] = [
         169, 42, 90, 139, 79, 41, 89, 82, 132, 37, 80, 170, 147, 253, 91, 149, 181, 172, 230, 168,
         235, 146, 12, 147, 148, 46, 67, 105, 12, 32, 236, 115,
     ];
+    /// Byte form (32 bytes) of [`RAYDIUM_CLMM_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const RAYDIUM_CLMM_PROGRAM_ID_BYTES: [u8; 32] = [
         165, 213, 202, 158, 4, 207, 93, 181, 144, 183, 20, 186, 47, 227, 44, 177, 89, 19, 63, 193,
         193, 146, 183, 34, 87, 253, 7, 211, 156, 176, 64, 30,
     ];
+    /// Byte form (32 bytes) of [`TOKEN_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const TOKEN_PROGRAM_ID_BYTES: [u8; 32] = [
         6, 221, 246, 225, 215, 101, 161, 147, 217, 203, 225, 70, 206, 235, 121, 172, 28, 180, 133,
         237, 95, 91, 55, 145, 58, 140, 245, 133, 126, 255, 0, 169,
     ];
+    /// Byte form (32 bytes) of [`TOKEN_2022_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const TOKEN_2022_PROGRAM_ID_BYTES: [u8; 32] = [
         6, 221, 246, 225, 238, 117, 143, 222, 24, 66, 93, 188, 228, 108, 205, 218, 182, 26, 252,
         77, 131, 185, 13, 39, 254, 189, 249, 40, 216, 161, 139, 252,
     ];
+    /// Byte form (32 bytes) of [`MEMO_PROGRAM_ID`]; equivalent to decoding the base58 string above.
     pub const MEMO_PROGRAM_ID_BYTES: [u8; 32] = [
         5, 74, 83, 90, 153, 41, 33, 6, 77, 36, 232, 113, 96, 218, 56, 124, 124, 53, 181, 221, 188,
         146, 187, 129, 228, 31, 168, 64, 65, 5, 68, 141,
     ];
 
+    /// Returns the pinned DLMM program ID built from [`DLMM_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn dlmm_program_id() -> Pubkey {
         Pubkey::new_from_array(DLMM_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned KLend program ID built from [`KLEND_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn klend_program_id() -> Pubkey {
         Pubkey::new_from_array(KLEND_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned DAMM v2 program ID built from [`DAMM_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn damm_program_id() -> Pubkey {
         Pubkey::new_from_array(DAMM_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned Raydium CPMM program ID built from [`RAYDIUM_CPMM_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn raydium_cpmm_program_id() -> Pubkey {
         Pubkey::new_from_array(RAYDIUM_CPMM_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned Raydium CLMM program ID built from [`RAYDIUM_CLMM_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn raydium_clmm_program_id() -> Pubkey {
         Pubkey::new_from_array(RAYDIUM_CLMM_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned SPL Token program ID built from [`TOKEN_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn token_program_id() -> Pubkey {
         Pubkey::new_from_array(TOKEN_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned Token-2022 program ID built from [`TOKEN_2022_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn token_2022_program_id() -> Pubkey {
         Pubkey::new_from_array(TOKEN_2022_PROGRAM_ID_BYTES)
     }
 
+    /// Returns the pinned Memo program ID built from [`MEMO_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn memo_program_id() -> Pubkey {
         Pubkey::new_from_array(MEMO_PROGRAM_ID_BYTES)
     }
 }
 
+/// Solana cluster selected for RPC/WebSocket endpoints and cluster safety gates. Serde name is kebab-case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Cluster {
+    /// Mainnet-beta network.
     MainnetBeta,
+    /// Devnet network.
     Devnet,
+    /// Testnet network; restricted to read-only diagnostics by validation.
     Testnet,
+    /// Local validator network.
     Localnet,
 }
 
+/// Execution-mode ladder from observation-only to live-capable. Serde name is kebab-case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppMode {
+    /// Observation only; never reaches a live submission path.
     ReadOnly,
+    /// Simulation-only mode (the fail-closed default); evaluates and simulates without submitting.
     Shadow,
+    /// Live-capable canary rung; submission still requires the full live gate (see [`AppMode::allows_live_submission`]).
     Canary,
+    /// Live-capable production rung; submission still requires the full live gate and is refused on mainnet-beta.
     Production,
 }
 
 impl AppMode {
+    /// Returns `true` iff this mode is on the live rung (`Canary` or `Production`). This predicate alone does not authorize submission: the validation gate additionally requires `enable_live_submit`, an enabled signer, the explicit live-trading acknowledgment, and a non-mainnet cluster.
     pub fn allows_live_submission(self) -> bool {
         matches!(self, AppMode::Canary | AppMode::Production)
     }
 }
 
+/// How signer key material is obtained. Serde name is kebab-case. A `Disabled` backend can never sign.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SignerBackend {
+    /// No signer is loaded; signing and live submission are impossible.
     Disabled,
+    /// Loads the keypair from the file at `Config::keypair_path`; validation requires that path to be set.
     FileKeypair,
+    /// Loads keypair JSON from the environment variable named by `Config::signer_keypair_env` (default `SIGNER_KEYPAIR_JSON`).
     EnvKeypair,
 }
 
+/// Whether the submitted compute-unit limit is the fixed configured value or tuned from simulation. Serde name is kebab-case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ComputeUnitLimitMode {
+    /// Submits `risk.compute_unit_limit` as configured, with no simulation-based tuning.
     Fixed,
+    /// Derives the limit from simulated `units_consumed` plus `cu_safety_margin_bps` and `cu_fixed_overhead` (the default).
     #[default]
     Measured,
 }
 
+/// How the tradable pool inventory is obtained. Serde name is kebab-case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiscoveryMode {
+    /// Uses the configured inventory file / loops without fetching venue APIs (the default).
     #[default]
     Static,
+    /// Discovers pools from venue APIs, bounded by `DiscoveryConfig::max_pools_per_dex` and `max_pages`.
     Auto,
 }
 
@@ -242,21 +291,31 @@ pub enum LandingBucketScheme {
     Hybrid,
 }
 
+/// Named load-time preset (`CONFIG_PROFILE`) mapped onto [`AppMode`] by `env::apply_profile`; the `Shadow` preset also forces `enable_live_submit = false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigProfile {
+    /// Preset selecting [`AppMode::Shadow`] and disabling live submit.
     Shadow,
+    /// Preset selecting [`AppMode::Canary`].
     Canary,
+    /// Preset selecting [`AppMode::Production`] (also accepted as `production`).
     Live,
 }
 
+/// Provenance of a configuration field, recorded in `Config::origins` during loading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigOrigin {
+    /// Value came from the built-in defaults.
     Default,
+    /// Value came from the JSON config file.
     File,
+    /// Value was set by the `CONFIG_PROFILE` preset.
     Profile,
+    /// Value was set by an environment override.
     Env,
 }
 
+/// Risk, sizing, fee and transaction-envelope limits (per-transaction caps, profit floors, compute and account budgets). Unknown fields are rejected during deserialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RiskConfig {
@@ -389,9 +448,11 @@ pub fn cap_notional_raw(
     Some(max_notional_raw.min(converted))
 }
 
+/// Meteora DLMM (`lb_clmm`) program ID and quote working-set bounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct MeteoraConfig {
+    /// DLMM `lb_clmm` program ID; serialized as base58. Defaults to the pinned ID.
     #[serde(with = "pubkey_serde")]
     pub program_id: Pubkey,
     /// Maximum bin arrays requested per swap quote (bounded working set).
@@ -407,18 +468,21 @@ impl Default for MeteoraConfig {
     }
 }
 
+/// Kamino KLend program, flash-loan reserve and the local fee floor used for sizing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KaminoConfig {
+    /// Kamino KLend program ID; serialized as base58. Defaults to the pinned ID.
     #[serde(with = "pubkey_serde")]
     pub program_id: Pubkey,
     /// Reserve used as the flash-loan source.
     #[serde(with = "pubkey_serde")]
     pub reserve: Pubkey,
-    /// Local conservative flash-loan fee floor used for profit sizing. The
-    /// live reserve `flash_loan_fee_sf` remains the protocol fee; `u64::MAX`
-    /// disables flash loans. The adapter takes max(on-chain reserve fee, this
-    /// floor) and never changes on-chain state.
+    /// Local flash-loan fee floor used for profit sizing. Defaults to `0`
+    /// (no assumed minimum): the live reserve `flash_loan_fee_sf` is then the
+    /// sole modeled fee. An explicit env/config value is an opt-in floor; the
+    /// adapter takes max(on-chain reserve fee, this floor) and never changes
+    /// on-chain state.
     pub minimum_flash_loan_fee_sf: u64,
 }
 
@@ -432,9 +496,11 @@ impl Default for KaminoConfig {
     }
 }
 
+/// Meteora DAMM v2 (`cp-amm`) program and depth-profiling step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DammConfig {
+    /// DAMM v2 `cp-amm` program ID; serialized as base58. Defaults to the pinned ID.
     #[serde(with = "pubkey_serde")]
     pub program_id: Pubkey,
     /// Step size (bps) used when building DAMM v2 liquidity depth profiles.
@@ -450,11 +516,14 @@ impl Default for DammConfig {
     }
 }
 
+/// Raydium CPMM/CLMM program IDs and CLMM quote-walk bounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RaydiumConfig {
+    /// Raydium CPMM (AMM v4) program ID; serialized as base58. Defaults to the pinned ID.
     #[serde(with = "pubkey_serde")]
     pub cpmm_program_id: Pubkey,
+    /// Raydium CLMM program ID; serialized as base58. Defaults to the pinned ID.
     #[serde(with = "pubkey_serde")]
     pub clmm_program_id: Pubkey,
     /// Maximum initialized tick arrays walked/prefetched per CLMM swap quote.
@@ -480,16 +549,21 @@ impl Default for RaydiumConfig {
 /// One candidate arbitrage loop (reserve -> pool A -> pool B -> repay).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArbLoopSpec {
+    /// Kamino reserve supplying the flash loan for this loop.
     #[serde(with = "pubkey_serde")]
     pub flash_reserve: Pubkey,
+    /// Mint borrowed by the loan and repaid at the end of the loop (raw units).
     #[serde(with = "pubkey_serde")]
     pub loan_mint: Pubkey,
+    /// First swap pool of the loop (leg A).
     #[serde(with = "pubkey_serde")]
     pub pool_a: Pubkey,
+    /// Second swap pool of the loop (leg B, closing back into the loan mint).
     #[serde(with = "pubkey_serde")]
     pub pool_b: Pubkey,
 }
 
+/// Strategy, sizing, pricing, landing-model and loop settings. Unknown fields are rejected during deserialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct StrategyConfig {
@@ -676,11 +750,15 @@ impl JitoConfig {
     }
 }
 
+/// Pool-discovery mode and inventory bounds.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DiscoveryConfig {
+    /// Discovery mode: static inventory file versus automatic venue-API discovery.
     pub mode: DiscoveryMode,
+    /// Optional path to the pool inventory file; `None` means no file-based inventory source.
     pub inventory_file: Option<String>,
+    /// Maximum pools retained per DEX during discovery.
     pub max_pools_per_dex: usize,
     /// Venue API pages fetched when the inventory file is missing.
     pub max_pages: u32,
@@ -697,28 +775,47 @@ impl Default for DiscoveryConfig {
     }
 }
 
+/// Runtime loop, feed/polling, RPC timeout and cooldown, metrics-server, bundle and kill-switch settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RuntimeConfig {
+    /// Capacity of the bounded feed/engine pipeline channel.
     pub pipeline_capacity: usize,
+    /// Main-loop poll interval in milliseconds.
     pub poll_ms: u64,
+    /// Maximum feed events drained per engine tick.
     pub max_feed_events_per_tick: usize,
+    /// Interval in milliseconds between landing-status polls.
     pub landing_poll_interval_ms: u64,
+    /// Maximum landing polls issued per tick.
     pub max_landing_polls_per_tick: usize,
+    /// Timeout in milliseconds for startup RPC probes.
     pub startup_probe_timeout_ms: u64,
+    /// Timeout in milliseconds for a single RPC request.
     pub rpc_request_timeout_ms: u64,
+    /// Consecutive RPC failures tolerated before the provider enters cooldown.
     pub rpc_max_failures_before_cooldown: u32,
+    /// Cooldown in milliseconds imposed after `rpc_max_failures_before_cooldown` failures.
     pub rpc_cooldown_ms: u64,
+    /// Read timeout in milliseconds for the optional metrics HTTP server.
     pub metrics_read_timeout_ms: u64,
+    /// Write timeout in milliseconds for the optional metrics HTTP server.
     pub metrics_write_timeout_ms: u64,
+    /// Minimum Jito bundle tip in lamports for a bundled submission.
     pub min_bundle_tip_lamports: u64,
+    /// Minimum remaining blockhash valid heights required before simulation/send; below this margin the blockhash is treated as unsafe. Validation requires it to be positive.
     pub min_blockhash_margin: u64,
     /// When false, `sendTransaction` runs node preflight after local simulation.
     pub skip_preflight_on_send: bool,
+    /// Lamports budgeted per transaction signature in the cost model. Validation requires it positive and no greater than `max_lamports_per_signature`.
     pub lamports_per_signature: u64,
+    /// Ceiling for `lamports_per_signature` (lamports).
     pub max_lamports_per_signature: u64,
+    /// Optional kill-switch marker file path; when the file appears, the kill switch engages.
     pub kill_switch_file: Option<String>,
+    /// Seconds after which a non-manual (automatic) kill-switch engagement may auto-reset; `0` disables auto-reset, and a latched manual stop is never auto-reset.
     pub kill_switch_auto_reset_after_secs: u64,
+    /// Seconds the feed may stay degraded (data loss) before recovery rebuilds anyway and logs an error; `0` disables that warning path in the bot feed recovery check.
     pub max_data_loss_secs: u64,
 }
 
@@ -748,39 +845,59 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Full process configuration: cluster and mode, endpoints, signer, and the per-subsystem sections below. `origins` tracks field provenance and is not serialized.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
+    /// Selected Solana cluster.
     pub cluster: Cluster,
+    /// Execution mode on the read-only to production ladder.
     pub app_mode: AppMode,
     /// Primary HTTP JSON-RPC endpoint.
     pub rpc_http_url: Option<String>,
     /// Ordered HTTP providers for bootstrap/recovery/account hydration.
     pub rpc_http_fallback_urls: Vec<String>,
+    /// Primary WebSocket endpoint; ordered fallbacks are in `ws_fallback_urls`.
     pub ws_url: Option<String>,
     /// Ordered backup WebSocket endpoints used after the primary disconnects.
     pub ws_fallback_urls: Vec<String>,
+    /// Signer backend selecting how key material is (or is not) loaded.
     pub signer_backend: SignerBackend,
+    /// Name of the environment variable holding signer keypair JSON for the env backend (default `SIGNER_KEYPAIR_JSON`).
     pub signer_keypair_env: Option<String>,
+    /// Programs the signer is allowed to interact with. When empty and live submission is active, the bot bootstrap derives the allowlist from the configured venue/Kamino program IDs plus the token lifecycle programs.
     #[serde(with = "pubkey_vec_serde")]
     pub signer_allowed_programs: Vec<Pubkey>,
+    /// Maximum transaction value in lamports the signer will sign for.
     pub signer_max_tx_value_lamports: u64,
+    /// Master live-submit switch. Even when `true`, submission additionally requires a live-rung mode, an enabled signer, `I_UNDERSTAND_LIVE_TRADING=1`, and a non-mainnet-beta cluster (see `validate`).
     pub enable_live_submit: bool,
+    /// Filesystem path to the keypair file for the file signer backend.
     pub keypair_path: Option<String>,
     /// Wallet whose token accounts execute the arbitrage. Required for
     /// read-only/shadow simulation; in live modes the loaded keypair's pubkey
     /// must match it.
     #[serde(with = "pubkey_opt_serde")]
     pub wallet_pubkey: Option<Pubkey>,
+    /// Risk, sizing, fee and envelope limits.
     pub risk: RiskConfig,
+    /// Jito bundle dispatch settings.
     pub jito: JitoConfig,
+    /// Meteora DLMM settings.
     pub meteora: MeteoraConfig,
+    /// Kamino KLend flash-loan settings.
     pub kamino: KaminoConfig,
+    /// Meteora DAMM v2 settings.
     pub damm: DammConfig,
+    /// Raydium CPMM/CLMM settings.
     pub raydium: RaydiumConfig,
+    /// Strategy, sizing and landing-model settings.
     pub strategy: StrategyConfig,
+    /// Pool-discovery settings.
     pub discovery: DiscoveryConfig,
+    /// Runtime, polling, RPC and kill-switch settings.
     pub runtime: RuntimeConfig,
+    /// Per-field provenance recorded during file/profile/env loading; skipped during serialization.
     #[serde(skip)]
     pub origins: BTreeMap<&'static str, ConfigOrigin>,
 }
@@ -825,6 +942,7 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Loads a JSON config from `path` and marks it [`ConfigOrigin::File`]. It applies neither env overrides nor validation; call [`Config::with_env_overrides`] or [`Config::validate`] afterwards. Filesystem and JSON errors propagate as `ArbError`.
     pub fn load_file(path: &str) -> ArbResult<Self> {
         let raw = std::fs::read_to_string(path)?;
         let mut cfg: Config = serde_json::from_str(&raw)?;
@@ -861,6 +979,7 @@ impl Config {
         Ok(self.clone())
     }
 
+    /// Loads the config from `path` if given, else from `$CONFIG_PATH` if set, else the fail-closed defaults; then applies env overrides and validates.
     pub fn load_or_default(path: Option<&str>) -> ArbResult<Self> {
         let env_path = std::env::var("CONFIG_PATH")
             .ok()
@@ -873,12 +992,14 @@ impl Config {
         cfg.with_env_overrides()
     }
 
+    /// Returns `true` iff `$CONFIG_DUMP` is `1` or case-insensitive `true`.
     pub fn should_dump_from_env() -> bool {
         std::env::var("CONFIG_DUMP")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }
 
+    /// Returns the recorded [`ConfigOrigin`] for `field`; if none was recorded, falls back to [`ConfigOrigin::File`] when a file was loaded (the `file` marker) and otherwise [`ConfigOrigin::Default`].
     pub fn field_origin(&self, field: &str) -> ConfigOrigin {
         self.origins
             .get(field)
@@ -1117,14 +1238,17 @@ pub(crate) fn env_string_list_csv(name: &str) -> Option<Vec<String>> {
     })
 }
 
+/// Serde helpers for a `Vec<Pubkey>` as a JSON array of base58 strings.
 pub mod pubkey_vec_serde {
     use super::*;
 
+    /// Serializes the pubkeys as base58 strings.
     pub fn serialize<S: Serializer>(v: &[Pubkey], s: S) -> Result<S::Ok, S::Error> {
         let strs: Vec<String> = v.iter().map(|p| p.to_string()).collect();
         strs.serialize(s)
     }
 
+    /// Deserializes base58 strings into pubkeys; any invalid entry is a serde error.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Pubkey>, D::Error> {
         let raw: Vec<String> = Vec::deserialize(d)?;
         raw.iter()
@@ -1133,9 +1257,11 @@ pub mod pubkey_vec_serde {
     }
 }
 
+/// Serde helpers for an `Option<Pubkey>` as a JSON base58 string or `null`.
 pub mod pubkey_opt_serde {
     use super::*;
 
+    /// Serializes `Some(pk)` as its base58 string and `None` as `null`.
     pub fn serialize<S: Serializer>(v: &Option<Pubkey>, s: S) -> Result<S::Ok, S::Error> {
         match v {
             Some(pk) => s.serialize_some(&pk.to_string()),
@@ -1143,6 +1269,7 @@ pub mod pubkey_opt_serde {
         }
     }
 
+    /// Deserializes a base58 string into `Some(Pubkey)` or `null` into `None`; an invalid string is a serde error.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Pubkey>, D::Error> {
         let raw: Option<String> = Option::deserialize(d)?;
         match raw {
@@ -1239,15 +1366,48 @@ mod tests {
     }
 
     #[test]
-    fn default_min_flash_loan_fee_sf_is_local_ceil_floor_not_protocol_law() {
-        const SF_ONE: u128 = 1u128 << 60;
-        let expected_ceil = SF_ONE.div_ceil(100_000);
-        assert_eq!(DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
+    fn default_min_flash_loan_fee_sf_is_zero_live_rate_only() {
+        // No assumed minimum by default: modeled fee == live reserve
+        // `flash_loan_fee_sf`. The historical 0.001% floor
+        // (`ceil(2^60 / 100_000)`) is opt-in via `MIN_FLASH_LOAN_FEE_SF` only.
+        assert_eq!(DEFAULT_MIN_FLASH_LOAN_FEE_SF, 0);
+        assert_eq!(Config::default().kamino.minimum_flash_loan_fee_sf, 0);
         assert_eq!(
             Config::default().kamino.minimum_flash_loan_fee_sf,
             DEFAULT_MIN_FLASH_LOAN_FEE_SF
         );
         assert_ne!(DEFAULT_MIN_FLASH_LOAN_FEE_SF, u64::MAX);
+    }
+
+    #[test]
+    fn min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero() {
+        let _env_guard = env_test_lock();
+        let key = "MIN_FLASH_LOAN_FEE_SF";
+        let previous = std::env::var_os(key);
+        // Explicitly set env: the historical 0.001% floor remains opt-in.
+        std::env::set_var(key, "11529215046069");
+        let explicit = Config::default().with_env_overrides();
+        // Unset env: config default (0, live-rate-only) applies.
+        std::env::remove_var(key);
+        let unset = Config::default().with_env_overrides();
+        match previous {
+            Some(value) => std::env::set_var(key, value),
+            None => std::env::remove_var(key),
+        }
+        assert_eq!(
+            explicit
+                .expect("explicit MIN_FLASH_LOAN_FEE_SF env loads")
+                .kamino
+                .minimum_flash_loan_fee_sf,
+            11_529_215_046_069
+        );
+        assert_eq!(
+            unset
+                .expect("unset MIN_FLASH_LOAN_FEE_SF env loads")
+                .kamino
+                .minimum_flash_loan_fee_sf,
+            0
+        );
     }
 
     #[test]
@@ -2805,9 +2965,10 @@ mod tests {
 #[cfg(test)]
 mod default_kamino_flash_fee_tests {
     #[test]
-    fn default_flash_loan_fee_is_a_conservative_zero_point_zero_zero_one_percent_floor() {
-        const SF_ONE: u128 = 1u128 << 60;
-        let expected_ceil = SF_ONE.div_ceil(100_000);
-        assert_eq!(super::DEFAULT_MIN_FLASH_LOAN_FEE_SF as u128, expected_ceil);
+    fn default_flash_loan_fee_is_zero_live_rate_only() {
+        // Default floor is 0 (no assumed minimum); the historical 0.001%
+        // floor is opt-in via `MIN_FLASH_LOAN_FEE_SF` only.
+        assert_eq!(super::DEFAULT_MIN_FLASH_LOAN_FEE_SF, 0);
+        assert_eq!(super::Config::default().kamino.minimum_flash_loan_fee_sf, 0);
     }
 }

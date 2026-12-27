@@ -22,7 +22,9 @@ members = [
     "crates/arb-strategy",
     "crates/arb-tx",
     "crates/arb-executor",
+    "crates/arb-pool-filter",
     "apps/bot",
+    "apps/notifier",
     "vendor/solana-secp256r1-program",
 ]
 
@@ -53,6 +55,7 @@ klend-interface = { git = "https://github.com/Kamino-Finance/klend", rev = "c325
 arb-strategy = { path = "crates/arb-strategy" }
 arb-tx = { path = "crates/arb-tx" }
 arb-executor = { path = "crates/arb-executor" }
+arb-pool-filter = { path = "crates/arb-pool-filter" }
 
 solana-pubkey = { version = "2.1", features = ["serde"] }
 solana-sdk = "2.1"
@@ -105,8 +108,16 @@ solana-address = "2"
 spl-discriminator = "0.5"
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
 overflow-checks = true
-panic = "abort"
+# NOTE: "abort" was requested but rejected here: apps/bot/src/metrics_server.rs
+# wraps each metrics connection in catch_unwind (line 36) so one bad client
+# cannot kill the accept loop. Under panic=abort that handler aborts the
+# whole process instead. Keep unwind for release; [profile.test] below is
+# untouched and also unwinds.
+panic = "unwind"
 
 [profile.test]
 overflow-checks = true

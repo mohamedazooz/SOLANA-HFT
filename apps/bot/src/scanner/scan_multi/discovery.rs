@@ -157,6 +157,7 @@ pub(super) fn discover_devnet_inventory(
         before,
         unknown_vaults
     );
+    let pools = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
     if pools.is_empty() {
         return Err("Devnet on-chain discovery found no supported Meteora/Raydium pools".into());
     }
@@ -238,6 +239,71 @@ pub(super) fn discover_mainnet_inventory(
     );
 
     let started = Instant::now();
+    let amm_v4_rows = fetch_program_accounts_filtered(
+        rpc_urls,
+        AmmV4Adapter::DEFAULT_PROGRAM_ID,
+        &ProgramScanFilter::amm_v4(),
+        "Mainnet Raydium AMM v4 AmmInfo",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=amm_v4_program_accounts rows={} elapsed_us={}",
+        amm_v4_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let stable_rows = fetch_program_accounts_filtered(
+        rpc_urls,
+        StableAdapter::DEFAULT_PROGRAM_ID,
+        &ProgramScanFilter::raydium_stable(),
+        "Mainnet Raydium Stable AmmInfo",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=stable_program_accounts rows={} elapsed_us={}",
+        stable_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let dlmm_pro_rows = fetch_program_accounts_filtered(
+        rpc_urls,
+        DlmmProAdapter::DEFAULT_PROGRAM_ID,
+        &ProgramScanFilter::dlmm_pro(),
+        "Mainnet Meteora DLMM-Pro Pool",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=dlmm_pro_program_accounts rows={} elapsed_us={}",
+        dlmm_pro_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let damm_v1_rows = fetch_program_accounts_filtered(
+        rpc_urls,
+        DammV1Adapter::DEFAULT_PROGRAM_ID,
+        &ProgramScanFilter::damm_v1_constant_product(),
+        "Mainnet Meteora DAMM v1 Pool (ConstantProduct)",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=damm_v1_program_accounts rows={} elapsed_us={}",
+        damm_v1_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
+    let pump_rows = fetch_program_accounts_filtered(
+        rpc_urls,
+        arb_pump::PUMP_PROGRAM_ID,
+        &ProgramScanFilter::pump_bonding_curve(),
+        "Mainnet Pump BondingCurve",
+    )?;
+    eprintln!(
+        "Mainnet inventory timing: stage=pump_program_accounts rows={} elapsed_us={}",
+        pump_rows.len(),
+        started.elapsed().as_micros()
+    );
+
+    let started = Instant::now();
     let reserve_rows = fetch_program_accounts(
         rpc_urls,
         flash.program_id(),
@@ -257,7 +323,12 @@ pub(super) fn discover_mainnet_inventory(
             .len()
             .saturating_add(clmm_rows.len())
             .saturating_add(cpmm_rows.len())
-            .saturating_add(damm_rows.len()),
+            .saturating_add(damm_rows.len())
+            .saturating_add(amm_v4_rows.len())
+            .saturating_add(stable_rows.len())
+            .saturating_add(dlmm_pro_rows.len())
+            .saturating_add(damm_v1_rows.len())
+            .saturating_add(pump_rows.len()),
     );
     let mut decode_rejections = HashMap::<&'static str, usize>::new();
 
@@ -377,6 +448,221 @@ pub(super) fn discover_mainnet_inventory(
         }
     }
 
+    for (key, account) in amm_v4_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        if snapshot.owner != AmmV4Adapter::DEFAULT_PROGRAM_ID {
+            *decode_rejections
+                .entry("Raydium-AMMv4: decode/owner")
+                .or_default() += 1;
+            continue;
+        }
+        match arb_raydium_amm_v4::decode_amm_info(&snapshot.data) {
+            Ok(state) if state.coin_vault_mint != state.pc_vault_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.coin_vault_mint,
+                    mint_y: state.pc_vault_mint,
+                    dex: "Raydium-AMMv4",
+                    vault_x: state.coin_vault,
+                    vault_y: state.pc_vault,
+                    rank: 0,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Raydium-AMMv4: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-AMMv4: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in stable_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        if snapshot.owner != StableAdapter::DEFAULT_PROGRAM_ID {
+            *decode_rejections
+                .entry("Raydium-Stable: decode/owner")
+                .or_default() += 1;
+            continue;
+        }
+        match arb_raydium_stable::decode_amm_info(&snapshot.data) {
+            Ok(state) if state.coin_vault_mint != state.pc_vault_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.coin_vault_mint,
+                    mint_y: state.pc_vault_mint,
+                    dex: "Raydium-Stable",
+                    vault_x: state.coin_vault,
+                    vault_y: state.pc_vault,
+                    rank: 0,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("Raydium-Stable: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("Raydium-Stable: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in dlmm_pro_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        if snapshot.owner != DlmmProAdapter::DEFAULT_PROGRAM_ID {
+            *decode_rejections
+                .entry("DLMM-Pro: decode/owner")
+                .or_default() += 1;
+            continue;
+        }
+        match arb_meteora_dlmm_pro::decode_pool(&snapshot.data) {
+            Ok(state) if state.token_x_mint != state.token_y_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_x_mint,
+                    mint_y: state.token_y_mint,
+                    dex: "DLMM-Pro",
+                    vault_x: state.reserve_x,
+                    vault_y: state.reserve_y,
+                    rank: state.liquidity,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("DLMM-Pro: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("DLMM-Pro: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    for (key, account) in damm_v1_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        if snapshot.owner != DammV1Adapter::DEFAULT_PROGRAM_ID {
+            *decode_rejections
+                .entry("DAMM-V1: decode/owner")
+                .or_default() += 1;
+            continue;
+        }
+        match arb_meteora_damm_v1::decode_pool(&snapshot.data) {
+            // The GPA memcmp already preselects curve tag 0; keep the
+            // explicit stable-curve rejection so a malformed server filter
+            // can never admit a stable DAMM v1 pool into inventory.
+            Ok(state) if state.is_stable_curve => {
+                *decode_rejections
+                    .entry("DAMM-V1: stable curve")
+                    .or_default() += 1;
+            }
+            Ok(state) if state.token_a_mint != state.token_b_mint => {
+                pools.push(Pool {
+                    key,
+                    mint_x: state.token_a_mint,
+                    mint_y: state.token_b_mint,
+                    dex: "DAMM-V1",
+                    vault_x: state.a_vault,
+                    vault_y: state.b_vault,
+                    rank: 0,
+                });
+            }
+            Ok(_) => {
+                *decode_rejections
+                    .entry("DAMM-V1: identical mints")
+                    .or_default() += 1;
+            }
+            Err(_) => {
+                *decode_rejections
+                    .entry("DAMM-V1: decode/owner")
+                    .or_default() += 1;
+            }
+        }
+    }
+
+    // Pump.fun bonding curves. The curve account body does not store its
+    // token mint (the mint is only the curve PDA preimage) and the curve
+    // has no vault accounts, so — unlike the sibling arms above — mint
+    // resolution needs one owner-filtered token-account lookup per
+    // validated curve (see resolve_pump_token_mint). Pool shape mirrors
+    // the targeted-inventory conversion (load_targeted_inventory):
+    // default vaults and dex "Pump"; rank carries the SOL-side virtual
+    // quote reserves so per-dex liquidity ordering has a real signal.
+    // Pump program-wide volume is very large (~1M+ curves), so the
+    // existing DISCOVERY_MAX_HYDRATED_ACCOUNTS operator cap is applied
+    // loudly before any per-curve RPC work; with no cap configured the
+    // scale warning below is printed instead of silently truncating.
+    let pump_adapter = PumpFunAdapter::incomplete();
+    let mut pump_rows = pump_rows;
+    let max_pump_hydrated = configured_discovery_max_hydrated_accounts();
+    if max_pump_hydrated > 0 && pump_rows.len() > max_pump_hydrated {
+        eprintln!(
+            "Mainnet Pump BondingCurve: TRUNCATED by DISCOVERY_MAX_HYDRATED_ACCOUNTS={max_pump_hydrated} (resolving {max_pump_hydrated} of {} curve rows); pagination_complete=false for this source",
+            pump_rows.len()
+        );
+        pump_rows.truncate(max_pump_hydrated);
+    } else if !pump_rows.is_empty() {
+        eprintln!(
+            "Mainnet Pump BondingCurve: {} curve rows to resolve (1-2 token-account RPC calls per validated curve); set DISCOVERY_MAX_HYDRATED_ACCOUNTS to bound this loudly",
+            pump_rows.len()
+        );
+    }
+    let (pump_rpc_timeout, _) = configured_program_account_rpc_limits()?;
+    let mut pump_skip_providers = vec![false; rpc_urls.len()];
+    let mut pump_mint_unresolved = 0usize;
+    for (key, account) in pump_rows {
+        let snapshot = discovery_snapshot(key, account, &provider);
+        let curve = match validate_pump_curve(&snapshot) {
+            Ok(curve) => curve,
+            Err(reason) => {
+                *decode_rejections.entry(reason).or_default() += 1;
+                continue;
+            }
+        };
+        // Real token reserves sit at offset 24 in the IDL layout (u64);
+        // used only as a tie-break preference among PDA-verified
+        // mint candidates, never as an admission gate.
+        let real_token_reserves = snapshot
+            .data
+            .get(24..32)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or_default();
+        let Some(token_mint) = resolve_pump_token_mint(
+            rpc_urls,
+            &key,
+            real_token_reserves,
+            pump_rpc_timeout,
+            &mut pump_skip_providers,
+            &pump_adapter,
+        ) else {
+            pump_mint_unresolved += 1;
+            *decode_rejections
+                .entry("Pump: mint unresolved")
+                .or_default() += 1;
+            continue;
+        };
+        match build_pump_pool(key, &curve, token_mint, &pump_adapter) {
+            Ok(pool) => pools.push(pool),
+            Err(reason) => {
+                *decode_rejections.entry(reason).or_default() += 1;
+            }
+        }
+    }
+    if pump_mint_unresolved > 0 {
+        eprintln!(
+            "Mainnet Pump BondingCurve: {pump_mint_unresolved} validated curves skipped: token mint could not be resolved and PDA-verified"
+        );
+    }
+
     let mut reserves = Vec::with_capacity(reserve_rows.len());
     for (key, account) in reserve_rows {
         let snapshot = discovery_snapshot(key, account, &provider);
@@ -403,12 +689,18 @@ pub(super) fn discover_mainnet_inventory(
         filter_started.elapsed().as_micros()
     );
 
+    let pools = apply_mint_hygiene(pools, &mut reserves, rpc_urls)?;
     eprintln!(
-        "Mainnet on-chain inventory complete: DLMM={}, DAMM-V2={}, CLMM={}, CPMM={}, Kamino reserves={} | decode_rejections={:?} | confirmed-empty pools dropped={} unknown vault states retained={}",
+        "Mainnet on-chain inventory complete: DLMM={}, DAMM-V2={}, DAMM-V1={}, DLMM-Pro={}, CLMM={}, CPMM={}, AMMv4={}, Stable={}, Pump={}, Kamino reserves={} | decode_rejections={:?} | confirmed-empty pools dropped={} unknown vault states retained={}",
         pools.iter().filter(|pool| pool.dex == "Meteora-DLMM").count(),
         pools.iter().filter(|pool| pool.dex == "DAMM-V2").count(),
+        pools.iter().filter(|pool| pool.dex == "DAMM-V1").count(),
+        pools.iter().filter(|pool| pool.dex == "DLMM-Pro").count(),
         pools.iter().filter(|pool| pool.dex == "Raydium-CLMM").count(),
         pools.iter().filter(|pool| pool.dex == "Raydium-CPMM").count(),
+        pools.iter().filter(|pool| pool.dex == "Raydium-AMMv4").count(),
+        pools.iter().filter(|pool| pool.dex == "Raydium-Stable").count(),
+        pools.iter().filter(|pool| pool.dex == "Pump").count(),
         reserves.len(),
         decode_rejections,
         dropped_dead,
@@ -426,6 +718,183 @@ pub(super) fn discover_mainnet_inventory(
         started.elapsed().as_millis()
     );
     Ok((pools, reserves))
+}
+
+/// Validate one Pump GPA row with the adapter-owned decoder and apply
+/// the adapter's own quote-eligibility rejections (complete curves,
+/// mayhem/cashback/holder-reward modes, non-SOL quote mint), mirroring
+/// the DAMM-V1 stable-curve arm rejection. Returns a static
+/// `decode_rejections` key on failure so the arm counts every skip.
+fn validate_pump_curve(snapshot: &AccountSnapshot) -> Result<arb_pump::BondingCurve, &'static str> {
+    let curve = arb_pump::decode_curve(snapshot, &arb_pump::PUMP_PROGRAM_ID)
+        .map_err(|_| "Pump: decode/owner")?;
+    if curve.complete {
+        return Err("Pump: complete");
+    }
+    if curve.is_mayhem_mode || curve.is_cashback_coin || curve.is_holder_reward {
+        return Err("Pump: mayhem/cashback/holder-reward");
+    }
+    if curve.quote_mint != Pubkey::default() && curve.quote_mint != arb_pump::WSOL_MINT {
+        return Err("Pump: non-SOL quote mint");
+    }
+    Ok(curve)
+}
+
+/// Build the inventory `Pool` for a validated Pump curve, exactly like
+/// the targeted-inventory conversion (`load_targeted_inventory`):
+/// default vaults (Pump curves have no vault accounts), dex `"Pump"`,
+/// and rank from the curve's virtual quote reserves. The resolved token
+/// mint is re-verified against the curve PDA before admission.
+fn build_pump_pool(
+    key: Pubkey,
+    curve: &arb_pump::BondingCurve,
+    token_mint: Pubkey,
+    adapter: &PumpFunAdapter,
+) -> Result<Pool, &'static str> {
+    if adapter.curve_pda(&token_mint) != key {
+        return Err("Pump: mint PDA mismatch");
+    }
+    if token_mint == Pubkey::default() || token_mint == arb_pump::WSOL_MINT {
+        return Err("Pump: identical mints");
+    }
+    Ok(Pool {
+        key,
+        mint_x: token_mint,
+        mint_y: arb_pump::WSOL_MINT,
+        dex: "Pump",
+        vault_x: Pubkey::default(),
+        vault_y: Pubkey::default(),
+        rank: u128::from(curve.virtual_quote_reserves),
+    })
+}
+
+/// Verify one token-account row as a curve's canonical token vault:
+/// initialized state, owner == curve, account key == ATA(curve,
+/// token_program, mint), and curve PDA(mint) == curve key. Returns the
+/// `(mint, amount)` pair on success. The two PDA checks are decisive —
+/// a stray token account that merely names the curve as owner fails.
+fn pump_token_account_mint(
+    curve_key: &Pubkey,
+    token_program: &Pubkey,
+    account_key: &Pubkey,
+    data: &[u8],
+    adapter: &PumpFunAdapter,
+) -> Option<(Pubkey, u64)> {
+    if data.len() < 109 || data[108] != 1 {
+        return None;
+    }
+    let mint = Pubkey::new_from_array(data.get(0..32)?.try_into().ok()?);
+    if data.get(32..64) != Some(curve_key.as_ref()) {
+        return None;
+    }
+    if arb_pump::associated_token_address(curve_key, token_program, &mint) != *account_key {
+        return None;
+    }
+    if adapter.curve_pda(&mint) != *curve_key {
+        return None;
+    }
+    let amount = u64::from_le_bytes(data.get(64..72)?.try_into().ok()?);
+    Some((mint, amount))
+}
+
+/// Pick the token mint among PDA-verified candidates. Normally there is
+/// exactly one; the curve's ATA balance should equal its real token
+/// reserves, so that equality breaks ties. Any remaining ambiguity
+/// fails closed (`None`).
+fn select_pump_mint(candidates: &[(Pubkey, u64)], real_token_reserves: u64) -> Option<Pubkey> {
+    let mut mints: Vec<Pubkey> = candidates.iter().map(|(mint, _)| *mint).collect();
+    mints.sort_unstable();
+    mints.dedup();
+    match mints.as_slice() {
+        [] => None,
+        [only] => Some(*only),
+        _ => {
+            let mut matching: Vec<Pubkey> = candidates
+                .iter()
+                .filter(|(_, amount)| *amount == real_token_reserves)
+                .map(|(mint, _)| *mint)
+                .collect();
+            matching.sort_unstable();
+            matching.dedup();
+            match matching.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Resolve a Pump curve's token mint via owner-filtered token-account
+/// GPA (memcmp on the token-account owner field at offset 32) against
+/// the classic token program first, then Token-2022. One pass per
+/// provider per program; quota-exhausted providers are marked skipped
+/// for later curves. The mint is only ever returned after the ATA and
+/// curve-PDA verification in [`pump_token_account_mint`].
+fn resolve_pump_token_mint(
+    rpc_urls: &[String],
+    curve_key: &Pubkey,
+    real_token_reserves: u64,
+    request_timeout: Duration,
+    skip_providers: &mut [bool],
+    adapter: &PumpFunAdapter,
+) -> Option<Pubkey> {
+    for token_program in [spl_token::ID, arb_config::pins::token_2022_program_id()] {
+        let config = RpcProgramAccountsConfig {
+            filters: Some(vec![RpcFilterType::Memcmp(Memcmp::new_base58_encoded(
+                32,
+                curve_key.as_ref(),
+            ))]),
+            account_config: RpcAccountInfoConfig {
+                encoding: Some(UiAccountEncoding::Base64),
+                data_slice: None,
+                commitment: Some(CommitmentConfig::confirmed()),
+                min_context_slot: None,
+            },
+            with_context: Some(false),
+            sort_results: None,
+        };
+        for (provider_index, url) in rpc_urls.iter().enumerate() {
+            if skip_providers.get(provider_index).copied().unwrap_or(false) {
+                continue;
+            }
+            let rpc = RpcClient::new_with_timeout_and_commitment(
+                url.clone(),
+                request_timeout,
+                CommitmentConfig::confirmed(),
+            );
+            match rpc.get_program_accounts_with_config(&token_program, config.clone()) {
+                Ok(rows) => {
+                    let candidates: Vec<(Pubkey, u64)> = rows
+                        .iter()
+                        .filter_map(|(account_key, account)| {
+                            pump_token_account_mint(
+                                curve_key,
+                                &token_program,
+                                account_key,
+                                &account.data,
+                                adapter,
+                            )
+                        })
+                        .collect();
+                    if let Some(mint) = select_pump_mint(&candidates, real_token_reserves) {
+                        return Some(mint);
+                    }
+                    // Provider answered but no verified candidate on this
+                    // token program; try the next program.
+                    break;
+                }
+                Err(error) => {
+                    let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
+                    if is_quota_exhausted_error(&safe_error) {
+                        if let Some(flag) = skip_providers.get_mut(provider_index) {
+                            *flag = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn parse_program_account_rpc_limits(
@@ -519,8 +988,7 @@ fn fetch_program_accounts_via_dataslice_and_gma(
     rpc_urls: &[String],
     skip_providers: &[bool],
     program_id: Pubkey,
-    discriminator: &[u8],
-    data_size: usize,
+    filter: &ProgramScanFilter,
     request_timeout: Duration,
     label: &str,
 ) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, String> {
@@ -529,10 +997,7 @@ fn fetch_program_accounts_via_dataslice_and_gma(
 
     let mut local_skip = skip_providers.to_vec();
     let pubkey_config = RpcProgramAccountsConfig {
-        filters: Some(vec![
-            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
-            RpcFilterType::DataSize(data_size as u64),
-        ]),
+        filters: Some(filter.filters.clone()),
         account_config: RpcAccountInfoConfig {
             encoding: Some(UiAccountEncoding::Base64),
             data_slice: Some(UiDataSliceConfig {
@@ -582,11 +1047,20 @@ fn fetch_program_accounts_via_dataslice_and_gma(
 
     let mut keys = pubkeys
         .ok_or_else(|| format!("dataSlice phase-1 failed: {}", phase1_errors.join(" | ")))?;
+    // Phase 1 is a single getProgramAccounts call (complete set or error);
+    // dedupe defensively so a repeated pubkey is never hydrated twice.
+    {
+        let mut seen = HashSet::new();
+        keys.retain(|key| seen.insert(*key));
+    }
     let total_discovered = keys.len();
     let max_hydrated = configured_discovery_max_hydrated_accounts();
     if max_hydrated > 0 && keys.len() > max_hydrated {
+        // Explicit operator cap only (default 0 = unlimited). This scan is
+        // knowingly truncated, so say so loudly instead of presenting a
+        // bounded hydration as a complete inventory.
         eprintln!(
-            "{label}: DISCOVERY_MAX_HYDRATED_ACCOUNTS={max_hydrated} bounds hydration ({max_hydrated}/{total_discovered} pubkeys)"
+            "{label}: TRUNCATED by DISCOVERY_MAX_HYDRATED_ACCOUNTS={max_hydrated} (hydrating {max_hydrated}/{total_discovered} pubkeys); pagination_complete=false for this source"
         );
         keys.truncate(max_hydrated);
     }
@@ -620,8 +1094,7 @@ fn fetch_program_accounts_via_dataslice_and_gma(
                             match response.value.get(idx).and_then(Option::as_ref) {
                                 Some(account)
                                     if account.owner == program_id
-                                        && account.data.len() == data_size
-                                        && account.data.starts_with(discriminator) =>
+                                        && filter.account_matches(&account.data) =>
                                 {
                                     hydrated.push((*key, account.clone()));
                                 }
@@ -676,14 +1149,14 @@ fn fetch_program_accounts_via_dataslice_and_gma(
     }
 
     eprintln!(
-        "{label}: dataSlice+getMultipleAccounts complete: discovered={total_discovered}, requested={}, valid={}, missing={missing}, mismatched={mismatched}",
+        "{label}: dataSlice+getMultipleAccounts complete: discovered={total_discovered}, requested={}, valid={}, missing={missing}, mismatched={mismatched}, pagination_complete={}",
         keys.len(),
-        hydrated.len()
+        hydrated.len(),
+        max_hydrated == 0 || total_discovered <= max_hydrated
     );
     Ok(hydrated)
 }
 
-const MAX_GPA_V2_PAGES: usize = 400;
 const DEFAULT_GPA_V2_PAGE_LIMIT: usize = 250;
 const GPA_V2_PAGE_PACING: Duration = Duration::from_millis(120);
 
@@ -693,6 +1166,22 @@ fn configured_gpa_v2_page_limit() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 10_000))
         .unwrap_or(DEFAULT_GPA_V2_PAGE_LIMIT)
+}
+
+/// Parse the GPA v2 page-count guardrail. `0` (and unset/invalid) means
+/// unlimited: the scan walks `paginationKey` cursors until the provider
+/// exhausts the result set. This reuses `DISCOVERY_MAX_PAGES`, the same
+/// knob `universe.rs` honors through `clamp_pages` (0 there also means
+/// exhaustive), so one environment value governs both inventory paths.
+/// A positive value is an explicit operator cap, never a silent default.
+fn gpa_v2_max_pages_from_value(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+}
+
+fn configured_gpa_v2_max_pages() -> usize {
+    gpa_v2_max_pages_from_value(std::env::var("DISCOVERY_MAX_PAGES").ok().as_deref())
 }
 
 fn helius_gpa_v2_enabled() -> bool {
@@ -711,6 +1200,119 @@ pub(super) fn is_helius_rpc_url(url: &str) -> bool {
     url.to_ascii_lowercase().contains("helius-rpc.com")
 }
 
+/// Generalized program-account scan predicate: the server-side
+/// [`RpcFilterType`] list (memcmp and/or data-size) plus a local minimum
+/// serialized length. This covers venues whose pool accounts carry no
+/// 8-byte discriminator (Raydium AMM v4 / Stable) and venues whose pool
+/// accounts are variable-length (DLMM-Pro, DAMM v1), which the previous
+/// exact discriminator + exact data-size scan could not express.
+#[derive(Debug, Clone)]
+pub(super) struct ProgramScanFilter {
+    pub filters: Vec<RpcFilterType>,
+    pub min_len: usize,
+}
+
+impl ProgramScanFilter {
+    // Public constructor for callers/tests building ad-hoc filters; the
+    // named venue constructors below cover production scans.
+    #[allow(dead_code)]
+    pub(super) fn new(filters: Vec<RpcFilterType>, min_len: usize) -> Self {
+        Self { filters, min_len }
+    }
+
+    /// Exact discriminator + exact data-size (the pre-existing scan shape).
+    pub(super) fn exact(discriminator: &[u8], data_size: usize) -> Self {
+        Self {
+            filters: vec![
+                RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
+                RpcFilterType::DataSize(data_size as u64),
+            ],
+            min_len: data_size,
+        }
+    }
+
+    /// Discriminator memcmp only, with a minimum-length floor (variable-tail
+    /// pool accounts such as DLMM-Pro).
+    pub(super) fn discriminator(discriminator: &[u8], min_len: usize) -> Self {
+        Self {
+            filters: vec![RpcFilterType::Memcmp(Memcmp::new_base58_encoded(
+                0,
+                discriminator,
+            ))],
+            min_len,
+        }
+    }
+
+    /// Raydium AMM v4 `AmmInfo`: fixed 752-byte layout, no discriminator.
+    pub(super) fn amm_v4() -> Self {
+        Self {
+            filters: vec![RpcFilterType::DataSize(
+                arb_raydium_amm_v4::AMM_INFO_LEN as u64,
+            )],
+            min_len: arb_raydium_amm_v4::AMM_INFO_LEN,
+        }
+    }
+
+    /// Raydium Stable `AmmInfo`: fixed 1232-byte layout whose first eight
+    /// bytes are the zero `AmmAccount` account-type tag (no discriminator).
+    pub(super) fn raydium_stable() -> Self {
+        Self {
+            filters: vec![
+                RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, &[0u8; 8])),
+                RpcFilterType::DataSize(arb_raydium_stable::AMM_INFO_LEN as u64),
+            ],
+            min_len: arb_raydium_stable::AMM_INFO_LEN,
+        }
+    }
+
+    /// Pump.fun `BondingCurve`: exact discriminator + exact 206-byte
+    /// data-size (the adapter's documented account length).
+    pub(super) fn pump_bonding_curve() -> Self {
+        Self::exact(&arb_pump::BONDING_CURVE_DISC, arb_pump::BONDING_CURVE_LEN)
+    }
+
+    /// Meteora DLMM-Pro `Pool`: 8-byte discriminator + 640-byte header
+    /// (648-byte minimum) plus optional extension tails.
+    pub(super) fn dlmm_pro() -> Self {
+        Self::discriminator(&arb_meteora_dlmm_pro::POOL_DISCRIMINATOR, 648)
+    }
+
+    /// Meteora DAMM v1 `Pool`: discriminator + at least 875 bytes, with the
+    /// ConstantProduct curve tag (`0`) at offset 874 preselecting the only
+    /// curve this scanner's adapter quotes.
+    pub(super) fn damm_v1_constant_product() -> Self {
+        Self {
+            filters: vec![
+                RpcFilterType::Memcmp(Memcmp::new_base58_encoded(
+                    0,
+                    &arb_meteora_damm_v1::POOL_DISCRIMINATOR,
+                )),
+                RpcFilterType::Memcmp(Memcmp::new_base58_encoded(874, &[0u8])),
+            ],
+            min_len: 875,
+        }
+    }
+
+    /// Local re-validation of one hydrated account against this filter:
+    /// minimum length, exact data-size when present, and every memcmp
+    /// predicate. Base58 memcmps (the only encoding this scanner builds)
+    /// are decoded and compared byte-for-byte; anything else fails closed.
+    pub(super) fn account_matches(&self, data: &[u8]) -> bool {
+        if data.len() < self.min_len {
+            return false;
+        }
+        self.filters.iter().all(|filter| match filter {
+            RpcFilterType::DataSize(size) => data.len() as u64 == *size,
+            RpcFilterType::Memcmp(memcmp) => memcmp.bytes_match(data),
+            // Never constructed by this scanner; fail closed locally.
+            RpcFilterType::TokenAccountState => false,
+        })
+    }
+}
+
+// Compatibility wrapper over the generalized builder; production scans
+// call `build_gpa_v2_request_filtered` directly.
+#[allow(dead_code)]
 pub(super) fn build_gpa_v2_request(
     program_id: &Pubkey,
     discriminator: &[u8],
@@ -718,21 +1320,47 @@ pub(super) fn build_gpa_v2_request(
     limit: usize,
     pagination_key: Option<&str>,
 ) -> Value {
+    let filter = ProgramScanFilter::exact(discriminator, data_size);
+    build_gpa_v2_request_filtered(program_id, &filter, limit, pagination_key)
+}
+
+/// Generalized `getProgramAccountsV2` request builder driven by a
+/// [`ProgramScanFilter`]: memcmp filters serialize as
+/// `{memcmp:{offset,bytes(base58)}}` and data-size filters as `{dataSize}`.
+pub(super) fn build_gpa_v2_request_filtered(
+    program_id: &Pubkey,
+    filter: &ProgramScanFilter,
+    limit: usize,
+    pagination_key: Option<&str>,
+) -> Value {
+    let mut json_filters = Vec::with_capacity(filter.filters.len());
+    for rpc_filter in &filter.filters {
+        match rpc_filter {
+            RpcFilterType::Memcmp(memcmp) => {
+                // `Memcmp::bytes()` returns the decoded comparison bytes for
+                // every encoding; re-encode as base58 for the GPA v2 JSON.
+                let decoded = memcmp.bytes().unwrap_or_default();
+                let bytes = solana_sdk::bs58::encode(decoded.as_slice()).into_string();
+                json_filters.push(serde_json::json!({
+                    "memcmp": {
+                        "offset": memcmp.offset(),
+                        "bytes": bytes,
+                    }
+                }));
+            }
+            RpcFilterType::DataSize(size) => {
+                json_filters.push(serde_json::json!({ "dataSize": size }));
+            }
+            // Never constructed by this scanner; skipped rather than
+            // serialized into a malformed GPA request.
+            RpcFilterType::TokenAccountState => {}
+        }
+    }
     let mut cfg = serde_json::json!({
         "encoding": "base64",
         "commitment": "confirmed",
         "limit": limit,
-        "filters": [
-            {
-                "memcmp": {
-                    "offset": 0,
-                    "bytes": solana_sdk::bs58::encode(discriminator).into_string(),
-                }
-            },
-            {
-                "dataSize": data_size as u64,
-            }
-        ],
+        "filters": json_filters,
     });
     if let Some(key) = pagination_key.filter(|k| !k.is_empty()) {
         if let Some(obj) = cfg.as_object_mut() {
@@ -819,33 +1447,126 @@ pub(super) fn parse_gpa_v2_page(response: &Value) -> Result<GpaV2Page, String> {
     Ok((parsed, next_key))
 }
 
+/// Outcome of one exhausted GPA v2 scan. `complete` is true only when the
+/// provider returned no further `paginationKey`; every non-exhaustion exit
+/// is an `Err` from [`collect_gpa_v2_pages`] instead.
+#[derive(Debug, PartialEq, Eq)]
+struct GpaV2Collect {
+    accounts: Vec<AccountRow>,
+    pages: usize,
+    duplicates_skipped: usize,
+    complete: bool,
+}
+
+/// Dedupe account rows by pubkey, keeping the first occurrence. Providers
+/// may repeat a row when the underlying set shifts between pages; the same
+/// pool must never be double-counted downstream.
+fn dedupe_account_rows(rows: Vec<AccountRow>) -> Vec<AccountRow> {
+    let mut seen = HashSet::new();
+    rows.into_iter()
+        .filter(|(key, _)| seen.insert(*key))
+        .collect()
+}
+
+/// Walk every GPA v2 page by advancing the `paginationKey` cursor until the
+/// provider stops returning one. `max_pages == 0` is unlimited (the
+/// default); a positive value is an explicit operator cap from
+/// `DISCOVERY_MAX_PAGES`. Hitting the cap, a failed page, a repeated or
+/// non-advancing cursor, an empty page that still carries a cursor, or a
+/// page contributing zero new accounts all fail closed with
+/// `pagination_complete=false` in the message — partial pages are never
+/// returned as a successful scan. `pacing` is slept between pages (never
+/// after the final one) so exhaustive scans stay rate-limit friendly.
+fn collect_gpa_v2_pages<F>(
+    max_pages: usize,
+    pacing: Duration,
+    mut fetch_page: F,
+) -> Result<GpaV2Collect, String>
+where
+    F: FnMut(Option<&str>) -> Result<GpaV2Page, String>,
+{
+    let mut accounts: Vec<AccountRow> = Vec::new();
+    let mut seen: HashSet<Pubkey> = HashSet::new();
+    let mut pagination_key: Option<String> = None;
+    let mut pages = 0usize;
+    let mut duplicates_skipped = 0usize;
+    loop {
+        if max_pages > 0 && pages >= max_pages {
+            return Err(format!(
+                "getProgramAccountsV2 pagination incomplete: DISCOVERY_MAX_PAGES={max_pages} \
+                 reached after {pages} page(s) / {} account(s); pagination_complete=false",
+                accounts.len()
+            ));
+        }
+        let (page, next_key) = fetch_page(pagination_key.as_deref()).map_err(|error| {
+            format!(
+                "getProgramAccountsV2 pagination incomplete: page {} fetch failed \
+                 ({error}); pagination_complete=false",
+                pages + 1
+            )
+        })?;
+        pages = pages.saturating_add(1);
+        let page_len = page.len();
+        let mut new_rows = 0usize;
+        for row in page {
+            if seen.insert(row.0) {
+                accounts.push(row);
+                new_rows += 1;
+            } else {
+                duplicates_skipped = duplicates_skipped.saturating_add(1);
+            }
+        }
+        match next_key {
+            None => {
+                return Ok(GpaV2Collect {
+                    accounts,
+                    pages,
+                    duplicates_skipped,
+                    complete: true,
+                });
+            }
+            Some(ref k) if pagination_key.as_deref() == Some(k.as_str()) => {
+                return Err(format!(
+                    "getProgramAccountsV2 pagination incomplete: repeated the same \
+                     paginationKey cursor after {pages} page(s); pagination_complete=false"
+                ));
+            }
+            Some(_) if page_len == 0 => {
+                return Err(format!(
+                    "getProgramAccountsV2 pagination incomplete: empty page still returned a \
+                     paginationKey cursor after {pages} page(s); pagination_complete=false"
+                ));
+            }
+            Some(_) if new_rows == 0 => {
+                return Err(format!(
+                    "getProgramAccountsV2 pagination incomplete: page {pages} contributed no \
+                     new accounts while the cursor advanced; pagination_complete=false"
+                ));
+            }
+            Some(k) => {
+                pagination_key = Some(k);
+                if !pacing.is_zero() {
+                    std::thread::sleep(pacing);
+                }
+            }
+        }
+    }
+}
+
 fn fetch_program_accounts_v2(
     url: &str,
     program_id: Pubkey,
-    discriminator: &[u8],
-    data_size: usize,
+    filter: &ProgramScanFilter,
     request_timeout: Duration,
-) -> Result<(Vec<(Pubkey, solana_sdk::account::Account)>, usize), String> {
+) -> Result<GpaV2Collect, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(request_timeout))
         .build()
         .into();
-    let mut accounts = Vec::new();
-    let mut pagination_key: Option<String> = None;
-    let mut pages = 0usize;
-    loop {
-        if pages >= MAX_GPA_V2_PAGES {
-            return Err(format!(
-                "getProgramAccountsV2 exceeded safety limit of {MAX_GPA_V2_PAGES} pages"
-            ));
-        }
-        let body = build_gpa_v2_request(
-            &program_id,
-            discriminator,
-            data_size,
-            configured_gpa_v2_page_limit(),
-            pagination_key.as_deref(),
-        );
+    let page_limit = configured_gpa_v2_page_limit();
+    let max_pages = configured_gpa_v2_max_pages();
+    collect_gpa_v2_pages(max_pages, GPA_V2_PAGE_PACING, |pagination_key| {
+        let body = build_gpa_v2_request_filtered(&program_id, filter, page_limit, pagination_key);
         let resp = agent
             .post(url)
             .send_json(&body)
@@ -854,32 +1575,28 @@ fn fetch_program_accounts_v2(
             .into_body()
             .read_json()
             .map_err(|err| err.to_string().replace(url, "<redacted-rpc-endpoint>"))?;
-        let (page, next_key) = parse_gpa_v2_page(&json)?;
-        let page_len = page.len();
-        accounts.extend(page);
-        pages = pages.saturating_add(1);
-        match next_key {
-            None => break,
-            Some(ref k) if pagination_key.as_deref() == Some(k.as_str()) => {
-                return Err("getProgramAccountsV2 repeated the same paginationKey cursor".into());
-            }
-            Some(_) if page_len == 0 => break,
-            Some(k) => {
-                pagination_key = Some(k);
-                if !GPA_V2_PAGE_PACING.is_zero() {
-                    std::thread::sleep(GPA_V2_PAGE_PACING);
-                }
-            }
-        }
-    }
-    Ok((accounts, pages))
+        parse_gpa_v2_page(&json)
+    })
 }
 
+/// Compatibility wrapper preserving the exact discriminator + data-size
+/// scan used by existing callers (including `smoke.rs`); delegates to the
+/// generalized [`fetch_program_accounts_filtered`].
 pub(super) fn fetch_program_accounts(
     rpc_urls: &[String],
     program_id: Pubkey,
     discriminator: &[u8],
     data_size: usize,
+    label: &str,
+) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
+    let filter = ProgramScanFilter::exact(discriminator, data_size);
+    fetch_program_accounts_filtered(rpc_urls, program_id, &filter, label)
+}
+
+pub(super) fn fetch_program_accounts_filtered(
+    rpc_urls: &[String],
+    program_id: Pubkey,
+    filter: &ProgramScanFilter,
     label: &str,
 ) -> Result<Vec<(Pubkey, solana_sdk::account::Account)>, Box<dyn Error>> {
     let (request_timeout, attempts_per_provider) = configured_program_account_rpc_limits()?;
@@ -895,24 +1612,37 @@ pub(super) fn fetch_program_accounts(
             if !is_helius_rpc_url(url) {
                 continue;
             }
-            match fetch_program_accounts_v2(
-                url,
-                program_id,
-                discriminator,
-                data_size,
-                request_timeout,
-            ) {
-                Ok((accounts, pages)) => {
+            match fetch_program_accounts_v2(url, program_id, filter, request_timeout) {
+                Ok(collected) => {
+                    // Server-side filters are advisory; re-validate owner,
+                    // length, and every memcmp/data-size predicate locally
+                    // before any account reaches a decoder. The collector
+                    // already deduped by pubkey across pages and only
+                    // returns Ok after cursor exhaustion.
+                    debug_assert!(collected.complete);
+                    let validated: Vec<_> = collected
+                        .accounts
+                        .into_iter()
+                        .filter(|(_, account)| {
+                            account.owner == program_id && filter.account_matches(&account.data)
+                        })
+                        .collect();
                     eprintln!(
-                        "{label}: provider #{} (getProgramAccountsV2) returned {} filtered accounts across {pages} page(s)",
+                        "{label}: provider #{} (getProgramAccountsV2) returned {} filtered accounts across {} page(s) (duplicates_skipped={}, pagination_complete=true)",
                         provider_index + 1,
-                        accounts.len()
+                        validated.len(),
+                        collected.pages,
+                        collected.duplicates_skipped
                     );
-                    return Ok(accounts);
+                    return Ok(validated);
                 }
                 Err(error) => {
                     let safe_error = error.replace(url, "<redacted-rpc-endpoint>");
                     let quota_exhausted = is_quota_exhausted_error(&safe_error);
+                    eprintln!(
+                        "{label}: provider #{} getProgramAccountsV2 pagination_complete=false: {safe_error}; falling back to single-call getProgramAccounts",
+                        provider_index + 1
+                    );
                     failures.push(format!(
                         "provider #{} (gpaV2): {safe_error}",
                         provider_index + 1
@@ -929,10 +1659,7 @@ pub(super) fn fetch_program_accounts(
         }
     }
     let config = RpcProgramAccountsConfig {
-        filters: Some(vec![
-            RpcFilterType::Memcmp(Memcmp::new_base58_encoded(0, discriminator)),
-            RpcFilterType::DataSize(data_size as u64),
-        ]),
+        filters: Some(filter.filters.clone()),
         account_config: RpcAccountInfoConfig {
             encoding: Some(UiAccountEncoding::Base64),
             data_slice: None,
@@ -955,12 +1682,26 @@ pub(super) fn fetch_program_accounts(
         for attempt in 0..attempts_per_provider {
             match rpc.get_program_accounts_with_config(&program_id, config.clone()) {
                 Ok(accounts) => {
-                    eprintln!(
-                        "{label}: provider #{} returned {} filtered accounts",
-                        provider_index + 1,
-                        accounts.len()
+                    // Classic getProgramAccounts has no cursor in the RPC
+                    // transport used here: a successful call returns the
+                    // provider's complete matching set or an error (there
+                    // is no supported page iteration to apply). Dedupe
+                    // defensively so a provider repeating a row cannot
+                    // double-count a pool.
+                    let validated: Vec<_> = dedupe_account_rows(
+                        accounts
+                            .into_iter()
+                            .filter(|(_, account)| {
+                                account.owner == program_id && filter.account_matches(&account.data)
+                            })
+                            .collect(),
                     );
-                    return Ok(accounts);
+                    eprintln!(
+                        "{label}: provider #{} returned {} filtered accounts across 1 single-call page(s) (pagination_complete=true)",
+                        provider_index + 1,
+                        validated.len()
+                    );
+                    return Ok(validated);
                 }
                 Err(error) => {
                     let safe_error = error.to_string().replace(url, "<redacted-rpc-endpoint>");
@@ -996,8 +1737,7 @@ pub(super) fn fetch_program_accounts(
             rpc_urls,
             &skip_providers,
             program_id,
-            discriminator,
-            data_size,
+            filter,
             request_timeout,
             label,
         ) {
@@ -1012,6 +1752,364 @@ pub(super) fn fetch_program_accounts(
         failures.join(" | ")
     )
     .into())
+}
+
+/// Outcome counters for one Stage-0 mint-hygiene pass. Drop counters are
+/// mutually exclusive per pool (first matching rule wins, in the order
+/// allowlist/denylist -> mint hygiene -> classic-only Token-2022), so
+/// `pools_before - pools_after` equals the sum of the three pool counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MintHygieneSummary {
+    pub unique_mints_checked: usize,
+    pub pools_before: usize,
+    pub pools_after: usize,
+    pub dropped_token2022_extension: usize,
+    pub dropped_classic_only_token2022: usize,
+    pub dropped_allowlist_denylist: usize,
+    pub reserves_dropped_transfer_fee: usize,
+}
+
+/// Local verdict for one mint account. `epoch_transfer_fee_bps` is the
+/// Token-2022 transfer fee (bps) in effect at the snapshot epoch; it is
+/// nonzero only for Token-2022 mints carrying a `TransferFeeConfig`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MintInfo {
+    is_token2022: bool,
+    epoch_transfer_fee_bps: u16,
+}
+
+// `ExtensionType` discriminants of spl-token-2022 8.0.1 (the workspace-pinned
+// version), `#[repr(u16)]` sequential from `Uninitialized = 0`. The bot crate
+// does not depend on spl-token-2022 directly, so the TLV walk below parses
+// the packed on-chain layout manually (82-byte base mint padded to the
+// 165-byte account length, one `AccountType::Mint` byte, then
+// `[type: u16][length: u16][value]` entries with no inter-entry padding).
+const EXT_UNINITIALIZED: u16 = 0;
+const EXT_TRANSFER_FEE_CONFIG: u16 = 1;
+const EXT_DEFAULT_ACCOUNT_STATE: u16 = 6;
+const EXT_IMMUTABLE_OWNER: u16 = 7;
+const EXT_NON_TRANSFERABLE: u16 = 9;
+const EXT_INTEREST_BEARING_CONFIG: u16 = 10;
+const EXT_PERMANENT_DELEGATE: u16 = 12;
+const EXT_TRANSFER_HOOK: u16 = 14;
+const EXT_METADATA_POINTER: u16 = 18;
+const EXT_TOKEN_METADATA: u16 = 19;
+const EXT_SCALED_UI_AMOUNT: u16 = 25;
+const EXT_PAUSABLE: u16 = 26;
+
+/// Epoch transfer-fee bps from a packed `TransferFeeConfig` value. The two
+/// `TransferFee { epoch: u64, maximum_fee: u64, bps: u16 }` records sit at
+/// the END of the value (older at `len-36`, newer at `len-18`), which makes
+/// this parse independent of the authority-field encoding that precedes
+/// them. Returns `None` for a truncated/malformed value.
+fn transfer_fee_bps_at_epoch(value: &[u8], epoch: u64) -> Option<u16> {
+    if value.len() < 36 {
+        return None;
+    }
+    let read_u64 = |offset: usize| -> Option<u64> {
+        let bytes = value.get(offset..offset + 8)?;
+        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let bytes = value.get(offset..offset + 2)?;
+        Some(u16::from_le_bytes(bytes.try_into().ok()?))
+    };
+    // Align with upstream spl-token-2022 `get_epoch_fee`: the newer fee
+    // applies from `newer_epoch` onward, the older fee before it (the
+    // older epoch value itself is not consulted upstream either). The
+    // older_epoch read validates the trailing layout is present.
+    let _older_epoch = read_u64(value.len() - 36)?;
+    let older_bps = read_u16(value.len() - 20)?;
+    let newer_epoch = read_u64(value.len() - 18)?;
+    let newer_bps = read_u16(value.len() - 2)?;
+    Some(if epoch >= newer_epoch {
+        newer_bps
+    } else {
+        older_bps
+    })
+}
+
+/// Classify one mint account for Stage-0 hygiene. `None` means reject
+/// (fail-closed): wrong token program, uninitialized/malformed mint, or a
+/// Token-2022 extension this scanner does not admit — an active transfer
+/// hook (nonzero hook program id in the trailing pubkey), `NonTransferable`,
+/// a paused `Pausable` mint, a `DefaultAccountState` other than
+/// `Initialized`, or any unsupported extension type. Passive extensions the
+/// venue adapters already admit (`TransferFeeConfig`, `ImmutableOwner`,
+/// `InterestBearingConfig`, `PermanentDelegate`, `MetadataPointer`,
+/// `TokenMetadata`, `ScaledUiAmount`, unpaused `Pausable`, initialized
+/// `DefaultAccountState`) pass, mirroring the adapter-side mint policy.
+fn classify_mint_account(owner: &Pubkey, data: &[u8], epoch: u64) -> Option<MintInfo> {
+    let token_2022_program = arb_config::pins::token_2022_program_id();
+    let is_token2022 = if *owner == spl_token::ID {
+        false
+    } else if *owner == token_2022_program {
+        true
+    } else {
+        return None;
+    };
+    // Base `Mint`: decimals at 44, `is_initialized` at 45.
+    if data.len() < 82 || data[45] != 1 {
+        return None;
+    }
+    if !is_token2022 || data.len() == 82 {
+        return Some(MintInfo {
+            is_token2022,
+            epoch_transfer_fee_bps: 0,
+        });
+    }
+    // StateWithExtensions layout: base padded to 165, account-type byte,
+    // then TLV entries. A partial padding region is malformed -> reject.
+    if data.len() < 166 || data[165] != 1 {
+        return None;
+    }
+    let mut epoch_transfer_fee_bps: u16 = 0;
+    let mut offset = 166usize;
+    while offset < data.len() {
+        if data.len() - offset < 4 {
+            // Trailing slack shorter than a TLV header: only acceptable when
+            // every remaining byte is zero padding.
+            if data[offset..].iter().any(|byte| *byte != 0) {
+                return None;
+            }
+            break;
+        }
+        let ext_type = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        let value_len = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        if ext_type == EXT_UNINITIALIZED {
+            break;
+        }
+        let value_start = offset.checked_add(4)?;
+        let value_end = value_start.checked_add(value_len)?;
+        let value = data.get(value_start..value_end)?;
+        match ext_type {
+            EXT_TRANSFER_FEE_CONFIG => {
+                epoch_transfer_fee_bps = transfer_fee_bps_at_epoch(value, epoch)?;
+            }
+            EXT_DEFAULT_ACCOUNT_STATE => {
+                // `AccountState::Initialized == 1`; Frozen (2) or
+                // Uninitialized (0) defaults poison every new token account.
+                if value.first() != Some(&1) {
+                    return None;
+                }
+            }
+            EXT_TRANSFER_HOOK => {
+                // Hook value is authority + program_id optionals; an active
+                // hook carries a nonzero program pubkey in the last 32
+                // bytes. Inert hooks (zero program) match adapter policy.
+                if value.len() < 32 || value[value.len() - 32..].iter().any(|byte| *byte != 0) {
+                    return None;
+                }
+            }
+            EXT_NON_TRANSFERABLE => return None,
+            EXT_PAUSABLE => {
+                // `PausableConfig` ends with the `paused` PodBool byte.
+                if value.last() != Some(&0) {
+                    return None;
+                }
+            }
+            EXT_IMMUTABLE_OWNER
+            | EXT_INTEREST_BEARING_CONFIG
+            | EXT_PERMANENT_DELEGATE
+            | EXT_METADATA_POINTER
+            | EXT_TOKEN_METADATA
+            | EXT_SCALED_UI_AMOUNT => {}
+            _ => return None,
+        }
+        offset = value_end;
+    }
+    Some(MintInfo {
+        is_token2022,
+        epoch_transfer_fee_bps,
+    })
+}
+
+fn parse_pubkey_list_env(name: &str) -> HashSet<Pubkey> {
+    let mut parsed = HashSet::new();
+    let Ok(raw) = std::env::var(name) else {
+        return parsed;
+    };
+    for token in raw.split([',', ';', ' ']) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match Pubkey::from_str(token) {
+            Ok(pubkey) => {
+                parsed.insert(pubkey);
+            }
+            Err(error) => {
+                eprintln!("Stage-0 mint hygiene: ignoring malformed entry in {name}: {error}");
+            }
+        }
+    }
+    parsed
+}
+
+/// Stage 0 (batched Mint Hygiene): fetch every pool/reserve mint in
+/// 80-account `fetch_snapshot_view` chunks and drop pools fail-closed on
+/// missing mint state, rejected/unsupported Token-2022 extensions, and
+/// Token-2022 mints on classic-only DEXes (`Raydium-AMMv4`,
+/// `Raydium-Stable`, `DAMM-V1`, whose adapters quote classic SPL only).
+/// Also enforces `risk_config.pool_allowlist` / `mint_allowlist` and the
+/// `POOL_DENYLIST` / `MINT_DENYLIST` environment lists, and removes Kamino
+/// reserves whose mint is rejected or carries a nonzero epoch transfer fee.
+/// A chunk whose RPC fetch fails marks its mints missing (reject) instead
+/// of aborting discovery; every drop is counted in the summary.
+/// Supervisor seam: callers that already hold a `RiskConfig` should invoke
+/// this directly; `discover_*_inventory` wires it with the env-loaded
+/// config for the on-chain discovery paths.
+pub(super) fn filter_pools_by_hygiene(
+    pools: Vec<Pool>,
+    reserves: &mut HashMap<Pubkey, LoanReserve>,
+    rpc_urls: &[String],
+    risk_config: &arb_config::RiskConfig,
+) -> Result<(Vec<Pool>, MintHygieneSummary), Box<dyn Error>> {
+    const HYGIENE_CHUNK: usize = 80;
+    let mut summary = MintHygieneSummary {
+        pools_before: pools.len(),
+        ..MintHygieneSummary::default()
+    };
+
+    let pool_denylist = parse_pubkey_list_env("POOL_DENYLIST");
+    let mint_denylist = parse_pubkey_list_env("MINT_DENYLIST");
+
+    let mut unique_mints: Vec<Pubkey> = Vec::new();
+    let mut seen_mints: HashSet<Pubkey> = HashSet::new();
+    for pool in &pools {
+        for mint in [pool.mint_x, pool.mint_y] {
+            if seen_mints.insert(mint) {
+                unique_mints.push(mint);
+            }
+        }
+    }
+    for reserve in reserves.values() {
+        if seen_mints.insert(reserve.mint) {
+            unique_mints.push(reserve.mint);
+        }
+    }
+    summary.unique_mints_checked = unique_mints.len();
+
+    // `None` covers both RPC-missing accounts and rejected mints; pools (and
+    // reserves) touching either are dropped fail-closed.
+    let mut verdicts: HashMap<Pubkey, Option<MintInfo>> =
+        HashMap::with_capacity(unique_mints.len());
+    for chunk in unique_mints.chunks(HYGIENE_CHUNK) {
+        match fetch_snapshot_view(rpc_urls, chunk) {
+            Ok(view) => {
+                for mint in chunk {
+                    let verdict = view.get(mint).and_then(|snapshot| {
+                        classify_mint_account(&snapshot.owner, &snapshot.data, view.clock.epoch)
+                    });
+                    verdicts.insert(*mint, verdict);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "Stage-0 mint hygiene: chunk of {} mints unavailable ({error}); treating as missing (fail-closed)",
+                    chunk.len()
+                );
+                for mint in chunk {
+                    verdicts.insert(*mint, None);
+                }
+            }
+        }
+    }
+
+    let pool_allowlist_empty = risk_config.pool_allowlist.is_empty();
+    let mint_allowlist: HashSet<Pubkey> = risk_config.mint_allowlist.iter().copied().collect();
+    let mut kept: Vec<Pool> = Vec::with_capacity(pools.len());
+    for pool in pools {
+        let allowlisted_out = (!pool_allowlist_empty
+            && !risk_config.pool_allowlist.contains(&pool.key))
+            || (!mint_allowlist.is_empty()
+                && (!mint_allowlist.contains(&pool.mint_x)
+                    || !mint_allowlist.contains(&pool.mint_y)));
+        let denylisted_out = pool_denylist.contains(&pool.key)
+            || mint_denylist.contains(&pool.mint_x)
+            || mint_denylist.contains(&pool.mint_y);
+        if allowlisted_out || denylisted_out {
+            summary.dropped_allowlist_denylist =
+                summary.dropped_allowlist_denylist.saturating_add(1);
+            continue;
+        }
+        let (Some(info_x), Some(info_y)) = (
+            verdicts.get(&pool.mint_x).copied().flatten(),
+            verdicts.get(&pool.mint_y).copied().flatten(),
+        ) else {
+            summary.dropped_token2022_extension =
+                summary.dropped_token2022_extension.saturating_add(1);
+            continue;
+        };
+        let classic_only = matches!(pool.dex, "Raydium-AMMv4" | "Raydium-Stable" | "DAMM-V1");
+        if classic_only && (info_x.is_token2022 || info_y.is_token2022) {
+            summary.dropped_classic_only_token2022 =
+                summary.dropped_classic_only_token2022.saturating_add(1);
+            continue;
+        }
+        kept.push(pool);
+    }
+    summary.pools_after = kept.len();
+
+    let dropped_reserve_keys: Vec<Pubkey> = reserves
+        .keys()
+        .filter(|key| {
+            let reserve = &reserves[*key];
+            match verdicts.get(&reserve.mint).copied().flatten() {
+                Some(info) => info.epoch_transfer_fee_bps != 0,
+                None => true,
+            }
+        })
+        .copied()
+        .collect();
+    summary.reserves_dropped_transfer_fee = dropped_reserve_keys.len();
+    for key in dropped_reserve_keys {
+        reserves.remove(&key);
+    }
+
+    eprintln!(
+        "Stage-0 mint hygiene: {summary:?}; pool_allowlist={} mint_allowlist={} pool_denylist={} mint_denylist={}",
+        risk_config.pool_allowlist.len(),
+        risk_config.mint_allowlist.len(),
+        pool_denylist.len(),
+        mint_denylist.len()
+    );
+    Ok((kept, summary))
+}
+
+fn configured_risk_config_for_hygiene() -> arb_config::RiskConfig {
+    // Env-overlay loading (same path run.rs uses) so POOL_ALLOWLIST /
+    // MINT_ALLOWLIST from the environment are honored here too; a plain
+    // load_file would silently ignore them on targeted/discovery paths.
+    // On load failure, fail loudly but keep scanning with defaults: the
+    // hygiene filter itself is fail-closed for unknown mint state, and
+    // empty allowlists admit all (denylists still apply via env vars in
+    // filter_pools_by_hygiene).
+    match arb_config::Config::load_or_default(None) {
+        Ok(config) => config.risk,
+        Err(error) => {
+            eprintln!(
+                "Stage-0 mint hygiene: failed to load config ({error}); using default risk config (empty allowlists)"
+            );
+            arb_config::Config::default().risk
+        }
+    }
+}
+
+fn apply_mint_hygiene(
+    pools: Vec<Pool>,
+    reserves: &mut Vec<LoanReserve>,
+    rpc_urls: &[String],
+) -> Result<Vec<Pool>, Box<dyn Error>> {
+    let risk_config = configured_risk_config_for_hygiene();
+    let mut reserve_map: HashMap<Pubkey, LoanReserve> = reserves
+        .drain(..)
+        .map(|reserve| (reserve.key, reserve))
+        .collect();
+    let (kept, _summary) =
+        filter_pools_by_hygiene(pools, &mut reserve_map, rpc_urls, &risk_config)?;
+    *reserves = reserve_map.into_values().collect();
+    Ok(kept)
 }
 
 fn decode_initialized_token_account_amount(owner: &Pubkey, data: &[u8]) -> Option<u64> {
@@ -1902,5 +3000,553 @@ mod devnet_inventory_cache_tests {
             "operation timed out after 20s"
         ));
         assert!(!is_large_response_or_decode_error("Invalid param: Invalid"));
+    }
+}
+
+#[cfg(test)]
+mod mint_hygiene_tests {
+    use super::{
+        build_gpa_v2_request_filtered, classify_mint_account, transfer_fee_bps_at_epoch,
+        ProgramScanFilter,
+    };
+    use solana_pubkey::Pubkey;
+
+    fn token2022_owner() -> Pubkey {
+        arb_config::pins::token_2022_program_id()
+    }
+
+    fn tlv(ext_type: u16, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&ext_type.to_le_bytes());
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn mint_with_extensions(extensions: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[45] = 1;
+        data.resize(165, 0);
+        data.push(1); // AccountType::Mint
+        data.extend_from_slice(extensions);
+        data
+    }
+
+    fn transfer_fee_config(
+        older_epoch: u64,
+        older_bps: u16,
+        newer_epoch: u64,
+        newer_bps: u16,
+    ) -> Vec<u8> {
+        let mut value = vec![0u8; 72]; // authorities + withheld
+        value.extend_from_slice(&older_epoch.to_le_bytes());
+        value.extend_from_slice(&u64::MAX.to_le_bytes());
+        value.extend_from_slice(&older_bps.to_le_bytes());
+        value.extend_from_slice(&newer_epoch.to_le_bytes());
+        value.extend_from_slice(&u64::MAX.to_le_bytes());
+        value.extend_from_slice(&newer_bps.to_le_bytes());
+        value
+    }
+
+    #[test]
+    fn classic_and_plain_token2022_mints_pass() {
+        let classic = {
+            let mut data = vec![0u8; 82];
+            data[45] = 1;
+            data
+        };
+        let info = classify_mint_account(&spl_token::ID, &classic, 10).expect("classic ok");
+        assert!(!info.is_token2022);
+        assert_eq!(info.epoch_transfer_fee_bps, 0);
+
+        let plain_2022 = mint_with_extensions(&[]);
+        let info = classify_mint_account(&token2022_owner(), &plain_2022, 10).expect("t22 ok");
+        assert!(info.is_token2022);
+    }
+
+    #[test]
+    fn transfer_fee_epoch_selection_uses_newer_at_or_after_its_epoch() {
+        let value = transfer_fee_config(0, 50, 100, 25);
+        assert_eq!(transfer_fee_bps_at_epoch(&value, 99), Some(50));
+        assert_eq!(transfer_fee_bps_at_epoch(&value, 100), Some(25));
+        let data = mint_with_extensions(&tlv(1, &value));
+        let info = classify_mint_account(&token2022_owner(), &data, 100).expect("fee mint ok");
+        assert_eq!(info.epoch_transfer_fee_bps, 25);
+    }
+
+    #[test]
+    fn dangerous_extensions_are_rejected() {
+        // Active transfer hook: nonzero program pubkey in last 32 bytes.
+        let hook_value = {
+            let mut value = vec![0u8; 72];
+            value[40..72].copy_from_slice(&Pubkey::new_unique().to_bytes());
+            value
+        };
+        let data = mint_with_extensions(&tlv(14, &hook_value));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+
+        // Inert hook (zero program) passes.
+        let data = mint_with_extensions(&tlv(14, &[0u8; 72]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+
+        // NonTransferable (9) rejects on presence.
+        let data = mint_with_extensions(&tlv(9, &[]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+
+        // Pausable (26): paused byte is the last value byte.
+        let data = mint_with_extensions(&tlv(26, &[0, 0, 0, 0, 0, 1]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        let data = mint_with_extensions(&tlv(26, &[0, 0, 0, 0, 0, 0]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+
+        // DefaultAccountState (6): Frozen (2) rejects, Initialized (1) passes.
+        let data = mint_with_extensions(&tlv(6, &[2]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+        let data = mint_with_extensions(&tlv(6, &[1]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+
+        // Unsupported extension (MemoTransfer = 8) rejects.
+        let data = mint_with_extensions(&tlv(8, &[0]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_none());
+
+        // Passive MetadataPointer (18) passes.
+        let data = mint_with_extensions(&tlv(18, &[0u8; 64]));
+        assert!(classify_mint_account(&token2022_owner(), &data, 0).is_some());
+    }
+
+    #[test]
+    fn uninitialized_wrong_owner_and_malformed_mints_are_rejected() {
+        let mut data = vec![0u8; 82];
+        data[45] = 0;
+        assert!(classify_mint_account(&spl_token::ID, &data, 0).is_none());
+        assert!(classify_mint_account(&Pubkey::new_unique(), &data, 0).is_none());
+        let truncated = mint_with_extensions(&[1, 0, 200, 0, 1, 2]);
+        assert!(classify_mint_account(&token2022_owner(), &truncated, 0).is_none());
+    }
+
+    #[test]
+    fn program_scan_filter_matches_memcmp_datasize_and_min_len() {
+        let damm_v1 = ProgramScanFilter::damm_v1_constant_product();
+        let mut pool = vec![0u8; 900];
+        pool[..8].copy_from_slice(&arb_meteora_damm_v1::POOL_DISCRIMINATOR);
+        assert!(damm_v1.account_matches(&pool));
+        pool[874] = 1;
+        assert!(
+            !damm_v1.account_matches(&pool),
+            "stable curve tag must not match"
+        );
+        assert!(
+            !damm_v1.account_matches(&pool[..874]),
+            "below min_len must not match"
+        );
+
+        let amm_v4 = ProgramScanFilter::amm_v4();
+        assert!(amm_v4.account_matches(&vec![0u8; 752]));
+        assert!(!amm_v4.account_matches(&vec![0u8; 751]));
+
+        let stable = ProgramScanFilter::raydium_stable();
+        assert!(stable.account_matches(&vec![0u8; 1232]));
+        let mut nonzero_tag = vec![0u8; 1232];
+        nonzero_tag[0] = 1;
+        assert!(!stable.account_matches(&nonzero_tag));
+
+        let req = build_gpa_v2_request_filtered(&Pubkey::new_unique(), &damm_v1, 100, None);
+        assert_eq!(req["params"][1]["filters"][1]["memcmp"]["offset"], 874);
+        assert!(req["params"][1].get("paginationKey").is_none());
+    }
+}
+
+#[cfg(test)]
+mod gpa_v2_pagination_tests {
+    use super::{
+        collect_gpa_v2_pages, dedupe_account_rows, gpa_v2_max_pages_from_value, AccountRow,
+        GpaV2Page,
+    };
+    use solana_pubkey::Pubkey;
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    fn row(key: Pubkey) -> AccountRow {
+        (
+            key,
+            solana_sdk::account::Account {
+                lamports: 1,
+                data: vec![0u8; 8],
+                owner: Pubkey::new_unique(),
+                executable: false,
+                rent_epoch: 0,
+            },
+        )
+    }
+
+    fn keys_of(rows: &[AccountRow]) -> Vec<Pubkey> {
+        rows.iter().map(|(key, _)| *key).collect()
+    }
+
+    type RecordedCursors = std::rc::Rc<RefCell<Vec<Option<String>>>>;
+
+    /// Fake page source: serves `pages` in order (the last entry repeats
+    /// if over-polled) and records every cursor it was called with.
+    fn fake_source(
+        pages: Vec<Result<GpaV2Page, String>>,
+    ) -> (
+        impl FnMut(Option<&str>) -> Result<GpaV2Page, String>,
+        RecordedCursors,
+    ) {
+        let cursors = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let recorded = cursors.clone();
+        let mut call = 0usize;
+        let fetch = move |cursor: Option<&str>| {
+            recorded.borrow_mut().push(cursor.map(ToOwned::to_owned));
+            let page = &pages[call.min(pages.len() - 1)];
+            call += 1;
+            // Clone rows so the fake can be polled repeatedly; Pubkey and
+            // Account are both Clone.
+            match page {
+                Ok((rows, next)) => Ok((
+                    rows.iter()
+                        .map(|(k, a)| (*k, a.clone()))
+                        .collect::<Vec<_>>(),
+                    next.clone(),
+                )),
+                Err(error) => Err(error.clone()),
+            }
+        };
+        (fetch, cursors)
+    }
+
+    #[test]
+    fn two_page_source_merges_all_and_dedupes_overlap() {
+        let (a, b, c) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        let pages = vec![
+            Ok((vec![row(a), row(b)], Some("cursor-2".to_string()))),
+            // `b` repeats across the page boundary and must not double-count.
+            Ok((vec![row(b), row(c)], None)),
+        ];
+        let (fetch, cursors) = fake_source(pages);
+        let collected =
+            collect_gpa_v2_pages(0, Duration::ZERO, fetch).expect("exhausted scan is complete");
+        assert!(collected.complete);
+        assert_eq!(collected.pages, 2);
+        assert_eq!(collected.duplicates_skipped, 1);
+        assert_eq!(keys_of(&collected.accounts), vec![a, b, c]);
+        assert_eq!(*cursors.borrow(), vec![None, Some("cursor-2".to_string())]);
+    }
+
+    #[test]
+    fn unlimited_default_walks_past_the_old_400_page_cap() {
+        // 401 one-row pages: the former hard-coded MAX_GPA_V2_PAGES=400
+        // truncated exactly here. The default (0 = unlimited via
+        // DISCOVERY_MAX_PAGES) must exhaust the cursor instead.
+        let keys: Vec<Pubkey> = (0..401).map(|_| Pubkey::new_unique()).collect();
+        let pages: Vec<Result<GpaV2Page, String>> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| {
+                let next = (index + 1 < keys.len()).then(|| format!("cursor-{index}"));
+                Ok((vec![row(*key)], next))
+            })
+            .collect();
+        let (fetch, _cursors) = fake_source(pages);
+        let collected =
+            collect_gpa_v2_pages(0, Duration::ZERO, fetch).expect("unlimited scan completes");
+        assert!(collected.complete);
+        assert_eq!(collected.pages, 401);
+        assert_eq!(keys_of(&collected.accounts), keys);
+    }
+
+    #[test]
+    fn mid_iteration_page_failure_is_incomplete_not_partial_success() {
+        let pages = vec![
+            Ok((
+                vec![row(Pubkey::new_unique())],
+                Some("cursor-2".to_string()),
+            )),
+            Err("provider exploded".to_string()),
+        ];
+        let (fetch, _cursors) = fake_source(pages);
+        let error = collect_gpa_v2_pages(0, Duration::ZERO, fetch)
+            .expect_err("a failed page must not yield a partial Ok");
+        assert!(error.contains("page 2"), "error: {error}");
+        assert!(
+            error.contains("pagination_complete=false"),
+            "error: {error}"
+        );
+        assert!(error.contains("provider exploded"), "error: {error}");
+    }
+
+    #[test]
+    fn explicit_max_pages_cap_hit_is_incomplete_and_loud() {
+        let pages = vec![
+            Ok((
+                vec![row(Pubkey::new_unique())],
+                Some("cursor-2".to_string()),
+            )),
+            Ok((vec![row(Pubkey::new_unique())], None)),
+        ];
+        let (fetch, cursors) = fake_source(pages);
+        let error = collect_gpa_v2_pages(1, Duration::ZERO, fetch)
+            .expect_err("hitting DISCOVERY_MAX_PAGES must fail closed");
+        assert!(error.contains("DISCOVERY_MAX_PAGES=1"), "error: {error}");
+        assert!(
+            error.contains("pagination_complete=false"),
+            "error: {error}"
+        );
+        // The cap stops the walk before page 2 is ever requested.
+        assert_eq!(cursors.borrow().len(), 1);
+    }
+
+    #[test]
+    fn repeated_cursor_empty_page_and_no_progress_pages_are_incomplete() {
+        let a = Pubkey::new_unique();
+        // Repeated cursor: page 2 hands back the cursor it was called with.
+        let (fetch, _) = fake_source(vec![
+            Ok((vec![row(a)], Some("same".to_string()))),
+            Ok((vec![row(Pubkey::new_unique())], Some("same".to_string()))),
+        ]);
+        let error = collect_gpa_v2_pages(0, Duration::ZERO, fetch).expect_err("repeated cursor");
+        assert!(error.contains("repeated"), "error: {error}");
+        assert!(
+            error.contains("pagination_complete=false"),
+            "error: {error}"
+        );
+
+        // Empty page that still carries a cursor is not exhaustion.
+        let (fetch, _) = fake_source(vec![Ok((vec![], Some("cursor-2".to_string())))]);
+        let error = collect_gpa_v2_pages(0, Duration::ZERO, fetch).expect_err("empty page");
+        assert!(error.contains("empty page"), "error: {error}");
+        assert!(
+            error.contains("pagination_complete=false"),
+            "error: {error}"
+        );
+
+        // A full page of already-seen rows with an advancing cursor makes
+        // no progress and must not loop (or claim completeness).
+        let (fetch, _) = fake_source(vec![
+            Ok((vec![row(a)], Some("cursor-2".to_string()))),
+            Ok((vec![row(a)], Some("cursor-3".to_string()))),
+        ]);
+        let error = collect_gpa_v2_pages(0, Duration::ZERO, fetch).expect_err("no progress");
+        assert!(error.contains("no new accounts"), "error: {error}");
+        assert!(
+            error.contains("pagination_complete=false"),
+            "error: {error}"
+        );
+    }
+
+    #[test]
+    fn max_pages_parser_defaults_to_unlimited() {
+        assert_eq!(gpa_v2_max_pages_from_value(None), 0);
+        assert_eq!(gpa_v2_max_pages_from_value(Some("0")), 0);
+        assert_eq!(gpa_v2_max_pages_from_value(Some("3")), 3);
+        assert_eq!(gpa_v2_max_pages_from_value(Some(" 7 ")), 7);
+        assert_eq!(gpa_v2_max_pages_from_value(Some("invalid")), 0);
+        assert_eq!(gpa_v2_max_pages_from_value(Some("")), 0);
+    }
+
+    #[test]
+    fn dedupe_account_rows_keeps_first_occurrence_only() {
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let deduped = dedupe_account_rows(vec![row(a), row(b), row(a), row(a), row(b)]);
+        assert_eq!(keys_of(&deduped), vec![a, b]);
+    }
+}
+
+#[cfg(test)]
+mod pump_discovery_tests {
+    use super::{
+        build_pump_pool, discovery_snapshot, pump_token_account_mint, select_pump_mint,
+        validate_pump_curve, ProgramScanFilter,
+    };
+    use arb_pump::{PumpFunAdapter, BONDING_CURVE_DISC, BONDING_CURVE_LEN};
+    use arb_types::{AccountSnapshot, ProviderId};
+    use solana_pubkey::Pubkey;
+    use solana_sdk::account::Account;
+
+    fn snapshot_with(key: Pubkey, data: Vec<u8>, owner: Pubkey) -> AccountSnapshot {
+        discovery_snapshot(
+            key,
+            Account {
+                lamports: 1,
+                data,
+                owner,
+                executable: false,
+                rent_epoch: 0,
+            },
+            &ProviderId::new("test"),
+        )
+    }
+
+    fn fabricated_curve(adapter: &PumpFunAdapter, mint: &Pubkey) -> (Pubkey, AccountSnapshot) {
+        let curve_key = adapter.curve_pda(mint);
+        let mut data = vec![0u8; BONDING_CURVE_LEN];
+        data[..8].copy_from_slice(&BONDING_CURVE_DISC);
+        data[8..16].copy_from_slice(&1_000_000_000_000u64.to_le_bytes());
+        data[16..24].copy_from_slice(&30_000_000_000u64.to_le_bytes());
+        data[24..32].copy_from_slice(&123_456u64.to_le_bytes());
+        data[40..48].copy_from_slice(&1_000_000_000_000_000u64.to_le_bytes());
+        data[49..81].copy_from_slice(Pubkey::new_unique().as_ref());
+        // quote_mint (83..115) left default: SOL-quoted per adapter policy.
+        let account = Account {
+            lamports: 1,
+            data,
+            owner: arb_pump::PUMP_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        (
+            curve_key,
+            discovery_snapshot(curve_key, account, &ProviderId::new("test")),
+        )
+    }
+
+    #[test]
+    fn valid_curve_row_becomes_pump_pool_with_correct_mints_and_venue() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+        let (curve_key, snapshot) = fabricated_curve(&adapter, &mint);
+        let curve = validate_pump_curve(&snapshot).expect("valid curve row");
+        assert_eq!(curve.virtual_quote_reserves, 30_000_000_000);
+        let pool = build_pump_pool(curve_key, &curve, mint, &adapter).expect("pool entry");
+        assert_eq!(pool.key, curve_key);
+        assert_eq!(pool.mint_x, mint);
+        assert_eq!(pool.mint_y, arb_pump::WSOL_MINT);
+        assert_eq!(pool.dex, "Pump");
+        assert_eq!(pool.vault_x, Pubkey::default());
+        assert_eq!(pool.vault_y, Pubkey::default());
+        assert_eq!(pool.rank, 30_000_000_000);
+    }
+
+    #[test]
+    fn wrong_discriminator_wrong_owner_and_short_rows_are_skipped() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+
+        let (disc_key, valid) = fabricated_curve(&adapter, &mint);
+        let mut bad_disc_data = valid.data.to_vec();
+        bad_disc_data[0] = 0;
+        let bad_disc = snapshot_with(disc_key, bad_disc_data, arb_pump::PUMP_PROGRAM_ID);
+        assert_eq!(
+            validate_pump_curve(&bad_disc).err(),
+            Some("Pump: decode/owner")
+        );
+
+        let (_key, mut wrong_owner) = fabricated_curve(&adapter, &mint);
+        wrong_owner.owner = Pubkey::new_unique();
+        assert_eq!(
+            validate_pump_curve(&wrong_owner).err(),
+            Some("Pump: decode/owner")
+        );
+
+        let (key, short) = fabricated_curve(&adapter, &mint);
+        let short_account = Account {
+            lamports: 1,
+            data: short.data.iter().take(100).copied().collect(),
+            owner: arb_pump::PUMP_PROGRAM_ID,
+            executable: false,
+            rent_epoch: 0,
+        };
+        let short = discovery_snapshot(key, short_account, &ProviderId::new("test"));
+        assert_eq!(
+            validate_pump_curve(&short).err(),
+            Some("Pump: decode/owner")
+        );
+    }
+
+    #[test]
+    fn complete_and_non_sol_quote_curves_are_skipped() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+
+        let (complete_key, valid) = fabricated_curve(&adapter, &mint);
+        let mut complete_data = valid.data.to_vec();
+        complete_data[48] = 1;
+        let complete = snapshot_with(complete_key, complete_data, arb_pump::PUMP_PROGRAM_ID);
+        assert_eq!(validate_pump_curve(&complete).err(), Some("Pump: complete"));
+
+        let (non_sol_key, valid) = fabricated_curve(&adapter, &mint);
+        let mut non_sol_data = valid.data.to_vec();
+        non_sol_data[83..115].copy_from_slice(Pubkey::new_unique().as_ref());
+        let non_sol = snapshot_with(non_sol_key, non_sol_data, arb_pump::PUMP_PROGRAM_ID);
+        assert_eq!(
+            validate_pump_curve(&non_sol).err(),
+            Some("Pump: non-SOL quote mint")
+        );
+    }
+
+    #[test]
+    fn pump_filter_matches_only_exact_curve_rows() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+        let (_key, snapshot) = fabricated_curve(&adapter, &mint);
+        let filter = ProgramScanFilter::pump_bonding_curve();
+        assert!(filter.account_matches(&snapshot.data));
+        assert!(!filter.account_matches(&snapshot.data[..BONDING_CURVE_LEN - 1]));
+        let mut wrong_disc = snapshot.data.to_vec();
+        wrong_disc[0] = 0;
+        assert!(!filter.account_matches(&wrong_disc));
+        let mut oversized = snapshot.data.to_vec();
+        oversized.push(0);
+        assert!(!filter.account_matches(&oversized));
+    }
+
+    #[test]
+    fn token_account_candidate_requires_ata_and_curve_pda() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+        let curve_key = adapter.curve_pda(&mint);
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(curve_key.as_ref());
+        data[64..72].copy_from_slice(&123_456u64.to_le_bytes());
+        data[108] = 1;
+        let ata = arb_pump::associated_token_address(&curve_key, &spl_token::ID, &mint);
+        assert_eq!(
+            pump_token_account_mint(&curve_key, &spl_token::ID, &ata, &data, &adapter),
+            Some((mint, 123_456))
+        );
+        // Right body, wrong account key (not the canonical ATA): reject.
+        assert_eq!(
+            pump_token_account_mint(
+                &curve_key,
+                &spl_token::ID,
+                &Pubkey::new_unique(),
+                &data,
+                &adapter,
+            ),
+            None
+        );
+        // Owner field naming a different curve: reject.
+        let mut wrong_owner = data.clone();
+        wrong_owner[32..64].copy_from_slice(Pubkey::new_unique().as_ref());
+        assert_eq!(
+            pump_token_account_mint(&curve_key, &spl_token::ID, &ata, &wrong_owner, &adapter),
+            None
+        );
+    }
+
+    #[test]
+    fn select_pump_mint_prefers_real_reserves_match_and_fails_closed_on_ambiguity() {
+        let (a, b) = (Pubkey::new_unique(), Pubkey::new_unique());
+        assert_eq!(select_pump_mint(&[(a, 1)], 999), Some(a));
+        assert_eq!(select_pump_mint(&[], 0), None);
+        assert_eq!(select_pump_mint(&[(a, 1), (b, 2)], 2), Some(b));
+        assert_eq!(select_pump_mint(&[(a, 1), (b, 2)], 3), None);
+    }
+
+    #[test]
+    fn build_pump_pool_rejects_mint_whose_pda_is_not_the_curve() {
+        let adapter = PumpFunAdapter::incomplete();
+        let mint = Pubkey::new_unique();
+        let (curve_key, snapshot) = fabricated_curve(&adapter, &mint);
+        let curve = validate_pump_curve(&snapshot).expect("valid curve row");
+        assert_eq!(
+            build_pump_pool(curve_key, &curve, Pubkey::new_unique(), &adapter).err(),
+            Some("Pump: mint PDA mismatch")
+        );
     }
 }

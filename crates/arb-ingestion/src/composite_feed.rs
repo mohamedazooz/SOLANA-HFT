@@ -17,6 +17,7 @@ pub struct CompositeDataFeed {
 }
 
 impl CompositeDataFeed {
+    /// Create a composite over `feeds`, initially healthy with every leg in rotation.
     pub fn new(feeds: Vec<Box<dyn DataFeedProvider>>) -> Self {
         let healthy = vec![true; feeds.len()];
         Self {
@@ -26,6 +27,8 @@ impl CompositeDataFeed {
         }
     }
 
+    /// True while at least one leg has not yet failed; a single failed leg
+    /// does not make the composite unhealthy.
     pub fn is_healthy(&self) -> bool {
         self.healthy.iter().any(|h| *h)
     }
