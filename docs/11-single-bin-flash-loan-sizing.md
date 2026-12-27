@@ -152,8 +152,11 @@ The continuous/single-bin result is a candidate hint, never an execution quote.
 Production two-leg sizing uses optimize_loan_amount_with_tip and the same
 coherent SnapshotView for a bounded set of integer principals. Candidate
 generation combines depth-aware bounds, the analytical estimate, segment and
-pool-boundary candidates, a geometric/linear coverage ladder, and local
-refinement. Every evaluated principal is passed through the normal exact
+pool-boundary candidates, an integer-only multiplicative global grid over the
+full caller domain, reserved interval/structural candidate shares, and local
+refinement. The global grid repeatedly splits the widest multiplicative
+interval at its integer geometric midpoint; it is a bounded coverage mechanism,
+not a proof that every integer amount was evaluated. Every evaluated principal is passed through the normal exact
 evaluate_loop path; the winner is the highest checked net objective after
 flash-loan, swap/Token-2022 effects, base network costs, and the size-dependent
 Jito profit share.
