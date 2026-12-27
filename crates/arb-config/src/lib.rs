@@ -340,7 +340,7 @@ impl Default for RiskConfig {
             mint_allowlist: Vec::new(),
             reject_on_bin_array_bound: true,
             max_slippage_bps: 30,
-            max_price_impact_bps: 1_000,
+            max_price_impact_bps: 50,
             max_daily_loss_lamports: UNLIMITED_CAP,
             max_hourly_loss_lamports: UNLIMITED_CAP,
             max_trades_per_minute: 60,
