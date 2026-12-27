@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 arb-types = { workspace = true }
 arb-errors = { workspace = true }
+arb-provider = { workspace = true }
 solana-pubkey = { workspace = true }
 solana-client = { workspace = true }
 solana-sdk = { workspace = true }

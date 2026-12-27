@@ -227,7 +227,7 @@ fn price_age_seconds_from_ms(max_age_ms: u64) -> Result<u64, &'static str> {
     if max_age_ms < 1_000 {
         return Err("MAX_PRICE_AGE_MS must be at least 1000ms because Kamino timestamps have second precision");
     }
-    Ok(max_age_ms / 1_000)
+    Ok((max_age_ms / 1_000).min(MAX_KAMINO_PRICE_AGE_SECS))
 }
 
 fn reserve_price_is_fresh(
@@ -310,6 +310,8 @@ mod tests {
         assert_eq!(price_age_seconds_from_ms(1_000), Ok(1));
         assert_eq!(price_age_seconds_from_ms(5_999), Ok(5));
         assert_eq!(price_age_seconds_from_ms(30_000), Ok(30));
+        assert_eq!(price_age_seconds_from_ms(120_000), Ok(120));
+        assert_eq!(price_age_seconds_from_ms(300_000), Ok(120));
     }
 
     #[test]

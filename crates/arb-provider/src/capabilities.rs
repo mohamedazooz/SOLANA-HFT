@@ -108,11 +108,52 @@ const QUICKNODE_SOURCE: &str = "https://www.quicknode.com/pricing";
 const CHAINSTACK_SOURCE: &str = "https://chainstack.com/learn/compare/free-solana-rpc/";
 const SOLANA_PUBLIC_SOURCE: &str = "https://solana.com/docs/references/clusters";
 
+/// True when `url` is a WebSocket-only / streaming endpoint (for example
+/// `wss://solana-mainnet-fra.streaming.alchemy.com` or `ws.*` / `wss.*` hosts)
+/// that must never be used as an HTTP JSON-RPC fallback.
+pub fn is_ws_only_endpoint(url: &str) -> bool {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host_port = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let authority_host = host_port.rsplit('@').next().unwrap_or(host_port);
+    let host = authority_host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host.starts_with("ws.")
+        || host.starts_with("wss.")
+        || host.ends_with(".streaming.alchemy.com")
+        || host == "streaming.alchemy.com"
+}
+
 /// Returns the verified capability record for a provider URL, or `None` when
 /// the host is not in the verified table. Callers must then apply the
 /// conservative assumption policy from `quota::QuotaPolicy::unknown()`.
 pub fn capabilities_for_url(url: &str) -> Option<ProviderCapabilities> {
     let lowered = url.to_ascii_lowercase();
+    if lowered.contains("streaming.alchemy.com") {
+        return Some(ProviderCapabilities {
+            http_rpc: Support::Unsupported,
+            websocket: Support::Supported,
+            transaction_submission: Support::Unsupported,
+            batch_account_retrieval: Support::Unsupported,
+            program_notifications: Support::Unknown,
+            yellowstone_grpc_free_tier: Support::Unsupported,
+            method_requests_per_sec: &[],
+            limits: ProviderLimits {
+                requests_per_sec: QuotaValue::Known(15),
+                concurrent_connections: QuotaValue::Unknown,
+                monthly_documented: Some("30M CU/month"),
+                monthly_unmetered: false,
+                source: ALCHEMY_SOURCE,
+            },
+            is_assumption: false,
+        });
+    }
     if lowered.contains("helius") {
         return Some(ProviderCapabilities {
             http_rpc: Support::Supported,

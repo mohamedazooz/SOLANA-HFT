@@ -581,6 +581,24 @@ fn try_marginal_fast_path(args: FastPathArgs<'_>) -> MarginalFastPath {
 pub fn optimize_analytical_route(
     request: AnalyticalRouteRequest<'_>,
 ) -> ArbResult<AnalyticalSizing> {
+    optimize_analytical_route_inner(request, false)
+}
+
+/// Like [`optimize_analytical_route`], but returns the proven continuous
+/// maximizer even when its modeled net profit is zero or negative. Fast
+/// production sizing uses this so an unprofitable-but-coverable route still
+/// resolves in one analytical solve plus exact-quote neighbors (legacy
+/// least-bad diagnostic semantics), instead of falling back to a search.
+pub fn optimize_analytical_route_best_effort(
+    request: AnalyticalRouteRequest<'_>,
+) -> ArbResult<AnalyticalSizing> {
+    optimize_analytical_route_inner(request, true)
+}
+
+fn optimize_analytical_route_inner(
+    request: AnalyticalRouteRequest<'_>,
+    allow_unprofitable: bool,
+) -> ArbResult<AnalyticalSizing> {
     let AnalyticalRouteRequest {
         hops,
         flash_reserve,
@@ -942,7 +960,7 @@ pub fn optimize_analytical_route(
             "analytical route has no feasible stationary/boundary candidate inside the risk bounds; min_loan_amount_raw={min_loan_amount}; max_loan_amount_raw={max_loan_amount}"
         )));
     };
-    if modeled_profit <= Rat::zero() {
+    if modeled_profit <= Rat::zero() && !allow_unprofitable {
         let best_net_profit_floor_raw = floor_integer(&modeled_profit);
         return Err(ArbError::Optimizer(format!(
             "analytical route has no positive fee-adjusted profit inside the risk bounds; best_loan_amount_raw={loan_amount}; best_net_profit_floor_raw={best_net_profit_floor_raw}; best_net_profit_exact={}/{}; min_loan_amount_raw={min_loan_amount}; max_loan_amount_raw={max_loan_amount}; flash_fee_fraction={}/{}; flash_fee_minimum_raw={}; fixed_external_cost_raw={}",

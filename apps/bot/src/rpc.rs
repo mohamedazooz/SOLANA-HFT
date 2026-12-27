@@ -157,63 +157,191 @@ impl AccountFetcher for RpcFetcher {
     }
 }
 
+/// Smallest chunk that is still worth splitting on failure: below this a
+/// `getMultipleAccounts` error is a provider/transport failure, not a
+/// size/compute-limit failure, and shrinking further only wastes retries.
+const MIN_ACCOUNTS_PER_BATCH_SPLIT: usize = 10;
+
+/// Merge chunk results into one ordered result list.
+///
+/// Partial success is representable (`None` per failed key) and far better
+/// than the previous all-or-nothing behaviour, where one failing chunk in a
+/// 932-key hydration discarded every successful chunk and forced the
+/// registry to restart the whole request on the next provider (RUN14 shadow
+/// blocker). Only a total failure (no chunk succeeded) propagates an error
+/// so the registry failover still engages.
+fn merge_chunk_results(
+    results: Vec<ArbResult<(Slot, Vec<Option<AccountSnapshot>>)>>,
+    chunk_lens: &[usize],
+) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>, usize)> {
+    debug_assert_eq!(results.len(), chunk_lens.len());
+    let total: usize = chunk_lens.iter().sum();
+    let mut latest_slot = Slot(0);
+    let mut merged: Vec<Option<AccountSnapshot>> = Vec::with_capacity(total);
+    let mut failures = 0usize;
+    let mut last_err: Option<ArbError> = None;
+    for (result, len) in results.into_iter().zip(chunk_lens.iter()) {
+        match result {
+            Ok((slot, mut snapshots)) => {
+                latest_slot = Slot(latest_slot.0.max(slot.0));
+                debug_assert_eq!(snapshots.len(), *len);
+                merged.append(&mut snapshots);
+            }
+            Err(err) => {
+                failures += 1;
+                warn!(
+                    error = %err,
+                    keys = len,
+                    "getMultipleAccounts chunk failed after adaptive splitting; \
+                     marking its keys missing for this round (retried next cycle)"
+                );
+                merged.extend(std::iter::repeat_with(|| None).take(*len));
+                last_err = Some(err);
+            }
+        }
+    }
+    if failures > 0 && merged.iter().all(Option::is_none) {
+        // Nothing at all succeeded: hand the error back so ProviderRegistry
+        // fails over to the next endpoint instead of caching an empty round.
+        return Err(last_err.unwrap_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(
+                "getMultipleAccounts failed on every chunk".into(),
+            ))
+        }));
+    }
+    Ok((latest_slot, merged, failures))
+}
+
 impl RpcFetcher {
+    fn fetch_chunk_once(
+        &self,
+        chunk: &[Pubkey],
+        received_at_ns: arb_types::UnixTimestampNs,
+    ) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
+        let response = self
+            .rpc
+            .get_multiple_accounts_with_commitment(chunk, self.commitment)
+            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
+
+        let slot = Slot(response.context.slot);
+        if response.value.len() != chunk.len() {
+            return Err(ArbError::Provider(ProviderError::Transport(format!(
+                "getMultipleAccounts returned {} values for {} requested keys",
+                response.value.len(),
+                chunk.len()
+            ))));
+        }
+        let snapshots = response
+            .value
+            .into_iter()
+            .zip(chunk.iter())
+            .map(|(account, key)| {
+                account.map(|account| AccountSnapshot {
+                    pubkey: *key,
+                    owner: account.owner,
+                    data: Arc::from(account.data.as_slice()),
+                    slot,
+                    write_version: WriteVersion(0),
+                    provider: self.provider.clone(),
+                    received_at_ns,
+                })
+            })
+            .collect();
+        Ok((slot, snapshots))
+    }
+
+    /// Fetch one chunk, adaptively halving it on failure. Large-account
+    /// responses (bin/tick arrays) routinely exceed provider compute or
+    /// decode budgets at 100 keys; a halved retry frequently succeeds where
+    /// the registry-level failover previously restarted the entire request.
+    fn fetch_chunk_adaptive(
+        &self,
+        chunk: &[Pubkey],
+        received_at_ns: arb_types::UnixTimestampNs,
+    ) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
+        match self.fetch_chunk_once(chunk, received_at_ns) {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                if chunk.len() <= MIN_ACCOUNTS_PER_BATCH_SPLIT {
+                    return Err(err);
+                }
+                warn!(
+                    error = %err,
+                    keys = chunk.len(),
+                    "getMultipleAccounts chunk failed; adaptively halving and retrying"
+                );
+                let mid = chunk.len() / 2;
+                let (left_keys, right_keys) = chunk.split_at(mid);
+                // Halves in parallel: sequential halves land seconds (and
+                // many slots) apart, defeating same-slot coherence for the
+                // whole hydration batch.
+                let (left, right) = std::thread::scope(|scope| {
+                    let left_handle =
+                        scope.spawn(|| self.fetch_chunk_adaptive(left_keys, received_at_ns));
+                    let right_handle =
+                        scope.spawn(|| self.fetch_chunk_adaptive(right_keys, received_at_ns));
+                    let left = left_handle.join().unwrap_or_else(|_| {
+                        Err(ArbError::Provider(ProviderError::Transport(
+                            "getMultipleAccounts split worker panicked".into(),
+                        )))
+                    })?;
+                    let right = right_handle.join().unwrap_or_else(|_| {
+                        Err(ArbError::Provider(ProviderError::Transport(
+                            "getMultipleAccounts split worker panicked".into(),
+                        )))
+                    })?;
+                    Ok::<_, ArbError>((left, right))
+                })?;
+                let (left_slot, left) = left;
+                let (right_slot, right) = right;
+                let mut merged = left;
+                merged.extend(right);
+                Ok((Slot(left_slot.0.max(right_slot.0)), merged))
+            }
+        }
+    }
+
     /// Returns the raw per-key results plus the latest RPC context slot,
     /// chunked at Solana's 100-account `getMultipleAccounts` limit with bounded
-    /// parallel batches on large cold-start hydrations.
+    /// parallel batches on large cold-start hydrations. A chunk that still
+    /// fails after adaptive splitting yields `None` for its keys (partial
+    /// progress) unless every chunk failed, in which case the error
+    /// propagates for registry failover.
     fn get_multiple(&self, keys: &[Pubkey]) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
-        const MAX_ACCOUNTS_PER_BATCH: usize = 100;
-        const MAX_PARALLEL_BATCHES: usize = 4;
+        // 50 (not Solana's 100 max): 100-key responses of large bin/tick
+        // arrays intermittently exceed provider decode/compute budgets and
+        // fall into adaptive splitting; 50-key chunks succeed outright far
+        // more often and still parallelize across the wave below.
+        const MAX_ACCOUNTS_PER_BATCH: usize = 50;
+        // Issue up to 16 chunks in one parallel wave. Sequential waves of
+        // 4 guaranteed different RPC context slots per wave (seconds
+        // apart), which made same-slot (`MAX_SLOT_SKEW=0`) bundles
+        // impossible for >100-key hydrations; one concurrent wave lands
+        // every chunk inside (usually) the same slot window, and is also
+        // strictly faster. The provider registry still failovers whole
+        // requests on total failure.
+        const MAX_PARALLEL_BATCHES: usize = 16;
         if keys.is_empty() {
             return Ok((Slot(0), Vec::new()));
         }
         let received_at_ns = arb_types::now_unix_ns();
-        let fetch_chunk = |chunk: &[Pubkey]| -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
-            let response = self
-                .rpc
-                .get_multiple_accounts_with_commitment(chunk, self.commitment)
-                .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
-
-            let slot = Slot(response.context.slot);
-            if response.value.len() != chunk.len() {
-                return Err(ArbError::Provider(ProviderError::Transport(format!(
-                    "getMultipleAccounts returned {} values for {} requested keys",
-                    response.value.len(),
-                    chunk.len()
-                ))));
-            }
-            let snapshots = response
-                .value
-                .into_iter()
-                .zip(chunk.iter())
-                .map(|(account, key)| {
-                    account.map(|account| AccountSnapshot {
-                        pubkey: *key,
-                        owner: account.owner,
-                        data: Arc::from(account.data.as_slice()),
-                        slot,
-                        write_version: WriteVersion(0),
-                        provider: self.provider.clone(),
-                        received_at_ns,
-                    })
-                })
-                .collect();
-            Ok((slot, snapshots))
-        };
 
         if keys.len() <= MAX_ACCOUNTS_PER_BATCH {
-            return fetch_chunk(keys);
+            return self.fetch_chunk_adaptive(keys, received_at_ns);
         }
 
-        let mut latest_slot = Slot(0);
-        let mut all_snapshots = Vec::with_capacity(keys.len());
         let chunks: Vec<&[Pubkey]> = keys.chunks(MAX_ACCOUNTS_PER_BATCH).collect();
+        let chunk_lens: Vec<usize> = chunks.iter().map(|chunk| chunk.len()).collect();
+        let mut results: Vec<ArbResult<(Slot, Vec<Option<AccountSnapshot>>)>> =
+            Vec::with_capacity(chunks.len());
         for wave in chunks.chunks(MAX_PARALLEL_BATCHES) {
-            let results: Vec<ArbResult<(Slot, Vec<Option<AccountSnapshot>>)>> =
+            let wave_results: Vec<ArbResult<(Slot, Vec<Option<AccountSnapshot>>)>> =
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = wave
                         .iter()
-                        .map(|chunk| scope.spawn(|| fetch_chunk(chunk)))
+                        .map(|chunk| {
+                            scope.spawn(|| self.fetch_chunk_adaptive(chunk, received_at_ns))
+                        })
                         .collect();
                     handles
                         .into_iter()
@@ -226,13 +354,19 @@ impl RpcFetcher {
                         })
                         .collect()
                 });
-            for result in results {
-                let (slot, snapshots) = result?;
-                latest_slot = Slot(latest_slot.0.max(slot.0));
-                all_snapshots.extend(snapshots);
-            }
+            results.extend(wave_results);
         }
-        Ok((latest_slot, all_snapshots))
+        let (latest_slot, snapshots, failures) = merge_chunk_results(results, &chunk_lens)?;
+        if failures > 0 {
+            warn!(
+                failed_chunks = failures,
+                total_chunks = chunk_lens.len(),
+                requested = keys.len(),
+                present = snapshots.iter().filter(|s| s.is_some()).count(),
+                "partial getMultipleAccounts hydration: failed chunks left missing for next round"
+            );
+        }
+        Ok((latest_slot, snapshots))
     }
 }
 
@@ -579,7 +713,7 @@ pub(crate) fn new_rpc(url: &str, timeout: Duration) -> RpcClient {
     RpcClient::new_with_timeout_and_commitment(
         url.to_string(),
         timeout,
-        CommitmentConfig::confirmed(),
+        CommitmentConfig::processed(),
     )
 }
 
@@ -729,6 +863,56 @@ mod rpc_provider_tests {
             assert!(!id.to_string().contains("secret"));
             assert!(!id.to_string().contains("password"));
         }
+    }
+
+    #[test]
+    fn merge_chunk_results_keeps_partial_progress_and_fails_only_on_total_failure() {
+        // RUN14 shadow blocker regression: one failing chunk in a large
+        // hydration must not discard successful chunks.
+        let key = Pubkey::new_unique();
+        let snap = arb_provider::snapshot_from_parts(
+            key,
+            Pubkey::default(),
+            vec![1u8],
+            42,
+            1,
+            ProviderId::new("http:test"),
+        );
+        let results = vec![
+            Ok((Slot(42), vec![Some(snap.clone()), None])),
+            Err(ArbError::Provider(ProviderError::Transport(
+                "chunk down".into(),
+            ))),
+            Ok((Slot(43), vec![Some(snap.clone())])),
+        ];
+        let (slot, merged, failures) = merge_chunk_results(results, &[2, 3, 1]).expect("partial");
+        assert_eq!(slot, Slot(43));
+        assert_eq!(failures, 1);
+        assert_eq!(merged.len(), 6);
+        assert!(merged[0].is_some());
+        assert!(merged[1].is_none());
+        assert!(
+            merged[2..5].iter().all(Option::is_none),
+            "failed chunk keys missing"
+        );
+        assert!(merged[5].is_some());
+
+        // Total failure propagates so registry failover engages.
+        let err = merge_chunk_results(
+            vec![
+                Err(ArbError::Provider(ProviderError::Transport("a".into()))),
+                Err(ArbError::Provider(ProviderError::Transport("b".into()))),
+            ],
+            &[2, 2],
+        )
+        .expect_err("total failure must propagate");
+        assert!(err.to_string().contains("b"), "last error wins: {err}");
+
+        // All-success path is unchanged.
+        let (slot, merged, failures) =
+            merge_chunk_results(vec![Ok((Slot(7), vec![Some(snap)]))], &[1]).expect("ok");
+        assert_eq!((slot, failures), (Slot(7), 0));
+        assert_eq!(merged.len(), 1);
     }
 
     #[test]

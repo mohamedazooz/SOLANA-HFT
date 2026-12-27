@@ -238,6 +238,9 @@ impl KaminoKlendAdapter {
                     | ExtensionType::TokenMetadata
                     | ExtensionType::TransferHook
                     | ExtensionType::DefaultAccountState
+                    | ExtensionType::Pausable
+                    | ExtensionType::ScaledUiAmount
+                    | ExtensionType::CpiGuard
             );
             if !supported {
                 return Err(ArbError::Protocol(format!(
@@ -296,6 +299,20 @@ impl KaminoKlendAdapter {
                     if bool::from(confidential.auto_approve_new_accounts) {
                         return Err(ArbError::Protocol(format!(
                             "Kamino liquidity mint {} auto-approves confidential accounts",
+                            snapshot.pubkey
+                        )));
+                    }
+                }
+                // Pausable is admitted only while unpaused (a paused mint
+                // rejects every transfer, including flash borrow/repay);
+                // ScaledUiAmount and CpiGuard are passive for raw amounts.
+                ExtensionType::Pausable => {
+                    let config = mint
+                        .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
+                        .map_err(|error| protocol_err("Kamino pausable extension decode", error))?;
+                    if config.paused.0 != 0 {
+                        return Err(ArbError::Protocol(format!(
+                            "Kamino liquidity mint {} is paused (Pausable extension); transfers would fail",
                             snapshot.pubkey
                         )));
                     }

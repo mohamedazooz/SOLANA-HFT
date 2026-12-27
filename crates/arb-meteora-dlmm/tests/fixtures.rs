@@ -94,6 +94,30 @@ fn token_2022_mint_bytes_with_unmodeled_extension(
     data
 }
 
+fn token_2022_mint_bytes_paused() -> Vec<u8> {
+    use spl_token_2022::extension::{
+        pausable::PausableConfig, BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+    };
+    use spl_token_2022::state::Mint;
+
+    let len = ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::Pausable])
+        .expect("mint len");
+    let mut data = vec![0u8; len];
+    {
+        let mut state =
+            StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).expect("uninitialized");
+        state.base.is_initialized = true;
+        state.base.decimals = 6;
+        state.pack_base();
+        state.init_account_type().expect("account type");
+        let config = state
+            .init_extension::<PausableConfig>(true)
+            .expect("pausable config");
+        config.paused = true.into();
+    }
+    data
+}
+
 fn token_2022_mint_bytes_with_transfer_hook(supply: u64, decimals: u8) -> Vec<u8> {
     let mut data = classic_mint_bytes(supply, decimals);
     data.extend_from_slice(&[0u8; 83]);
@@ -1153,6 +1177,45 @@ fn quote_crosses_the_minus_seventy_to_minus_seventy_one_array_boundary_downward(
 }
 
 #[test]
+fn boundary_truncated_walk_requires_bitmap_extension_instead_of_illiquidity() {
+    // RUN14 follow-up: active array is 511 (last internal array). A Y->X
+    // quote larger than array 511's Y liquidity exhausts the loaded arrays
+    // because commons stops at the internal bitmap edge without an
+    // extension. The adapter must demand the extension account (whose
+    // arrays 512+ may hold the missing liquidity), not report the pool
+    // as illiquid.
+    let active_bin = 70 * 511;
+    let f = custom_fixture(
+        active_bin,
+        &[(511, vec![(active_bin, 0, 100, Q64_64_ONE)])],
+        |_| {},
+        None,
+        None,
+    );
+    let ext_key = commons::derive_bin_array_bitmap_extension(f.pool).0;
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_000, SwapForY::Y_TO_X)
+        .expect_err("exhausting the boundary array without extension must reject");
+    assert!(
+        err.to_string().contains(&ext_key.to_string()),
+        "expected MissingAccount for bitmap extension {ext_key}, got: {err}"
+    );
+
+    // Same shape away from the boundary stays a plain liquidity rejection:
+    // active array 0, quote exceeds its liquidity, no truncation involved.
+    let f = custom_fixture(0, &[(0, vec![(0, 0, 100, Q64_64_ONE)])], |_| {}, None, None);
+    let err = f
+        .adapter
+        .quote_exact_in(&f.pool, &f.view, 1_000, SwapForY::Y_TO_X)
+        .expect_err("exhausting internal liquidity must reject");
+    assert!(
+        !err.to_string().contains("required account"),
+        "internal exhaustion must not demand the extension account, got: {err}"
+    );
+}
+
+#[test]
 fn bitmap_extension_serves_negative_arrays_below_the_base_bitmap() {
     // Active id -35910 is the first bin of array -513, outside the base
     // bitmap (which covers arrays -512..=511). The extension's negative
@@ -1812,7 +1875,11 @@ fn token_2022_unsupported_extensions_and_malformed_tlv_are_rejected() {
 }
 
 #[test]
-fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
+fn token_2022_pausable_and_scaled_ui_extensions_are_supported_in_live_state() {
+    // Pausable (unpaused) and ScaledUiAmount are passive for raw-amount
+    // quoting: ScaledUiAmount scales display amounts only, and an
+    // unpaused mint transfers normally. Both must quote. A *paused* mint
+    // rejects every transfer on-chain, so it stays fail-closed.
     let f = build_fixture(false);
     let lb_pair = f
         .adapter
@@ -1823,11 +1890,7 @@ fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
     let mut lb_data = LB_PAIR_DISC.to_vec();
     lb_data.extend_from_slice(bytemuck::bytes_of(&lb_pair_mod));
 
-    for ext in [
-        spl_token_2022::extension::ExtensionType::Pausable,
-        spl_token_2022::extension::ExtensionType::ScaledUiAmount,
-    ] {
-        let mint_data = token_2022_mint_bytes_with_unmodeled_extension(ext);
+    let view_with_mint = |mint_data: Vec<u8>| {
         let mut snaps = f
             .view
             .keys()
@@ -1843,17 +1906,35 @@ fn token_2022_pausable_and_scaled_ui_extensions_are_recognized_and_rejected() {
                 snapshot.owner = spl_token_2022::ID;
             }
         }
+        view_from(snaps)
+    };
 
-        let error = f
+    for ext in [
+        spl_token_2022::extension::ExtensionType::Pausable,
+        spl_token_2022::extension::ExtensionType::ScaledUiAmount,
+    ] {
+        let mint_data = token_2022_mint_bytes_with_unmodeled_extension(ext);
+        let quote = f
             .adapter
-            .quote_exact_in(&f.pool, &view_from(snaps), 1_000, SwapForY::X_TO_Y)
-            .expect_err("unmodeled Token-2022 extensions must fail closed");
-        let message = error.to_string();
-        assert!(
-            message.contains("unsupported Token-2022 extension") && message.contains(&format!("{ext:?}")),
-            "extension must be decoded and rejected by name, not treated as malformed TLV: {message}"
-        );
+            .quote_exact_in(&f.pool, &view_with_mint(mint_data), 1_000, SwapForY::X_TO_Y)
+            .unwrap_or_else(|e| panic!("{ext:?} in live state must be supported: {e}"));
+        assert!(quote.amount_out > 0, "{ext:?} quote must produce output");
     }
+
+    let error = f
+        .adapter
+        .quote_exact_in(
+            &f.pool,
+            &view_with_mint(token_2022_mint_bytes_paused()),
+            1_000,
+            SwapForY::X_TO_Y,
+        )
+        .expect_err("a paused mint must fail closed");
+    let message = error.to_string();
+    assert!(
+        message.contains("paused (Pausable extension)"),
+        "paused mint must be rejected by name: {message}"
+    );
 }
 
 #[test]
@@ -2505,4 +2586,142 @@ fn active_limit_order_bin_is_reported_as_a_breakpoint() {
         .quote_exact_in(&fixture.pool, &fixture.view, edge - 1, SwapForY::X_TO_Y)
         .expect("quote one unit before the limit-order bin edge");
     assert!(at_edge.amount_out > before_edge.amount_out);
+}
+
+fn build_multi_bin_fixture(bin_count: usize) -> Fixture {
+    assert!((1..=70).contains(&bin_count));
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let bin_array_index = 0i64;
+    let bin_array_key = commons::derive_bin_array_pda(pool, bin_array_index).0;
+    let mut bin_array: BinArray = zeroed();
+    bin_array.index = bin_array_index;
+    bin_array.lb_pair = pool;
+    for i in 0..bin_count {
+        let bin = bin_array.get_bin_mut(i as i32).expect("bin inside array 0");
+        bin.amount_x = 1_000_000 + (i as u64) * 50_000;
+        bin.amount_y = 1_000_000 + (i as u64) * 50_000;
+        bin.price = 0;
+    }
+    let mut bin_array_data = BIN_ARRAY_DISC.to_vec();
+    bin_array_data.extend_from_slice(bytemuck::bytes_of(&bin_array));
+
+    let snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(
+            &mint_x,
+            &SPL_TOKEN_ID,
+            classic_mint_bytes(1_000_000_000_000, 6),
+        ),
+        snap(
+            &mint_y,
+            &SPL_TOKEN_ID,
+            classic_mint_bytes(1_000_000_000_000, 6),
+        ),
+        snap(
+            &lb_pair.reserve_x,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&pool, &mint_x, 1_000_000_000_000),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&pool, &mint_y, 1_000_000_000_000),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(&bin_array_key, &adapter.program_id(), bin_array_data),
+    ];
+
+    Fixture {
+        adapter,
+        pool,
+        bin_array_key,
+        view: view_from(snaps),
+    }
+}
+
+#[test]
+fn dlmm_swap_boundary_capacities_into_enumerates_6_16_20_32_40_bins_and_reports_truncation() {
+    for count in [6usize, 16, 20, 32, 40] {
+        let fx = build_multi_bin_fixture(count);
+        let mut exact = vec![0u128; count];
+        let fill_exact = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut exact,
+        );
+        assert_eq!(fill_exact.written, count, "count={count}");
+        assert!(
+            !fill_exact.truncated,
+            "exact buffer must not truncate at {count}"
+        );
+        assert!(
+            exact.windows(2).all(|w| w[0] < w[1]),
+            "boundaries must be strictly ascending for {count}"
+        );
+
+        let mut larger = vec![0u128; count + 8];
+        let fill_larger = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut larger,
+        );
+        assert_eq!(fill_larger.written, count);
+        assert!(!fill_larger.truncated);
+        assert_eq!(&larger[..count], &exact[..]);
+
+        let mut smaller = vec![0u128; count - 1];
+        let fill_small = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut smaller,
+        );
+        assert_eq!(fill_small.written, count - 1);
+        assert!(
+            fill_small.truncated,
+            "smaller buffer must report truncation at {count}"
+        );
+        assert_eq!(&smaller[..], &exact[..count - 1]);
+
+        let mut empty = [];
+        let fill_empty = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut empty,
+        );
+        assert_eq!(fill_empty.written, 0);
+        assert!(
+            fill_empty.truncated,
+            "empty buffer with live bins must report truncation"
+        );
+
+        let mut legacy = [0u128; 4];
+        let legacy_count =
+            fx.adapter
+                .swap_boundary_capacities(&fx.pool, &fx.view, SwapForY::Y_TO_X, &mut legacy);
+        assert_eq!(legacy_count, 4);
+        assert_eq!(&legacy[..], &exact[..4]);
+    }
 }

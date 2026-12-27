@@ -13,21 +13,26 @@ use arb_damm_v2::{
 };
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
+use arb_meteora_damm_v1::DammV1Adapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_meteora_dlmm_pro::DlmmProAdapter;
 use arb_protocol_interface::{
-    DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
+    AdapterVerificationStatus, DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter,
+    PoolMechanism,
 };
 use arb_pump::PumpFunAdapter;
 use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CLMM_PROGRAM_ID,
     CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
 };
+use arb_raydium_amm_v4::AmmV4Adapter;
+use arb_raydium_stable::StableAdapter;
 use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
     derive_leg_direction,
-    optimizer::{optimize_loan_amount_with_tip, SizingBounds},
+    optimizer::{optimize_loan_amount_fast, SizingBounds},
     ArbLoop, ExternalCosts, LegDirection, RouteHop,
 };
 use arb_tx::{
@@ -41,7 +46,7 @@ use arb_types::{
 use commons::dlmm::accounts::LbPair;
 use klend_interface::state::Reserve;
 use serde_json::Value;
-use solana_account_decoder_client_types::UiAccountEncoding;
+use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
 use solana_client::rpc_client::RpcClient;
 use solana_client::rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig};
 use solana_client::rpc_filter::{Memcmp, RpcFilterType};
@@ -58,6 +63,11 @@ use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
 const DEFAULT_MAX_PRICE_AGE_MS: u64 = arb_config::DEFAULT_MAX_PRICE_AGE_MS;
+/// Hard ceiling for Kamino reserve oracle-price age in the scanner. A
+/// configured `MAX_PRICE_AGE_MS` above this is clamped, never honored:
+/// stale reserve prices must reject valuation instead of being silently
+/// accepted at a looser bound.
+const MAX_KAMINO_PRICE_AGE_SECS: u64 = 120;
 const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 
@@ -259,6 +269,7 @@ mod run;
 mod simulation;
 mod smoke;
 mod snapshot;
+mod spot_filter;
 
 pub use cu_probe::run_cu_probe;
 pub use run::run;
@@ -297,7 +308,7 @@ use simulation::{
 use smoke::run_devnet_smoke;
 use snapshot::{
     ensure_pool_unchanged, fetch_snapshot_view, live_or_rpc_snapshot_view, merge_discovered_keys,
-    recover_account_store_batched, warm_snapshot_providers,
+    recover_account_store_watermark, warm_snapshot_providers,
 };
 
 #[cfg(test)]

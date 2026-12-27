@@ -6,10 +6,7 @@
 use arb_errors::{ArbError, ArbResult};
 use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
-use arb_ingestion::{
-    normalize_yellowstone_update, AccountUpdate, DataFeedProvider, FeedEvent, StreamSourceKind,
-    YellowstoneAccountNotice,
-};
+use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent};
 use solana_pubkey::Pubkey;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
@@ -84,6 +81,10 @@ pub(crate) fn try_recover_degraded(
         }
     }
     *feed_state = FeedState::Rebuilding;
+    // New epoch: pre-fault WS observations must not make the rebuilt
+    // HTTP snapshot `bundle_live`-eligible. Keys re-enter the observed
+    // set only via payloads applied after recovery.
+    bot.sync_confirmed_live_keys();
     Metrics::inc(&bot.metrics.backpressure_rebuilds_total);
     match bot.rebuild_snapshot() {
         Ok(()) => {
@@ -161,7 +162,11 @@ pub(crate) fn process_account_updates(
         if let Err(err) = bot.pipeline.publish(update) {
             // C1: Drain backlog, mark uncertain, trigger immediate internal HTTP rebuild
             // rather than leaving trading wedged until a WS reconnect!
-            let _ = bot.pipeline.drain();
+            let drained = bot.pipeline.drain();
+            debug!(
+                dropped = drained.len(),
+                "drained ingestion pipeline after backpressure"
+            );
             bot.store
                 .mark_uncertain_external(format!("ingestion pipeline backpressure: {err}"));
             Metrics::inc(&bot.metrics.state_uncertain);
@@ -186,15 +191,6 @@ pub(crate) fn process_account_updates(
         if !bot.dedup.accept_identical(&update) {
             continue;
         }
-        let source = if update.provider.0.as_ref() == "yellowstone-grpc" {
-            StreamSourceKind::YellowstoneGrpc
-        } else {
-            StreamSourceKind::RpcWebSocket
-        };
-        if bot.normalizer.ingest(source, update.clone()).is_none() {
-            continue;
-        }
-
         let update_pubkey = update.pubkey;
         let update_slot = update.slot;
         let update_owner = update.owner;
@@ -246,16 +242,14 @@ pub(crate) fn process_account_updates(
                 pubkey = %update_pubkey,
                 slot = update_slot,
                 owner = %update_owner,
-                source = ?source,
+                source = "rpc_websocket",
                 error = %err,
                 "account update rejected"
             );
             continue;
         }
         Metrics::observe(&bot.metrics.state_update_latency, state_started.elapsed());
-        if source == StreamSourceKind::RpcWebSocket {
-            bot.record_ws_account_update(update_pubkey, update_owner, &update_data);
-        }
+        bot.record_ws_account_update(update_pubkey, update_owner, &update_data);
         if prev_slot.is_none_or(|s| update_slot >= s) {
             bot.dirty_keys.insert(update_pubkey);
         }
@@ -272,28 +266,20 @@ pub(crate) fn process_account_updates(
 
     // Account notifications from a multiplexed WS stream can precede the Clock
     // sysvar notification for that same slot by a few milliseconds. Wait briefly
-    // so `AccountStore::bundle_live` sees `clock_slot == head_slot`.
+    // so the route bundle can align to the Clock watermark within the configured
+    // staleness bound without mixing account slots.
     let apply_catchup_update = |bot: &mut Bot, update: AccountUpdate| {
         if !bot.dedup.accept_identical(&update) {
             return;
         }
-        let source = if update.provider.0.as_ref() == "yellowstone-grpc" {
-            StreamSourceKind::YellowstoneGrpc
-        } else {
-            StreamSourceKind::RpcWebSocket
-        };
-        if bot.normalizer.ingest(source, update.clone()).is_some() {
-            let key = update.pubkey;
-            let slot = update.slot;
-            let owner = update.owner;
-            let data = std::sync::Arc::clone(&update.data);
-            if bot.store.apply(update).is_ok() {
-                if source == StreamSourceKind::RpcWebSocket {
-                    bot.record_ws_account_update(key, owner, &data);
-                }
-                if bot.store.get(&key).is_none_or(|s| slot >= s.slot.0) {
-                    bot.dirty_keys.insert(key);
-                }
+        let key = update.pubkey;
+        let slot = update.slot;
+        let owner = update.owner;
+        let data = std::sync::Arc::clone(&update.data);
+        if bot.store.apply(update).is_ok() {
+            bot.record_ws_account_update(key, owner, &data);
+            if bot.store.get(&key).is_none_or(|s| slot >= s.slot.0) {
+                bot.dirty_keys.insert(key);
             }
         }
     };
@@ -402,27 +388,28 @@ fn clamp_account_subscription_limit(value: Option<&str>) -> usize {
         .clamp(1, HARD_MAX_ACCOUNT_SUBS)
 }
 
-/// gRPC account-event budget before WebSocket drain (ADR 0004 §3).
-pub(crate) fn grpc_event_cap(max_events: usize, reserve_min: usize, reserve_bps: u32) -> usize {
-    let from_bps = max_events
-        .saturating_mul(reserve_bps as usize)
-        .saturating_div(10_000);
-    reserve_min.max(from_bps).min(max_events).max(1)
+/// accountSubscribe burst size between pacing sleeps. Default 3 keeps the
+/// burst at or below the provider's documented 10 requests/second budget
+/// once ACK latency is included.
+const DEFAULT_WS_SUBSCRIBE_BURST: usize = 3;
+const HARD_MAX_WS_SUBSCRIBE_BURST: usize = 10;
+const DEFAULT_WS_SUBSCRIBE_PACING_MS: u64 = 300;
+const HARD_MAX_WS_SUBSCRIBE_PACING_MS: u64 = 5_000;
+
+fn clamp_ws_subscribe_burst(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|burst| *burst > 0)
+        .unwrap_or(DEFAULT_WS_SUBSCRIBE_BURST)
+        .clamp(1, HARD_MAX_WS_SUBSCRIBE_BURST)
 }
 
-fn drain_grpc_nonblocking(
-    grpc_rx: &crossbeam_channel::Receiver<AccountUpdate>,
-    out: &mut Vec<FeedEvent>,
-    max_events: usize,
-    cap: usize,
-) {
-    while out.len() < max_events && out.len() < cap {
-        match grpc_rx.try_recv() {
-            Ok(update) => out.push(FeedEvent::Account(update)),
-            Err(crossbeam_channel::TryRecvError::Empty) => break,
-            Err(crossbeam_channel::TryRecvError::Disconnected) => break,
-        }
-    }
+fn clamp_ws_subscribe_pacing_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|pacing| *pacing > 0)
+        .unwrap_or(DEFAULT_WS_SUBSCRIBE_PACING_MS)
+        .clamp(1, HARD_MAX_WS_SUBSCRIBE_PACING_MS)
 }
 
 fn drain_websocket_shards(
@@ -468,18 +455,11 @@ pub(crate) struct ShardedAccountFeed {
     subscribed: BTreeSet<Pubkey>,
     shard_by_key: HashMap<Pubkey, usize>,
     max_account_subscriptions: usize,
-    grpc_updates: Option<crossbeam_channel::Receiver<AccountUpdate>>,
-    grpc_event_reserve_min: usize,
-    grpc_event_reserve_bps: u32,
-}
-
-#[allow(dead_code)]
-pub(crate) fn ingest_grpc_notice(
-    tx: &crossbeam_channel::Sender<AccountUpdate>,
-    notice: YellowstoneAccountNotice,
-) -> ArbResult<()> {
-    tx.try_send(normalize_yellowstone_update(notice))
-        .map_err(|_| ArbError::Ingestion(arb_errors::IngestionError::Backpressure))
+    /// Optional wall-clock bound for subscription bursts (set from the
+    /// process `--max-runtime-secs` budget). Checked between chunks so a
+    /// long hydration burst cannot park the engine past its budget; the
+    /// ingestion layer additionally bounds each acknowledgement wait.
+    subscribe_deadline: Option<Instant>,
 }
 
 impl ShardedAccountFeed {
@@ -505,23 +485,12 @@ impl ShardedAccountFeed {
             max_account_subscriptions: clamp_account_subscription_limit(
                 std::env::var("WS_MAX_ACCOUNT_SUBS").ok().as_deref(),
             ),
-            grpc_updates: None,
-            grpc_event_reserve_min: 4,
-            grpc_event_reserve_bps: 3_000,
+            subscribe_deadline: None,
         })
     }
 
-    pub(crate) fn with_grpc_feed_budget(mut self, reserve_min: usize, reserve_bps: u32) -> Self {
-        self.grpc_event_reserve_min = reserve_min;
-        self.grpc_event_reserve_bps = reserve_bps;
-        self
-    }
-
-    pub(crate) fn with_grpc_updates(
-        mut self,
-        receiver: crossbeam_channel::Receiver<AccountUpdate>,
-    ) -> Self {
-        self.grpc_updates = Some(receiver);
+    pub(crate) fn with_subscribe_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.subscribe_deadline = deadline;
         self
     }
 
@@ -548,8 +517,27 @@ impl ShardedAccountFeed {
             ));
         }
 
+        let subscribe_burst =
+            clamp_ws_subscribe_burst(std::env::var("WS_SUBSCRIBE_BURST").ok().as_deref());
+        let subscribe_pacing_ms =
+            clamp_ws_subscribe_pacing_ms(std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref());
         let mut rest = fresh.as_slice();
         while !rest.is_empty() {
+            if self
+                .subscribe_deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                // Routine budget deferral, not a fault: the caller
+                // retries the remaining keys next cycle.
+                info!(
+                    remaining = rest.len(),
+                    subscribed = self.subscribed.len(),
+                    "WebSocket subscribe deadline reached; deferring remaining keys to a later cycle"
+                );
+                return Err(ArbError::Ingestion(
+                    arb_errors::IngestionError::Backpressure,
+                ));
+            }
             let index = match last_available_shard(&self.counts, self.shard_size) {
                 Some(index) => index,
                 None => {
@@ -563,9 +551,12 @@ impl ShardedAccountFeed {
                 }
             };
             let room = self.shard_size.saturating_sub(self.counts[index]);
-            // Keep accountSubscribe burst rate under 10 req/s (Helius free/basic tier)
-            // without forcing undersized 100-key shards that blow connection limits.
-            let take = rest.len().min(room.max(1)).min(4);
+            // Keep accountSubscribe bursts at or below the provider's
+            // documented 10 requests/second budget. The default burst of
+            // 3 keys per 300ms (WS_SUBSCRIBE_BURST / WS_SUBSCRIBE_PACING_MS)
+            // leaves room for ACK latency and avoids turning one delayed
+            // acknowledgement into a failed 40-account shard.
+            let take = rest.len().min(room.max(1)).min(subscribe_burst);
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
@@ -574,7 +565,7 @@ impl ShardedAccountFeed {
                 self.shard_by_key.insert(*key, index);
             }
             if !tail.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(450));
+                std::thread::sleep(std::time::Duration::from_millis(subscribe_pacing_ms));
             }
             rest = tail;
         }
@@ -653,18 +644,7 @@ impl ShardedAccountFeed {
         max_events: usize,
     ) -> ArbResult<Vec<FeedEvent>> {
         let mut out = Vec::new();
-        if let Some(grpc_rx) = &self.grpc_updates {
-            let reserved = grpc_event_cap(
-                max_events,
-                self.grpc_event_reserve_min,
-                self.grpc_event_reserve_bps,
-            );
-            drain_grpc_nonblocking(grpc_rx, &mut out, max_events, reserved);
-        }
         drain_websocket_shards(&mut self.shards, timeout, &mut out, max_events)?;
-        if let Some(grpc_rx) = &self.grpc_updates {
-            drain_grpc_nonblocking(grpc_rx, &mut out, max_events, max_events);
-        }
         if out.len() < max_events {
             drain_websocket_shards(
                 &mut self.shards,
@@ -677,9 +657,7 @@ impl ShardedAccountFeed {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_with_grpc_only(
-        receiver: crossbeam_channel::Receiver<AccountUpdate>,
-    ) -> Self {
+    pub(crate) fn test_empty() -> Self {
         Self {
             shards: Vec::new(),
             counts: Vec::new(),
@@ -689,9 +667,7 @@ impl ShardedAccountFeed {
             subscribed: BTreeSet::new(),
             shard_by_key: HashMap::new(),
             max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
-            grpc_updates: Some(receiver),
-            grpc_event_reserve_min: 4,
-            grpc_event_reserve_bps: 3_000,
+            subscribe_deadline: None,
         }
     }
 }
@@ -728,6 +704,40 @@ mod feed_batch_barrier_tests {
     }
 
     #[test]
+    fn ws_subscribe_burst_and_pacing_default_and_clamp() {
+        // Regression: pacing was hardcoded (3 per 300ms) and the documented
+        // WS_SUBSCRIBE_PACING_MS setting had no effect on this feed.
+        assert_eq!(clamp_ws_subscribe_burst(None), 3);
+        assert_eq!(clamp_ws_subscribe_burst(Some("0")), 3);
+        assert_eq!(clamp_ws_subscribe_burst(Some("5")), 5);
+        assert_eq!(clamp_ws_subscribe_burst(Some("999")), 10);
+        assert_eq!(clamp_ws_subscribe_burst(Some("bad")), 3);
+
+        assert_eq!(clamp_ws_subscribe_pacing_ms(None), 300);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("0")), 300);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("450")), 450);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("999999")), 5_000);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("bad")), 300);
+    }
+
+    #[test]
+    fn subscribe_deadline_in_the_past_defers_without_touching_shards() {
+        let mut feed = ShardedAccountFeed::test_empty()
+            .with_subscribe_deadline(Some(Instant::now() - std::time::Duration::from_secs(1)));
+        let result = feed.subscribe(&[Pubkey::new_unique()]);
+        assert!(
+            matches!(
+                result,
+                Err(ArbError::Ingestion(
+                    arb_errors::IngestionError::Backpressure
+                ))
+            ),
+            "expected deadline backpressure, got {result:?}"
+        );
+        assert_eq!(feed.account_subscription_count(), 0);
+    }
+
+    #[test]
     fn queued_disconnect_invalidates_earlier_account_batches_only() {
         let events = vec![
             FeedEvent::AccountBatch(Vec::new()),
@@ -742,43 +752,6 @@ mod feed_batch_barrier_tests {
         assert!(has_disconnect_after(&events, 0));
         assert!(!has_disconnect_after(&events, 1));
         assert!(!has_disconnect_after(&events, 2));
-    }
-
-    #[test]
-    fn grpc_event_cap_matches_adr_defaults() {
-        assert_eq!(super::grpc_event_cap(8, 4, 3_000), 4);
-        assert_eq!(super::grpc_event_cap(1, 4, 3_000), 1);
-        assert_eq!(super::grpc_event_cap(100, 4, 3_000), 30);
-        assert_eq!(super::grpc_event_cap(16, 4, 3_000), 4);
-    }
-
-    #[test]
-    fn next_events_drains_grpc_before_starving_reserved_budget() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut feed = ShardedAccountFeed::test_with_grpc_only(rx);
-        let key = Pubkey::new_unique();
-        for wv in 0..6u64 {
-            tx.send(AccountUpdate {
-                pubkey: key,
-                owner: Pubkey::default(),
-                data: std::sync::Arc::from([wv as u8; 4]),
-                slot: 10,
-                write_version: wv,
-                provider: arb_types::ProviderId::new("yellowstone-grpc"),
-                received_at_ns: arb_types::UnixTimestampNs(wv),
-            })
-            .unwrap();
-        }
-        let events = feed
-            .next_events(std::time::Duration::ZERO, 4)
-            .expect("grpc drain");
-        assert_eq!(events.len(), 4);
-        assert!(
-            events
-                .iter()
-                .all(|event| matches!(event, FeedEvent::Account(_))),
-            "reserved slice must come from gRPC channel"
-        );
     }
 
     #[test]

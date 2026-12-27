@@ -912,6 +912,55 @@ fn append_dont_front_account(
     Ok(())
 }
 
+/// Pre-simulation token-flow auditor (RUN14 Priority Zero).
+///
+/// `legs[idx]` is `(amount_out, consumed_input)` for hop `idx` and
+/// `min_amounts_out[idx]` is the on-chain floor passed to that hop's swap.
+/// For exact-in chaining, hop `idx+1` spends a *fixed* `consumed_input`;
+/// therefore hop `idx`'s floor must be at least that amount, and hop
+/// `idx+1`'s consumed input must equal hop `idx`'s quoted output. A
+/// slippage-discounted intermediate floor passes hop `idx` and then fails
+/// hop `idx+1`'s first token transfer with `insufficient funds` — this
+/// audit rejects that shape before any instruction is built or simulated,
+/// with the hop indices and amounts needed to classify the failure.
+pub fn audit_token_flow_continuity(legs: &[(u64, u64)], min_amounts_out: &[u64]) -> ArbResult<()> {
+    let reject = |reason: String| {
+        Err(ArbError::Risk(
+            arb_errors::RiskRejection::TransactionConstraints(reason),
+        ))
+    };
+    if legs.is_empty() || legs.len() != min_amounts_out.len() {
+        return reject(format!(
+            "token_flow_audit: leg/min-output length mismatch legs={} mins={}",
+            legs.len(),
+            min_amounts_out.len()
+        ));
+    }
+    for (idx, ((amount_out, _consumed), min_out)) in legs.iter().zip(min_amounts_out).enumerate() {
+        if *min_out > *amount_out {
+            return reject(format!(
+                "token_flow_audit: hop {idx} min_amount_out {min_out} exceeds quote output {amount_out}"
+            ));
+        }
+        if let Some((next_out, next_consumed)) = legs.get(idx + 1) {
+            let _ = next_out;
+            if *next_consumed != *amount_out {
+                return reject(format!(
+                    "token_flow_audit: hop {} fixed input {next_consumed} != hop {idx} quote output {amount_out}",
+                    idx + 1
+                ));
+            }
+            if *min_out < *next_consumed {
+                return reject(format!(
+                    "token_flow_audit: hop {idx} min_amount_out {min_out} < hop {} fixed input {next_consumed} (prev quote output {amount_out}); delivery in [min, quote) would fail the next hop with insufficient funds",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compose the full flash-loan arbitrage transaction with explicit signature fee
 /// configuration and optional Jito `jitodontfront` sandwich protection account.
 #[allow(clippy::too_many_arguments)]
@@ -964,6 +1013,14 @@ pub fn compose_flash_arb_with_options(
             ),
         ));
     }
+    // Token-flow audit: hop A's floor must cover hop B's fixed input.
+    audit_token_flow_continuity(
+        &[
+            (plan.leg_a.amount_out, plan.leg_a.consumed_input),
+            (plan.leg_b.amount_out, plan.leg_b.consumed_input),
+        ],
+        &[min_amount_out_a, min_amount_out_b],
+    )?;
     validate_composition_cost_caps(
         priority_fee_lamports,
         tip.as_ref().map(|t| t.lamports),
@@ -1163,6 +1220,14 @@ pub fn compose_multi_hop_flash_arb(
         }
         expected_input = quote.amount_out;
     }
+    // Token-flow audit over the whole chain (pre-simulation): every
+    // non-closing floor must cover the next hop's fixed input.
+    let leg_flow: Vec<(u64, u64)> = plan
+        .legs
+        .iter()
+        .map(|leg| (leg.amount_out, leg.consumed_input))
+        .collect();
+    audit_token_flow_continuity(&leg_flow, min_amounts_out)?;
     if accounts.intermediate_atas.len() != hop_count - 1 {
         return Err(ArbError::Routing(format!(
             "intermediate_atas len {} != expected {}",
@@ -1375,6 +1440,35 @@ mod tests {
     use solana_instruction::AccountMeta;
     use solana_keypair_4::Signer as KeypairSigner;
     use solana_sdk::sysvar::clock::ID as CLOCK_ID;
+
+    #[test]
+    fn token_flow_audit_rejects_discounted_intermediate_floor_both_directions() {
+        // RUN14 regression, CLMM->DLMM and DLMM->CLMM shapes are the same
+        // chain arithmetic: hop1 output 1_000_000, hop2 fixed input
+        // 1_000_000, hop1 floor discounted 30 bps to 997_000 must reject
+        // before simulation instead of failing hop2 with insufficient funds.
+        let coherent = [
+            (900_000u64, 50u64),
+            (1_000_000u64, 900_000u64),
+            (2_000_000u64, 1_000_000u64),
+        ];
+        // Exact intermediate floors pass.
+        assert!(audit_token_flow_continuity(&coherent, &[900_000, 1_000_000, 1_900_000]).is_ok());
+        // 30 bps discounted first floor (897_300) rejects with hop indices.
+        let err = audit_token_flow_continuity(&coherent, &[897_300, 1_000_000, 1_900_000])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("token_flow_audit"), "{err}");
+        assert!(err.contains("hop 0"), "{err}");
+        assert!(err.contains("hop 1"), "{err}");
+        // Discounted second floor rejects too.
+        assert!(audit_token_flow_continuity(&coherent, &[900_000, 997_000, 1_900_000]).is_err());
+        // Broken quote continuity (next consumed != prev output) rejects.
+        let broken = [(900_000u64, 50u64), (1_000_000u64, 800_000u64)];
+        assert!(audit_token_flow_continuity(&broken, &[900_000, 1_000_000]).is_err());
+        // Floor above quote rejects.
+        assert!(audit_token_flow_continuity(&coherent, &[900_001, 1_000_000, 1_900_000]).is_err());
+    }
 
     #[test]
     fn associated_token_create_instruction_uses_canonical_idempotent_accounts() {

@@ -40,6 +40,26 @@ pub(crate) fn is_incoherent_snapshot_error(err: &ArbError) -> bool {
     )
 }
 
+/// Routine market/economics rejections (simulation gate, risk bounds,
+/// empty pools, marginal-profit screens) are expected scanning outcomes,
+/// not engine faults: they log at INFO and must not count toward
+/// consecutive-failure kill-switch accounting.
+pub(crate) fn is_routine_rejection(
+    err: &ArbError,
+    classified: &arb_errors::ClassifiedRejection,
+) -> bool {
+    matches!(err, ArbError::Risk(_) | ArbError::Simulation(_))
+        || matches!(
+            classified.code,
+            "insufficient_bin_array_coverage"
+                | "no_initialized_tick_in_range"
+                | "below_minimum_trade_size"
+                | "quote_snapshot_drift"
+                | "marginal_spread"
+                | "flash_fee_not_covered_by_marginal_prices"
+        )
+}
+
 pub(crate) fn log_cycle_report(report: &CycleReport, audit: &AuditLogger) {
     let outcome_tag = match &report.outcome {
         ExecutionOutcome::Submitted { .. } => "submitted",

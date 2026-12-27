@@ -15,8 +15,15 @@ this file is the verified top-level map.
    optional simulation (`SCAN_SIMULATE=1` + `SCAN_SIMULATION_PAYER`).
 
 Both surfaces share one quoting surface (`DexAdapter::quote_exact_in`), one
-sizing core (`arb-strategy::graph`), one cost model (`arb-strategy::costs` +
-`ExternalCosts`), and one transaction composer (`arb-tx`).
+cost model (`arb-strategy::costs` + `ExternalCosts`), and one transaction
+composer (`arb-tx`). Note on sizing surfaces: 2-pool `loop_eval.rs` and
+`cu_probe.rs` call `arb-strategy::optimizer::optimize_loan_amount_with_tip`,
+while multi-hop `engine.rs` and `scan_multi/evaluation.rs` (including 2-pool
+scanner routes) call `arb-strategy::graph::converge_multi_hop_tip_with_sizing_scored_and_impact_limit`.
+Both run bounded multi-size exact-quote searches seeded by analytical/boundary
+candidates (the single-shot `optimize_analytical_route` API exists in
+`arb-strategy::analytical` and is invoked as a seed, not as the sole decision
+maker).
 
 ## Engine cycle (apps/bot/src/cycle.rs)
 

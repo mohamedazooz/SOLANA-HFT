@@ -16,7 +16,7 @@
 
 use crate::evaluation::{expected_value, marginal_spread_filter, SpreadVerdict};
 use crate::segments::{
-    collect_stack_breakpoints, interval_interior_samples, SegmentHop,
+    collect_breakpoints_into, interval_interior_samples_into, BreakpointCollection, SegmentHop,
     INTERVAL_SAMPLES_PER_INTERVAL, MAX_INTERVAL_SAMPLES,
 };
 use crate::single_bin::{
@@ -24,7 +24,7 @@ use crate::single_bin::{
 };
 use crate::{
     convert_costs_conservative, derive_leg_direction, evaluate_loop, evaluate_loop_with_directions,
-    resolve_loop_directions, ArbLoop, ArbPlan, ExternalCosts,
+    probe_loop_economics, resolve_loop_directions, ArbLoop, ArbPlan, ExternalCosts,
 };
 use arb_errors::{ArbError, ArbResult};
 use arb_protocol_interface::{
@@ -34,6 +34,7 @@ use arb_types::SnapshotView;
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 use solana_pubkey::Pubkey;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -117,6 +118,87 @@ fn is_better_score(candidate: (i128, i128), current: Option<(i128, i128)>) -> bo
     current.is_none_or(|best| candidate > best)
 }
 
+/// Canonical candidate winner check: higher `(ev, conservative_net)` wins,
+/// breaking exact score ties by preferring the **smaller** borrow principal.
+fn is_better_candidate(
+    candidate_score: (i128, i128),
+    candidate_amount: u64,
+    current_score: Option<(i128, i128)>,
+    current_amount: Option<u64>,
+) -> bool {
+    match (current_score, current_amount) {
+        (Some(best_score), Some(best_amount)) => {
+            candidate_score > best_score
+                || (candidate_score == best_score && candidate_amount < best_amount)
+        }
+        _ => true,
+    }
+}
+
+/// Reusable scratch buffers for allocation-free steady-state borrow sizing.
+/// Safe across threads (pass per-thread or per-worker `&mut SizingScratch`).
+#[derive(Debug, Default, Clone)]
+pub struct SizingScratch {
+    breakpoints: Vec<u64>,
+    inverted_breakpoints: Vec<u64>,
+    boundary_candidates: Vec<u64>,
+    interval_knots: Vec<u64>,
+    knots_tmp: Vec<u64>,
+    interval_samples: Vec<u64>,
+    segment_analytic: Vec<u64>,
+    global_candidates: Vec<u64>,
+    candidates: Vec<u64>,
+    geo_intervals: Vec<(u64, u64)>,
+    seen_amounts: HashSet<u64>,
+    seen_tmp: HashSet<u64>,
+    boundary_seen: HashSet<u64>,
+    evaluated_sizes: Vec<(u64, i128)>,
+    sorted_evals: Vec<(u64, (i128, i128))>,
+    secondary_peaks: Vec<(u64, i128)>,
+    infeasible_reason_counts: HashMap<String, usize>,
+}
+
+impl SizingScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self) {
+        self.breakpoints.clear();
+        self.inverted_breakpoints.clear();
+        self.boundary_candidates.clear();
+        self.interval_knots.clear();
+        self.knots_tmp.clear();
+        self.interval_samples.clear();
+        self.segment_analytic.clear();
+        self.global_candidates.clear();
+        self.candidates.clear();
+        self.geo_intervals.clear();
+        self.seen_amounts.clear();
+        self.seen_tmp.clear();
+        self.boundary_seen.clear();
+        self.evaluated_sizes.clear();
+        self.sorted_evals.clear();
+        self.secondary_peaks.clear();
+        self.infeasible_reason_counts.clear();
+    }
+}
+
+thread_local! {
+    static THREAD_SIZING_SCRATCH: RefCell<SizingScratch> = RefCell::new(SizingScratch::new());
+}
+
+fn with_sizing_scratch<R>(f: impl FnOnce(&mut SizingScratch) -> R) -> R {
+    THREAD_SIZING_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut local = SizingScratch::new();
+            f(&mut local)
+        }
+    })
+}
+
 /// Result of a successful bounded sizing search.
 #[derive(Debug, Clone)]
 pub struct SizingReport {
@@ -151,6 +233,20 @@ pub struct SizingReport {
     /// True when the winning amount came from an interior exact-quote probe
     /// between two neighboring real breakpoints.
     pub refined: bool,
+    /// True when segment boundary collection was truncated by an adapter buffer
+    /// or route breakpoint cap, so global optimality over all segments cannot
+    /// be claimed from boundaries alone.
+    pub boundaries_truncated: bool,
+    /// True when at least one hop reported unsupported boundary enumeration,
+    /// so `boundaries_complete` is `false` even if `0` boundaries were returned.
+    pub boundaries_unsupported: bool,
+    /// True when all hops supported boundary enumeration without truncation.
+    pub boundaries_complete: bool,
+    /// True ONLY when global optimality over the domain is justified
+    /// (exhaustive evaluation of the feasible domain, or complete boundaries
+    /// with verified-unimodal single-segment convergence and zero skipped
+    /// candidates). Always false when boundary coverage is incomplete.
+    pub globally_optimal: bool,
     /// Compact feasible search results: `(loan_amount, scored_net)`. Bounded
     /// by the evaluation budget. Used to re-rank the best K sizes by EV.
     pub evaluated_sizes: Vec<(u64, i128)>,
@@ -231,10 +327,12 @@ impl SizingReport {
     }
 }
 
-/// Solve the route's optimal principal analytically, then request exactly one
-/// protocol quote for that selected size. No candidate ladder, binary search,
-/// grid, local refinement, or quote-at-many-sizes fallback is permitted.
-pub fn optimize_loan_amount_analytical(
+/// Shared analytical solve for the two-leg loop: derives leg directions,
+/// converts fixed external costs (excluding any modeled dynamic tip) into
+/// loan-mint raw units, and runs the segmented-curve solver. `best_effort`
+/// returns the proven maximizer even when modeled profit is not positive.
+#[allow(clippy::too_many_arguments)]
+fn solve_analytical_loop(
     loop_def: &ArbLoop,
     flash_source: &dyn FlashLoanSource,
     dex: &dyn DexAdapter,
@@ -242,14 +340,8 @@ pub fn optimize_loan_amount_analytical(
     bounds: SizingBounds,
     costs: &ExternalCosts,
     tip_policy: Option<crate::analytical::ProfitSharePolicy>,
-) -> ArbResult<SizingReport> {
-    let started = Instant::now();
-    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
-        return Err(ArbError::Optimizer(format!(
-            "invalid analytical sizing bounds [{}, {}]",
-            bounds.min_loan_amount, bounds.max_loan_amount
-        )));
-    }
+    best_effort: bool,
+) -> ArbResult<crate::analytical::AnalyticalSizing> {
     let direction_a = derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)?;
     let direction_b = derive_leg_direction(
         dex,
@@ -282,18 +374,53 @@ pub fn optimize_loan_amount_analytical(
             swap_for_y: direction_b.swap_for_y,
         },
     ];
-    let analytic =
-        crate::analytical::optimize_analytical_route(crate::analytical::AnalyticalRouteRequest {
-            hops: &analytic_hops,
-            flash_reserve: &loop_def.flash_reserve,
-            flash_source,
-            dex,
-            view,
-            min_loan_amount: bounds.min_loan_amount,
-            max_loan_amount: bounds.max_loan_amount,
-            fixed_external_cost_raw,
-            tip_policy,
-        })?;
+    let request = crate::analytical::AnalyticalRouteRequest {
+        hops: &analytic_hops,
+        flash_reserve: &loop_def.flash_reserve,
+        flash_source,
+        dex,
+        view,
+        min_loan_amount: bounds.min_loan_amount,
+        max_loan_amount: bounds.max_loan_amount,
+        fixed_external_cost_raw,
+        tip_policy,
+    };
+    if best_effort {
+        crate::analytical::optimize_analytical_route_best_effort(request)
+    } else {
+        crate::analytical::optimize_analytical_route(request)
+    }
+}
+
+/// Solve the route's optimal principal analytically, then request exactly one
+/// protocol quote for that selected size. No candidate ladder, binary search,
+/// grid, local refinement, or quote-at-many-sizes fallback is permitted.
+pub fn optimize_loan_amount_analytical(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+) -> ArbResult<SizingReport> {
+    let started = Instant::now();
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid analytical sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let analytic = solve_analytical_loop(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        costs,
+        tip_policy,
+        false,
+    )?;
     let plan = evaluate_loop(
         loop_def,
         flash_source,
@@ -318,8 +445,251 @@ pub fn optimize_loan_amount_analytical(
         max_safe_input: analytic.loan_amount,
         elapsed_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
         refined: false,
+        boundaries_truncated: false,
+        boundaries_unsupported: false,
+        boundaries_complete: true,
+        globally_optimal: false,
         evaluated_sizes: vec![(analytic.loan_amount, best_net_after_fees)],
     })
+}
+
+/// Exact-quote budget of the legacy bounded search used only as the fast
+/// path's fallback when no proven analytical maximizer exists.
+pub const FAST_SIZING_FALLBACK_BUDGET: usize = 48;
+/// Exact quotes probed on the analytical fast path: the continuous root and
+/// its ±1..±4 raw-unit neighbors (integer rounding can shift the exact
+/// argmax by a few raw units; `evaluated + infeasible` never exceeds 9).
+pub const FAST_SIZING_MAX_QUOTES: usize = 9;
+
+/// Fast production sizing: proven analytical maximizer plus at most 9 exact
+/// quotes at the root's raw-unit neighbors, scored identically to
+/// [`optimize_loan_amount_with_tip`] (pool fees inside the quotes, Kamino
+/// flash fee and minimum, fixed external costs, dynamic Jito tip). When the
+/// analytical solver cannot prove a maximum (missing/incomplete curve
+/// profile, uncovered domain, or every neighbor quote infeasible), falls
+/// back to the bounded exact-quote engine capped at
+/// [`FAST_SIZING_FALLBACK_BUDGET`] evaluations regardless of the caller's
+/// `max_candidates` (0 selects the cap). The exact quote remains the
+/// admission authority; the continuous root is never executable by itself.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_loan_amount_fast(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    depth_utilization_bps: u64,
+    depth_safety_bps: u64,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+) -> ArbResult<SizingReport> {
+    with_sizing_scratch(|scratch| {
+        optimize_loan_amount_fast_scratch(
+            loop_def,
+            flash_source,
+            dex,
+            view,
+            bounds,
+            max_candidates,
+            depth_utilization_bps,
+            depth_safety_bps,
+            costs,
+            tip_policy,
+            scratch,
+        )
+    })
+}
+
+/// Scratch-reusing form of [`optimize_loan_amount_fast`].
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_loan_amount_fast_scratch(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    depth_utilization_bps: u64,
+    depth_safety_bps: u64,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+    scratch: &mut SizingScratch,
+) -> ArbResult<SizingReport> {
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid fast sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    if let Some(policy) = tip_policy {
+        if policy.max_tip_lamports < policy.min_tip_lamports {
+            return Err(ArbError::Optimizer(
+                "dynamic tip cap is below the configured minimum".into(),
+            ));
+        }
+    }
+    let started = Instant::now();
+    let lo = bounds.min_loan_amount;
+    let hi = match flash_source.flash_loan_max_amount(&loop_def.flash_reserve, view) {
+        Some(avail) => avail.min(bounds.max_loan_amount),
+        None => bounds.max_loan_amount,
+    };
+    let depth_capped_max = if hi >= lo {
+        match analytical_depth_cap(loop_def, dex, view, depth_utilization_bps, depth_safety_bps) {
+            Some(cap) if cap < lo => {
+                return Err(ArbError::Optimizer(format!(
+                    "configured depth utilization cap {cap} is below minimum loan amount {lo}"
+                )));
+            }
+            Some(cap) if cap < hi => Some(cap),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let effective_hi = depth_capped_max.unwrap_or(hi);
+    let effective_bounds = if hi >= lo {
+        SizingBounds {
+            min_loan_amount: lo,
+            max_loan_amount: effective_hi,
+        }
+    } else {
+        bounds
+    };
+    if hi >= lo {
+        if let Ok(analytic) = solve_analytical_loop(
+            loop_def,
+            flash_source,
+            dex,
+            view,
+            effective_bounds,
+            costs,
+            tip_policy,
+            true,
+        ) {
+            let root = analytic.loan_amount;
+            if (lo..=effective_hi).contains(&root) {
+                if let Ok(resolved) = resolve_loop_directions(loop_def, dex, view) {
+                    let mut best_plan: Option<ArbPlan> = None;
+                    let mut best_score: Option<(i128, i128)> = None;
+                    let mut evaluated = 0usize;
+                    let mut infeasible = 0usize;
+                    let mut evaluated_sizes: Vec<(u64, i128)> = Vec::new();
+                    let mut min_profitable: Option<u64> = None;
+                    let mut max_profitable: Option<u64> = None;
+                    let mut max_safe: u64 = 0;
+                    let amounts = neighbor_amounts(root, lo, effective_hi);
+                    for amount in amounts {
+                        match evaluate_loop_with_directions(
+                            loop_def,
+                            &resolved,
+                            flash_source,
+                            dex,
+                            view,
+                            amount,
+                            costs,
+                        ) {
+                            Ok(plan) => {
+                                evaluated += 1;
+                                let score = match tip_policy {
+                                    Some(policy) => score_economics_with_tip(
+                                        &loop_def.loan_mint,
+                                        plan.gross_profit_raw,
+                                        plan.net_profit_raw,
+                                        policy,
+                                    )?,
+                                    None => (plan.net_profit_raw, plan.net_profit_raw),
+                                };
+                                max_safe = max_safe.max(amount);
+                                if score.0 > 0 {
+                                    min_profitable =
+                                        Some(min_profitable.map_or(amount, |m| m.min(amount)));
+                                    max_profitable =
+                                        Some(max_profitable.map_or(amount, |m| m.max(amount)));
+                                }
+                                evaluated_sizes.push((amount, score.0));
+                                if is_better_candidate(
+                                    score,
+                                    amount,
+                                    best_score,
+                                    best_plan.as_ref().map(|p| p.loan_amount),
+                                ) {
+                                    best_score = Some(score);
+                                    best_plan = Some(plan);
+                                }
+                            }
+                            Err(_) => infeasible += 1,
+                        }
+                    }
+                    if let (Some(plan), Some(score)) = (best_plan, best_score) {
+                        return Ok(SizingReport {
+                            evaluated,
+                            infeasible,
+                            skipped_by_budget: 0,
+                            total_candidates: evaluated + infeasible,
+                            depth_capped_max,
+                            analytic_estimate: Some(root),
+                            min_profitable_input: min_profitable,
+                            max_profitable_input: max_profitable,
+                            best_net_after_fees: score.0,
+                            max_safe_input: max_safe,
+                            elapsed_ns: u64::try_from(started.elapsed().as_nanos())
+                                .unwrap_or(u64::MAX),
+                            refined: true,
+                            boundaries_truncated: false,
+                            boundaries_unsupported: false,
+                            boundaries_complete: true,
+                            globally_optimal: false,
+                            evaluated_sizes,
+                            plan,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let fallback_budget = if max_candidates == 0 {
+        FAST_SIZING_FALLBACK_BUDGET
+    } else {
+        max_candidates.min(FAST_SIZING_FALLBACK_BUDGET).max(1)
+    };
+    let mut report = optimize_loan_amount_with_tip_scratch(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        effective_bounds,
+        fallback_budget,
+        depth_utilization_bps,
+        depth_safety_bps,
+        costs,
+        tip_policy,
+        scratch,
+    )?;
+    report.depth_capped_max = depth_capped_max.or(report.depth_capped_max);
+    Ok(report)
+}
+
+/// Root plus raw-unit neighbors ±1..±4 clipped to `[lo, hi]`, root first,
+/// deduplicated. At most [`FAST_SIZING_MAX_QUOTES`] amounts.
+pub(crate) fn neighbor_amounts(root: u64, lo: u64, hi: u64) -> Vec<u64> {
+    let mut amounts = Vec::with_capacity(FAST_SIZING_MAX_QUOTES);
+    let push = |amount: u64, amounts: &mut Vec<u64>| {
+        if amount >= lo && amount <= hi && !amounts.contains(&amount) {
+            amounts.push(amount);
+        }
+    };
+    push(root, &mut amounts);
+    for delta in 1..=4u64 {
+        if let Some(lower) = root.checked_sub(delta) {
+            push(lower, &mut amounts);
+        }
+        if let Some(upper) = root.checked_add(delta) {
+            push(upper, &mut amounts);
+        }
+    }
+    amounts
 }
 
 /// Liquidity-aware sizing hints derived from both legs' depth profiles.
@@ -330,9 +700,17 @@ struct SizingHint {
     depth_cap: u128,
     /// Linearized equalization estimate of the optimal size.
     analytic_estimate: Option<u64>,
-    /// Loan-size candidates at discrete boundaries of either pool leg.
-    boundary_candidates: Vec<u64>,
-    segment_analytic_candidates: Vec<u64>,
+}
+
+fn is_monotonic_liquidity_error(error: &ArbError) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("pool out of liquidity")
+        || message.contains("no bin array with liquidity")
+        || message.contains("no initialized tick in range")
+        || message.contains("insufficient bin array")
+        || message.contains("insufficient tick liquidity")
+        || message.contains("exceeds bin depth")
+        || message.contains("insufficient reserve liquidity")
 }
 
 /// Public max-net-profit wrapper over the bounded exact-quote candidate search.
@@ -350,20 +728,23 @@ pub fn optimize_loan_amount(
     max_candidates: usize,
     costs: &ExternalCosts,
 ) -> ArbResult<SizingReport> {
-    optimize_loan_amount_scored(
-        loop_def,
-        flash_source,
-        dex,
-        view,
-        ScoredSizingOptions {
+    with_sizing_scratch(|scratch| {
+        let eval = ProbeEvaluator::<fn(&ArbPlan) -> ArbResult<(i128, i128)>>::NetOnly;
+        optimize_loan_amount_engine(
+            loop_def,
+            flash_source,
+            dex,
+            view,
             bounds,
             max_candidates,
-            depth_utilization_bps: 10_000,
-            depth_safety_bps: 10_000,
+            10_000,
+            10_000,
             costs,
-            score: |plan: &ArbPlan| Ok((plan.net_profit_raw, plan.net_profit_raw)),
-        },
-    )
+            None,
+            eval,
+            scratch,
+        )
+    })
 }
 
 /// Production sizing: exact protocol quotes over a bounded candidate set,
@@ -385,40 +766,46 @@ pub fn optimize_loan_amount_with_tip(
     costs: &ExternalCosts,
     tip_policy: Option<crate::analytical::ProfitSharePolicy>,
 ) -> ArbResult<SizingReport> {
-    let score = |plan: &ArbPlan| -> ArbResult<(i128, i128)> {
-        let Some(policy) = tip_policy else {
-            return Ok((plan.net_profit_raw, plan.net_profit_raw));
-        };
+    with_sizing_scratch(|scratch| {
+        optimize_loan_amount_with_tip_scratch(
+            loop_def,
+            flash_source,
+            dex,
+            view,
+            bounds,
+            max_candidates,
+            depth_utilization_bps,
+            depth_safety_bps,
+            costs,
+            tip_policy,
+            scratch,
+        )
+    })
+}
+
+/// Same as [`optimize_loan_amount_with_tip`], reusing caller-owned [`SizingScratch`]
+/// buffers to avoid repeated setup/candidate allocations across routes.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_loan_amount_with_tip_scratch(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    depth_utilization_bps: u64,
+    depth_safety_bps: u64,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+    scratch: &mut SizingScratch,
+) -> ArbResult<SizingReport> {
+    if let Some(policy) = tip_policy {
         if policy.max_tip_lamports < policy.min_tip_lamports {
             return Err(ArbError::Optimizer(
                 "dynamic tip cap is below the configured minimum".into(),
             ));
         }
-        let tip = crate::evaluation::dynamic_tip_lamports(
-            plan.gross_profit_raw,
-            policy.profit_bps,
-            Some(policy.raw_per_lamport),
-            policy.max_tip_lamports,
-        )?;
-        let tip = if tip == 0 {
-            0
-        } else {
-            tip.max(policy.min_tip_lamports)
-                .min(policy.max_tip_lamports)
-        };
-        let tip_raw = convert_costs_conservative(
-            tip,
-            &plan.loop_def.loan_mint,
-            Some(policy.raw_per_lamport),
-        )?;
-        let tip_raw = i128::try_from(tip_raw).map_err(|_| {
-            ArbError::Optimizer("dynamic tip cost exceeds the signed profit domain".into())
-        })?;
-        let net_after_tip = plan.net_profit_raw.checked_sub(tip_raw).ok_or_else(|| {
-            ArbError::Optimizer("net profit underflow while scoring dynamic tip".into())
-        })?;
-        Ok((net_after_tip, net_after_tip))
-    };
+    }
     if marginal_spread_filter(
         loop_def,
         dex,
@@ -432,19 +819,23 @@ pub fn optimize_loan_amount_with_tip(
             bounds.min_loan_amount, bounds.max_loan_amount
         )));
     }
-    optimize_loan_amount_scored(
+    let eval = match tip_policy {
+        Some(policy) => ProbeEvaluator::<fn(&ArbPlan) -> ArbResult<(i128, i128)>>::WithTip(policy),
+        None => ProbeEvaluator::NetOnly,
+    };
+    optimize_loan_amount_engine(
         loop_def,
         flash_source,
         dex,
         view,
-        ScoredSizingOptions {
-            bounds,
-            max_candidates,
-            depth_utilization_bps,
-            depth_safety_bps,
-            costs,
-            score,
-        },
+        bounds,
+        max_candidates,
+        depth_utilization_bps,
+        depth_safety_bps,
+        costs,
+        tip_policy,
+        eval,
+        scratch,
     )
 }
 
@@ -463,6 +854,23 @@ pub fn optimize_loan_amount_scored<F>(
 where
     F: Fn(&ArbPlan) -> ArbResult<(i128, i128)>,
 {
+    with_sizing_scratch(|scratch| {
+        optimize_loan_amount_scored_scratch(loop_def, flash_source, dex, view, options, scratch)
+    })
+}
+
+/// Same as [`optimize_loan_amount_scored`], reusing caller-owned [`SizingScratch`].
+pub fn optimize_loan_amount_scored_scratch<F>(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    options: ScoredSizingOptions<'_, F>,
+    scratch: &mut SizingScratch,
+) -> ArbResult<SizingReport>
+where
+    F: Fn(&ArbPlan) -> ArbResult<(i128, i128)>,
+{
     let ScoredSizingOptions {
         bounds,
         max_candidates,
@@ -471,6 +879,110 @@ where
         costs,
         score,
     } = options;
+    optimize_loan_amount_engine(
+        loop_def,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        max_candidates,
+        depth_utilization_bps,
+        depth_safety_bps,
+        costs,
+        None,
+        ProbeEvaluator::Custom(&score),
+        scratch,
+    )
+}
+
+enum ProbeEvaluator<'a, F> {
+    NetOnly,
+    WithTip(crate::analytical::ProfitSharePolicy),
+    Custom(&'a F),
+}
+
+fn score_economics_with_tip(
+    loan_mint: &Pubkey,
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+    policy: crate::analytical::ProfitSharePolicy,
+) -> ArbResult<(i128, i128)> {
+    if policy.max_tip_lamports < policy.min_tip_lamports {
+        return Err(ArbError::Optimizer(
+            "dynamic tip cap is below the configured minimum".into(),
+        ));
+    }
+    let tip = crate::evaluation::dynamic_tip_lamports(
+        gross_profit_raw,
+        policy.profit_bps,
+        Some(policy.raw_per_lamport),
+        policy.max_tip_lamports,
+    )?;
+    let tip = if tip == 0 {
+        0
+    } else {
+        tip.max(policy.min_tip_lamports)
+            .min(policy.max_tip_lamports)
+    };
+    let tip_raw = convert_costs_conservative(tip, loan_mint, Some(policy.raw_per_lamport))?;
+    let tip_raw = i128::try_from(tip_raw).map_err(|_| {
+        ArbError::Optimizer("dynamic tip cost exceeds the signed profit domain".into())
+    })?;
+    let net_after_tip = net_profit_raw.checked_sub(tip_raw).ok_or_else(|| {
+        ArbError::Optimizer("net profit underflow while scoring dynamic tip".into())
+    })?;
+    Ok((net_after_tip, net_after_tip))
+}
+
+fn insert_sorted_eval(sorted: &mut Vec<(u64, (i128, i128))>, amount: u64, score: (i128, i128)) {
+    let idx = sorted.partition_point(|(a, _)| *a < amount);
+    if idx < sorted.len() && sorted[idx].0 == amount {
+        sorted[idx].1 = score;
+    } else {
+        sorted.insert(idx, (amount, score));
+    }
+}
+
+fn has_interior_knot(knots: &[u64], left: u64, right: u64) -> bool {
+    let idx = knots.partition_point(|&k| k <= left);
+    idx < knots.len() && knots[idx] < right
+}
+
+fn integer_golden_cut(low: u64, high: u64, use_hi: bool) -> Option<u64> {
+    if high <= low.saturating_add(1) {
+        return None;
+    }
+    let span = u128::from(high - low);
+    let num = if use_hi { 2_584u128 } else { 1_597u128 };
+    let offset = arb_math::mul_div_floor(span, num, 4_181).ok()?;
+    let mut point = low.checked_add(u64::try_from(offset).ok()?)?;
+    if point <= low {
+        point = low.checked_add(1)?;
+    }
+    if point >= high {
+        point = high.checked_sub(1)?;
+    }
+    (point > low && point < high).then_some(point)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_loan_amount_engine<'a, F>(
+    loop_def: &ArbLoop,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    depth_utilization_bps: u64,
+    depth_safety_bps: u64,
+    costs: &ExternalCosts,
+    tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+    evaluator: ProbeEvaluator<'a, F>,
+    scratch: &mut SizingScratch,
+) -> ArbResult<SizingReport>
+where
+    F: Fn(&ArbPlan) -> ArbResult<(i128, i128)>,
+{
     if bounds.min_loan_amount == 0 {
         return Err(ArbError::Optimizer(
             "sizing bounds: min_loan_amount must be >= 1".into(),
@@ -487,27 +999,174 @@ where
             "sizing bounds: adaptive budget requires a non-degenerate domain".into(),
         ));
     }
-    // Adaptive policy (max_candidates == 0): scale the exact-evaluation
-    // budget with the domain width (log2), clamped to a finite range so the
-    // search always terminates with bounded CPU and memory.
-    let budget = if max_candidates == 0 {
+
+    scratch.reset();
+    let max_candidates = if max_candidates == 0 {
         adaptive_candidate_budget(bounds.max_loan_amount - bounds.min_loan_amount)
     } else {
         max_candidates
     };
-    let max_candidates = budget;
 
     let started_at = Instant::now();
-    let hint = depth_sizing_hint(
+    let lo = bounds.min_loan_amount;
+    let hi = bounds.max_loan_amount;
+    let flash_avail = flash_source.flash_loan_max_amount(&loop_def.flash_reserve, view);
+    let mut effective_hi = match flash_avail {
+        Some(avail) if avail >= lo => hi.min(avail),
+        Some(_) => lo,
+        None => hi,
+    };
+
+    let resolved_directions = resolve_loop_directions(loop_def, dex, view);
+    let mut best_amount: Option<u64> = None;
+    let mut best_score: Option<(i128, i128)> = None;
+    let mut infeasible = 0usize;
+    let mut evaluated = 0usize;
+    let mut budget = max_candidates;
+    let mut min_profitable_input: Option<u64> = None;
+    let mut max_profitable_input: Option<u64> = None;
+    let mut max_safe_input: u64 = 0;
+    let mut first_infeasible_reason: Option<(u64, String)> = None;
+    let mut highest_monotonic_fail: Option<u64> = None;
+
+    macro_rules! probe_one {
+        ($amt:expr) => {{
+            let amount: u64 = $amt;
+            let res: ArbResult<Option<(i128, i128)>> = if budget == 0
+                || !scratch.seen_amounts.insert(amount)
+            {
+                Ok(None)
+            } else {
+                budget -= 1;
+                let outcome = match &resolved_directions {
+                    Ok(resolved) => match &evaluator {
+                        ProbeEvaluator::NetOnly => probe_loop_economics(
+                            loop_def,
+                            resolved,
+                            flash_source,
+                            dex,
+                            view,
+                            amount,
+                            costs,
+                        )
+                        .map(|(_, net)| (net, net)),
+                        ProbeEvaluator::WithTip(policy) => probe_loop_economics(
+                            loop_def,
+                            resolved,
+                            flash_source,
+                            dex,
+                            view,
+                            amount,
+                            costs,
+                        )
+                        .and_then(|(gross, net)| {
+                            score_economics_with_tip(&loop_def.loan_mint, gross, net, *policy)
+                        }),
+                        ProbeEvaluator::Custom(score_fn) => evaluate_loop_with_directions(
+                            loop_def,
+                            resolved,
+                            flash_source,
+                            dex,
+                            view,
+                            amount,
+                            costs,
+                        )
+                        .and_then(|plan| score_fn(&plan)),
+                    },
+                    Err(error) => {
+                        budget = 0;
+                        Err(ArbError::Routing(error.to_string()))
+                    }
+                };
+                match outcome {
+                    Ok(candidate_score) => {
+                        evaluated += 1;
+                        max_safe_input = max_safe_input.max(amount);
+                        if candidate_score.0 > 0 {
+                            min_profitable_input =
+                                Some(min_profitable_input.map_or(amount, |m| m.min(amount)));
+                            max_profitable_input =
+                                Some(max_profitable_input.map_or(amount, |m| m.max(amount)));
+                        }
+                        if is_better_candidate(candidate_score, amount, best_score, best_amount) {
+                            best_score = Some(candidate_score);
+                            best_amount = Some(amount);
+                        }
+                        scratch.evaluated_sizes.push((amount, candidate_score.0));
+                        insert_sorted_eval(&mut scratch.sorted_evals, amount, candidate_score);
+                        Ok(Some(candidate_score))
+                    }
+                    Err(error) => {
+                        if is_size_invariant_quote_error(&error, amount, lo) {
+                            budget = 0;
+                        }
+                        if is_monotonic_liquidity_error(&error) {
+                            highest_monotonic_fail =
+                                Some(highest_monotonic_fail.map_or(amount, |h| h.min(amount)));
+                        }
+                        // Only allocate reason strings when needed (first failure or
+                        // when no feasible solution has been found yet).
+                        if first_infeasible_reason.is_none() || best_amount.is_none() {
+                            let reason = error.to_string();
+                            if first_infeasible_reason.is_none() {
+                                first_infeasible_reason = Some((amount, reason.clone()));
+                            }
+                            if best_amount.is_none() && scratch.infeasible_reason_counts.len() < 16
+                            {
+                                *scratch.infeasible_reason_counts.entry(reason).or_default() += 1;
+                            }
+                        }
+                        infeasible += 1;
+                        Ok(None)
+                    }
+                }
+            };
+            res
+        }};
+    }
+
+    // Early endpoint probe & monotonic liquidity ceiling discovery: when `effective_hi`
+    // exceeds pool liquidity (e.g., partial tick coverage), find the exact feasible
+    // ceiling via binary search instead of burning Stage-1 budget on infeasible amounts.
+    if budget >= 4 && lo < effective_hi && u128::from(effective_hi - lo) + 1 > budget as u128 {
+        let _ = probe_one!(lo)?;
+        if budget > 2 {
+            let prev_mono_fail = highest_monotonic_fail;
+            let hi_res = probe_one!(effective_hi)?;
+            if hi_res.is_none() && highest_monotonic_fail != prev_mono_fail {
+                let mut low_ok = max_safe_input.max(lo);
+                let mut high_fail = effective_hi;
+                let max_ceil_probes = (budget / 8).clamp(4, 14);
+                let mut steps = 0usize;
+                while steps < max_ceil_probes && budget > 2 && low_ok.saturating_add(1) < high_fail
+                {
+                    let mid = low_ok + (high_fail - low_ok) / 2;
+                    steps += 1;
+                    if probe_one!(mid)?.is_some() {
+                        low_ok = mid;
+                    } else {
+                        high_fail = mid;
+                    }
+                }
+                effective_hi = high_fail.saturating_sub(1).max(lo);
+            }
+        }
+    }
+
+    let effective_bounds = SizingBounds {
+        min_loan_amount: lo,
+        max_loan_amount: effective_hi,
+    };
+
+    let hint = depth_sizing_hint_into(
         loop_def,
         dex,
         flash_source,
         view,
         depth_utilization_bps,
         depth_safety_bps,
+        scratch,
     );
-    let lo = bounds.min_loan_amount;
-    let hi = bounds.max_loan_amount;
     let depth_capped_max = match hint.as_ref() {
         Some(h) => {
             let capped = u64::try_from(h.depth_cap.max(u128::from(lo))).unwrap_or(hi);
@@ -515,218 +1174,617 @@ where
         }
         None => None,
     };
-    // Depth utilization still scales the reported hint, but the candidate
-    // grid always covers the caller's full [min_loan_amount, max_loan_amount].
-    let global_candidates = generate_candidates(lo, hi, max_candidates);
 
-    let mut boundary_candidates = hint
-        .as_ref()
-        .map(|h| h.boundary_candidates.clone())
-        .unwrap_or_default();
-    let inverted_breakpoints = append_segment_boundary_candidates(
+    let boundary_collection = append_segment_boundary_candidates_into(
         loop_def,
         dex,
         flash_source,
         view,
-        bounds,
-        &mut boundary_candidates,
+        effective_bounds,
+        scratch,
     );
-    let mut interval_knots = inverted_breakpoints;
-    interval_knots.extend(boundary_candidates.iter().copied());
-    if let Some(depth_hint) = depth_capped_max {
-        interval_knots.push(depth_hint);
-        if depth_hint >= lo && depth_hint <= hi {
-            boundary_candidates.push(depth_hint);
-        }
-    }
-    let interval_samples = interval_interior_samples(
-        lo,
-        hi,
-        &interval_knots,
-        INTERVAL_SAMPLES_PER_INTERVAL,
-        MAX_INTERVAL_SAMPLES,
-    );
-    boundary_candidates.sort_unstable();
-    boundary_candidates.dedup();
 
-    let mut segment_analytic_candidates = hint
-        .as_ref()
-        .map(|h| h.segment_analytic_candidates.clone())
-        .unwrap_or_default();
-    if let Some(seed) = closed_form_two_cpmm_seed(loop_def, dex, flash_source, view, bounds) {
-        segment_analytic_candidates.push(seed);
-        if seed > lo {
-            segment_analytic_candidates.push(seed - 1);
-        }
-        if seed < hi {
-            segment_analytic_candidates.push(seed + 1);
-        }
-    }
-
-    let (candidates, total_candidates) = prioritize_candidates(CandidatePriorityInputs {
-        lo,
-        hi,
-        budget: max_candidates,
-        analytic: hint.as_ref().and_then(|h| h.analytic_estimate),
-        segment_analytic: &segment_analytic_candidates,
-        boundaries: &boundary_candidates,
-        interval_samples: &interval_samples,
-        global: &global_candidates,
-    });
-
-    // Retain only the winning quote plan: rebuilding it after the search would
-    // repeat both protocol quotes for the selected amount, while storing all
-    // non-winning plans in a HashMap retains dozens of unused FeeLedgers/Vecs.
-    let mut seen_amounts: HashSet<u64> = HashSet::with_capacity(max_candidates);
-    let mut best_amount: Option<u64> = None;
-    let mut best_score: Option<(i128, i128)> = None;
-    let mut infeasible = 0usize;
-    let mut evaluated = 0usize;
-    let mut budget = max_candidates;
-
-    let mut min_profitable_input: Option<u64> = None;
-    let mut max_profitable_input: Option<u64> = None;
-    let mut max_safe_input: u64 = 0;
-    let mut evaluated_sizes: Vec<(u64, i128)> = Vec::with_capacity(max_candidates);
-    // Preserve the first quote failure. Previously all protocol/adapter errors
-    // were collapsed into an opaque `infeasible` count, hiding systemic bugs.
-    let mut first_infeasible_reason: Option<(u64, String)> = None;
-    let mut infeasible_reason_counts: HashMap<String, usize> = HashMap::new();
-
-    let resolved_directions = resolve_loop_directions(loop_def, dex, view);
-    let mut probe = |amount: u64,
-                     seen_amounts: &mut HashSet<u64>,
-                     best_amount: &mut Option<u64>,
-                     best_score: &mut Option<(i128, i128)>,
-                     min_profitable_input: &mut Option<u64>,
-                     max_profitable_input: &mut Option<u64>,
-                     max_safe_input: &mut u64,
-                     evaluated_sizes: &mut Vec<(u64, i128)>,
-                     infeasible: &mut usize,
-                     evaluated: &mut usize,
-                     budget: &mut usize|
-     -> ArbResult<()> {
-        if *budget == 0 {
-            return Ok(());
-        }
-        if !seen_amounts.insert(amount) {
-            return Ok(());
-        }
-        *budget -= 1;
-        let eval_result = match &resolved_directions {
-            Ok(resolved) => evaluate_loop_with_directions(
-                loop_def,
-                resolved,
-                flash_source,
-                dex,
-                view,
-                amount,
-                costs,
-            ),
-            Err(error) => {
-                // Loop topology / mint-identity errors are size-invariant;
-                // stop probing further candidates immediately.
-                *budget = 0;
-                Err(ArbError::Routing(error.to_string()))
-            }
-        };
-        match eval_result {
-            Ok(plan) => {
-                *evaluated += 1;
-                *max_safe_input = (*max_safe_input).max(amount);
-                let candidate_score = score(&plan)?;
-                // Profitability metadata follows the same primary objective
-                // as ranking (including the size-dependent Jito share).
-                if candidate_score.0 > 0 {
-                    *min_profitable_input =
-                        Some(min_profitable_input.map_or(amount, |m| m.min(amount)));
-                    *max_profitable_input =
-                        Some(max_profitable_input.map_or(amount, |m| m.max(amount)));
+    // Check single-segment analytic unimodality once per route.
+    let route_profile_info = match &resolved_directions {
+        Ok(resolved) => {
+            let mech_a = dex.mechanism(&loop_def.pool_a, view);
+            let mech_b = dex.mechanism(&loop_def.pool_b, view);
+            let ca = dex.analytic_curve_profile(&loop_def.pool_a, view, resolved.dir_a.swap_for_y);
+            let cb = dex.analytic_curve_profile(&loop_def.pool_b, view, resolved.dir_b.swap_for_y);
+            let seed_opt = if mech_a == PoolMechanism::ConstantProduct
+                && mech_b == PoolMechanism::ConstantProduct
+                && !pool_is_damm_v2(&loop_def.pool_a, view)
+                && !pool_is_damm_v2(&loop_def.pool_b, view)
+            {
+                match (
+                    ca.as_ref(),
+                    cb.as_ref(),
+                    known_flash_fee_fraction(
+                        flash_source.flash_fee_fraction(&loop_def.flash_reserve, view),
+                    ),
+                ) {
+                    (Some(a), Some(b), Some(ff))
+                        if a.complete
+                            && b.complete
+                            && a.segments.len() == 1
+                            && b.segments.len() == 1 =>
+                    {
+                        closed_form_two_cpmm_amount(&a.segments[0], &b.segments[0], ff)
+                            .filter(|&amt| amt >= lo && amt <= effective_hi)
+                    }
+                    _ => None,
                 }
-                if is_better_score(candidate_score, *best_score) {
-                    *best_score = Some(candidate_score);
-                    *best_amount = Some(amount);
-                }
-                evaluated_sizes.push((amount, candidate_score.0));
-            }
-            Err(error) => {
-                let reason = error.to_string();
-                // Token-extension capability is independent of principal
-                // size, and an empty-pool failure at the minimum loan size
-                // proves no larger candidate can succeed. Stop immediately
-                // instead of burning the remaining quote budget on doomed sizes.
-                if is_size_invariant_quote_error(&error, amount, bounds.min_loan_amount) {
-                    *budget = 0;
-                }
-                if first_infeasible_reason.is_none() {
-                    first_infeasible_reason = Some((amount, reason.clone()));
-                }
-                *infeasible_reason_counts.entry(reason).or_default() += 1;
-                *infeasible += 1;
-            }
-        }
-        Ok(())
-    };
-
-    for &amount in &candidates {
-        probe(
-            amount,
-            &mut seen_amounts,
-            &mut best_amount,
-            &mut best_score,
-            &mut min_profitable_input,
-            &mut max_profitable_input,
-            &mut max_safe_input,
-            &mut evaluated_sizes,
-            &mut infeasible,
-            &mut evaluated,
-            &mut budget,
-        )?;
-    }
-
-    if budget > 0 && best_amount.is_some() {
-        let mut step = ((bounds.max_loan_amount - bounds.min_loan_amount) / 4).max(1);
-        let mut improved_locally = true;
-        while budget > 0 && step >= 1 && improved_locally {
-            improved_locally = false;
-            // Re-read the best point each iteration. The previous version
-            // captured the initial best amount and kept probing around it
-            // even after a better point had been found.
-            let Some(current) = best_amount else {
-                break;
+            } else {
+                None
             };
-            let upsides = [
-                current.saturating_sub(step).max(bounds.min_loan_amount),
-                current.saturating_add(step).min(bounds.max_loan_amount),
-            ];
-            for candidate in upsides {
-                if budget == 0 {
-                    break;
-                }
-                let before = best_score;
-                probe(
-                    candidate,
-                    &mut seen_amounts,
-                    &mut best_amount,
-                    &mut best_score,
-                    &mut min_profitable_input,
-                    &mut max_profitable_input,
-                    &mut max_safe_input,
-                    &mut evaluated_sizes,
-                    &mut infeasible,
-                    &mut evaluated,
-                    &mut budget,
-                )?;
-                if best_score != before {
-                    improved_locally = true;
-                    break;
+            let mut continuous_seed: Option<u64> = None;
+            if let Some(seed) = seed_opt {
+                continuous_seed = Some(seed);
+                for delta in 0..=4u64 {
+                    let s_dn = seed.saturating_sub(delta);
+                    let s_up = seed.saturating_add(delta);
+                    if s_dn >= lo && s_dn <= effective_hi {
+                        scratch.segment_analytic.push(s_dn);
+                    }
+                    if delta > 0 && s_up >= lo && s_up <= effective_hi {
+                        scratch.segment_analytic.push(s_up);
+                    }
                 }
             }
-            if !improved_locally {
-                step /= 2;
+            let single_concave = boundary_collection.is_complete()
+                && scratch.inverted_breakpoints.is_empty()
+                && ca
+                    .as_ref()
+                    .is_some_and(|c| c.complete && c.monotone_concave && c.segments.len() == 1)
+                && cb
+                    .as_ref()
+                    .is_some_and(|c| c.complete && c.monotone_concave && c.segments.len() == 1);
+            (
+                mech_a == PoolMechanism::Unknown,
+                mech_b == PoolMechanism::Unknown,
+                single_concave,
+                continuous_seed,
+            )
+        }
+        Err(_) => (true, true, false, None),
+    };
+    let (leg_a_unknown, leg_b_unknown, curves_single_concave, continuous_seed) = route_profile_info;
+    let single_segment_verified_unimodal = curves_single_concave && tip_policy.is_none();
+
+    // Build sorted interval knots in scratch for segment coverage and unimodality checks.
+    scratch.interval_knots.clear();
+    scratch.interval_knots.push(lo);
+    scratch.interval_knots.push(effective_hi);
+    for &b in &scratch.inverted_breakpoints {
+        if b >= lo && b <= effective_hi {
+            scratch.interval_knots.push(b);
+        }
+    }
+    for &b in &scratch.boundary_candidates {
+        if b >= lo && b <= effective_hi {
+            scratch.interval_knots.push(b);
+        }
+    }
+    if let Some(depth_hint) = depth_capped_max {
+        if depth_hint >= lo && depth_hint <= effective_hi {
+            scratch.interval_knots.push(depth_hint);
+            scratch.boundary_candidates.push(depth_hint);
+        }
+    }
+    scratch.interval_knots.sort_unstable();
+    scratch.interval_knots.dedup();
+    scratch.boundary_candidates.sort_unstable();
+    scratch.boundary_candidates.dedup();
+
+    // Exhaustive domain shortcut: if every remaining unprobed integer in [lo, effective_hi]
+    // fits within the remaining budget, evaluate the entire feasible domain directly!
+    let domain_cardinality = u128::from(effective_hi - lo) + 1;
+    let remaining_unprobed_in_domain = domain_cardinality.saturating_sub(
+        u128::try_from(
+            scratch
+                .seen_amounts
+                .iter()
+                .filter(|&&a| a >= lo && a <= effective_hi)
+                .count(),
+        )
+        .unwrap_or(0),
+    );
+    let mut exhaustive_domain = false;
+    let total_candidates: usize;
+
+    if remaining_unprobed_in_domain <= budget as u128 {
+        exhaustive_domain = true;
+        total_candidates = usize::try_from(domain_cardinality).unwrap_or(usize::MAX);
+        for amount in lo..=effective_hi {
+            if budget == 0 {
+                break;
+            }
+            let _ = probe_one!(amount)?;
+        }
+    } else {
+        // Hybrid Stage 1 + Stage 2 + Stage 3 budget split
+        let refinement_budget = if budget >= 16 {
+            if single_segment_verified_unimodal {
+                (budget * 3 / 5).max(16)
+            } else {
+                (budget * 2 / 5).max(16)
+            }
+        } else {
+            0
+        };
+        let stage1_budget = budget.saturating_sub(refinement_budget).max(2).min(budget);
+
+        let interior_cap = if single_segment_verified_unimodal {
+            MAX_INTERVAL_SAMPLES.min(stage1_budget)
+        } else {
+            stage1_budget.saturating_sub(4).max(MAX_INTERVAL_SAMPLES)
+        };
+        interval_interior_samples_into(
+            lo,
+            effective_hi,
+            &scratch.interval_knots,
+            INTERVAL_SAMPLES_PER_INTERVAL,
+            interior_cap,
+            &mut scratch.knots_tmp,
+            &mut scratch.interval_samples,
+        );
+        generate_candidates_into(
+            lo,
+            effective_hi,
+            stage1_budget,
+            &mut scratch.global_candidates,
+            &mut scratch.seen_tmp,
+            &mut scratch.geo_intervals,
+        );
+        total_candidates = prioritize_candidates_into(
+            CandidatePriorityInputs {
+                lo,
+                hi: effective_hi,
+                budget: stage1_budget,
+                analytic: hint.as_ref().and_then(|h| h.analytic_estimate),
+                segment_analytic: &scratch.segment_analytic,
+                boundaries: &scratch.boundary_candidates,
+                interval_samples: &scratch.interval_samples,
+                global: &scratch.global_candidates,
+            },
+            &mut scratch.candidates,
+            &mut scratch.seen_tmp,
+        );
+
+        let mut stage1_remaining = stage1_budget;
+        for idx in 0..scratch.candidates.len() {
+            if stage1_remaining == 0 || budget == 0 {
+                break;
+            }
+            let amount = scratch.candidates[idx];
+            if !scratch.seen_amounts.contains(&amount) {
+                stage1_remaining -= 1;
+                let _ = probe_one!(amount)?;
             }
         }
     }
+
+    let stage1_best_amount = best_amount;
+
+    // Stage 3: Interior Peak Detection, Certified-Unimodal Golden Section,
+    // Plateau Gap Bisection, and Multi-Peak Adaptive Refinement.
+    if !exhaustive_domain && budget > 0 && best_amount.is_some() {
+        let mut converged_verified_unimodal = false;
+
+        if single_segment_verified_unimodal && scratch.sorted_evals.len() >= 2 {
+            // Certified single-segment unimodal mode:
+            // 1) Bracket the peak in sorted_evals and run integer-safe Golden Section.
+            let win = best_amount.unwrap_or(lo);
+            let pos = scratch
+                .sorted_evals
+                .partition_point(|(a, _)| *a < win)
+                .min(scratch.sorted_evals.len().saturating_sub(1));
+            let mut g_low = if pos > 0 {
+                scratch.sorted_evals[pos - 1].0
+            } else {
+                scratch.sorted_evals[0].0
+            };
+            let mut g_high = if pos + 1 < scratch.sorted_evals.len() {
+                scratch.sorted_evals[pos + 1].0
+            } else {
+                scratch.sorted_evals[scratch.sorted_evals.len() - 1].0
+            };
+            if g_high > g_low.saturating_add(4) {
+                let mut left_probe = integer_golden_cut(g_low, g_high, false);
+                let mut right_probe = integer_golden_cut(g_low, g_high, true);
+                let mut left_val: Option<(i128, i128)> = None;
+                let mut right_val: Option<(i128, i128)> = None;
+                while budget > 0 && g_high.saturating_sub(g_low) > 4 {
+                    let (Some(lp), Some(rp)) = (left_probe, right_probe) else {
+                        break;
+                    };
+                    if lp <= g_low || lp >= g_high || rp <= g_low || rp >= g_high {
+                        break;
+                    }
+                    if left_val.is_none() {
+                        left_val = if let Some(&(_, s)) =
+                            scratch.sorted_evals.iter().find(|(a, _)| *a == lp)
+                        {
+                            Some(s)
+                        } else {
+                            probe_one!(lp)?
+                        };
+                    }
+                    if lp == rp || budget == 0 {
+                        break;
+                    }
+                    if right_val.is_none() {
+                        right_val = if let Some(&(_, s)) =
+                            scratch.sorted_evals.iter().find(|(a, _)| *a == rp)
+                        {
+                            Some(s)
+                        } else {
+                            probe_one!(rp)?
+                        };
+                    }
+                    let (Some(ls), Some(rs)) = (left_val, right_val) else {
+                        break;
+                    };
+                    if ls >= rs {
+                        g_high = rp;
+                        right_probe = Some(lp);
+                        right_val = Some(ls);
+                        left_probe = integer_golden_cut(g_low, g_high, false);
+                        if left_probe.is_none_or(|n| n <= g_low || n >= g_high || n >= rp) {
+                            break;
+                        }
+                        left_val = None;
+                    } else {
+                        g_low = lp;
+                        left_probe = Some(rp);
+                        left_val = Some(rs);
+                        right_probe = integer_golden_cut(g_low, g_high, true);
+                        if right_probe.is_none_or(|n| n <= g_low || n >= g_high || n <= lp) {
+                            break;
+                        }
+                        right_val = None;
+                    }
+                }
+            }
+            // Exhaust remaining tiny Golden bracket [g_low, g_high] if small.
+            if g_high.saturating_sub(g_low) <= 16 {
+                for a in g_low..=g_high {
+                    if budget == 0 {
+                        break;
+                    }
+                    let _ = probe_one!(a)?;
+                }
+                converged_verified_unimodal = true;
+            }
+            // Bisect any top-plateau gaps (width > 1 where endpoint >= best - 1)
+            // to resolve integer floor/ceil rounding peaks along flat continuous tops.
+            while budget > 0 {
+                let b_score = best_score.map_or(i128::MIN, |s| s.0);
+                let b_amt = best_amount.unwrap_or(lo);
+                let mut best_gap: Option<(u64, u64, u64)> = None; // (tier_dist, width, mid)
+                for w in scratch.sorted_evals.windows(2) {
+                    let (a0, s0) = w[0];
+                    let (a1, s1) = w[1];
+                    if a1 <= a0.saturating_add(1) {
+                        continue;
+                    }
+                    let top = s0.0.max(s1.0);
+                    if top < b_score.saturating_sub(1) {
+                        continue;
+                    }
+                    let mid = a0 + (a1 - a0) / 2;
+                    let tier = if top == b_score { 2u64 } else { 1u64 };
+                    let dist = mid.abs_diff(b_amt);
+                    let cand_key = (tier, u64::MAX - dist.min(u64::MAX - 1), a1 - a0);
+                    let replace = best_gap.is_none_or(|(_, _, _)| true);
+                    if replace {
+                        let better = match best_gap {
+                            None => true,
+                            Some((prev_k1, prev_k2, _)) => {
+                                (cand_key.0, cand_key.1) > (prev_k1, prev_k2)
+                            }
+                        };
+                        if better {
+                            best_gap = Some((cand_key.0, cand_key.1, mid));
+                        }
+                    }
+                }
+                let Some((_, _, mid)) = best_gap else {
+                    break;
+                };
+                if probe_one!(mid)?.is_none() && budget == 0 {
+                    break;
+                }
+            }
+            // Sweep integer rounding neighbors outward around both best_amount and
+            // continuous_seed (so flat plateaus cannot keep the sweep away from
+            // integer rounding spikes near the continuous optimum).
+            let center = best_amount.unwrap_or(lo);
+            let b_score = best_score.map_or(i128::MIN, |s| s.0);
+            if let Some(seed) = continuous_seed {
+                if seed.abs_diff(center) > 4 {
+                    for offset in 1..=24u64 {
+                        if budget == 0 {
+                            break;
+                        }
+                        if let Some(a) = seed.checked_sub(offset).filter(|&x| x >= lo) {
+                            let _ = probe_one!(a)?;
+                        }
+                        if budget > 0 {
+                            if let Some(a) = seed.checked_add(offset).filter(|&x| x <= effective_hi)
+                            {
+                                let _ = probe_one!(a)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut left_active = center > lo;
+            let mut right_active = center < effective_hi;
+            let mut offset = 1u64;
+            while budget > 0 && (left_active || right_active) && offset <= 64 {
+                if left_active {
+                    if let Some(a) = center.checked_sub(offset).filter(|&x| x >= lo) {
+                        if let Some(s) = probe_one!(a)? {
+                            if s.0 < b_score.saturating_sub(2) {
+                                left_active = false;
+                            }
+                        } else if !scratch.seen_amounts.contains(&a) {
+                            left_active = false;
+                        }
+                    } else {
+                        left_active = false;
+                    }
+                }
+                if budget > 0 && right_active {
+                    if let Some(a) = center.checked_add(offset).filter(|&x| x <= effective_hi) {
+                        if let Some(s) = probe_one!(a)? {
+                            if s.0 < b_score.saturating_sub(2) {
+                                right_active = false;
+                            }
+                        } else if !scratch.seen_amounts.contains(&a) {
+                            right_active = false;
+                        }
+                    } else {
+                        right_active = false;
+                    }
+                }
+                offset += 1;
+            }
+        } else {
+            // Multi-segment / Non-unimodal Hybrid Refinement:
+            // Reserve a slice for secondary local peaks so multi-peak routes
+            // cannot starve a slightly lower Stage-1 shoulder that hides a higher peak.
+            let secondary_reserve = if budget >= 24 { budget / 4 } else { 0 };
+
+            // Collect distinct secondary local peaks from Stage 1 before Pass A mutates sorted_evals.
+            scratch.secondary_peaks.clear();
+            let b_amt0 = best_amount.unwrap_or(lo);
+            let evals_len = scratch.sorted_evals.len();
+            for i in 0..evals_len {
+                let (amt, sc) = scratch.sorted_evals[i];
+                if amt.abs_diff(b_amt0) <= 4 {
+                    continue;
+                }
+                let left_ok = i == 0 || sc.0 >= scratch.sorted_evals[i - 1].1 .0;
+                let right_ok = i + 1 == evals_len || sc.0 >= scratch.sorted_evals[i + 1].1 .0;
+                let strict = (i > 0 && sc.0 > scratch.sorted_evals[i - 1].1 .0)
+                    || (i + 1 < evals_len && sc.0 > scratch.sorted_evals[i + 1].1 .0);
+                let has_gap = (i > 0 && amt > scratch.sorted_evals[i - 1].0 + 1)
+                    || (i + 1 < evals_len && scratch.sorted_evals[i + 1].0 > amt + 1);
+                if left_ok && right_ok && strict && has_gap {
+                    scratch.secondary_peaks.push((amt, sc.0));
+                }
+            }
+            scratch
+                .secondary_peaks
+                .sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            // Keep up to 4 well-separated secondary peaks.
+            let mut kept_peaks = 0usize;
+            for i in 0..scratch.secondary_peaks.len() {
+                let (amt, sc) = scratch.secondary_peaks[i];
+                let too_close = scratch.secondary_peaks[..kept_peaks]
+                    .iter()
+                    .any(|&(k, _)| k.abs_diff(amt) <= 8);
+                if !too_close {
+                    scratch.secondary_peaks[kept_peaks] = (amt, sc);
+                    kept_peaks += 1;
+                    if kept_peaks == 4 {
+                        break;
+                    }
+                }
+            }
+            scratch.secondary_peaks.truncate(kept_peaks);
+            let actual_secondary_reserve = if kept_peaks == 0 {
+                0
+            } else {
+                secondary_reserve
+            };
+
+            // Pass A: Top-plateau gap bisection & verified-segment Golden Section.
+            while budget > actual_secondary_reserve {
+                let b_score = best_score.map_or(i128::MIN, |s| s.0);
+                let b_amt = best_amount.unwrap_or(lo);
+                let len = scratch.sorted_evals.len();
+                let mut best_gap: Option<((u8, i128, u64), u64, u64, usize)> = None;
+                // If best_amount sits at the rightmost feasible point and there is an
+                // unprobed gap up to effective_hi (or highest_monotonic_fail - 1),
+                // include that right-tail interval so rising curves never walk +1 by +1.
+                if let Some(&(last_x, last_s)) = scratch.sorted_evals.last() {
+                    let right_cap = highest_monotonic_fail
+                        .map_or(effective_hi, |hf| effective_hi.min(hf.saturating_sub(1)));
+                    if last_x == b_amt && right_cap > last_x.saturating_add(1) {
+                        best_gap = Some((
+                            (3u8, last_s.0, right_cap - last_x),
+                            last_x,
+                            right_cap,
+                            len.saturating_sub(1),
+                        ));
+                    }
+                }
+                for i in 0..len.saturating_sub(1) {
+                    let (a0, s0) = scratch.sorted_evals[i];
+                    let (a1, s1) = scratch.sorted_evals[i + 1];
+                    if a1 <= a0.saturating_add(1) {
+                        continue;
+                    }
+                    let top = s0.0.max(s1.0);
+                    let touches_best = a0 == b_amt || a1 == b_amt;
+                    let on_top_plateau = top == b_score;
+                    let is_peak_bracket =
+                        (i > 0 && s0.0 >= scratch.sorted_evals[i - 1].1 .0 && s0.0 >= s1.0)
+                            || (i + 2 < len
+                                && s1.0 >= s0.0
+                                && s1.0 >= scratch.sorted_evals[i + 2].1 .0);
+                    let tier = if touches_best || on_top_plateau {
+                        3u8
+                    } else if is_peak_bracket {
+                        2u8
+                    } else if top >= b_score.saturating_sub(2) {
+                        1u8
+                    } else {
+                        continue;
+                    };
+                    let width = a1 - a0;
+                    let key = (tier, top, width);
+                    if best_gap.is_none_or(|(pk, _, _, _)| key > pk) {
+                        best_gap = Some((key, a0, a1, i));
+                    }
+                }
+                let Some((_, g_lo, g_hi, idx)) = best_gap else {
+                    break;
+                };
+                // Only use Golden Section inside a single breakpoint-free AMM segment
+                // with a verified strict interior peak; never on flat plateaus or Unknown/Custom.
+                let segment_free = !leg_a_unknown
+                    && !leg_b_unknown
+                    && boundary_collection.is_complete()
+                    && !has_interior_knot(&scratch.inverted_breakpoints, g_lo, g_hi);
+                let verified_strict_bracket = segment_free
+                    && g_hi - g_lo > 4
+                    && scratch.sorted_evals[idx].1 .0 != scratch.sorted_evals[idx + 1].1 .0
+                    && ((idx > 0
+                        && scratch.sorted_evals[idx].1 .0 > scratch.sorted_evals[idx - 1].1 .0
+                        && scratch.sorted_evals[idx].1 .0 > scratch.sorted_evals[idx + 1].1 .0)
+                        || (idx + 2 < len
+                            && scratch.sorted_evals[idx + 1].1 .0
+                                > scratch.sorted_evals[idx].1 .0
+                            && scratch.sorted_evals[idx + 1].1 .0
+                                > scratch.sorted_evals[idx + 2].1 .0));
+                let probe_x = if verified_strict_bracket {
+                    integer_golden_cut(
+                        g_lo,
+                        g_hi,
+                        scratch.sorted_evals[idx + 1].1 .0 > scratch.sorted_evals[idx].1 .0,
+                    )
+                    .unwrap_or_else(|| g_lo + (g_hi - g_lo) / 2)
+                } else {
+                    g_lo + (g_hi - g_lo) / 2
+                };
+                let prev_best_score = best_score;
+                let _ = probe_one!(probe_x)?;
+                // If bisecting discovered a strictly higher score (e.g. an interior spike),
+                // immediately probe its +-1 integer neighbors.
+                if best_score > prev_best_score && budget > actual_secondary_reserve {
+                    if probe_x > lo {
+                        let _ = probe_one!(probe_x - 1)?;
+                    }
+                    if budget > actual_secondary_reserve && probe_x < effective_hi {
+                        let _ = probe_one!(probe_x + 1)?;
+                    }
+                }
+            }
+
+            // Pass B: Secondary local peaks exploration (multi-peak support).
+            if actual_secondary_reserve > 0 && budget > 0 {
+                let per_peak = (budget / kept_peaks.max(1)).max(2);
+                for p_idx in 0..kept_peaks {
+                    if budget == 0 {
+                        break;
+                    }
+                    let seed = scratch.secondary_peaks[p_idx].0;
+                    let floor_budget = budget.saturating_sub(per_peak);
+                    let mut center = seed;
+                    while budget > floor_budget {
+                        let pos = scratch.sorted_evals.partition_point(|(a, _)| *a < center);
+                        let left_gap = if pos > 0 {
+                            let l = scratch.sorted_evals[pos - 1].0;
+                            (center > l + 1).then_some((l, center))
+                        } else {
+                            None
+                        };
+                        let right_gap = if pos + 1 < scratch.sorted_evals.len() {
+                            let r = scratch.sorted_evals[pos + 1].0;
+                            (r > center + 1).then_some((center, r))
+                        } else {
+                            None
+                        };
+                        let chosen_gap = match (left_gap, right_gap) {
+                            (Some(lg), Some(rg)) => {
+                                if (lg.1 - lg.0) >= (rg.1 - rg.0) {
+                                    Some(lg)
+                                } else {
+                                    Some(rg)
+                                }
+                            }
+                            (Some(g), None) | (None, Some(g)) => Some(g),
+                            (None, None) => None,
+                        };
+                        let Some((gl, gr)) = chosen_gap else {
+                            break;
+                        };
+                        let mid = gl + (gr - gl) / 2;
+                        let center_score = scratch.sorted_evals.get(pos).map(|(_, s)| *s);
+                        if let Some(ms) = probe_one!(mid)? {
+                            if center_score.is_none_or(|cs| ms > cs) {
+                                center = mid;
+                            }
+                        } else if !scratch.seen_amounts.contains(&mid) {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pass C: Final integer neighborhood sweep around the winner.
+            if budget > 0 {
+                let center = best_amount.unwrap_or(lo);
+                let b_score = best_score.map_or(i128::MIN, |s| s.0);
+                let mut offset = 1u64;
+                let mut left_ok = center > lo;
+                let mut right_ok = center < effective_hi;
+                while budget > 0 && (left_ok || right_ok) && offset <= 16 {
+                    if left_ok {
+                        let a = center - offset;
+                        if a >= lo {
+                            if let Some(s) = probe_one!(a)? {
+                                if s.0 < b_score.saturating_sub(1) {
+                                    left_ok = false;
+                                }
+                            }
+                        } else {
+                            left_ok = false;
+                        }
+                    }
+                    if budget > 0 && right_ok {
+                        let a = center + offset;
+                        if a <= effective_hi {
+                            if let Some(s) = probe_one!(a)? {
+                                if s.0 < b_score.saturating_sub(1) {
+                                    right_ok = false;
+                                }
+                            }
+                        } else {
+                            right_ok = false;
+                        }
+                    }
+                    offset += 1;
+                }
+            }
+        }
+        let _ = converged_verified_unimodal;
+    }
+    let refined = best_amount != stage1_best_amount;
 
     let skipped_by_budget = total_candidates.saturating_sub(evaluated + infeasible);
     let chosen = best_amount.ok_or_else(|| {
@@ -734,7 +1792,11 @@ where
             .as_ref()
             .map(|(amount, reason)| format!("amount {amount}: {reason}"))
             .unwrap_or_else(|| "no quote failure detail captured".into());
-        let mut reasons = infeasible_reason_counts.into_iter().collect::<Vec<_>>();
+        let mut reasons = scratch
+            .infeasible_reason_counts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect::<Vec<_>>();
         reasons.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let reason_summary = reasons
             .into_iter()
@@ -747,6 +1809,22 @@ where
             bounds.min_loan_amount, bounds.max_loan_amount
         ))
     })?;
+
+    // Check if global optimality is justified:
+    // - Exhaustive evaluation of the feasible domain [lo, effective_hi] (or unit-width domain), OR
+    // - Complete boundary coverage + verified single-segment unimodal curve + zero skipped candidates
+    //   + unit resolution around winner (no unprobed top-plateau gaps).
+    let winner_pos = scratch.sorted_evals.partition_point(|(a, _)| *a < chosen);
+    let no_top_gap = (winner_pos == 0 || scratch.sorted_evals[winner_pos - 1].0 + 1 == chosen)
+        && (winner_pos + 1 >= scratch.sorted_evals.len()
+            || chosen + 1 == scratch.sorted_evals[winner_pos + 1].0);
+    let all_domain_seen = u128::from(effective_hi - lo) + 1 <= max_candidates as u128
+        && (lo..=effective_hi).all(|a| scratch.seen_amounts.contains(&a));
+    let globally_optimal = all_domain_seen
+        || (boundary_collection.is_complete()
+            && skipped_by_budget == 0
+            && single_segment_verified_unimodal
+            && no_top_gap);
 
     // Re-quote the winner. Admission uses this exact quote, not a cached
     // search-time plan that could have been scored under a different tip.
@@ -762,20 +1840,31 @@ where
         )?,
         Err(error) => return Err(ArbError::Routing(error.to_string())),
     };
-    let winner_score = score(&plan)?;
+    let winner_score = match &evaluator {
+        ProbeEvaluator::NetOnly => (plan.net_profit_raw, plan.net_profit_raw),
+        ProbeEvaluator::WithTip(policy) => score_economics_with_tip(
+            &plan.loop_def.loan_mint,
+            plan.gross_profit_raw,
+            plan.net_profit_raw,
+            *policy,
+        )?,
+        ProbeEvaluator::Custom(score_fn) => score_fn(&plan)?,
+    };
     if winner_score.0 > 0 {
         min_profitable_input = Some(min_profitable_input.map_or(chosen, |m| m.min(chosen)));
         max_profitable_input = Some(max_profitable_input.map_or(chosen, |m| m.max(chosen)));
     }
     max_safe_input = max_safe_input.max(chosen);
-    if let Some(existing) = evaluated_sizes
+    if let Some(existing) = scratch
+        .evaluated_sizes
         .iter_mut()
         .find(|(amount, _)| *amount == chosen)
     {
         existing.1 = winner_score.0;
     } else {
-        evaluated_sizes.push((chosen, winner_score.0));
+        scratch.evaluated_sizes.push((chosen, winner_score.0));
     }
+    let evaluated_sizes = scratch.evaluated_sizes.clone();
     Ok(SizingReport {
         plan,
         evaluated,
@@ -789,7 +1878,11 @@ where
         best_net_after_fees: winner_score.0,
         max_safe_input,
         elapsed_ns: u64::try_from(started_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        refined: false,
+        refined,
+        boundaries_truncated: boundary_collection.truncated,
+        boundaries_unsupported: boundary_collection.unsupported,
+        boundaries_complete: boundary_collection.is_complete(),
+        globally_optimal,
         evaluated_sizes,
     })
 }
@@ -921,21 +2014,25 @@ fn push_unique(values: &mut Vec<u64>, seen: &mut HashSet<u64>, value: u64) {
 ///
 /// These points mark liquidity discontinuities. They do not decide the
 /// principal: every inserted amount is still ranked by exact net profit.
-fn append_segment_boundary_candidates(
+fn append_segment_boundary_candidates_into(
     loop_def: &ArbLoop,
     dex: &dyn DexAdapter,
     flash_source: &dyn FlashLoanSource,
     view: &SnapshotView,
     bounds: SizingBounds,
-    boundary_candidates: &mut Vec<u64>,
-) -> Vec<u64> {
+    scratch: &mut SizingScratch,
+) -> BreakpointCollection {
+    let unsupported = BreakpointCollection {
+        unsupported: true,
+        ..BreakpointCollection::default()
+    };
     let Ok(direction_a) =
         derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None)
     else {
-        return Vec::new();
+        return unsupported;
     };
     if direction_a.output_mint == loop_def.loan_mint {
-        return Vec::new();
+        return unsupported;
     }
     let Ok(direction_b) = derive_leg_direction(
         dex,
@@ -944,7 +2041,7 @@ fn append_segment_boundary_candidates(
         &direction_a.output_mint,
         Some(&loop_def.loan_mint),
     ) else {
-        return Vec::new();
+        return unsupported;
     };
     let hops = [
         SegmentHop {
@@ -961,11 +2058,18 @@ fn append_segment_boundary_candidates(
         .unwrap_or(bounds.max_loan_amount)
         .min(bounds.max_loan_amount);
     if available < bounds.min_loan_amount {
-        return Vec::new();
+        return unsupported;
     }
-    let mut stack = collect_stack_breakpoints(dex, view, &hops, bounds.min_loan_amount, available);
-    crate::segments::augment_marginal_hint(
-        &mut stack,
+    let collection = collect_breakpoints_into(
+        dex,
+        view,
+        &hops,
+        bounds.min_loan_amount,
+        available,
+        &mut scratch.breakpoints,
+    );
+    crate::segments::augment_marginal_hint_vec(
+        &mut scratch.breakpoints,
         crate::segments::MarginalHintRequest {
             dex,
             view,
@@ -977,24 +2081,28 @@ fn append_segment_boundary_candidates(
             margin_bps: 0,
         },
     );
-    let mut seen: HashSet<u64> = boundary_candidates.iter().copied().collect();
-    let mut inverted = Vec::new();
-    for amount in stack.as_slice().iter().copied() {
+    scratch.boundary_seen.clear();
+    scratch
+        .boundary_seen
+        .extend(scratch.boundary_candidates.iter().copied());
+    scratch.inverted_breakpoints.clear();
+    for idx in 0..scratch.breakpoints.len() {
+        let amount = scratch.breakpoints[idx];
         if amount < bounds.min_loan_amount || amount > bounds.max_loan_amount {
             continue;
         }
-        inverted.push(amount);
+        scratch.inverted_breakpoints.push(amount);
         push_boundary_neighborhood(
-            boundary_candidates,
-            &mut seen,
+            &mut scratch.boundary_candidates,
+            &mut scratch.boundary_seen,
             amount,
             bounds.min_loan_amount,
             bounds.max_loan_amount,
         );
     }
-    boundary_candidates.sort_unstable();
-    boundary_candidates.dedup();
-    inverted
+    scratch.boundary_candidates.sort_unstable();
+    scratch.boundary_candidates.dedup();
+    collection
 }
 
 /// Add the exact discrete boundary and its immediate integer neighbors.
@@ -1017,6 +2125,7 @@ fn push_boundary_neighborhood(
 }
 
 /// Insert `values` up to `share`, sampling evenly when the set is larger.
+/// Zero allocations when `values` is sorted; falls back to linear scan otherwise.
 fn push_reserved_share(
     ordered: &mut Vec<u64>,
     seen: &mut HashSet<u64>,
@@ -1025,23 +2134,53 @@ fn push_reserved_share(
     hi: u64,
     share: usize,
 ) {
-    if share == 0 {
+    if share == 0 || values.is_empty() {
         return;
     }
-    let valid: Vec<u64> = values
-        .iter()
-        .copied()
-        .filter(|amount| *amount >= lo && *amount <= hi)
-        .collect();
-    if valid.len() <= share {
-        for amount in valid {
-            push_unique(ordered, seen, amount);
+    // Check if sorted ascending (most callers pass sorted slices).
+    let is_sorted = values.windows(2).all(|w| w[0] <= w[1]);
+    if is_sorted {
+        let start = values.partition_point(|&v| v < lo);
+        let end = values.partition_point(|&v| v <= hi);
+        let valid = &values[start..end];
+        if valid.len() <= share {
+            for &amount in valid {
+                push_unique(ordered, seen, amount);
+            }
+        } else {
+            for i in 0..share {
+                let index = i * valid.len() / share;
+                push_unique(ordered, seen, valid[index]);
+            }
         }
         return;
     }
-    for i in 0..share {
-        let index = i * valid.len() / share;
-        push_unique(ordered, seen, valid[index]);
+    let valid_count = values.iter().filter(|&&v| v >= lo && v <= hi).count();
+    if valid_count == 0 {
+        return;
+    }
+    if valid_count <= share {
+        for &amount in values {
+            if amount >= lo && amount <= hi {
+                push_unique(ordered, seen, amount);
+            }
+        }
+        return;
+    }
+    let mut target_i = 0usize;
+    let mut valid_idx = 0usize;
+    for &amount in values {
+        if amount < lo || amount > hi {
+            continue;
+        }
+        while target_i < share && (target_i * valid_count / share) == valid_idx {
+            push_unique(ordered, seen, amount);
+            target_i += 1;
+        }
+        if target_i >= share {
+            break;
+        }
+        valid_idx += 1;
     }
 }
 
@@ -1056,11 +2195,23 @@ struct CandidatePriorityInputs<'a> {
     global: &'a [u64],
 }
 
+#[cfg(test)]
+fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usize) {
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    let total = prioritize_candidates_into(inputs, &mut ordered, &mut seen);
+    (ordered, total)
+}
+
 /// Order candidates so endpoints, interval interiors, and analytical/boundary
 /// hints receive a deterministic share of the evaluation budget before the
 /// global grid. Interval interiors are reserved separately from breakpoints
 /// so a dense boundary ladder cannot starve segment interiors.
-fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usize) {
+fn prioritize_candidates_into(
+    inputs: CandidatePriorityInputs<'_>,
+    ordered: &mut Vec<u64>,
+    seen: &mut HashSet<u64>,
+) -> usize {
     let CandidatePriorityInputs {
         lo,
         hi,
@@ -1071,10 +2222,10 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
         interval_samples,
         global,
     } = inputs;
-    let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
-    push_unique(&mut ordered, &mut seen, lo);
-    push_unique(&mut ordered, &mut seen, hi);
+    ordered.clear();
+    seen.clear();
+    push_unique(ordered, seen, lo);
+    push_unique(ordered, seen, hi);
 
     if let Some(estimate) = analytic {
         for amount in [
@@ -1085,70 +2236,75 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
             estimate.saturating_mul(2),
         ] {
             if amount >= lo && amount <= hi {
-                push_unique(&mut ordered, &mut seen, amount);
+                push_unique(ordered, seen, amount);
             }
         }
     }
 
-    // Reserve a deterministic share for the global multiplicative grid
-    // before any state-derived candidate family can consume the entire budget.
-    // The grid is the only source guaranteed to span the full caller domain.
-    let global_interior = global.get(1..global.len().saturating_sub(1)).unwrap_or(&[]);
-    let global_budget = budget.saturating_sub(ordered.len()).div_ceil(5).max(1);
-    push_reserved_share(
-        &mut ordered,
-        &mut seen,
-        global_interior,
-        lo,
-        hi,
-        global_budget,
-    );
+    // Interval interiors are inserted before breakpoint thinning and the
+    // global grid so they keep a reserved share of a tight budget.
+    let interval_budget = if interval_samples.is_empty() {
+        0
+    } else {
+        interval_samples.len().min((budget / 2).max(1))
+    };
+    push_reserved_share(ordered, seen, interval_samples, lo, hi, interval_budget);
 
-    // Preserve exact interval samples and structural breakpoints, but allocate
-    // only from the budget left after the global coverage reservation.
-    let remaining = budget.saturating_sub(ordered.len());
-    let interval_budget = interval_samples
-        .len()
-        .min(MAX_INTERVAL_SAMPLES)
-        .min(remaining.saturating_mul(2) / 3);
-    push_reserved_share(
-        &mut ordered,
-        &mut seen,
-        interval_samples,
-        lo,
-        hi,
-        interval_budget,
-    );
+    // Partition remaining budget disjointly across segment-analytic hints,
+    // liquidity boundaries, and global domain coverage so dense breakpoints
+    // or segments can never starve global coverage to zero.
+    let remaining_after_intervals = budget.saturating_sub(ordered.len());
+    let has_segments = !segment_analytic.is_empty();
+    let has_boundaries = !boundaries.is_empty();
+    let has_global = !global.is_empty();
+    let active_pools =
+        usize::from(has_segments) + usize::from(has_boundaries) + usize::from(has_global);
+    let fair_share = remaining_after_intervals
+        .checked_div(active_pools)
+        .map_or(0, |share| share.max(1));
+    let segment_budget = if has_segments {
+        segment_analytic.len().min((budget / 3).max(1))
+    } else {
+        0
+    };
+    let segment_cap = if has_boundaries && has_global {
+        segment_budget.min(remaining_after_intervals.saturating_sub(fair_share))
+    } else {
+        segment_budget
+    };
+    push_reserved_share(ordered, seen, segment_analytic, lo, hi, segment_cap);
 
-    let remaining = budget.saturating_sub(ordered.len());
-    let segment_budget = segment_analytic.len().min(remaining / 2);
-    push_reserved_share(
-        &mut ordered,
-        &mut seen,
-        segment_analytic,
-        lo,
-        hi,
-        segment_budget,
-    );
+    let remaining_after_segments = budget.saturating_sub(ordered.len());
+    let boundary_budget = if has_boundaries {
+        if has_global {
+            boundaries.len().min((remaining_after_segments / 2).max(1))
+        } else {
+            boundaries.len().min(remaining_after_segments)
+        }
+    } else {
+        0
+    };
+    push_reserved_share(ordered, seen, boundaries, lo, hi, boundary_budget);
 
-    let remaining = budget.saturating_sub(ordered.len());
-    let boundary_budget = boundaries.len().min(remaining);
-    push_reserved_share(&mut ordered, &mut seen, boundaries, lo, hi, boundary_budget);
-
-    // Fill unused reserved capacity in deterministic family order. This keeps
-    // small candidate sets fully represented without sacrificing the global
-    // grid reservation when one structural family is very dense.
-    for family in [segment_analytic, boundaries, interval_samples, global] {
+    // Global grid gets an evenly-distributed share of whatever budget remains
+    // so dense points near `lo` never cause `truncate(budget)` to chop off
+    // the upper domain tail, then backfill any remaining slack.
+    let remaining_for_global = budget.saturating_sub(ordered.len());
+    push_reserved_share(ordered, seen, global, lo, hi, remaining_for_global);
+    for &amount in global {
         if ordered.len() >= budget {
             break;
         }
-        for &amount in family {
-            if ordered.len() >= budget {
-                break;
-            }
-            if amount >= lo && amount <= hi {
-                push_unique(&mut ordered, &mut seen, amount);
-            }
+        push_unique(ordered, seen, amount);
+    }
+    for &amount in segment_analytic {
+        if amount >= lo && amount <= hi {
+            push_unique(ordered, seen, amount);
+        }
+    }
+    for &amount in boundaries {
+        if amount >= lo && amount <= hi {
+            push_unique(ordered, seen, amount);
         }
     }
 
@@ -1185,7 +2341,7 @@ fn prioritize_candidates(inputs: CandidatePriorityInputs<'_>) -> (Vec<u64>, usiz
 
     let total = total_candidates.len();
     ordered.truncate(budget);
-    (ordered, total)
+    total
 }
 
 /// Add an interior probe between adjacent cumulative segment boundaries.
@@ -1365,6 +2521,33 @@ fn depth_cap_for_mechanisms(
         .unwrap_or(utilization)
 }
 
+/// Finite input-side depth limit for the analytical fast path. Unlike the
+/// fallback's depth hint, this is applied to the analytical domain so the
+/// fast path cannot bypass operator-configured utilization and safety bounds.
+/// CPMM/unknown mechanisms deliberately return `None`: their reported reserve
+/// scale is not a proven maximum executable input.
+fn analytical_depth_cap(
+    loop_def: &ArbLoop,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    utilization_bps: u64,
+    safety_bps: u64,
+) -> Option<u64> {
+    let direction =
+        derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None).ok()?;
+    let depth = dex.depth_profile(&loop_def.pool_a, view, direction.swap_for_y)?;
+    if depth.absorbable_input == 0 {
+        return None;
+    }
+    let cap = depth_cap_for_mechanisms(
+        dex.mechanism(&loop_def.pool_a, view),
+        &depth,
+        utilization_bps,
+        safety_bps,
+    );
+    u64::try_from(cap).ok()
+}
+
 /// Adaptive exact-evaluation budget for `max_candidates == 0`: grows with the
 /// log2 of the domain width and is hard-clamped to `[64, 512]` so an
 /// "unlimited" configuration can never cause uncontrolled CPU or memory use.
@@ -1389,13 +2572,14 @@ pub(crate) fn adaptive_candidate_budget(span: u64) -> usize {
 ///
 /// All math is exact integer in Q64.64 fixed point; any overflow or unknown
 /// input yields `None` and the optimizer falls back to the plain domain.
-fn depth_sizing_hint(
+fn depth_sizing_hint_into(
     loop_def: &ArbLoop,
     dex: &dyn DexAdapter,
     flash_source: &dyn FlashLoanSource,
     view: &SnapshotView,
     utilization_bps: u64,
     safety_bps: u64,
+    scratch: &mut SizingScratch,
 ) -> Option<SizingHint> {
     let dir_a =
         derive_leg_direction(dex, &loop_def.pool_a, view, &loop_def.loan_mint, None).ok()?;
@@ -1428,21 +2612,21 @@ fn depth_sizing_hint(
         safety_bps,
     );
 
-    let mut boundary_candidates = Vec::new();
-    let mut boundary_seen = HashSet::new();
+    scratch.boundary_candidates.clear();
+    scratch.boundary_seen.clear();
     // Leg A boundaries are already denominated in loan-mint raw units.
     if let Some(boundaries) = dex.depth_boundaries(&loop_def.pool_a, view, dir_a.swap_for_y) {
         let mut previous = 0u64;
         for boundary in boundaries {
             if let Ok(amount) = u64::try_from(boundary.cumulative_input) {
                 push_boundary_neighborhood(
-                    &mut boundary_candidates,
-                    &mut boundary_seen,
+                    &mut scratch.boundary_candidates,
+                    &mut scratch.boundary_seen,
                     amount,
                     1,
                     u64::MAX,
                 );
-                push_segment_midpoint(&mut boundary_candidates, previous, amount);
+                push_segment_midpoint(&mut scratch.boundary_candidates, previous, amount);
                 previous = amount;
             }
         }
@@ -1462,37 +2646,36 @@ fn depth_sizing_hint(
             ) {
                 if let Ok(amount) = u64::try_from(amount) {
                     push_boundary_neighborhood(
-                        &mut boundary_candidates,
-                        &mut boundary_seen,
+                        &mut scratch.boundary_candidates,
+                        &mut scratch.boundary_seen,
                         amount,
                         1,
                         u64::MAX,
                     );
-                    push_segment_midpoint(&mut boundary_candidates, previous, amount);
+                    push_segment_midpoint(&mut scratch.boundary_candidates, previous, amount);
                     previous = amount;
                 }
             }
         }
     }
-    boundary_candidates.sort_unstable();
-    boundary_candidates.dedup();
+    scratch.boundary_candidates.sort_unstable();
+    scratch.boundary_candidates.dedup();
 
     let analytic_estimate =
         closed_form_single_bin_estimate(loop_def, dex, flash_source, view, &depth_a, &depth_b)
             .or_else(|| equalization_estimate(&depth_a, &depth_b));
-    let mut segment_analytic_candidates =
-        leg_b_boundaries
-            .as_ref()
-            .map_or_else(Vec::new, |boundaries| {
-                build_segment_analytic_candidates(
-                    loop_def,
-                    dex,
-                    flash_source,
-                    view,
-                    &depth_a,
-                    boundaries,
-                )
-            });
+    scratch.segment_analytic.clear();
+    if let Some(boundaries) = leg_b_boundaries.as_ref() {
+        let mut built = build_segment_analytic_candidates(
+            loop_def,
+            dex,
+            flash_source,
+            view,
+            &depth_a,
+            boundaries,
+        );
+        scratch.segment_analytic.append(&mut built);
+    }
     if let (Some(fee), Some(fee_minimum)) = (
         flash_source.flash_fee_fraction(&loop_def.flash_reserve, view),
         flash_source.flash_fee_minimum_raw(&loop_def.flash_reserve, view),
@@ -1512,14 +2695,12 @@ fn depth_sizing_hint(
                 margin_bps: 0,
             })
         {
-            segment_analytic_candidates.push(amount);
+            scratch.segment_analytic.push(amount);
         }
     }
     Some(SizingHint {
         depth_cap,
         analytic_estimate,
-        boundary_candidates,
-        segment_analytic_candidates,
     })
 }
 
@@ -1741,101 +2922,69 @@ fn equalization_estimate(depth_a: &PoolDepth, depth_b: &PoolDepth) -> Option<u64
     (estimate > 0).then_some(estimate)
 }
 
-/// Integer square root, rounded down. The input is a u128 product of two
-/// u64 loan amounts, so no floating-point conversion or precision loss occurs.
-fn integer_sqrt_u128(value: u128) -> u128 {
-    if value < 2 {
-        return value;
+/// Pure-integer floor of `sqrt(n)` on `u128` (zero heap allocation, zero float).
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
     }
-    let mut current = value;
-    let mut next = (current >> 1) + (current & 1);
-    while next < current {
-        current = next;
-        next = (current + value / current) >> 1;
+    let shift = (128 - n.leading_zeros()).div_ceil(2);
+    let mut x = if shift >= 64 {
+        1u128 << 64
+    } else {
+        1u128 << shift
+    };
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x {
+            return x;
+        }
+        x = next;
     }
-    current
 }
 
-/// Build a multiplicatively spaced grid over the complete loan domain.
-///
-/// At every step, split the interval with the largest upper/lower ratio at
-/// its integer geometric midpoint. This gives a scale-aware global grid: a
-/// multi-order-of-magnitude reserve range does not leave an unmeasured linear
-/// gap between dust-sized and trade-sized principals. It is still bounded by
-/// `budget`; exact protocol quotes and structural breakpoints remain the
-/// authority for ranking and discontinuity handling.
-fn multiplicative_candidate_grid(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
-    if lo == hi {
-        return vec![lo];
+/// Pure-integer geometric midpoint `floor(sqrt(a * b))` using stack `u128`
+/// arithmetic (zero heap allocations, zero floating point). Returns `None`
+/// when no strictly interior integer exists between `a` and `b`.
+fn integer_geo_mid(a: u64, b: u64) -> Option<u64> {
+    if b <= a.saturating_add(1) {
+        return None;
     }
-
-    let budget = budget.max(2);
-    let span = u128::from(hi - lo);
-    if span < budget as u128 {
-        return (lo..=hi).collect();
+    if a == 0 {
+        return Some(a + (b - a) / 2);
     }
-
-    let mut points = vec![lo, hi];
-    while points.len() < budget {
-        let mut best_index: Option<usize> = None;
-        let mut best_num = 0u64;
-        let mut best_den = 1u64;
-
-        for (index, pair) in points.windows(2).enumerate() {
-            let lower = pair[0];
-            let upper = pair[1];
-            if upper <= lower.saturating_add(1) {
-                continue;
-            }
-
-            // A zero lower bound is not a valid ratio denominator. Treat its
-            // interval as [upper / 1] for priority and use arithmetic bisection.
-            let (ratio_num, ratio_den) = if lower == 0 {
-                (upper, 1)
-            } else {
-                (upper, lower)
-            };
-            if best_index.is_none()
-                || u128::from(ratio_num) * u128::from(best_den)
-                    > u128::from(best_num) * u128::from(ratio_den)
-            {
-                best_index = Some(index);
-                best_num = ratio_num;
-                best_den = ratio_den;
-            }
-        }
-
-        let Some(index) = best_index else {
-            break;
-        };
-        let lower = points[index];
-        let upper = points[index + 1];
-        let product = u128::from(lower) * u128::from(upper);
-        let mut midpoint = if lower == 0 {
-            u128::from(lower) + u128::from(upper - lower) / 2
-        } else {
-            integer_sqrt_u128(product)
-        };
-        if midpoint <= u128::from(lower) || midpoint >= u128::from(upper) {
-            midpoint = u128::from(lower) + u128::from(upper - lower) / 2;
-        }
-        let Ok(midpoint) = u64::try_from(midpoint) else {
-            break;
-        };
-        if midpoint <= lower || midpoint >= upper {
-            break;
-        }
-        points.insert(index + 1, midpoint);
-    }
-    points
+    let prod = u128::from(a) * u128::from(b);
+    let mid = u64::try_from(isqrt_u128(prod)).unwrap_or(a);
+    let clamped = mid.clamp(a + 1, b - 1);
+    Some(clamped)
 }
 
-/// Global candidate set spanning the full caller domain with multiplicative
-/// spacing. Sorted, deduplicated, and never exceeding the evaluation budget
-/// (endpoints always kept).
+/// Global candidate set: endpoints, a scale-invariant pure-integer geometric
+/// subdivision spanning the ENTIRE `[lo, hi]` domain (eliminating the blind
+/// gap produced by fixed-multiplier ladders on wide reserve domains), plus a
+/// linear fill for any remaining budget. Sorted, deduplicated, and never
+/// exceeding `budget` (endpoints always kept).
 pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
+    let mut set = Vec::with_capacity(budget.max(2));
+    let mut seen = HashSet::with_capacity(budget.max(2));
+    let mut intervals = Vec::with_capacity(budget.max(2));
+    generate_candidates_into(lo, hi, budget, &mut set, &mut seen, &mut intervals);
+    set
+}
+
+fn generate_candidates_into(
+    lo: u64,
+    hi: u64,
+    budget: usize,
+    set: &mut Vec<u64>,
+    seen: &mut HashSet<u64>,
+    intervals: &mut Vec<(u64, u64)>,
+) {
+    set.clear();
+    seen.clear();
+    intervals.clear();
     if lo == hi {
-        return vec![lo];
+        set.push(lo);
+        return;
     }
 
     let budget = budget.max(2);
@@ -1845,14 +2994,95 @@ pub(crate) fn generate_candidates(lo: u64, hi: u64, budget: usize) -> Vec<u64> {
     // Exhaustively inspect small integer domains whenever the evaluation
     // budget covers every raw-unit amount; wider domains remain bounded.
     if cardinality <= budget as u128 {
-        return (lo..=hi).collect();
+        set.extend(lo..=hi);
+        return;
     }
 
-    let mut set = multiplicative_candidate_grid(lo, hi, budget);
-    // The grid is already bounded, sorted, and includes both endpoints.
-    // Keep this defensive clamp if the generator is changed in the future.
-    set.truncate(budget);
-    set
+    let lo_u = u128::from(lo);
+    set.push(lo);
+    set.push(hi);
+    seen.insert(lo);
+    seen.insert(hi);
+
+    // Pure-integer log-space BFS subdivision: split the interval with the
+    // largest relative ratio `upper / lower` (tie-break by wider absolute
+    // span). Unlike a fixed 1.1x ladder, this spans `[lo, hi]` evenly across
+    // every order of magnitude even when `hi` is 10^13 or `u64::MAX`.
+    let ladder_budget = budget.saturating_mul(2) / 3;
+    intervals.push((lo, hi));
+    while set.len() < ladder_budget && !intervals.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_key = (0u128, 0u128);
+        for (idx, &(a, b)) in intervals.iter().enumerate() {
+            // Exact pure-integer relative-ratio metric: scaled ratio
+            // `floor(b * 1_000_000 / max(a, 1))`, capped at u128::MAX.
+            // Splits intervals uniformly in log-space across the entire domain
+            // without falling back to absolute width prematurely.
+            let denom = u128::from(a.max(1));
+            let scaled_ratio = u128::from(b).saturating_mul(1_000_000) / denom;
+            let width = u128::from(b - a);
+            let key = (scaled_ratio, width);
+            if key > best_key {
+                best_key = key;
+                best_idx = idx;
+            }
+        }
+        let (a, b) = intervals.swap_remove(best_idx);
+        let Some(mid) = integer_geo_mid(a, b) else {
+            continue;
+        };
+        if seen.insert(mid) {
+            set.push(mid);
+        }
+        if mid > a + 1 {
+            intervals.push((a, mid));
+        }
+        if b > mid + 1 {
+            intervals.push((mid, b));
+        }
+    }
+
+    set.sort_unstable();
+    set.dedup();
+
+    if set.len() < budget {
+        let remaining = budget - set.len();
+        for i in 1..=remaining {
+            if set.len() >= budget {
+                break;
+            }
+            let offset = arb_math::mul_div_floor(
+                span,
+                u128::from(i as u64),
+                u128::from((remaining + 1) as u64),
+            )
+            .unwrap_or(span)
+            .min(span);
+            let point = u64::try_from(lo_u + offset).unwrap_or(hi);
+            if seen.insert(point) {
+                set.push(point);
+            }
+        }
+        set.sort_unstable();
+        set.dedup();
+    }
+
+    if set.len() <= budget {
+        return;
+    }
+
+    let stride = set.len().div_ceil(budget);
+    let mut write_idx = 0usize;
+    let total_len = set.len();
+    for idx in 0..total_len {
+        if idx % stride == 0 || idx + 1 == total_len {
+            set[write_idx] = set[idx];
+            write_idx += 1;
+        }
+    }
+    set.truncate(write_idx);
+    set.sort_unstable();
+    set.dedup();
 }
 
 #[cfg(test)]
@@ -1909,7 +3139,7 @@ mod tests {
     #[test]
     fn integer_square_root_is_exact_at_boundaries() {
         for value in [0, 1, 2, 3, 4, 15, 16, 17, u128::MAX] {
-            let root = integer_sqrt_u128(value);
+            let root = isqrt_u128(value);
             assert!(root * root <= value);
             let next_square = root.checked_add(1).and_then(|next| next.checked_mul(next));
             assert!(
@@ -1974,6 +3204,58 @@ mod tests {
     #[test]
     fn candidates_single_point_domain() {
         assert_eq!(generate_candidates(7, 7, 1), vec![7]);
+    }
+
+    #[test]
+    fn candidates_cover_wide_domains_without_blind_gap() {
+        // On [1, 1e13] with budget 256, the old 1.1x ladder stopped near ~1e7
+        // and jumped linearly to ~1.16e11 (a 10,000x blind gap). The new
+        // pure-integer geometric subdivision must cover every decade.
+        let c = generate_candidates(1, 10_000_000_000_000, 256);
+        assert_eq!(c.first(), Some(&1));
+        assert_eq!(c.last(), Some(&10_000_000_000_000));
+        assert!(c.len() <= 256);
+        assert!(c.windows(2).all(|w| w[0] < w[1]));
+        for decade in 0u32..13 {
+            let lo = 10u64.pow(decade);
+            let hi = 10u64.pow(decade + 1);
+            assert!(
+                c.iter().any(|&v| v >= lo && v < hi),
+                "missing candidate in decade [{lo}, {hi})"
+            );
+        }
+
+        // Also verify u64::MAX does not overflow and stays sorted/bounded.
+        let wide = generate_candidates(1, u64::MAX, 256);
+        assert_eq!(wide.first(), Some(&1));
+        assert_eq!(wide.last(), Some(&u64::MAX));
+        assert!(wide.len() <= 256);
+        assert!(wide.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn prioritize_candidates_does_not_starve_global_grid_when_dense() {
+        let global: Vec<u64> = (1..=100).map(|i| i * 1_000_000).collect();
+        let segment: Vec<u64> = (1..=80).map(|i| i * 10 + 5).collect();
+        let boundaries: Vec<u64> = (1..=80).map(|i| i * 100 + 3).collect();
+        let interval_samples: Vec<u64> = (1..=20).map(|i| i * 5_000).collect();
+        let (values, _) = prioritize_candidates(CandidatePriorityInputs {
+            lo: 1,
+            hi: 100_000_000,
+            budget: 96,
+            analytic: None,
+            segment_analytic: &segment,
+            boundaries: &boundaries,
+            interval_samples: &interval_samples,
+            global: &global,
+        });
+        assert!(values.len() <= 96);
+        let global_kept = global.iter().filter(|v| values.contains(v)).count();
+        assert!(
+            global_kept >= 8,
+            "global grid starved: only {global_kept} kept out of {}",
+            values.len()
+        );
     }
 
     #[test]

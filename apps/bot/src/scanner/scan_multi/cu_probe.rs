@@ -306,7 +306,7 @@ fn probe_candidate_cu_once(
             })
         })
         .transpose()?;
-    let sizing = optimize_loan_amount_with_tip(
+    let sizing = optimize_loan_amount_fast(
         &loop_def,
         flash,
         dex,

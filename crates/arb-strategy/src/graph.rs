@@ -1104,10 +1104,10 @@ fn collect_depth_candidates_recursive(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
-        let mut capacities = [0u128; 4];
-        let capacity_count =
-            dex.swap_boundary_capacities(&edge.pool, view, edge.swap_for_y, &mut capacities);
-        targets.extend(capacities.into_iter().take(capacity_count.min(4)));
+        let mut capacities = [0u128; 64];
+        let fill =
+            dex.swap_boundary_capacities_into(&edge.pool, view, edge.swap_for_y, &mut capacities);
+        targets.extend(capacities.into_iter().take(fill.written.min(64)));
         targets.sort_unstable();
         targets.dedup();
         collection.boundaries_seen += targets.len();
@@ -1773,14 +1773,14 @@ fn collect_fixed_route_depth_candidate_groups(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
-        let mut capacities = [0u128; 4];
-        let capacity_count = dex.swap_boundary_capacities(
+        let mut capacities = [0u128; 64];
+        let fill = dex.swap_boundary_capacities_into(
             &hop.pool,
             view,
             hop.direction.swap_for_y,
             &mut capacities,
         );
-        raw_targets.extend(capacities.into_iter().take(capacity_count.min(4)));
+        raw_targets.extend(capacities.into_iter().take(fill.written.min(64)));
 
         let targets = raw_targets
             .into_iter()
@@ -1834,9 +1834,9 @@ fn multi_hop_segment_candidates(
     dex: &dyn DexAdapter,
     view: &SnapshotView,
     bounds: SizingBounds,
-) -> ArbResult<Vec<u64>> {
+) -> ArbResult<(Vec<u64>, bool)> {
     if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let mut hops = [crate::segments::SegmentHop {
         pool: Pubkey::default(),
@@ -1853,48 +1853,49 @@ fn multi_hop_segment_candidates(
         .flash_loan_max_amount(&route.flash_reserve, view)
         .unwrap_or(bounds.max_loan_amount)
         .min(bounds.max_loan_amount);
-    match crate::segments::prepare_route(
+    let flash_fee = flash_source.flash_fee_fraction(&route.flash_reserve, view);
+    if available < bounds.min_loan_amount || bounds.min_loan_amount == 0 {
+        return Ok((Vec::new(), false));
+    }
+    if crate::segments::route_marginal_verdict(dex, view, &hops[..hop_count], flash_fee, 0)
+        == crate::evaluation::SpreadVerdict::Reject
+    {
+        return Err(ArbError::Optimizer(format!(
+            "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let mut collected = Vec::with_capacity(64);
+    let collection = crate::segments::collect_breakpoints_into(
         dex,
         view,
         &hops[..hop_count],
-        flash_source.flash_fee_fraction(&route.flash_reserve, view),
         bounds.min_loan_amount,
         available,
-        0,
-    ) {
-        crate::segments::SegmentPrep::MarginalReject => {
-            Err(ArbError::Optimizer(format!(
-                "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
-                bounds.min_loan_amount, bounds.max_loan_amount
-            )))
-        }
-        crate::segments::SegmentPrep::NoBreakpoints => Ok(Vec::new()),
-        crate::segments::SegmentPrep::Ready(mut stack) => {
-            crate::segments::augment_marginal_hint(
-                &mut stack,
-                crate::segments::MarginalHintRequest {
-                    dex,
-                    view,
-                    hops: &hops[..hop_count],
-                    flash_fee: flash_source.flash_fee_fraction(&route.flash_reserve, view),
-                    flash_fee_minimum: flash_source
-                        .flash_fee_minimum_raw(&route.flash_reserve, view),
-                    min_loan: bounds.min_loan_amount,
-                    max_loan: available,
-                    margin_bps: 0,
-                },
-            );
-            Ok(stack.as_slice().to_vec())
-        }
-    }
+        &mut collected,
+    );
+    crate::segments::augment_marginal_hint_vec(
+        &mut collected,
+        crate::segments::MarginalHintRequest {
+            dex,
+            view,
+            hops: &hops[..hop_count],
+            flash_fee,
+            flash_fee_minimum: flash_source.flash_fee_minimum_raw(&route.flash_reserve, view),
+            min_loan: bounds.min_loan_amount,
+            max_loan: available,
+            margin_bps: 0,
+        },
+    );
+    Ok((collected, collection.is_complete()))
 }
 
-/// Generate a proven continuous-model maximizer as an extra exact-quote seed.
+/// Generate a continuous-model maximizer as an extra exact-quote seed.
 /// The seed is advisory only: the bounded optimizer still ranks actual protocol
 /// quotes after the caller's complete cost scorer and price-impact constraints.
-/// A bounded profit-share tip is monotone in gross profit (configured at <=100%),
-/// so it cannot move the gross-profit stationary point; exact quote scoring
-/// remains authoritative for integer rounding and tip rounding.
+/// Note: this seed uses `tip_policy: None` with fixed external costs, so it
+/// does not model piecewise dynamic-tip floor/cap kinks; exact quote scoring
+/// remains authoritative for integer rounding and dynamic tip regimes.
 fn analytical_multi_hop_seed(
     route: &MultiHopRoute,
     flash_source: &dyn FlashLoanSource,
@@ -1957,6 +1958,8 @@ pub struct MultiHopSizingReport {
     pub evaluation_budget: usize,
     /// True when the bounded exact-quote evaluation budget was consumed.
     pub evaluation_budget_exhausted: bool,
+    /// True when every hop supported boundary enumeration without truncation.
+    pub boundaries_complete: bool,
 }
 
 const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
@@ -2098,7 +2101,8 @@ where
             bounds.min_loan_amount, bounds.max_loan_amount
         )));
     }
-    let segment_candidates = multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
+    let (segment_candidates, boundaries_complete) =
+        multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
     // Analytical curve composition provides a proven continuous maximizer
     // when the hydrated protocol profiles cover the whole feasible domain.
     // Always keep it as an additional exact-quote seed, never as the final plan.
@@ -2240,15 +2244,30 @@ where
                         plan.route.hops.len(),
                         limit_bps,
                     ) {
-                        match rejection {
+                        // Record the classified reason (RUN14): previously
+                        // impact rejections were counted but never entered
+                        // the histogram, so an all-impact-rejected search
+                        // reported an empty `first failure` and classified
+                        // as generic `no_feasible_loan_amount`.
+                        let reason = match &rejection {
                             arb_errors::RiskRejection::PriceImpactLimit { .. } => {
                                 st.price_impact_rejected += 1;
+                                format!(
+                                    "price impact limit exceeded at loan {amount}: impacts_bps={impacts:?} limit_bps={limit_bps}"
+                                )
                             }
                             arb_errors::RiskRejection::PriceImpactUnavailable { .. } => {
                                 st.price_impact_unknown += 1;
+                                format!(
+                                    "price impact unavailable at loan {amount}: impacts_bps={impacts:?}"
+                                )
                             }
-                            _ => {}
+                            _ => rejection.to_string(),
+                        };
+                        if first_infeasible_reason.is_none() {
+                            first_infeasible_reason = Some((amount, reason.clone()));
                         }
+                        *infeasible_reason_counts.entry(reason).or_default() += 1;
                         st.infeasible += 1;
                         st.memo.insert(amount, None);
                         return;
@@ -2256,10 +2275,13 @@ where
                 }
                 st.max_safe_input = st.max_safe_input.max(amount);
                 let (expected_value, scored_net_profit) = score(&plan);
-                // The scorer's net value includes caller-modeled costs (for
-                // example, the candidate Jito tip). Require both the quoted
-                // plan and the fully scored candidate to remain profitable.
-                let is_profitable = plan.net_profit_raw > 0 && scored_net_profit > 0;
+                // The scorer's net value already reflects the candidate's own
+                // modeled costs (for example, replacing a stale pass-1 Jito
+                // tip with the candidate-specific dynamic tip). Requiring
+                // `plan.net_profit_raw > 0` here would falsely reject a smaller
+                // profitable candidate whenever `costs.tip_lamports` holds a
+                // larger previous-pass tip.
+                let is_profitable = scored_net_profit > 0;
                 if is_profitable {
                     st.min_profitable_input =
                         Some(st.min_profitable_input.map_or(amount, |m| m.min(amount)));
@@ -2274,7 +2296,7 @@ where
                 let candidate_score = if is_profitable {
                     (true, scored_net_profit, expected_value)
                 } else {
-                    (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
+                    (false, i128::MIN, scored_net_profit)
                 };
                 if st.best_score.is_none_or(|best| candidate_score > best) {
                     st.best_score = Some(candidate_score);
@@ -2304,11 +2326,11 @@ where
 
     let score_key = |plan: &MultiHopArbPlan| {
         let (expected_value, scored_net_profit) = score(plan);
-        let is_profitable = plan.net_profit_raw > 0 && scored_net_profit > 0;
+        let is_profitable = scored_net_profit > 0;
         if is_profitable {
             (true, scored_net_profit, expected_value)
         } else {
-            (false, i128::MIN, scored_net_profit.min(plan.net_profit_raw))
+            (false, i128::MIN, scored_net_profit)
         }
     };
 
@@ -2319,120 +2341,139 @@ where
         probe(amount, &mut state);
     }
 
-    // Stage 2: local Golden Section refinement. It is permitted only when the
-    // winning coarse sample and both ends of its neighbouring grid interval
-    // have the same exact quote traversal signature. A changed tick/bin landing
-    // or auxiliary-array set terminates refinement immediately; the globally
-    // sampled and boundary-adjacent candidates remain eligible to win.
+    // Stage 2: multi-peak local Golden Section refinement. Collect every local
+    // maximum bracket in the evaluated Stage-1 grid (highest-scoring first),
+    // rather than assuming global unimodality and refining only one bracket.
+    // Refinement on any bracket still stops immediately if the exact quote
+    // traversal signature changes across a pool tick/bin boundary.
     if state.budget >= 2 && grid.len() >= 3 {
-        if let Some(best_amount) = state.best_amount {
-            if let Some(best_index) = grid.iter().position(|amount| *amount == best_amount) {
-                let (mut low, mut high) = if best_index == 0 {
-                    (grid[0], grid[2])
-                } else if best_index + 1 == grid.len() {
-                    (grid[grid.len() - 3], grid[grid.len() - 1])
-                } else {
-                    (grid[best_index - 1], grid[best_index + 1])
+        let grid_scores: Vec<Option<(bool, i128, i128)>> = grid
+            .iter()
+            .map(|amount| {
+                state
+                    .memo
+                    .get(amount)
+                    .and_then(Option::as_ref)
+                    .map(score_key)
+            })
+            .collect();
+        let mut peak_indices: Vec<(usize, (bool, i128, i128))> = Vec::new();
+        for idx in 0..grid.len() {
+            let Some(center_score) = grid_scores[idx] else {
+                continue;
+            };
+            let left_ok = idx == 0 || grid_scores[idx - 1].is_none_or(|left| center_score >= left);
+            let right_ok = idx + 1 == grid.len()
+                || grid_scores[idx + 1].is_none_or(|right| center_score >= right);
+            if left_ok && right_ok {
+                peak_indices.push((idx, center_score));
+            }
+        }
+        // Always include the overall best grid index first even on a flat tie,
+        // then refine secondary local maxima in descending score order.
+        peak_indices.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for (peak_index, _) in peak_indices {
+            if state.budget < 2 {
+                break;
+            }
+            let peak_amount = grid[peak_index];
+            let (mut low, mut high) = if peak_index == 0 {
+                (grid[0], grid[2])
+            } else if peak_index + 1 == grid.len() {
+                (grid[grid.len() - 3], grid[grid.len() - 1])
+            } else {
+                (grid[peak_index - 1], grid[peak_index + 1])
+            };
+
+            let base_signature = state
+                .memo
+                .get(&peak_amount)
+                .and_then(Option::as_ref)
+                .map(multi_hop_quote_segment_signature);
+            let endpoint_signatures_match = base_signature.is_some_and(|signature| {
+                [low, high].into_iter().all(|amount| {
+                    state
+                        .memo
+                        .get(&amount)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|plan| multi_hop_quote_segment_signature(plan) == signature)
+                })
+            });
+
+            if !endpoint_signatures_match {
+                continue;
+            }
+            let (Some((mut x1, mut x2)), Some(signature)) =
+                (golden_section_integer_points(low, high), base_signature)
+            else {
+                continue;
+            };
+            probe(x1, &mut state);
+            probe(x2, &mut state);
+
+            let mut samples_match = [x1, x2].into_iter().all(|amount| {
+                state
+                    .memo
+                    .get(&amount)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|plan| multi_hop_quote_segment_signature(plan) == signature)
+            });
+
+            if !samples_match {
+                continue;
+            }
+            let mut f1 = state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
+            let mut f2 = state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
+
+            // Spend the reserved refinement budget until the integer interval
+            // is exhausted or a protocol segment transition invalidates the
+            // current unimodal bracket.
+            while state.budget > 0 && high.saturating_sub(low) > 3 {
+                let (Some(left_score), Some(right_score)) = (f1, f2) else {
+                    break;
                 };
 
-                let base_signature = state
-                    .memo
-                    .get(&best_amount)
-                    .and_then(Option::as_ref)
-                    .map(multi_hop_quote_segment_signature);
-                let endpoint_signatures_match = base_signature.is_some_and(|signature| {
-                    [low, high].into_iter().all(|amount| {
-                        state
-                            .memo
-                            .get(&amount)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|plan| {
-                                multi_hop_quote_segment_signature(plan) == signature
-                            })
-                    })
-                });
-
-                if endpoint_signatures_match {
-                    if let (Some((mut x1, mut x2)), Some(signature)) =
-                        (golden_section_integer_points(low, high), base_signature)
-                    {
-                        probe(x1, &mut state);
-                        probe(x2, &mut state);
-
-                        let mut samples_match = [x1, x2].into_iter().all(|amount| {
-                            state
-                                .memo
-                                .get(&amount)
-                                .and_then(Option::as_ref)
-                                .is_some_and(|plan| {
-                                    multi_hop_quote_segment_signature(plan) == signature
-                                })
-                        });
-
-                        if samples_match {
-                            let mut f1 =
-                                state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
-                            let mut f2 =
-                                state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
-
-                            // Spend the reserved refinement budget until the
-                            // integer interval is exhausted or a protocol segment
-                            // transition invalidates the current unimodal bracket.
-                            while state.budget > 0 && high.saturating_sub(low) > 3 {
-                                let (Some(left_score), Some(right_score)) = (f1, f2) else {
-                                    break;
-                                };
-
-                                if left_score < right_score {
-                                    let next_low = x1;
-                                    let next_x1 = x2;
-                                    let Some(next_x2) = golden_section_right_point(next_low, high)
-                                    else {
-                                        break;
-                                    };
-                                    low = next_low;
-                                    x1 = next_x1;
-                                    f1 = f2;
-                                    x2 = next_x2;
-                                    probe(x2, &mut state);
-                                    samples_match =
-                                        state.memo.get(&x2).and_then(Option::as_ref).is_some_and(
-                                            |plan| {
-                                                multi_hop_quote_segment_signature(plan) == signature
-                                            },
-                                        );
-                                    if !samples_match {
-                                        break;
-                                    }
-                                    f2 =
-                                        state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
-                                } else {
-                                    let next_high = x2;
-                                    let next_x2 = x1;
-                                    let Some(next_x1) = golden_section_left_point(low, next_high)
-                                    else {
-                                        break;
-                                    };
-                                    high = next_high;
-                                    x2 = next_x2;
-                                    f2 = f1;
-                                    x1 = next_x1;
-                                    probe(x1, &mut state);
-                                    samples_match =
-                                        state.memo.get(&x1).and_then(Option::as_ref).is_some_and(
-                                            |plan| {
-                                                multi_hop_quote_segment_signature(plan) == signature
-                                            },
-                                        );
-                                    if !samples_match {
-                                        break;
-                                    }
-                                    f1 =
-                                        state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
-                                }
-                            }
-                        }
+                if left_score < right_score {
+                    let next_low = x1;
+                    let next_x1 = x2;
+                    let Some(next_x2) = golden_section_right_point(next_low, high) else {
+                        break;
+                    };
+                    low = next_low;
+                    x1 = next_x1;
+                    f1 = f2;
+                    x2 = next_x2;
+                    probe(x2, &mut state);
+                    samples_match = state
+                        .memo
+                        .get(&x2)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|plan| multi_hop_quote_segment_signature(plan) == signature);
+                    if !samples_match {
+                        break;
                     }
+                    f2 = state.memo.get(&x2).and_then(Option::as_ref).map(score_key);
+                } else {
+                    let next_high = x2;
+                    let next_x2 = x1;
+                    let Some(next_x1) = golden_section_left_point(low, next_high) else {
+                        break;
+                    };
+                    high = next_high;
+                    x2 = next_x2;
+                    f2 = f1;
+                    x1 = next_x1;
+                    probe(x1, &mut state);
+                    samples_match = state
+                        .memo
+                        .get(&x1)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|plan| multi_hop_quote_segment_signature(plan) == signature);
+                    if !samples_match {
+                        break;
+                    }
+                    f1 = state.memo.get(&x1).and_then(Option::as_ref).map(score_key);
                 }
             }
         }
@@ -2487,7 +2528,7 @@ where
     };
     let plan = evaluate_multi_hop_route_validated(route, flash_source, dex, view, chosen, costs)?;
     let (_, scored_net_profit) = score(&plan);
-    if plan.net_profit_raw > 0 && scored_net_profit > 0 {
+    if scored_net_profit > 0 {
         state.min_profitable_input =
             Some(state.min_profitable_input.map_or(chosen, |m| m.min(chosen)));
         state.max_profitable_input =
@@ -2508,6 +2549,7 @@ where
         continuous_model_maximum_proven: analytical_seed.is_some(),
         evaluation_budget: budget_total,
         evaluation_budget_exhausted: state.budget == 0,
+        boundaries_complete,
     })
 }
 
@@ -2548,6 +2590,189 @@ pub struct MultiHopAnalyticalRequest<'a> {
     pub bounds: SizingBounds,
     pub costs: &'a mut ExternalCosts,
     pub tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+}
+
+/// Fast multi-hop sizing: proven analytical maximizer plus at most 9 exact
+/// route quotes at its raw-unit neighbors, ranked by the caller's score and
+/// per-hop price-impact cap with exactly the legacy search's semantics.
+/// Falls back to the bounded legacy search capped at
+/// `FAST_SIZING_FALLBACK_BUDGET` evaluations when the analytical solver
+/// cannot prove a maximum or every neighbor quote is infeasible/rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_multi_hop_loan_amount_fast_scored_with_impact_limit<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &ExternalCosts,
+    price_impact_limit_bps: Option<u32>,
+    score: F,
+) -> ArbResult<MultiHopSizingReport>
+where
+    F: Fn(&MultiHopArbPlan) -> (i128, i128),
+{
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid multi-hop sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let lo = bounds.min_loan_amount;
+    let hi = match flash_source.flash_loan_max_amount(&route.flash_reserve, view) {
+        Some(avail) => avail.min(bounds.max_loan_amount),
+        None => bounds.max_loan_amount,
+    };
+    if hi >= lo {
+        let hops = route
+            .hops
+            .iter()
+            .map(|hop| crate::analytical::AnalyticalHop {
+                pool: hop.pool,
+                swap_for_y: hop.direction.swap_for_y,
+            })
+            .collect::<Vec<_>>();
+        let analytic = costs
+            .total_lamports()
+            .ok()
+            .and_then(|total| {
+                convert_costs_conservative(total, &route.loan_mint, costs.raw_per_lamport).ok()
+            })
+            .and_then(|fixed_external_cost_raw| {
+                crate::analytical::optimize_analytical_route_best_effort(
+                    crate::analytical::AnalyticalRouteRequest {
+                        hops: &hops,
+                        flash_reserve: &route.flash_reserve,
+                        flash_source,
+                        dex,
+                        view,
+                        min_loan_amount: lo,
+                        max_loan_amount: hi,
+                        fixed_external_cost_raw,
+                        tip_policy: None,
+                    },
+                )
+                .ok()
+            });
+        if let Some(sizing) = analytic {
+            let root = sizing.loan_amount;
+            if (lo..=hi).contains(&root) {
+                let mut best_plan: Option<MultiHopArbPlan> = None;
+                let mut best_key: Option<(bool, i128, i128)> = None;
+                let mut evaluated = 0usize;
+                let mut infeasible = 0usize;
+                let mut price_impact_rejected = 0usize;
+                let mut price_impact_unknown = 0usize;
+                let mut min_profitable: Option<u64> = None;
+                let mut max_profitable: Option<u64> = None;
+                let mut max_safe = 0u64;
+                for amount in crate::optimizer::neighbor_amounts(root, lo, hi) {
+                    let plan = match evaluate_multi_hop_route_validated(
+                        route,
+                        flash_source,
+                        dex,
+                        view,
+                        amount,
+                        costs,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            infeasible += 1;
+                            continue;
+                        }
+                    };
+                    evaluated += 1;
+                    if let Some(limit_bps) = price_impact_limit_bps {
+                        let impacts = plan
+                            .legs
+                            .iter()
+                            .map(|leg| leg.price_impact_bps)
+                            .collect::<Vec<_>>();
+                        match crate::risk::check_price_impact_bps(
+                            &impacts,
+                            plan.route.hops.len(),
+                            limit_bps,
+                        ) {
+                            Err(arb_errors::RiskRejection::PriceImpactLimit { .. }) => {
+                                price_impact_rejected += 1;
+                                infeasible += 1;
+                                continue;
+                            }
+                            Err(arb_errors::RiskRejection::PriceImpactUnavailable { .. }) => {
+                                price_impact_unknown += 1;
+                                infeasible += 1;
+                                continue;
+                            }
+                            Err(_) => {
+                                infeasible += 1;
+                                continue;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    max_safe = max_safe.max(amount);
+                    let (expected_value, scored_net) = score(&plan);
+                    if scored_net > 0 {
+                        min_profitable = Some(min_profitable.map_or(amount, |m| m.min(amount)));
+                        max_profitable = Some(max_profitable.map_or(amount, |m| m.max(amount)));
+                    }
+                    let key = if scored_net > 0 {
+                        (true, scored_net, expected_value)
+                    } else {
+                        (false, i128::MIN, scored_net)
+                    };
+                    let better = match (best_key, best_plan.as_ref()) {
+                        (Some(best), Some(plan_best)) => {
+                            key > best || (key == best && amount < plan_best.loan_amount)
+                        }
+                        _ => true,
+                    };
+                    if better {
+                        best_key = Some(key);
+                        best_plan = Some(plan);
+                    }
+                }
+                if let Some(plan) = best_plan {
+                    let (_, scored_net_profit) = score(&plan);
+                    return Ok(MultiHopSizingReport {
+                        plan,
+                        min_profitable_input: min_profitable,
+                        max_profitable_input: max_profitable,
+                        best_net_after_fees: scored_net_profit,
+                        max_safe_input: max_safe,
+                        evaluated,
+                        infeasible,
+                        price_impact_rejected,
+                        price_impact_unknown,
+                        analytical_seed: Some(root),
+                        continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
+                        evaluation_budget: crate::optimizer::FAST_SIZING_MAX_QUOTES,
+                        evaluation_budget_exhausted: false,
+                        boundaries_complete: false,
+                    });
+                }
+            }
+        }
+    }
+    let fallback_budget = if max_candidates == 0 {
+        crate::optimizer::FAST_SIZING_FALLBACK_BUDGET
+    } else {
+        max_candidates
+            .min(crate::optimizer::FAST_SIZING_FALLBACK_BUDGET)
+            .max(1)
+    };
+    optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        fallback_budget,
+        costs,
+        price_impact_limit_bps,
+        score,
+    )
 }
 
 /// Analytical multi-hop sizing followed by exactly one authoritative route
@@ -2726,7 +2951,7 @@ where
 {
     let size = |costs: &ExternalCosts| {
         let modeled_tip_lamports = costs.tip_lamports;
-        optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        optimize_multi_hop_loan_amount_fast_scored_with_impact_limit(
             route,
             flash_source,
             dex,
@@ -2755,7 +2980,10 @@ where
         plan = sizing.plan;
         tip = compute_tip(plan.gross_profit_raw)?;
     }
-    let plan = evaluate_multi_hop_route(route, flash_source, dex, view, plan.loan_amount, costs)?;
+    // Reuse `plan` directly: `optimize_multi_hop_loan_amount_scored_with_impact_limit`
+    // already re-quoted the winning loan amount against the converged `costs`,
+    // and `tip == costs.tip_lamports` holds upon loop exit. Avoiding a third
+    // full-route quote removes redundant latency with identical semantics.
     Ok(MultiHopTipConvergence {
         plan,
         tip_lamports: tip,

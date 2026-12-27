@@ -26,6 +26,7 @@ pub mod bamos;
 pub mod clmm_dlmm;
 pub mod costs;
 pub mod evaluation;
+pub mod fee_decay;
 pub mod graph;
 pub mod optimizer;
 pub mod risk;
@@ -377,8 +378,18 @@ pub fn evaluate_loop(
     )
 }
 
+struct LoopQuoteBundle {
+    flash_terms: FlashLoanTerms,
+    leg_a: ProtocolQuote,
+    leg_b: ProtocolQuote,
+    total_repayment: u64,
+    cost_lamports: u64,
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_loop_with_directions(
+fn quote_and_compute_loop_economics(
     loop_def: &ArbLoop,
     resolved: &ResolvedLoopDirections,
     flash_source: &dyn FlashLoanSource,
@@ -386,7 +397,7 @@ pub(crate) fn evaluate_loop_with_directions(
     view: &SnapshotView,
     loan_amount: u64,
     costs: &ExternalCosts,
-) -> ArbResult<ArbPlan> {
+) -> ArbResult<LoopQuoteBundle> {
     if loan_amount == 0 {
         return Err(ArbError::Protocol("loan amount is zero".into()));
     }
@@ -445,6 +456,71 @@ pub(crate) fn evaluate_loop_with_directions(
         i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?,
     )
     .ok_or(MathError::SubUnderflow)?;
+
+    Ok(LoopQuoteBundle {
+        flash_terms,
+        leg_a,
+        leg_b,
+        total_repayment,
+        cost_lamports,
+        gross_profit_raw: gross,
+        net_profit_raw: net,
+    })
+}
+
+/// Lightweight exact-quote economics probe used during candidate search so
+/// intermediate candidates do not allocate `FeeLedger` or `QuoteProvenance`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_loop_economics(
+    loop_def: &ArbLoop,
+    resolved: &ResolvedLoopDirections,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<(i128, i128)> {
+    let bundle = quote_and_compute_loop_economics(
+        loop_def,
+        resolved,
+        flash_source,
+        dex,
+        view,
+        loan_amount,
+        costs,
+    )?;
+    Ok((bundle.gross_profit_raw, bundle.net_profit_raw))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_loop_with_directions(
+    loop_def: &ArbLoop,
+    resolved: &ResolvedLoopDirections,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<ArbPlan> {
+    let LoopQuoteBundle {
+        flash_terms,
+        leg_a,
+        leg_b,
+        total_repayment,
+        cost_lamports,
+        gross_profit_raw: gross,
+        net_profit_raw: net,
+    } = quote_and_compute_loop_economics(
+        loop_def,
+        resolved,
+        flash_source,
+        dex,
+        view,
+        loan_amount,
+        costs,
+    )?;
+    let dir_a = resolved.dir_a;
+    let dir_b = resolved.dir_b;
 
     let mut fee_ledger = FeeLedger::new();
     for (quote, direction) in [(&leg_a, &dir_a), (&leg_b, &dir_b)] {
@@ -530,17 +606,21 @@ pub fn combined_provenance<'a>(
     computed_at_ns: UnixTimestampNs,
     provenances: impl IntoIterator<Item = &'a QuoteProvenance>,
 ) -> QuoteProvenance {
-    let mut digests: Vec<(Pubkey, u64)> = Vec::with_capacity(16);
+    let mut digests: Vec<(Pubkey, u64)> = Vec::new();
     let mut slot: Option<arb_types::Slot> = None;
     for p in provenances {
         slot = Some(match slot {
             Some(cur) => cur.min(p.slot),
             None => p.slot,
         });
-        digests.extend_from_slice(&p.account_digests);
+        if !p.account_digests.is_empty() {
+            digests.extend_from_slice(&p.account_digests);
+        }
     }
-    digests.sort_unstable();
-    digests.dedup();
+    if digests.len() > 1 {
+        digests.sort_unstable();
+        digests.dedup();
+    }
     QuoteProvenance {
         slot: slot.unwrap_or(clock.slot),
         provider: arb_types::ProviderId::new("strategy-composition"),
@@ -627,6 +707,25 @@ mod external_cost_repricing_tests {
             fee_ledger,
             provenance: provenance(),
         }
+    }
+
+    #[test]
+    fn flash_fee_is_subtracted_exactly_once_in_plan_net() {
+        // Regression (solana-info A1 analogue): final_out=2000,
+        // principal=1000, flash fee=10, no external costs =>
+        // net = 2000 - 1000 - 10 = 990. gross_profit_raw is already
+        // post-repayment (2000 - 1010 = 990); gross_edge_raw() re-adds
+        // the fee (back to the principal basis, 1000) so the single
+        // waterfall deduction lands exactly once. A double subtraction
+        // would report 980 instead.
+        let mut plan = plan();
+        plan.flash_terms.principal = 1_000;
+        plan.flash_terms.repay_amount = 1_010;
+        plan.flash_terms.origination_fee = 10;
+        plan.gross_profit_raw = 990;
+        assert_eq!(plan.gross_edge_raw(), Some(1_000));
+        let net = costs::net_profit_waterfall(plan.gross_edge_raw().unwrap(), 10, 0);
+        assert_eq!(net, Some(990));
     }
 
     #[test]

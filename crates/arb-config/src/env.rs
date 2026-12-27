@@ -59,8 +59,6 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "SOLANA_MAINNET_PUBLIC_WS",
     "SOLANA_PUBLICNODE_WS",
     "SOLANA_PUBLICNODE_RPC",
-    "GRPC_ENDPOINT",
-    "GRPC_TOKEN",
     "SIGNER_BACKEND",
     "SIGNER_KEYPAIR_ENV",
     "SIGNER_KEYPAIR_JSON",
@@ -172,6 +170,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "LANDING_EWMA_ALPHA_BPS",
     "LANDING_MIN_SAMPLES",
     "LANDING_FEE_BUCKET_LAMPORTS",
+    "LANDING_BUCKET_SCHEME",
     "PRIORITY_FEE_PERCENTILE_BPS",
     "V1_PRIORITY_FALLBACK_LAMPORTS",
     "V1_PRIORITY_MIN_LAMPORTS",
@@ -187,8 +186,6 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "PIPELINE_CAPACITY",
     "POLL_MS",
     "MAX_FEED_EVENTS_PER_TICK",
-    "FEED_GRPC_EVENT_RESERVE_MIN",
-    "FEED_GRPC_EVENT_RESERVE_BPS",
     "LANDING_POLL_INTERVAL_MS",
     "MAX_LANDING_POLLS_PER_TICK",
     "STARTUP_PROBE_TIMEOUT_MS",
@@ -222,7 +219,6 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
 const STRICT_NAMESPACES: &[&str] = &[
     "ARB_",
     "HFT_",
-    "GRPC_",
     "JITO_",
     "KAMINO_",
     "DLMM_",
@@ -638,20 +634,6 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
         .filter(|u| Some(u.as_str()) != primary_ws.as_deref())
         .filter(|u| seen_ws.insert(u.clone()))
         .collect();
-
-    if let Ok(v) = std::env::var("GRPC_ENDPOINT") {
-        if !v.trim().is_empty() {
-            cfg.runtime.grpc_endpoint = Some(v.trim().to_string());
-            cfg.origins
-                .insert("runtime.grpc_endpoint", ConfigOrigin::Env);
-        }
-    }
-    if let Ok(v) = std::env::var("GRPC_TOKEN") {
-        if !v.trim().is_empty() {
-            cfg.runtime.grpc_token = Some(crate::SecretString::new(v.trim().to_string()));
-            cfg.origins.insert("runtime.grpc_token", ConfigOrigin::Env);
-        }
-    }
 }
 
 fn apply_signer_and_jito_overrides(cfg: &mut Config) -> ArbResult<()> {
@@ -1030,6 +1012,32 @@ fn apply_strategy_and_protocol_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.strategy.landing_fee_bucket_lamports = v;
         cfg.origins
             .insert("strategy.landing_fee_bucket_lamports", ConfigOrigin::Env);
+        // Backwards compatibility: setting the legacy width explicitly selects
+        // Fixed unless LANDING_BUCKET_SCHEME overrides it right below.
+        if !cfg.origins.contains_key("strategy.landing_bucket_scheme") {
+            cfg.strategy.landing_bucket_scheme = crate::LandingBucketScheme::Fixed;
+        }
+    }
+    if let Ok(raw) = std::env::var("LANDING_BUCKET_SCHEME") {
+        if !raw.trim().is_empty() {
+            let scheme = match raw.trim().to_ascii_lowercase().as_str() {
+                "fixed" => crate::LandingBucketScheme::Fixed,
+                "logarithmic" | "log" => crate::LandingBucketScheme::Logarithmic,
+                "hybrid" => crate::LandingBucketScheme::Hybrid,
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "LANDING_BUCKET_SCHEME",
+                        reason: format!(
+                            "unsupported value '{other}'; expected one of: fixed, logarithmic, log, hybrid"
+                        ),
+                    }
+                    .into());
+                }
+            };
+            cfg.strategy.landing_bucket_scheme = scheme;
+            cfg.origins
+                .insert("strategy.landing_bucket_scheme", ConfigOrigin::Env);
+        }
     }
     if let Some(v) = env_u64("PRIORITY_FEE_PERCENTILE_BPS", "PRIORITY_FEE_PERCENTILE_BPS")? {
         cfg.strategy.priority_fee_percentile_bps =
@@ -1305,16 +1313,6 @@ fn apply_runtime_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.runtime.max_feed_events_per_tick = v;
         cfg.origins
             .insert("runtime.max_feed_events_per_tick", ConfigOrigin::Env);
-    }
-    if let Some(v) = env_usize("FEED_GRPC_EVENT_RESERVE_MIN", "FEED_GRPC_EVENT_RESERVE_MIN")? {
-        cfg.runtime.grpc_event_reserve_min = v;
-        cfg.origins
-            .insert("runtime.grpc_event_reserve_min", ConfigOrigin::Env);
-    }
-    if let Some(v) = env_u32("FEED_GRPC_EVENT_RESERVE_BPS", "FEED_GRPC_EVENT_RESERVE_BPS")? {
-        cfg.runtime.grpc_event_reserve_bps = v;
-        cfg.origins
-            .insert("runtime.grpc_event_reserve_bps", ConfigOrigin::Env);
     }
     if let Some(v) = env_u64("LANDING_POLL_INTERVAL_MS", "LANDING_POLL_INTERVAL_MS")? {
         cfg.runtime.landing_poll_interval_ms = v;

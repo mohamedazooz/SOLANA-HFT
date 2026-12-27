@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use tracing::warn;
 
+const CLOCK_SYSVAR_ID: Pubkey =
+    Pubkey::from_str_const("SysvarC1ock11111111111111111111111111111111");
+
 pub mod reconcile;
 
 /// Canonical store of account snapshots with fork guard and uncertainty flag.
@@ -451,15 +454,12 @@ impl AccountStore {
         &self,
         view: &SnapshotView,
         max_staleness_slots: u64,
-        route_dependencies_fully_observed: bool,
+        _route_dependencies_fully_observed: bool,
     ) -> ArbResult<()> {
-        let live_feed_active = self.live_feed_active.load(Ordering::SeqCst);
-        let max_head_lag = if live_feed_active && route_dependencies_fully_observed {
-            0
-        } else {
-            max_staleness_slots
-        };
-        self.validate_rpc_snapshot_view_with_head_lag(view, max_head_lag)
+        // Global head lag may come from an unrelated WS shard/provider. The
+        // configured bound applies to that global watermark; per-account
+        // checks below still reject any route dependency with a newer update.
+        self.validate_rpc_snapshot_view_with_head_lag(view, max_staleness_slots)
     }
 
     fn validate_rpc_snapshot_view_with_head_lag(
@@ -540,10 +540,56 @@ impl AccountStore {
 
     /// Replace the store after a complete same-context RPC recovery snapshot.
     pub fn replace_from_snapshot_view(&self, view: &SnapshotView) -> ArbResult<()> {
-        // Recovery must not clear an uncertain epoch using an RPC snapshot
-        // older than a slot already observed from the WebSocket feed.
         let observed_head = self.head_slot();
         if view.clock.slot.0 < observed_head {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: observed_head.saturating_sub(view.clock.slot.0),
+            }));
+        }
+        let updates = view
+            .keys()
+            .filter_map(|key| view.get(key))
+            .map(|snapshot| AccountUpdate {
+                pubkey: snapshot.pubkey,
+                owner: snapshot.owner,
+                data: std::sync::Arc::clone(&snapshot.data),
+                slot: snapshot.slot.0,
+                write_version: snapshot.write_version.0,
+                provider: snapshot.provider.clone(),
+                received_at_ns: snapshot.received_at_ns,
+            })
+            .collect::<Vec<_>>();
+        self.replace_all(updates)
+    }
+
+    /// Replace the store while allowing a bounded difference between the RPC
+    /// context and the newest account update observed across WS providers.
+    /// This is used only for watermark recovery; route snapshots still enforce
+    /// per-account freshness and exact same-slot coherence before quoting.
+    pub fn replace_from_snapshot_view_with_max_head_lag(
+        &self,
+        view: &SnapshotView,
+        max_head_lag: u64,
+    ) -> ArbResult<()> {
+        let clock_key = CLOCK_SYSVAR_ID;
+        let clock_snapshot =
+            view.get(&clock_key)
+                .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+                    pubkey: clock_key,
+                }))?;
+        if view.len() != 1 || clock_snapshot.data.len() < 8 {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let sysvar_slot = u64::from_le_bytes(
+            clock_snapshot.data[..8]
+                .try_into()
+                .map_err(|_| ArbError::State(StateError::Uncertain))?,
+        );
+        if sysvar_slot != view.clock.slot.0 || clock_snapshot.slot.0 != view.clock.slot.0 {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let observed_head = self.head_slot();
+        if view.clock.slot.0.saturating_add(max_head_lag) < observed_head {
             return Err(ArbError::Snapshot(SnapshotRejection::Stale {
                 age_slots: observed_head.saturating_sub(view.clock.slot.0),
             }));
@@ -575,6 +621,7 @@ impl AccountStore {
         optional_keys: &[Pubkey],
         clock_sysvar: &Pubkey,
         observed_account_notifications: &HashSet<Pubkey>,
+        max_staleness_slots: u64,
     ) -> ArbResult<SnapshotView> {
         if self.is_uncertain() || !self.live_feed_active.load(Ordering::SeqCst) {
             return Err(ArbError::State(StateError::Uncertain));
@@ -611,17 +658,24 @@ impl AccountStore {
                     reason: "expected 8-byte little-endian slot".into(),
                 })
             })?);
-        // Slot notifications can arrive before the Clock account update. Do
-        // not manufacture a newer Clock context while that gap is unresolved,
-        // and reject a Clock payload inconsistent with its account update slot.
-        if clock_slot != self.head_slot() || sysvar_slot != clock_slot {
+        // The store head may be a newer update from another WS shard/provider.
+        // Keep the Clock payload internally consistent and bound its lag from
+        // that global watermark; route accounts must still align to this Clock
+        // slot exactly below.
+        let head_slot = self.head_slot();
+        let clock_age = head_slot.saturating_sub(clock_slot);
+        if sysvar_slot != clock_slot {
             tracing::debug!(
                 clock_slot,
                 sysvar_slot,
-                head_slot = self.head_slot(),
-                "Clock sysvar slot inconsistent with store head or account update slot"
+                "Clock sysvar payload disagrees with its account update slot"
             );
             return Err(ArbError::State(StateError::Uncertain));
+        }
+        if clock_age > max_staleness_slots {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: clock_age,
+            }));
         }
         let epoch = u64::from_le_bytes(clock_snapshot.data[16..24].try_into().map_err(|_| {
             ArbError::Decode(arb_errors::DecodeError::Malformed {
@@ -659,6 +713,26 @@ impl AccountStore {
                 if is_optional {
                     continue;
                 }
+                return Err(ArbError::State(StateError::Uncertain));
+            }
+            // Defense-in-depth (RUN14): an HTTP-fetched snapshot is not a
+            // live accountNotification, even if a caller mistakenly seeded
+            // the observed set from subscriptions/hydration. Likewise a
+            // snapshot from *after* the clock slot cannot be restamped
+            // backwards. Both fall back to the slot-spread-checked
+            // `bundle` path in the engine instead of a fake 0-skew view.
+            let provider_is_http = snapshot.provider.0.starts_with("http:");
+            if provider_is_http || snapshot.slot.0 > clock.slot.0 {
+                if is_optional {
+                    continue;
+                }
+                tracing::debug!(
+                    pubkey = %key,
+                    provider = %snapshot.provider.0,
+                    snapshot_slot = snapshot.slot.0,
+                    clock_slot = clock.slot.0,
+                    "bundle_live: snapshot is not a live-notification payload at or before clock slot"
+                );
                 return Err(ArbError::State(StateError::Uncertain));
             }
             snapshot.slot = clock.slot;
@@ -1147,7 +1221,7 @@ mod tests {
         // not merely successful subscription acknowledgements.
         let observed = HashSet::from([clock_key, pool_key]);
         let view = store
-            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed)
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed, 0)
             .unwrap();
         assert_eq!(view.clock.slot, Slot(12));
         assert_eq!(view.clock.epoch, 7);
@@ -1158,7 +1232,7 @@ mod tests {
 
         let incomplete = HashSet::from([clock_key]);
         assert!(store
-            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &incomplete)
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &incomplete, 0)
             .is_err());
 
         let absent_optional = Pubkey::new_unique();
@@ -1168,9 +1242,71 @@ mod tests {
                 &[absent_optional],
                 &clock_key,
                 &observed,
+                0,
             )
             .unwrap();
         assert!(optional_view.get(&absent_optional).is_none());
+    }
+
+    #[test]
+    fn live_bundle_allows_bounded_global_head_lag_when_route_accounts_are_coherent() {
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let unrelated_key = Pubkey::new_unique();
+        let mut clock_update = update(clock_key, 100, 1);
+        let mut clock_data = vec![0u8; 40];
+        clock_data[..8].copy_from_slice(&100u64.to_le_bytes());
+        clock_data[16..24].copy_from_slice(&7u64.to_le_bytes());
+        clock_data[32..40].copy_from_slice(&1_700_000_100i64.to_le_bytes());
+        clock_update.data = std::sync::Arc::from(clock_data.into_boxed_slice());
+        store
+            .apply_batch([
+                update(pool_key, 100, 1),
+                clock_update,
+                update(unrelated_key, 104, 1),
+            ])
+            .unwrap();
+        store.set_live_feed_active(true);
+        let observed = HashSet::from([clock_key, pool_key]);
+
+        let coherent = store
+            .bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed, 4)
+            .unwrap();
+        assert_eq!(coherent.clock.slot, Slot(100));
+        assert!(coherent.coherent(0).is_ok());
+        assert!(matches!(
+            store.bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed, 0),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 4
+            }))
+        ));
+    }
+
+    #[test]
+    fn live_bundle_rejects_http_provider_snapshot_even_if_observed() {
+        // RUN14 regression: a caller seeding the observed set from
+        // subscriptions/HTTP hydration must not get a fake 0-skew live
+        // bundle for HTTP-fetched snapshots; they fall back to the
+        // slot-spread-checked `bundle` path.
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let mut pool_update = update_with_provider(pool_key, 10, 1, "http:rpc.example", 7, 0);
+        pool_update.received_at_ns = UnixTimestampNs(10);
+        let mut clock_update = update(clock_key, 12, 1);
+        let mut clock_data = vec![0u8; 40];
+        clock_data[..8].copy_from_slice(&12u64.to_le_bytes());
+        clock_data[16..24].copy_from_slice(&7u64.to_le_bytes());
+        clock_data[32..40].copy_from_slice(&1_700_000_012i64.to_le_bytes());
+        clock_update.data = std::sync::Arc::from(clock_data.into_boxed_slice());
+        store.apply_batch([pool_update, clock_update]).unwrap();
+        store.set_live_feed_active(true);
+        let observed = HashSet::from([clock_key, pool_key]);
+        assert!(matches!(
+            store.bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed, 0),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
     }
 
     #[test]
@@ -1222,7 +1358,7 @@ mod tests {
     }
 
     #[test]
-    fn route_rpc_fallback_uses_configured_lag_only_for_incompletely_watched_routes() {
+    fn route_rpc_fallback_uses_configured_global_lag_but_rejects_newer_route_accounts() {
         let store = AccountStore::new();
         let clock_key = Pubkey::new_unique();
         let pool_key = Pubkey::new_unique();
@@ -1245,12 +1381,9 @@ mod tests {
         assert!(store
             .validate_rpc_snapshot_view_for_route(&within_limit, 4, false)
             .is_ok());
-        assert!(matches!(
-            store.validate_rpc_snapshot_view_for_route(&within_limit, 4, true),
-            Err(ArbError::Snapshot(SnapshotRejection::Stale {
-                age_slots: 4
-            }))
-        ));
+        assert!(store
+            .validate_rpc_snapshot_view_for_route(&within_limit, 4, true)
+            .is_ok());
 
         let beyond_limit = SnapshotView::new(clock(95), HashMap::new());
         assert!(matches!(
@@ -1273,6 +1406,72 @@ mod tests {
                 age_slots: 1
             }))
         ));
+    }
+
+    #[test]
+    fn clock_watermark_recovery_allows_configured_cross_provider_head_lag() {
+        let store = AccountStore::new();
+        let old_pool_key = Pubkey::new_unique();
+        store.apply(update(old_pool_key, 100, 1)).unwrap();
+        store.mark_uncertain_external("WS shard gap");
+
+        let clock_slot = 96u64;
+        let mut clock_data = vec![0u8; 40];
+        clock_data[..8].copy_from_slice(&clock_slot.to_le_bytes());
+        clock_data[16..24].copy_from_slice(&7u64.to_le_bytes());
+        clock_data[32..40].copy_from_slice(&1_700_000_096i64.to_le_bytes());
+        let clock_snapshot = AccountSnapshot {
+            pubkey: CLOCK_SYSVAR_ID,
+            owner: Pubkey::from_str_const("Sysvar1111111111111111111111111111111111111"),
+            data: std::sync::Arc::from(clock_data.into_boxed_slice()),
+            slot: Slot(clock_slot),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("scanner-http-primary"),
+            received_at_ns: UnixTimestampNs(12),
+        };
+        let view = SnapshotView::new(
+            clock(clock_slot),
+            HashMap::from([(CLOCK_SYSVAR_ID, clock_snapshot)]),
+        );
+
+        store
+            .replace_from_snapshot_view_with_max_head_lag(&view, 4)
+            .unwrap();
+        assert!(!store.is_uncertain());
+        assert_eq!(store.head_slot(), clock_slot);
+        assert!(store.get(&old_pool_key).is_none());
+    }
+
+    #[test]
+    fn clock_watermark_recovery_rejects_lag_beyond_configured_bound() {
+        let store = AccountStore::new();
+        store.apply(update(Pubkey::new_unique(), 100, 1)).unwrap();
+        store.mark_uncertain_external("WS shard gap");
+
+        let clock_slot = 95u64;
+        let mut clock_data = vec![0u8; 40];
+        clock_data[..8].copy_from_slice(&clock_slot.to_le_bytes());
+        let clock_snapshot = AccountSnapshot {
+            pubkey: CLOCK_SYSVAR_ID,
+            owner: Pubkey::from_str_const("Sysvar1111111111111111111111111111111111111"),
+            data: std::sync::Arc::from(clock_data.into_boxed_slice()),
+            slot: Slot(clock_slot),
+            write_version: WriteVersion(0),
+            provider: ProviderId::new("scanner-http-primary"),
+            received_at_ns: UnixTimestampNs(12),
+        };
+        let view = SnapshotView::new(
+            clock(clock_slot),
+            HashMap::from([(CLOCK_SYSVAR_ID, clock_snapshot)]),
+        );
+
+        assert!(matches!(
+            store.replace_from_snapshot_view_with_max_head_lag(&view, 4),
+            Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: 5
+            }))
+        ));
+        assert!(store.is_uncertain());
     }
 
     #[test]

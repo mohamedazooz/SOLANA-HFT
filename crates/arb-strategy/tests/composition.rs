@@ -1915,6 +1915,32 @@ fn depth_utilization_bps_monotonically_tightens_the_candidate_ceiling() {
 }
 
 #[test]
+fn fast_analytical_optimizer_enforces_configured_finite_depth_cap() {
+    let f = build_fixture_with_reserve(1u128 << 63, Some(None), 10 * BIN_LIQUIDITY);
+    let cap = BIN_LIQUIDITY / 2;
+    let report = arb_strategy::optimizer::optimize_loan_amount_fast(
+        &loop_of(&f),
+        &f.flash,
+        &f.dex,
+        &f.view,
+        SizingBounds {
+            min_loan_amount: 1,
+            max_loan_amount: 10 * BIN_LIQUIDITY,
+        },
+        64,
+        5_000,
+        10_000,
+        &zero_costs(),
+        None,
+    )
+    .expect("fast sizing respects finite depth utilization");
+
+    assert_eq!(report.depth_capped_max, Some(cap));
+    assert!(report.plan.loan_amount <= cap);
+    assert!(report.max_safe_input <= cap);
+}
+
+#[test]
 fn adaptive_zero_budget_terminates_with_bounded_evaluations() {
     let f = build_fixture(1u128 << 63, Some(None));
     let bounds = SizingBounds {

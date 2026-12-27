@@ -224,6 +224,32 @@ fn is_retryable_route_error(error: &(dyn Error + 'static)) -> bool {
     )
 }
 
+pub(super) type UsedAccountDigest = (Pubkey, u64, u64);
+
+pub(super) fn raw_account_digest(owner: &Pubkey, data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in owner.as_ref().iter().chain(data.iter()) {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn format_raw_amount_ui(raw: u64, decimals: u8) -> String {
+    if decimals == 0 {
+        return raw.to_string();
+    }
+    let scale = 10u128.pow(u32::from(decimals));
+    let val = u128::from(raw);
+    let whole = val / scale;
+    let frac = val % scale;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let frac_padded = format!("{frac:0width$}", width = usize::from(decimals));
+    format!("{whole}.{}", frac_padded.trim_end_matches('0'))
+}
+
 #[allow(clippy::too_many_arguments)] // pre-existing scanner entry point; splitting its context is a separate refactor
 pub(super) fn evaluate_candidate(
     urls: &[String],
@@ -235,6 +261,30 @@ pub(super) fn evaluate_candidate(
     account_store: &AccountStore,
     observed_ws_account_keys: &RwLock<HashSet<Pubkey>>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
+    evaluate_candidate_with_provenance(
+        urls,
+        candidate,
+        dex,
+        flash,
+        max_price_impact_limit_bps,
+        max_staleness_slots,
+        account_store,
+        observed_ws_account_keys,
+    )
+    .map(|(evaluation, _)| evaluation)
+}
+
+#[allow(clippy::too_many_arguments)] // pre-existing scanner entry point; splitting its context is a separate refactor
+pub(super) fn evaluate_candidate_with_provenance(
+    urls: &[String],
+    candidate: &Candidate,
+    dex: &dyn DexAdapter,
+    flash: &KaminoKlendAdapter,
+    max_price_impact_limit_bps: u32,
+    max_staleness_slots: u64,
+    account_store: &AccountStore,
+    observed_ws_account_keys: &RwLock<HashSet<Pubkey>>,
+) -> Result<(serde_json::Value, Vec<UsedAccountDigest>), Box<dyn Error>> {
     let evaluation_started_at = Instant::now();
     let live_snapshot = LiveSnapshotContext {
         account_store,
@@ -245,6 +295,7 @@ pub(super) fn evaluate_candidate(
     let mut drift_retries = 0usize;
     loop {
         let mut attempt_keys = HashSet::new();
+        let mut used_digests = Vec::new();
         match evaluate_candidate_inner(
             urls,
             candidate,
@@ -253,6 +304,7 @@ pub(super) fn evaluate_candidate(
             max_price_impact_limit_bps,
             &live_snapshot,
             &mut attempt_keys,
+            &mut used_digests,
         ) {
             Ok(mut evaluation) => {
                 monitored_keys.extend(attempt_keys);
@@ -262,23 +314,20 @@ pub(super) fn evaluate_candidate(
                     .collect::<Vec<_>>();
                 keys.sort_unstable();
                 evaluation["monitored_account_keys"] = serde_json::json!(keys);
+                let total_us =
+                    u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                evaluation["evaluation_latency_ms"] = serde_json::json!(total_us / 1_000);
                 if let Some(timings) = evaluation
                     .get_mut("evaluation_timings_us")
                     .and_then(serde_json::Value::as_object_mut)
                 {
-                    timings.insert(
-                        "total".to_string(),
-                        serde_json::json!(u64::try_from(
-                            evaluation_started_at.elapsed().as_micros()
-                        )
-                        .unwrap_or(u64::MAX)),
-                    );
+                    timings.insert("total".to_string(), serde_json::json!(total_us));
                     timings.insert(
                         "snapshot_drift_retries".to_string(),
                         serde_json::json!(drift_retries),
                     );
                 }
-                return Ok(evaluation);
+                return Ok((evaluation, used_digests));
             }
             Err(error) => {
                 monitored_keys.extend(attempt_keys);
@@ -318,22 +367,26 @@ pub(super) fn evaluate_candidate(
                 keys.sort_unstable();
                 let total_elapsed_us =
                     u64::try_from(evaluation_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-                return Ok(serde_json::json!({
-                    "status": "quote_rejected",
-                    "loan_mint": candidate.loan_mint,
-                    "pool_a": candidate.pool_a,
-                    "pool_b": candidate.pool_b,
-                    "rejection_reason": reason.clone(),
-                    "reason": reason,
-                    "rejection_code": rejection_code,
-                    "rejection_stage": rejection_stage,
-                    "failure_stage": "route_evaluation",
-                    "monitored_account_keys": keys,
-                    "evaluation_timings_us": {
-                        "total": total_elapsed_us,
-                        "snapshot_drift_retries": drift_retries
-                    }
-                }));
+                return Ok((
+                    serde_json::json!({
+                        "status": "quote_rejected",
+                        "loan_mint": candidate.loan_mint,
+                        "pool_a": candidate.pool_a,
+                        "pool_b": candidate.pool_b,
+                        "rejection_reason": reason.clone(),
+                        "reason": reason,
+                        "rejection_code": rejection_code,
+                        "rejection_stage": rejection_stage,
+                        "failure_stage": "route_evaluation",
+                        "monitored_account_keys": keys,
+                        "evaluation_latency_ms": total_elapsed_us / 1_000,
+                        "evaluation_timings_us": {
+                            "total": total_elapsed_us,
+                            "snapshot_drift_retries": drift_retries
+                        }
+                    }),
+                    used_digests,
+                ));
             }
         }
     }
@@ -420,13 +473,19 @@ fn validate_candidate_route(candidate: &Candidate) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-fn marginal_spread_rejected_report(
-    candidate: &Candidate,
+#[derive(Clone, Copy)]
+struct MarginalSpreadRejectContext {
     reserve_available: u64,
     reserve_flash_loan_fee_sf: u64,
     minimum_flash_loan_fee_sf: u64,
     effective_flash_loan_fee_sf: Option<u64>,
     quote_slot: u64,
+    forward_verdict: SpreadVerdict,
+    reverse_verdict: SpreadVerdict,
+}
+fn marginal_spread_rejected_report(
+    candidate: &Candidate,
+    context: MarginalSpreadRejectContext,
 ) -> serde_json::Value {
     let route_pools = candidate
         .route_hops
@@ -440,7 +499,11 @@ fn marginal_spread_rejected_report(
         "reason": reason,
         "rejection_reason": reason,
         "rejection_reasons": [reason],
+        "rejection_stage": "marginal_spread_prefilter",
+        "rejection_code": "marginal_spread_reject_both_directions",
         "marginal_spread_verdict": "Reject",
+        "marginal_spread_forward_verdict": format!("{:?}", context.forward_verdict),
+        "marginal_spread_reverse_verdict": format!("{:?}", context.reverse_verdict),
         "marginal_spread_reject_reason": reason,
         "marginal_spread_evaluated_before_sizing": true,
         "optimizer_attempted": false,
@@ -457,15 +520,16 @@ fn marginal_spread_rejected_report(
         "selected_candidate_loan_amount_raw": null,
         "profitable_loan_amount_available": false,
         "flash_loan_fee_in_loan_mint_raw": null,
-        "flash_loan_fee_sf": reserve_flash_loan_fee_sf,
-        "reserve_flash_loan_fee_sf": reserve_flash_loan_fee_sf,
-        "minimum_flash_loan_fee_sf": minimum_flash_loan_fee_sf,
-        "effective_flash_loan_fee_sf": effective_flash_loan_fee_sf,
-        "flash_reserve_available_raw": reserve_available,
+        "flash_loan_fee_sf": context.reserve_flash_loan_fee_sf,
+        "reserve_flash_loan_fee_sf": context.reserve_flash_loan_fee_sf,
+        "minimum_flash_loan_fee_sf": context.minimum_flash_loan_fee_sf,
+        "effective_flash_loan_fee_sf": context.effective_flash_loan_fee_sf,
+        "flash_reserve_available_raw": context.reserve_available,
         "network_fee_lamports": null,
         "priority_fee_lamports": null,
         "jito_tip_lamports": null,
-        "quote_slot": quote_slot,
+        "quote_slot": context.quote_slot,
+        "all_quote_accounts_same_slot": true,
         "loan_mint": candidate.loan_mint,
         "flash_reserve": candidate.flash_reserve,
         "route_hop_count": candidate.route_hops.len(),
@@ -497,6 +561,7 @@ fn evaluate_candidate_inner(
     max_price_impact_limit_bps: u32,
     live_snapshot: &LiveSnapshotContext<'_>,
     monitored_keys: &mut HashSet<Pubkey>,
+    used_account_digests: &mut Vec<UsedAccountDigest>,
 ) -> Result<serde_json::Value, Box<dyn Error>> {
     validate_candidate_route(candidate)?;
     let mut base_keys = vec![
@@ -540,12 +605,14 @@ fn evaluate_candidate_inner(
     bootstrap.coherent(0)?;
 
     // Validate the complete directed cycle against decoded on-chain mints and
-    // hydrate both directions of each pool. This captures both possible
-    // direction-specific bin/tick dependencies before the analytical quote.
+    // hydrate only the forward swap direction of each hop (the exact-in quote
+    // and composer never traverse the reverse direction). Skipping reverse
+    // discovery halves BinArray/TickArray load and keeps routes inside the WS
+    // subscription budget and single getMultipleAccounts batches.
     let initial_discovery_started_at = Instant::now();
-    let mut initial_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    let mut initial_sets = Vec::with_capacity(candidate.route_hops.len());
     for (index, hop) in candidate.route_hops.iter().enumerate() {
-        let pair = dex.pool_mints(&hop.pool, &bootstrap)?;
+        let _pair = dex.pool_mints(&hop.pool, &bootstrap)?;
         let verified = derive_leg_direction(
             dex,
             &hop.pool,
@@ -559,14 +626,11 @@ fn evaluate_candidate_inner(
             )
             .into());
         }
-        let reverse_input = hop.direction.output_mint;
-        let reverse = swap_for_input(pair, reverse_input)?;
         initial_sets.push(dex.discover_account_keys(
             &hop.pool,
             &bootstrap,
             hop.direction.swap_for_y,
         )?);
-        initial_sets.push(dex.discover_account_keys(&hop.pool, &bootstrap, reverse)?);
     }
     let initial_all = combine_discovered_key_sets(&initial_sets);
     let initial_flash = flash.required_accounts(&candidate.flash_reserve, &bootstrap)?;
@@ -615,16 +679,14 @@ fn evaluate_candidate_inner(
 
     // Re-discover after optional bitmap/tick extensions have been hydrated.
     let refined_discovery_started_at = Instant::now();
-    let mut refined_sets = Vec::with_capacity(candidate.route_hops.len() * 2);
+    let mut refined_sets = Vec::with_capacity(candidate.route_hops.len());
     for hop in &candidate.route_hops {
-        let pair = dex.pool_mints(&hop.pool, &discovery_view)?;
-        let reverse = swap_for_input(pair, hop.direction.output_mint)?;
+        let _pair = dex.pool_mints(&hop.pool, &discovery_view)?;
         refined_sets.push(dex.discover_account_keys(
             &hop.pool,
             &discovery_view,
             hop.direction.swap_for_y,
         )?);
-        refined_sets.push(dex.discover_account_keys(&hop.pool, &discovery_view, reverse)?);
     }
     let refined_all = combine_discovered_key_sets(&refined_sets);
     let refined_flash = flash.required_accounts(&candidate.flash_reserve, &discovery_view)?;
@@ -682,6 +744,28 @@ fn evaluate_candidate_inner(
     for hop in &candidate.route_hops {
         ensure_pool_unchanged(&discovery_view, &view, &hop.pool)?;
     }
+
+    used_account_digests.clear();
+    let mut oldest_snapshot_received_ns = u64::MAX;
+    for key in view.keys() {
+        if *key == CLOCK_SYSVAR_ID {
+            continue;
+        }
+        if let Some(snap) = view.get(key) {
+            oldest_snapshot_received_ns = oldest_snapshot_received_ns.min(snap.received_at_ns.0);
+            used_account_digests.push((
+                *key,
+                snap.slot.0,
+                raw_account_digest(&snap.owner, snap.data.as_ref()),
+            ));
+        }
+    }
+    used_account_digests.sort_unstable_by_key(|(k, _, _)| *k);
+    let quote_age_ms = if oldest_snapshot_received_ns == u64::MAX {
+        0
+    } else {
+        now_unix_ns().0.saturating_sub(oldest_snapshot_received_ns) / 1_000_000
+    };
 
     let first_pool = candidate
         .route_hops
@@ -742,22 +826,47 @@ fn evaluate_candidate_inner(
         )
         .into());
     }
-    let marginal_spread_verdict = if candidate.route_hops.len() == 2 {
-        flash_fee_fraction
-            .map(|fee| marginal_spread_filter(&loop_def, dex, Some(fee), 0, &view))
-            .unwrap_or(SpreadVerdict::Unknown)
-    } else {
-        SpreadVerdict::Unknown
-    };
+    let (marginal_spread_verdict, forward_verdict, reverse_verdict) =
+        if candidate.route_hops.len() == 2 {
+            if let Some(fee) = flash_fee_fraction {
+                let reversed_loop = ArbLoop {
+                    flash_reserve: loop_def.flash_reserve,
+                    loan_mint: loop_def.loan_mint,
+                    pool_a: loop_def.pool_b,
+                    pool_b: loop_def.pool_a,
+                };
+                let fwd = marginal_spread_filter(&loop_def, dex, Some(fee), 0, &view);
+                let rev = marginal_spread_filter(&reversed_loop, dex, Some(fee), 0, &view);
+                let combined =
+                    arb_strategy::evaluation::combine_bidirectional_marginal_verdicts(fwd, rev);
+                (combined, fwd, rev)
+            } else {
+                (
+                    SpreadVerdict::Unknown,
+                    SpreadVerdict::Unknown,
+                    SpreadVerdict::Unknown,
+                )
+            }
+        } else {
+            (
+                SpreadVerdict::Unknown,
+                SpreadVerdict::Unknown,
+                SpreadVerdict::Unknown,
+            )
+        };
     if marginal_spread_verdict == SpreadVerdict::Reject {
         let effective_flash_loan_fee_sf = flash_fee_fraction.map(|(numerator, _)| numerator);
         return Ok(marginal_spread_rejected_report(
             candidate,
-            reserve_available,
-            reserve_state.config.fees.flash_loan_fee_sf,
-            flash.minimum_flash_loan_fee_sf(),
-            effective_flash_loan_fee_sf,
-            view.clock.slot.0,
+            MarginalSpreadRejectContext {
+                reserve_available,
+                reserve_flash_loan_fee_sf: reserve_state.config.fees.flash_loan_fee_sf,
+                minimum_flash_loan_fee_sf: flash.minimum_flash_loan_fee_sf(),
+                effective_flash_loan_fee_sf,
+                quote_slot: view.clock.slot.0,
+                forward_verdict,
+                reverse_verdict,
+            },
         ));
     }
 
@@ -1210,18 +1319,31 @@ fn evaluate_candidate_inner(
         }
     });
 
+    let optimality_status = if bounded.continuous_model_maximum_proven {
+        "continuous_model_seed_proven_exact_quote_ranked"
+    } else if bounded.evaluation_budget_exhausted {
+        "bounded_exact_search_budget_exhausted"
+    } else {
+        "bounded_exact_search_completed"
+    };
     let exact_candidate_search_diagnostics = serde_json::json!({
-        "algorithm": "depth_aware_coarse_grid_boundary_sampling_segment_guarded_golden_refinement",
-        "golden_section_max_iterations": 12,
+        "algorithm": "depth_aware_log_grid_boundary_sampling_multipeak_segment_guarded_golden_refinement",
+        "golden_section_max_iterations": null,
+        "golden_section_bound": "evaluation_budget_and_interval_width_gt_3",
         "golden_section_integer_arithmetic": true,
         "golden_section_requires_stable_tick_bin_signature": true,
+        "golden_section_multi_peak_brackets": true,
         "candidate_budget": max_loan_size_evaluations,
         "candidates_evaluated": bounded.candidates_evaluated,
         "candidates_infeasible": bounded.candidates_infeasible,
-            "price_impact_rejected_candidates": bounded.price_impact_rejected,
-            "price_impact_unknown_candidates": bounded.price_impact_unknown,
+        "price_impact_rejected_candidates": bounded.price_impact_rejected,
+        "price_impact_unknown_candidates": bounded.price_impact_unknown,
         "tip_convergence_passes": bounded.tip_convergence_passes,
         "exact_selected_route_quotes": bounded.exact_selected_route_quotes,
+        "analytical_seed": bounded.analytical_seed,
+        "continuous_model_maximum_proven": bounded.continuous_model_maximum_proven,
+        "evaluation_budget_exhausted": bounded.evaluation_budget_exhausted,
+        "optimality_status": optimality_status,
         "raw_integer_domain_exhaustively_proven": false
     });
 
@@ -1402,7 +1524,7 @@ fn evaluate_candidate_inner(
     put!("route_kind", route_kind_for_dexes(&selected_route_dexes));
     put!("route_hop_count", selected_route_hop_count);
     put!("route_dexes", selected_route_dexes);
-    put!("route_hops", selected_route_steps);
+    put!("route_hops", selected_route_steps.clone());
     put!("route_pool_depths", selected_route_pool_depths);
     put!(
         "route_executable_by_current_composer",
@@ -1597,8 +1719,45 @@ fn evaluate_candidate_inner(
         }
     );
     put!("network_fee_lamports", costs.network_fee_lamports);
+    put!("base_fee_lamports", costs.network_fee_lamports);
     put!("priority_fee_lamports", costs.priority_fee_lamports);
     put!("jito_tip_lamports", costs.tip_lamports);
+    put!("loan_amount_raw", plan.loan_amount.to_string());
+    put!(
+        "loan_amount_ui",
+        format_raw_amount_ui(plan.loan_amount, loan_mint_decimals)
+    );
+    put!("route_legs", selected_route_steps);
+    put!("pool_ids", route_pool_keys);
+    put!("input_raw", plan.loan_amount.to_string());
+    put!(
+        "output_raw",
+        bounded
+            .plan
+            .legs
+            .last()
+            .map(|leg| leg.amount_out)
+            .unwrap_or(0)
+            .to_string()
+    );
+    put!(
+        "dex_fees_raw",
+        serde_json::json!({
+            "by_hop": bounded.plan.legs.iter().map(|leg| leg.fee.to_string()).collect::<Vec<_>>(),
+            "protocol_by_hop": bounded.plan.legs.iter().map(|leg| leg.protocol_fee.to_string()).collect::<Vec<_>>(),
+            "creator_by_hop": bounded.plan.legs.iter().map(|leg| leg.creator_fee.to_string()).collect::<Vec<_>>(),
+            "input_transfer_by_hop": bounded.plan.legs.iter().map(|leg| leg.input_transfer_fee.to_string()).collect::<Vec<_>>(),
+            "output_transfer_by_hop": bounded.plan.legs.iter().map(|leg| leg.output_transfer_fee.to_string()).collect::<Vec<_>>()
+        })
+    );
+    put!(
+        "kamino_fee_raw",
+        plan.flash_terms.origination_fee.to_string()
+    );
+    put!("other_costs_raw", "0");
+    put!("net_profit_usd", Value::Null);
+    put!("snapshot_slot", view.clock.slot.0);
+    put!("quote_age_ms", quote_age_ms);
     put!("leg_a_fee_raw", plan.leg_a.fee);
     put!("leg_a_protocol_fee_raw", plan.leg_a.protocol_fee);
     put!("leg_a_creator_fee_raw", plan.leg_a.creator_fee);
@@ -1971,7 +2130,9 @@ mod evaluation_helper_tests {
     use super::{
         contains_all_sorted, edge_bps, marginal_spread_rejected_report, parse_scan_simulate_flag,
         resolve_dynamic_tip, score_with_price_impact_guard, validate_candidate_route,
+        MarginalSpreadRejectContext,
     };
+    use arb_strategy::evaluation::SpreadVerdict;
     use arb_strategy::{ExternalCosts, LegDirection, RouteHop};
     use arb_types::SwapForY;
     use solana_pubkey::Pubkey;
@@ -2116,9 +2277,27 @@ mod evaluation_helper_tests {
             ],
         );
 
-        let report = marginal_spread_rejected_report(&candidate, 1_000_000, 7, 11, Some(13), 99);
+        let report = marginal_spread_rejected_report(
+            &candidate,
+            MarginalSpreadRejectContext {
+                reserve_available: 1_000_000,
+                reserve_flash_loan_fee_sf: 7,
+                minimum_flash_loan_fee_sf: 11,
+                effective_flash_loan_fee_sf: Some(13),
+                quote_slot: 99,
+                forward_verdict: SpreadVerdict::Reject,
+                reverse_verdict: SpreadVerdict::Reject,
+            },
+        );
 
         assert_eq!(report["status"], "marginal_spread_rejected");
+        assert_eq!(report["rejection_stage"], "marginal_spread_prefilter");
+        assert_eq!(
+            report["rejection_code"],
+            "marginal_spread_reject_both_directions"
+        );
+        assert_eq!(report["marginal_spread_forward_verdict"], "Reject");
+        assert_eq!(report["marginal_spread_reverse_verdict"], "Reject");
         assert_eq!(report["marginal_spread_evaluated_before_sizing"], true);
         assert_eq!(report["optimizer_attempted"], false);
         assert_eq!(report["optimizer_exact_amount_evaluations"], 0);

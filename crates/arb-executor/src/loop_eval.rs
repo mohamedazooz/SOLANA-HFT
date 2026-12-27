@@ -9,7 +9,7 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingReport};
+use arb_strategy::optimizer::{optimize_loan_amount_fast, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{
@@ -309,11 +309,12 @@ impl Engine {
             raw_per_lamport,
         };
 
-        // The analytical curve contributes boundary/optimum hints, but the
-        // executable amount is selected by a bounded exact-quote search. Each
-        // candidate pays the same fixed network-cost model; the dynamic Jito
-        // share is scored per candidate because it depends on gross profit.
-        // The selected quote remains authoritative for every protocol fee.
+        // Fast sizing: the proven analytical maximizer is verified by exact
+        // quotes at its raw-unit neighbors (≤9), scored after pool fees, the
+        // Kamino flash fee, fixed network costs, and the candidate-specific
+        // dynamic Jito share. The selected exact quote remains authoritative
+        // for every protocol fee; a capped bounded search is only a fallback
+        // when no analytical maximum can be proven.
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
         let tip_policy = if tip_bps == 0 || self.risk.max_tip_lamports < MIN_BUNDLE_TIP_LAMPORTS {
             None
@@ -330,7 +331,7 @@ impl Engine {
                 max_tip_lamports: self.risk.max_tip_lamports,
             })
         };
-        let optimized = optimize_loan_amount_with_tip(
+        let optimized = optimize_loan_amount_fast(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),
@@ -392,7 +393,7 @@ impl Engine {
 
         let split_send_transaction_fee = self.executor.bundle_dispatcher.is_none();
         let tip_cap = self.risk.max_tip_lamports;
-        let tip_floor = self.resolve_tip_floor_lamports();
+        let tip_floor = self.resolve_fresh_tip_floor_lamports(now_ms);
         let max_priority_fee_lamports = self.risk.max_priority_fee_lamports;
         let search_priority_fee_lamports = priority_fee_lamports;
 
@@ -417,16 +418,66 @@ impl Engine {
             .profit_calculated
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let (split_priority_fee_lamports, tip_lamports) = two_pool_priority_and_tip(
-            plan.gross_profit_raw,
-            tip_bps,
-            raw_per_lamport,
-            tip_cap,
-            tip_floor,
-            search_priority_fee_lamports,
-            max_priority_fee_lamports,
-            split_send_transaction_fee,
-        )?;
+        let (split_priority_fee_lamports, tip_lamports) =
+            if !split_send_transaction_fee && tip_bps > 0 && tip_cap >= MIN_BUNDLE_TIP_LAMPORTS {
+                // Bundle mode: align discovery tip pricing with `gate_jito_tip`
+                // (same percentile, EMA smoothing, staleness, and leader checks)
+                // so EV ranking / LandingTracker queries match the final bid.
+                let gross_lamports = arb_strategy::costs::convert_loan_raw_to_lamports(
+                    plan.gross_profit_raw,
+                    raw_per_lamport,
+                )
+                .ok_or_else(|| {
+                    ArbError::Risk(RiskRejection::UnknownFeeInput(format!(
+                        "failed to convert gross profit {} raw to lamports with ratio {:?}",
+                        plan.gross_profit_raw, raw_per_lamport
+                    )))
+                })?;
+                let tip_strategy = self.jito_tip_strategy();
+                let snapshot = self.resolve_tip_floor_snapshot();
+                match crate::tip_floor::select_jito_tip(
+                    snapshot.as_ref(),
+                    &tip_strategy,
+                    gross_lamports,
+                    self.risk.compute_unit_limit,
+                    now_ms,
+                ) {
+                    crate::tip_floor::JitoTipDecision::Tip(quote) => {
+                        (search_priority_fee_lamports, quote.tip_lamports)
+                    }
+                    crate::tip_floor::JitoTipDecision::Rejected(reason) => {
+                        self.funnel
+                            .jito_tip_reject
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let breakdown = breakdown_from_plan(
+                            &plan,
+                            self.lamports_per_signature,
+                            search_priority_fee_lamports,
+                            0,
+                            effective_risk.min_net_profit_raw,
+                            plan.provenance.slot.0,
+                            "jito_tip_rejected",
+                            Some(format!("Jito tip rejected during evaluation: {reason:?}")),
+                        );
+                        return Ok(LoopEvaluationOutcome {
+                            stage: OpportunityStage::ProfitCalculated,
+                            breakdown,
+                            prepared: None,
+                        });
+                    }
+                }
+            } else {
+                two_pool_priority_and_tip(
+                    plan.gross_profit_raw,
+                    tip_bps,
+                    raw_per_lamport,
+                    tip_cap,
+                    tip_floor,
+                    search_priority_fee_lamports,
+                    max_priority_fee_lamports,
+                    split_send_transaction_fee,
+                )?
+            };
         priority_fee_lamports = split_priority_fee_lamports;
         if tip_lamports > 0 || priority_fee_lamports != costs.priority_fee_lamports {
             let costs = ExternalCosts {
@@ -437,7 +488,12 @@ impl Engine {
             plan.reprice_external_costs(&costs)?;
         }
 
-        let profitable = plan.net_profit_raw >= effective_risk.min_net_profit_raw;
+        // Strictly positive as well as at/above the floor: with the
+        // default floor of 0, `net == 0` must not count as above-min /
+        // eligible (the optimizer likewise requires net > 0). A zero-net
+        // route can never be execution eligible.
+        let profitable =
+            plan.net_profit_raw > 0 && plan.net_profit_raw >= effective_risk.min_net_profit_raw;
         if profitable {
             self.funnel
                 .above_min_profit
@@ -452,7 +508,8 @@ impl Engine {
             .unwrap_or((u128::from(self.strategy.landing_prior_bps), 10_000));
         let expected_net =
             expected_value(plan.net_profit_raw, landing_probability).unwrap_or(i128::MIN);
-        let expected_profitable = profitable && expected_net >= effective_risk.min_net_profit_raw;
+        let expected_profitable =
+            profitable && expected_net > 0 && expected_net >= effective_risk.min_net_profit_raw;
 
         let mut stage = if expected_profitable {
             OpportunityStage::Profitable

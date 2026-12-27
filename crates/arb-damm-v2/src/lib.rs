@@ -35,8 +35,8 @@ pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput}
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary, DexAdapter,
-    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, BoundaryFill, DepthBoundary,
+    DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -286,22 +286,9 @@ impl DammV2Adapter {
                 ))));
             }
         }
-        if extension_types.contains(&ExtensionType::PermanentDelegate) {
-            let permanent_delegate = unpacked
-                .get_extension::<spl_token_2022::extension::permanent_delegate::PermanentDelegate>()
-                .map_err(|error| {
-                    ArbError::Decode(DecodeError::Malformed {
-                        field: "mint_permanent_delegate",
-                        reason: format!("{mint}: {error}"),
-                    })
-                })?;
-            let delegate: Option<Pubkey> = permanent_delegate.delegate.into();
-            if delegate.is_some() {
-                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                    "mint {mint} has a Token-2022 permanent delegate that can transfer or burn balances from any token account"
-                ))));
-            }
-        }
+        // PermanentDelegate is passive for raw-amount quoting (amounts and
+        // fees unchanged; mirrored from the DLMM/Raydium policy), so a
+        // present delegate no longer rejects the mint here.
         if extension_types.contains(&ExtensionType::DefaultAccountState) {
             let default_state = unpacked
                 .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
@@ -322,12 +309,23 @@ impl DammV2Adapter {
                 "mint {mint} is non-transferable; cannot be swapped"
             ))));
         }
-        if extension_types.contains(&ExtensionType::Pausable)
-            || extension_types.contains(&ExtensionType::ScaledUiAmount)
-        {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} has Pausable or ScaledUiAmount extension; unsupported by DAMM v2"
-            ))));
+        // ScaledUiAmount scales display amounts only (raw math unaffected).
+        // Pausable is admitted only while unpaused, since a paused mint
+        // rejects every transfer on-chain.
+        if extension_types.contains(&ExtensionType::Pausable) {
+            let config = unpacked
+                .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_pausable_config",
+                        reason: format!("{mint}: {error}"),
+                    })
+                })?;
+            if config.paused.0 != 0 {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} is paused (Pausable extension); transfers would fail"
+                ))));
+            }
         }
         let transfer_fee = if extension_types.contains(&ExtensionType::TransferFeeConfig) {
             let config = unpacked
@@ -1111,18 +1109,43 @@ impl DexAdapter for DammV2Adapter {
         swap_for_y: SwapForY,
         out: &mut [u128; 4],
     ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
         out.fill(0);
-        if self.mechanism(pool, view) != PoolMechanism::ConcentratedRange {
-            return 0;
+        match self.mechanism(pool, view) {
+            PoolMechanism::ConstantProduct => BoundaryFill::default(),
+            PoolMechanism::ConcentratedRange => {
+                let Some(depth) = self.depth_profile(pool, view, swap_for_y) else {
+                    return BoundaryFill::unsupported_only();
+                };
+                if depth.absorbable_input == 0 || depth.absorbable_input >= u128::from(u64::MAX) {
+                    return BoundaryFill::unsupported_only();
+                }
+                if out.is_empty() {
+                    return BoundaryFill {
+                        written: 0,
+                        truncated: true,
+                        unsupported: false,
+                    };
+                }
+                out[0] = depth.absorbable_input;
+                BoundaryFill {
+                    written: 1,
+                    truncated: false,
+                    unsupported: false,
+                }
+            }
+            _ => BoundaryFill::unsupported_only(),
         }
-        let Some(depth) = self.depth_profile(pool, view, swap_for_y) else {
-            return 0;
-        };
-        if depth.absorbable_input == 0 || depth.absorbable_input >= u128::from(u64::MAX) {
-            return 0;
-        }
-        out[0] = depth.absorbable_input;
-        1
     }
 
     fn build_swap_instruction(
@@ -1407,35 +1430,31 @@ mod tests {
     }
 
     #[test]
-    fn load_mint_recognizes_and_rejects_pausable_and_scaled_ui_extensions() {
+    fn load_mint_accepts_pausable_unpaused_and_scaled_ui_extensions() {
+        // Pausable(unpaused) and ScaledUiAmount are passive for raw-amount
+        // quoting (mirrors DLMM/Raydium); a paused mint rejects in load_mint.
         let adapter = DammV2Adapter::mainnet(10).expect("adapter");
         let mint = Pubkey::new_unique();
 
         for extension in [ExtensionType::Pausable, ExtensionType::ScaledUiAmount] {
             let view = view_with_mint(mint, token_2022_mint_with_unmodeled_extension(extension));
-            let error = adapter
-                .load_mint(mint, &view)
-                .expect_err("extension is not modeled by the DAMM quote path");
             assert!(
-                error.to_string().contains("Pausable or ScaledUiAmount"),
-                "extension {extension:?} was not recognized explicitly: {error}"
+                adapter.load_mint(mint, &view).is_ok(),
+                "extension {extension:?} in live state must be accepted"
             );
         }
     }
 
     #[test]
-    fn load_mint_rejects_permanent_delegate_and_frozen_default_accounts() {
+    fn load_mint_accepts_permanent_delegate_and_rejects_frozen_default_accounts() {
         let adapter = DammV2Adapter::mainnet(10).expect("adapter");
         let mint = Pubkey::new_unique();
 
         let permanent_delegate = token_2022_mint_with_permanent_delegate(Pubkey::new_unique());
         let permanent_view = view_with_mint(mint, permanent_delegate);
-        let permanent_error = adapter
-            .load_mint(mint, &permanent_view)
-            .expect_err("permanent delegate must be rejected");
         assert!(
-            permanent_error.to_string().contains("permanent delegate"),
-            "unexpected permanent-delegate error: {permanent_error}"
+            adapter.load_mint(mint, &permanent_view).is_ok(),
+            "permanent delegate is passive for raw-amount quoting"
         );
 
         let frozen =

@@ -533,6 +533,140 @@ fn explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs() 
 }
 
 #[test]
+fn build_global_candidates_deduplicates_multiple_kamino_reserves_per_mint() {
+    let mid = Pubkey::new_unique();
+    let mut pool_a = pool(Pubkey::new_unique(), WSOL_MINT, mid, "Raydium-CLMM");
+    pool_a.rank = 1_000;
+    let mut pool_b = pool(Pubkey::new_unique(), WSOL_MINT, mid, "Meteora-DLMM");
+    pool_b.rank = 900;
+    let expensive_key = Pubkey::new_unique();
+    let low_liq_key = Pubkey::new_unique();
+    let best_key = Pubkey::new_unique();
+    let reserves = HashMap::from([
+        (
+            expensive_key,
+            LoanReserve {
+                key: expensive_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 50_000,
+                available_liquidity: 10_000_000,
+                price_fresh: true,
+            },
+        ),
+        (
+            low_liq_key,
+            LoanReserve {
+                key: low_liq_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 10_000,
+                available_liquidity: 1_000,
+                price_fresh: true,
+            },
+        ),
+        (
+            best_key,
+            LoanReserve {
+                key: best_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 10_000,
+                available_liquidity: 5_000_000,
+                price_fresh: true,
+            },
+        ),
+    ]);
+    let (candidates, _) = build_global_candidates(&[pool_a, pool_b], &reserves, None, 2, 16, 16);
+    assert!(!candidates.is_empty());
+    let seen_reserves = candidates
+        .iter()
+        .map(|c| c.flash_reserve)
+        .collect::<HashSet<_>>();
+    // Pareto invariant: low_liq_key is dominated by best_key (same fee, lower liq)
+    // and MUST be dropped; expensive_key has strictly greater liquidity (10M > 5M)
+    // and MUST be retained alongside best_key so large borrows are never lost.
+    assert!(seen_reserves.contains(&best_key));
+    assert!(seen_reserves.contains(&expensive_key));
+    assert!(!seen_reserves.contains(&low_liq_key));
+    // Every (reserve, pool-cycle) pair must still be unique.
+    let unique_cycles = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.flash_reserve,
+                c.route_hops
+                    .iter()
+                    .map(|h| (h.pool, h.direction.swap_for_y.0))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<HashSet<_>>();
+    assert_eq!(unique_cycles.len(), candidates.len());
+}
+
+#[test]
+fn pareto_kamino_filter_preserves_higher_fee_deeper_reserve_and_drops_dominated() {
+    let usdc = Pubkey::new_unique();
+    let cheap_shallow = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 10_000,
+        available_liquidity: 5_000,
+        price_fresh: true,
+    };
+    let expensive_shallow = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 50_000,
+        available_liquidity: 4_000, // dominated by cheap_shallow
+        price_fresh: true,
+    };
+    let same_fee_smaller = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 10_000,
+        available_liquidity: 2_000, // dominated by cheap_shallow
+        price_fresh: true,
+    };
+    let expensive_deep = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 50_000,
+        available_liquidity: 500_000, // NON-DOMINATED: strictly higher borrow capacity!
+        price_fresh: true,
+    };
+    let fresh_usdc = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: usdc,
+        flash_fee_sf: 20_000,
+        available_liquidity: 100_000,
+        price_fresh: true,
+    };
+    let stale_usdc_deep = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: usdc,
+        flash_fee_sf: 5_000,
+        available_liquidity: 999_999, // stale non-WSOL must be rejected when fresh exists
+        price_fresh: false,
+    };
+    let kept = candidates::filter_pareto_reserves_per_mint(vec![
+        cheap_shallow.clone(),
+        expensive_shallow,
+        same_fee_smaller,
+        expensive_deep.clone(),
+        fresh_usdc.clone(),
+        stale_usdc_deep,
+    ]);
+    let kept_keys = kept.iter().map(|r| r.key).collect::<HashSet<_>>();
+    assert_eq!(
+        kept.len(),
+        3,
+        "expected cheap_shallow + expensive_deep + fresh_usdc, got {kept_keys:?}"
+    );
+    assert!(kept_keys.contains(&cheap_shallow.key));
+    assert!(kept_keys.contains(&expensive_deep.key));
+    assert!(kept_keys.contains(&fresh_usdc.key));
+}
+
+#[test]
 fn global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans() {
     let loan_mint = Pubkey::new_unique();
     let middle_a = Pubkey::new_unique();
@@ -1579,4 +1713,151 @@ fn dead_pool_blacklist_quarantines_only_offending_pool_and_expires() {
         now + Duration::from_secs(61)
     ));
     assert!(blacklist.is_empty());
+}
+
+#[test]
+fn ws_initial_confirmation_waits_for_async_reconnect_and_isolates_failed_shards() {
+    let mut polls = 0usize;
+    let ready = super::run::wait_for_ws_shard_confirmations(
+        2,
+        Duration::from_millis(250),
+        Duration::from_millis(5),
+        || {
+            polls = polls.saturating_add(1);
+            polls >= 3
+        },
+    );
+    assert!(ready);
+    assert_eq!(polls, 3);
+
+    // Zero shards returns immediately without polling.
+    let mut zero_polls = 0usize;
+    assert!(super::run::wait_for_ws_shard_confirmations(
+        0,
+        Duration::from_millis(50),
+        Duration::from_millis(5),
+        || {
+            zero_polls = zero_polls.saturating_add(1);
+            false
+        }
+    ));
+    assert_eq!(zero_polls, 0);
+
+    // Timeout returns false when shards never confirm.
+    assert!(!super::run::wait_for_ws_shard_confirmations(
+        1,
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+        || false
+    ));
+
+    // Partial shard confirmation preserves healthy shard keys only.
+    let k1 = Pubkey::new_unique();
+    let k2 = Pubkey::new_unique();
+    let k3 = Pubkey::new_unique();
+    let confirmed =
+        super::run::confirmed_ws_keys_for_shards(&[vec![k1], vec![k2, k3]], &[false, true]);
+    assert!(!confirmed.contains(&k1));
+    assert!(confirmed.contains(&k2));
+    assert!(confirmed.contains(&k3));
+    assert_eq!(confirmed.len(), 2);
+}
+
+#[test]
+fn helius_gpa_v2_builds_cursor_request_and_parses_base64_page() {
+    use base64::Engine as _;
+
+    let program = Pubkey::new_unique();
+    let owner = Pubkey::new_unique();
+    let account_key = Pubkey::new_unique();
+    let disc = [33u8, 11, 49, 98, 181, 101, 177, 13];
+
+    let req = super::discovery::build_gpa_v2_request(&program, &disc, 904, 2_500, Some("cursor-1"));
+    assert_eq!(req["method"], "getProgramAccountsV2");
+    assert_eq!(req["params"][0], program.to_string());
+    assert_eq!(req["params"][1]["limit"], 2_500);
+    assert_eq!(req["params"][1]["paginationKey"], "cursor-1");
+    assert_eq!(req["params"][1]["filters"][1]["dataSize"], 904);
+    assert!(super::discovery::is_helius_rpc_url(
+        "https://mainnet.helius-rpc.com/?api-key=redacted"
+    ));
+    assert!(!super::discovery::is_helius_rpc_url(
+        "https://api.mainnet-beta.solana.com"
+    ));
+
+    let payload = vec![1u8, 2, 3, 4, 5];
+    let page = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "accounts": [{
+                "pubkey": account_key.to_string(),
+                "account": {
+                    "lamports": 123456,
+                    "owner": owner.to_string(),
+                    "executable": false,
+                    "rentEpoch": 0,
+                    "data": [base64::engine::general_purpose::STANDARD.encode(&payload), "base64"]
+                }
+            }],
+            "paginationKey": "cursor-2"
+        }
+    });
+    let (accounts, next) = super::discovery::parse_gpa_v2_page(&page).expect("parse gpaV2 page");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].0, account_key);
+    assert_eq!(accounts[0].1.owner, owner);
+    assert_eq!(accounts[0].1.lamports, 123456);
+    assert_eq!(accounts[0].1.data, payload);
+    assert_eq!(next.as_deref(), Some("cursor-2"));
+
+    let rpc_err = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "Method not found"}});
+    assert!(super::discovery::parse_gpa_v2_page(&rpc_err).is_err());
+}
+
+#[test]
+fn helius_priority_fee_level_parser_uses_integer_ceil_without_floats() {
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554)),
+        Some(2554)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554.0)),
+        Some(2554)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(2554.01)),
+        Some(2555)
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!(-1)),
+        None
+    );
+    assert_eq!(
+        super::pricing::parse_priority_fee_level_ceil_u64(&serde_json::json!("1e5")),
+        None
+    );
+
+    let levels = serde_json::json!({
+        "low": 0.0,
+        "medium": 2554.0,
+        "high": 5943.2,
+        "veryHigh": 1000000.0
+    });
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 2_000),
+        Some(("low", 0))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 5_000),
+        Some(("medium", 2554))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 9_000),
+        Some(("high", 5944))
+    );
+    assert_eq!(
+        super::pricing::select_helius_priority_fee_level(&levels, 9_500),
+        Some(("veryHigh", 1_000_000))
+    );
 }

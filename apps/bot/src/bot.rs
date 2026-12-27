@@ -6,13 +6,13 @@ use arb_errors::{ArbError, ArbResult, StateError};
 use arb_executor::engine::Engine;
 use arb_executor::landing::LandingTracker;
 use arb_executor::metrics::Metrics;
-use arb_ingestion::{DedupTracker, IngestionPipeline, MultiSourceNormalizer};
+use arb_ingestion::{DedupTracker, IngestionPipeline};
 use arb_provider::PooledRpcTransport;
 use arb_state::AccountStore;
 use arb_strategy::risk::{KillSwitch, RiskLedger};
 use arb_strategy::ArbLoop;
 use solana_pubkey::Pubkey;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -44,7 +44,6 @@ pub(crate) struct Bot {
     pub(crate) finalized_fetcher: RpcFetcher,
 
     pub(crate) feed: ShardedAccountFeed,
-    pub(crate) normalizer: MultiSourceNormalizer,
     pub(crate) store: Arc<AccountStore>,
     pub(crate) engine: Engine,
     pub(crate) dedup: DedupTracker,
@@ -84,8 +83,6 @@ pub(crate) struct Bot {
     pub(crate) loop_account_index: HashMap<Pubkey, Vec<usize>>,
     /// Counter used to run a periodic full-loop sweep even without pool writes.
     pub(crate) cycle_sweep_counter: u64,
-    /// Shared with the optional Yellowstone worker; refreshed on a 5s poll in `yellowstone_grpc`.
-    pub(crate) grpc_tracked_keys: Option<Arc<std::sync::RwLock<BTreeSet<Pubkey>>>>,
     pub(crate) write_version_counter: AtomicU64,
     pub(crate) kill_switch: KillSwitch,
     pub(crate) kill_switch_file: Option<PathBuf>,
@@ -165,15 +162,21 @@ impl Bot {
         self.tracked_key_set.contains(key)
     }
 
+    /// Start a new live-observation epoch. `confirmed_live_keys` must
+    /// contain only keys with an *actual applied payload* in the current
+    /// epoch (see `record_ws_account_update`); subscription ACKs alone
+    /// are not observations. Previously this seeded the set from the
+    /// whole tracked/subscription set, so `bundle_live` restamped
+    /// HTTP/subscription-only snapshots to clock slot with fake 0-skew
+    /// coherence (RUN14 snapshot incoherence root cause). Epoch reset is
+    /// therefore a clear, and keys enter only via applied notifications.
     pub(crate) fn sync_confirmed_live_keys(&self) {
         if let Ok(mut guard) = self.confirmed_live_keys.write() {
             guard.clear();
-            guard.extend(self.tracked_key_set.iter().copied());
         }
     }
 
-    /// Appends newly tracked keys to both the ordered `tracked_keys` list and
-    /// `tracked_key_set`, plus `grpc_tracked_keys` when configured.
+    /// Appends newly tracked keys to the ordered `tracked_keys` list and `tracked_key_set`.
     pub(crate) fn track_keys(&mut self, keys: &[Pubkey]) {
         let mut added = false;
         for &key in keys {
@@ -183,14 +186,10 @@ impl Bot {
             }
         }
         if added {
-            if let Ok(mut guard) = self.confirmed_live_keys.write() {
-                guard.extend(keys.iter().copied());
-            }
-            if let Some(grpc_keys) = &self.grpc_tracked_keys {
-                if let Ok(mut guard) = grpc_keys.write() {
-                    guard.extend(keys.iter().copied());
-                }
-            }
+            // NOTE: tracked != observed. Do not add to
+            // `confirmed_live_keys` here (subscription or HTTP hydration
+            // is not a live notification); applied WS payloads enter via
+            // `record_ws_account_update`.
         }
     }
 
@@ -198,6 +197,12 @@ impl Bot {
     /// so logs directly verify incoming Clock, Pool, TickArray, BinArray, and
     /// Vault updates on every tick.
     pub(crate) fn record_ws_account_update(&mut self, pubkey: Pubkey, owner: Pubkey, data: &[u8]) {
+        // This is called only after a WS payload was successfully applied
+        // to the store, so the key is genuinely observed in this epoch
+        // and becomes eligible for `bundle_live` restamping.
+        if let Ok(mut guard) = self.confirmed_live_keys.write() {
+            guard.insert(pubkey);
+        }
         const METEORA_BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
         self.ws_tick_stats.total = self.ws_tick_stats.total.saturating_add(1);
         if pubkey == solana_sdk::sysvar::clock::ID {
@@ -249,7 +254,7 @@ impl Bot {
         );
     }
 
-    /// Removes evicted keys from `tracked_keys`, `tracked_key_set`, and `grpc_tracked_keys`.
+    /// Removes evicted keys from `tracked_keys`, `tracked_key_set`, and live-observation state.
     pub(crate) fn untrack_keys(&mut self, evicted: &HashSet<Pubkey>) {
         if evicted.is_empty() {
             return;
@@ -261,13 +266,6 @@ impl Bot {
         if let Ok(mut guard) = self.confirmed_live_keys.write() {
             for key in evicted {
                 guard.remove(key);
-            }
-        }
-        if let Some(grpc_keys) = &self.grpc_tracked_keys {
-            if let Ok(mut guard) = grpc_keys.write() {
-                for key in evicted {
-                    guard.remove(key);
-                }
             }
         }
     }

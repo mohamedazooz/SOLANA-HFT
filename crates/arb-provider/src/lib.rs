@@ -545,6 +545,163 @@ mod tests {
         }
     }
 
+    /// Fault-injection fetcher: fails its first `fail_first` calls with the
+    /// given error, then serves snapshots. Call count is shared so tests can
+    /// assert exactly how often a cooled-down provider was (not) retried.
+    struct ScriptedFetcher {
+        id: ProviderId,
+        fail_first: usize,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        make_err: fn() -> ArbError,
+    }
+
+    impl AccountFetcher for ScriptedFetcher {
+        fn provider_id(&self) -> &ProviderId {
+            &self.id
+        }
+
+        fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call <= self.fail_first {
+                return Err((self.make_err)());
+            }
+            Ok(keys
+                .iter()
+                .map(|k| {
+                    snapshot_from_parts(*k, Pubkey::default(), vec![3u8], 9, 1, self.id.clone())
+                })
+                .collect())
+        }
+
+        fn fetch_clock(&self) -> ArbResult<ClockContext> {
+            Ok(ClockContext {
+                slot: Slot(9),
+                epoch: 0,
+                unix_timestamp: 0,
+            })
+        }
+    }
+
+    fn scripted(
+        name: &str,
+        fail_first: usize,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        make_err: fn() -> ArbError,
+    ) -> Box<dyn AccountFetcher> {
+        Box::new(ScriptedFetcher {
+            id: ProviderId::new(name),
+            fail_first,
+            calls,
+            make_err,
+        })
+    }
+
+    fn transport_err() -> ArbError {
+        ArbError::Provider(ProviderError::Transport(
+            "rpc transport: error sending request".into(),
+        ))
+    }
+
+    fn decode_err() -> ArbError {
+        ArbError::Provider(ProviderError::Transport(
+            "rpc transport: error decoding response body".into(),
+        ))
+    }
+
+    fn rate_limited_err() -> ArbError {
+        ArbError::Provider(ProviderError::RateLimited {
+            retry_after_ms: None,
+        })
+    }
+
+    #[test]
+    fn transient_failures_below_cooldown_threshold_recover_and_reset_health() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut reg =
+            ProviderRegistry::new(vec![scripted("flaky", 2, calls.clone(), transport_err)])
+                .unwrap();
+        let keys = vec![Pubkey::new_unique()];
+        // Two transient failures stay below the default threshold of 3: no
+        // cooldown, the provider is retried on the very next call...
+        assert!(reg.fetch_accounts(&keys).is_err());
+        assert!(reg.fetch_accounts(&keys).is_err());
+        // ...and recovers; success resets the consecutive-failure counter so
+        // later isolated failures do not accumulate toward a cooldown.
+        assert!(reg.fetch_accounts(&keys).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(reg.fetch_accounts(&keys).is_ok());
+    }
+
+    #[test]
+    fn rate_limited_provider_cools_down_immediately_below_failure_threshold() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let b_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        // High failure threshold + long cooldown: only the typed 429 may
+        // put provider "a" into cooldown after a single failure.
+        let mut reg = ProviderRegistry::with_policy(
+            vec![
+                scripted("a", usize::MAX, a_calls.clone(), rate_limited_err),
+                scripted("b", 0, b_calls.clone(), transport_err),
+            ],
+            5,
+            60_000,
+        )
+        .unwrap();
+        let keys = vec![Pubkey::new_unique()];
+        let snaps = reg.fetch_accounts(&keys).expect("backup serves");
+        assert_eq!(snaps[0].provider, ProviderId::new("b"));
+        let snaps = reg.fetch_accounts(&keys).expect("backup serves again");
+        assert_eq!(snaps[0].provider, ProviderId::new("b"));
+        assert_eq!(
+            a_calls.load(Ordering::SeqCst),
+            1,
+            "cooled-down provider must not be retried during cooldown"
+        );
+        assert_eq!(b_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn malformed_response_fails_over_to_next_provider() {
+        use std::sync::atomic::AtomicUsize;
+        let a_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let b_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut reg = ProviderRegistry::new(vec![
+            scripted("garbled", usize::MAX, a_calls, decode_err),
+            scripted("healthy", 0, b_calls, transport_err),
+        ])
+        .unwrap();
+        let keys = vec![Pubkey::new_unique(), Pubkey::new_unique()];
+        let snaps = reg.fetch_accounts(&keys).expect("healthy provider serves");
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps
+            .iter()
+            .all(|s| s.provider == ProviderId::new("healthy")));
+    }
+
+    #[test]
+    fn provider_recovers_after_cooldown_expires() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        // Cooldown of 0ms with threshold 1: the first failure excludes the
+        // provider only until the (already reached) expiry instant, so the
+        // next call must reach it again instead of blacklisting forever.
+        let mut reg =
+            ProviderRegistry::with_policy(vec![scripted("once", 1, calls, transport_err)], 1, 0)
+                .unwrap();
+        let keys = vec![Pubkey::new_unique()];
+        assert!(matches!(
+            reg.fetch_accounts(&keys),
+            Err(ArbError::Provider(ProviderError::NoProvider))
+        ));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(
+            reg.fetch_accounts(&keys).is_ok(),
+            "provider must be retried after cooldown expiry"
+        );
+    }
+
     #[test]
     fn clock_and_accounts_fail_over_as_one_provider_bundle() {
         let key = Pubkey::new_unique();

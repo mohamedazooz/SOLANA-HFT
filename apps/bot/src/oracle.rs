@@ -107,11 +107,15 @@ impl KaminoSnapshotOracle {
                 decode_failed += 1;
                 continue;
             };
+            let effective_max_age_secs = effective_price_max_age_secs(
+                reserve.config.token_info.max_age_price_seconds,
+                max_age_secs,
+            );
             if !reserve_price_is_fresh(
                 reserve.market_price(),
                 updated,
                 cluster_unix_timestamp,
-                max_age_secs,
+                effective_max_age_secs,
             ) {
                 stale_or_zero += 1;
                 continue;
@@ -179,13 +183,17 @@ impl PriceOracle for KaminoSnapshotOracle {
             cluster_unix_timestamp,
             max_age_secs,
         )?;
+        let loan_effective_max_age_secs = effective_price_max_age_secs(
+            loan.config.token_info.max_age_price_seconds,
+            max_age_secs,
+        );
         let loan_is_fresh =
             i64::try_from(loan.liquidity.market_price_last_updated_ts).is_ok_and(|updated| {
                 reserve_price_is_fresh(
                     loan.market_price(),
                     updated,
                     cluster_unix_timestamp,
-                    max_age_secs,
+                    loan_effective_max_age_secs,
                 )
             });
         let (loan_price_key, loan_price_reserve) = if loan_is_fresh {
@@ -220,6 +228,19 @@ impl PriceOracle for KaminoSnapshotOracle {
     }
 }
 
+/// Effective freshness bound for one reserve: the protocol's own
+/// `max_age_price_seconds` (enforced on-chain by Kamino), tightened by
+/// the operator's local cap when one is configured (`0` = protocol only).
+/// Mirrors `fresh_price` in the Kamino adapter so anchor selection and
+/// pricing agree on which reserves are usable.
+fn effective_price_max_age_secs(protocol_max_age_secs: u64, local_max_age_secs: u64) -> u64 {
+    if local_max_age_secs == 0 {
+        protocol_max_age_secs
+    } else {
+        protocol_max_age_secs.min(local_max_age_secs)
+    }
+}
+
 fn reserve_price_is_fresh(price: u128, updated_at: i64, now: i64, max_age_secs: u64) -> bool {
     if price == 0 || updated_at <= 0 {
         return false;
@@ -230,7 +251,15 @@ fn reserve_price_is_fresh(price: u128, updated_at: i64, now: i64, max_age_secs: 
 
 #[cfg(test)]
 mod tests {
-    use super::reserve_price_is_fresh;
+    use super::{effective_price_max_age_secs, reserve_price_is_fresh};
+
+    #[test]
+    fn effective_price_age_bound_is_protocol_capped_by_local() {
+        assert_eq!(effective_price_max_age_secs(300, 0), 300);
+        assert_eq!(effective_price_max_age_secs(300, 60), 60);
+        assert_eq!(effective_price_max_age_secs(120, 300), 120);
+        assert_eq!(effective_price_max_age_secs(0, 60), 0);
+    }
 
     #[test]
     fn kamino_price_freshness_uses_cluster_clock_not_host_clock() {

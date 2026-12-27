@@ -39,6 +39,7 @@ use solana_pubkey::Pubkey;
 use solana_sdk::account::Account;
 use solana_sdk::clock::Clock;
 use spl_token_2022::extension::default_account_state::DefaultAccountState;
+use spl_token_2022::extension::pausable::PausableConfig;
 use spl_token_2022::extension::transfer_hook::TransferHook;
 use spl_token_2022::extension::{BaseStateWithExtensions, ExtensionType, StateWithExtensions};
 use spl_token_2022::state::{AccountState, Mint};
@@ -470,10 +471,11 @@ impl MeteoraDlmmAdapter {
         ) {
             Ok(keys) => keys,
             Err(e) => {
-                let msg = e.to_string();
-                if bitmap_ext.is_none()
-                    && (msg.contains("BitmapExtensionAccountIsNotProvided") || active_needs_ext)
-                {
+                // The pinned commons helper never emits a
+                // "BitmapExtensionAccountIsNotProvided" text; the active
+                // array outside the base bitmap is the derivation-failure
+                // signal that the extension account is required.
+                if bitmap_ext.is_none() && active_needs_ext {
                     let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                     return Err(ArbError::Risk(RiskRejection::MissingAccount(
                         ext_key.to_string(),
@@ -490,7 +492,15 @@ impl MeteoraDlmmAdapter {
             }));
         }
         if keys.is_empty() {
-            if bitmap_ext.is_none() && active_needs_ext {
+            if bitmap_ext.is_none() {
+                // Direction-aware (RUN14): the commons walk breaks at the
+                // internal bitmap boundary when no extension is supplied,
+                // so an empty internal result does NOT prove the pool has
+                // no liquidity in the swap direction — liquidity may live
+                // in extension-only arrays beyond ±512, even when the
+                // active array itself is inside the base range. Require
+                // the extension account to prove either way instead of
+                // mislabeling this `insufficient_bin_array_coverage`.
                 let ext_key = self.pda_deriver.bitmap_extension(*pool).address;
                 return Err(ArbError::Risk(RiskRejection::MissingAccount(
                     ext_key.to_string(),
@@ -557,7 +567,44 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroup
                 | ExtensionType::GroupMemberPointer
                 | ExtensionType::TokenGroupMember
-                | ExtensionType::InterestBearingConfig => {}
+                | ExtensionType::InterestBearingConfig
+                // Passive capabilities that never alter transfer amounts,
+                // fees, or quote math for ordinary (non-confidential)
+                // token accounts, so supported explicitly (RUN14 follow-up:
+                // tokenized-stock mints such as MU carry several at once):
+                // - PermanentDelegate: a delegate *may* move holders'
+                //   tokens; it does not change what a swap transfers.
+                //   Exposure is bounded by the atomic transaction plus
+                //   pre-submission simulation of the exact state.
+                // - ConfidentialTransferMint: mint-level configuration
+                //   only; transfers to/from ordinary accounts stay
+                //   non-confidential (vaults/ATAs have no account-level
+                //   confidential extension), so raw amounts are exact.
+                // - ScaledUiAmount: scales *displayed* UI amounts only;
+                //   all pool/accounting math here is raw units.
+                // - CpiGuard: restricts privileged mint operations via
+                //   CPI; ordinary transfers are unaffected.
+                | ExtensionType::PermanentDelegate
+                | ExtensionType::ConfidentialTransferMint
+                | ExtensionType::ScaledUiAmount
+                | ExtensionType::CpiGuard => {}
+                ExtensionType::Pausable => {
+                    let config =
+                        unpacked
+                            .get_extension::<PausableConfig>()
+                            .map_err(|error| {
+                                ArbError::Decode(DecodeError::Malformed {
+                                    field: "mint_pausable_config",
+                                    reason: format!("{}: {error}", snap.pubkey),
+                                })
+                            })?;
+                    if config.paused.0 != 0 {
+                        return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {} is paused (Pausable extension); transfers would fail",
+                            snap.pubkey
+                        ))));
+                    }
+                }
                 ExtensionType::DefaultAccountState => {
                     let state =
                         unpacked
@@ -1064,11 +1111,11 @@ impl MeteoraDlmmAdapter {
         pool: &Pubkey,
         view: &SnapshotView,
         swap_for_y: SwapForY,
-        out: &mut [u128; 4],
-    ) -> usize {
+        out: &mut [u128],
+    ) -> arb_protocol_interface::BoundaryFill {
         out.fill(0);
         let Ok(state) = self.load_quote_state(pool, view, swap_for_y) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let epoch = view.clock.epoch;
         let (input_mint, output_mint, input_key, output_key) = if swap_for_y.0 {
@@ -1095,7 +1142,7 @@ impl MeteoraDlmmAdapter {
                 .and_then(|reason| reason)
                 .is_some()
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
 
         let mut fee_pair = state.lb_pair;
@@ -1103,18 +1150,18 @@ impl MeteoraDlmmAdapter {
             .update_references(view.clock.unix_timestamp)
             .is_err()
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
         let support_limit_order = fee_pair.is_support_limit_order();
         let fee_on_input = fee_pair.fee_on_input(swap_for_y.0);
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let Ok(active_array_index) = BinArray::bin_id_to_bin_array_index(active_id) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let active_array_index = i64::from(active_array_index);
         if state.bin_arrays.is_empty() {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
         let mut ordered: Vec<&BinArray> = state
             .bin_arrays
@@ -1136,14 +1183,16 @@ impl MeteoraDlmmAdapter {
             .first()
             .is_none_or(|array| array.index != active_array_index)
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
 
         let Ok(bins_per_array) = i32::try_from(MAX_BIN_PER_ARRAY) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let mut cumulative = 0u128;
         let mut count = 0usize;
+        let mut truncated = false;
+        let mut last_written = 0u128;
         let array_direction = if swap_for_y.0 { -1i64 } else { 1i64 };
         let mut expected_array_index = active_array_index;
         let ordered_len = ordered.len();
@@ -1191,7 +1240,11 @@ impl MeteoraDlmmAdapter {
                 };
                 let price = if bin.price == 0 {
                     let Ok(derived) = get_price_from_id(bin_id, bin_step) else {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     };
                     derived
                 } else {
@@ -1205,7 +1258,11 @@ impl MeteoraDlmmAdapter {
                 };
                 if (mm_out > 0 || open_order > 0 || processed_order > 0) && price > 0 {
                     if fee_pair.update_volatility_accumulator().is_err() {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     }
                     let Some(net_input) = limit_order_net_input(
                         bin,
@@ -1215,14 +1272,26 @@ impl MeteoraDlmmAdapter {
                         processed_order,
                         open_order,
                     ) else {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     };
                     let gross_input = if fee_on_input {
                         let Ok(net_u64) = u64::try_from(net_input) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
                         let Ok(fee) = fee_pair.compute_fee(net_u64) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
                         net_input.saturating_add(u128::from(fee))
                     } else {
@@ -1230,15 +1299,25 @@ impl MeteoraDlmmAdapter {
                     };
                     if gross_input > 0 {
                         let Some(next) = cumulative.checked_add(gross_input) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
-                        if count == 0 || next > out[count - 1] {
+                        if count == 0 || next > last_written {
+                            if count == out.len() {
+                                truncated = true;
+                                return arb_protocol_interface::BoundaryFill {
+                                    written: count,
+                                    truncated,
+                                    unsupported: false,
+                                };
+                            }
                             cumulative = next;
                             out[count] = cumulative;
+                            last_written = cumulative;
                             count += 1;
-                            if count == 4 {
-                                return count;
-                            }
                         }
                     }
                 }
@@ -1246,20 +1325,36 @@ impl MeteoraDlmmAdapter {
                     break;
                 }
                 if fee_pair.advance_active_bin(swap_for_y.0).is_err() {
-                    return count;
+                    return arb_protocol_interface::BoundaryFill {
+                        written: count,
+                        truncated,
+                        unsupported: false,
+                    };
                 }
                 let Some(next_bin) = bin_id.checked_add(step) else {
-                    return count;
+                    return arb_protocol_interface::BoundaryFill {
+                        written: count,
+                        truncated,
+                        unsupported: false,
+                    };
                 };
                 bin_id = next_bin;
             }
             if array_position + 1 < ordered_len
                 && fee_pair.advance_active_bin(swap_for_y.0).is_err()
             {
-                return count;
+                return arb_protocol_interface::BoundaryFill {
+                    written: count,
+                    truncated,
+                    unsupported: false,
+                };
             }
         }
-        count
+        arb_protocol_interface::BoundaryFill {
+            written: count,
+            truncated,
+            unsupported: false,
+        }
     }
 }
 
@@ -1705,25 +1800,44 @@ impl DexAdapter for MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
         out: &mut [u128; 4],
     ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> arb_protocol_interface::BoundaryFill {
         out.fill(0);
         let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) else {
             return self.limit_order_boundary_capacities(pool, view, swap_for_y, out);
         };
         let mut count = 0usize;
+        let mut truncated = false;
+        let mut last_end = 0u128;
         for segment in &profile.segments {
-            if count == 4 {
-                break;
-            }
             let Some(end) = segment.input_start.checked_add(segment.input_capacity) else {
                 break;
             };
-            if end == 0 || (count > 0 && end <= out[count - 1]) {
+            if end == 0 || (count > 0 && end <= last_end) {
                 continue;
             }
+            if count == out.len() {
+                truncated = true;
+                break;
+            }
             out[count] = end;
+            last_end = end;
             count += 1;
         }
-        count
+        arb_protocol_interface::BoundaryFill {
+            written: count,
+            truncated,
+            unsupported: false,
+        }
     }
 
     fn discover_account_keys(
@@ -1812,6 +1926,18 @@ impl DexAdapter for MeteoraDlmmAdapter {
             {
                 required.push(bitmap_ext_key);
             }
+            Err(ArbError::Risk(RiskRejection::PoolState(ref msg)))
+                if bitmap_ext.is_none()
+                    && msg.contains("no bin array with liquidity within take range") =>
+            {
+                // One-sided pool (RUN14): no initialized array in this
+                // swap direction. Discovery must not hard-fail — the
+                // scanner probes the reverse direction for every hop and
+                // a route-direction quote will reject with the same
+                // classified reason. Return base keys with the extension
+                // optional so hydration can still prove coverage.
+                optional.push(bitmap_ext_key);
+            }
             Err(other) => return Err(other),
         }
 
@@ -1870,6 +1996,23 @@ impl DexAdapter for MeteoraDlmmAdapter {
             };
 
             let loaded_count = state.bin_array_keys.len();
+            // Boundary-truncated walk (RUN14): commons silently stops at
+            // the internal bitmap edge (-512 / 511) when no extension is
+            // supplied, so a quote that exhausts the loaded arrays may
+            // simply have run out of *loaded* coverage, not pool
+            // liquidity. Detect that shape from the loaded indices: fewer
+            // arrays than requested and the extreme array in the swap
+            // direction sits exactly on the internal bitmap edge.
+            let boundary_truncated =
+                bitmap_ext.is_none() && loaded_count < usize::from(take_count) && {
+                    let indices: Vec<i64> =
+                        state.bin_arrays.values().map(|arr| arr.index).collect();
+                    if swap_for_y.0 {
+                        indices.iter().min() == Some(&-512)
+                    } else {
+                        indices.iter().max() == Some(&511)
+                    }
+                };
             let QuoteState {
                 lb_pair,
                 bitmap_ext_key,
@@ -1919,7 +2062,16 @@ impl DexAdapter for MeteoraDlmmAdapter {
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    if bitmap_ext.is_none() && msg.contains("BitmapExtensionAccountIsNotProvided") {
+                    // Replaces the dead "BitmapExtensionAccountIsNotProvided"
+                    // string match (that text does not exist in the pinned
+                    // commons revision): exhaustion after a boundary-
+                    // truncated walk means the extension arrays were never
+                    // loaded, so require the extension account instead of
+                    // reporting pool illiquidity.
+                    if boundary_truncated
+                        && (msg.contains("Pool out of liquidity")
+                            || msg.contains("not enough liquidity"))
+                    {
                         return Err(ArbError::Risk(RiskRejection::MissingAccount(
                             bitmap_ext_key.to_string(),
                         )));

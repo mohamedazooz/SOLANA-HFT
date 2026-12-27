@@ -220,15 +220,23 @@ pub(super) fn build_global_candidates(
         let b_cost_ready = b.mint == WSOL_MINT || b.price_fresh;
         b_cost_ready
             .cmp(&a_cost_ready)
+            .then(a.mint.cmp(&b.mint))
+            .then(b.price_fresh.cmp(&a.price_fresh))
             .then(a.flash_fee_sf.cmp(&b.flash_fee_sf))
             .then(b.available_liquidity.cmp(&a.available_liquidity))
-            .then(a.mint.cmp(&b.mint))
             .then(a.key.cmp(&b.key))
     });
+    // Pareto-frontier reserve filtering per loan mint: retain a reserve iff
+    // no already-kept reserve of the same mint dominates it in freshness, fee,
+    // AND available borrow liquidity. Dominated reserves (same/higher fee and
+    // same/lower liquidity) can never yield a strictly better realizable net
+    // profit, whereas a higher-fee reserve with strictly higher liquidity IS
+    // preserved so large-borrow opportunities are never dropped.
+    loan_reserves = filter_pareto_reserves_per_mint(loan_reserves);
 
-    // Generate a small, deterministic route set for each reserve first, then
-    // merge those sets round-robin. This prevents the first loan mint/reserve
-    // with many graph cycles from consuming the entire global route budget.
+    // Generate a small, deterministic route set for each non-dominated reserve
+    // first, then merge round-robin. This prevents the first reserve with many
+    // graph cycles from consuming the entire global route budget.
     let per_reserve_budget = max_routes.min(max_cycles_per_reserve);
     let mut reserve_candidates = Vec::with_capacity(loan_reserves.len());
     let mut seen_routes = HashSet::new();
@@ -364,6 +372,62 @@ pub(super) fn build_global_candidates(
         || candidates_skipped_by_global_budget
         || candidates.len() >= max_routes;
     (candidates, limit_reached)
+}
+
+/// Filter Kamino reserves per loan mint to the non-dominated Pareto frontier
+/// over `(price_fresh, flash_fee_sf, available_liquidity)`.
+///
+/// Reserve `k` dominates `r` when they share the same mint and:
+/// - `k.price_fresh >= r.price_fresh` (for WSOL both satisfy identity pricing,
+///   so freshness dominance only rejects stale non-WSOL reserves when a fresh
+///   one exists),
+/// - `k.flash_fee_sf <= r.flash_fee_sf`, and
+/// - `k.available_liquidity >= r.available_liquidity`.
+///
+/// Preserves every reserve with strictly greater liquidity even at a higher
+/// fee so no large-borrow opportunity is lost.
+pub(super) fn filter_pareto_reserves_per_mint(mut reserves: Vec<LoanReserve>) -> Vec<LoanReserve> {
+    reserves.sort_by(|a, b| {
+        a.mint
+            .cmp(&b.mint)
+            .then(b.price_fresh.cmp(&a.price_fresh))
+            .then(a.flash_fee_sf.cmp(&b.flash_fee_sf))
+            .then(b.available_liquidity.cmp(&a.available_liquidity))
+            .then(a.key.cmp(&b.key))
+    });
+    let mut kept: Vec<LoanReserve> = Vec::with_capacity(reserves.len());
+    let mut current_mint: Option<Pubkey> = None;
+    let mut best_liq_same_or_lower_fee: u64 = 0;
+    let mut saw_fresh_for_mint = false;
+
+    for reserve in reserves {
+        if current_mint != Some(reserve.mint) {
+            current_mint = Some(reserve.mint);
+            best_liq_same_or_lower_fee = 0;
+            saw_fresh_for_mint = false;
+        }
+        // If a fresh reserve already exists for this mint, a stale reserve of
+        // the same mint with equal or lower liquidity is strictly dominated.
+        // For WSOL, both are valid for 1:1 pricing so only fee/liquidity apply.
+        let is_wsol = reserve.mint == WSOL_MINT;
+        if !is_wsol && saw_fresh_for_mint && !reserve.price_fresh {
+            continue;
+        }
+        if kept.last().is_some_and(|prev| prev.mint == reserve.mint)
+            && reserve.available_liquidity <= best_liq_same_or_lower_fee
+        {
+            // Dominated: an already-kept reserve of the same mint has
+            // fee <= this reserve's fee AND liquidity >= this reserve's
+            // liquidity (with compatible freshness).
+            continue;
+        }
+        if reserve.price_fresh {
+            saw_fresh_for_mint = true;
+        }
+        best_liq_same_or_lower_fee = best_liq_same_or_lower_fee.max(reserve.available_liquidity);
+        kept.push(reserve);
+    }
+    kept
 }
 
 fn direction_for_pool(pool: &Pool, input: Pubkey, output: Pubkey) -> Option<LegDirection> {

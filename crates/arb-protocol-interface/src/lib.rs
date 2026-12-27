@@ -221,6 +221,42 @@ impl ProtocolQuote {
     }
 }
 
+/// Explicit verification gate for each DEX adapter before live eligibility.
+///
+/// Unit tests or synthetic formulas alone NEVER qualify an adapter for
+/// [`Self::OnchainDifferentialVerified`] or [`Self::LiveApproved`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AdapterVerificationStatus {
+    /// No same-slot on-chain or public integer-exact reference proof yet.
+    Unverified,
+    /// Verified in raw integer units against an independent reference
+    /// implementation of the pinned official SDK/program formula, without
+    /// same-slot on-chain program execution parity.
+    ReferenceTested,
+    /// Verified in raw integer units against the deployed on-chain program
+    /// (or exact BPF artifact via LiteSVM/simulation) at the same slot.
+    OnchainDifferentialVerified,
+    /// Explicitly approved for live execution after passing all required gates.
+    LiveApproved,
+}
+
+impl AdapterVerificationStatus {
+    /// Canonical uppercase label used in reports, logs, and readiness gates.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unverified => "UNVERIFIED",
+            Self::ReferenceTested => "REFERENCE_TESTED",
+            Self::OnchainDifferentialVerified => "ONCHAIN_DIFFERENTIAL_VERIFIED",
+            Self::LiveApproved => "LIVE_APPROVED",
+        }
+    }
+
+    /// Returns `true` only when the adapter passed every gate required for live trading.
+    pub const fn is_live_eligible(self) -> bool {
+        matches!(self, Self::LiveApproved)
+    }
+}
+
 /// Fail reasons that are intrinsic to adapter/pool compatibility, surfaced as
 /// typed rejections so the router can blacklist a pool deterministically.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +455,29 @@ impl PoolDepth {
 /// Cumulative input amount at a discrete liquidity boundary, in raw input-mint units.
 /// The value is derived from the currently loaded snapshot and is advisory only:
 /// exact protocol quotes remain authoritative.
+/// Result of writing cumulative swap-direction liquidity boundaries into a caller buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoundaryFill {
+    /// Number of ascending raw-input boundary capacities written to `out`.
+    pub written: usize,
+    /// True when additional certified boundaries existed beyond `out.len()`.
+    pub truncated: bool,
+    /// True when boundary enumeration is unsupported or could not certify boundaries
+    /// for this pool/state, so `written == 0` must not be treated as complete/empty.
+    pub unsupported: bool,
+}
+
+impl BoundaryFill {
+    /// Boundary enumeration is unsupported or failed for this pool/state.
+    pub const fn unsupported_only() -> Self {
+        Self {
+            written: 0,
+            truncated: false,
+            unsupported: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthBoundary {
     /// Cumulative raw input consumed through this segment.
@@ -488,6 +547,12 @@ pub struct AnalyticCurveProfile {
 pub trait DexAdapter: Send + Sync {
     /// On-chain program this adapter builds instructions for.
     fn program_id(&self) -> Pubkey;
+
+    /// Current differential-verification gate status for this adapter.
+    /// Defaults to [`AdapterVerificationStatus::Unverified`] (fail-closed).
+    fn verification_status(&self) -> AdapterVerificationStatus {
+        AdapterVerificationStatus::Unverified
+    }
 
     /// Pricing mechanism of `pool` (docs/11). Adapters that serve one program
     /// with a single mechanism may ignore the arguments; the router dispatches
@@ -582,6 +647,35 @@ pub trait DexAdapter: Send + Sync {
     ) -> usize {
         out.fill(0);
         0
+    }
+
+    /// Cumulative gross input that reaches swap-direction liquidity boundaries,
+    /// written into a caller-provided slice without heap allocation.
+    ///
+    /// Returns how many ascending raw-input capacities were written and whether
+    /// additional certified boundaries existed beyond `out.len()`.
+    /// Default implementation delegates to [`DexAdapter::swap_boundary_capacities`].
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
+        let mut fixed = [0u128; 4];
+        let count = self
+            .swap_boundary_capacities(pool, view, swap_for_y, &mut fixed)
+            .min(4);
+        let copy_len = count.min(out.len());
+        out[..copy_len].copy_from_slice(&fixed[..copy_len]);
+        let unsupported =
+            count == 0 && self.mechanism(pool, view) != PoolMechanism::ConstantProduct;
+        BoundaryFill {
+            written: copy_len,
+            truncated: count > copy_len,
+            unsupported,
+        }
     }
 
     /// Exact piecewise rational curve for analytical loan sizing. None means

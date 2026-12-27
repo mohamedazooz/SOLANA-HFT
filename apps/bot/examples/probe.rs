@@ -149,15 +149,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> =
         Arc::new(KaminoKlendAdapter::mainnet(risk.max_slot_skew));
 
-    let priority_fee = arb_math::mul_div_ceil(
-        u128::from(risk.max_compute_unit_price),
-        u128::from(risk.compute_unit_limit),
-        1_000_000,
-    )?;
+    let priority_fee = match std::env::var("PROBE_PRIORITY_FEE_LAMPORTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(fee) => fee,
+        None => u64::try_from(arb_math::mul_div_ceil(
+            u128::from(risk.max_compute_unit_price),
+            u128::from(risk.compute_unit_limit),
+            1_000_000,
+        )?)
+        .map_err(|_| anyhow::anyhow!("priority fee overflow"))?,
+    };
     let costs = ExternalCosts {
         network_fee_lamports: BASE_FEE_LAMPORTS_PER_SIGNATURE,
-        priority_fee_lamports: u64::try_from(priority_fee)
-            .map_err(|_| anyhow::anyhow!("priority fee overflow"))?,
+        priority_fee_lamports: priority_fee,
         tip_lamports: 0,
         raw_per_lamport: strategy.loan_mint_raw_per_lamport,
     };
@@ -172,12 +178,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut loops_profitable = 0usize;
     let mut best_net: i128 = i128::MIN;
     let mut best_loop: Option<usize> = None;
-    for (write_version_i, (index, spec)) in (1_u64..).zip(strategy.loops.iter().enumerate()) {
+    // Targeted loops from PROBE_LOOPS="pool_a,pool_b,loan_mint,flash_reserve;..."
+    // take precedence over config-file loops (ad-hoc mainnet calculations).
+    let probe_loops: Vec<(Pubkey, Pubkey, Pubkey, Pubkey)> = std::env::var("PROBE_LOOPS")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|raw| {
+            raw.split(';')
+                .filter_map(|entry| {
+                    let parts: Vec<&str> = entry.split(',').map(str::trim).collect();
+                    if parts.len() != 4 {
+                        return None;
+                    }
+                    let parse = |s: &str| s.parse::<Pubkey>().ok();
+                    Some((
+                        parse(parts[0])?,
+                        parse(parts[1])?,
+                        parse(parts[2])?,
+                        parse(parts[3])?,
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let loop_specs: Vec<(Pubkey, Pubkey, Pubkey, Pubkey)> = if probe_loops.is_empty() {
+        strategy
+            .loops
+            .iter()
+            .map(|spec| (spec.pool_a, spec.pool_b, spec.loan_mint, spec.flash_reserve))
+            .collect()
+    } else {
+        probe_loops
+    };
+    for (write_version_i, (index, spec)) in (1_u64..).zip(loop_specs.iter().enumerate()) {
         let loop_def = ArbLoop {
-            flash_reserve: spec.flash_reserve,
-            loan_mint: spec.loan_mint,
-            pool_a: spec.pool_a,
-            pool_b: spec.pool_b,
+            flash_reserve: spec.3,
+            loan_mint: spec.2,
+            pool_a: spec.0,
+            pool_b: spec.1,
         };
         eprintln!(
             "\n=== loop #{index}: reserve {} loan {} pools [{}, {}]",
@@ -325,7 +363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     eprintln!(
         "\n=== SUMMARY: {} loops probed | views built+optimizer ran: {} | optimizer-feasible: {} | net-profitable: {} | best net {} raw on loop {:?}",
-        strategy.loops.len(),
+        loop_specs.len(),
         loops_built,
         loops_feasible,
         loops_profitable,

@@ -16,12 +16,6 @@ path = "src/bin/generate_loops.rs"
 
 [features]
 default = []
-geyser = [
-    "dep:yellowstone-grpc-client",
-    "dep:yellowstone-grpc-proto",
-    "dep:tokio",
-    "dep:futures",
-]
 [dependencies]
 arb-config = { workspace = true }
 arb-errors = { workspace = true }
@@ -60,11 +54,6 @@ spl-token = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-# Pin matches workspace `solana-sdk` lock (2.3.x); v6.0.0+solana.2.2.0 tag does not exist upstream.
-yellowstone-grpc-client = { workspace = true, optional = true }
-yellowstone-grpc-proto = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"], optional = true }
-futures = { workspace = true, optional = true }
 
 [dev-dependencies]
 bytemuck = { workspace = true }

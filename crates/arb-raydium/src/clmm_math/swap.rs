@@ -68,17 +68,20 @@ impl From<ClmmWalkError> for ArbError {
 /// The quote walk fills this only when the caller asks for breakpoints.
 /// Amounts are the walk's own consumed input (after the adapter has removed
 /// an input transfer fee). They are not a second fee model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoundaryRecord {
-    pub capacities: [u128; 4],
+#[derive(Debug, PartialEq, Eq)]
+pub struct BoundaryRecord<'a> {
+    pub out: &'a mut [u128],
     pub len: usize,
+    pub truncated: bool,
 }
 
-impl BoundaryRecord {
-    pub fn new() -> Self {
+impl<'a> BoundaryRecord<'a> {
+    pub fn into_slice(out: &'a mut [u128]) -> Self {
+        out.fill(0);
         Self {
-            capacities: [0; 4],
+            out,
             len: 0,
+            truncated: false,
         }
     }
 }
@@ -119,11 +122,11 @@ pub struct ClmmSwapContext<'a> {
     /// failing (the walk then measures absorbable depth with the accounts
     /// actually available).
     pub depth_mode: bool,
-    /// When set, record the cumulative input that reaches each of the next
-    /// four initialized ticks, then stop. Quote callers leave this `None`.
-    /// A limit-order tick ends the recording without failing the walk, so
-    /// ticks already crossed remain usable breakpoints.
-    pub boundaries: Option<&'a mut BoundaryRecord>,
+    /// When set, record the cumulative input that reaches each initialized tick
+    /// into the caller buffer, stopping if the buffer overflows. Quote callers
+    /// leave this `None`. A limit-order tick ends the recording without failing
+    /// the walk, so ticks already crossed remain usable breakpoints.
+    pub boundaries: Option<BoundaryRecord<'a>>,
 }
 
 /// Load a tick array through the context and verify pool ownership and the
@@ -513,13 +516,18 @@ pub fn clmm_swap_exact_base_input_with_limits(
                         if consumed > 0 {
                             let cumulative = u128::from(consumed);
                             let grows = boundaries.len == 0
-                                || cumulative > boundaries.capacities[boundaries.len - 1];
-                            if grows && boundaries.len < 4 {
-                                boundaries.capacities[boundaries.len] = cumulative;
-                                boundaries.len += 1;
+                                || cumulative > boundaries.out[boundaries.len - 1];
+                            if grows {
+                                if boundaries.len < boundaries.out.len() {
+                                    boundaries.out[boundaries.len] = cumulative;
+                                    boundaries.len += 1;
+                                } else {
+                                    boundaries.truncated = true;
+                                    stop_for_boundaries = true;
+                                }
                             }
                         }
-                        if boundaries.len == 4 || next_initialized_tick.has_limit_orders() {
+                        if next_initialized_tick.has_limit_orders() {
                             stop_for_boundaries = true;
                         }
                     }
