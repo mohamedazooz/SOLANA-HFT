@@ -29,18 +29,23 @@ combines:
    proportional flash fee moves the seed; a fixed network fee does not.
    Overflow or missing state skips the seed. DLMM, CLMM, DAMM, and mixed
    routes never take this seed.
-6. The existing global geometric/linear candidate grid over the full
-   `[min_loan_amount, max_loan_amount]`.
+6. An integer-only multiplicative global grid over the full
+   `[min_loan_amount, max_loan_amount]`. It repeatedly splits the interval
+   with the largest upper/lower ratio at its integer geometric midpoint,
+   retaining both endpoints. It is bounded by the exact-quote budget and does
+   not imply exhaustive evaluation of every integer principal.
 7. Local refinement around the current best amount, then a re-quote of the
    winner.
 
-The optimizer keeps a hard evaluation budget. Domain endpoints stay in the
-set. Interval interiors are reserved first, up to half the budget and never
-more than the generated sample count. Segment-analytic hints and raw
-boundary hints each receive at most one third of that budget and are sampled
-evenly when the hydrated route exposes more candidates than can be evaluated.
-The global grid fills only after those reserved shares, so it cannot starve
-the interval samples.
+The optimizer keeps a hard exact-quote evaluation budget. Domain endpoints stay in
+the set. The global multiplicative grid receives a deterministic reserved
+share before interval, segment, and boundary families are admitted. Remaining
+capacity is then allocated to interval interiors and structural candidates;
+unused reserved capacity is filled deterministically. The report counts the
+complete distinct proposal set, not only retained candidates, so
+`skipped_by_budget` and `candidate_set_fully_evaluated()` remain truthful.
+A fully evaluated candidate set means every generated proposal was quoted; it
+does not prove the global optimum over every integer in the caller domain.
 
 A finite discrete depth on leg A is reported as `depth_capped_max` when it is
 narrower than the caller's maximum. Utilization and safety bps may shrink that
