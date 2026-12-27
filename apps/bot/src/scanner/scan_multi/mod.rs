@@ -13,15 +13,20 @@ use arb_damm_v2::{
 };
 use arb_ingestion::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
 use arb_kamino_klend::KaminoKlendAdapter;
+use arb_meteora_damm_v1::DammV1Adapter;
 use arb_meteora_dlmm::MeteoraDlmmAdapter;
+use arb_meteora_dlmm_pro::DlmmProAdapter;
 use arb_protocol_interface::{
-    DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter, PoolMechanism,
+    AdapterVerificationStatus, DexAdapter, DiscoveredKeys, FlashLoanSource, MultiDexRouter,
+    PoolMechanism,
 };
 use arb_pump::PumpFunAdapter;
 use arb_raydium::{
     RaydiumClmmAdapter, RaydiumCpmmAdapter, CLMM_POOL_DISC, CLMM_POOL_STATE_LEN, CLMM_PROGRAM_ID,
     CPMM_POOL_DISC, CPMM_POOL_STATE_LEN, CPMM_PROGRAM_ID,
 };
+use arb_raydium_amm_v4::AmmV4Adapter;
+use arb_raydium_stable::StableAdapter;
 use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
@@ -264,6 +269,7 @@ mod run;
 mod simulation;
 mod smoke;
 mod snapshot;
+mod spot_filter;
 
 pub use cu_probe::run_cu_probe;
 pub use run::run;

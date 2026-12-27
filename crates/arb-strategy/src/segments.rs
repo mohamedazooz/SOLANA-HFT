@@ -5,8 +5,9 @@
 //! on hops `0..i`. Profit is the existing exact-quote evaluator. Production
 //! sizing inserts those inverted breakpoints, both integer neighbors, and a
 //! bounded set of interior interval samples, then ranks exact quotes by net
-//! profit. Refinement is at most eight integer golden-section probes inside
-//! the open interval between the best point's evaluated neighbors. A missing
+//! profit. Refinement is an integer ternary search of at most twelve
+//! exact-quote probes (six ternary iterations) inside the open interval
+//! between the best point's evaluated neighbors. A missing
 //! or incomplete analytical curve does not block that bracket. The winning
 //! amount is quoted again before admission.
 
@@ -24,12 +25,13 @@ const STACK_CAP: usize = 16;
 const LOCAL_BUF: usize = 64;
 /// Bounded capacity for reusable-buffer route breakpoint collection.
 pub const MAX_ROUTE_BREAKPOINTS: usize = 128;
-const MAX_GOLDEN_STEPS: usize = 8;
-/// Fibonacci ratio F(17)/F(19) and F(18)/F(19). Their limit is the golden-section
-/// split, computed with integer `mul_div_floor` (no floating point).
-const GOLDEN_LO_NUM: u128 = 1_597;
-const GOLDEN_HI_NUM: u128 = 2_584;
-const GOLDEN_DEN: u128 = 4_181;
+/// Exact-quote budget of one ternary refinement: six iterations, two probes
+/// each. The interval shrinks by a factor 2/3 per iteration, i.e. to
+/// `(2/3)^6 ~= 8.8%` of its original width.
+const MAX_TERNARY_STEPS: usize = 12;
+/// Ternary split points are at 1/3 and 2/3 of the integer width, computed
+/// with integer `mul_div_floor` (no floating point).
+const TERNARY_DEN: u128 = 3;
 /// Interior probes per open interval: 1/4, 1/2, and 3/4 of the integer width.
 pub const INTERVAL_SAMPLES_PER_INTERVAL: usize = 3;
 /// Hard cap so a dense breakpoint ladder cannot explode the quote budget.
@@ -636,8 +638,9 @@ fn certify_crossing(
     Some(found)
 }
 
-/// Evaluate every breakpoint, then at most eight exact-quote golden-section
-/// probes inside the open interval between the best point's evaluated neighbors.
+/// Evaluate every breakpoint, then an integer ternary search (at most twelve
+/// exact-quote probes) inside the open interval between the best point's
+/// evaluated neighbors.
 ///
 /// Real breakpoints are the discontinuities. A missing or incomplete analytical
 /// curve does not block refinement. A probe that is not strictly better than
@@ -803,10 +806,22 @@ where
         .map_err(EvalObjectiveError::Fatal)
 }
 
-/// Integer golden-section maximization on the open interval `(left, right)`.
+/// Integer ternary search on the open interval `(left, right)`.
 ///
-/// Returns the best interior point and the number of objective calls, which
-/// never exceeds eight. Points equal to `left` or `right` are not probed.
+/// The caller guarantees the interval lies between two consecutive evaluated
+/// breakpoints, so no fee-regime or liquidity discontinuity sits inside it:
+/// inside one such interval the composed curve is a single concave Mobius
+/// segment minus a linear repayment slope, hence the objective is unimodal
+/// and ternary search is valid. (The same unimodality assumption the previous
+/// golden-section refinement relied on; this function is never applied over
+/// the whole domain, where bin/tick discontinuities make profit multimodal.)
+///
+/// Each iteration probes the integer thirds `m1 < m2` and discards the outer
+/// third that cannot contain the peak. The best point actually probed is
+/// always retained, so refinement can never return a point worse than what
+/// was measured. Returns that best interior point and the number of objective
+/// calls, which never exceeds [`MAX_TERNARY_STEPS`]. Points equal to `left`
+/// or `right` are not probed.
 pub fn refine_open_interval<F>(
     left: u64,
     right: u64,
@@ -822,66 +837,45 @@ where
     let mut high = right;
     let mut steps = 0usize;
     let mut best: Option<(u64, Objective)> = None;
-    let Some(mut left_probe) = golden_point(low, high, GOLDEN_LO_NUM, GOLDEN_DEN) else {
-        return (None, 0);
-    };
-    let Some(mut right_probe) = golden_point(low, high, GOLDEN_HI_NUM, GOLDEN_DEN) else {
-        return (None, 0);
-    };
-    let mut left_value: Option<Objective> = None;
-    let mut right_value: Option<Objective> = None;
-    while steps < MAX_GOLDEN_STEPS && low.saturating_add(1) < high {
-        if left_probe <= low || left_probe >= high || right_probe <= low || right_probe >= high {
-            break;
-        }
-        if left_value.is_none() {
-            left_value = objective(left_probe);
-            steps += 1;
-            if let Some(value) = left_value {
-                best = prefer(best, left_probe, value);
-            } else {
-                break;
-            }
-        }
-        if left_probe == right_probe || steps >= MAX_GOLDEN_STEPS {
-            break;
-        }
-        if right_value.is_none() {
-            right_value = objective(right_probe);
-            steps += 1;
-            if let Some(value) = right_value {
-                best = prefer(best, right_probe, value);
-            } else {
-                break;
-            }
-        }
-        let (Some(left_score), Some(right_score)) = (left_value, right_value) else {
+    while steps < MAX_TERNARY_STEPS && high.saturating_sub(low) > 2 {
+        let (Some(m1), Some(m2)) = (
+            ternary_point(low, high, 1, TERNARY_DEN),
+            ternary_point(low, high, 2, TERNARY_DEN),
+        ) else {
             break;
         };
-        if left_score.key >= right_score.key {
-            high = right_probe;
-            right_probe = left_probe;
-            right_value = left_value;
-            let Some(next) = golden_point(low, high, GOLDEN_LO_NUM, GOLDEN_DEN) else {
-                break;
-            };
-            if next <= low || next >= high || next >= right_probe {
-                break;
-            }
-            left_probe = next;
-            left_value = None;
+        if m1 <= low || m1 >= m2 || m2 >= high {
+            break;
+        }
+        // An infeasible/rejected probe aborts refinement; `best` keeps
+        // whatever was measured before it.
+        steps += 1;
+        let Some(left_value) = objective(m1) else {
+            break;
+        };
+        best = prefer(best, m1, left_value);
+        if steps >= MAX_TERNARY_STEPS {
+            break;
+        }
+        steps += 1;
+        let Some(right_value) = objective(m2) else {
+            break;
+        };
+        best = prefer(best, m2, right_value);
+        if left_value.key < right_value.key {
+            // Peak is in (m1, high]: discard the left third.
+            low = m1;
         } else {
-            low = left_probe;
-            left_probe = right_probe;
-            left_value = right_value;
-            let Some(next) = golden_point(low, high, GOLDEN_HI_NUM, GOLDEN_DEN) else {
-                break;
-            };
-            if next <= low || next >= high || next <= left_probe {
-                break;
-            }
-            right_probe = next;
-            right_value = None;
+            // Peak is in [low, m2): discard the right third.
+            high = m2;
+        }
+    }
+    // Width collapsed to at most two: probe the single remaining interior
+    // point if budget remains, so a narrow peak is not missed by one unit.
+    if steps < MAX_TERNARY_STEPS && high == low.saturating_add(2) {
+        if let Some(value) = objective(low + 1) {
+            steps += 1;
+            best = prefer(best, low + 1, value);
         }
     }
     (best, steps)
@@ -927,7 +921,7 @@ fn clamp_off_breakpoints(amount: u64, left: u64, right: u64, breakpoints: &[u64]
     (candidate > left && candidate < right).then_some(candidate)
 }
 
-fn golden_point(low: u64, high: u64, numer: u128, denom: u128) -> Option<u64> {
+fn ternary_point(low: u64, high: u64, numer: u128, denom: u128) -> Option<u64> {
     if high <= low.saturating_add(1) || denom == 0 {
         return None;
     }
@@ -1391,9 +1385,9 @@ mod tests {
             .into_iter()
             .filter(|amount| !points.contains(amount))
             .collect();
-        // The last call is the admission re-quote, not one of the eight steps.
+        // The last call is the admission re-quote, not one of the ternary steps.
         let _admission = interior.pop();
-        assert!(!interior.is_empty() && interior.len() <= 8);
+        assert!(!interior.is_empty() && interior.len() <= MAX_TERNARY_STEPS);
         assert!(interior.iter().all(|amount| *amount > 100 && *amount < 400));
     }
 
@@ -1427,22 +1421,61 @@ mod tests {
         assert_eq!(clamp_off_breakpoints(20, 10, 20, &[10, 20]), None);
         assert_eq!(clamp_off_breakpoints(11, 10, 20, &[10, 11, 20]), Some(12));
         assert_eq!(clamp_off_breakpoints(11, 10, 12, &[10, 11, 12]), None);
-        let point = golden_point(10, 12, GOLDEN_LO_NUM, GOLDEN_DEN);
+        let point = ternary_point(10, 12, 1, TERNARY_DEN);
         assert_eq!(point, Some(11));
         assert_ne!(point, Some(10));
         assert_ne!(point, Some(12));
+        // Thirds of a wide interval are strictly ordered and interior.
+        let (m1, m2) = (
+            ternary_point(0, 300, 1, TERNARY_DEN).unwrap(),
+            ternary_point(0, 300, 2, TERNARY_DEN).unwrap(),
+        );
+        assert_eq!((m1, m2), (100, 200));
         let (best, steps) = refine_open_interval(100, 400, |amount| {
             assert!(amount > 100 && amount < 400);
-            assert_ne!(amount, 300);
+            // Mimic the caller's clamp_off_breakpoints: a ternary third can
+            // land exactly on 300, which is moved one unit down.
+            let effective = if amount == 300 { 299 } else { amount };
             Some(Objective {
-                key: (i128::from(amount), 0, 0),
+                key: (i128::from(effective), 0, 0),
                 profitable: true,
             })
         });
         let (amount, _) = best.expect("interior probe");
         assert!(amount > 100 && amount < 400);
         assert_ne!(amount, 300);
-        assert!(steps <= 8);
+        assert!(steps <= MAX_TERNARY_STEPS);
+    }
+
+    #[test]
+    fn ternary_refinement_finds_interior_peak_of_unimodal_objective() {
+        // Concave quadratic peaking at 250 inside (100, 400).
+        let (best, steps) = refine_open_interval(100, 400, |amount| {
+            let d = i128::from(amount) - 250;
+            let score = 10_000 - d * d;
+            Some(Objective {
+                key: (score, score, 0),
+                profitable: score > 0,
+            })
+        });
+        let (amount, _) = best.expect("ternary probe");
+        assert!(
+            amount.abs_diff(250) <= 30,
+            "ternary peak {amount} must be near 250"
+        );
+        assert!(amount > 100 && amount < 400);
+        assert!(steps <= MAX_TERNARY_STEPS);
+        // Monotone objective: peak sits at the right edge, search must walk
+        // right without ever probing the endpoints.
+        let (best, _) = refine_open_interval(0, 90, |amount| {
+            assert!(amount > 0 && amount < 90);
+            Some(Objective {
+                key: (i128::from(amount), 0, 0),
+                profitable: true,
+            })
+        });
+        let (amount, _) = best.expect("monotone probe");
+        assert!(amount >= 60 && amount < 90, "amount={amount}");
     }
 
     fn route_refines_between_real_breakpoints(
@@ -1519,7 +1552,7 @@ mod tests {
             .filter(|amount| !stack.as_slice().contains(amount))
             .collect();
         let _admission = interior.pop();
-        assert!(!interior.is_empty() && interior.len() <= 8);
+        assert!(!interior.is_empty() && interior.len() <= MAX_TERNARY_STEPS);
         assert!(interior
             .iter()
             .all(|amount| *amount > 100 && *amount < 400 && *amount != 300));
