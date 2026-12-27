@@ -398,7 +398,10 @@ fn start_quote_workers(
     let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
         crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
-    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    // Keep completed quotes bounded too: a slow event loop must back-pressure
+    // workers instead of allowing an unbounded result backlog to accumulate.
+    let (result_sender, result_receiver) =
+        crossbeam_channel::bounded::<QuoteResult>(worker_count.saturating_mul(2).max(1));
     let mut workers = Vec::with_capacity(worker_count);
 
     for worker_index in 0..worker_count {

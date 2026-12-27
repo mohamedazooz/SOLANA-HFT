@@ -1,5 +1,43 @@
 use super::*;
 
+/// Run independent program-account scans concurrently. The RPC client is
+/// blocking, so each venue gets a bounded scoped worker; scanner/WS state is
+/// never touched by these workers. Results preserve request order and any
+/// provider failure aborts the inventory rather than publishing partial data.
+fn fetch_program_accounts_parallel(
+    rpc_urls: &[String],
+    requests: &[(&str, Pubkey, Vec<u8>, usize)],
+) -> Result<Vec<Vec<(Pubkey, solana_sdk::account::Account)>>, Box<dyn Error>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let results = std::thread::scope(|scope| {
+        let handles = requests
+            .iter()
+            .map(|(label, program_id, discriminator, data_size)| {
+                scope.spawn(move || {
+                    fetch_program_accounts(
+                        rpc_urls,
+                        *program_id,
+                        discriminator,
+                        *data_size,
+                        label,
+                    )
+                    .map_err(|error| error.to_string())
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| match handle.join() {
+                Ok(result) => result,
+                Err(_) => Err("program-account discovery worker panicked".to_string()),
+            })
+            .collect::<Result<Vec<_>, String>>()
+    });
+    results.map_err(|message| std::io::Error::other(message).into())
+}
+
 pub(super) fn discover_devnet_inventory(
     rpc_urls: &[String],
     dlmm: &MeteoraDlmmAdapter,
@@ -9,57 +47,53 @@ pub(super) fn discover_devnet_inventory(
 ) -> Result<(Vec<Pool>, Vec<LoanReserve>), Box<dyn Error>> {
     // Devnet Meteora's indexed Data API can contain stale mainnet rows. Use
     // filtered on-chain program scans and validate owner + discriminator.
-    let stage_started_at = Instant::now();
-    let dlmm_rows = fetch_program_accounts(
-        rpc_urls,
-        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        &LB_PAIR_DISC,
-        8 + std::mem::size_of::<LbPair>(),
-        "Meteora DLMM LbPair",
-    )?;
+    let discovery_started_at = Instant::now();
+    let requests = [
+        (
+            "Meteora DLMM LbPair",
+            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+            LB_PAIR_DISC.to_vec(),
+            8 + std::mem::size_of::<LbPair>(),
+        ),
+        (
+            "Raydium devnet CLMM PoolState",
+            RaydiumClmmAdapter::DEVNET_PROGRAM_ID,
+            CLMM_POOL_DISC.to_vec(),
+            CLMM_POOL_STATE_LEN,
+        ),
+        (
+            "Raydium devnet CPMM PoolState",
+            RaydiumCpmmAdapter::DEVNET_PROGRAM_ID,
+            CPMM_POOL_DISC.to_vec(),
+            CPMM_POOL_STATE_LEN,
+        ),
+        (
+            "Kamino devnet Reserve",
+            KaminoKlendAdapter::devnet_program_id(),
+            Reserve::SPL_DISCRIMINATOR_SLICE.to_vec(),
+            8 + std::mem::size_of::<Reserve>(),
+        ),
+    ];
+    let mut discovered = fetch_program_accounts_parallel(rpc_urls, &requests)?.into_iter();
+    let dlmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing DLMM discovery result"))?;
+    let clmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing CLMM discovery result"))?;
+    let cpmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing CPMM discovery result"))?;
+    let reserve_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing Kamino discovery result"))?;
     eprintln!(
-        "Devnet inventory timing: stage=dlmm_program_accounts rows={} elapsed_us={}",
+        "Devnet parallel inventory discovery: DLMM={} CLMM={} CPMM={} Kamino={} elapsed_us={}",
         dlmm_rows.len(),
-        stage_started_at.elapsed().as_micros()
-    );
-    let stage_started_at = Instant::now();
-    let clmm_rows = fetch_program_accounts(
-        rpc_urls,
-        RaydiumClmmAdapter::DEVNET_PROGRAM_ID,
-        &CLMM_POOL_DISC,
-        CLMM_POOL_STATE_LEN,
-        "Raydium devnet CLMM PoolState",
-    )?;
-    eprintln!(
-        "Devnet inventory timing: stage=clmm_program_accounts rows={} elapsed_us={}",
         clmm_rows.len(),
-        stage_started_at.elapsed().as_micros()
-    );
-    let stage_started_at = Instant::now();
-    let cpmm_rows = fetch_program_accounts(
-        rpc_urls,
-        RaydiumCpmmAdapter::DEVNET_PROGRAM_ID,
-        &CPMM_POOL_DISC,
-        CPMM_POOL_STATE_LEN,
-        "Raydium devnet CPMM PoolState",
-    )?;
-    eprintln!(
-        "Devnet inventory timing: stage=cpmm_program_accounts rows={} elapsed_us={}",
         cpmm_rows.len(),
-        stage_started_at.elapsed().as_micros()
-    );
-    let stage_started_at = Instant::now();
-    let reserve_rows = fetch_program_accounts(
-        rpc_urls,
-        KaminoKlendAdapter::devnet_program_id(),
-        Reserve::SPL_DISCRIMINATOR_SLICE,
-        8 + std::mem::size_of::<Reserve>(),
-        "Kamino devnet Reserve",
-    )?;
-    eprintln!(
-        "Devnet inventory timing: stage=kamino_program_accounts rows={} elapsed_us={}",
         reserve_rows.len(),
-        stage_started_at.elapsed().as_micros()
+        discovery_started_at.elapsed().as_micros()
     );
 
     let provider = ProviderId::new("devnet-program-account-discovery");
@@ -181,74 +215,63 @@ pub(super) fn discover_mainnet_inventory(
     if rpc_urls.is_empty() {
         return Err("Mainnet inventory discovery has no configured HTTP RPC providers".into());
     }
-    let started = Instant::now();
-    let dlmm_rows = fetch_program_accounts(
-        rpc_urls,
-        MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
-        &LB_PAIR_DISC,
-        8 + std::mem::size_of::<LbPair>(),
-        "Mainnet Meteora DLMM LbPair",
-    )?;
+    let discovery_started_at = Instant::now();
+    let requests = [
+        (
+            "Mainnet Meteora DLMM LbPair",
+            MeteoraDlmmAdapter::DEFAULT_PROGRAM_ID,
+            LB_PAIR_DISC.to_vec(),
+            8 + std::mem::size_of::<LbPair>(),
+        ),
+        (
+            "Mainnet Raydium CLMM PoolState",
+            CLMM_PROGRAM_ID,
+            CLMM_POOL_DISC.to_vec(),
+            CLMM_POOL_STATE_LEN,
+        ),
+        (
+            "Mainnet Raydium CPMM PoolState",
+            CPMM_PROGRAM_ID,
+            CPMM_POOL_DISC.to_vec(),
+            CPMM_POOL_STATE_LEN,
+        ),
+        (
+            "Mainnet Meteora DAMM v2 Pool",
+            arb_damm_v2::DAMM_V2_PROGRAM_ID,
+            DAMM_V2_POOL_DISC.to_vec(),
+            DAMM_V2_POOL_ACCOUNT_LEN,
+        ),
+        (
+            "Mainnet Kamino kLend Reserve",
+            flash.program_id(),
+            Reserve::SPL_DISCRIMINATOR_SLICE.to_vec(),
+            8 + std::mem::size_of::<Reserve>(),
+        ),
+    ];
+    let mut discovered = fetch_program_accounts_parallel(rpc_urls, &requests)?.into_iter();
+    let dlmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing DLMM discovery result"))?;
+    let clmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing CLMM discovery result"))?;
+    let cpmm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing CPMM discovery result"))?;
+    let damm_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing DAMM v2 discovery result"))?;
+    let reserve_rows = discovered
+        .next()
+        .ok_or_else(|| std::io::Error::other("missing Kamino discovery result"))?;
     eprintln!(
-        "Mainnet inventory timing: stage=dlmm_program_accounts rows={} elapsed_us={}",
+        "Mainnet parallel inventory discovery: DLMM={} CLMM={} CPMM={} DAMM-V2={} Kamino={} elapsed_us={}",
         dlmm_rows.len(),
-        started.elapsed().as_micros()
-    );
-
-    let started = Instant::now();
-    let clmm_rows = fetch_program_accounts(
-        rpc_urls,
-        CLMM_PROGRAM_ID,
-        &CLMM_POOL_DISC,
-        CLMM_POOL_STATE_LEN,
-        "Mainnet Raydium CLMM PoolState",
-    )?;
-    eprintln!(
-        "Mainnet inventory timing: stage=clmm_program_accounts rows={} elapsed_us={}",
         clmm_rows.len(),
-        started.elapsed().as_micros()
-    );
-
-    let started = Instant::now();
-    let cpmm_rows = fetch_program_accounts(
-        rpc_urls,
-        CPMM_PROGRAM_ID,
-        &CPMM_POOL_DISC,
-        CPMM_POOL_STATE_LEN,
-        "Mainnet Raydium CPMM PoolState",
-    )?;
-    eprintln!(
-        "Mainnet inventory timing: stage=cpmm_program_accounts rows={} elapsed_us={}",
         cpmm_rows.len(),
-        started.elapsed().as_micros()
-    );
-
-    let started = Instant::now();
-    let damm_rows = fetch_program_accounts(
-        rpc_urls,
-        arb_damm_v2::DAMM_V2_PROGRAM_ID,
-        &DAMM_V2_POOL_DISC,
-        DAMM_V2_POOL_ACCOUNT_LEN,
-        "Mainnet Meteora DAMM v2 Pool",
-    )?;
-    eprintln!(
-        "Mainnet inventory timing: stage=damm_v2_program_accounts rows={} elapsed_us={}",
         damm_rows.len(),
-        started.elapsed().as_micros()
-    );
-
-    let started = Instant::now();
-    let reserve_rows = fetch_program_accounts(
-        rpc_urls,
-        flash.program_id(),
-        Reserve::SPL_DISCRIMINATOR_SLICE,
-        8 + std::mem::size_of::<Reserve>(),
-        "Mainnet Kamino kLend Reserve",
-    )?;
-    eprintln!(
-        "Mainnet inventory timing: stage=kamino_program_accounts rows={} elapsed_us={}",
         reserve_rows.len(),
-        started.elapsed().as_micros()
+        discovery_started_at.elapsed().as_micros()
     );
 
     let provider = ProviderId::new("mainnet-program-account-discovery");
@@ -679,7 +702,7 @@ enum VaultLiquidity {
 fn classify_vault_liquidity(x: Option<u64>, y: Option<u64>) -> VaultLiquidity {
     match (x, y) {
         (Some(x), Some(y)) if x > 0 && y > 0 => VaultLiquidity::Funded {
-            rank: u128::from(x) + u128::from(y),
+            rank: u128::from(x.min(y)),
         },
         (Some(0), _) | (_, Some(0)) => VaultLiquidity::Empty,
         _ => VaultLiquidity::Unknown,
@@ -1290,7 +1313,12 @@ mod vault_liquidity_tests {
         );
         assert_eq!(
             classify_vault_liquidity(Some(10), Some(20)),
-            VaultLiquidity::Funded { rank: 30 }
+            VaultLiquidity::Funded { rank: 10 }
+        );
+        assert_eq!(
+            classify_vault_liquidity(Some(10_000), Some(1)),
+            VaultLiquidity::Funded { rank: 1 },
+            "the shallow side must determine the pool's depth rank"
         );
     }
 
