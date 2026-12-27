@@ -1769,7 +1769,6 @@ impl Engine {
             u64::try_from(sizing_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let limits = TxExecutionLimits::from(&effective_risk);
-        let mut min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
         for pool in &unique_pools {
             if let Some(exposure) = &self.pool_exposure {
@@ -1828,6 +1827,19 @@ impl Engine {
             min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
         }
         let tip_lamports = gated_tip_lamports;
+
+        // The final auction gate may replace the sizing-time tip with a
+        // fresher market-floor quote. Reprice before composing the transaction
+        // so the admission decision and on-chain closing min-out use the exact
+        // tip that will actually be transferred.
+        costs.tip_lamports = tip_lamports;
+        plan.reprice_external_costs(&costs)?;
+        RiskGate::new(&effective_risk, &self.executor.kill_switch).admit_multi_hop(
+            &plan,
+            &view,
+            clock.slot.0,
+        )?;
+        let mut min_amounts_out = limits.multi_hop_min_outputs(&plan)?;
 
         let tip = if tip_lamports > 0 {
             if self.tip_accounts.is_empty() {

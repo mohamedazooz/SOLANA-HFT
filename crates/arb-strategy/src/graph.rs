@@ -1439,18 +1439,23 @@ pub fn optimize_bellman_loan_amount(
     let boundary_center_budget = if budget >= 6 { budget / 4 } else { 0 };
     let depth_boundary_inputs =
         select_stratified_boundary_centers(&depth_candidates.groups, boundary_center_budget);
-    let mut all_candidates = build_depth_aware_candidate_inputs(
-        bounds.min_loan_amount,
-        bounds.max_loan_amount,
-        &depth_boundary_inputs,
-        budget,
-    );
     let interval_samples = interval_interior_samples(
         bounds.min_loan_amount,
         bounds.max_loan_amount,
         &depth_boundary_inputs,
         INTERVAL_SAMPLES_PER_INTERVAL,
         MAX_INTERVAL_SAMPLES,
+    );
+    // Interval-interior probes are part of the same exact-quote budget as
+    // the global grid and boundary neighborhoods. Reserve their capacity
+    // before building the coarse grid so a lower-overlap multiplicative grid
+    // cannot silently create an over-budget proposal set.
+    let grid_budget = budget.saturating_sub(interval_samples.len()).max(2);
+    let mut all_candidates = build_depth_aware_candidate_inputs(
+        bounds.min_loan_amount,
+        bounds.max_loan_amount,
+        &depth_boundary_inputs,
+        grid_budget,
     );
     all_candidates.extend(interval_samples.iter().copied());
     all_candidates.sort_unstable();

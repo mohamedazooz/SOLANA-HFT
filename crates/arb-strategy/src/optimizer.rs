@@ -3,8 +3,8 @@
 //! DLMM profit as a function of loan size is NOT assumed unimodal or smooth
 //! (bin boundaries and dynamic fees create discontinuities). The search is a
 //! bounded candidate evaluation over the full caller domain: inverted
-//! breakpoints, both integer neighbors, interior interval samples, a geometric
-//! doubling ladder plus a linear grid, then a shrinking-step local refinement
+//! breakpoints, both integer neighbors, interior interval samples, a
+//! multiplicatively spaced global grid, then a shrinking-step local refinement
 //! around the best feasible candidate. Depth is a reported hint, not a search
 //! ceiling. Every evaluation budget unit is spent on a full `evaluate_loop`;
 //! infeasible candidates are counted and recorded, never silently dropped.
@@ -2308,7 +2308,38 @@ fn prioritize_candidates_into(
         }
     }
 
-    let total = ordered.len();
+    // Report the complete distinct proposal set, not only the candidates
+    // retained by the budget-aware ordering. This keeps
+    // `skipped_by_budget` and `candidate_set_fully_evaluated` honest when a
+    // dense bin/tick boundary set competes with the global grid.
+    let mut total_candidates = HashSet::new();
+    total_candidates.insert(lo);
+    total_candidates.insert(hi);
+    if let Some(estimate) = analytic {
+        for amount in [
+            estimate,
+            estimate.saturating_sub(1),
+            estimate.saturating_add(1),
+            estimate / 2,
+            estimate.saturating_mul(2),
+        ] {
+            if amount >= lo && amount <= hi {
+                total_candidates.insert(amount);
+            }
+        }
+    }
+    for amount in segment_analytic
+        .iter()
+        .chain(boundaries)
+        .chain(interval_samples)
+        .chain(global)
+    {
+        if *amount >= lo && *amount <= hi {
+            total_candidates.insert(*amount);
+        }
+    }
+
+    let total = total_candidates.len();
     ordered.truncate(budget);
     total
 }
@@ -3106,6 +3137,40 @@ mod tests {
     }
 
     #[test]
+    fn integer_square_root_is_exact_at_boundaries() {
+        for value in [0, 1, 2, 3, 4, 15, 16, 17, u128::MAX] {
+            let root = isqrt_u128(value);
+            assert!(root * root <= value);
+            let next_square = root.checked_add(1).and_then(|next| next.checked_mul(next));
+            assert!(
+                next_square.is_none_or(|square| square > value),
+                "root {root} is not the floor square root of {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn global_grid_covers_a_wide_domain_multiplicatively() {
+        // A 514k-SOL upper bound with a 128-quote budget must still inspect
+        // trade-sized principals instead of jumping from raw-unit dust to
+        // the reserve ceiling through a linear grid.
+        let hi = 514_000u64 * 1_000_000_000;
+        let candidates = generate_candidates(2, hi, 128);
+        assert_eq!(candidates.len(), 128);
+        assert_eq!(candidates.first(), Some(&2));
+        assert_eq!(candidates.last(), Some(&hi));
+        assert!(candidates
+            .windows(2)
+            .all(|pair| { pair[0] < pair[1] && u128::from(pair[1]) <= u128::from(pair[0]) * 2 }));
+        assert!(
+            candidates
+                .iter()
+                .any(|amount| (700_000_000..=1_300_000_000).contains(amount)),
+            "grid omitted the 1-SOL neighborhood"
+        );
+    }
+
+    #[test]
     fn candidates_cover_endpoints_and_dedup() {
         let c = generate_candidates(1_000, 1_000, 16);
         assert_eq!(c, vec![1_000]);
@@ -3325,6 +3390,14 @@ mod tests {
         assert_eq!(values.first(), Some(&1));
         assert_eq!(values.get(1), Some(&1_000_000));
         assert!(values.len() <= 128);
+        let kept_global = global
+            .iter()
+            .filter(|candidate| values.contains(candidate))
+            .count();
+        assert!(
+            kept_global >= 26,
+            "dense breakpoints starved the global multiplicative grid: kept {kept_global} of 128"
+        );
         let kept = interval_samples
             .iter()
             .filter(|sample| values.contains(sample))
