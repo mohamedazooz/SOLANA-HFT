@@ -94,7 +94,12 @@ fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
             got: data.len(),
         })
     })?;
-    Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    Ok(u64::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
@@ -104,7 +109,12 @@ fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
             got: data.len(),
         })
     })?;
-    Ok(Pubkey::new_from_array(b.try_into().expect("32 bytes")))
+    Ok(Pubkey::new_from_array(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 32,
+            got: data.len(),
+        })
+    })?))
 }
 
 /// Decode an `AmmInfo` account (exact 752-byte size enforced, as on-chain).

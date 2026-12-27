@@ -39,8 +39,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AdapterVerificationStatus, DepthBoundary, DexAdapter, DiscoveredKeys,
-    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, BoundaryFill, DepthBoundary, DexAdapter,
+    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -133,9 +133,12 @@ fn read_u64(data: &[u8], offset: usize, _field: &'static str) -> ArbResult<u64> 
             got: data.len(),
         })
     })?;
-    Ok(u64::from_le_bytes(
-        bytes.try_into().expect("8 bytes checked"),
-    ))
+    Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
@@ -145,9 +148,12 @@ fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
             got: data.len(),
         })
     })?;
-    Ok(Pubkey::new_from_array(
-        bytes.try_into().expect("32 bytes checked"),
-    ))
+    Ok(Pubkey::new_from_array(bytes.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 32,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_u8(data: &[u8], offset: usize) -> ArbResult<u8> {
@@ -667,6 +673,21 @@ impl DexAdapter for DammV1Adapter {
                 _ => PoolMechanism::Unknown,
             },
             Err(_) => PoolMechanism::Unknown,
+        }
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        _swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
+        if self.mechanism(pool, view) == PoolMechanism::ConstantProduct {
+            BoundaryFill::default()
+        } else {
+            BoundaryFill::unsupported_only()
         }
     }
 

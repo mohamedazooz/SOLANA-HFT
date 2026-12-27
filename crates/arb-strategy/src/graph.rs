@@ -1104,10 +1104,10 @@ fn collect_depth_candidates_recursive(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
-        let mut capacities = [0u128; 4];
-        let capacity_count =
-            dex.swap_boundary_capacities(&edge.pool, view, edge.swap_for_y, &mut capacities);
-        targets.extend(capacities.into_iter().take(capacity_count.min(4)));
+        let mut capacities = [0u128; 64];
+        let fill =
+            dex.swap_boundary_capacities_into(&edge.pool, view, edge.swap_for_y, &mut capacities);
+        targets.extend(capacities.into_iter().take(fill.written.min(64)));
         targets.sort_unstable();
         targets.dedup();
         collection.boundaries_seen += targets.len();
@@ -1768,14 +1768,14 @@ fn collect_fixed_route_depth_candidate_groups(
                     .map(|boundary| boundary.cumulative_input),
             );
         }
-        let mut capacities = [0u128; 4];
-        let capacity_count = dex.swap_boundary_capacities(
+        let mut capacities = [0u128; 64];
+        let fill = dex.swap_boundary_capacities_into(
             &hop.pool,
             view,
             hop.direction.swap_for_y,
             &mut capacities,
         );
-        raw_targets.extend(capacities.into_iter().take(capacity_count.min(4)));
+        raw_targets.extend(capacities.into_iter().take(fill.written.min(64)));
 
         let targets = raw_targets
             .into_iter()
@@ -1829,9 +1829,9 @@ fn multi_hop_segment_candidates(
     dex: &dyn DexAdapter,
     view: &SnapshotView,
     bounds: SizingBounds,
-) -> ArbResult<Vec<u64>> {
+) -> ArbResult<(Vec<u64>, bool)> {
     if route.hops.len() < 2 || route.hops.len() > MAX_ROUTE_HOPS {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let mut hops = [crate::segments::SegmentHop {
         pool: Pubkey::default(),
@@ -1848,40 +1848,41 @@ fn multi_hop_segment_candidates(
         .flash_loan_max_amount(&route.flash_reserve, view)
         .unwrap_or(bounds.max_loan_amount)
         .min(bounds.max_loan_amount);
-    match crate::segments::prepare_route(
+    let flash_fee = flash_source.flash_fee_fraction(&route.flash_reserve, view);
+    if available < bounds.min_loan_amount || bounds.min_loan_amount == 0 {
+        return Ok((Vec::new(), false));
+    }
+    if crate::segments::route_marginal_verdict(dex, view, &hops[..hop_count], flash_fee, 0)
+        == crate::evaluation::SpreadVerdict::Reject
+    {
+        return Err(ArbError::Optimizer(format!(
+            "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let mut collected = Vec::with_capacity(64);
+    let collection = crate::segments::collect_breakpoints_into(
         dex,
         view,
         &hops[..hop_count],
-        flash_source.flash_fee_fraction(&route.flash_reserve, view),
         bounds.min_loan_amount,
         available,
-        0,
-    ) {
-        crate::segments::SegmentPrep::MarginalReject => {
-            Err(ArbError::Optimizer(format!(
-                "no feasible loan amount in [{}, {}]: evaluated 0, infeasible 0; marginal spread rejects the route before sizing",
-                bounds.min_loan_amount, bounds.max_loan_amount
-            )))
-        }
-        crate::segments::SegmentPrep::NoBreakpoints => Ok(Vec::new()),
-        crate::segments::SegmentPrep::Ready(mut stack) => {
-            crate::segments::augment_marginal_hint(
-                &mut stack,
-                crate::segments::MarginalHintRequest {
-                    dex,
-                    view,
-                    hops: &hops[..hop_count],
-                    flash_fee: flash_source.flash_fee_fraction(&route.flash_reserve, view),
-                    flash_fee_minimum: flash_source
-                        .flash_fee_minimum_raw(&route.flash_reserve, view),
-                    min_loan: bounds.min_loan_amount,
-                    max_loan: available,
-                    margin_bps: 0,
-                },
-            );
-            Ok(stack.as_slice().to_vec())
-        }
-    }
+        &mut collected,
+    );
+    crate::segments::augment_marginal_hint_vec(
+        &mut collected,
+        crate::segments::MarginalHintRequest {
+            dex,
+            view,
+            hops: &hops[..hop_count],
+            flash_fee,
+            flash_fee_minimum: flash_source.flash_fee_minimum_raw(&route.flash_reserve, view),
+            min_loan: bounds.min_loan_amount,
+            max_loan: available,
+            margin_bps: 0,
+        },
+    );
+    Ok((collected, collection.is_complete()))
 }
 
 /// Generate a continuous-model maximizer as an extra exact-quote seed.
@@ -1952,6 +1953,8 @@ pub struct MultiHopSizingReport {
     pub evaluation_budget: usize,
     /// True when the bounded exact-quote evaluation budget was consumed.
     pub evaluation_budget_exhausted: bool,
+    /// True when every hop supported boundary enumeration without truncation.
+    pub boundaries_complete: bool,
 }
 
 const GOLDEN_LEFT_NUMERATOR: u128 = 381_966_011;
@@ -2093,7 +2096,8 @@ where
             bounds.min_loan_amount, bounds.max_loan_amount
         )));
     }
-    let segment_candidates = multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
+    let (segment_candidates, boundaries_complete) =
+        multi_hop_segment_candidates(route, flash_source, dex, view, bounds)?;
     // Analytical curve composition provides a proven continuous maximizer
     // when the hydrated protocol profiles cover the whole feasible domain.
     // Always keep it as an additional exact-quote seed, never as the final plan.
@@ -2540,6 +2544,7 @@ where
         continuous_model_maximum_proven: analytical_seed.is_some(),
         evaluation_budget: budget_total,
         evaluation_budget_exhausted: state.budget == 0,
+        boundaries_complete,
     })
 }
 
@@ -2580,6 +2585,189 @@ pub struct MultiHopAnalyticalRequest<'a> {
     pub bounds: SizingBounds,
     pub costs: &'a mut ExternalCosts,
     pub tip_policy: Option<crate::analytical::ProfitSharePolicy>,
+}
+
+/// Fast multi-hop sizing: proven analytical maximizer plus at most 9 exact
+/// route quotes at its raw-unit neighbors, ranked by the caller's score and
+/// per-hop price-impact cap with exactly the legacy search's semantics.
+/// Falls back to the bounded legacy search capped at
+/// `FAST_SIZING_FALLBACK_BUDGET` evaluations when the analytical solver
+/// cannot prove a maximum or every neighbor quote is infeasible/rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_multi_hop_loan_amount_fast_scored_with_impact_limit<F>(
+    route: &MultiHopRoute,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    bounds: SizingBounds,
+    max_candidates: usize,
+    costs: &ExternalCosts,
+    price_impact_limit_bps: Option<u32>,
+    score: F,
+) -> ArbResult<MultiHopSizingReport>
+where
+    F: Fn(&MultiHopArbPlan) -> (i128, i128),
+{
+    if bounds.min_loan_amount == 0 || bounds.min_loan_amount > bounds.max_loan_amount {
+        return Err(ArbError::Optimizer(format!(
+            "invalid multi-hop sizing bounds [{}, {}]",
+            bounds.min_loan_amount, bounds.max_loan_amount
+        )));
+    }
+    let lo = bounds.min_loan_amount;
+    let hi = match flash_source.flash_loan_max_amount(&route.flash_reserve, view) {
+        Some(avail) => avail.min(bounds.max_loan_amount),
+        None => bounds.max_loan_amount,
+    };
+    if hi >= lo {
+        let hops = route
+            .hops
+            .iter()
+            .map(|hop| crate::analytical::AnalyticalHop {
+                pool: hop.pool,
+                swap_for_y: hop.direction.swap_for_y,
+            })
+            .collect::<Vec<_>>();
+        let analytic = costs
+            .total_lamports()
+            .ok()
+            .and_then(|total| {
+                convert_costs_conservative(total, &route.loan_mint, costs.raw_per_lamport).ok()
+            })
+            .and_then(|fixed_external_cost_raw| {
+                crate::analytical::optimize_analytical_route_best_effort(
+                    crate::analytical::AnalyticalRouteRequest {
+                        hops: &hops,
+                        flash_reserve: &route.flash_reserve,
+                        flash_source,
+                        dex,
+                        view,
+                        min_loan_amount: lo,
+                        max_loan_amount: hi,
+                        fixed_external_cost_raw,
+                        tip_policy: None,
+                    },
+                )
+                .ok()
+            });
+        if let Some(sizing) = analytic {
+            let root = sizing.loan_amount;
+            if (lo..=hi).contains(&root) {
+                let mut best_plan: Option<MultiHopArbPlan> = None;
+                let mut best_key: Option<(bool, i128, i128)> = None;
+                let mut evaluated = 0usize;
+                let mut infeasible = 0usize;
+                let mut price_impact_rejected = 0usize;
+                let mut price_impact_unknown = 0usize;
+                let mut min_profitable: Option<u64> = None;
+                let mut max_profitable: Option<u64> = None;
+                let mut max_safe = 0u64;
+                for amount in crate::optimizer::neighbor_amounts(root, lo, hi) {
+                    let plan = match evaluate_multi_hop_route_validated(
+                        route,
+                        flash_source,
+                        dex,
+                        view,
+                        amount,
+                        costs,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(_) => {
+                            infeasible += 1;
+                            continue;
+                        }
+                    };
+                    evaluated += 1;
+                    if let Some(limit_bps) = price_impact_limit_bps {
+                        let impacts = plan
+                            .legs
+                            .iter()
+                            .map(|leg| leg.price_impact_bps)
+                            .collect::<Vec<_>>();
+                        match crate::risk::check_price_impact_bps(
+                            &impacts,
+                            plan.route.hops.len(),
+                            limit_bps,
+                        ) {
+                            Err(arb_errors::RiskRejection::PriceImpactLimit { .. }) => {
+                                price_impact_rejected += 1;
+                                infeasible += 1;
+                                continue;
+                            }
+                            Err(arb_errors::RiskRejection::PriceImpactUnavailable { .. }) => {
+                                price_impact_unknown += 1;
+                                infeasible += 1;
+                                continue;
+                            }
+                            Err(_) => {
+                                infeasible += 1;
+                                continue;
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    max_safe = max_safe.max(amount);
+                    let (expected_value, scored_net) = score(&plan);
+                    if scored_net > 0 {
+                        min_profitable = Some(min_profitable.map_or(amount, |m| m.min(amount)));
+                        max_profitable = Some(max_profitable.map_or(amount, |m| m.max(amount)));
+                    }
+                    let key = if scored_net > 0 {
+                        (true, scored_net, expected_value)
+                    } else {
+                        (false, i128::MIN, scored_net)
+                    };
+                    let better = match (best_key, best_plan.as_ref()) {
+                        (Some(best), Some(plan_best)) => {
+                            key > best || (key == best && amount < plan_best.loan_amount)
+                        }
+                        _ => true,
+                    };
+                    if better {
+                        best_key = Some(key);
+                        best_plan = Some(plan);
+                    }
+                }
+                if let Some(plan) = best_plan {
+                    let (_, scored_net_profit) = score(&plan);
+                    return Ok(MultiHopSizingReport {
+                        plan,
+                        min_profitable_input: min_profitable,
+                        max_profitable_input: max_profitable,
+                        best_net_after_fees: scored_net_profit,
+                        max_safe_input: max_safe,
+                        evaluated,
+                        infeasible,
+                        price_impact_rejected,
+                        price_impact_unknown,
+                        analytical_seed: Some(root),
+                        continuous_model_maximum_proven: sizing.continuous_model_maximum_proven,
+                        evaluation_budget: crate::optimizer::FAST_SIZING_MAX_QUOTES,
+                        evaluation_budget_exhausted: false,
+                        boundaries_complete: false,
+                    });
+                }
+            }
+        }
+    }
+    let fallback_budget = if max_candidates == 0 {
+        crate::optimizer::FAST_SIZING_FALLBACK_BUDGET
+    } else {
+        max_candidates
+            .min(crate::optimizer::FAST_SIZING_FALLBACK_BUDGET)
+            .max(1)
+    };
+    optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        route,
+        flash_source,
+        dex,
+        view,
+        bounds,
+        fallback_budget,
+        costs,
+        price_impact_limit_bps,
+        score,
+    )
 }
 
 /// Analytical multi-hop sizing followed by exactly one authoritative route
@@ -2758,7 +2946,7 @@ where
 {
     let size = |costs: &ExternalCosts| {
         let modeled_tip_lamports = costs.tip_lamports;
-        optimize_multi_hop_loan_amount_scored_with_impact_limit(
+        optimize_multi_hop_loan_amount_fast_scored_with_impact_limit(
             route,
             flash_source,
             dex,

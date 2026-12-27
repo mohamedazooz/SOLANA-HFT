@@ -378,8 +378,18 @@ pub fn evaluate_loop(
     )
 }
 
+struct LoopQuoteBundle {
+    flash_terms: FlashLoanTerms,
+    leg_a: ProtocolQuote,
+    leg_b: ProtocolQuote,
+    total_repayment: u64,
+    cost_lamports: u64,
+    gross_profit_raw: i128,
+    net_profit_raw: i128,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_loop_with_directions(
+fn quote_and_compute_loop_economics(
     loop_def: &ArbLoop,
     resolved: &ResolvedLoopDirections,
     flash_source: &dyn FlashLoanSource,
@@ -387,7 +397,7 @@ pub(crate) fn evaluate_loop_with_directions(
     view: &SnapshotView,
     loan_amount: u64,
     costs: &ExternalCosts,
-) -> ArbResult<ArbPlan> {
+) -> ArbResult<LoopQuoteBundle> {
     if loan_amount == 0 {
         return Err(ArbError::Protocol("loan amount is zero".into()));
     }
@@ -446,6 +456,71 @@ pub(crate) fn evaluate_loop_with_directions(
         i128::try_from(cost_in_loan_units).map_err(|_| MathError::NotU64)?,
     )
     .ok_or(MathError::SubUnderflow)?;
+
+    Ok(LoopQuoteBundle {
+        flash_terms,
+        leg_a,
+        leg_b,
+        total_repayment,
+        cost_lamports,
+        gross_profit_raw: gross,
+        net_profit_raw: net,
+    })
+}
+
+/// Lightweight exact-quote economics probe used during candidate search so
+/// intermediate candidates do not allocate `FeeLedger` or `QuoteProvenance`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn probe_loop_economics(
+    loop_def: &ArbLoop,
+    resolved: &ResolvedLoopDirections,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<(i128, i128)> {
+    let bundle = quote_and_compute_loop_economics(
+        loop_def,
+        resolved,
+        flash_source,
+        dex,
+        view,
+        loan_amount,
+        costs,
+    )?;
+    Ok((bundle.gross_profit_raw, bundle.net_profit_raw))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_loop_with_directions(
+    loop_def: &ArbLoop,
+    resolved: &ResolvedLoopDirections,
+    flash_source: &dyn FlashLoanSource,
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_amount: u64,
+    costs: &ExternalCosts,
+) -> ArbResult<ArbPlan> {
+    let LoopQuoteBundle {
+        flash_terms,
+        leg_a,
+        leg_b,
+        total_repayment,
+        cost_lamports,
+        gross_profit_raw: gross,
+        net_profit_raw: net,
+    } = quote_and_compute_loop_economics(
+        loop_def,
+        resolved,
+        flash_source,
+        dex,
+        view,
+        loan_amount,
+        costs,
+    )?;
+    let dir_a = resolved.dir_a;
+    let dir_b = resolved.dir_b;
 
     let mut fee_ledger = FeeLedger::new();
     for (quote, direction) in [(&leg_a, &dir_a), (&leg_b, &dir_b)] {
@@ -531,17 +606,21 @@ pub fn combined_provenance<'a>(
     computed_at_ns: UnixTimestampNs,
     provenances: impl IntoIterator<Item = &'a QuoteProvenance>,
 ) -> QuoteProvenance {
-    let mut digests: Vec<(Pubkey, u64)> = Vec::with_capacity(16);
+    let mut digests: Vec<(Pubkey, u64)> = Vec::new();
     let mut slot: Option<arb_types::Slot> = None;
     for p in provenances {
         slot = Some(match slot {
             Some(cur) => cur.min(p.slot),
             None => p.slot,
         });
-        digests.extend_from_slice(&p.account_digests);
+        if !p.account_digests.is_empty() {
+            digests.extend_from_slice(&p.account_digests);
+        }
     }
-    digests.sort_unstable();
-    digests.dedup();
+    if digests.len() > 1 {
+        digests.sort_unstable();
+        digests.dedup();
+    }
     QuoteProvenance {
         slot: slot.unwrap_or(clock.slot),
         provider: arb_types::ProviderId::new("strategy-composition"),

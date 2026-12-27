@@ -20,8 +20,9 @@
 
 use arb_errors::{ArbError, ArbResult, ConfigError, DecodeError};
 use arb_protocol_interface::{
-    spl_mint_decimals, AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary,
-    DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterRejection, AnalyticCurveProfile, AnalyticCurveSegment, BoundaryFill,
+    DepthBoundary, DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism,
+    ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -527,15 +528,15 @@ impl RaydiumClmmAdapter {
         state: &ClmmPoolState,
         extension: Option<&ClmmBitmapExtension>,
         zero_for_one: bool,
-        out: &mut [u128; 4],
-    ) -> usize {
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
         let Ok(config) = self
             .load_quote_state(pool, view)
             .map(|loaded| loaded.config)
         else {
-            return 0;
+            return BoundaryFill::unsupported_only();
         };
-        let mut record = BoundaryRecord::new();
         let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
             let key = derive_tick_array_pda(pool, start, &self.program_id);
             self.decode_tick_array(view.require(&key)?)
@@ -549,7 +550,7 @@ impl RaydiumClmmAdapter {
             max_tick_arrays: self.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: true,
-            boundaries: Some(&mut record),
+            boundaries: Some(BoundaryRecord::into_slice(out)),
         };
         let sqrt_price_limit = if zero_for_one {
             MIN_SQRT_PRICE_X64 + 1
@@ -557,22 +558,25 @@ impl RaydiumClmmAdapter {
             MAX_SQRT_PRICE_X64 - 1
         };
         let probe = u64::MAX / 4;
-        if clmm_swap_exact_base_input_with_limits(
+        let walk_res = clmm_swap_exact_base_input_with_limits(
             &mut ctx,
             probe,
             sqrt_price_limit,
             zero_for_one,
             self.max_walk_steps,
             self.extension_nav_cap,
-        )
-        .is_err()
-            && record.len == 0
-        {
-            return 0;
+        );
+        let record = ctx
+            .boundaries
+            .unwrap_or_else(|| BoundaryRecord::into_slice(&mut []));
+        if walk_res.is_err() && record.len == 0 && !record.truncated {
+            return BoundaryFill::unsupported_only();
         }
-        let count = record.len.min(4);
-        out[..count].copy_from_slice(&record.capacities[..count]);
-        count
+        BoundaryFill {
+            written: record.len,
+            truncated: record.truncated,
+            unsupported: walk_res.is_err(),
+        }
     }
 }
 
@@ -1354,6 +1358,17 @@ impl DexAdapter for RaydiumClmmAdapter {
         swap_for_y: SwapForY,
         out: &mut [u128; 4],
     ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
         out.fill(0);
         if let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) {
             return fill_boundary_capacities(
@@ -1365,14 +1380,14 @@ impl DexAdapter for RaydiumClmmAdapter {
             );
         }
         let Ok(loaded) = self.load_quote_state(pool, view) else {
-            return 0;
+            return BoundaryFill::unsupported_only();
         };
         if loaded.pool.liquidity == 0 {
-            return 0;
+            return BoundaryFill::unsupported_only();
         }
         let extension = match self.bitmap_extension(pool, view) {
             Ok(extension) => extension,
-            Err(_) => return 0,
+            Err(_) => return BoundaryFill::unsupported_only(),
         };
         self.record_tick_capacities(
             pool,
@@ -1484,19 +1499,28 @@ impl DexAdapter for RaydiumClmmAdapter {
     }
 }
 
-fn fill_boundary_capacities(ends: impl Iterator<Item = u128>, out: &mut [u128; 4]) -> usize {
+fn fill_boundary_capacities(ends: impl Iterator<Item = u128>, out: &mut [u128]) -> BoundaryFill {
+    out.fill(0);
     let mut count = 0usize;
+    let mut last = 0u128;
+    let mut truncated = false;
     for end in ends {
-        if count == 4 {
-            break;
-        }
-        if end == 0 || (count > 0 && end <= out[count - 1]) {
+        if end == 0 || (count > 0 && end <= last) {
             continue;
         }
+        if count == out.len() {
+            truncated = true;
+            break;
+        }
         out[count] = end;
+        last = end;
         count += 1;
     }
-    count
+    BoundaryFill {
+        written: count,
+        truncated,
+        unsupported: false,
+    }
 }
 
 fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
@@ -2597,7 +2621,7 @@ mod tests {
         let extension = adapter
             .bitmap_extension(&fx.pool_key, &view)
             .expect("bitmap extension");
-        let mut record = BoundaryRecord::new();
+        let mut raw_record_buf = [0u128; 4];
         let mut loader = |start: i32| -> ArbResult<ClmmTickArrayState> {
             let key = derive_tick_array_pda(&fx.pool_key, start, &crate::CLMM_PROGRAM_ID);
             adapter.decode_tick_array(view.require(&key)?)
@@ -2611,7 +2635,7 @@ mod tests {
             max_tick_arrays: adapter.max_tick_arrays,
             unix_timestamp: view.clock.unix_timestamp,
             depth_mode: true,
-            boundaries: Some(&mut record),
+            boundaries: Some(BoundaryRecord::into_slice(&mut raw_record_buf)),
         };
         let _ = clmm_swap_exact_base_input_with_limits(
             &mut ctx,
@@ -2621,12 +2645,13 @@ mod tests {
             adapter.max_walk_steps,
             adapter.extension_nav_cap,
         );
+        let record_len = ctx.boundaries.map_or(0, |b| b.len);
         assert!(
-            record.len >= 2,
+            record_len >= 2,
             "the quote walk crosses more than one initialized tick"
         );
-        assert_eq!(count, record.len.min(4));
-        assert_eq!(&capacities[..count], &record.capacities[..count]);
+        assert_eq!(count, record_len.min(4));
+        assert_eq!(&capacities[..count], &raw_record_buf[..count]);
         assert!(capacities[..count].windows(2).all(|pair| pair[0] < pair[1]));
         let depth = adapter
             .depth_profile(&fx.pool_key, &view, SwapForY(true))

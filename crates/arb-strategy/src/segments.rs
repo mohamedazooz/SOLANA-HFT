@@ -18,10 +18,12 @@ use arb_protocol_interface::{DexAdapter, PoolMechanism};
 use arb_types::{SnapshotView, SwapForY};
 use solana_pubkey::Pubkey;
 
-/// Stack cap for inverted route breakpoints. Four local boundaries times the
-/// strategy hop limit can exceed this, so the smallest sixteen values are kept.
+/// Stack cap for inverted route breakpoints.
 const STACK_CAP: usize = 16;
-const LOCAL_CAP: usize = 4;
+/// Stack buffer per hop when querying `DexAdapter::swap_boundary_capacities_into`.
+const LOCAL_BUF: usize = 64;
+/// Bounded capacity for reusable-buffer route breakpoint collection.
+pub const MAX_ROUTE_BREAKPOINTS: usize = 128;
 const MAX_GOLDEN_STEPS: usize = 8;
 /// Fibonacci ratio F(17)/F(19) and F(18)/F(19). Their limit is the golden-section
 /// split, computed with integer `mul_div_floor` (no floating point).
@@ -47,6 +49,12 @@ pub struct StackBreakpoints {
     pub points: [u64; STACK_CAP],
     pub len: usize,
     pub inverse_rejections: usize,
+    /// True when either an adapter or the fixed stack cap truncated boundaries.
+    pub truncated: bool,
+    /// True when at least one hop did not support boundary enumeration.
+    pub unsupported: bool,
+    /// Number of valid unique breakpoints dropped due to `STACK_CAP`.
+    pub dropped_count: usize,
 }
 
 impl StackBreakpoints {
@@ -55,6 +63,9 @@ impl StackBreakpoints {
             points: [0; STACK_CAP],
             len: 0,
             inverse_rejections: 0,
+            truncated: false,
+            unsupported: false,
+            dropped_count: 0,
         }
     }
 
@@ -74,7 +85,7 @@ pub fn breakpoint_neighbor_amounts(boundary: u64, lo: u64, hi: u64) -> [Option<u
     [left, right]
 }
 
-/// Interior integer samples at 1/4, 1/2, and 3/4 of each interval between
+/// Interior integer samples at 1/2, 1/4, and 3/4 of each interval between
 /// consecutive sorted points. `points` need not include the domain endpoints;
 /// `lo` and `hi` are always treated as interval knots. All arithmetic is
 /// integer. Samples that land on a knot are dropped.
@@ -85,20 +96,46 @@ pub fn interval_interior_samples(
     per_interval: usize,
     global_cap: usize,
 ) -> Vec<u64> {
+    let mut knots = Vec::new();
+    let mut samples = Vec::new();
+    interval_interior_samples_into(
+        lo,
+        hi,
+        points,
+        per_interval,
+        global_cap,
+        &mut knots,
+        &mut samples,
+    );
+    samples
+}
+
+/// Reusable-buffer version of [`interval_interior_samples`].
+pub fn interval_interior_samples_into(
+    lo: u64,
+    hi: u64,
+    points: &[u64],
+    per_interval: usize,
+    global_cap: usize,
+    knots: &mut Vec<u64>,
+    samples: &mut Vec<u64>,
+) {
+    knots.clear();
+    samples.clear();
     if lo >= hi || per_interval == 0 || global_cap == 0 {
-        return Vec::new();
+        return;
     }
-    let mut knots: Vec<u64> = points
-        .iter()
-        .copied()
-        .filter(|amount| *amount >= lo && *amount <= hi)
-        .collect();
+    knots.extend(
+        points
+            .iter()
+            .copied()
+            .filter(|amount| *amount >= lo && *amount <= hi),
+    );
     knots.push(lo);
     knots.push(hi);
     knots.sort_unstable();
     knots.dedup();
 
-    let mut samples = Vec::new();
     for window in knots.windows(2) {
         if samples.len() >= global_cap {
             break;
@@ -113,7 +150,7 @@ pub fn interval_interior_samples(
         let take = per_interval
             .min(remaining)
             .min(INTERVAL_SAMPLES_PER_INTERVAL);
-        for step in 1..=take {
+        for &step in [2usize, 1, 3].iter().take(take) {
             let offset = width.saturating_mul(step as u128) / 4;
             if offset == 0 || offset >= width {
                 continue;
@@ -131,7 +168,6 @@ pub fn interval_interior_samples(
     }
     samples.sort_unstable();
     samples.dedup();
-    samples
 }
 
 /// What the production sizer should do before any profit quote.
@@ -151,6 +187,26 @@ pub struct Objective {
     pub profitable: bool,
 }
 
+/// Result of collecting inverted loan-input breakpoints into a reusable `Vec<u64>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BreakpointCollection {
+    /// True when an adapter or `MAX_ROUTE_BREAKPOINTS` truncated boundaries.
+    pub truncated: bool,
+    /// True when at least one hop reported unsupported boundary enumeration.
+    pub unsupported: bool,
+    /// Number of unique breakpoints dropped due to `MAX_ROUTE_BREAKPOINTS`.
+    pub dropped_count: usize,
+    /// Number of hop boundaries that could not be inverted into `[min_loan, available]`.
+    pub inverse_rejections: usize,
+}
+
+impl BreakpointCollection {
+    /// True when every hop supported boundary enumeration and no boundaries were truncated.
+    pub const fn is_complete(&self) -> bool {
+        !self.truncated && !self.unsupported
+    }
+}
+
 /// Result of evaluating the breakpoint set and, when certified, refining it.
 #[derive(Debug)]
 pub struct BreakpointSearch<T> {
@@ -159,6 +215,8 @@ pub struct BreakpointSearch<T> {
     pub evaluated: usize,
     pub infeasible: usize,
     pub refined: bool,
+    /// True when the evaluated breakpoint slice represents all certified boundaries.
+    pub boundaries_complete: bool,
     pub min_profitable_input: Option<u64>,
     pub max_safe_input: u64,
 }
@@ -279,24 +337,19 @@ pub(crate) struct MarginalHintRequest<'a> {
     pub margin_bps: u16,
 }
 
-/// Add the marginal crossing of two certified curves to an existing breakpoint
-/// stack. A route with no real boundary keeps the caller's fallback search:
-/// the hint is not allowed to become the only quoted point on that path.
-pub(crate) fn augment_marginal_hint(
-    stack: &mut StackBreakpoints,
-    request: MarginalHintRequest<'_>,
-) {
-    if stack.len == 0 || request.hops.len() != 2 {
-        return;
+/// Compute the marginal crossing loan hint for two certified curves.
+fn marginal_hint_loan(request: &MarginalHintRequest<'_>) -> Option<u64> {
+    if request.hops.len() != 2 {
+        return None;
     }
     let (Some(flash_fee), Some(fee_minimum)) = (request.flash_fee, request.flash_fee_minimum)
     else {
-        return;
+        return None;
     };
     if flash_fee.1 == 0 || flash_fee.0 >= flash_fee.1 {
-        return;
+        return None;
     }
-    let Some(amount) =
+    let amount =
         crate::marginal_stepper::hint_loan_for_hops(crate::marginal_stepper::MarginalHintHops {
             dex: request.dex,
             view: request.view,
@@ -309,11 +362,36 @@ pub(crate) fn augment_marginal_hint(
             flash_fee,
             flash_fee_minimum: fee_minimum,
             margin_bps: request.margin_bps,
-        })
-    else {
+        })?;
+    (amount >= request.min_loan && amount <= request.max_loan).then_some(amount)
+}
+
+/// Add the marginal crossing of two certified curves to an existing breakpoint
+/// vector. A route with no real boundary keeps the caller's fallback search.
+pub(crate) fn augment_marginal_hint_vec(points: &mut Vec<u64>, request: MarginalHintRequest<'_>) {
+    if points.is_empty() {
         return;
-    };
-    if amount >= request.min_loan && amount <= request.max_loan {
+    }
+    if let Some(amount) = marginal_hint_loan(&request) {
+        if !points.contains(&amount) {
+            points.push(amount);
+            points.sort_unstable();
+        }
+    }
+}
+
+/// Add the marginal crossing of two certified curves to an existing breakpoint
+/// stack. A route with no real boundary keeps the caller's fallback search:
+/// the hint is not allowed to become the only quoted point on that path.
+#[allow(dead_code)]
+pub(crate) fn augment_marginal_hint(
+    stack: &mut StackBreakpoints,
+    request: MarginalHintRequest<'_>,
+) {
+    if stack.len == 0 {
+        return;
+    }
+    if let Some(amount) = marginal_hint_loan(&request) {
         insert_breakpoint(stack, amount);
     }
 }
@@ -340,14 +418,20 @@ pub fn collect_stack_breakpoints(
     }
     let hop_count = hops.len();
     for hop_index in 0..hop_count {
-        let mut local = [0u128; LOCAL_CAP];
-        let reported = dex.swap_boundary_capacities(
+        let mut local = [0u128; LOCAL_BUF];
+        let fill = dex.swap_boundary_capacities_into(
             &hops[hop_index].pool,
             view,
             hops[hop_index].swap_for_y,
             &mut local,
         );
-        let count = reported.min(LOCAL_CAP);
+        if fill.truncated {
+            stack.truncated = true;
+        }
+        if fill.unsupported {
+            stack.unsupported = true;
+        }
+        let count = fill.written.min(LOCAL_BUF);
         for capacity in local.into_iter().take(count) {
             if capacity == 0 {
                 continue;
@@ -378,6 +462,79 @@ pub fn collect_stack_breakpoints(
     stack
 }
 
+/// Invert each hop's real capacities into loan-mint inputs into a reusable buffer.
+///
+/// Clears `out`, writes ascending unique loan breakpoints up to `MAX_ROUTE_BREAKPOINTS`,
+/// and reports adapter-side or capacity-cap truncation explicitly.
+pub fn collect_breakpoints_into(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    hops: &[SegmentHop],
+    min_loan: u64,
+    available_liquidity: u64,
+    out: &mut Vec<u64>,
+) -> BreakpointCollection {
+    out.clear();
+    let mut report = BreakpointCollection::default();
+    if hops.is_empty()
+        || hops.len() > MAX_ROUTE_HOPS
+        || min_loan == 0
+        || available_liquidity < min_loan
+    {
+        return report;
+    }
+    for hop_index in 0..hops.len() {
+        let mut local = [0u128; LOCAL_BUF];
+        let fill = dex.swap_boundary_capacities_into(
+            &hops[hop_index].pool,
+            view,
+            hops[hop_index].swap_for_y,
+            &mut local,
+        );
+        if fill.truncated {
+            report.truncated = true;
+        }
+        if fill.unsupported {
+            report.unsupported = true;
+        }
+        let count = fill.written.min(LOCAL_BUF);
+        for capacity in local.into_iter().take(count) {
+            if capacity == 0 {
+                continue;
+            }
+            let Some(target) = u64::try_from(capacity).ok() else {
+                report.inverse_rejections = report.inverse_rejections.saturating_add(1);
+                continue;
+            };
+            if hop_index == 0 {
+                if (min_loan..=available_liquidity).contains(&target) {
+                    out.push(target);
+                }
+                continue;
+            }
+            match invert_prefix(
+                dex,
+                view,
+                &hops[..hop_index],
+                target,
+                min_loan,
+                available_liquidity,
+            ) {
+                Some(amount) => out.push(amount),
+                None => report.inverse_rejections = report.inverse_rejections.saturating_add(1),
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    if out.len() > MAX_ROUTE_BREAKPOINTS {
+        report.truncated = true;
+        report.dropped_count = out.len() - MAX_ROUTE_BREAKPOINTS;
+        out.truncate(MAX_ROUTE_BREAKPOINTS);
+    }
+    report
+}
+
 fn insert_breakpoint(stack: &mut StackBreakpoints, amount: u64) {
     if amount == 0 || stack.points[..stack.len].contains(&amount) {
         return;
@@ -388,6 +545,8 @@ fn insert_breakpoint(stack: &mut StackBreakpoints, amount: u64) {
         stack.points[..stack.len].sort_unstable();
         return;
     }
+    stack.truncated = true;
+    stack.dropped_count = stack.dropped_count.saturating_add(1);
     if amount < stack.points[STACK_CAP - 1] {
         stack.points[STACK_CAP - 1] = amount;
         stack.points.sort_unstable();
@@ -486,8 +645,43 @@ fn certify_crossing(
 /// evaluated neighbors is not refined.
 ///
 /// The returned value is a fresh `eval` of the winner.
+/// Evaluate a collected `StackBreakpoints` set, propagating `!stack.truncated`
+/// into `BreakpointSearch::boundaries_complete`.
+pub fn search_stack_breakpoints<T, E, O>(
+    stack: &StackBreakpoints,
+    eval: E,
+    objective: O,
+) -> ArbResult<BreakpointSearch<T>>
+where
+    E: FnMut(u64) -> ArbResult<T>,
+    O: FnMut(&T) -> ArbResult<Objective>,
+{
+    search_breakpoints_with_completeness(
+        stack.as_slice(),
+        !stack.truncated && !stack.unsupported,
+        eval,
+        objective,
+    )
+}
+
+/// Evaluate every breakpoint in `points`, assuming the slice is complete.
 pub fn search_breakpoints<T, E, O>(
     points: &[u64],
+    eval: E,
+    objective: O,
+) -> ArbResult<BreakpointSearch<T>>
+where
+    E: FnMut(u64) -> ArbResult<T>,
+    O: FnMut(&T) -> ArbResult<Objective>,
+{
+    search_breakpoints_with_completeness(points, true, eval, objective)
+}
+
+/// Evaluate every breakpoint in `points` with explicit `boundaries_complete`
+/// provenance, then refine inside the winning open interval.
+pub fn search_breakpoints_with_completeness<T, E, O>(
+    points: &[u64],
+    boundaries_complete: bool,
     mut eval: E,
     mut objective: O,
 ) -> ArbResult<BreakpointSearch<T>>
@@ -495,10 +689,10 @@ where
     E: FnMut(u64) -> ArbResult<T>,
     O: FnMut(&T) -> ArbResult<Objective>,
 {
-    if points.is_empty() || points.len() > STACK_CAP {
-        return Err(ArbError::Optimizer(
-            "segment search requires 1..=16 breakpoints".into(),
-        ));
+    if points.is_empty() || points.len() > MAX_ROUTE_BREAKPOINTS {
+        return Err(ArbError::Optimizer(format!(
+            "segment search requires 1..={MAX_ROUTE_BREAKPOINTS} breakpoints"
+        )));
     }
     let mut scored = [(
         0u64,
@@ -506,7 +700,7 @@ where
             key: (0, 0, 0),
             profitable: false,
         },
-    ); STACK_CAP];
+    ); MAX_ROUTE_BREAKPOINTS];
     let mut scored_len = 0usize;
     let mut evaluated = 0usize;
     let mut infeasible = 0usize;
@@ -583,6 +777,7 @@ where
         evaluated,
         infeasible,
         refined,
+        boundaries_complete,
         min_profitable_input,
         max_safe_input,
     })
@@ -698,7 +893,11 @@ fn prefer(
     objective: Objective,
 ) -> Option<(u64, Objective)> {
     match current {
-        Some((kept_amount, kept)) if kept.key >= objective.key => Some((kept_amount, kept)),
+        Some((kept_amount, kept))
+            if kept.key > objective.key || (kept.key == objective.key && kept_amount <= amount) =>
+        {
+            Some((kept_amount, kept))
+        }
         _ => Some((amount, objective)),
     }
 }
@@ -1102,7 +1301,10 @@ mod tests {
 
     #[test]
     fn marginal_reject_does_not_evaluate_profit() {
-        let dex = dex((1, 2), (2, 1));
+        let mut dex = dex((1, 2), (2, 1));
+        // This mock supplies exact constant-product marginal rates, not a
+        // one-tick CLMM secant; keep the test's rejection proof well-defined.
+        dex.leg_mechanism = PoolMechanism::ConstantProduct;
         let hop = hops(&dex);
         let prep = prepare_route(&dex, &view(), &hop, Some((0, 1)), 1, 1_000, 0);
         assert_eq!(prep, SegmentPrep::MarginalReject);

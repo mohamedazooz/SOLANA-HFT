@@ -20,7 +20,7 @@
 use crate::{derive_leg_direction, ArbLoop};
 use arb_errors::{ArbError, ArbResult, MathError, RiskRejection};
 use arb_math::{mul_div_ceil, mul_div_floor, mul_u256, u256_mul_u128};
-use arb_protocol_interface::DexAdapter;
+use arb_protocol_interface::{DexAdapter, PoolMechanism};
 use arb_types::SnapshotView;
 
 /// Verdict of the stage-1 marginal spread filter (docs/12).
@@ -34,6 +34,22 @@ pub enum SpreadVerdict {
     /// A required input (direction, depth rate) is unavailable: the filter
     /// cannot judge, so the caller proceeds to the exact evaluation.
     Unknown,
+}
+
+/// Combine forward (`pool_a -> pool_b`) and reverse (`pool_b -> pool_a`)
+/// marginal spread verdicts for a deduplicated two-pool pair.
+///
+/// Rejects ONLY when both directions are mathematically rejected; if either
+/// direction passes or is unknown, evaluation must proceed to exact quotes.
+pub fn combine_bidirectional_marginal_verdicts(
+    forward: SpreadVerdict,
+    reverse: SpreadVerdict,
+) -> SpreadVerdict {
+    match (forward, reverse) {
+        (SpreadVerdict::Pass, _) | (_, SpreadVerdict::Pass) => SpreadVerdict::Pass,
+        (SpreadVerdict::Reject, SpreadVerdict::Reject) => SpreadVerdict::Reject,
+        _ => SpreadVerdict::Unknown,
+    }
 }
 
 /// Stage 1 (docs/12): fee-adjusted marginal price filter.
@@ -95,21 +111,74 @@ pub fn marginal_spread_filter(
         return SpreadVerdict::Reject;
     }
 
-    // Pass iff ra_n*rb_n*ffd*10_000 > (ffd+ffn)*ra_d*rb_d*(10_000+margin).
+    // Some adapters (notably Raydium CLMM) report a one-tick secant average
+    // `(out_one_tick / in_one_tick)` rather than the instantaneous spot rate.
+    // On a concave curve the secant strictly understates the spot rate by up
+    // to `sqrt(1 + step_bps / 10_000) < 1 + (step_bps + 1) / 10_000`. Widen
+    // `lhs` upward for any `ConcentratedTick` leg so `Reject` remains a sound
+    // upper-bound proof and cannot falsely drop a small profitable swap.
+    let mech_a = dex.mechanism(&loop_def.pool_a, view);
+    let mech_b = dex.mechanism(&loop_def.pool_b, view);
+    // DLMM's depth marginal rate includes the current volatility-dependent
+    // fee. That fee is not a guaranteed lower bound for the fee at execution
+    // (it can decay), so it cannot certify a safe rejection. Let exact quotes
+    // decide until the adapter exposes a fee-free marginal upper bound.
+    if matches!(mech_a, PoolMechanism::SingleBinLadder)
+        || matches!(mech_b, PoolMechanism::SingleBinLadder)
+    {
+        return SpreadVerdict::Unknown;
+    }
+    let scale_for = |mech: PoolMechanism, step_bps: u16| -> Option<u128> {
+        match mech {
+            PoolMechanism::ConcentratedTick => {
+                10_000u128.checked_add(u128::from(step_bps))?.checked_add(1)
+            }
+            _ => Some(10_000u128),
+        }
+    };
+    let (Some(up_a), Some(up_b)) = (
+        scale_for(mech_a, depth_a.step_bps),
+        scale_for(mech_b, depth_b.step_bps),
+    ) else {
+        return SpreadVerdict::Unknown;
+    };
+
+    // Pass iff ra_n*rb_n*ffd*10_000*up_a*up_b > (ffd+ffn)*ra_d*rb_d*(10_000+margin)*10_000*10_000.
+    // When both legs are non-CLMM (up_a == up_b == 10_000), omit the redundant factors to avoid
+    // unnecessary U256 growth.
     let Some(sum) = ffd.checked_add(ffn) else {
         return SpreadVerdict::Unknown;
     };
     let Some(rhs_scale) = 10_000u128.checked_add(u128::from(margin_bps)) else {
         return SpreadVerdict::Unknown;
     };
-    let lhs = u256_mul_u128(mul_u256(ra_n, rb_n), ffd)
+    // Raw (un-widened) exact comparison:
+    let raw_lhs = u256_mul_u128(mul_u256(ra_n, rb_n), ffd)
         .ok()
         .and_then(|v| u256_mul_u128(v, 10_000).ok());
-    let rhs = u256_mul_u128(mul_u256(sum, ra_d), rb_d)
+    let raw_rhs = u256_mul_u128(mul_u256(sum, ra_d), rb_d)
         .ok()
         .and_then(|v| u256_mul_u128(v, rhs_scale).ok());
-    match (lhs, rhs) {
-        (Some(l), Some(r)) if (l.hi, l.lo) > (r.hi, r.lo) => SpreadVerdict::Pass,
+    let (Some(rl), Some(rr)) = (raw_lhs, raw_rhs) else {
+        return SpreadVerdict::Unknown;
+    };
+    if (rl.hi, rl.lo) > (rr.hi, rr.lo) {
+        return SpreadVerdict::Pass;
+    }
+    if up_a == 10_000 && up_b == 10_000 {
+        return SpreadVerdict::Reject;
+    }
+    // Widen `lhs` upward for any `ConcentratedTick` leg: if the widened upper
+    // bound clears the threshold while the raw secant did not, return `Unknown`
+    // (never `Pass`, never a false-negative `Reject`) so exact quotes decide.
+    let wide_lhs = u256_mul_u128(rl, up_a)
+        .ok()
+        .and_then(|v| u256_mul_u128(v, up_b).ok());
+    let wide_rhs = u256_mul_u128(rr, 10_000)
+        .ok()
+        .and_then(|v| u256_mul_u128(v, 10_000).ok());
+    match (wide_lhs, wide_rhs) {
+        (Some(wl), Some(wr)) if (wl.hi, wl.lo) > (wr.hi, wr.lo) => SpreadVerdict::Unknown,
         (Some(_), Some(_)) => SpreadVerdict::Reject,
         _ => SpreadVerdict::Unknown,
     }
@@ -532,5 +601,164 @@ mod tests {
         // Opportunity B: deep liquidity, thin spread, low contention.
         let ev_b = expected_value(75_000, (60, 100)).unwrap();
         assert!(ev_b > ev_a, "EV ranks absolute profit x probability");
+    }
+
+    #[test]
+    fn spread_filter_widens_clmm_secant_to_prevent_false_negative() {
+        struct ClmmSecantAdapter {
+            program: Pubkey,
+            x_mint: Pubkey,
+            y_mint: Pubkey,
+            secant_rate: (u128, u128),
+            step_bps: u16,
+            mechanism: PoolMechanism,
+        }
+        impl DexAdapter for ClmmSecantAdapter {
+            fn program_id(&self) -> Pubkey {
+                self.program
+            }
+            fn pool_mints(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+            ) -> arb_errors::ArbResult<arb_types::TokenPair> {
+                Ok(arb_types::TokenPair::new(self.x_mint, self.y_mint))
+            }
+            fn mint_identity(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _mint: &Pubkey,
+            ) -> arb_errors::ArbResult<arb_protocol_interface::MintIdentity> {
+                Ok(arb_protocol_interface::MintIdentity {
+                    token_program: Pubkey::default(),
+                    decimals: 9,
+                })
+            }
+            fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+                self.mechanism
+            }
+            fn discover_account_keys(
+                &self,
+                _pool: &Pubkey,
+                _bootstrap: &SnapshotView,
+                _swap_for_y: SwapForY,
+            ) -> arb_errors::ArbResult<arb_protocol_interface::DiscoveredKeys> {
+                Ok(arb_protocol_interface::DiscoveredKeys {
+                    required: Vec::new(),
+                    optional: Vec::new(),
+                })
+            }
+            fn quote_exact_in(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _amount_in: u64,
+                _swap_for_y: SwapForY,
+            ) -> arb_errors::ArbResult<ProtocolQuote> {
+                Err(arb_errors::ArbError::Protocol("unused".into()))
+            }
+            fn build_swap_instruction(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                _quote: &ProtocolQuote,
+                _min_amount_out: u64,
+                _user: &Pubkey,
+                _user_token_in: &Pubkey,
+                _user_token_out: &Pubkey,
+            ) -> arb_errors::ArbResult<solana_instruction::Instruction> {
+                Err(arb_errors::ArbError::Protocol("unused".into()))
+            }
+            fn depth_profile(
+                &self,
+                _pool: &Pubkey,
+                _view: &SnapshotView,
+                swap_for_y: SwapForY,
+            ) -> Option<PoolDepth> {
+                let rate = if swap_for_y.0 {
+                    self.secant_rate
+                } else {
+                    (10_000, 10_000)
+                };
+                Some(PoolDepth {
+                    absorbable_input: 1_000_000,
+                    marginal_rate: rate,
+                    first_step_depth: 1_000,
+                    step_bps: self.step_bps,
+                })
+            }
+        }
+        let x = Pubkey::new_from_array([9u8; 32]);
+        let y = Pubkey::new_from_array([8u8; 32]);
+        let loop_def = ArbLoop {
+            flash_reserve: Pubkey::new_unique(),
+            loan_mint: x,
+            pool_a: Pubkey::new_unique(),
+            pool_b: Pubkey::new_unique(),
+        };
+        // Secant product is 9_996/10_000 (-4 bps), but each tick is 10 bps wide,
+        // so true spot rate at the start of the tick can be +6 bps profitable.
+        let dex = ClmmSecantAdapter {
+            program: Pubkey::new_from_array([1u8; 32]),
+            x_mint: x,
+            y_mint: y,
+            secant_rate: (9_996, 10_000),
+            step_bps: 10,
+            mechanism: PoolMechanism::ConcentratedTick,
+        };
+        assert_eq!(
+            marginal_spread_filter(&loop_def, &dex, Some((1, 10_000)), 0, &view()),
+            SpreadVerdict::Unknown,
+            "CLMM secant understatement must return Unknown rather than a false-negative Reject"
+        );
+        // Deeply negative spread (-500 bps) with 10 bps ticks must STILL reject.
+        let hopeless = ClmmSecantAdapter {
+            program: Pubkey::new_from_array([1u8; 32]),
+            x_mint: x,
+            y_mint: y,
+            secant_rate: (9_500, 10_000),
+            step_bps: 10,
+            mechanism: PoolMechanism::ConcentratedTick,
+        };
+        assert_eq!(
+            marginal_spread_filter(&loop_def, &hopeless, Some((1, 10_000)), 0, &view()),
+            SpreadVerdict::Reject
+        );
+        // DLMM's current dynamic fee is not a lower bound for execution-time
+        // fees; even a deeply negative current-fee hint must not reject early.
+        let dlmm = ClmmSecantAdapter {
+            program: Pubkey::new_from_array([1u8; 32]),
+            x_mint: x,
+            y_mint: y,
+            secant_rate: (9_500, 10_000),
+            step_bps: 0,
+            mechanism: PoolMechanism::SingleBinLadder,
+        };
+        assert_eq!(
+            marginal_spread_filter(&loop_def, &dlmm, Some((1, 10_000)), 0, &view()),
+            SpreadVerdict::Unknown,
+            "DLMM dynamic-fee depth hints cannot certify a rejection"
+        );
+    }
+
+    #[test]
+    fn bidirectional_marginal_verdict_never_rejects_when_reverse_is_viable() {
+        assert_eq!(
+            combine_bidirectional_marginal_verdicts(SpreadVerdict::Reject, SpreadVerdict::Pass),
+            SpreadVerdict::Pass
+        );
+        assert_eq!(
+            combine_bidirectional_marginal_verdicts(SpreadVerdict::Reject, SpreadVerdict::Unknown),
+            SpreadVerdict::Unknown
+        );
+        assert_eq!(
+            combine_bidirectional_marginal_verdicts(SpreadVerdict::Pass, SpreadVerdict::Reject),
+            SpreadVerdict::Pass
+        );
+        assert_eq!(
+            combine_bidirectional_marginal_verdicts(SpreadVerdict::Reject, SpreadVerdict::Reject),
+            SpreadVerdict::Reject
+        );
     }
 }

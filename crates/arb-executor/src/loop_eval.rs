@@ -9,7 +9,7 @@ use arb_strategy::costs::OracleQuote;
 use arb_strategy::evaluation::{
     dynamic_tip_lamports, expected_value, marginal_spread_filter, SpreadVerdict,
 };
-use arb_strategy::optimizer::{optimize_loan_amount_with_tip, SizingReport};
+use arb_strategy::optimizer::{optimize_loan_amount_fast, SizingReport};
 use arb_strategy::risk::RiskGate;
 use arb_strategy::tx_limits::TxExecutionLimits;
 use arb_strategy::{
@@ -309,11 +309,12 @@ impl Engine {
             raw_per_lamport,
         };
 
-        // The analytical curve contributes boundary/optimum hints, but the
-        // executable amount is selected by a bounded exact-quote search. Each
-        // candidate pays the same fixed network-cost model; the dynamic Jito
-        // share is scored per candidate because it depends on gross profit.
-        // The selected quote remains authoritative for every protocol fee.
+        // Fast sizing: the proven analytical maximizer is verified by exact
+        // quotes at its raw-unit neighbors (≤9), scored after pool fees, the
+        // Kamino flash fee, fixed network costs, and the candidate-specific
+        // dynamic Jito share. The selected exact quote remains authoritative
+        // for every protocol fee; a capped bounded search is only a fallback
+        // when no analytical maximum can be proven.
         let tip_bps = self.strategy.jito_tip_profit_bps.unwrap_or(0);
         let tip_policy = if tip_bps == 0 || self.risk.max_tip_lamports < MIN_BUNDLE_TIP_LAMPORTS {
             None
@@ -330,7 +331,7 @@ impl Engine {
                 max_tip_lamports: self.risk.max_tip_lamports,
             })
         };
-        let optimized = optimize_loan_amount_with_tip(
+        let optimized = optimize_loan_amount_fast(
             loop_def,
             self.flash.as_ref(),
             self.dex.as_ref(),

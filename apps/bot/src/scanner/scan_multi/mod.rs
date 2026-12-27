@@ -27,7 +27,7 @@ use arb_strategy::costs::WSOL_MINT;
 use arb_strategy::evaluation::{dynamic_tip_lamports, marginal_spread_filter, SpreadVerdict};
 use arb_strategy::{
     derive_leg_direction,
-    optimizer::{optimize_loan_amount_with_tip, SizingBounds},
+    optimizer::{optimize_loan_amount_fast, SizingBounds},
     ArbLoop, ExternalCosts, LegDirection, RouteHop,
 };
 use arb_tx::{
@@ -58,6 +58,11 @@ use std::time::{Duration, Instant};
 
 const MAX_REPORT_ROUTES: usize = 200;
 const DEFAULT_MAX_PRICE_AGE_MS: u64 = arb_config::DEFAULT_MAX_PRICE_AGE_MS;
+/// Hard ceiling for Kamino reserve oracle-price age in the scanner. A
+/// configured `MAX_PRICE_AGE_MS` above this is clamped, never honored:
+/// stale reserve prices must reject valuation instead of being silently
+/// accepted at a looser bound.
+const MAX_KAMINO_PRICE_AGE_SECS: u64 = 120;
 const DEFAULT_WS_SHARD_SIZE: usize = 400;
 const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
 

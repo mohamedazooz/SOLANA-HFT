@@ -35,8 +35,8 @@ pub use swap_math::{swap_compounding, swap_concentrated, ConcentratedSwapOutput}
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, DepthBoundary, DexAdapter,
-    DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AnalyticCurveProfile, AnalyticCurveSegment, BoundaryFill, DepthBoundary,
+    DexAdapter, DiscoveredKeys, MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use solana_instruction::{AccountMeta, Instruction};
@@ -1109,18 +1109,43 @@ impl DexAdapter for DammV2Adapter {
         swap_for_y: SwapForY,
         out: &mut [u128; 4],
     ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
         out.fill(0);
-        if self.mechanism(pool, view) != PoolMechanism::ConcentratedRange {
-            return 0;
+        match self.mechanism(pool, view) {
+            PoolMechanism::ConstantProduct => BoundaryFill::default(),
+            PoolMechanism::ConcentratedRange => {
+                let Some(depth) = self.depth_profile(pool, view, swap_for_y) else {
+                    return BoundaryFill::unsupported_only();
+                };
+                if depth.absorbable_input == 0 || depth.absorbable_input >= u128::from(u64::MAX) {
+                    return BoundaryFill::unsupported_only();
+                }
+                if out.is_empty() {
+                    return BoundaryFill {
+                        written: 0,
+                        truncated: true,
+                        unsupported: false,
+                    };
+                }
+                out[0] = depth.absorbable_input;
+                BoundaryFill {
+                    written: 1,
+                    truncated: false,
+                    unsupported: false,
+                }
+            }
+            _ => BoundaryFill::unsupported_only(),
         }
-        let Some(depth) = self.depth_profile(pool, view, swap_for_y) else {
-            return 0;
-        };
-        if depth.absorbable_input == 0 || depth.absorbable_input >= u128::from(u64::MAX) {
-            return 0;
-        }
-        out[0] = depth.absorbable_input;
-        1
     }
 
     fn build_swap_instruction(

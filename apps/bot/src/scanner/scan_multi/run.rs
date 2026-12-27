@@ -58,6 +58,7 @@ fn positive_cost_coverage_counts(evaluations: &[Value]) -> (usize, usize) {
 use super::*;
 use arb_errors::ArbResult;
 use providers::{documented_quota, endpoint_weights, WeightedRotation};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One WebSocket shard connects to its quota-assigned primary endpoint and
 /// keeps the remaining configured endpoints as failovers. Without weights,
@@ -411,6 +412,24 @@ fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
         .clamp(1, 8)
 }
 
+/// Bounded quote-job queue capacity. The previous `workers * 2` cap (4 jobs
+/// at 2 workers) starved the pool: each exact quote takes seconds of RPC
+/// I/O, so a 4-deep queue kept routes dirty again and capped the
+/// whole scanner at a handful of jobs per watch window. The queue is
+/// deliberately much deeper than the worker count so submission never
+/// blocks on RPC latency; backpressure still applies at this bound.
+fn quote_queue_capacity_from_value(configured: Option<&str>) -> usize {
+    configured
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(128)
+        .clamp(8, 4096)
+}
+
+fn configured_quote_queue_capacity() -> usize {
+    quote_queue_capacity_from_value(std::env::var("SCAN_QUOTE_QUEUE_CAPACITY").ok().as_deref())
+}
+
 #[cfg(test)]
 fn order_candidate_batch_results(
     mut results: Vec<(usize, usize, Value, u64)>,
@@ -444,6 +463,8 @@ enum QuoteSubmitError {
 struct QuoteWorkerPool {
     jobs: crossbeam_channel::Sender<QuoteTask>,
     results: crossbeam_channel::Receiver<QuoteResult>,
+    jobs_started: Arc<AtomicU64>,
+    jobs_completed: Arc<AtomicU64>,
     _workers: Vec<std::thread::JoinHandle<()>>,
 }
 
@@ -469,6 +490,14 @@ impl QuoteWorkerPool {
     fn queued_results(&self) -> usize {
         self.results.len()
     }
+
+    fn jobs_started(&self) -> u64 {
+        self.jobs_started.load(Ordering::Relaxed)
+    }
+
+    fn jobs_completed(&self) -> u64 {
+        self.jobs_completed.load(Ordering::Relaxed)
+    }
 }
 
 /// Long-lived bounded workers keep HTTP and optimizer work off the WS event
@@ -486,8 +515,10 @@ fn start_quote_workers(
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
-        crossbeam_channel::bounded::<QuoteTask>(worker_count.saturating_mul(2).max(1));
+        crossbeam_channel::bounded::<QuoteTask>(configured_quote_queue_capacity());
     let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    let jobs_started = Arc::new(AtomicU64::new(0));
+    let jobs_completed = Arc::new(AtomicU64::new(0));
     let mut workers = Vec::with_capacity(worker_count);
 
     for worker_index in 0..worker_count {
@@ -498,10 +529,13 @@ fn start_quote_workers(
         let flash_source = Arc::clone(&flash_source);
         let account_store = Arc::clone(&account_store);
         let observed_ws_account_keys = Arc::clone(&observed_ws_account_keys);
+        let jobs_started = Arc::clone(&jobs_started);
+        let jobs_completed = Arc::clone(&jobs_completed);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
                 while let Ok(task) = jobs.recv() {
+                    jobs_started.fetch_add(1, Ordering::Relaxed);
                     let started_at = Instant::now();
                     let evaluation = evaluate_candidate(
                         &rpc_urls,
@@ -524,6 +558,7 @@ fn start_quote_workers(
                     });
                     let duration_us =
                         u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    jobs_completed.fetch_add(1, Ordering::Relaxed);
                     if results
                         .send(QuoteResult {
                             route_index: task.route_index,
@@ -545,6 +580,8 @@ fn start_quote_workers(
     Ok(QuoteWorkerPool {
         jobs: job_sender,
         results: result_receiver,
+        jobs_started,
+        jobs_completed,
         _workers: workers,
     })
 }
@@ -729,11 +766,26 @@ mod quote_revision_tests {
     use super::{
         bump_route_revisions, has_atomic_exact_quote, has_atomic_snapshot_check,
         invalidate_route_evaluations, invalidate_route_evaluations_for_update,
-        queue_post_deadline_retry, quote_result_freshness, quote_result_is_current,
-        record_route_update_slots, route_quote_covers_update, QuoteResultFreshness,
+        queue_post_deadline_retry, quote_queue_capacity_from_value, quote_result_freshness,
+        quote_result_is_current, record_route_update_slots, route_quote_covers_update,
+        QuoteResultFreshness,
     };
     use serde_json::json;
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn quote_queue_capacity_defaults_well_above_worker_count_and_clamps() {
+        // Regression: capacity was workers*2 = 4, which starved 2 workers
+        // behind multi-second RPC quotes and capped runs at a handful of
+        // submitted jobs. The default must be far deeper than the worker
+        // count, with configured values clamped to a sane bound.
+        assert_eq!(quote_queue_capacity_from_value(None), 128);
+        assert_eq!(quote_queue_capacity_from_value(Some("")), 128);
+        assert_eq!(quote_queue_capacity_from_value(Some("32")), 32);
+        assert_eq!(quote_queue_capacity_from_value(Some("1")), 8);
+        assert_eq!(quote_queue_capacity_from_value(Some("999999")), 4096);
+        assert_eq!(quote_queue_capacity_from_value(Some("bogus")), 128);
+    }
 
     #[test]
     fn atomic_route_check_metrics_count_only_coherent_latest_snapshots() {
@@ -3901,6 +3953,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         quote_workers.queued_results()
     );
     put!("quote_jobs_submitted", quote_jobs_submitted);
+    put!("quote_jobs_started", quote_workers.jobs_started());
+    put!("quote_jobs_completed", quote_workers.jobs_completed());
+    put!("quote_queue_capacity", configured_quote_queue_capacity());
     put!(
         "quote_results_accepted_by_revision",
         quote_results_accepted_by_revision
@@ -3940,7 +3995,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         serde_json::json!({
             "mode": "single_fair_dirty_route_queue_with_persistent_bounded_workers",
             "event_loop_blocks_on_quote": false,
-            "worker_queue_capacity": parallel_reeval_workers.saturating_mul(2),
+            "worker_queue_capacity": configured_quote_queue_capacity(),
             "in_flight_routes_at_shutdown": in_flight_routes.len(),
             "quote_results_accepted_by_revision": quote_results_accepted_by_revision,
             "quote_results_accepted_by_newer_snapshot_slot": quote_results_accepted_by_newer_snapshot_slot,
@@ -4130,6 +4185,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("exact_route_reevaluations", exact_route_reevaluations);
     put!("queued_exact_quotes", queued_exact_quotes);
     put!("quote_jobs_submitted", quote_jobs_submitted);
+    put!("quote_jobs_started", quote_workers.jobs_started());
+    put!("quote_jobs_completed", quote_workers.jobs_completed());
+    put!("quote_queue_capacity", configured_quote_queue_capacity());
     put!(
         "quote_results_accepted_by_revision",
         quote_results_accepted_by_revision

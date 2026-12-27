@@ -388,6 +388,30 @@ fn clamp_account_subscription_limit(value: Option<&str>) -> usize {
         .clamp(1, HARD_MAX_ACCOUNT_SUBS)
 }
 
+/// accountSubscribe burst size between pacing sleeps. Default 3 keeps the
+/// burst at or below the provider's documented 10 requests/second budget
+/// once ACK latency is included.
+const DEFAULT_WS_SUBSCRIBE_BURST: usize = 3;
+const HARD_MAX_WS_SUBSCRIBE_BURST: usize = 10;
+const DEFAULT_WS_SUBSCRIBE_PACING_MS: u64 = 300;
+const HARD_MAX_WS_SUBSCRIBE_PACING_MS: u64 = 5_000;
+
+fn clamp_ws_subscribe_burst(value: Option<&str>) -> usize {
+    value
+        .and_then(|raw| raw.trim().parse::<usize>().ok())
+        .filter(|burst| *burst > 0)
+        .unwrap_or(DEFAULT_WS_SUBSCRIBE_BURST)
+        .clamp(1, HARD_MAX_WS_SUBSCRIBE_BURST)
+}
+
+fn clamp_ws_subscribe_pacing_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|pacing| *pacing > 0)
+        .unwrap_or(DEFAULT_WS_SUBSCRIBE_PACING_MS)
+        .clamp(1, HARD_MAX_WS_SUBSCRIBE_PACING_MS)
+}
+
 fn drain_websocket_shards(
     shards: &mut [arb_ingestion::SolanaWebSocketProvider],
     timeout: std::time::Duration,
@@ -493,6 +517,10 @@ impl ShardedAccountFeed {
             ));
         }
 
+        let subscribe_burst =
+            clamp_ws_subscribe_burst(std::env::var("WS_SUBSCRIBE_BURST").ok().as_deref());
+        let subscribe_pacing_ms =
+            clamp_ws_subscribe_pacing_ms(std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref());
         let mut rest = fresh.as_slice();
         while !rest.is_empty() {
             if self
@@ -523,15 +551,12 @@ impl ShardedAccountFeed {
                 }
             };
             let room = self.shard_size.saturating_sub(self.counts[index]);
-            // Keep accountSubscribe burst rate near the documented
-            // provider limits: 6 keys per window with a 300ms gap plus
-            // ACK latency bounds the effective rate to roughly
-            // 10-20/s without forcing undersized 100-key shards that
-            // blow connection limits. Measured ACK latency dominates
-            // the sleep, so the previous 4/450ms pacing mostly added
-            // wall time (a ~900-key discovery batch took minutes and
-            // destabilized the session).
-            let take = rest.len().min(room.max(1)).min(6);
+            // Keep accountSubscribe bursts at or below the provider's
+            // documented 10 requests/second budget. The default burst of
+            // 3 keys per 300ms (WS_SUBSCRIBE_BURST / WS_SUBSCRIBE_PACING_MS)
+            // leaves room for ACK latency and avoids turning one delayed
+            // acknowledgement into a failed 40-account shard.
+            let take = rest.len().min(room.max(1)).min(subscribe_burst);
             let (chunk, tail) = rest.split_at(take);
             self.shards[index].subscribe(chunk)?;
             self.counts[index] += chunk.len();
@@ -540,7 +565,7 @@ impl ShardedAccountFeed {
                 self.shard_by_key.insert(*key, index);
             }
             if !tail.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::thread::sleep(std::time::Duration::from_millis(subscribe_pacing_ms));
             }
             rest = tail;
         }
@@ -676,6 +701,23 @@ mod feed_batch_barrier_tests {
         assert_eq!(clamp_ws_shard_size(Some("320")), 320);
         assert_eq!(clamp_ws_shard_size(Some("9999")), 2_000);
         assert_eq!(clamp_ws_shard_size(Some("bad")), 400);
+    }
+
+    #[test]
+    fn ws_subscribe_burst_and_pacing_default_and_clamp() {
+        // Regression: pacing was hardcoded (3 per 300ms) and the documented
+        // WS_SUBSCRIBE_PACING_MS setting had no effect on this feed.
+        assert_eq!(clamp_ws_subscribe_burst(None), 3);
+        assert_eq!(clamp_ws_subscribe_burst(Some("0")), 3);
+        assert_eq!(clamp_ws_subscribe_burst(Some("5")), 5);
+        assert_eq!(clamp_ws_subscribe_burst(Some("999")), 10);
+        assert_eq!(clamp_ws_subscribe_burst(Some("bad")), 3);
+
+        assert_eq!(clamp_ws_subscribe_pacing_ms(None), 300);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("0")), 300);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("450")), 450);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("999999")), 5_000);
+        assert_eq!(clamp_ws_subscribe_pacing_ms(Some("bad")), 300);
     }
 
     #[test]

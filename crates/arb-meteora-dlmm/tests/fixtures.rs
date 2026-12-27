@@ -2587,3 +2587,141 @@ fn active_limit_order_bin_is_reported_as_a_breakpoint() {
         .expect("quote one unit before the limit-order bin edge");
     assert!(at_edge.amount_out > before_edge.amount_out);
 }
+
+fn build_multi_bin_fixture(bin_count: usize) -> Fixture {
+    assert!((1..=70).contains(&bin_count));
+    let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+    let pool = Pubkey::new_unique();
+    let mint_x = Pubkey::new_unique();
+    let mint_y = Pubkey::new_unique();
+
+    let mut lb_pair: LbPair = zeroed();
+    lb_pair.pair_type = 0;
+    lb_pair.active_id = 0;
+    lb_pair.bin_step = 10;
+    lb_pair.status = 0;
+    lb_pair.activation_type = 0;
+    lb_pair.token_x_mint = mint_x;
+    lb_pair.token_y_mint = mint_y;
+    set_canonical_pair_pdas(&mut lb_pair, &pool);
+    lb_pair.base_key = Pubkey::new_unique();
+    lb_pair.bin_array_bitmap[8] |= 1;
+
+    let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+    lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+    let bin_array_index = 0i64;
+    let bin_array_key = commons::derive_bin_array_pda(pool, bin_array_index).0;
+    let mut bin_array: BinArray = zeroed();
+    bin_array.index = bin_array_index;
+    bin_array.lb_pair = pool;
+    for i in 0..bin_count {
+        let bin = bin_array.get_bin_mut(i as i32).expect("bin inside array 0");
+        bin.amount_x = 1_000_000 + (i as u64) * 50_000;
+        bin.amount_y = 1_000_000 + (i as u64) * 50_000;
+        bin.price = 0;
+    }
+    let mut bin_array_data = BIN_ARRAY_DISC.to_vec();
+    bin_array_data.extend_from_slice(bytemuck::bytes_of(&bin_array));
+
+    let snaps = vec![
+        snap(&pool, &adapter.program_id(), lb_pair_data),
+        snap(
+            &mint_x,
+            &SPL_TOKEN_ID,
+            classic_mint_bytes(1_000_000_000_000, 6),
+        ),
+        snap(
+            &mint_y,
+            &SPL_TOKEN_ID,
+            classic_mint_bytes(1_000_000_000_000, 6),
+        ),
+        snap(
+            &lb_pair.reserve_x,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&pool, &mint_x, 1_000_000_000_000),
+        ),
+        snap(
+            &lb_pair.reserve_y,
+            &SPL_TOKEN_ID,
+            classic_token_account_bytes(&pool, &mint_y, 1_000_000_000_000),
+        ),
+        snap(&lb_pair.oracle, &adapter.program_id(), oracle_bytes()),
+        snap(&bin_array_key, &adapter.program_id(), bin_array_data),
+    ];
+
+    Fixture {
+        adapter,
+        pool,
+        bin_array_key,
+        view: view_from(snaps),
+    }
+}
+
+#[test]
+fn dlmm_swap_boundary_capacities_into_enumerates_6_16_20_32_40_bins_and_reports_truncation() {
+    for count in [6usize, 16, 20, 32, 40] {
+        let fx = build_multi_bin_fixture(count);
+        let mut exact = vec![0u128; count];
+        let fill_exact = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut exact,
+        );
+        assert_eq!(fill_exact.written, count, "count={count}");
+        assert!(
+            !fill_exact.truncated,
+            "exact buffer must not truncate at {count}"
+        );
+        assert!(
+            exact.windows(2).all(|w| w[0] < w[1]),
+            "boundaries must be strictly ascending for {count}"
+        );
+
+        let mut larger = vec![0u128; count + 8];
+        let fill_larger = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut larger,
+        );
+        assert_eq!(fill_larger.written, count);
+        assert!(!fill_larger.truncated);
+        assert_eq!(&larger[..count], &exact[..]);
+
+        let mut smaller = vec![0u128; count - 1];
+        let fill_small = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut smaller,
+        );
+        assert_eq!(fill_small.written, count - 1);
+        assert!(
+            fill_small.truncated,
+            "smaller buffer must report truncation at {count}"
+        );
+        assert_eq!(&smaller[..], &exact[..count - 1]);
+
+        let mut empty = [];
+        let fill_empty = fx.adapter.swap_boundary_capacities_into(
+            &fx.pool,
+            &fx.view,
+            SwapForY::Y_TO_X,
+            &mut empty,
+        );
+        assert_eq!(fill_empty.written, 0);
+        assert!(
+            fill_empty.truncated,
+            "empty buffer with live bins must report truncation"
+        );
+
+        let mut legacy = [0u128; 4];
+        let legacy_count =
+            fx.adapter
+                .swap_boundary_capacities(&fx.pool, &fx.view, SwapForY::Y_TO_X, &mut legacy);
+        assert_eq!(legacy_count, 4);
+        assert_eq!(&legacy[..], &exact[..4]);
+    }
+}

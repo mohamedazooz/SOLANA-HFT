@@ -1111,11 +1111,11 @@ impl MeteoraDlmmAdapter {
         pool: &Pubkey,
         view: &SnapshotView,
         swap_for_y: SwapForY,
-        out: &mut [u128; 4],
-    ) -> usize {
+        out: &mut [u128],
+    ) -> arb_protocol_interface::BoundaryFill {
         out.fill(0);
         let Ok(state) = self.load_quote_state(pool, view, swap_for_y) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let epoch = view.clock.epoch;
         let (input_mint, output_mint, input_key, output_key) = if swap_for_y.0 {
@@ -1142,7 +1142,7 @@ impl MeteoraDlmmAdapter {
                 .and_then(|reason| reason)
                 .is_some()
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
 
         let mut fee_pair = state.lb_pair;
@@ -1150,18 +1150,18 @@ impl MeteoraDlmmAdapter {
             .update_references(view.clock.unix_timestamp)
             .is_err()
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
         let support_limit_order = fee_pair.is_support_limit_order();
         let fee_on_input = fee_pair.fee_on_input(swap_for_y.0);
         let active_id = state.lb_pair.active_id;
         let bin_step = state.lb_pair.bin_step;
         let Ok(active_array_index) = BinArray::bin_id_to_bin_array_index(active_id) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let active_array_index = i64::from(active_array_index);
         if state.bin_arrays.is_empty() {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
         let mut ordered: Vec<&BinArray> = state
             .bin_arrays
@@ -1183,14 +1183,16 @@ impl MeteoraDlmmAdapter {
             .first()
             .is_none_or(|array| array.index != active_array_index)
         {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         }
 
         let Ok(bins_per_array) = i32::try_from(MAX_BIN_PER_ARRAY) else {
-            return 0;
+            return arb_protocol_interface::BoundaryFill::unsupported_only();
         };
         let mut cumulative = 0u128;
         let mut count = 0usize;
+        let mut truncated = false;
+        let mut last_written = 0u128;
         let array_direction = if swap_for_y.0 { -1i64 } else { 1i64 };
         let mut expected_array_index = active_array_index;
         let ordered_len = ordered.len();
@@ -1238,7 +1240,11 @@ impl MeteoraDlmmAdapter {
                 };
                 let price = if bin.price == 0 {
                     let Ok(derived) = get_price_from_id(bin_id, bin_step) else {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     };
                     derived
                 } else {
@@ -1252,7 +1258,11 @@ impl MeteoraDlmmAdapter {
                 };
                 if (mm_out > 0 || open_order > 0 || processed_order > 0) && price > 0 {
                     if fee_pair.update_volatility_accumulator().is_err() {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     }
                     let Some(net_input) = limit_order_net_input(
                         bin,
@@ -1262,14 +1272,26 @@ impl MeteoraDlmmAdapter {
                         processed_order,
                         open_order,
                     ) else {
-                        return count;
+                        return arb_protocol_interface::BoundaryFill {
+                            written: count,
+                            truncated,
+                            unsupported: false,
+                        };
                     };
                     let gross_input = if fee_on_input {
                         let Ok(net_u64) = u64::try_from(net_input) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
                         let Ok(fee) = fee_pair.compute_fee(net_u64) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
                         net_input.saturating_add(u128::from(fee))
                     } else {
@@ -1277,15 +1299,25 @@ impl MeteoraDlmmAdapter {
                     };
                     if gross_input > 0 {
                         let Some(next) = cumulative.checked_add(gross_input) else {
-                            return count;
+                            return arb_protocol_interface::BoundaryFill {
+                                written: count,
+                                truncated,
+                                unsupported: false,
+                            };
                         };
-                        if count == 0 || next > out[count - 1] {
+                        if count == 0 || next > last_written {
+                            if count == out.len() {
+                                truncated = true;
+                                return arb_protocol_interface::BoundaryFill {
+                                    written: count,
+                                    truncated,
+                                    unsupported: false,
+                                };
+                            }
                             cumulative = next;
                             out[count] = cumulative;
+                            last_written = cumulative;
                             count += 1;
-                            if count == 4 {
-                                return count;
-                            }
                         }
                     }
                 }
@@ -1293,20 +1325,36 @@ impl MeteoraDlmmAdapter {
                     break;
                 }
                 if fee_pair.advance_active_bin(swap_for_y.0).is_err() {
-                    return count;
+                    return arb_protocol_interface::BoundaryFill {
+                        written: count,
+                        truncated,
+                        unsupported: false,
+                    };
                 }
                 let Some(next_bin) = bin_id.checked_add(step) else {
-                    return count;
+                    return arb_protocol_interface::BoundaryFill {
+                        written: count,
+                        truncated,
+                        unsupported: false,
+                    };
                 };
                 bin_id = next_bin;
             }
             if array_position + 1 < ordered_len
                 && fee_pair.advance_active_bin(swap_for_y.0).is_err()
             {
-                return count;
+                return arb_protocol_interface::BoundaryFill {
+                    written: count,
+                    truncated,
+                    unsupported: false,
+                };
             }
         }
-        count
+        arb_protocol_interface::BoundaryFill {
+            written: count,
+            truncated,
+            unsupported: false,
+        }
     }
 }
 
@@ -1752,25 +1800,44 @@ impl DexAdapter for MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
         out: &mut [u128; 4],
     ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> arb_protocol_interface::BoundaryFill {
         out.fill(0);
         let Some(profile) = self.analytic_curve_profile(pool, view, swap_for_y) else {
             return self.limit_order_boundary_capacities(pool, view, swap_for_y, out);
         };
         let mut count = 0usize;
+        let mut truncated = false;
+        let mut last_end = 0u128;
         for segment in &profile.segments {
-            if count == 4 {
-                break;
-            }
             let Some(end) = segment.input_start.checked_add(segment.input_capacity) else {
                 break;
             };
-            if end == 0 || (count > 0 && end <= out[count - 1]) {
+            if end == 0 || (count > 0 && end <= last_end) {
                 continue;
             }
+            if count == out.len() {
+                truncated = true;
+                break;
+            }
             out[count] = end;
+            last_end = end;
             count += 1;
         }
-        count
+        arb_protocol_interface::BoundaryFill {
+            written: count,
+            truncated,
+            unsupported: false,
+        }
     }
 
     fn discover_account_keys(

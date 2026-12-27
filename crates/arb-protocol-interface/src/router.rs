@@ -169,6 +169,22 @@ impl DexAdapter for MultiDexRouter {
         }
     }
 
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> crate::BoundaryFill {
+        match self.select(pool, view) {
+            Ok(adapter) => adapter.swap_boundary_capacities_into(pool, view, swap_for_y, out),
+            Err(_) => {
+                out.fill(0);
+                crate::BoundaryFill::unsupported_only()
+            }
+        }
+    }
+
     fn analytic_curve_profile(
         &self,
         pool: &Pubkey,

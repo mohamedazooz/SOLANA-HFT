@@ -476,6 +476,7 @@ name = "arb-ingestion"
 version = "0.1.0"
 dependencies = [
  "arb-errors",
+ "arb-provider",
  "arb-types",
  "crossbeam-channel",
  "futures-util",

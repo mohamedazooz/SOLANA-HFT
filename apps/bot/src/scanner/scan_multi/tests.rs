@@ -533,6 +533,140 @@ fn explicit_per_dex_cap_uses_liquidity_rank_without_requiring_duplicate_pairs() 
 }
 
 #[test]
+fn build_global_candidates_deduplicates_multiple_kamino_reserves_per_mint() {
+    let mid = Pubkey::new_unique();
+    let mut pool_a = pool(Pubkey::new_unique(), WSOL_MINT, mid, "Raydium-CLMM");
+    pool_a.rank = 1_000;
+    let mut pool_b = pool(Pubkey::new_unique(), WSOL_MINT, mid, "Meteora-DLMM");
+    pool_b.rank = 900;
+    let expensive_key = Pubkey::new_unique();
+    let low_liq_key = Pubkey::new_unique();
+    let best_key = Pubkey::new_unique();
+    let reserves = HashMap::from([
+        (
+            expensive_key,
+            LoanReserve {
+                key: expensive_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 50_000,
+                available_liquidity: 10_000_000,
+                price_fresh: true,
+            },
+        ),
+        (
+            low_liq_key,
+            LoanReserve {
+                key: low_liq_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 10_000,
+                available_liquidity: 1_000,
+                price_fresh: true,
+            },
+        ),
+        (
+            best_key,
+            LoanReserve {
+                key: best_key,
+                mint: WSOL_MINT,
+                flash_fee_sf: 10_000,
+                available_liquidity: 5_000_000,
+                price_fresh: true,
+            },
+        ),
+    ]);
+    let (candidates, _) = build_global_candidates(&[pool_a, pool_b], &reserves, None, 2, 16, 16);
+    assert!(!candidates.is_empty());
+    let seen_reserves = candidates
+        .iter()
+        .map(|c| c.flash_reserve)
+        .collect::<HashSet<_>>();
+    // Pareto invariant: low_liq_key is dominated by best_key (same fee, lower liq)
+    // and MUST be dropped; expensive_key has strictly greater liquidity (10M > 5M)
+    // and MUST be retained alongside best_key so large borrows are never lost.
+    assert!(seen_reserves.contains(&best_key));
+    assert!(seen_reserves.contains(&expensive_key));
+    assert!(!seen_reserves.contains(&low_liq_key));
+    // Every (reserve, pool-cycle) pair must still be unique.
+    let unique_cycles = candidates
+        .iter()
+        .map(|c| {
+            (
+                c.flash_reserve,
+                c.route_hops
+                    .iter()
+                    .map(|h| (h.pool, h.direction.swap_for_y.0))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<HashSet<_>>();
+    assert_eq!(unique_cycles.len(), candidates.len());
+}
+
+#[test]
+fn pareto_kamino_filter_preserves_higher_fee_deeper_reserve_and_drops_dominated() {
+    let usdc = Pubkey::new_unique();
+    let cheap_shallow = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 10_000,
+        available_liquidity: 5_000,
+        price_fresh: true,
+    };
+    let expensive_shallow = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 50_000,
+        available_liquidity: 4_000, // dominated by cheap_shallow
+        price_fresh: true,
+    };
+    let same_fee_smaller = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 10_000,
+        available_liquidity: 2_000, // dominated by cheap_shallow
+        price_fresh: true,
+    };
+    let expensive_deep = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: WSOL_MINT,
+        flash_fee_sf: 50_000,
+        available_liquidity: 500_000, // NON-DOMINATED: strictly higher borrow capacity!
+        price_fresh: true,
+    };
+    let fresh_usdc = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: usdc,
+        flash_fee_sf: 20_000,
+        available_liquidity: 100_000,
+        price_fresh: true,
+    };
+    let stale_usdc_deep = LoanReserve {
+        key: Pubkey::new_unique(),
+        mint: usdc,
+        flash_fee_sf: 5_000,
+        available_liquidity: 999_999, // stale non-WSOL must be rejected when fresh exists
+        price_fresh: false,
+    };
+    let kept = candidates::filter_pareto_reserves_per_mint(vec![
+        cheap_shallow.clone(),
+        expensive_shallow,
+        same_fee_smaller,
+        expensive_deep.clone(),
+        fresh_usdc.clone(),
+        stale_usdc_deep,
+    ]);
+    let kept_keys = kept.iter().map(|r| r.key).collect::<HashSet<_>>();
+    assert_eq!(
+        kept.len(),
+        3,
+        "expected cheap_shallow + expensive_deep + fresh_usdc, got {kept_keys:?}"
+    );
+    assert!(kept_keys.contains(&cheap_shallow.key));
+    assert!(kept_keys.contains(&expensive_deep.key));
+    assert!(kept_keys.contains(&fresh_usdc.key));
+}
+
+#[test]
 fn global_route_builder_follows_singleton_intermediate_pools_for_non_wsol_loans() {
     let loan_mint = Pubkey::new_unique();
     let middle_a = Pubkey::new_unique();

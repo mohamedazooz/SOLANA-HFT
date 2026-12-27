@@ -39,8 +39,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AdapterVerificationStatus, DexAdapter, DiscoveredKeys, MintIdentity,
-    PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, BoundaryFill, DexAdapter, DiscoveredKeys,
+    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use ruint::aliases::{U1024, U256, U320, U512};
@@ -124,7 +124,12 @@ fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
             got: data.len(),
         })
     })?;
-    Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    Ok(u64::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
@@ -134,7 +139,12 @@ fn read_u128(data: &[u8], offset: usize) -> ArbResult<u128> {
             got: data.len(),
         })
     })?;
-    Ok(u128::from_le_bytes(b.try_into().expect("16 bytes")))
+    Ok(u128::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 16,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_u32(data: &[u8], offset: usize) -> ArbResult<u32> {
@@ -144,7 +154,12 @@ fn read_u32(data: &[u8], offset: usize) -> ArbResult<u32> {
             got: data.len(),
         })
     })?;
-    Ok(u32::from_le_bytes(b.try_into().expect("4 bytes")))
+    Ok(u32::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 4,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_i32(data: &[u8], offset: usize) -> ArbResult<i32> {
@@ -158,7 +173,12 @@ fn read_u16(data: &[u8], offset: usize) -> ArbResult<u16> {
             got: data.len(),
         })
     })?;
-    Ok(u16::from_le_bytes(b.try_into().expect("2 bytes")))
+    Ok(u16::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 2,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_u8(data: &[u8], offset: usize) -> ArbResult<u8> {
@@ -177,7 +197,12 @@ fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
             got: data.len(),
         })
     })?;
-    Ok(Pubkey::new_from_array(b.try_into().expect("32 bytes")))
+    Ok(Pubkey::new_from_array(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 32,
+            got: data.len(),
+        })
+    })?))
 }
 
 /// Decoded DLMM Pro `Pool` header (640 B) plus extension tails presence.
@@ -1067,8 +1092,14 @@ fn split_fees(
 // Base fee schedulers (port of commons/src/base_fee.rs + math/base_fee_math.rs)
 // ---------------------------------------------------------------------------
 
-fn z64_from_cfg(cfg: &[u8; 32], offset: usize) -> u64 {
-    u64::from_le_bytes(cfg[offset..offset + 8].try_into().expect("z64 slice"))
+fn z64_from_cfg(cfg: &[u8; 32], offset: usize) -> ArbResult<u64> {
+    let slice = cfg
+        .get(offset..offset + 8)
+        .ok_or_else(|| malformed("base_fee_cfg", "truncated u64 slice".into()))?;
+    let bytes: [u8; 8] = slice
+        .try_into()
+        .map_err(|_| malformed("base_fee_cfg", "invalid u64 slice".into()))?;
+    Ok(u64::from_le_bytes(bytes))
 }
 
 /// Exponential decay `cliff * (1 - reduction/10000)^period` in Q64.64,
@@ -1182,15 +1213,20 @@ fn base_fee_numerator(
     current_sqrt_price: u128,
 ) -> ArbResult<u64> {
     let cfg = &pool.base_fee_config;
-    let cliff = z64_from_cfg(cfg, 1);
+    let cliff = z64_from_cfg(cfg, 1)?;
     match cfg[0] {
         0 => Ok(cliff), // Fixed
         1 | 2 => {
             let params = TimeSchedulerParams {
                 cliff,
-                period_frequency: z64_from_cfg(cfg, 9),
-                reduction_factor: z64_from_cfg(cfg, 17),
-                number_of_period: u16::from_le_bytes(cfg[25..27].try_into().expect("u16")),
+                period_frequency: z64_from_cfg(cfg, 9)?,
+                reduction_factor: z64_from_cfg(cfg, 17)?,
+                number_of_period: u16::from_le_bytes(
+                    cfg.get(25..27)
+                        .ok_or_else(|| malformed("base_fee_cfg", "truncated u16 slice".into()))?
+                        .try_into()
+                        .map_err(|_| malformed("base_fee_cfg", "invalid u16 slice".into()))?,
+                ),
             };
             let period = scheduler_passed_period(
                 current_point,
@@ -1213,10 +1249,25 @@ fn base_fee_numerator(
             }
         }
         3 | 4 => {
-            let reduction_factor = z64_from_cfg(cfg, 9);
-            let sqrt_step_bps = u32::from_le_bytes(cfg[17..21].try_into().expect("u32"));
-            let expiration = u32::from_le_bytes(cfg[21..25].try_into().expect("u32"));
-            let number_of_period = u16::from_le_bytes(cfg[25..27].try_into().expect("u16"));
+            let reduction_factor = z64_from_cfg(cfg, 9)?;
+            let sqrt_step_bps = u32::from_le_bytes(
+                cfg.get(17..21)
+                    .ok_or_else(|| malformed("base_fee_cfg", "truncated u32 slice".into()))?
+                    .try_into()
+                    .map_err(|_| malformed("base_fee_cfg", "invalid u32 slice".into()))?,
+            );
+            let expiration = u32::from_le_bytes(
+                cfg.get(21..25)
+                    .ok_or_else(|| malformed("base_fee_cfg", "truncated u32 slice".into()))?
+                    .try_into()
+                    .map_err(|_| malformed("base_fee_cfg", "invalid u32 slice".into()))?,
+            );
+            let number_of_period = u16::from_le_bytes(
+                cfg.get(25..27)
+                    .ok_or_else(|| malformed("base_fee_cfg", "truncated u16 slice".into()))?
+                    .try_into()
+                    .map_err(|_| malformed("base_fee_cfg", "invalid u16 slice".into()))?,
+            );
             let expiration_point = pool
                 .activation_point
                 .checked_add(u64::from(expiration))
@@ -2265,6 +2316,27 @@ fn quote_port(
     trading_fee_numerator: u64,
     swap_for_y: bool,
 ) -> ArbResult<QuotePort> {
+    let (port, _) = quote_port_with_boundaries(
+        pool,
+        tick_arrays,
+        transfer_excluded_input,
+        fee_setting,
+        trading_fee_numerator,
+        swap_for_y,
+        None,
+    )?;
+    Ok(port)
+}
+
+fn quote_port_with_boundaries(
+    pool: &PoolState,
+    tick_arrays: &[Vec<Tick>],
+    transfer_excluded_input: u64,
+    fee_setting: &FeeSetting,
+    trading_fee_numerator: u64,
+    swap_for_y: bool,
+    mut boundary_out: Option<&mut [u128]>,
+) -> ArbResult<(QuotePort, BoundaryFill)> {
     let cached_tick_current_id = pool.tick_current_id;
     let mut final_result = SwapFinalResult {
         amount_left: transfer_excluded_input,
@@ -2279,6 +2351,8 @@ fn quote_port(
         pool.fee_growth_global_y
     };
 
+    let mut boundary_written = 0usize;
+    let mut boundary_truncated = false;
     let mut ticks_mut: Vec<Vec<Tick>> = tick_arrays.to_vec();
     'outer: for ticks in ticks_mut.iter_mut() {
         let order: Vec<usize> = if swap_for_y {
@@ -2373,6 +2447,20 @@ fn quote_port(
                 };
                 tick.fee_growth_outside_x = fgx.wrapping_sub(tick.fee_growth_outside_x);
                 tick.fee_growth_outside_y = fgy.wrapping_sub(tick.fee_growth_outside_y);
+                if let Some(out) = boundary_out.as_deref_mut() {
+                    let cumulative = u128::from(final_result.user_pay_amount);
+                    let grows = cumulative > 0
+                        && (boundary_written == 0 || cumulative > out[boundary_written - 1]);
+                    if grows {
+                        if boundary_written < out.len() {
+                            out[boundary_written] = cumulative;
+                            boundary_written += 1;
+                        } else {
+                            boundary_truncated = true;
+                            break 'outer;
+                        }
+                    }
+                }
             }
             if final_result.amount_left == 0 {
                 break 'outer;
@@ -2381,19 +2469,26 @@ fn quote_port(
     }
 
     let sharing = final_result.protocol_sharing(fee_setting)?;
-    Ok(QuotePort {
-        consumed_in_amount: final_result.user_pay_amount,
-        amount_left: final_result.amount_left,
-        out_amount: final_result.user_receive_amount,
-        mm_fee: final_result.mm_fee,
-        limit_order_fee: final_result.limit_order_fee,
-        protocol_fee: sharing.protocol_fee,
-        host_fee: sharing.host_fee,
-        partner_fee: sharing.partner_fee,
-        next_sqrt_price: current_sqrt_price,
-        next_tick_id: current_tick_id,
-        next_liquidity: current_liquidity,
-    })
+    Ok((
+        QuotePort {
+            consumed_in_amount: final_result.user_pay_amount,
+            amount_left: final_result.amount_left,
+            out_amount: final_result.user_receive_amount,
+            mm_fee: final_result.mm_fee,
+            limit_order_fee: final_result.limit_order_fee,
+            protocol_fee: sharing.protocol_fee,
+            host_fee: sharing.host_fee,
+            partner_fee: sharing.partner_fee,
+            next_sqrt_price: current_sqrt_price,
+            next_tick_id: current_tick_id,
+            next_liquidity: current_liquidity,
+        },
+        BoundaryFill {
+            written: boundary_written,
+            truncated: boundary_truncated,
+            unsupported: false,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -2955,6 +3050,65 @@ impl DexAdapter for DlmmProAdapter {
         })
     }
 
+    fn swap_boundary_capacities(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128; 4],
+    ) -> usize {
+        self.swap_boundary_capacities_into(pool, view, swap_for_y, out)
+            .written
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
+        let Ok(ctx) = self.load_quote_context(pool, view, swap_for_y) else {
+            return BoundaryFill::unsupported_only();
+        };
+        if ctx.mint_in.transfer_fee.is_some() {
+            return BoundaryFill::unsupported_only();
+        }
+        let pool_state = &ctx.pool_state;
+        let Ok(fee_setting) = fee_setting_for(pool_state, swap_for_y.0, false) else {
+            return BoundaryFill::unsupported_only();
+        };
+        let Ok(current_timestamp) = u64::try_from(view.clock.unix_timestamp) else {
+            return BoundaryFill::unsupported_only();
+        };
+        let Ok(point) = current_point(pool_state, view) else {
+            return BoundaryFill::unsupported_only();
+        };
+        let mut vf = VariableFeeState::from_pool(pool_state);
+        if update_dynamic_fee_pre_swap(pool_state, &mut vf, current_timestamp).is_err() {
+            return BoundaryFill::unsupported_only();
+        }
+        let Ok(fee_numerator) = total_trading_fee_numerator(pool_state, &vf, point) else {
+            return BoundaryFill::unsupported_only();
+        };
+        match quote_port_with_boundaries(
+            pool_state,
+            &ctx.tick_arrays,
+            u64::MAX / 4,
+            &fee_setting,
+            fee_numerator,
+            swap_for_y.0,
+            Some(out),
+        ) {
+            Ok((_, fill)) => fill,
+            Err(_) => {
+                out.fill(0);
+                BoundaryFill::unsupported_only()
+            }
+        }
+    }
+
     fn depth_profile(
         &self,
         pool: &Pubkey,
@@ -3415,5 +3569,82 @@ mod tests {
             10_000
         );
         assert_eq!(&ix.data[24..28], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dlmm_pro_swap_boundary_capacities_into_enumerates_ticks_and_detects_truncation() {
+        let adapter = DlmmProAdapter::mainnet(0);
+        let pool = Pubkey::new_unique();
+        let token_x = Pubkey::new_unique();
+        let token_y = Pubkey::new_unique();
+        // 6 initialized ticks above tick 0 so Y_TO_X walks 6 distinct tick transitions.
+        let ticks_def = [
+            (20, -100_000_000_000i128, 100_000_000_000u128),
+            (40, -100_000_000_000, 100_000_000_000),
+            (60, -100_000_000_000, 100_000_000_000),
+            (80, -100_000_000_000, 100_000_000_000),
+            (100, -100_000_000_000, 100_000_000_000),
+            (120, -100_000_000_000, 100_000_000_000),
+        ];
+        let array = tick_array_bytes(&pool, 0, &ticks_def);
+        let array_pda = derive_tick_array(&pool, 0);
+        let entries = vec![
+            snap(
+                pool,
+                DLMM_PRO_PROGRAM_ID,
+                pool_bytes(&token_x, &token_y, 0, 0),
+            ),
+            snap(
+                token_x,
+                SPL_TOKEN_PROGRAM_ID,
+                mint_bytes(9, 1_000_000_000_000),
+            ),
+            snap(
+                token_y,
+                SPL_TOKEN_PROGRAM_ID,
+                mint_bytes(9, 1_000_000_000_000),
+            ),
+            snap(array_pda, DLMM_PRO_PROGRAM_ID, array),
+        ];
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(100),
+                epoch: 0,
+                unix_timestamp: 1_700_000_000,
+            },
+            entries.into_iter().collect(),
+        );
+
+        let mut buf8 = [0u128; 8];
+        let fill8 =
+            adapter.swap_boundary_capacities_into(&pool, &view, SwapForY::Y_TO_X, &mut buf8);
+        assert!(!fill8.unsupported);
+        assert!(!fill8.truncated);
+        assert_eq!(fill8.written, 6);
+        assert!(buf8[..6].windows(2).all(|w| w[0] < w[1]));
+
+        let mut buf4 = [0u128; 4];
+        let fill4 =
+            adapter.swap_boundary_capacities_into(&pool, &view, SwapForY::Y_TO_X, &mut buf4);
+        assert!(!fill4.unsupported);
+        assert!(fill4.truncated);
+        assert_eq!(fill4.written, 4);
+        assert_eq!(&buf4[..], &buf8[..4]);
+
+        let mut empty = [];
+        let fill_empty =
+            adapter.swap_boundary_capacities_into(&pool, &view, SwapForY::Y_TO_X, &mut empty);
+        assert!(!fill_empty.unsupported);
+        assert!(fill_empty.truncated);
+        assert_eq!(fill_empty.written, 0);
+
+        let missing = adapter.swap_boundary_capacities_into(
+            &Pubkey::new_unique(),
+            &view,
+            SwapForY::Y_TO_X,
+            &mut buf8,
+        );
+        assert!(missing.unsupported);
+        assert_eq!(missing.written, 0);
     }
 }

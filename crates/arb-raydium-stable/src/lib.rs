@@ -40,8 +40,8 @@
 
 use arb_errors::{ArbError, ArbResult, DecodeError, RiskRejection};
 use arb_protocol_interface::{
-    spl_mint_decimals, AdapterVerificationStatus, DexAdapter, DiscoveredKeys, MintIdentity,
-    PoolDepth, PoolMechanism, ProtocolQuote,
+    spl_mint_decimals, AdapterVerificationStatus, BoundaryFill, DexAdapter, DiscoveredKeys,
+    MintIdentity, PoolDepth, PoolMechanism, ProtocolQuote,
 };
 use arb_types::{now_unix_ns, AccountSnapshot, QuoteProvenance, SnapshotView, SwapForY, TokenPair};
 use ruint::aliases::U256;
@@ -117,7 +117,12 @@ fn read_u64(data: &[u8], offset: usize) -> ArbResult<u64> {
             got: data.len(),
         })
     })?;
-    Ok(u64::from_le_bytes(b.try_into().expect("8 bytes")))
+    Ok(u64::from_le_bytes(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 8,
+            got: data.len(),
+        })
+    })?))
 }
 
 fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
@@ -127,7 +132,12 @@ fn read_pubkey(data: &[u8], offset: usize) -> ArbResult<Pubkey> {
             got: data.len(),
         })
     })?;
-    Ok(Pubkey::new_from_array(b.try_into().expect("32 bytes")))
+    Ok(Pubkey::new_from_array(b.try_into().map_err(|_| {
+        ArbError::Decode(DecodeError::TooShort {
+            need: offset + 32,
+            got: data.len(),
+        })
+    })?))
 }
 
 /// Decode `AmmInfo` (V5 layout, exact 1232-byte size as on-chain).
@@ -720,6 +730,17 @@ impl DexAdapter for StableAdapter {
     fn mechanism(&self, _pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
         // Lookup-table piecewise-linear curve: no rational segment model.
         PoolMechanism::Unknown
+    }
+
+    fn swap_boundary_capacities_into(
+        &self,
+        _pool: &Pubkey,
+        _view: &SnapshotView,
+        _swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
+        BoundaryFill::unsupported_only()
     }
 
     fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {

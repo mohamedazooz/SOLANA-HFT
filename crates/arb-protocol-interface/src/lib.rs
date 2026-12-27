@@ -455,6 +455,29 @@ impl PoolDepth {
 /// Cumulative input amount at a discrete liquidity boundary, in raw input-mint units.
 /// The value is derived from the currently loaded snapshot and is advisory only:
 /// exact protocol quotes remain authoritative.
+/// Result of writing cumulative swap-direction liquidity boundaries into a caller buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BoundaryFill {
+    /// Number of ascending raw-input boundary capacities written to `out`.
+    pub written: usize,
+    /// True when additional certified boundaries existed beyond `out.len()`.
+    pub truncated: bool,
+    /// True when boundary enumeration is unsupported or could not certify boundaries
+    /// for this pool/state, so `written == 0` must not be treated as complete/empty.
+    pub unsupported: bool,
+}
+
+impl BoundaryFill {
+    /// Boundary enumeration is unsupported or failed for this pool/state.
+    pub const fn unsupported_only() -> Self {
+        Self {
+            written: 0,
+            truncated: false,
+            unsupported: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DepthBoundary {
     /// Cumulative raw input consumed through this segment.
@@ -624,6 +647,35 @@ pub trait DexAdapter: Send + Sync {
     ) -> usize {
         out.fill(0);
         0
+    }
+
+    /// Cumulative gross input that reaches swap-direction liquidity boundaries,
+    /// written into a caller-provided slice without heap allocation.
+    ///
+    /// Returns how many ascending raw-input capacities were written and whether
+    /// additional certified boundaries existed beyond `out.len()`.
+    /// Default implementation delegates to [`DexAdapter::swap_boundary_capacities`].
+    fn swap_boundary_capacities_into(
+        &self,
+        pool: &Pubkey,
+        view: &SnapshotView,
+        swap_for_y: SwapForY,
+        out: &mut [u128],
+    ) -> BoundaryFill {
+        out.fill(0);
+        let mut fixed = [0u128; 4];
+        let count = self
+            .swap_boundary_capacities(pool, view, swap_for_y, &mut fixed)
+            .min(4);
+        let copy_len = count.min(out.len());
+        out[..copy_len].copy_from_slice(&fixed[..copy_len]);
+        let unsupported =
+            count == 0 && self.mechanism(pool, view) != PoolMechanism::ConstantProduct;
+        BoundaryFill {
+            written: copy_len,
+            truncated: count > copy_len,
+            unsupported,
+        }
     }
 
     /// Exact piecewise rational curve for analytical loan sizing. None means

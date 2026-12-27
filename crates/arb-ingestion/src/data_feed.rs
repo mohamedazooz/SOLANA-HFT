@@ -8,6 +8,8 @@
 
 use crate::AccountUpdate;
 use arb_errors::{ArbError, ArbResult, ProviderError};
+use arb_provider::capabilities::{capabilities_for_url, QuotaValue};
+use arb_provider::quota::{backoff_delay, QuotaPolicy, TokenBucket};
 use arb_types::ProviderId;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use futures_util::StreamExt;
@@ -29,8 +31,12 @@ use std::{
 };
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-const DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 8;
+const DEFAULT_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 4;
 const MAX_ACCOUNT_SUBSCRIBE_CONCURRENCY: usize = 32;
+const DEFAULT_WS_ACK_DEADLINE_MS: u64 = 15_000;
+const MIN_WS_ACK_DEADLINE_MS: u64 = 2_000;
+const MAX_WS_ACK_DEADLINE_MS: u64 = 30_000;
+const DEFAULT_WS_RETRY_BUDGET: u32 = 5;
 
 fn configured_account_subscribe_concurrency(configured: Option<&str>) -> usize {
     configured
@@ -63,6 +69,142 @@ fn account_subscribe_pacing_ms() -> u64 {
             std::env::var("WS_SUBSCRIBE_PACING_MS").ok().as_deref(),
         )
     })
+}
+
+fn configured_ws_ack_deadline(configured: Option<&str>) -> Duration {
+    let ms = configured
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WS_ACK_DEADLINE_MS)
+        .clamp(MIN_WS_ACK_DEADLINE_MS, MAX_WS_ACK_DEADLINE_MS);
+    Duration::from_millis(ms)
+}
+
+fn ws_ack_deadline() -> Duration {
+    configured_ws_ack_deadline(std::env::var("WS_ACK_DEADLINE_MS").ok().as_deref())
+}
+
+fn ws_monotonic_ms(origin: std::time::Instant) -> u64 {
+    origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn ws_provider_subscribe_rps(endpoint: &str) -> u64 {
+    match capabilities_for_url(endpoint) {
+        Some(caps) => match caps.limits.requests_per_sec {
+            QuotaValue::Known(rps) => QuotaPolicy::documented(rps)
+                .effective_requests_per_sec()
+                .clamp(1, 16),
+            _ => QuotaPolicy::unknown().effective_requests_per_sec().max(2),
+        },
+        None => QuotaPolicy::unknown().effective_requests_per_sec().max(2),
+    }
+}
+
+/// Runtime WebSocket telemetry counters exposed by [`SolanaWebSocketProvider`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WsFeedMetrics {
+    /// Account/slot notifications dropped because the consumer queue was full.
+    pub dropped_notifications: u64,
+    /// Queue backpressure events triggered by consumer saturation.
+    pub backpressure_events: u64,
+    /// `accountSubscribe` requests that exceeded the ACK deadline.
+    pub ack_timeouts: u64,
+    /// Total session reconnect attempts after the initial connection.
+    pub reconnects: u64,
+    /// Successful server `accountSubscribe` acknowledgements.
+    pub subscription_acks: u64,
+    /// Failed `accountSubscribe` attempts (timeout or RPC error).
+    pub subscription_failures: u64,
+}
+
+#[derive(Default)]
+struct WsMetricsCounters {
+    dropped_notifications: AtomicU64,
+    backpressure_events: AtomicU64,
+    ack_timeouts: AtomicU64,
+    reconnects: AtomicU64,
+    subscription_acks: AtomicU64,
+    subscription_failures: AtomicU64,
+}
+
+impl WsMetricsCounters {
+    fn snapshot(&self) -> WsFeedMetrics {
+        WsFeedMetrics {
+            dropped_notifications: self.dropped_notifications.load(Ordering::Acquire),
+            backpressure_events: self.backpressure_events.load(Ordering::Acquire),
+            ack_timeouts: self.ack_timeouts.load(Ordering::Acquire),
+            reconnects: self.reconnects.load(Ordering::Acquire),
+            subscription_acks: self.subscription_acks.load(Ordering::Acquire),
+            subscription_failures: self.subscription_failures.load(Ordering::Acquire),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WsEndpointHealth {
+    consecutive_failures: u32,
+    retry_budget_remaining: u32,
+    cooldown_until: Option<std::time::Instant>,
+}
+
+impl Default for WsEndpointHealth {
+    fn default() -> Self {
+        Self {
+            consecutive_failures: 0,
+            retry_budget_remaining: DEFAULT_WS_RETRY_BUDGET,
+            cooldown_until: None,
+        }
+    }
+}
+
+impl WsEndpointHealth {
+    fn is_cooling_down(&self, now: std::time::Instant) -> bool {
+        self.cooldown_until.is_some_and(|until| until > now)
+    }
+
+    fn remaining_cooldown(&self, now: std::time::Instant) -> Duration {
+        self.cooldown_until
+            .map(|until| until.saturating_duration_since(now))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.retry_budget_remaining = DEFAULT_WS_RETRY_BUDGET;
+        self.cooldown_until = None;
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant, salt: u64) -> Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = if self.retry_budget_remaining > 0 {
+            self.retry_budget_remaining -= 1;
+            backoff_delay(
+                self.consecutive_failures.saturating_sub(1),
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                salt,
+            )
+        } else {
+            // Retry budget exhausted: hold endpoint in an extended 30s
+            // cooldown with jitter so healthy backups handle traffic cleanly.
+            backoff_delay(
+                self.consecutive_failures,
+                Duration::from_secs(15),
+                Duration::from_secs(30),
+                salt,
+            )
+        };
+        self.cooldown_until = Some(now + delay);
+        delay
+    }
+}
+
+fn endpoint_salt(endpoint: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in endpoint.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 const ACCOUNT_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Upper bound for the synchronous `subscribe` acknowledgement wait. This
@@ -129,6 +271,8 @@ pub struct SolanaWebSocketProvider {
     active_endpoint: Arc<Mutex<String>>,
     healthy: Arc<std::sync::atomic::AtomicBool>,
     confirmed_subscriptions: Arc<AtomicUsize>,
+    confirmed_keys: Arc<Mutex<BTreeSet<Pubkey>>>,
+    metrics: Arc<WsMetricsCounters>,
 }
 
 impl SolanaWebSocketProvider {
@@ -163,11 +307,15 @@ impl SolanaWebSocketProvider {
         let active_endpoint = Arc::new(Mutex::new(String::new()));
         let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let confirmed_subscriptions = Arc::new(AtomicUsize::new(0));
+        let confirmed_keys = Arc::new(Mutex::new(BTreeSet::new()));
+        let metrics = Arc::new(WsMetricsCounters::default());
         let write_version = Arc::new(AtomicU64::new(1));
         let worker_endpoint = Arc::clone(&active_endpoint);
         let worker_version = Arc::clone(&write_version);
         let worker_health = Arc::clone(&healthy);
         let worker_confirmed_subscriptions = Arc::clone(&confirmed_subscriptions);
+        let worker_confirmed_keys = Arc::clone(&confirmed_keys);
+        let worker_metrics = Arc::clone(&metrics);
 
         std::thread::Builder::new()
             .name("solana-websocket-feed".to_string())
@@ -182,6 +330,8 @@ impl SolanaWebSocketProvider {
                         write_version: worker_version,
                         healthy: worker_health,
                         confirmed_subscriptions: worker_confirmed_subscriptions,
+                        confirmed_keys: worker_confirmed_keys,
+                        metrics: worker_metrics,
                     },
                 );
             })
@@ -196,6 +346,8 @@ impl SolanaWebSocketProvider {
                 active_endpoint,
                 healthy,
                 confirmed_subscriptions,
+                confirmed_keys,
+                metrics,
             }),
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -220,6 +372,20 @@ impl SolanaWebSocketProvider {
     /// is deliberately excluded.
     pub fn confirmed_subscription_count(&self) -> usize {
         self.confirmed_subscriptions.load(Ordering::Acquire)
+    }
+
+    /// Exact set of account pubkeys whose server `accountSubscribe` ACK is
+    /// currently active on this WebSocket session.
+    pub fn confirmed_subscription_keys(&self) -> BTreeSet<Pubkey> {
+        self.confirmed_keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Snapshot of WebSocket delivery, ACK timeout, reconnect, and drop counters.
+    pub fn metrics_snapshot(&self) -> WsFeedMetrics {
+        self.metrics.snapshot()
     }
 
     fn endpoint_label(&self) -> String {
@@ -396,6 +562,31 @@ struct FeedWorkerState {
     write_version: Arc<AtomicU64>,
     healthy: Arc<std::sync::atomic::AtomicBool>,
     confirmed_subscriptions: Arc<AtomicUsize>,
+    confirmed_keys: Arc<Mutex<BTreeSet<Pubkey>>>,
+    metrics: Arc<WsMetricsCounters>,
+}
+
+fn sync_confirmed_keys(
+    confirmed_subscriptions: &AtomicUsize,
+    confirmed_keys: &Mutex<BTreeSet<Pubkey>>,
+    tasks: &HashMap<Pubkey, AccountSubscriptionTask>,
+) {
+    confirmed_subscriptions.store(tasks.len(), Ordering::Release);
+    let mut guard = confirmed_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = tasks.keys().copied().collect();
+}
+
+fn clear_confirmed_keys(
+    confirmed_subscriptions: &AtomicUsize,
+    confirmed_keys: &Mutex<BTreeSet<Pubkey>>,
+) {
+    confirmed_subscriptions.store(0, Ordering::Release);
+    confirmed_keys
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 fn run_worker(
@@ -410,6 +601,8 @@ fn run_worker(
         write_version,
         healthy,
         confirmed_subscriptions,
+        confirmed_keys,
+        metrics,
     } = state;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -418,26 +611,47 @@ fn run_worker(
         Ok(runtime) => runtime,
         Err(err) => {
             healthy.store(false, Ordering::Release);
-            confirmed_subscriptions.store(0, Ordering::Release);
+            clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
             let _ = first_ready_tx.send(Err(format!("Tokio runtime initialization failed: {err}")));
             return;
         }
     };
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async move {
+        let origin = std::time::Instant::now();
         let mut subscribed = BTreeSet::<Pubkey>::new();
         let mut log_programs = BTreeSet::<Pubkey>::new();
         let mut endpoint_index = 0usize;
-        let mut backoff = Duration::from_millis(500);
-        let mut consecutive_ws_failures = 0usize;
+        let mut endpoint_health = vec![WsEndpointHealth::default(); endpoints.len()];
+        let mut endpoint_buckets: Vec<TokenBucket> = endpoints
+            .iter()
+            .map(|endpoint| {
+                let rps = ws_provider_subscribe_rps(endpoint);
+                TokenBucket::new(rps, rps, ws_monotonic_ms(origin))
+            })
+            .collect();
+        let mut has_connected_once = false;
         let mut first_ready_tx = Some(first_ready_tx);
 
         loop {
-            let mut connected: Option<(Arc<PubsubClient>, String)> = None;
+            let mut connected: Option<(Arc<PubsubClient>, String, usize)> = None;
             let mut connection_failures = Vec::with_capacity(endpoints.len());
+            let mut all_cooling_down = true;
+            let mut min_cooldown = Duration::from_secs(15);
+            let now = std::time::Instant::now();
             for offset in 0..endpoints.len() {
                 let index = (endpoint_index + offset) % endpoints.len();
                 let endpoint = endpoints[index].clone();
+                if endpoint_health[index].is_cooling_down(now) {
+                    min_cooldown = min_cooldown.min(endpoint_health[index].remaining_cooldown(now));
+                    connection_failures.push(format!(
+                        "{}: cooling down ({}ms)",
+                        redact_url(&endpoint),
+                        endpoint_health[index].remaining_cooldown(now).as_millis()
+                    ));
+                    continue;
+                }
+                all_cooling_down = false;
                 match tokio::time::timeout(
                     Duration::from_secs(10),
                     PubsubClient::new(&endpoint),
@@ -446,7 +660,7 @@ fn run_worker(
                 {
                     Ok(Ok(client)) => {
                         endpoint_index = index;
-                        connected = Some((Arc::new(client), endpoint));
+                        connected = Some((Arc::new(client), endpoint, index));
                         break;
                     }
                     Ok(Err(err)) => {
@@ -454,14 +668,21 @@ fn run_worker(
                         // before surfacing diagnostics so API-key query values do
                         // not enter logs or the caller-visible startup error.
                         let reason = err.to_string().replace(&endpoint, &redact_url(&endpoint));
+                        let delay = endpoint_health[index]
+                            .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
+                        min_cooldown = min_cooldown.min(delay);
                         connection_failures.push(format!("{}: {reason}", redact_url(&endpoint)));
                         tracing::warn!(
                             endpoint = %redact_url(&endpoint),
                             error = %reason,
+                            cooldown_ms = delay.as_millis() as u64,
                             "WebSocket connection failed; trying next endpoint"
                         );
                     }
                     Err(_) => {
+                        let delay = endpoint_health[index]
+                            .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
+                        min_cooldown = min_cooldown.min(delay);
                         connection_failures.push(format!(
                             "{}: connection timed out after 10s",
                             redact_url(&endpoint)
@@ -469,6 +690,7 @@ fn run_worker(
                         tracing::warn!(
                             endpoint = %redact_url(&endpoint),
                             timeout_secs = 10,
+                            cooldown_ms = delay.as_millis() as u64,
                             cause = "PubsubClient::new exceeded the 10s connect timeout",
                             "WebSocket connection timed out after 10s; trying next endpoint"
                         );
@@ -476,9 +698,9 @@ fn run_worker(
                 }
             }
 
-            let Some((client, endpoint)) = connected else {
+            let Some((client, endpoint, active_idx)) = connected else {
                 healthy.store(false, Ordering::Release);
-                confirmed_subscriptions.store(0, Ordering::Release);
+                clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
                 if let Some(ready) = first_ready_tx.take() {
                     let summary = if connection_failures.is_empty() {
                         "no endpoint attempt produced a result".to_string()
@@ -490,8 +712,13 @@ fn run_worker(
                     )));
                     return;
                 }
+                let wait = if all_cooling_down {
+                    min_cooldown.clamp(Duration::from_millis(200), Duration::from_secs(15))
+                } else {
+                    Duration::from_millis(500)
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(backoff) => {},
+                    _ = tokio::time::sleep(wait) => {},
                     command = command_rx.recv() => {
                         match command {
                             None | Some(FeedCommand::Shutdown) => return,
@@ -515,15 +742,16 @@ fn run_worker(
                         }
                     }
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(15));
                 continue;
             };
 
-            backoff = Duration::from_millis(500);
             let provider_name = provider_name(&endpoint);
             let provider_id = ProviderId::new(&provider_name);
             if let Ok(mut active) = active_endpoint.lock() {
                 *active = endpoint.clone();
+            }
+            if has_connected_once {
+                metrics.reconnects.fetch_add(1, Ordering::AcqRel);
             }
 
             let (failure_tx, mut failure_rx) = tokio_mpsc::channel::<String>(128);
@@ -537,12 +765,15 @@ fn run_worker(
                 event_tx: event_tx.clone(),
                 failure_tx: failure_tx.clone(),
                 write_version: Arc::clone(&write_version),
+                ack_deadline: ws_ack_deadline(),
+                metrics: Arc::clone(&metrics),
             };
             let startup_result = async {
                 start_slot_subscription(
                     Arc::clone(&client),
                     event_tx.clone(),
                     failure_tx.clone(),
+                    Arc::clone(&metrics),
                     &mut subscription_tasks,
                 )
                 .await?;
@@ -551,6 +782,8 @@ fn run_worker(
                     subscribed.iter().copied().collect(),
                     &mut account_tasks,
                     &mut subscribed,
+                    &mut endpoint_buckets[active_idx],
+                    origin,
                 )
                 .await?;
                 // Log notifications are telemetry: a failed logsSubscribe must
@@ -586,7 +819,9 @@ fn run_worker(
                     let _ = task.await;
                 }
                 healthy.store(false, Ordering::Release);
-                confirmed_subscriptions.store(0, Ordering::Release);
+                clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
+                let _ = endpoint_health[active_idx]
+                    .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
 
                 // Before the first healthy connection, fail over across the
                 // configured providers for session-level failures (including
@@ -610,27 +845,31 @@ fn run_worker(
                 }
 
                 drop(client);
-                endpoint_index = (endpoint_index + 1) % endpoints.len();
-                consecutive_ws_failures = consecutive_ws_failures.saturating_add(1);
-                // Fail over immediately across remaining providers without sleeping.
-                // After a full provider pass, fail initial startup closed or back off
-                // before the next reconnect pass.
-                if consecutive_ws_failures >= endpoints.len() {
+                endpoint_index = (active_idx + 1) % endpoints.len();
+                let all_cooling = endpoint_health
+                    .iter()
+                    .all(|h| h.is_cooling_down(std::time::Instant::now()));
+                if all_cooling {
                     if let Some(ready) = first_ready_tx.take() {
                         let _ = ready.send(Err(format!(
                             "all configured WebSocket endpoints failed during initial subscription restore; last_error={reason}"
                         )));
                         return;
                     }
-                    consecutive_ws_failures = 0;
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(15));
+                    let wait = endpoint_health
+                        .iter()
+                        .map(|h| h.remaining_cooldown(std::time::Instant::now()))
+                        .min()
+                        .unwrap_or(Duration::from_millis(500))
+                        .clamp(Duration::from_millis(200), Duration::from_secs(15));
+                    tokio::time::sleep(wait).await;
                 }
                 continue;
             }
 
-            consecutive_ws_failures = 0;
-            confirmed_subscriptions.store(account_tasks.len(), Ordering::Release);
+            has_connected_once = true;
+            endpoint_health[active_idx].record_success();
+            sync_confirmed_keys(&confirmed_subscriptions, &confirmed_keys, &account_tasks);
             healthy.store(true, Ordering::Release);
             if let Some(ready) = first_ready_tx.take() {
                 let _ = ready.send(Ok(()));
@@ -648,7 +887,7 @@ fn run_worker(
                         match command {
                             None | Some(FeedCommand::Shutdown) => {
                                 healthy.store(false, Ordering::Release);
-                confirmed_subscriptions.store(0, Ordering::Release);
+                                clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
                                 for task in account_tasks.values() {
                                     task.join.abort();
                                 }
@@ -667,10 +906,11 @@ fn run_worker(
                                     fresh.clone(),
                                     &mut account_tasks,
                                     &mut subscribed,
+                                    &mut endpoint_buckets[active_idx],
+                                    origin,
                                 ).await {
                                     Ok(()) => {
-                                        confirmed_subscriptions
-                                            .store(account_tasks.len(), Ordering::Release);
+                                        sync_confirmed_keys(&confirmed_subscriptions, &confirmed_keys, &account_tasks);
                                         let _ = ack.send(Ok(()));
                                     }
                                     Err(reason) if is_session_level_failure(&reason) => {
@@ -703,8 +943,7 @@ fn run_worker(
                                     }
                                     subscribed.remove(&key);
                                 }
-                                confirmed_subscriptions
-                                    .store(account_tasks.len(), Ordering::Release);
+                                sync_confirmed_keys(&confirmed_subscriptions, &confirmed_keys, &account_tasks);
                                 let _ = ack.send(Ok(()));
                             }
                             Some(FeedCommand::SubscribeLogs(programs, ack)) => {
@@ -752,10 +991,13 @@ fn run_worker(
             };
 
             healthy.store(false, Ordering::Release);
-                confirmed_subscriptions.store(0, Ordering::Release);
+            clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
+            let cooldown = endpoint_health[active_idx]
+                .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
             tracing::warn!(
                 provider = %provider_name,
                 reason = %disconnect_reason,
+                cooldown_ms = cooldown.as_millis() as u64,
                 "WebSocket feed disconnected; account state requires a fresh HTTP snapshot"
             );
             let _ = send_control_event(
@@ -776,15 +1018,7 @@ fn run_worker(
                 task.abort();
             }
             drop(client);
-            endpoint_index = (endpoint_index + 1) % endpoints.len();
-            consecutive_ws_failures = consecutive_ws_failures.saturating_add(1);
-            // Rotate to the next WebSocket provider immediately on failure;
-            // back off only after cycling through all configured endpoints.
-            if consecutive_ws_failures >= endpoints.len() {
-                consecutive_ws_failures = 0;
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(15));
-            }
+            endpoint_index = (active_idx + 1) % endpoints.len();
         }
     });
 }
@@ -796,6 +1030,8 @@ struct AccountSubscriptionContext {
     event_tx: Sender<ArbResult<FeedEvent>>,
     failure_tx: tokio_mpsc::Sender<String>,
     write_version: Arc<AtomicU64>,
+    ack_deadline: Duration,
+    metrics: Arc<WsMetricsCounters>,
 }
 
 struct AccountSubscriptionTask {
@@ -812,18 +1048,84 @@ async fn start_account_subscriptions(
     keys: Vec<Pubkey>,
     tasks: &mut HashMap<Pubkey, AccountSubscriptionTask>,
     subscribed: &mut BTreeSet<Pubkey>,
+    bucket: &mut TokenBucket,
+    origin: std::time::Instant,
 ) -> Result<(), String> {
-    // Bound fan-out and pace each window. A session-level failure stops this
-    // batch immediately; retrying individual requests on the same multiplexed
-    // PubSubClient can leave cancelled request IDs behind.
+    // Bound fan-out via per-provider token bucket + configured pacing. A
+    // session-level failure stops this batch immediately; retrying individual
+    // requests on the same multiplexed PubSubClient can leave cancelled IDs.
     let provider_name = context.provider.clone();
     let mut seen = BTreeSet::new();
     let pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
     let mut terminal_failures = Vec::new();
-    let concurrency = account_subscribe_concurrency();
+    let configured_concurrency = account_subscribe_concurrency();
     let pacing_ms = account_subscribe_pacing_ms();
 
-    for window in pending_keys.chunks(concurrency) {
+    let mut offset = 0usize;
+    while offset < pending_keys.len() {
+        let now_ms = ws_monotonic_ms(origin);
+        let available = usize::try_from(bucket.available(now_ms)).unwrap_or(1);
+        if available == 0 {
+            if let Err(wait_ms) = bucket.try_reserve(1, now_ms) {
+                tokio::time::sleep(Duration::from_millis(wait_ms.clamp(10, 2_000))).await;
+                continue;
+            }
+            // Reserved 1 token cleanly: execute a 1-key batch immediately.
+            let key = pending_keys[offset];
+            offset += 1;
+            let result = start_account_subscription(context.clone(), key).await;
+            match result {
+                Ok(task) => {
+                    context
+                        .metrics
+                        .subscription_acks
+                        .fetch_add(1, Ordering::AcqRel);
+                    subscribed.insert(key);
+                    tasks.insert(key, task);
+                }
+                Err(reason) if is_session_level_failure(&reason) => {
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    tracing::warn!(
+                        provider = %provider_name,
+                        account = %key,
+                        reason = %reason,
+                        "accountSubscribe failure requires rebuilding the WebSocket session"
+                    );
+                    retain_subscription_intent(&pending_keys, subscribed);
+                    return Err(format!("{key}: {reason}"));
+                }
+                Err(reason) => {
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    terminal_failures.push(format!("{key}: {reason}"));
+                }
+            }
+            if offset < pending_keys.len() && pacing_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+            }
+            continue;
+        }
+
+        let batch_len = (pending_keys.len() - offset)
+            .min(configured_concurrency)
+            .min(available);
+        let mut reserved = 0usize;
+        for _ in 0..batch_len {
+            if bucket.try_reserve(1, ws_monotonic_ms(origin)).is_ok() {
+                reserved += 1;
+            } else {
+                break;
+            }
+        }
+        let batch_len = reserved.max(1);
+        let window = &pending_keys[offset..offset + batch_len];
+        offset += batch_len;
+
         let requests = window
             .iter()
             .copied()
@@ -841,10 +1143,18 @@ async fn start_account_subscriptions(
                 Ok(task) => {
                     // Subscription intent becomes durable only after the server
                     // acknowledges accountSubscribe.
+                    context
+                        .metrics
+                        .subscription_acks
+                        .fetch_add(1, Ordering::AcqRel);
                     subscribed.insert(key);
                     tasks.insert(key, task);
                 }
                 Err(reason) if is_session_level_failure(&reason) => {
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
                     tracing::warn!(
                         provider = %provider_name,
                         account = %key,
@@ -857,11 +1167,17 @@ async fn start_account_subscriptions(
                     retain_subscription_intent(&pending_keys, subscribed);
                     return Err(format!("{key}: {reason}"));
                 }
-                Err(reason) => terminal_failures.push(format!("{key}: {reason}")),
+                Err(reason) => {
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    terminal_failures.push(format!("{key}: {reason}"));
+                }
             }
         }
 
-        if pacing_ms > 0 {
+        if offset < pending_keys.len() && pacing_ms > 0 {
             tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
         }
     }
@@ -896,6 +1212,8 @@ async fn start_account_subscription(
         event_tx,
         failure_tx,
         write_version,
+        ack_deadline,
+        metrics,
     } = context;
     let (ready_tx, ready_rx) = oneshot::channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -905,11 +1223,8 @@ async fn start_account_subscription(
             commitment: Some(CommitmentConfig::confirmed()),
             ..RpcAccountInfoConfig::default()
         };
-        let subscription = tokio::time::timeout(
-            ACCOUNT_SUBSCRIBE_TIMEOUT,
-            client.account_subscribe(&key, Some(config)),
-        )
-        .await;
+        let subscription =
+            tokio::time::timeout(ack_deadline, client.account_subscribe(&key, Some(config))).await;
         match subscription {
             Ok(Ok((mut notifications, unsubscribe))) => {
                 let _ = ready_tx.send(Ok(()));
@@ -942,6 +1257,8 @@ async fn start_account_subscription(
                             match event_tx.try_send(event) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => {
+                                    metrics.dropped_notifications.fetch_add(1, Ordering::AcqRel);
+                                    metrics.backpressure_events.fetch_add(1, Ordering::AcqRel);
                                     let _ = failure_tx
                                         .send("WebSocket consumer queue overflowed; state is unsafe".into())
                                         .await;
@@ -961,9 +1278,10 @@ async fn start_account_subscription(
                 let _ = ready_tx.send(Err(reason));
             }
             Err(_) => {
+                metrics.ack_timeouts.fetch_add(1, Ordering::AcqRel);
                 let reason = format!(
                     "accountSubscribe acknowledgement timed out for {key} after {} seconds",
-                    ACCOUNT_SUBSCRIBE_TIMEOUT.as_secs()
+                    ack_deadline.as_secs()
                 );
                 let _ = ready_tx.send(Err(reason));
             }
@@ -1034,6 +1352,7 @@ async fn start_slot_subscription(
     client: Arc<PubsubClient>,
     event_tx: Sender<ArbResult<FeedEvent>>,
     failure_tx: tokio_mpsc::Sender<String>,
+    metrics: Arc<WsMetricsCounters>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -1048,6 +1367,8 @@ async fn start_slot_subscription(
                         }))
                         .is_err()
                     {
+                        metrics.dropped_notifications.fetch_add(1, Ordering::AcqRel);
+                        metrics.backpressure_events.fetch_add(1, Ordering::AcqRel);
                         let _ = failure_tx
                             .send("WebSocket consumer queue overflowed on slot heartbeat".into())
                             .await;
@@ -1229,10 +1550,10 @@ mod batch_tests {
 
     #[test]
     fn subscription_concurrency_and_pacing_are_bounded_and_configurable() {
-        assert_eq!(configured_account_subscribe_concurrency(None), 8);
+        assert_eq!(configured_account_subscribe_concurrency(None), 4);
         assert_eq!(configured_account_subscribe_concurrency(Some("1")), 1);
         assert_eq!(configured_account_subscribe_concurrency(Some("99")), 32);
-        assert_eq!(configured_account_subscribe_concurrency(Some("invalid")), 8);
+        assert_eq!(configured_account_subscribe_concurrency(Some("invalid")), 4);
         assert_eq!(configured_account_subscribe_concurrency(Some("0")), 1);
 
         assert_eq!(configured_account_subscribe_pacing_ms(None), 25);
@@ -1353,6 +1674,65 @@ mod batch_tests {
             }
             other => panic!("expected post-reconnect batch, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod ws_resilience_tests {
+    use super::*;
+
+    #[test]
+    fn provider_subscribe_rps_uses_documented_rates_with_safety_margin() {
+        assert_eq!(
+            ws_provider_subscribe_rps("wss://mainnet.helius-rpc.com/?api-key=x"),
+            8
+        );
+        assert_eq!(
+            ws_provider_subscribe_rps("wss://solana-mainnet-fra.streaming.alchemy.com/v2/x"),
+            12
+        );
+        assert_eq!(
+            ws_provider_subscribe_rps("wss://api.mainnet-beta.solana.com"),
+            8
+        );
+        assert_eq!(ws_provider_subscribe_rps("wss://unknown-ws.example.io"), 2);
+    }
+
+    #[test]
+    fn ws_ack_deadline_clamps_within_bounds() {
+        assert_eq!(configured_ws_ack_deadline(None), Duration::from_secs(15));
+        assert_eq!(
+            configured_ws_ack_deadline(Some("500")),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            configured_ws_ack_deadline(Some("99999")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            configured_ws_ack_deadline(Some("7500")),
+            Duration::from_millis(7_500)
+        );
+    }
+
+    #[test]
+    fn ws_endpoint_health_tracks_retry_budget_backoff_and_recovery() {
+        let mut health = WsEndpointHealth::default();
+        let mut now = std::time::Instant::now();
+        assert!(!health.is_cooling_down(now));
+        for _ in 0..DEFAULT_WS_RETRY_BUDGET {
+            let delay = health.record_failure(now, 42);
+            assert!(delay >= Duration::from_millis(500));
+            assert!(health.is_cooling_down(now));
+            now += delay + Duration::from_millis(1);
+        }
+        // Once retry budget is exhausted, extended cooldown (>= 15s) applies.
+        let exhausted_delay = health.record_failure(now, 42);
+        assert!(exhausted_delay >= Duration::from_secs(15));
+        health.record_success();
+        assert_eq!(health.consecutive_failures, 0);
+        assert_eq!(health.retry_budget_remaining, DEFAULT_WS_RETRY_BUDGET);
+        assert!(!health.is_cooling_down(now));
     }
 }
 
