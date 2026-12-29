@@ -34,16 +34,20 @@ pub(crate) fn dead_pool_pubkey_from_reason(reason: &str, candidate: &Candidate) 
     None
 }
 
-pub(crate) fn candidate_has_active_dead_pool(
+pub(crate) fn candidate_dead_pool_retry_at(
     candidate: &Candidate,
     dead_pools: &mut HashMap<Pubkey, Instant>,
     now: Instant,
-) -> bool {
+) -> Option<Instant> {
     dead_pools.retain(|_, expires_at| *expires_at > now);
     candidate
         .route_hops
         .iter()
-        .any(|hop| dead_pools.contains_key(&hop.pool))
-        || dead_pools.contains_key(&candidate.pool_a)
-        || dead_pools.contains_key(&candidate.pool_b)
+        .map(|hop| dead_pools.get(&hop.pool).copied())
+        .chain([
+            dead_pools.get(&candidate.pool_a).copied(),
+            dead_pools.get(&candidate.pool_b).copied(),
+        ])
+        .flatten()
+        .min()
 }

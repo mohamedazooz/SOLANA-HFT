@@ -1277,9 +1277,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             for route_index in due {
                 deferred_route_retries.remove(&route_index);
                 if candidates.get(route_index).is_some() {
+                    // Timer expiry only makes the route eligible for another
+                    // precheck; it is not validated until that precheck passes.
                     dirty_routes.insert(route_index);
                     dirty_since.entry(route_index).or_insert(now_loop);
-                    candidate_lifecycle.note_validated(route_index);
                 }
             }
         }
@@ -2671,10 +2672,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 let Some(candidate) = candidates.get(route_index).cloned() else {
                     continue;
                 };
-                if candidate_has_active_dead_pool(&candidate, &mut dead_pools, Instant::now()) {
+                if let Some(retry_at) =
+                    candidate_dead_pool_retry_at(&candidate, &mut dead_pools, Instant::now())
+                {
                     dead_pool_skipped_reevals = dead_pool_skipped_reevals.saturating_add(1);
-                    deferred_route_retries
-                        .insert(route_index, Instant::now() + Duration::from_secs(5));
+                    deferred_route_retries.insert(route_index, retry_at);
                     candidate_lifecycle.note_deferred(route_index);
                     continue;
                 }
@@ -2695,8 +2697,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                             }
                             Err(_reason) => {
                                 filter_precheck_skipped = filter_precheck_skipped.saturating_add(1);
+                                // WS updates re-dirty the route immediately. Keep a
+                                // bounded fallback retry for missed notifications without
+                                // cycling every second while the bridge is stale.
                                 deferred_route_retries
-                                    .insert(route_index, Instant::now() + Duration::from_secs(1));
+                                    .insert(route_index, Instant::now() + Duration::from_secs(5));
                                 candidate_lifecycle.note_deferred(route_index);
                                 continue;
                             }

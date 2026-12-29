@@ -33,8 +33,13 @@ jobs:
       - name: Formatting Check
         run: cargo fmt --all -- --check
       - name: Forbid unsafe code
+        # Production code must stay unsafe-free (also enforced by
+        # #![forbid(unsafe_code)] at crate roots). Test-only files under
+        # tests/ are exempt: crates/arb-strategy/tests/boundary_perf.rs
+        # legitimately needs a counting GlobalAlloc to assert the
+        # zero-allocation hot-path contract, which is impossible in safe Rust.
         run: |
-          if grep -rnE '^[[:space:]]*unsafe[[:space:]]*(\{|fn|impl|trait)' crates apps --include='*.rs'; then
+          if grep -rnE '^[[:space:]]*unsafe[[:space:]]*(\{|fn|impl|trait)' crates apps --include='*.rs' | grep -vE '/tests/[^/]+\.rs'; then
             echo "::error::unsafe code is forbidden in this workspace (see #![forbid(unsafe_code)] crate roots)"
             exit 1
           fi

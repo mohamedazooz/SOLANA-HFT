@@ -14,7 +14,7 @@ mod ws;
 
 #[allow(unused_imports)]
 pub(super) use dead_pool::{
-    candidate_has_active_dead_pool, dead_pool_pubkey_from_reason, is_dead_pool_rejection_code,
+    candidate_dead_pool_retry_at, dead_pool_pubkey_from_reason, is_dead_pool_rejection_code,
 };
 #[allow(unused_imports)]
 pub(super) use report::discovery_funnel_counts;

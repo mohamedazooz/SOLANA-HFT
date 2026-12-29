@@ -1758,20 +1758,20 @@ fn dead_pool_blacklist_quarantines_only_offending_pool_and_expires() {
     let now = Instant::now();
     let mut blacklist = HashMap::new();
     blacklist.insert(dead_pool, now + Duration::from_secs(60));
-    assert!(super::run::candidate_has_active_dead_pool(
-        &candidate,
-        &mut blacklist,
-        now
-    ));
+    assert_eq!(
+        super::run::candidate_dead_pool_retry_at(&candidate, &mut blacklist, now),
+        Some(now + Duration::from_secs(60))
+    );
     assert!(blacklist.contains_key(&dead_pool));
     assert!(!blacklist.contains_key(&healthy_pool));
 
     // After TTL expiry, the pool is evicted and eligible again.
-    assert!(!super::run::candidate_has_active_dead_pool(
+    assert!(super::run::candidate_dead_pool_retry_at(
         &candidate,
         &mut blacklist,
         now + Duration::from_secs(61)
-    ));
+    )
+    .is_none());
     assert!(blacklist.is_empty());
 }
 
