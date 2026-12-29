@@ -296,23 +296,23 @@ impl Bot {
             }
         };
 
-        // Calculate per-component deviations for metrics
-        let actual_fee = reconciled.meta_fee_lamports as i64;
-        let actual_tip = reconciled.tip_lamports as i64;
-        let actual_rent = reconciled.ata_rent_delta_lamports as i64;
-
+        // Calculate per-component deviations for metrics in i128, then
+        // saturate into the i64 metric gauges. Plain `as i64` casts wrap
+        // (u64 fee > i64::MAX becomes negative; i128 rent delta truncates),
+        // which would flip deviation signs and poison cumulative metrics.
         // Expected components (from pending submission: cost_lamports includes
         // base signature fee + priority fee + tip, whereas meta.fee is base signature fee + priority fee).
         let expected_meta_fee = pending
             .cost_lamports
-            .saturating_sub(pending.expected_tip_lamports) as i64;
-        let expected_tip = pending.expected_tip_lamports as i64;
-        let expected_rent = 0i64; // existing ATAs have no rent; new ATA rent is tracked via ata_rent delta
-
-        // Calculate deviations (i64)
-        let fee_deviation = actual_fee.saturating_sub(expected_meta_fee);
-        let tip_deviation = actual_tip.saturating_sub(expected_tip);
-        let rent_deviation = actual_rent.saturating_sub(expected_rent);
+            .saturating_sub(pending.expected_tip_lamports);
+        let fee_deviation = saturating_i64_from_i128(
+            i128::from(reconciled.meta_fee_lamports) - i128::from(expected_meta_fee),
+        );
+        let tip_deviation = saturating_i64_from_i128(
+            i128::from(reconciled.tip_lamports) - i128::from(pending.expected_tip_lamports),
+        );
+        // Existing ATAs have no rent; new ATA rent is tracked via ata_rent delta.
+        let rent_deviation = saturating_i64_from_i128(reconciled.ata_rent_delta_lamports);
 
         if reconciled.block_time_ms > now_ms().saturating_add(60_000) {
             return Err("finalized transaction blockTime is unexpectedly in the future".into());
@@ -888,6 +888,14 @@ fn signed_deviation(actual: Option<u64>, expected: Option<u64>) -> Option<i64> {
     i64::try_from(delta).ok()
 }
 
+/// Clamp an i128 amount into the i64 metric-gauge range instead of letting
+/// an `as i64` cast wrap/truncate. Saturation preserves the sign, so a
+/// pathological fee/rent magnitude saturates the gauge rather than
+/// flipping the deviation sign.
+fn saturating_i64_from_i128(value: i128) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+}
+
 fn signed_unit_deviation(actual: Option<u64>, expected: Option<u64>) -> Option<i128> {
     Some(i128::from(actual?) - i128::from(expected?))
 }
@@ -926,6 +934,22 @@ mod tests {
             super::sum_expected_fee_component(&entries, FeeComponent::DexFee).unwrap(),
             Some(17)
         );
+    }
+
+    #[test]
+    fn saturating_deviation_clamps_instead_of_wrapping() {
+        // `u64::MAX as i64` wraps to -1; the saturating conversion must
+        // instead clamp to i64::MAX and preserve the deviation sign.
+        assert_eq!(
+            super::saturating_i64_from_i128(i128::from(u64::MAX)),
+            i64::MAX
+        );
+        assert_eq!(
+            super::saturating_i64_from_i128(-i128::from(u64::MAX)),
+            i64::MIN
+        );
+        assert_eq!(super::saturating_i64_from_i128(-42), -42);
+        assert_eq!(super::saturating_i64_from_i128(0), 0);
     }
 
     #[test]

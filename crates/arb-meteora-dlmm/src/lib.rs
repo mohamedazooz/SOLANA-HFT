@@ -10,8 +10,10 @@
 //!   never opens an RPC/WebSocket connection.
 //! - Missing, stale, or unsupported state is rejected explicitly.
 //! - Token-2022 transfer fees are supported (handled inside `commons` from mint
-//!   bytes); only fully revoked hooks are accepted; active hooks reject because swap2
-//!   instruction with hook remaining-accounts it cannot quote for.
+//!   bytes); fully revoked hooks are inert. Active hooks are quoted only when
+//!   their `ExtraAccountMetaList` is present in the snapshot and fully
+//!   resolvable; the `swap2` builder then emits the hook remaining accounts
+//!   (fail-closed: any missing/undecodable/unresolvable list rejects).
 //! - Swap instructions are built exclusively from state that was quoted; a
 //!   digest drift between quote-time and build-time state is a hard error.
 
@@ -27,7 +29,10 @@ use arb_types::{
 use commons::dlmm::accounts::{BinArray, BinArrayBitmapExtension, LbPair};
 use commons::dlmm::client::accounts::{Swap as SwapAccounts, Swap2 as Swap2Accounts};
 use commons::dlmm::client::args::{Swap, Swap2};
-use commons::dlmm::types::{ActivationType, PairStatus, PairType, RemainingAccountsInfo};
+use commons::dlmm::types::{
+    AccountsType, ActivationType, PairStatus, PairType, RemainingAccountsInfo,
+    RemainingAccountsSlice,
+};
 use commons::dlmm::ID as DLMM_PROGRAM_ID;
 use commons::{
     calculate_transfer_fee_excluded_amount, calculate_transfer_fee_included_amount,
@@ -48,6 +53,394 @@ use std::collections::HashMap;
 fn transfer_hook_is_fully_revoked(hook: &TransferHook) -> bool {
     Option::<Pubkey>::from(hook.authority).is_none()
         && Option::<Pubkey>::from(hook.program_id).is_none()
+}
+
+/// The hook program that would fire for this mint, if any.
+///
+/// `None` covers both "no `TransferHook` extension" and the revoked case
+/// (zero program id): the token program never invokes a hook without a
+/// program, so the mint is hook-free on the transfer path.
+fn active_transfer_hook_program(mint_data: &[u8]) -> ArbResult<Option<Pubkey>> {
+    let unpacked = StateWithExtensions::<Mint>::unpack(mint_data).map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_transfer_hook_lookup",
+            reason: format!("{e}"),
+        })
+    })?;
+    let extension_types = unpacked.get_extension_types().map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_transfer_hook_lookup_extensions",
+            reason: format!("{e}"),
+        })
+    })?;
+    if !extension_types.contains(&ExtensionType::TransferHook) {
+        return Ok(None);
+    }
+    let hook = unpacked.get_extension::<TransferHook>().map_err(|e| {
+        ArbError::Decode(DecodeError::Malformed {
+            field: "mint_transfer_hook",
+            reason: format!("{e}"),
+        })
+    })?;
+    Ok(Option::<Pubkey>::from(hook.program_id))
+}
+
+/// PDA of a mint's `ExtraAccountMetaList` validation account.
+///
+/// Derivation verified against `spl-transfer-hook-interface`
+/// (`get_extra_account_metas_address`): seeds `["extra-account-metas", mint]`
+/// under the *hook program* — not the Token-2022 program.
+fn extra_account_metas_address(mint: &Pubkey, hook_program: &Pubkey) -> Pubkey {
+    Pubkey::find_program_address(
+        &[b"extra-account-metas".as_slice(), mint.as_ref()],
+        hook_program,
+    )
+    .0
+}
+
+/// `spl-transfer-hook-interface` `ExecuteInstruction` TLV discriminator:
+/// first 8 bytes of `sha256("spl-transfer-hook-interface:execute")`
+/// (`SplDiscriminate` hash input in that crate, 0.9/0.10).
+const TRANSFER_HOOK_EXECUTE_DISCRIMINATOR: [u8; 8] = [105, 37, 101, 197, 75, 251, 102, 26];
+
+/// On-wire size of one `ExtraAccountMeta` (`spl-tlv-account-resolution`):
+/// 1 discriminator + 32 address_config + 1 is_signer + 1 is_writable.
+const EXTRA_ACCOUNT_META_LEN: usize = 35;
+
+/// One raw `ExtraAccountMeta` decoded from an `ExtraAccountMetaList` TLV value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawExtraAccountMeta {
+    discriminator: u8,
+    address_config: [u8; 32],
+    is_signer: bool,
+    is_writable: bool,
+}
+
+/// Decode the `Execute` entry of an `ExtraAccountMetaList` account.
+///
+/// Layout assumed (and therefore a documented risk, see task report): the
+/// account is a `spl-type-length-value` stream — repeated entries of
+/// 8-byte discriminator + `u32` little-endian length + value. The first
+/// entry whose discriminator is the transfer-hook `Execute` discriminator
+/// must be that instruction's `ExtraAccountMeta` slice (`35`-byte items).
+/// Anything else (no such entry, truncated entry, length not a multiple of
+/// 35, a boolean byte other than 0/1) is undecodable and rejects.
+fn decode_extra_account_metas(data: &[u8]) -> ArbResult<Vec<RawExtraAccountMeta>> {
+    let undecodable = |reason: &str| {
+        ArbError::Risk(RiskRejection::PoolState(format!(
+            "transfer-hook ExtraAccountMetaList is undecodable: {reason}"
+        )))
+    };
+    let mut offset = 0usize;
+    loop {
+        let header_end = offset
+            .checked_add(12)
+            .ok_or_else(|| undecodable("offset overflow"))?;
+        if header_end > data.len() {
+            return Err(undecodable("missing Execute TLV entry"));
+        }
+        let discriminator: [u8; 8] = data[offset..offset + 8]
+            .try_into()
+            .map_err(|_| undecodable("truncated discriminator"))?;
+        let value_len = u32::from_le_bytes(
+            data[offset + 8..offset + 12]
+                .try_into()
+                .map_err(|_| undecodable("truncated length"))?,
+        ) as usize;
+        let value_start = header_end;
+        let value_end = value_start
+            .checked_add(value_len)
+            .ok_or_else(|| undecodable("length overflow"))?;
+        if value_end > data.len() {
+            return Err(undecodable("TLV value extends past account data"));
+        }
+        if discriminator == TRANSFER_HOOK_EXECUTE_DISCRIMINATOR {
+            let value = &data[value_start..value_end];
+            if !value.len().is_multiple_of(EXTRA_ACCOUNT_META_LEN) {
+                return Err(undecodable(
+                    "Execute value length is not a multiple of the ExtraAccountMeta size",
+                ));
+            }
+            let mut metas = Vec::with_capacity(value.len() / EXTRA_ACCOUNT_META_LEN);
+            for chunk in value.as_chunks::<EXTRA_ACCOUNT_META_LEN>().0 {
+                let (is_signer, is_writable) = match (chunk[33], chunk[34]) {
+                    (0, 0) => (false, false),
+                    (1, 0) => (true, false),
+                    (0, 1) => (false, true),
+                    (1, 1) => (true, true),
+                    _ => return Err(undecodable("is_signer/is_writable byte is not 0 or 1")),
+                };
+                let mut address_config = [0u8; 32];
+                address_config.copy_from_slice(&chunk[1..33]);
+                metas.push(RawExtraAccountMeta {
+                    discriminator: chunk[0],
+                    address_config,
+                    is_signer,
+                    is_writable,
+                });
+            }
+            return Ok(metas);
+        }
+        if discriminator == [0u8; 8] && value_len == 0 {
+            return Err(undecodable("missing Execute TLV entry"));
+        }
+        offset = value_end;
+    }
+}
+
+/// One seed configuration unpacked from a 32-byte `address_config`
+/// (`spl-tlv-account-resolution` `Seed` wire format).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HookSeed {
+    Literal(Vec<u8>),
+    InstructionData {
+        index: u8,
+        length: u8,
+    },
+    AccountKey {
+        index: u8,
+    },
+    AccountData {
+        account_index: u8,
+        data_index: u8,
+        length: u8,
+    },
+}
+
+fn unpack_hook_seeds(address_config: &[u8; 32]) -> ArbResult<Vec<HookSeed>> {
+    let undecodable = |reason: &str| {
+        ArbError::Risk(RiskRejection::PoolState(format!(
+            "transfer-hook PDA seed configuration is undecodable: {reason}"
+        )))
+    };
+    let mut seeds = Vec::new();
+    let mut i = 0usize;
+    while i < 32 {
+        match address_config[i] {
+            0 => break,
+            1 => {
+                if i + 1 >= 32 {
+                    return Err(undecodable("literal seed is missing its length byte"));
+                }
+                let len = address_config[i + 1] as usize;
+                let end = i + 2 + len;
+                if end > 32 {
+                    return Err(undecodable("literal seed extends past the address config"));
+                }
+                seeds.push(HookSeed::Literal(address_config[i + 2..end].to_vec()));
+                i = end;
+            }
+            2 => {
+                if i + 2 >= 32 {
+                    return Err(undecodable("instruction-data seed is truncated"));
+                }
+                seeds.push(HookSeed::InstructionData {
+                    index: address_config[i + 1],
+                    length: address_config[i + 2],
+                });
+                i += 3;
+            }
+            3 => {
+                if i + 1 >= 32 {
+                    return Err(undecodable("account-key seed is truncated"));
+                }
+                seeds.push(HookSeed::AccountKey {
+                    index: address_config[i + 1],
+                });
+                i += 2;
+            }
+            4 => {
+                if i + 3 >= 32 {
+                    return Err(undecodable("account-data seed is truncated"));
+                }
+                seeds.push(HookSeed::AccountData {
+                    account_index: address_config[i + 1],
+                    data_index: address_config[i + 2],
+                    length: address_config[i + 3],
+                });
+                i += 4;
+            }
+            other => return Err(undecodable(&format!("unknown seed discriminator {other}"))),
+        }
+    }
+    Ok(seeds)
+}
+
+/// Resolution context mirroring `spl-transfer-hook-interface`'s off-chain
+/// `add_extra_account_metas_for_execute`: the `Execute` instruction accounts
+/// are `[source, mint, destination, authority, validation_account]`, and
+/// each resolved extra account is appended for later seed references.
+struct HookResolveContext {
+    hook_program: Pubkey,
+    /// `Execute` instruction data (discriminator + amount). `amount_known`
+    /// is false for the pool-to-user (output) leg, whose gross transfer
+    /// amount is not known off-chain; any seed referencing the amount
+    /// bytes then rejects instead of resolving against a guessed amount.
+    execute_data: Vec<u8>,
+    amount_known: bool,
+    accounts: Vec<HookContextAccount>,
+}
+
+#[derive(Clone)]
+struct HookContextAccount {
+    pubkey: Pubkey,
+    data: Option<Vec<u8>>,
+}
+
+impl HookResolveContext {
+    fn account(&self, index: usize) -> ArbResult<&HookContextAccount> {
+        self.accounts.get(index).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(format!(
+                "transfer-hook seed references account index {index}, which is not resolved"
+            )))
+        })
+    }
+
+    fn instruction_slice(&self, index: u8, length: u8) -> ArbResult<&[u8]> {
+        let start = index as usize;
+        let end = start + length as usize;
+        if !self.amount_known && start < self.execute_data.len() && end > 8 {
+            return Err(ArbError::Risk(RiskRejection::PoolState(
+                "transfer-hook seed depends on the transfer amount, which is \
+                 unknown for the pool-to-user leg; refusing to guess"
+                    .into(),
+            )));
+        }
+        self.execute_data.get(start..end).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(
+                "transfer-hook seed extends past the Execute instruction data".into(),
+            ))
+        })
+    }
+
+    fn account_data_slice(
+        &self,
+        account_index: u8,
+        data_index: u8,
+        length: u8,
+    ) -> ArbResult<&[u8]> {
+        let account = self.account(account_index as usize)?;
+        let data = account.data.as_deref().ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(format!(
+                "transfer-hook seed needs account data for {}, which is not in the snapshot",
+                account.pubkey
+            )))
+        })?;
+        let start = data_index as usize;
+        let end = start + length as usize;
+        data.get(start..end).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(
+                "transfer-hook seed extends past the referenced account data".into(),
+            ))
+        })
+    }
+
+    fn resolve_seeds(&self, seeds: &[HookSeed]) -> ArbResult<Vec<Vec<u8>>> {
+        let mut resolved = Vec::with_capacity(seeds.len());
+        for seed in seeds {
+            match seed {
+                HookSeed::Literal(bytes) => resolved.push(bytes.clone()),
+                HookSeed::InstructionData { index, length } => {
+                    resolved.push(self.instruction_slice(*index, *length)?.to_vec());
+                }
+                HookSeed::AccountKey { index } => {
+                    resolved.push(self.account(*index as usize)?.pubkey.to_bytes().to_vec());
+                }
+                HookSeed::AccountData {
+                    account_index,
+                    data_index,
+                    length,
+                } => {
+                    resolved.push(
+                        self.account_data_slice(*account_index, *data_index, *length)?
+                            .to_vec(),
+                    );
+                }
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn resolve_pda(&self, program: &Pubkey, seeds: &[HookSeed]) -> ArbResult<Pubkey> {
+        let owned = self.resolve_seeds(seeds)?;
+        let seed_refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        Pubkey::try_find_program_address(&seed_refs, program)
+            .map(|(pubkey, _bump)| pubkey)
+            .ok_or_else(|| {
+                ArbError::Risk(RiskRejection::PoolState(
+                    "transfer-hook PDA derivation failed (seed too long or unbumpable)".into(),
+                ))
+            })
+    }
+
+    fn resolve_pubkey_data(&self, address_config: &[u8; 32]) -> ArbResult<Pubkey> {
+        let reject = |reason: &str| ArbError::Risk(RiskRejection::PoolState(reason.to_string()));
+        match address_config[0] {
+            1 => {
+                let bytes = self.instruction_slice(address_config[1], 32)?;
+                let mut key = [0u8; 32];
+                key.copy_from_slice(bytes);
+                Ok(Pubkey::new_from_array(key))
+            }
+            2 => {
+                let bytes = self.account_data_slice(address_config[1], address_config[2], 32)?;
+                let mut key = [0u8; 32];
+                key.copy_from_slice(bytes);
+                Ok(Pubkey::new_from_array(key))
+            }
+            _ => Err(reject(
+                "transfer-hook pubkey-data discriminator is not InstructionData/AccountData",
+            )),
+        }
+    }
+
+    /// Resolve one raw meta, mirroring `ExtraAccountMeta::resolve` in
+    /// `spl-tlv-account-resolution` (discriminator 0 = static, 1 = PDA on the
+    /// hook program, 2 = pubkey-data, >=128 = PDA on the program at that
+    /// context-account index).
+    fn resolve_meta(
+        &self,
+        meta: &RawExtraAccountMeta,
+        initial_account_count: usize,
+    ) -> ArbResult<AccountMeta> {
+        let pubkey = match meta.discriminator {
+            0 => Pubkey::new_from_array(meta.address_config),
+            1 => {
+                let seeds = unpack_hook_seeds(&meta.address_config)?;
+                self.resolve_pda(&self.hook_program, &seeds)?
+            }
+            2 => self.resolve_pubkey_data(&meta.address_config)?,
+            disc if disc >= 128 => {
+                let program_index = (disc - 128) as usize;
+                let program = self.account(program_index)?.pubkey;
+                let seeds = unpack_hook_seeds(&meta.address_config)?;
+                self.resolve_pda(&program, &seeds)?
+            }
+            other => {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "transfer-hook ExtraAccountMeta discriminator {other} is unsupported"
+                ))));
+            }
+        };
+        let (mut is_signer, mut is_writable) = (meta.is_signer, meta.is_writable);
+        // De-escalation, mirroring `add_extra_account_metas_for_execute`:
+        // every initial Execute account is read-only and non-signing, so a
+        // resolved meta naming one of them must not escalate privileges.
+        if self
+            .accounts
+            .iter()
+            .take(initial_account_count)
+            .any(|account| account.pubkey == pubkey)
+        {
+            is_signer = false;
+            is_writable = false;
+        }
+        Ok(AccountMeta {
+            pubkey,
+            is_signer,
+            is_writable,
+        })
+    }
 }
 
 pub mod pda;
@@ -247,8 +640,13 @@ pub struct MeteoraDlmmAdapter {
 }
 
 impl MeteoraDlmmAdapter {
+    /// Default classic DLMM (`lb_clmm`) program ID used by the `mainnet`
+    /// adapter constructors.
     pub const DEFAULT_PROGRAM_ID: Pubkey = DLMM_PROGRAM_ID;
 
+    /// Create an adapter bound to `program_id` with a directional bin-array
+    /// take count, a hard cap on bin arrays touched per swap, and a maximum
+    /// snapshot slot spread for quoting.
     pub fn new(
         program_id: Pubkey,
         bin_array_take_count: u8,
@@ -443,11 +841,7 @@ impl MeteoraDlmmAdapter {
         swap_for_y: SwapForY,
     ) -> ArbResult<Vec<Pubkey>> {
         let state = self.load_quote_state(pool, view, swap_for_y)?;
-        Ok(Self::required_account_list(
-            pool,
-            &state,
-            &state.bin_array_keys,
-        ))
+        Self::required_account_list(pool, &state, &state.bin_array_keys)
     }
 
     fn required_bin_array_keys_with_take(
@@ -629,7 +1023,18 @@ impl MeteoraDlmmAdapter {
                             reason: format!("{}: {error}", snap.pubkey),
                         })
                     })?;
-                    if !transfer_hook_is_fully_revoked(hook) {
+                    if transfer_hook_is_fully_revoked(hook) {
+                        // Inert: no hook program will fire (revoked logic,
+                        // unchanged). The mint stays hook-free.
+                    } else if Option::<Pubkey>::from(hook.program_id).is_some()
+                        && *expected_owner == spl_token_2022::ID
+                    {
+                        // Active hook on a Token-2022 mint: admitted past
+                        // decode only so the fail-closed ExtraAccountMetaList
+                        // checks in the quote/builder paths can run. A hook
+                        // whose program is zero (authority-only) still
+                        // rejects below, exactly as before.
+                    } else {
                         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                             "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
                             snap.pubkey
@@ -787,7 +1192,7 @@ impl MeteoraDlmmAdapter {
         pool: &Pubkey,
         state: &QuoteState,
         bin_array_keys: &[Pubkey],
-    ) -> Vec<Pubkey> {
+    ) -> ArbResult<Vec<Pubkey>> {
         let mut accounts = vec![
             *pool,
             state.lb_pair.token_x_mint,
@@ -799,8 +1204,81 @@ impl MeteoraDlmmAdapter {
         if state.bitmap_ext_present {
             accounts.push(state.bitmap_ext_key);
         }
+        // Active-hook validation accounts are quote inputs: listing them
+        // here makes quote_account_keys/discovery fetch them and puts them
+        // under quote-provenance digests, so a drifted meta list cannot be
+        // swapped in at build time.
+        for (mint, mint_account) in [
+            (state.lb_pair.token_x_mint, &state.mint_x),
+            (state.lb_pair.token_y_mint, &state.mint_y),
+        ] {
+            if let Some(hook_program) = active_transfer_hook_program(&mint_account.data)? {
+                accounts.push(extra_account_metas_address(&mint, &hook_program));
+            }
+        }
         accounts.extend_from_slice(bin_array_keys);
-        accounts
+        Ok(accounts)
+    }
+
+    /// Fetch and structurally decode the `ExtraAccountMetaList` for a mint
+    /// with an active hook. Missing, wrong-owner, or undecodable lists
+    /// reject; hook-free mints (including revoked hooks) return `None`.
+    fn transfer_hook_meta_list(
+        &self,
+        view: &SnapshotView,
+        mint: &Pubkey,
+        mint_data: &[u8],
+    ) -> ArbResult<Option<(Pubkey, Pubkey, Vec<RawExtraAccountMeta>)>> {
+        let Some(hook_program) = active_transfer_hook_program(mint_data)? else {
+            return Ok(None);
+        };
+        let validation_account = extra_account_metas_address(mint, &hook_program);
+        let snap = view.get(&validation_account).ok_or_else(|| {
+            ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} has an active transfer-hook but its ExtraAccountMetaList \
+                 PDA {validation_account} is missing from the snapshot"
+            )))
+        })?;
+        if snap.pubkey != validation_account {
+            return Err(ArbError::Protocol(format!(
+                "transfer-hook ExtraAccountMetaList snapshot key mismatch: expected \
+                 {validation_account}, got {}",
+                snap.pubkey
+            )));
+        }
+        if snap.owner != hook_program {
+            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                "mint {mint} transfer-hook ExtraAccountMetaList {validation_account} \
+                 owner mismatch: expected hook program {hook_program}, got {}",
+                snap.owner
+            ))));
+        }
+        let metas = decode_extra_account_metas(&snap.data).map_err(|error| match error {
+            ArbError::Risk(RiskRejection::PoolState(reason)) => {
+                ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} transfer-hook ExtraAccountMetaList {validation_account}: {reason}"
+                )))
+            }
+            other => other,
+        })?;
+        Ok(Some((hook_program, validation_account, metas)))
+    }
+
+    /// Quote-time gate for active hooks: their meta lists must be present
+    /// and decodable in the quoted snapshot (resolution happens again,
+    /// with leg context, in the builder).
+    fn validate_active_transfer_hook_lists(
+        &self,
+        state: &QuoteState,
+        view: &SnapshotView,
+    ) -> ArbResult<()> {
+        for (mint, mint_account) in [
+            (state.lb_pair.token_x_mint, &state.mint_x),
+            (state.lb_pair.token_y_mint, &state.mint_y),
+        ] {
+            self.transfer_hook_meta_list(view, &mint, &mint_account.data)?;
+        }
+        Ok(())
     }
 
     fn optional_bitmap_extension(
@@ -1396,6 +1874,73 @@ fn amount_in_for_out(amount_out: u64, price: u128, swap_for_y: bool) -> Option<u
     u64::try_from(raw).ok()
 }
 
+impl MeteoraDlmmAdapter {
+    /// Resolve the remaining accounts for one mint's transfer-hook leg, or
+    /// `None` when the mint is hook-free (classic token program, no
+    /// extension, or a revoked/zero hook program).
+    ///
+    /// Mirrors the pinned `commons` helper semantics
+    /// (`get_extra_account_metas_for_transfer_hook` in
+    /// `commons/src/token_2022.rs` @1532e540): the resolved extra metas are
+    /// followed by the hook program and the validation account, both
+    /// read-only. Unlike that RPC helper, resolution here is pure over the
+    /// snapshot view and rejects anything it cannot fully resolve —
+    /// including amount-dependent seeds on the pool-to-user leg.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_transfer_hook_leg(
+        &self,
+        view: &SnapshotView,
+        mint: &Pubkey,
+        token_program: &Pubkey,
+        source: &Pubkey,
+        destination: &Pubkey,
+        authority: &Pubkey,
+        amount: Option<u64>,
+    ) -> ArbResult<Option<Vec<AccountMeta>>> {
+        if *token_program != spl_token_2022::ID {
+            return Ok(None);
+        }
+        let mint_snap = view.require(mint)?;
+        let Some((hook_program, validation_account, raw_metas)) =
+            self.transfer_hook_meta_list(view, mint, &mint_snap.data)?
+        else {
+            return Ok(None);
+        };
+        let context_account = |pubkey: &Pubkey| HookContextAccount {
+            pubkey: *pubkey,
+            data: view.get(pubkey).map(|snap| snap.data.to_vec()),
+        };
+        let initial_accounts = [
+            context_account(source),
+            context_account(mint),
+            context_account(destination),
+            context_account(authority),
+            context_account(&validation_account),
+        ];
+        let initial_account_count = initial_accounts.len();
+        let mut execute_data = TRANSFER_HOOK_EXECUTE_DISCRIMINATOR.to_vec();
+        execute_data.extend_from_slice(&amount.unwrap_or(0).to_le_bytes());
+        let mut context = HookResolveContext {
+            hook_program,
+            execute_data,
+            amount_known: amount.is_some(),
+            accounts: initial_accounts.to_vec(),
+        };
+        let mut metas = Vec::with_capacity(raw_metas.len() + 2);
+        for raw in &raw_metas {
+            let meta = context.resolve_meta(raw, initial_account_count)?;
+            context.accounts.push(HookContextAccount {
+                pubkey: meta.pubkey,
+                data: view.get(&meta.pubkey).map(|snap| snap.data.to_vec()),
+            });
+            metas.push(meta);
+        }
+        metas.push(AccountMeta::new_readonly(hook_program, false));
+        metas.push(AccountMeta::new_readonly(validation_account, false));
+        Ok(Some(metas))
+    }
+}
+
 impl DexAdapter for MeteoraDlmmAdapter {
     fn analytic_curve_profile_rejection_reason(
         &self,
@@ -1877,6 +2422,17 @@ impl DexAdapter for MeteoraDlmmAdapter {
             lb_pair.reserve_y,
             lb_pair.oracle,
         ];
+        // Best-effort discovery: when a mint snapshot is already in the
+        // bootstrap view and carries an active hook, its ExtraAccountMetaList
+        // PDA is a required key for any later quote/build. Undecodable
+        // bootstrap mints are left to the quote path, which rejects them.
+        for mint in [lb_pair.token_x_mint, lb_pair.token_y_mint] {
+            if let Some(mint_snap) = bootstrap.get(&mint) {
+                if let Ok(Some(hook_program)) = active_transfer_hook_program(&mint_snap.data) {
+                    required.push(extra_account_metas_address(&mint, &hook_program));
+                }
+            }
+        }
         let mut optional = Vec::new();
         match self.required_bin_array_keys(pool, &lb_pair, bitmap_ext.as_ref(), swap_for_y) {
             Ok(initial_bin_array_keys) => {
@@ -1971,9 +2527,10 @@ impl DexAdapter for MeteoraDlmmAdapter {
         ) = loop {
             let state = self.load_quote_state_with_take(pool, view, swap_for_y, take_count)?;
             validate_quote_preconditions(pool, &state.lb_pair, &view.clock)?;
+            self.validate_active_transfer_hook_lists(&state, view)?;
             let bitmap_ext = self.optional_bitmap_extension(&state, view)?;
             let required_accounts =
-                Self::required_account_list(pool, &state, &state.bin_array_keys);
+                Self::required_account_list(pool, &state, &state.bin_array_keys)?;
             let clock = self.clock_from_view(view);
 
             let spot_price_x64 = {
@@ -2257,11 +2814,91 @@ impl DexAdapter for MeteoraDlmmAdapter {
             .to_account_metas(None)
         };
 
+        // Transfer-hook remaining accounts come before the bin arrays
+        // (on-chain slice order). Enum layout verified against the pinned
+        // commons IDL @1532e540 (`idls/dlmm.json`): `AccountsType` variants
+        // in order TransferHookX=0, TransferHookY=1, ... and
+        // `RemainingAccountsSlice { accounts_type, length: u8 }`, so each
+        // slice Borsh-encodes as (variant u8, length u8). Lengths go
+        // through `u8::try_from` — an over-long hook list rejects instead
+        // of truncating. Hook-free pools keep empty slices, byte-identical
+        // to the pre-hook builder.
+        let mut hook_slices: Vec<RemainingAccountsSlice> = Vec::new();
+        let mut hook_accounts: Vec<AccountMeta> = Vec::new();
+        if uses_token_2022 {
+            let swap_for_y = quote.swap_for_y.0;
+            // (source, destination, authority, amount) per leg. Input leg:
+            // user -> reserve, signed by the user, gross amount known.
+            // Output leg: reserve -> user, signed by the pool (the reserve
+            // token accounts' owner, validated in load_quote_state), gross
+            // amount not known off-chain (`None` in the resolver).
+            let legs = [
+                (
+                    state.lb_pair.token_x_mint,
+                    state.token_programs[0],
+                    if swap_for_y {
+                        (
+                            *user_token_in,
+                            state.lb_pair.reserve_x,
+                            *user,
+                            Some(amount_in),
+                        )
+                    } else {
+                        (state.lb_pair.reserve_x, *user_token_out, *pool, None)
+                    },
+                    AccountsType::TransferHookX,
+                ),
+                (
+                    state.lb_pair.token_y_mint,
+                    state.token_programs[1],
+                    if swap_for_y {
+                        (state.lb_pair.reserve_y, *user_token_out, *pool, None)
+                    } else {
+                        (
+                            *user_token_in,
+                            state.lb_pair.reserve_y,
+                            *user,
+                            Some(amount_in),
+                        )
+                    },
+                    AccountsType::TransferHookY,
+                ),
+            ];
+            for (mint, token_program, (source, destination, authority, amount), accounts_type) in
+                legs
+            {
+                if let Some(metas) = self.resolve_transfer_hook_leg(
+                    view,
+                    &mint,
+                    &token_program,
+                    &source,
+                    &destination,
+                    &authority,
+                    amount,
+                )? {
+                    let length = u8::try_from(metas.len()).map_err(|_| {
+                        ArbError::Risk(RiskRejection::PoolState(format!(
+                            "mint {mint} transfer-hook account count {} exceeds the \
+                             RemainingAccountsSlice u8 length (max 255); refusing to truncate",
+                            metas.len()
+                        )))
+                    })?;
+                    hook_slices.push(RemainingAccountsSlice {
+                        accounts_type,
+                        length,
+                    });
+                    hook_accounts.extend(metas);
+                }
+            }
+        }
+
         let data = if uses_token_2022 {
             Swap2 {
                 amount_in,
                 min_amount_out,
-                remaining_accounts_info: RemainingAccountsInfo { slices: vec![] },
+                remaining_accounts_info: RemainingAccountsInfo {
+                    slices: hook_slices,
+                },
             }
             .data()
         } else {
@@ -2272,6 +2909,7 @@ impl DexAdapter for MeteoraDlmmAdapter {
             .data()
         };
 
+        accounts.extend(hook_accounts);
         for key in &bin_arrays {
             accounts.push(AccountMeta::new(*key, false));
         }
@@ -2403,5 +3041,383 @@ mod transfer_hook_revocation_tests {
             ..TransferHook::default()
         };
         assert!(!transfer_hook_is_fully_revoked(&active_authority));
+    }
+}
+
+#[cfg(test)]
+mod transfer_hook_swap2_tests {
+    //! Fixture style mirrors `crates/arb-meteora-dlmm/tests/fixtures.rs`:
+    //! synthetic pod-encoded account bytes fed through quote + build.
+    use super::*;
+    use arb_types::{
+        AccountSnapshot, ClockContext, ProviderId, Slot, SwapForY, UnixTimestampNs, WriteVersion,
+    };
+    use commons::BinArrayExtension;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const LB_PAIR_DISC: [u8; 8] = [33, 11, 49, 98, 181, 101, 177, 13];
+    const BIN_ARRAY_DISC: [u8; 8] = [92, 142, 92, 220, 5, 148, 70, 181];
+    const ORACLE_DISC: [u8; 8] = [139, 194, 131, 179, 140, 179, 229, 244];
+
+    fn snap(pubkey: &Pubkey, owner: &Pubkey, data: Vec<u8>) -> AccountSnapshot {
+        AccountSnapshot {
+            pubkey: *pubkey,
+            owner: *owner,
+            data: Arc::from(data),
+            slot: Slot(100),
+            write_version: WriteVersion(1),
+            provider: ProviderId::new("fixture"),
+            received_at_ns: UnixTimestampNs(0),
+        }
+    }
+
+    fn zeroed<T: bytemuck::AnyBitPattern>() -> T {
+        let size = std::mem::size_of::<T>();
+        bytemuck::pod_read_unaligned(&vec![0u8; size])
+    }
+
+    fn classic_mint_bytes(supply: u64, decimals: u8) -> Vec<u8> {
+        let mut data = vec![0u8; 82];
+        data[36..44].copy_from_slice(&supply.to_le_bytes());
+        data[44] = decimals;
+        data[45] = 1;
+        data
+    }
+
+    /// Same hand-built TLV shape as `tests/fixtures.rs`
+    /// (`token_2022_mint_bytes_with_transfer_hook`), with a fixed hook program.
+    fn token2022_mint_with_hook(hook_program: &Pubkey) -> Vec<u8> {
+        let mut data = classic_mint_bytes(1_000_000_000_000, 6);
+        data.extend_from_slice(&[0u8; 83]);
+        data.push(spl_token_2022::extension::AccountType::Mint as u8);
+        let hook_type = spl_token_2022::extension::ExtensionType::TransferHook as u16;
+        let mut payload = vec![0u8; 64];
+        payload[0..32].copy_from_slice(&Pubkey::new_unique().to_bytes());
+        payload[32..64].copy_from_slice(&hook_program.to_bytes());
+        data.extend_from_slice(&hook_type.to_le_bytes());
+        data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        data.extend_from_slice(&payload);
+        data
+    }
+
+    /// Hook-free Token-2022 mint via a gate-allowed passive extension
+    /// (same construction pattern as the fixtures' ScaledUiAmount helper).
+    fn token2022_plain_mint() -> Vec<u8> {
+        use spl_token_2022::extension::{
+            scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensionsMut, ExtensionType,
+            StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::Mint;
+        let len =
+            ExtensionType::try_calculate_account_len::<Mint>(&[ExtensionType::ScaledUiAmount])
+                .expect("mint len");
+        let mut data = vec![0u8; len];
+        {
+            let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                .expect("uninitialized mint");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("account type");
+            state
+                .init_extension::<ScaledUiAmountConfig>(true)
+                .expect("scaled ui amount config");
+        }
+        data
+    }
+
+    fn token_account_bytes(authority: &Pubkey, mint: &Pubkey, amount: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(&mint.to_bytes());
+        data[32..64].copy_from_slice(&authority.to_bytes());
+        data[64..72].copy_from_slice(&amount.to_le_bytes());
+        data
+    }
+
+    fn static_extra_meta(pubkey: &Pubkey, is_signer: bool, is_writable: bool) -> [u8; 35] {
+        let mut meta = [0u8; 35];
+        meta[0] = 0;
+        meta[1..33].copy_from_slice(&pubkey.to_bytes());
+        meta[33] = u8::from(is_signer);
+        meta[34] = u8::from(is_writable);
+        meta
+    }
+
+    fn extra_meta_list_bytes(metas: &[[u8; 35]]) -> Vec<u8> {
+        let mut data = TRANSFER_HOOK_EXECUTE_DISCRIMINATOR.to_vec();
+        data.extend_from_slice(
+            &u32::try_from(metas.len() * EXTRA_ACCOUNT_META_LEN)
+                .expect("meta list length fits u32")
+                .to_le_bytes(),
+        );
+        for meta in metas {
+            data.extend_from_slice(meta);
+        }
+        data
+    }
+
+    struct HookFixture {
+        adapter: MeteoraDlmmAdapter,
+        pool: Pubkey,
+        bin_array_key: Pubkey,
+        view: SnapshotView,
+    }
+
+    fn build_fixture(
+        mint_x_data: Vec<u8>,
+        mint_y_data: Vec<u8>,
+        extra_snaps: Vec<AccountSnapshot>,
+    ) -> HookFixture {
+        let adapter = MeteoraDlmmAdapter::mainnet(0).expect("adapter config");
+        let pool = Pubkey::new_unique();
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+
+        let mut lb_pair: LbPair = zeroed();
+        lb_pair.pair_type = 0;
+        lb_pair.active_id = 0;
+        lb_pair.bin_step = 10;
+        lb_pair.status = 0;
+        lb_pair.activation_type = 0;
+        lb_pair.token_x_mint = mint_x;
+        lb_pair.token_y_mint = mint_y;
+        lb_pair.token_mint_x_program_flag = 1;
+        lb_pair.token_mint_y_program_flag = 1;
+        lb_pair.reserve_x = commons::derive_reserve_pda(mint_x, pool).0;
+        lb_pair.reserve_y = commons::derive_reserve_pda(mint_y, pool).0;
+        lb_pair.oracle = commons::derive_oracle_pda(pool).0;
+        lb_pair.base_key = Pubkey::new_unique();
+        lb_pair.bin_array_bitmap[8] |= 1;
+        let mut lb_pair_data = LB_PAIR_DISC.to_vec();
+        lb_pair_data.extend_from_slice(bytemuck::bytes_of(&lb_pair));
+
+        let bin_array_key = commons::derive_bin_array_pda(pool, 0).0;
+        let mut bin_array: BinArray = zeroed();
+        bin_array.index = 0;
+        bin_array.lb_pair = pool;
+        let bin = bin_array.get_bin_mut(0).expect("bin id inside array");
+        bin.amount_x = 1_000_000_000;
+        bin.amount_y = 1_000_000_000;
+        bin.price = 1u128 << 64;
+        let mut bin_array_data = BIN_ARRAY_DISC.to_vec();
+        bin_array_data.extend_from_slice(bytemuck::bytes_of(&bin_array));
+
+        let mut oracle_data = ORACLE_DISC.to_vec();
+        oracle_data.extend_from_slice(&[0u8; 128]);
+
+        let mut snaps = vec![
+            snap(&pool, &adapter.program_id(), lb_pair_data),
+            snap(&mint_x, &spl_token_2022::ID, mint_x_data),
+            snap(&mint_y, &spl_token_2022::ID, mint_y_data),
+            snap(
+                &lb_pair.reserve_x,
+                &spl_token_2022::ID,
+                token_account_bytes(&pool, &mint_x, 10_000_000_000),
+            ),
+            snap(
+                &lb_pair.reserve_y,
+                &spl_token_2022::ID,
+                token_account_bytes(&pool, &mint_y, 10_000_000_000),
+            ),
+            snap(&lb_pair.oracle, &adapter.program_id(), oracle_data),
+            snap(&bin_array_key, &adapter.program_id(), bin_array_data),
+        ];
+        snaps.extend(extra_snaps);
+        let entries = snaps
+            .into_iter()
+            .map(|s| (s.pubkey, s))
+            .collect::<HashMap<_, _>>();
+        let clock = ClockContext {
+            slot: Slot(100),
+            epoch: 0,
+            unix_timestamp: 1_700_000_000,
+        };
+        HookFixture {
+            adapter,
+            pool,
+            bin_array_key,
+            view: SnapshotView::new(clock, entries),
+        }
+    }
+
+    fn validation_snap(
+        mint: &Pubkey,
+        hook_program: &Pubkey,
+        metas: &[[u8; 35]],
+    ) -> AccountSnapshot {
+        snap(
+            &extra_account_metas_address(mint, hook_program),
+            hook_program,
+            extra_meta_list_bytes(metas),
+        )
+    }
+
+    fn build_ix(f: &HookFixture, quote: &ProtocolQuote) -> ArbResult<Instruction> {
+        f.adapter.build_swap_instruction(
+            &f.pool,
+            &f.view,
+            quote,
+            123,
+            &Pubkey::new_from_array([1; 32]),
+            &Pubkey::new_from_array([2; 32]),
+            &Pubkey::new_from_array([3; 32]),
+        )
+    }
+
+    #[test]
+    fn hook_free_swap2_data_and_accounts_unchanged() {
+        let f = build_fixture(token2022_plain_mint(), token2022_plain_mint(), vec![]);
+        let quote = f
+            .adapter
+            .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+            .expect("hook-free quote");
+        let ix = build_ix(&f, &quote).expect("hook-free build");
+        let expected = Swap2 {
+            amount_in: quote.consumed_input,
+            min_amount_out: 123,
+            remaining_accounts_info: RemainingAccountsInfo { slices: vec![] },
+        }
+        .data();
+        assert_eq!(ix.data, expected);
+        // 16 fixed swap2 accounts + 1 bin array, nothing else.
+        assert_eq!(ix.accounts.len(), 17);
+        assert_eq!(ix.accounts[16].pubkey, f.bin_array_key);
+        assert!(!ix.accounts[16].is_signer);
+    }
+
+    #[test]
+    fn active_hooks_encode_slices_before_bin_arrays() {
+        let hook_x = Pubkey::new_from_array([7; 32]);
+        let hook_y = Pubkey::new_from_array([8; 32]);
+        let extra_x = Pubkey::new_from_array([21; 32]);
+        let extra_y = Pubkey::new_from_array([22; 32]);
+        // build_fixture generates its mint keys internally, so read them
+        // back from the pool snapshot, then insert the validation snapshots
+        // keyed by those mints into a copy of the view.
+        let f0 = build_fixture(
+            token2022_mint_with_hook(&hook_x),
+            token2022_mint_with_hook(&hook_y),
+            vec![],
+        );
+        let lb_pair: LbPair =
+            bytemuck::pod_read_unaligned(&f0.view.get(&f0.pool).expect("pool snap").data[8..]);
+        let mut entries: HashMap<Pubkey, AccountSnapshot> = f0
+            .view
+            .keys()
+            .map(|k| (*k, f0.view.get(k).expect("snap").clone()))
+            .collect();
+        for (mint, hook, extra, writable) in [
+            (lb_pair.token_x_mint, hook_x, extra_x, true),
+            (lb_pair.token_y_mint, hook_y, extra_y, false),
+        ] {
+            let s = validation_snap(&mint, &hook, &[static_extra_meta(&extra, false, writable)]);
+            entries.insert(s.pubkey, s);
+        }
+        let f = HookFixture {
+            adapter: f0.adapter,
+            pool: f0.pool,
+            bin_array_key: f0.bin_array_key,
+            view: SnapshotView::new(f0.view.clock, entries),
+        };
+        let quote = f
+            .adapter
+            .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+            .expect("hooked quote with meta lists present");
+        let ix = build_ix(&f, &quote).expect("hooked build");
+
+        // Instruction data parses back: disc(8) + amount_in + min_out +
+        // u32 vec len + [(TransferHookX=0, 3), (TransferHookY=1, 3)].
+        assert_eq!(ix.data.len(), 8 + 8 + 8 + 4 + 4);
+        let amount_in = u64::from_le_bytes(ix.data[8..16].try_into().expect("amount_in"));
+        let min_out = u64::from_le_bytes(ix.data[16..24].try_into().expect("min_out"));
+        assert_eq!(amount_in, quote.consumed_input);
+        assert_eq!(min_out, 123);
+        assert_eq!(
+            u32::from_le_bytes(ix.data[24..28].try_into().expect("slices len")),
+            2
+        );
+        assert_eq!(&ix.data[28..32], &[0u8, 3, 1, 3]);
+
+        // Accounts: 16 fixed, then X hook metas, then Y hook metas, then
+        // the bin array last.
+        assert_eq!(ix.accounts.len(), 16 + 3 + 3 + 1);
+        assert_eq!(ix.accounts[16].pubkey, extra_x);
+        assert!(ix.accounts[16].is_writable);
+        assert_eq!(ix.accounts[17].pubkey, hook_x);
+        assert!(!ix.accounts[17].is_signer && !ix.accounts[17].is_writable);
+        assert_eq!(
+            ix.accounts[18].pubkey,
+            extra_account_metas_address(&lb_pair.token_x_mint, &hook_x)
+        );
+        assert_eq!(ix.accounts[19].pubkey, extra_y);
+        assert!(!ix.accounts[19].is_writable);
+        assert_eq!(ix.accounts[20].pubkey, hook_y);
+        assert_eq!(
+            ix.accounts[21].pubkey,
+            extra_account_metas_address(&lb_pair.token_y_mint, &hook_y)
+        );
+        assert_eq!(ix.accounts[22].pubkey, f.bin_array_key);
+    }
+
+    #[test]
+    fn active_hook_without_meta_list_rejects() {
+        let hook_x = Pubkey::new_from_array([7; 32]);
+        let f = build_fixture(
+            token2022_mint_with_hook(&hook_x),
+            token2022_plain_mint(),
+            vec![],
+        );
+        let err = f
+            .adapter
+            .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+            .expect_err("active hook without ExtraAccountMetaList must reject");
+        assert!(
+            err.to_string().contains("transfer-hook"),
+            "expected transfer-hook rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn too_many_hook_accounts_rejects_at_build() {
+        let hook_x = Pubkey::new_from_array([7; 32]);
+        let f0 = build_fixture(
+            token2022_mint_with_hook(&hook_x),
+            token2022_plain_mint(),
+            vec![],
+        );
+        let lb_pair: LbPair =
+            bytemuck::pod_read_unaligned(&f0.view.get(&f0.pool).expect("pool snap").data[8..]);
+        // 254 static metas + hook program + validation account = 256 > u8::MAX.
+        let metas: Vec<[u8; 35]> = (0..254u32)
+            .map(|i| {
+                let mut key = [0u8; 32];
+                key[0..4].copy_from_slice(&i.to_le_bytes());
+                static_extra_meta(&Pubkey::new_from_array(key), false, false)
+            })
+            .collect();
+        let mut entries: HashMap<Pubkey, AccountSnapshot> = f0
+            .view
+            .keys()
+            .map(|k| (*k, f0.view.get(k).expect("snap").clone()))
+            .collect();
+        let s = validation_snap(&lb_pair.token_x_mint, &hook_x, &metas);
+        entries.insert(s.pubkey, s);
+        let f = HookFixture {
+            adapter: f0.adapter,
+            pool: f0.pool,
+            bin_array_key: f0.bin_array_key,
+            view: SnapshotView::new(f0.view.clock, entries),
+        };
+        let quote = f
+            .adapter
+            .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+            .expect("quote only needs the decodable meta list");
+        let err = build_ix(&f, &quote)
+            .expect_err("256 hook accounts cannot fit a u8 RemainingAccountsSlice length");
+        assert!(
+            err.to_string().contains("255"),
+            "expected u8 length rejection, got: {err}"
+        );
     }
 }

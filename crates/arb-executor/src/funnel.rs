@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Aggregated funnel counts for one engine cycle (reset at cycle start).
 #[derive(Debug, Default)]
 pub struct DiscoveryFunnel {
+    /// Loops ready for evaluation in this cycle.
     pub loops_ready: AtomicU64,
+    /// Loops whose required state validated.
     pub state_valid: AtomicU64,
+    /// Loops passing the marginal-spread filter.
     pub marginal_pass: AtomicU64,
+    /// Loops rejected by the marginal-spread filter.
     pub marginal_reject: AtomicU64,
     /// Loops for which the bounded optimizer returned at least one valid plan.
     pub exact_priced: AtomicU64,
@@ -17,26 +21,47 @@ pub struct DiscoveryFunnel {
     pub candidate_quotes_failed: AtomicU64,
     /// Loop-level sizing searches that produced no feasible plan.
     pub sizing_infeasible: AtomicU64,
+    /// Loops whose quoting failed.
     pub quote_failed: AtomicU64,
+    /// Loops for which a profit was calculated.
     pub profit_calculated: AtomicU64,
+    /// Loops whose calculated net profit cleared the minimum-profit threshold.
     pub above_min_profit: AtomicU64,
+    /// Loops passing the risk gate.
     pub risk_pass: AtomicU64,
+    /// Loops rejected by the risk gate.
     pub risk_reject: AtomicU64,
+    /// Loops eligible for execution after passing the preceding stages.
     pub execution_eligible: AtomicU64,
+    /// Profitable, risk-passing loops that could not be executed in this cycle.
     pub execution_unavailable: AtomicU64,
+    /// Multi-hop routes seen during selection.
     pub multi_hop_routes_seen: AtomicU64,
+    /// Multi-hop routes rejected as structurally invalid.
     pub multi_hop_invalid_route: AtomicU64,
+    /// Multi-hop routes rejected when building their account view.
     pub multi_hop_view_reject: AtomicU64,
+    /// Multi-hop routes rejected by their oracle quote.
     pub multi_hop_oracle_reject: AtomicU64,
+    /// Multi-hop routes rejected by the priority-fee preselection bound.
     pub multi_hop_priority_fee_reject: AtomicU64,
+    /// Preselection priority-fee bound in lamports used for multi-hop route selection.
     pub multi_hop_priority_fee_preselection_bound_lamports: AtomicU64,
+    /// Multi-hop routes rejected by post-measured-CU profit repricing.
     pub multi_hop_post_measured_profit_reject: AtomicU64,
+    /// Multi-hop routes rejected during borrow-size selection.
     pub multi_hop_sizing_reject: AtomicU64,
+    /// Multi-hop routes rejected because their profit did not clear the required threshold.
     pub multi_hop_profit_reject: AtomicU64,
+    /// Multi-hop routes selected for execution.
     pub multi_hop_selected: AtomicU64,
+    /// Elapsed microseconds spent selecting a multi-hop route in this cycle.
     pub multi_hop_selection_elapsed_us: AtomicU64,
+    /// Borrow-size candidates evaluated across multi-hop routes.
     pub multi_hop_sizing_candidates_evaluated: AtomicU64,
+    /// Borrow-size candidates found infeasible across multi-hop routes.
     pub multi_hop_sizing_candidates_infeasible: AtomicU64,
+    /// Dynamic-tip convergence passes run across multi-hop routes.
     pub multi_hop_tip_convergence_passes: AtomicU64,
     /// Bundles rejected because the tip budget could not clear the required
     /// market/protocol floor (never dispatched).
@@ -44,40 +69,72 @@ pub struct DiscoveryFunnel {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+/// Plain-value snapshot of one cycle's [`DiscoveryFunnel`] counters.
 pub struct DiscoveryFunnelSnapshot {
+    /// Snapshot of `loops_ready`.
     pub loops_ready: u64,
+    /// Snapshot of `state_valid`.
     pub state_valid: u64,
+    /// Snapshot of `marginal_pass`.
     pub marginal_pass: u64,
+    /// Snapshot of `marginal_reject`.
     pub marginal_reject: u64,
+    /// Snapshot of `exact_priced`.
     pub exact_priced: u64,
+    /// Snapshot of `candidate_quotes_evaluated`.
     pub candidate_quotes_evaluated: u64,
+    /// Snapshot of `candidate_quotes_failed`.
     pub candidate_quotes_failed: u64,
+    /// Snapshot of `sizing_infeasible`.
     pub sizing_infeasible: u64,
+    /// Snapshot of `quote_failed`.
     pub quote_failed: u64,
+    /// Snapshot of `profit_calculated`.
     pub profit_calculated: u64,
+    /// Snapshot of `above_min_profit`.
     pub above_min_profit: u64,
+    /// Snapshot of `risk_pass`.
     pub risk_pass: u64,
+    /// Snapshot of `risk_reject`.
     pub risk_reject: u64,
+    /// Snapshot of `execution_eligible`.
     pub execution_eligible: u64,
+    /// Snapshot of `execution_unavailable`.
     pub execution_unavailable: u64,
+    /// Snapshot of `multi_hop_routes_seen`.
     pub multi_hop_routes_seen: u64,
+    /// Snapshot of `multi_hop_invalid_route`.
     pub multi_hop_invalid_route: u64,
+    /// Snapshot of `multi_hop_view_reject`.
     pub multi_hop_view_reject: u64,
+    /// Snapshot of `multi_hop_oracle_reject`.
     pub multi_hop_oracle_reject: u64,
+    /// Snapshot of `multi_hop_priority_fee_reject`.
     pub multi_hop_priority_fee_reject: u64,
+    /// Snapshot of `multi_hop_priority_fee_preselection_bound_lamports`.
     pub multi_hop_priority_fee_preselection_bound_lamports: u64,
+    /// Snapshot of `multi_hop_post_measured_profit_reject`.
     pub multi_hop_post_measured_profit_reject: u64,
+    /// Snapshot of `multi_hop_sizing_reject`.
     pub multi_hop_sizing_reject: u64,
+    /// Snapshot of `multi_hop_profit_reject`.
     pub multi_hop_profit_reject: u64,
+    /// Snapshot of `multi_hop_selected`.
     pub multi_hop_selected: u64,
+    /// Snapshot of `multi_hop_selection_elapsed_us`.
     pub multi_hop_selection_elapsed_us: u64,
+    /// Snapshot of `multi_hop_sizing_candidates_evaluated`.
     pub multi_hop_sizing_candidates_evaluated: u64,
+    /// Snapshot of `multi_hop_sizing_candidates_infeasible`.
     pub multi_hop_sizing_candidates_infeasible: u64,
+    /// Snapshot of `multi_hop_tip_convergence_passes`.
     pub multi_hop_tip_convergence_passes: u64,
+    /// Snapshot of `jito_tip_reject`.
     pub jito_tip_reject: u64,
 }
 
 impl DiscoveryFunnel {
+    /// Resets every funnel counter to zero for a new cycle.
     pub fn reset(&self) {
         for c in [
             &self.loops_ready,
@@ -146,6 +203,7 @@ impl DiscoveryFunnel {
         Self::decrement(&self.execution_eligible);
     }
 
+    /// Returns a plain-value snapshot of all funnel counters.
     pub fn snapshot(&self) -> DiscoveryFunnelSnapshot {
         DiscoveryFunnelSnapshot {
             loops_ready: self.loops_ready.load(Ordering::Relaxed),

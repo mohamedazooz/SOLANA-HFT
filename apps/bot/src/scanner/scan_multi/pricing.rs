@@ -177,7 +177,7 @@ struct PriorityFeeInFlightState {
 }
 
 static SCAN_PRIORITY_FEE_IN_FLIGHT: std::sync::OnceLock<
-    std::sync::Mutex<PriorityFeeInFlightState>,
+    std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>>,
 > = std::sync::OnceLock::new();
 
 struct PriorityFeeTokenBucket {
@@ -308,11 +308,12 @@ fn try_begin_priority_fee_fetch_in(
     try_begin_in_flight(&mut guard, accounts, MAX_CONCURRENT_PRIORITY_FEE_FETCHES)
 }
 
+#[cfg(test)]
 fn try_begin_priority_fee_fetch(accounts: &[Pubkey]) -> InFlightPermit {
     let slot = SCAN_PRIORITY_FEE_IN_FLIGHT.get_or_init(|| {
-        std::sync::Mutex::new(PriorityFeeInFlightState {
+        std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
             keys: HashSet::new(),
-        })
+        }))
     });
     try_begin_priority_fee_fetch_in(slot, accounts)
 }
@@ -330,6 +331,54 @@ impl Drop for PriorityFeeFetchGuard<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.keys.remove(self.accounts);
     }
+}
+
+/// Owned single-flight permit for a background priority-fee refresh thread.
+/// Unlike `PriorityFeeFetchGuard` (which borrows the lock and the account
+/// slice and therefore cannot move into a `'static` spawned thread), this
+/// guard owns an `Arc` clone of the in-flight lock plus the sorted account
+/// set, and clears its key on drop — including when the owning closure is
+/// dropped without running because the spawn failed.
+struct BackgroundPriorityFeeRefreshGuard {
+    lock: std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>>,
+    accounts: Vec<Pubkey>,
+}
+
+impl Drop for BackgroundPriorityFeeRefreshGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.keys.remove(&self.accounts);
+    }
+}
+
+/// Atomically check-and-mark the background-refresh permit under the same
+/// lock and concurrency cap as the synchronous fetch, at the call site,
+/// before any thread is spawned. `None` means deduplicated or saturated.
+fn try_begin_background_priority_fee_refresh_in(
+    slot: &std::sync::Arc<std::sync::Mutex<PriorityFeeInFlightState>>,
+    accounts: &[Pubkey],
+) -> Option<BackgroundPriorityFeeRefreshGuard> {
+    match try_begin_priority_fee_fetch_in(slot, accounts) {
+        InFlightPermit::Acquired => Some(BackgroundPriorityFeeRefreshGuard {
+            lock: std::sync::Arc::clone(slot),
+            accounts: accounts.to_vec(),
+        }),
+        InFlightPermit::Deduplicated | InFlightPermit::ConcurrencySaturated => None,
+    }
+}
+
+fn try_begin_background_priority_fee_refresh(
+    accounts: &[Pubkey],
+) -> Option<BackgroundPriorityFeeRefreshGuard> {
+    let slot = SCAN_PRIORITY_FEE_IN_FLIGHT.get_or_init(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        }))
+    });
+    try_begin_background_priority_fee_refresh_in(slot, accounts)
 }
 
 struct PriorityFeeQuote {
@@ -476,9 +525,9 @@ fn recent_priority_fee_samples(
     refresh: std::time::Duration,
 ) -> (Vec<u64>, String) {
     let slot = SCAN_PRIORITY_FEE_IN_FLIGHT.get_or_init(|| {
-        std::sync::Mutex::new(PriorityFeeInFlightState {
+        std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
             keys: HashSet::new(),
-        })
+        }))
     });
     recent_priority_fee_samples_with_inflight(
         rpc_urls,
@@ -495,6 +544,45 @@ fn recent_priority_fee_samples_with_inflight(
     percentile_bps: u16,
     refresh: std::time::Duration,
     inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
+) -> (Vec<u64>, String) {
+    recent_priority_fee_samples_with_inflight_inner(
+        rpc_urls,
+        writable_accounts,
+        percentile_bps,
+        refresh,
+        inflight_lock,
+        false,
+    )
+}
+
+/// Like [`recent_priority_fee_samples_with_inflight`], but the caller
+/// already holds the single-flight permit for this exact sorted account
+/// set (the background-refresh guard). The permit must not be re-acquired
+/// here, or the refresh thread would deduplicate against itself.
+fn recent_priority_fee_samples_with_permit_held(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+    inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
+) -> (Vec<u64>, String) {
+    recent_priority_fee_samples_with_inflight_inner(
+        rpc_urls,
+        writable_accounts,
+        percentile_bps,
+        refresh,
+        inflight_lock,
+        true,
+    )
+}
+
+fn recent_priority_fee_samples_with_inflight_inner(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+    inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
+    permit_held: bool,
 ) -> (Vec<u64>, String) {
     let mut accounts = writable_accounts.to_vec();
     accounts.sort_unstable();
@@ -522,28 +610,34 @@ fn recent_priority_fee_samples_with_inflight(
 
     // Single-flight deduplication and bounded concurrency prevent RPC
     // stampedes and keep route evaluation non-blocking under burst load.
-    let _fetch_guard = match try_begin_priority_fee_fetch_in(inflight_lock, &accounts) {
-        InFlightPermit::Acquired => PriorityFeeFetchGuard {
-            lock: inflight_lock,
-            accounts: &accounts,
-        },
-        InFlightPermit::Deduplicated => {
-            return match stale_fallback {
-                Some(samples) => (samples, "rpc-route-writable-stale-inflight".to_string()),
-                None => (
-                    Vec::new(),
-                    "configured-cap-rpc-deduplicated-inflight".to_string(),
-                ),
-            };
-        }
-        InFlightPermit::ConcurrencySaturated => {
-            return match stale_fallback {
-                Some(samples) => (samples, "rpc-route-writable-stale-saturated".to_string()),
-                None => (
-                    Vec::new(),
-                    "configured-cap-rpc-concurrency-saturated".to_string(),
-                ),
-            };
+    // A background refresh passes `permit_held` because its guard already
+    // acquired the permit before spawning; synchronous callers acquire here.
+    let _fetch_guard = if permit_held {
+        None
+    } else {
+        match try_begin_priority_fee_fetch_in(inflight_lock, &accounts) {
+            InFlightPermit::Acquired => Some(PriorityFeeFetchGuard {
+                lock: inflight_lock,
+                accounts: &accounts,
+            }),
+            InFlightPermit::Deduplicated => {
+                return match stale_fallback {
+                    Some(samples) => (samples, "rpc-route-writable-stale-inflight".to_string()),
+                    None => (
+                        Vec::new(),
+                        "configured-cap-rpc-deduplicated-inflight".to_string(),
+                    ),
+                };
+            }
+            InFlightPermit::ConcurrencySaturated => {
+                return match stale_fallback {
+                    Some(samples) => (samples, "rpc-route-writable-stale-saturated".to_string()),
+                    None => (
+                        Vec::new(),
+                        "configured-cap-rpc-concurrency-saturated".to_string(),
+                    ),
+                };
+            }
         }
     };
 
@@ -626,6 +720,75 @@ fn recent_priority_fee_samples_with_inflight(
     (Vec::new(), source.to_string())
 }
 
+/// Non-blocking priority-fee sample source for the flat V1 fallback.
+/// The charged amount never depends on these samples (see
+/// [`priority_fee_quote`]), so `external_costs` must not block on
+/// `getPriorityFeeEstimate`/`getRecentPrioritizationFees`: serve the cached
+/// samples for this exact writable-account set when present and refresh in
+/// a background thread otherwise. The single-flight permit is acquired
+/// atomically at this call site (same lock/cap as the synchronous fetch)
+/// before spawning, and the owned guard is moved into the thread and held
+/// for the whole refresh, closing the check-then-spawn race. Empty/oversized
+/// account sets keep the synchronous configured-cap guard, which performs
+/// no RPC.
+fn cached_or_background_priority_fee_samples(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+) -> (Vec<u64>, String) {
+    let mut accounts = writable_accounts.to_vec();
+    accounts.sort_unstable();
+    accounts.dedup();
+    if accounts.is_empty() || accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+        return recent_priority_fee_samples(rpc_urls, &accounts, percentile_bps, refresh);
+    }
+    let stale = match cached_priority_fee_samples(&accounts, refresh) {
+        Some((samples, true, source)) => {
+            return (samples, format!("{source}-cached-fresh"));
+        }
+        Some((samples, false, _)) => Some(samples),
+        None => None,
+    };
+    if let Some(permit) = try_begin_background_priority_fee_refresh(&accounts) {
+        let urls = rpc_urls.to_vec();
+        let refresh_accounts = accounts.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("scan-priority-fee-refresh".to_string())
+            .spawn(move || {
+                // Held for the whole refresh; dropping the guard (normal
+                // return, or the closure being dropped on spawn failure)
+                // clears the in-flight key. The sample result is
+                // intentionally unused beyond the cache side effects inside
+                // the fetch: the charged flat fallback never depends on it.
+                let _permit = permit;
+                let (_samples, _source) = recent_priority_fee_samples_with_permit_held(
+                    &urls,
+                    &refresh_accounts,
+                    percentile_bps,
+                    refresh,
+                    &_permit.lock,
+                );
+            });
+        if let Err(error) = spawn_result {
+            eprintln!(
+                "failed to spawn scan-priority-fee-refresh thread for {} writable accounts: {error}",
+                accounts.len()
+            );
+        }
+    }
+    match stale {
+        Some(samples) => (
+            samples,
+            "v1-flat-fallback-stale-cache-background-refresh".to_string(),
+        ),
+        None => (
+            Vec::new(),
+            "v1-flat-fallback-no-cache-background-refresh".to_string(),
+        ),
+    }
+}
+
 fn priority_fee_quote(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -677,8 +840,13 @@ fn priority_fee_quote(
         .ok_or("SCAN_PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000")?;
 
     let refresh = std::time::Duration::from_millis(refresh_ms);
-    let (samples, sample_source) =
-        recent_priority_fee_samples(rpc_urls, writable_accounts, percentile_bps, refresh);
+    // Flat fallback amount: never block route evaluation on priority-fee RPC.
+    let (samples, sample_source) = cached_or_background_priority_fee_samples(
+        rpc_urls,
+        writable_accounts,
+        percentile_bps,
+        refresh,
+    );
     let sample_count = samples.len();
     let configured = cap_configured && v1_fallback_configured;
     let _ = cu_limit_configured;
@@ -817,34 +985,54 @@ pub(super) fn external_costs(
     } else if let Some(ratio) = identity_or_configured {
         (Some(ratio), "configured-env")
     } else if let Some(wsol_reserve) = wsol_reserve {
-        match kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve) {
+        let kamino_valuation =
+            kamino_snapshot_ratio(flash, view, wsol_reserve, loop_def.flash_reserve);
+        let kamino_reference = kamino_valuation.pre_uplift_reference;
+        match kamino_valuation.result {
             Ok(ratio) => (Some(ratio), "kamino-reserve"),
             Err(kamino_err) => {
-                if let Some(ratio) =
-                    infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT).or_else(|| {
-                        quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts)
-                    })
-                {
-                    eprintln!(
-                        "Kamino WSOL valuation failed for loan mint {}; falling back to route WSOL bridge: {kamino_err}",
-                        loop_def.loan_mint
-                    );
-                    valuation_fallback_reason =
-                        Some("kamino-price-stale-or-unavailable-route-wsol-bridge-used");
-                    (Some(ratio), "route-wsol-bridge-fallback")
-                } else {
-                    return Err(format!(
-                        "Kamino WSOL valuation failed for loan mint {} ({kamino_err}) and the route WSOL bridge could not produce a conservative rate",
-                        loop_def.loan_mint
-                    ).into());
+                let selection = select_bridge_fallback_ratio(
+                    infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT),
+                    || quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts),
+                    kamino_reference,
+                    || cross_pool_wsol_anchor_ratio(dex, view, loop_def.loan_mint),
+                    "route-wsol-bridge-infer-fallback",
+                    "route-wsol-bridge-probe-fallback",
+                    "cross-pool-wsol-anchor-fallback",
+                );
+                match selection {
+                    Some(selection) => {
+                        eprintln!(
+                            "Kamino WSOL valuation failed for loan mint {}; falling back via {}: {kamino_err}",
+                            loop_def.loan_mint, selection.source
+                        );
+                        valuation_fallback_reason = Some(if selection.from_anchor {
+                            "kamino-price-stale-or-unavailable-cross-pool-wsol-anchor-used"
+                        } else {
+                            "kamino-price-stale-or-unavailable-route-wsol-bridge-used"
+                        });
+                        (Some(selection.ratio), selection.source)
+                    }
+                    None => {
+                        return Err(format!(
+                            "Kamino WSOL valuation failed for loan mint {} ({kamino_err}) and neither the route WSOL bridge nor any cross-pool WSOL anchor in the snapshot could produce a conservative rate",
+                            loop_def.loan_mint
+                        ).into());
+                    }
                 }
             }
         }
     } else if mid_mint == WSOL_MINT || loop_def.loan_mint != WSOL_MINT {
-        match infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT)
-            .or_else(|| quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts))
-        {
-            Some(ratio) => (Some(ratio), "route-wsol-bridge"),
+        match select_bridge_fallback_ratio(
+            infer_non_wsol_ratio(dex, view, loop_def, WSOL_MINT),
+            || quote_wsol_bridge_ratio(dex, view, loop_def, writable_pool_accounts),
+            None,
+            || cross_pool_wsol_anchor_ratio(dex, view, loop_def.loan_mint),
+            "route-wsol-bridge-infer",
+            "route-wsol-bridge-probe",
+            "cross-pool-wsol-anchor",
+        ) {
+            Some(selection) => (Some(selection.ratio), selection.source),
             None => (None, "route-wsol-bridge-unavailable"),
         }
     } else {
@@ -879,51 +1067,337 @@ pub(super) fn external_costs(
     })
 }
 
+struct KaminoSnapshotValuation {
+    pre_uplift_reference: Option<(u64, u64)>,
+    result: Result<(u64, u64), Box<dyn Error>>,
+}
+
+/// Also returns the pre-uplift Kamino ratio (when one was computed) so a
+/// failed valuation can still sanity-band any bridge fallback against the
+/// oracle ratio instead of adopting it blind.
 fn kamino_snapshot_ratio(
     flash: &KaminoKlendAdapter,
     view: &SnapshotView,
     wsol_reserve: Pubkey,
     loan_reserve: Pubkey,
-) -> Result<(u64, u64), Box<dyn Error>> {
-    let wsol_snapshot = view
-        .get(&wsol_reserve)
-        .ok_or_else(|| format!("missing WSOL price-reserve snapshot {wsol_reserve}"))?;
-    let loan_snapshot = view
-        .get(&loan_reserve)
-        .ok_or_else(|| format!("missing loan-mint price-reserve snapshot {loan_reserve}"))?;
-    let wsol_state = flash
-        .decode_reserve(wsol_snapshot)
-        .map_err(|error| format!("cannot decode WSOL price reserve {wsol_reserve}: {error}"))?;
-    let loan_state = flash.decode_reserve(loan_snapshot).map_err(|error| {
-        format!("cannot decode loan-mint price reserve {loan_reserve}: {error}")
-    })?;
-    let (max_price_age_ms, _) = configured_lamports("MAX_PRICE_AGE_MS", DEFAULT_MAX_PRICE_AGE_MS)?;
-    let max_price_age_secs = max_price_age_seconds(max_price_age_ms).ok_or_else(|| {
+) -> KaminoSnapshotValuation {
+    let mut pre_uplift_ratio: Option<(u64, u64)> = None;
+    let result = (|| {
+        let wsol_snapshot = view
+            .get(&wsol_reserve)
+            .ok_or_else(|| format!("missing WSOL price-reserve snapshot {wsol_reserve}"))?;
+        let loan_snapshot = view
+            .get(&loan_reserve)
+            .ok_or_else(|| format!("missing loan-mint price-reserve snapshot {loan_reserve}"))?;
+        let wsol_state = flash
+            .decode_reserve(wsol_snapshot)
+            .map_err(|error| format!("cannot decode WSOL price reserve {wsol_reserve}: {error}"))?;
+        let loan_state = flash.decode_reserve(loan_snapshot).map_err(|error| {
+            format!("cannot decode loan-mint price reserve {loan_reserve}: {error}")
+        })?;
+        let (max_price_age_ms, _) =
+            configured_lamports("MAX_PRICE_AGE_MS", DEFAULT_MAX_PRICE_AGE_MS)?;
+        let max_price_age_secs = max_price_age_seconds(max_price_age_ms).ok_or_else(|| {
         format!(
             "MAX_PRICE_AGE_MS={max_price_age_ms} is below 1000ms; Kamino timestamps have second precision"
         )
     })?;
-    // Use the Clock timestamp captured with these reserve account bytes.
-    // The reserve's price timestamp is network-time state, not VPS wall time.
-    let snapshot_unix_secs = view.clock.unix_timestamp;
-    raw_units_per_lamport(
-        &wsol_state,
-        &loan_state,
-        snapshot_unix_secs,
-        max_price_age_secs,
-    )
-    .map_err(|error| {
-        format!(
-            "Kamino lamport valuation failed (WSOL reserve {wsol_reserve}, loan reserve {loan_reserve}, max age {max_price_age_secs}s): {error}"
-        )
-        .into()
-    })
+        // Use the Clock timestamp captured with these reserve account bytes.
+        // The reserve's price timestamp is network-time state, not VPS wall time.
+        let snapshot_unix_secs = view.clock.unix_timestamp;
+        match raw_units_per_lamport(
+            &wsol_state,
+            &loan_state,
+            snapshot_unix_secs,
+            max_price_age_secs,
+        ) {
+            Ok(ratio) => {
+                pre_uplift_ratio = Some(ratio);
+                uplift_ratio_for_stale_kamino_prices(
+                ratio,
+                &wsol_state,
+                &loan_state,
+                snapshot_unix_secs,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "Kamino lamport valuation failed (WSOL reserve {wsol_reserve}, loan reserve {loan_reserve}): stale-price uplift overflowed u64 ratio"
+                )
+                .into()
+            })
+            }
+            Err(primary_error) => {
+                // Sibling-fresh-reserve fallback: another reserve for the same
+                // mint already present in this snapshot may carry a fresh price
+                // when the route's own reserve is stale. Only same-mint,
+                // locally-fresh siblings qualify; the freshest wins.
+                let loan_sibling = freshest_sibling_reserve_state(
+                    flash,
+                    view,
+                    loan_state.liquidity.mint_pubkey,
+                    loan_reserve,
+                    snapshot_unix_secs,
+                    max_price_age_secs,
+                );
+                let wsol_sibling = freshest_sibling_reserve_state(
+                    flash,
+                    view,
+                    WSOL_MINT,
+                    wsol_reserve,
+                    snapshot_unix_secs,
+                    max_price_age_secs,
+                );
+                let wsol_effective = wsol_sibling
+                    .as_ref()
+                    .map(|(_, state)| state)
+                    .unwrap_or(&wsol_state);
+                let loan_effective = loan_sibling
+                    .as_ref()
+                    .map(|(_, state)| state)
+                    .unwrap_or(&loan_state);
+                let sibling_note = match (&wsol_sibling, &loan_sibling) {
+                    (Some((key, _)), Some((loan_key, _))) => {
+                        format!("; sibling fallback wsol_reserve={key} loan_reserve={loan_key}")
+                    }
+                    (Some((key, _)), None) => format!("; sibling fallback wsol_reserve={key}"),
+                    (None, Some((loan_key, _))) => {
+                        format!("; sibling fallback loan_reserve={loan_key}")
+                    }
+                    (None, None) => "; no fresh sibling reserve in snapshot".to_string(),
+                };
+                let sibling_ratio: Result<(u64, u64), String> = match raw_units_per_lamport(
+                    wsol_effective,
+                    loan_effective,
+                    snapshot_unix_secs,
+                    max_price_age_secs,
+                ) {
+                    Ok(ratio) => {
+                        pre_uplift_ratio = Some(ratio);
+                        uplift_ratio_for_stale_kamino_prices(
+                            ratio,
+                            wsol_effective,
+                            loan_effective,
+                            snapshot_unix_secs,
+                        )
+                        .ok_or_else(|| "stale-price uplift overflowed u64 ratio".to_string())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                sibling_ratio.map_err(|error| {
+                format!(
+                    "Kamino lamport valuation failed (WSOL reserve {wsol_reserve}, loan reserve {loan_reserve}, max age {max_price_age_secs}s): {primary_error}; sibling fallback failed: {error}{sibling_note}"
+                )
+                .into()
+            })
+            }
+        }
+    })();
+    KaminoSnapshotValuation {
+        pre_uplift_reference: pre_uplift_ratio,
+        result,
+    }
+}
+
+/// Freshest same-mint Kamino reserve already present in `view` (excluding
+/// `exclude_key`) whose oracle price is locally fresh under the same
+/// protocol+local caps as the primary valuation. This pricing-local
+/// `freshest_sibling_reserve_state` selects among reserves already decoded
+/// in the current `SnapshotView`; no `arb-state` sibling-snapshot helper is
+/// used. Returns `None` when no sibling qualifies (fail closed
+/// to the caller's next fallback).
+fn freshest_sibling_reserve_state(
+    flash: &KaminoKlendAdapter,
+    view: &SnapshotView,
+    mint: Pubkey,
+    exclude_key: Pubkey,
+    now_unix: i64,
+    local_max_age_secs: u64,
+) -> Option<(Pubkey, Reserve)> {
+    let mut keys = view
+        .keys()
+        .copied()
+        .filter(|key| *key != exclude_key)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    let mut best: Option<(Pubkey, Reserve, u64)> = None;
+    for key in keys {
+        let Some(snapshot) = view.get(&key) else {
+            continue;
+        };
+        let Ok(state) = flash.decode_reserve(snapshot) else {
+            continue;
+        };
+        if state.liquidity.mint_pubkey != mint {
+            continue;
+        }
+        let updated_at = state.liquidity.market_price_last_updated_ts;
+        if !arb_kamino_klend::reserve_market_price_is_locally_fresh(
+            state.market_price(),
+            updated_at,
+            now_unix,
+            state.config.token_info.max_age_price_seconds,
+            local_max_age_secs,
+        ) {
+            continue;
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(_, _, current_updated)| updated_at > *current_updated)
+        {
+            best = Some((key, state, updated_at));
+        }
+    }
+    best.map(|(key, state, _)| (key, state))
+}
+
+/// Age threshold above which a still-admissible Kamino price earns the
+/// conservative +500 bps valuation uplift in `kamino_snapshot_ratio`:
+/// ages `> 60s` and `<= 120s` (the shared hard ceiling
+/// `MAX_KAMINO_PRICE_AGE_SECS` in `scan_multi/mod.rs`) get the uplift,
+/// while ages `> 120s` are rejected by that hard ceiling upstream of
+/// this uplift (via `raw_units_per_lamport` freshness), so they never
+/// reach it. A 120s threshold here would be dead code, since freshness
+/// already rejects/clamps ages above the 120s ceiling first.
+const STALE_UPLIFT_THRESHOLD_SECS: u64 = 60;
+const STALE_PRICE_UPLIFT_BPS: u64 = 500;
+
+fn kamino_price_age_secs(state: &Reserve, now_unix: i64) -> Option<u64> {
+    let now = u64::try_from(now_unix).ok()?;
+    let updated_at = state.liquidity.market_price_last_updated_ts;
+    if updated_at == 0 || updated_at > now {
+        return None;
+    }
+    Some(now - updated_at)
+}
+
+fn stale_uplift_applies(age_secs: Option<u64>) -> bool {
+    age_secs.is_some_and(|age| age > STALE_UPLIFT_THRESHOLD_SECS)
+}
+
+/// Conservative stale-price uplift: multiply a raw-units-per-lamport ratio
+/// by `(10_000 + STALE_PRICE_UPLIFT_BPS) / 10_000`, so the modeled network
+/// cost can only grow. The exact uplifted value is formed in u128 (a u64
+/// numerator times 10500 always fits), reduced by gcd, and — when the
+/// reduced terms still exceed u64 — compressed by `reduce_fraction_ceiling`
+/// instead of failing. Invariant: whenever this returns `Some`, the result
+/// is `>=` the exact uplifted ratio, so the uplift never becomes
+/// anti-conservative through rounding. `None` only when no u64 pair can
+/// represent a value `>=` the exact uplifted ratio (its integer part is
+/// `>= u64::MAX`), or a term is zero.
+fn apply_stale_price_uplift(ratio: (u64, u64), stale: bool) -> Option<(u64, u64)> {
+    if !stale {
+        return Some(ratio);
+    }
+    if ratio.0 == 0 || ratio.1 == 0 {
+        return None;
+    }
+    let numerator = u128::from(ratio.0)
+        .checked_mul(10_000u128.checked_add(u128::from(STALE_PRICE_UPLIFT_BPS))?)?;
+    let denominator = u128::from(ratio.1).checked_mul(10_000)?;
+    reduce_fraction_ceiling(numerator, denominator)
+}
+
+/// Reduce a positive fraction to a u64 pair that is `>=` the exact value,
+/// mirroring `fit_ratio` in `arb-kamino-klend`: reduce by gcd first, then
+/// if a term still exceeds u64 keep the integer part exact and round the
+/// fractional part UP at the largest scale whose scaled numerator fits.
+/// Returns `None` when the integer part itself exceeds u64, or equals
+/// `u64::MAX` with a nonzero remainder (no u64 pair is `>=` such a value).
+fn reduce_fraction_ceiling(num: u128, den: u128) -> Option<(u64, u64)> {
+    if num == 0 || den == 0 {
+        return None;
+    }
+    let divisor = gcd_u128(num, den);
+    let reduced_num = num / divisor;
+    let reduced_den = den / divisor;
+    if let (Ok(num), Ok(den)) = (u64::try_from(reduced_num), u64::try_from(reduced_den)) {
+        return Some((num, den));
+    }
+    let integer = u64::try_from(reduced_num / reduced_den).ok()?;
+    let remainder = reduced_num % reduced_den;
+    if remainder == 0 {
+        return Some((integer, 1));
+    }
+    if integer == u64::MAX {
+        return None;
+    }
+    let scale = u64::try_from(u128::from(u64::MAX) / (u128::from(integer) + 1)).ok()?;
+    if scale == 0 {
+        return None;
+    }
+    let fractional_num = ceil_fraction_scaled(remainder, reduced_den, scale);
+    let scaled_num = u128::from(integer)
+        .checked_mul(u128::from(scale))?
+        .checked_add(u128::from(fractional_num))?;
+    let divisor = gcd_u128(scaled_num, u128::from(scale));
+    Some((
+        u64::try_from(scaled_num / divisor).ok()?,
+        u64::try_from(u128::from(scale) / divisor).ok()?,
+    ))
+}
+
+/// Smallest `n` in `0..=scale` with `n / scale >= remainder / denominator`
+/// (requires `0 < remainder < denominator`), via exact continued-fraction
+/// comparison — no floating point, no overflowing cross-multiplication.
+fn ceil_fraction_scaled(remainder: u128, denominator: u128, scale: u64) -> u64 {
+    debug_assert!(remainder > 0 && remainder < denominator && scale > 0);
+    let mut low = 0u64;
+    let mut high = scale;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match compare_positive_fractions(
+            (u128::from(middle), u128::from(scale)),
+            (remainder, denominator),
+        ) {
+            Ordering::Less => low = middle + 1,
+            Ordering::Equal | Ordering::Greater => high = middle,
+        }
+    }
+    low
+}
+
+fn uplift_ratio_for_stale_kamino_prices(
+    ratio: (u64, u64),
+    wsol_state: &Reserve,
+    loan_state: &Reserve,
+    now_unix: i64,
+) -> Option<(u64, u64)> {
+    let stale = stale_uplift_applies(kamino_price_age_secs(wsol_state, now_unix))
+        || stale_uplift_applies(kamino_price_age_secs(loan_state, now_unix));
+    apply_stale_price_uplift(ratio, stale)
 }
 
 /// The configured ratio belongs to one mint. Require an explicit mint selector
 /// because the scanner evaluates multiple loan mints.
 fn max_price_age_seconds(max_age_ms: u64) -> Option<u64> {
-    (max_age_ms >= 1_000).then_some((max_age_ms / 1_000).min(MAX_KAMINO_PRICE_AGE_SECS))
+    max_price_age_seconds_with_cap(max_age_ms, configured_scan_max_kamino_price_age_secs()?)
+}
+
+fn max_price_age_seconds_with_cap(max_age_ms: u64, scan_cap_secs: Option<u64>) -> Option<u64> {
+    if max_age_ms < 1_000 {
+        return None;
+    }
+    let default_ceiling = (max_age_ms / 1_000).min(MAX_KAMINO_PRICE_AGE_SECS);
+    let ceiling = scan_cap_secs
+        .map(|cap| cap.clamp(1, MAX_KAMINO_PRICE_AGE_SECS))
+        .unwrap_or(MAX_KAMINO_PRICE_AGE_SECS);
+    Some(default_ceiling.min(ceiling))
+}
+
+/// `SCAN_MAX_KAMINO_PRICE_AGE_SECS`: optional operator ceiling (clamped
+/// 1..=120) on the Kamino price age honored by this scanner. Absent means
+/// the default `(max_age_ms/1000).min(120)`. A malformed value fails closed
+/// (`None` propagates to a valuation error at the caller).
+fn configured_scan_max_kamino_price_age_secs() -> Option<Option<u64>> {
+    match std::env::var("SCAN_MAX_KAMINO_PRICE_AGE_SECS") {
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|cap| Some(cap.clamp(1, MAX_KAMINO_PRICE_AGE_SECS))),
+        Err(std::env::VarError::NotPresent) => Some(None),
+        Err(_) => None,
+    }
 }
 
 fn configured_loan_mint_ratio(loan_mint: Pubkey) -> Result<Option<(u64, u64)>, Box<dyn Error>> {
@@ -972,6 +1446,45 @@ fn parse_positive_ratio(raw: &str) -> Result<(u64, u64), Box<dyn Error>> {
         u64::try_from(u128::from(numerator) / divisor)?,
         u64::try_from(u128::from(denominator) / divisor)?,
     ))
+}
+
+/// Sanity band for pool-derived bridge valuations, in bps (300 bps = 3%).
+/// A route WSOL pool and the Kamino oracle price for the same loan mint
+/// describe the same market, so for a liquid pair they should agree within
+/// pool fee + spread + oracle staleness (at most ~1% even for wide-fee
+/// pools), whereas skewed/dead pools were observed 16x-8240x off-market.
+/// 3% sits far above legitimate disagreement yet far below that skew, so a
+/// bridge ratio outside the band is treated as a broken pool and rejected
+/// (falling through to the next fallback, ultimately failing closed).
+/// Inclusive: a deviation of exactly this many bps is adopted.
+const BRIDGE_SANITY_BAND_BPS: u64 = 300;
+
+/// True when `candidate` deviates from `reference` by at most
+/// `BRIDGE_SANITY_BAND_BPS`. Compares against the exact band edges
+/// `reference * (10000 -+ bps) / 10000` with continued-fraction ordering,
+/// so no cross-multiplication can overflow and no float is involved.
+/// Zero terms never pass.
+fn bridge_ratio_within_sanity_band(candidate: (u64, u64), reference: (u64, u64)) -> bool {
+    if candidate.0 == 0 || candidate.1 == 0 || reference.0 == 0 || reference.1 == 0 {
+        return false;
+    }
+    let denominator = match u128::from(reference.1).checked_mul(10_000) {
+        Some(denominator) => denominator,
+        None => return false,
+    };
+    let lower_num =
+        match u128::from(reference.0).checked_mul(u128::from(10_000u64 - BRIDGE_SANITY_BAND_BPS)) {
+            Some(lower_num) => lower_num,
+            None => return false,
+        };
+    let upper_num =
+        match u128::from(reference.0).checked_mul(u128::from(10_000u64 + BRIDGE_SANITY_BAND_BPS)) {
+            Some(upper_num) => upper_num,
+            None => return false,
+        };
+    let candidate = (u128::from(candidate.0), u128::from(candidate.1));
+    compare_positive_fractions(candidate, (lower_num, denominator)) != Ordering::Less
+        && compare_positive_fractions(candidate, (upper_num, denominator)) != Ordering::Greater
 }
 
 /// Infer loan-mint raw units per lamport only for a closed route that passes
@@ -1061,6 +1574,133 @@ fn quote_wsol_bridge_ratio(
     None
 }
 
+/// Cross-pool conservative WSOL-anchor valuation for non-WSOL loan mints:
+/// scan every pool-like key already present in the snapshot (not just the
+/// route's own pools) for a loan-mint/WSOL pair, probe exact quotes in both
+/// directions, and keep the most conservative (largest loan-raw per
+/// lamport) rate. This is the fallback for routes lacking a WSOL leg when
+/// Kamino reserve valuation is unavailable. Only snapshot-present pools are
+/// used — no extra RPC — and any quote failure simply skips that pool.
+fn cross_pool_wsol_anchor_ratio(
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+    loan_mint: Pubkey,
+) -> Option<(u64, u64)> {
+    const PROBE_LAMPORTS: u64 = 1_000_000_000;
+    let mut candidate_pools = view.keys().copied().collect::<Vec<_>>();
+    candidate_pools.sort_unstable();
+    candidate_pools.dedup();
+    let mut best: Option<(u128, u128)> = None;
+    let mut consider = |candidate: (u128, u128)| {
+        if candidate.0 == 0 || candidate.1 == 0 {
+            return;
+        }
+        if best.is_none_or(|current| fraction_greater(candidate, current)) {
+            best = Some(candidate);
+        }
+    };
+    for pool in candidate_pools {
+        let Ok(pair) = dex.pool_mints(&pool, view) else {
+            continue;
+        };
+        if pair.other(&WSOL_MINT) != Some(loan_mint) {
+            continue;
+        }
+        if let Ok(direction) = swap_for_input(pair, WSOL_MINT) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    consider((u128::from(quote.amount_out), u128::from(PROBE_LAMPORTS)));
+                }
+            }
+        }
+        if let Ok(direction) = swap_for_input(pair, loan_mint) {
+            if let Ok(quote) = dex.quote_exact_in(&pool, view, PROBE_LAMPORTS, direction) {
+                if quote.amount_out > 0 {
+                    consider((u128::from(PROBE_LAMPORTS), u128::from(quote.amount_out)));
+                }
+            }
+        }
+    }
+    best.and_then(|(num, den)| reduce_fraction(num, den))
+}
+
+struct BridgeSelection {
+    ratio: (u64, u64),
+    source: &'static str,
+    from_anchor: bool,
+}
+
+/// Pick the first acceptable bridge valuation (infer, then probe, then
+/// cross-pool anchor), holding each candidate to
+/// `BRIDGE_SANITY_BAND_BPS` against the best available reference: the
+/// pre-uplift Kamino ratio when one was computed, otherwise the anchor
+/// (loaded lazily, only when a bridge candidate needs banding or as the
+/// final fallback). With no reference at all a candidate is adopted
+/// unverified (the previous behavior). The anchor itself is banded
+/// against the Kamino reference when present. `None` means every
+/// candidate was rejected or unavailable — callers fail closed.
+/// `probe`/`anchor` are thunks so the expensive quotes run only when an
+/// earlier candidate was absent or rejected.
+fn select_bridge_fallback_ratio<FProbe, FAnchor>(
+    infer_ratio: Option<(u64, u64)>,
+    probe_ratio: FProbe,
+    kamino_reference: Option<(u64, u64)>,
+    anchor_ratio: FAnchor,
+    infer_source: &'static str,
+    probe_source: &'static str,
+    anchor_source: &'static str,
+) -> Option<BridgeSelection>
+where
+    FProbe: FnOnce() -> Option<(u64, u64)>,
+    FAnchor: FnOnce() -> Option<(u64, u64)>,
+{
+    let mut probe_fn = Some(probe_ratio);
+    let mut anchor_fn = Some(anchor_ratio);
+    let mut anchor_cached: Option<(u64, u64)> = None;
+    let mut reference = kamino_reference;
+    if reference.is_none() && infer_ratio.is_some() && anchor_fn.is_some() {
+        anchor_cached = anchor_fn.take().map(|load| load()).unwrap_or(None);
+        reference = anchor_cached;
+    }
+    if let Some(candidate) = infer_ratio.filter(|candidate| {
+        reference.is_none_or(|reference| bridge_ratio_within_sanity_band(*candidate, reference))
+    }) {
+        return Some(BridgeSelection {
+            ratio: candidate,
+            source: infer_source,
+            from_anchor: false,
+        });
+    }
+    let probe = probe_fn.take().map(|load| load()).unwrap_or(None);
+    if reference.is_none() && probe.is_some() && anchor_fn.is_some() {
+        anchor_cached = anchor_fn.take().map(|load| load()).unwrap_or(None);
+        reference = anchor_cached;
+    }
+    if let Some(candidate) = probe.filter(|candidate| {
+        reference.is_none_or(|reference| bridge_ratio_within_sanity_band(*candidate, reference))
+    }) {
+        return Some(BridgeSelection {
+            ratio: candidate,
+            source: probe_source,
+            from_anchor: false,
+        });
+    }
+    if anchor_fn.is_some() {
+        anchor_cached = anchor_fn.take().map(|load| load()).unwrap_or(None);
+    }
+    let anchor = anchor_cached?;
+    if let Some(kamino_reference) = kamino_reference {
+        if !bridge_ratio_within_sanity_band(anchor, kamino_reference) {
+            return None;
+        }
+    }
+    Some(BridgeSelection {
+        ratio: anchor,
+        source: anchor_source,
+        from_anchor: true,
+    })
+}
+
 pub(super) fn configured_lamports(name: &str, default: u64) -> Result<(u64, bool), Box<dyn Error>> {
     match std::env::var(name) {
         Ok(value) => Ok((value.parse::<u64>()?, true)),
@@ -1148,7 +1788,24 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
     use super::*;
+
+    /// Process-unique suffix for per-test provider URLs. Cooldown and
+    /// rate-limiter state are process-global maps keyed by
+    /// `provider_key(url)` (`scheme://host`), so a fixed host shared by
+    /// parallel tests lets one test's cooldown/bucket state leak into
+    /// another's. A unique host per test isolates that state; uniqueness
+    /// within this test process is sufficient because the maps are too.
+    fn unique_provider_suffix() -> u64 {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        COUNTER.fetch_add(1, AtomicOrdering::SeqCst)
+    }
+
+    fn unique_provider_url(tag: &str) -> String {
+        format!("https://{tag}-{}.example/v2/key", unique_provider_suffix())
+    }
 
     #[test]
     fn parses_and_reduces_configured_loan_mint_ratio() {
@@ -1175,11 +1832,176 @@ mod tests {
         assert_eq!(max_price_age_seconds(999), None);
         assert_eq!(max_price_age_seconds(1_000), Some(1));
         assert_eq!(max_price_age_seconds(5_999), Some(5));
-        // Regression: MAX_PRICE_AGE_MS=300000 in .env let Kamino prices up
-        // to 300s old pass valuation. The scanner ceiling is 120s.
+        // Hard ceiling restored to the committed 120s (300s loosening
+        // reverted 2026-12-27); larger values clamp to Some(120).
         assert_eq!(max_price_age_seconds(120_000), Some(120));
         assert_eq!(max_price_age_seconds(300_000), Some(120));
         assert_eq!(max_price_age_seconds(u64::MAX), Some(120));
+        // SCAN_MAX_KAMINO_PRICE_AGE_SECS (pure form) only lowers the ceiling
+        // and never overrides a tighter MAX_PRICE_AGE_MS.
+        assert_eq!(max_price_age_seconds_with_cap(300_000, Some(45)), Some(45));
+        assert_eq!(max_price_age_seconds_with_cap(300_000, Some(0)), Some(1));
+        assert_eq!(max_price_age_seconds_with_cap(30_000, Some(300)), Some(30));
+    }
+
+    #[test]
+    fn stale_kamino_price_uplift_applies_above_60_seconds_within_120s_ceiling() {
+        assert!(!stale_uplift_applies(None));
+        assert!(!stale_uplift_applies(Some(0)));
+        assert!(!stale_uplift_applies(Some(30)));
+        assert!(!stale_uplift_applies(Some(60)));
+        assert!(stale_uplift_applies(Some(61)));
+        assert!(stale_uplift_applies(Some(90)));
+        // At the 120s hard ceiling the pure predicate is still
+        // uplift-eligible; ages > 120s are rejected upstream by the
+        // freshness gate in `kamino_snapshot_ratio` (via
+        // `raw_units_per_lamport`) and never reach the uplift, so no
+        // >120s reachability is asserted here.
+        assert!(stale_uplift_applies(Some(120)));
+        // +500 bps multiplies raw-per-lamport by 10500/10000, reduced.
+        assert_eq!(apply_stale_price_uplift((100, 3), true), Some((35, 1)));
+        assert_eq!(apply_stale_price_uplift((1, 1), true), Some((21, 20)));
+        assert_eq!(apply_stale_price_uplift((100, 3), false), Some((100, 3)));
+    }
+
+    #[test]
+    fn stale_uplift_compresses_u64_max_scale_ratios_without_going_below_exact() {
+        // The exact uplifted value of (u64::MAX, 2) is
+        // (u64::MAX * 10500) / (2 * 10000); its reduced terms exceed u64,
+        // which used to fail the whole Kamino valuation. Ceiling
+        // compression must return a fitting pair that is still >= exact.
+        let (num, den) = apply_stale_price_uplift((u64::MAX, 2), true)
+            .expect("u64::MAX-scale ratio must compress, not overflow");
+        assert!(den > 0);
+        let exact = (u128::from(u64::MAX) * 10_500, 2u128 * 10_000);
+        assert_ne!(
+            compare_positive_fractions((u128::from(num), u128::from(den)), exact),
+            Ordering::Less,
+            "compressed uplift must never be below the exact uplifted ratio"
+        );
+        // A fresh (<60s, non-stale) price is returned unchanged, even at
+        // u64::MAX scale.
+        assert_eq!(
+            apply_stale_price_uplift((u64::MAX, 2), false),
+            Some((u64::MAX, 2))
+        );
+        // No u64 pair is >= (u64::MAX * 10500) / 10000, so that input
+        // still fails closed instead of silently rounding down.
+        assert_eq!(apply_stale_price_uplift((u64::MAX, 1), true), None);
+        assert_eq!(apply_stale_price_uplift((0, 1), true), None);
+        assert_eq!(apply_stale_price_uplift((1, 0), true), None);
+    }
+
+    #[test]
+    fn bridge_sanity_band_accepts_in_band_and_rejects_off_market_ratios() {
+        let reference = (100, 1);
+        assert!(bridge_ratio_within_sanity_band((100, 1), reference));
+        assert!(bridge_ratio_within_sanity_band((102, 1), reference));
+        assert!(bridge_ratio_within_sanity_band((103, 1), reference));
+        assert!(bridge_ratio_within_sanity_band((97, 1), reference));
+        assert!(!bridge_ratio_within_sanity_band((104, 1), reference));
+        assert!(!bridge_ratio_within_sanity_band((96, 1), reference));
+        // 100x off-market (the observed skewed-pool failure) is rejected.
+        assert!(!bridge_ratio_within_sanity_band((10_000, 1), reference));
+        assert!(!bridge_ratio_within_sanity_band((1, 1), reference));
+        assert!(!bridge_ratio_within_sanity_band((0, 1), reference));
+        assert!(!bridge_ratio_within_sanity_band((100, 1), (0, 1)));
+    }
+
+    #[test]
+    fn bridge_selection_bands_against_kamino_and_fails_closed() {
+        let kamino = Some((100, 1));
+        // Infer (100x), probe (100x low) and anchor (200x) all deviate
+        // from the Kamino reference: nothing is adopted.
+        let rejected = select_bridge_fallback_ratio(
+            Some((10_000, 1)),
+            || Some((1, 1)),
+            kamino,
+            || Some((20_000, 1)),
+            "route-wsol-bridge-infer-fallback",
+            "route-wsol-bridge-probe-fallback",
+            "cross-pool-wsol-anchor-fallback",
+        );
+        assert!(rejected.is_none(), "off-market bridge must fail closed");
+        // Both bridge candidates rejected, but an in-band anchor is
+        // adopted as the fall-through.
+        let anchored = select_bridge_fallback_ratio(
+            Some((10_000, 1)),
+            || Some((1, 1)),
+            kamino,
+            || Some((101, 1)),
+            "route-wsol-bridge-infer-fallback",
+            "route-wsol-bridge-probe-fallback",
+            "cross-pool-wsol-anchor-fallback",
+        )
+        .expect("in-band anchor must be adopted");
+        assert_eq!(anchored.ratio, (101, 1));
+        assert!(anchored.from_anchor);
+        assert_eq!(anchored.source, "cross-pool-wsol-anchor-fallback");
+    }
+
+    #[test]
+    fn bridge_selection_adopts_in_band_candidates_with_distinct_sources() {
+        let kamino = Some((100, 1));
+        // In-band infer wins without ever probing.
+        let inferred = select_bridge_fallback_ratio(
+            Some((102, 1)),
+            || panic!("probe must not run when infer is adopted"),
+            kamino,
+            || panic!("anchor must not run when infer is adopted"),
+            "route-wsol-bridge-infer-fallback",
+            "route-wsol-bridge-probe-fallback",
+            "cross-pool-wsol-anchor-fallback",
+        )
+        .expect("in-band infer must be adopted");
+        assert_eq!(inferred.ratio, (102, 1));
+        assert!(!inferred.from_anchor);
+        assert_eq!(inferred.source, "route-wsol-bridge-infer-fallback");
+        // Off-band infer falls through to an in-band probe, distinctly
+        // labeled.
+        let probed = select_bridge_fallback_ratio(
+            Some((10_000, 1)),
+            || Some((99, 1)),
+            kamino,
+            || panic!("anchor must not run when probe is adopted"),
+            "route-wsol-bridge-infer-fallback",
+            "route-wsol-bridge-probe-fallback",
+            "cross-pool-wsol-anchor-fallback",
+        )
+        .expect("in-band probe must be adopted");
+        assert_eq!(probed.ratio, (99, 1));
+        assert!(!probed.from_anchor);
+        assert_eq!(probed.source, "route-wsol-bridge-probe-fallback");
+        assert_ne!(inferred.source, probed.source);
+        // With no Kamino reference, the anchor bands the bridge: an infer
+        // 100x off the anchor is rejected in favor of the anchor itself.
+        let anchored = select_bridge_fallback_ratio(
+            Some((10_000, 1)),
+            || Some((10_000, 1)),
+            None,
+            || Some((100, 1)),
+            "route-wsol-bridge-infer",
+            "route-wsol-bridge-probe",
+            "cross-pool-wsol-anchor",
+        )
+        .expect("anchor must be adopted when bridge is off-band vs anchor");
+        assert_eq!(anchored.ratio, (100, 1));
+        assert!(anchored.from_anchor);
+        assert_eq!(anchored.source, "cross-pool-wsol-anchor");
+        // With no reference and no anchor, existing behavior is kept: the
+        // bridge candidate is adopted unverified.
+        let unverified = select_bridge_fallback_ratio(
+            Some((10_000, 1)),
+            || Some((1, 1)),
+            None,
+            || None,
+            "route-wsol-bridge-infer",
+            "route-wsol-bridge-probe",
+            "cross-pool-wsol-anchor",
+        )
+        .expect("no reference available keeps the previous adoption");
+        assert_eq!(unverified.ratio, (10_000, 1));
+        assert_eq!(unverified.source, "route-wsol-bridge-infer");
     }
 
     #[test]
@@ -1311,11 +2133,17 @@ mod tests {
     #[test]
     fn priority_fee_provider_circuit_breaker_rate_limiter_and_single_flight() {
         let now = std::time::Instant::now();
-        let bad = provider_key("https://bad-provider.example/v2/secret");
-        let good = provider_key("https://good-provider.example/v2/secret");
+        // Per-test unique hosts: the global cooldown/rate-limiter maps are
+        // keyed by `provider_key(url)`, so fixed hosts could be perturbed
+        // by a parallel test reusing them.
+        let suffix = unique_provider_suffix();
+        let bad_url = format!("https://bad-provider-{suffix}.example/v2/secret");
+        let good_url = format!("https://good-provider-{suffix}.example/v2/secret");
+        let bad = provider_key(&bad_url);
+        let good = provider_key(&good_url);
         // Verify provider_key strips secrets/paths cleanly.
-        assert_eq!(bad, "https://bad-provider.example");
-        assert_eq!(good, "https://good-provider.example");
+        assert_eq!(bad, format!("https://bad-provider-{suffix}.example"));
+        assert_eq!(good, format!("https://good-provider-{suffix}.example"));
 
         // Per-provider isolation: cooling down bad never blocks good.
         set_provider_cooldown(&bad, now, std::time::Duration::from_secs(5));
@@ -1327,7 +2155,7 @@ mod tests {
         });
         let unique_accounts = vec![Pubkey::new_unique(), Pubkey::new_unique()];
         let (samples, source) = recent_priority_fee_samples_with_inflight(
-            &["https://bad-provider.example/v2/secret".to_string()],
+            &[bad_url],
             &unique_accounts,
             9_000,
             std::time::Duration::from_secs(5),
@@ -1420,6 +2248,36 @@ mod tests {
     }
 
     #[test]
+    fn background_priority_fee_refresh_permit_is_single_flight_until_dropped() {
+        // Isolated lock, mirroring the existing single-flight test above, so
+        // parallel tests contending on the global in-flight set cannot flake
+        // this (the global cap is only 2 concurrent fetches).
+        let isolated = std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        }));
+        let k1 = vec![Pubkey::new_unique()];
+        let k2 = vec![Pubkey::new_unique()];
+        let k3 = vec![Pubkey::new_unique()];
+        let permit = try_begin_background_priority_fee_refresh_in(&isolated, &k1)
+            .expect("first background refresh must acquire the permit");
+        assert!(
+            try_begin_background_priority_fee_refresh_in(&isolated, &k1).is_none(),
+            "a concurrent refresh for the same account set must be deduplicated before spawn"
+        );
+        let permit2 = try_begin_background_priority_fee_refresh_in(&isolated, &k2)
+            .expect("a distinct account set must acquire while under the cap");
+        assert!(
+            try_begin_background_priority_fee_refresh_in(&isolated, &k3).is_none(),
+            "background permits must respect the same concurrency cap as synchronous fetches"
+        );
+        drop(permit);
+        let permit3 = try_begin_background_priority_fee_refresh_in(&isolated, &k3)
+            .expect("the permit must be re-acquirable after the holder drops it");
+        drop(permit2);
+        drop(permit3);
+    }
+
+    #[test]
     fn per_provider_rate_limiter_isolates_saturated_provider_from_healthy_backup() {
         let now = std::time::Instant::now();
         let p_a = format!("https://rate-test-a-{}.example", Pubkey::new_unique());
@@ -1454,11 +2312,28 @@ mod tests {
         assert_eq!(cached.0, vec![42_000]);
 
         let now = std::time::Instant::now();
-        let p_url = "https://stale-cd-test.example/v2/key";
-        let p_key = provider_key(p_url);
+        // Per-test unique host so this test's cooldown/rate-limiter entries
+        // in the process-global maps cannot be perturbed by (or perturb) a
+        // parallel test. `provider_key` reduces the URL to `scheme://host`,
+        // so uniqueness must be in the host, not the path/key suffix.
+        let p_url = unique_provider_url("stale-cd-test");
+        let p_key = provider_key(&p_url);
         set_provider_cooldown(&p_key, now, std::time::Duration::from_secs(5));
-        let (samples, source) =
-            recent_priority_fee_samples(&[p_url.to_string()], &accounts, 9_000, tiny_ttl);
+        // Isolated in-flight state (existing seam, as in the circuit-breaker
+        // test above): the global in-flight cap (2) is checked before the
+        // provider cooldown loop, so parallel fetches saturating it would
+        // otherwise return `rpc-route-writable-stale-saturated` instead of
+        // the cooldown label asserted below.
+        let isolated_inflight = std::sync::Mutex::new(PriorityFeeInFlightState {
+            keys: HashSet::new(),
+        });
+        let (samples, source) = recent_priority_fee_samples_with_inflight(
+            &[p_url],
+            &accounts,
+            9_000,
+            tiny_ttl,
+            &isolated_inflight,
+        );
         assert_eq!(samples, vec![42_000]);
         assert_eq!(source, "rpc-route-writable-stale-cooldown");
         set_provider_cooldown(&p_key, now, std::time::Duration::ZERO);
@@ -1513,6 +2388,38 @@ mod tests {
                 source: "jito-tip-policy-missing",
                 dynamic_profit_bps: None
             }
+        );
+    }
+
+    #[test]
+    fn kamino_valuation_without_live_reserve_snapshots_fails_closed() {
+        // Pricing models no assumed Kamino flash fee and no assumed
+        // lamport valuation: without the live reserve snapshots in the
+        // view, `kamino_snapshot_ratio` must error (callers then fail
+        // closed or use an explicit non-Kamino fallback), never invent a
+        // rate such as the historical 0.001% flash-fee example.
+        let flash = KaminoKlendAdapter::mainnet(0);
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(200),
+                epoch: 0,
+                unix_timestamp: 1_700_000_000,
+            },
+            HashMap::new(),
+        );
+        let valuation =
+            kamino_snapshot_ratio(&flash, &view, Pubkey::new_unique(), Pubkey::new_unique());
+        assert_eq!(
+            valuation.pre_uplift_reference, None,
+            "no reserve snapshots means no pre-uplift Kamino reference either"
+        );
+        let err = valuation
+            .result
+            .expect_err("missing live Kamino reserves must not yield an assumed valuation");
+        assert!(
+            err.to_string()
+                .contains("missing WSOL price-reserve snapshot"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -38,7 +38,17 @@ impl Default for AccountStore {
     }
 }
 
+/// Whether a provider id denotes an HTTP snapshot source rather than a
+/// live subscription. Production HTTP ids are `scanner-http-snapshot`
+/// (scan_multi snapshot fetch) and `http-rpc-failover` (rpc.rs); test
+/// fixtures use the `http:` prefix. WS/gRPC ids (`ws:*`, `ws-shard-*`,
+/// `yellowstone-grpc`) contain none of these markers.
+fn provider_id_is_http(provider_id: &str) -> bool {
+    provider_id.starts_with("http") || provider_id.contains("-http-")
+}
+
 impl AccountStore {
+    /// Create an empty, certain store with no snapshots and head slot 0.
     pub fn new() -> Self {
         Self {
             snapshots: RwLock::new(HashMap::new()),
@@ -54,10 +64,14 @@ impl AccountStore {
         self.head_slot.load(Ordering::Acquire)
     }
 
+    /// True when the store has been marked uncertain (fork, conflict,
+    /// disconnect, or rebuild) and must not serve quotes.
     pub fn is_uncertain(&self) -> bool {
         self.uncertain.load(Ordering::SeqCst)
     }
 
+    /// Reason recorded when the store first became uncertain in the
+    /// current epoch, or `None` while the store is certain.
     pub fn uncertainty_reason(&self) -> Option<String> {
         self.uncertain_reason
             .lock()
@@ -317,10 +331,13 @@ impl AccountStore {
         Ok(())
     }
 
+    /// Apply a single update; equivalent to `apply_batch` with a
+    /// one-element batch.
     pub fn apply(&self, update: AccountUpdate) -> ArbResult<()> {
         self.apply_batch(std::iter::once(update))
     }
 
+    /// Return a clone of the stored snapshot for `key`, if one is present.
     pub fn get(&self, key: &Pubkey) -> Option<AccountSnapshot> {
         self.snapshots
             .read()
@@ -351,6 +368,7 @@ impl AccountStore {
             .collect()
     }
 
+    /// Number of account snapshots currently stored.
     pub fn len(&self) -> usize {
         self.snapshots
             .read()
@@ -358,6 +376,7 @@ impl AccountStore {
             .len()
     }
 
+    /// True when the store holds no snapshots.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -721,7 +740,7 @@ impl AccountStore {
             // snapshot from *after* the clock slot cannot be restamped
             // backwards. Both fall back to the slot-spread-checked
             // `bundle` path in the engine instead of a fake 0-skew view.
-            let provider_is_http = snapshot.provider.0.starts_with("http:");
+            let provider_is_http = provider_id_is_http(&snapshot.provider.0);
             if provider_is_http || snapshot.slot.0 > clock.slot.0 {
                 if is_optional {
                     continue;
@@ -734,6 +753,164 @@ impl AccountStore {
                     "bundle_live: snapshot is not a live-notification payload at or before clock slot"
                 );
                 return Err(ArbError::State(StateError::Uncertain));
+            }
+            snapshot.slot = clock.slot;
+            entries.insert(*key, snapshot);
+        }
+        let view = SnapshotView::new(clock, entries);
+        view.coherent(0).map_err(ArbError::Snapshot)?;
+        Ok(view)
+    }
+
+    /// Like [`AccountStore::bundle_live`], but keys present in `static_keys`
+    /// (immutable accounts such as SPL Token mints or `AmmConfig`/`Global`
+    /// config accounts, as classified by the caller) may be satisfied by an
+    /// HTTP-fetched snapshot at or before the Clock slot, without a live
+    /// accountNotification in `observed_account_notifications`.
+    ///
+    /// Every other (dynamic) key — pool state, vaults, tick/bin arrays,
+    /// Kamino reserves, and the Clock sysvar itself — keeps the exact
+    /// `bundle_live` contract: observed live notification, non-HTTP
+    /// provider, snapshot slot at or before the Clock slot. The Clock
+    /// sysvar is always dynamic here, even if a caller mistakenly lists it
+    /// in `static_keys`. Static snapshots are restamped to the Clock slot
+    /// exactly like live ones; that is only sound because the caller
+    /// asserts the account bytes are immutable, so an older snapshot proves
+    /// the current bytes. Misclassifying a mutable account as static would
+    /// therefore be a caller bug and must never be done for pool/reserve/
+    /// vault/array accounts.
+    pub fn bundle_live_with_static(
+        &self,
+        keys: &[Pubkey],
+        optional_keys: &[Pubkey],
+        clock_sysvar: &Pubkey,
+        observed_account_notifications: &HashSet<Pubkey>,
+        static_keys: &HashSet<Pubkey>,
+        max_staleness_slots: u64,
+    ) -> ArbResult<SnapshotView> {
+        if self.is_uncertain() || !self.live_feed_active.load(Ordering::SeqCst) {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let optional = optional_keys.iter().copied().collect::<HashSet<_>>();
+        if keys.is_empty()
+            || !keys.contains(clock_sysvar)
+            || optional.contains(clock_sysvar)
+            || !observed_account_notifications.contains(clock_sysvar)
+        {
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        let store = self
+            .snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clock_snapshot =
+            store
+                .get(clock_sysvar)
+                .ok_or(ArbError::Snapshot(SnapshotRejection::Missing {
+                    pubkey: *clock_sysvar,
+                }))?;
+        if clock_snapshot.data.len() < 40 {
+            return Err(ArbError::Decode(arb_errors::DecodeError::TooShort {
+                need: 40,
+                got: clock_snapshot.data.len(),
+            }));
+        }
+        let clock_slot = clock_snapshot.slot.0;
+        let sysvar_slot =
+            u64::from_le_bytes(clock_snapshot.data[0..8].try_into().map_err(|_| {
+                ArbError::Decode(arb_errors::DecodeError::Malformed {
+                    field: "clock.slot",
+                    reason: "expected 8-byte little-endian slot".into(),
+                })
+            })?);
+        let head_slot = self.head_slot();
+        let clock_age = head_slot.saturating_sub(clock_slot);
+        if sysvar_slot != clock_slot {
+            tracing::debug!(
+                clock_slot,
+                sysvar_slot,
+                "Clock sysvar payload disagrees with its account update slot"
+            );
+            return Err(ArbError::State(StateError::Uncertain));
+        }
+        if clock_age > max_staleness_slots {
+            return Err(ArbError::Snapshot(SnapshotRejection::Stale {
+                age_slots: clock_age,
+            }));
+        }
+        let epoch = u64::from_le_bytes(clock_snapshot.data[16..24].try_into().map_err(|_| {
+            ArbError::Decode(arb_errors::DecodeError::Malformed {
+                field: "clock.epoch",
+                reason: "expected 8-byte little-endian epoch".into(),
+            })
+        })?);
+        let unix_timestamp =
+            i64::from_le_bytes(clock_snapshot.data[32..40].try_into().map_err(|_| {
+                ArbError::Decode(arb_errors::DecodeError::Malformed {
+                    field: "clock.unix_timestamp",
+                    reason: "expected 8-byte little-endian unix_timestamp".into(),
+                })
+            })?);
+        let clock = ClockContext {
+            slot: arb_types::Slot(clock_slot),
+            epoch,
+            unix_timestamp,
+        };
+        let mut entries = HashMap::with_capacity(keys.len());
+        for key in keys {
+            let is_optional = optional.contains(key);
+            // The Clock sysvar is dynamic by definition (see doc comment).
+            let is_static = key != clock_sysvar && static_keys.contains(key);
+            if is_optional && !is_static && !observed_account_notifications.contains(key) {
+                continue;
+            }
+            let Some(mut snapshot) = store.get(key).cloned() else {
+                if is_optional {
+                    continue;
+                }
+                return Err(ArbError::Snapshot(SnapshotRejection::Missing {
+                    pubkey: *key,
+                }));
+            };
+            if !is_static && !observed_account_notifications.contains(key) {
+                if is_optional {
+                    continue;
+                }
+                return Err(ArbError::State(StateError::Uncertain));
+            }
+            if is_static {
+                // HTTP snapshots are admissible only for static keys, and
+                // never from after the Clock slot (no restamping the future).
+                if snapshot.slot.0 > clock.slot.0 {
+                    if is_optional {
+                        continue;
+                    }
+                    tracing::debug!(
+                        pubkey = %key,
+                        snapshot_slot = snapshot.slot.0,
+                        clock_slot = clock.slot.0,
+                        "bundle_live_with_static: static snapshot is after clock slot"
+                    );
+                    return Err(ArbError::State(StateError::Uncertain));
+                }
+            } else {
+                // Dynamic keys mirror bundle_live exactly: an HTTP-fetched
+                // snapshot is not a live accountNotification, and a snapshot
+                // from after the clock slot cannot be restamped backwards.
+                let provider_is_http = provider_id_is_http(&snapshot.provider.0);
+                if provider_is_http || snapshot.slot.0 > clock.slot.0 {
+                    if is_optional {
+                        continue;
+                    }
+                    tracing::debug!(
+                        pubkey = %key,
+                        provider = %snapshot.provider.0,
+                        snapshot_slot = snapshot.slot.0,
+                        clock_slot = clock.slot.0,
+                        "bundle_live_with_static: dynamic snapshot is not a live-notification payload at or before clock slot"
+                    );
+                    return Err(ArbError::State(StateError::Uncertain));
+                }
             }
             snapshot.slot = clock.slot;
             entries.insert(*key, snapshot);
@@ -1307,6 +1484,155 @@ mod tests {
             store.bundle_live(&[clock_key, pool_key], &[], &clock_key, &observed, 0),
             Err(ArbError::State(StateError::Uncertain))
         ));
+    }
+
+    fn clock_update_with_provider(key: Pubkey, slot: u64, provider: &str) -> AccountUpdate {
+        let mut update = update_with_provider(key, slot, 1, provider, 0, 0);
+        let mut data = vec![0u8; 40];
+        data[..8].copy_from_slice(&slot.to_le_bytes());
+        data[16..24].copy_from_slice(&7u64.to_le_bytes());
+        data[32..40].copy_from_slice(&1_700_000_012i64.to_le_bytes());
+        update.data = std::sync::Arc::from(data.into_boxed_slice());
+        update
+    }
+
+    #[test]
+    fn live_bundle_with_static_allows_http_static_but_not_dynamic() {
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let pool_key = Pubkey::new_unique();
+        let mint_key = Pubkey::new_unique();
+
+        let mut mint_update = update_with_provider(mint_key, 10, 1, "http:rpc.example", 7, 5);
+        mint_update.received_at_ns = UnixTimestampNs(5);
+        let mut pool_update = update(pool_key, 10, 1);
+        pool_update.received_at_ns = UnixTimestampNs(10);
+        store
+            .apply_batch([
+                mint_update,
+                pool_update,
+                clock_update_with_provider(clock_key, 12, "test"),
+            ])
+            .unwrap();
+        store.set_live_feed_active(true);
+
+        let observed_without_mint = HashSet::from([clock_key, pool_key]);
+        let static_keys = HashSet::from([mint_key]);
+
+        // Plain bundle_live still rejects the HTTP mint snapshot.
+        assert!(store
+            .bundle_live(
+                &[clock_key, pool_key, mint_key],
+                &[],
+                &clock_key,
+                &observed_without_mint,
+                0
+            )
+            .is_err());
+        // With the mint classified static, its older HTTP snapshot is
+        // admissible and restamped to the clock slot like live accounts.
+        let view = store
+            .bundle_live_with_static(
+                &[clock_key, pool_key, mint_key],
+                &[],
+                &clock_key,
+                &observed_without_mint,
+                &static_keys,
+                0,
+            )
+            .unwrap();
+        assert_eq!(view.get(&mint_key).unwrap().slot, Slot(12));
+        assert!(view.coherent(0).is_ok());
+
+        // The dynamic pool must still be WS-observed.
+        let observed_without_pool = HashSet::from([clock_key]);
+        assert!(store
+            .bundle_live_with_static(
+                &[clock_key, pool_key, mint_key],
+                &[],
+                &clock_key,
+                &observed_without_pool,
+                &static_keys,
+                0,
+            )
+            .is_err());
+
+        // An HTTP dynamic pool is rejected even though the static mint passes.
+        let http_pool_store = AccountStore::new();
+        let mut http_pool = update_with_provider(pool_key, 10, 1, "http:rpc.example", 7, 10);
+        http_pool.received_at_ns = UnixTimestampNs(10);
+        let mut http_mint = update_with_provider(mint_key, 10, 1, "http:rpc.example", 7, 5);
+        http_mint.received_at_ns = UnixTimestampNs(5);
+        http_pool_store
+            .apply_batch([
+                http_mint,
+                http_pool,
+                clock_update_with_provider(clock_key, 12, "test"),
+            ])
+            .unwrap();
+        http_pool_store.set_live_feed_active(true);
+        let observed_both = HashSet::from([clock_key, pool_key]);
+        assert!(http_pool_store
+            .bundle_live_with_static(
+                &[clock_key, pool_key, mint_key],
+                &[],
+                &clock_key,
+                &observed_both,
+                &static_keys,
+                0,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn live_bundle_with_static_rejects_future_static_and_static_clock() {
+        let store = AccountStore::new();
+        let clock_key = Pubkey::new_unique();
+        let mint_key = Pubkey::new_unique();
+        let mut future_mint = update_with_provider(mint_key, 13, 1, "http:rpc.example", 7, 5);
+        future_mint.received_at_ns = UnixTimestampNs(5);
+        store
+            .apply_batch([
+                future_mint,
+                clock_update_with_provider(clock_key, 12, "test"),
+            ])
+            .unwrap();
+        store.set_live_feed_active(true);
+        let observed = HashSet::from([clock_key]);
+        assert!(matches!(
+            store.bundle_live_with_static(
+                &[clock_key, mint_key],
+                &[],
+                &clock_key,
+                &observed,
+                &HashSet::from([mint_key]),
+                // Head slot 13 vs clock 12 would otherwise fail the
+                // staleness gate before the future-static check.
+                4,
+            ),
+            Err(ArbError::State(StateError::Uncertain))
+        ));
+
+        // The Clock sysvar stays dynamic even when listed as static.
+        let http_clock_store = AccountStore::new();
+        http_clock_store
+            .apply(clock_update_with_provider(
+                clock_key,
+                12,
+                "http:rpc.example",
+            ))
+            .unwrap();
+        http_clock_store.set_live_feed_active(true);
+        assert!(http_clock_store
+            .bundle_live_with_static(
+                &[clock_key],
+                &[],
+                &clock_key,
+                &observed,
+                &HashSet::from([clock_key]),
+                0,
+            )
+            .is_err());
     }
 
     #[test]

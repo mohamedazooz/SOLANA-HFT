@@ -27,6 +27,7 @@ arb-protocol-interface = { workspace = true }
 arb-strategy = { workspace = true }
 arb-tx = { workspace = true }
 arb-executor = { workspace = true }
+arb-pool-filter = { workspace = true }
 arb-meteora-dlmm = { workspace = true }
 arb-meteora-dlmm-pro = { workspace = true }
 arb-meteora-damm-v1 = { workspace = true }
@@ -36,6 +37,7 @@ arb-raydium = { workspace = true }
 arb-raydium-amm-v4 = { workspace = true }
 arb-raydium-stable = { workspace = true }
 arb-pump = { workspace = true }
+notifier = { path = "../notifier" }
 solana-pubkey = { workspace = true }
 solana-sdk = { workspace = true }
 solana-client = { workspace = true }

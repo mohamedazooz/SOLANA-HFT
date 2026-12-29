@@ -10,6 +10,21 @@
 //! Overflow policy: every operation that can overflow returns `None` and the
 //! callers surface a typed rejection; nothing wraps silently. Operations that
 //! are mathematically incapable of overflowing (widening multiply) are total.
+//!
+//! Canonical home / dedup notes: the overlapping primitives (`checked_add`,
+//! `checked_sub`, `checked_mul_u64`, widening `u128 * u128`, `isqrt_u256`)
+//! delegate to `arb_math` (`U256`, `mul_u256`, `u256_mul_u128`, `isqrt_u256`
+//! in `crates/arb-math/src/lib.rs`; floor semantics are identical).
+//! `arb-math`'s `wide.rs` is a distinct `[u128; 4]`-limb `U512`/`U1024` for
+//! `sqrt_ratio_q256`, not this `U256`. `arb-math::U256` is not re-exported
+//! here: it has no inherent `shifted_up`/`high_half`/`shr64_to_u128`/
+//! `div_rem`/`to_u64_checked`, and inherent impls cannot be added from
+//! another crate (orphan rule), so re-exporting it would break every
+//! caller in this crate. `div_rem`/`div_ceil` (Knuth Algorithm D) stay
+//! local: `arb-math` has no `U256 / U256` division. Note `div_ceil`
+//! returns `(bumped_quotient, ZERO)` on a nonzero remainder — unlike
+//! `arb-raydium`'s `checked_div_ceil`, which computes `(self + d - 1) / d`
+//! and can reject on overflow of `self + d - 1`.
 
 use std::cmp::Ordering;
 
@@ -21,7 +36,18 @@ pub struct U256 {
     pub hi: u128,
 }
 
+#[cfg(test)]
 const LO_MASK: u128 = u128::MAX >> 64;
+
+/// Field-for-field conversion to the canonical `arb_math::U256` (same
+/// `hi`/`lo` limbs, no arithmetic) so overlapping ops can delegate to it.
+fn to_math(v: U256) -> arb_math::U256 {
+    arb_math::U256 { hi: v.hi, lo: v.lo }
+}
+
+fn from_math(v: arb_math::U256) -> U256 {
+    U256 { lo: v.lo, hi: v.hi }
+}
 
 impl U256 {
     pub const ZERO: U256 = U256 { lo: 0, hi: 0 };
@@ -59,37 +85,17 @@ impl U256 {
     }
 
     pub fn checked_add(self, other: U256) -> Option<U256> {
-        let (lo, carry) = self.lo.overflowing_add(other.lo);
-        let hi = self
-            .hi
-            .checked_add(other.hi)?
-            .checked_add(u128::from(carry))?;
-        Some(U256 { lo, hi })
+        to_math(self).checked_add(to_math(other)).map(from_math)
     }
 
     pub fn checked_sub(self, other: U256) -> Option<U256> {
-        if self < other {
-            return None;
-        }
-        let (lo, borrow) = self.lo.overflowing_sub(other.lo);
-        let hi = self
-            .hi
-            .checked_sub(other.hi)?
-            .checked_sub(u128::from(borrow))?;
-        Some(U256 { lo, hi })
+        to_math(self).checked_sub(to_math(other)).map(from_math)
     }
 
     pub fn checked_mul_u64(self, other: u64) -> Option<U256> {
-        let rhs = u128::from(other);
-        if self.hi != 0 && rhs != 0 {
-            let product = mul_u128(self.hi, rhs);
-            if product.hi != 0 {
-                return None;
-            }
-        }
-        let lo_prod = mul_u128(self.lo, rhs);
-        let hi = self.hi.checked_mul(rhs)?.checked_add(lo_prod.hi)?;
-        Some(U256 { lo: lo_prod.lo, hi })
+        arb_math::u256_mul_u128(to_math(self), u128::from(other))
+            .ok()
+            .map(from_math)
     }
 
     /// Value >> 128, i.e. the high half (exact floor shift by 128 bits).
@@ -106,10 +112,7 @@ impl U256 {
     }
 
     pub fn to_u128_checked(self) -> Option<u128> {
-        if self.hi != 0 {
-            return None;
-        }
-        Some(self.lo)
+        to_math(self).try_to_u128()
     }
 
     pub fn to_u64_checked(self) -> Option<u64> {
@@ -315,53 +318,23 @@ fn knuth_div_rem_limbwise(u: &[u64], v: &[u64]) -> ([u64; 8], usize, [u64; 4], u
 }
 
 /// Exact widening product of two 128-bit integers (cannot overflow).
+/// Delegates to `arb_math::mul_u256` (identical 64-bit-limb algorithm);
+/// `LO_MASK` remains for the tests below.
 pub fn mul_u128(a: u128, b: u128) -> U256 {
-    let a_lo = a & LO_MASK;
-    let a_hi = a >> 64;
-    let b_lo = b & LO_MASK;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let mid = (ll >> 64) + (lh & LO_MASK) + (hl & LO_MASK);
-    U256 {
-        lo: (ll & LO_MASK) | ((mid & LO_MASK) << 64),
-        hi: hh + (lh >> 64) + (hl >> 64) + (mid >> 64),
-    }
+    from_math(arb_math::mul_u256(a, b))
 }
 
-/// Floor integer square root of a 256-bit integer via Newton iteration on the
-/// 128-bit result domain: `x <- (x + n / x) / 2` from a power-of-two seed
-/// above the root descends monotonically to the exact floor root in a handful
-/// of steps (vs 128 narrowing steps for binary search). The result always
-/// fits `u128` because `n < 2^256`.
+/// Floor integer square root of a 256-bit integer. Delegates to
+/// `arb_math::isqrt_u256` (exact floor root via binary search on the
+/// 128-bit result domain; same semantics as the former local Newton
+/// iteration). The result always fits `u128` because `n < 2^256`.
 pub fn isqrt_u256(n: U256) -> u128 {
-    if n.is_zero() {
-        return 0;
-    }
-    let mut x: u128 = isqrt_seed(n);
-    loop {
-        // The seed is a power of two above the root, so the divisor is never
-        // zero for non-zero n; if it ever were, fall back to the reference.
-        let Some(div_rem) = n.div_rem(U256::from_u128(x)) else {
-            return isqrt_reference(n);
-        };
-        let Some(q) = div_rem.0.to_u128_checked() else {
-            return isqrt_reference(n);
-        };
-        // floor((x + q) / 2) without any intermediate overflow.
-        let y = x / 2 + q / 2 + (x & 1 & q);
-        if y >= x {
-            return x;
-        }
-        x = y;
-    }
+    arb_math::isqrt_u256(to_math(n))
 }
 
-/// Original 128-bit binary search, kept as the unreachable-invariant fallback.
+/// 128-bit binary-search reference, kept only as a test oracle for
+/// `isqrt_u256` (the production path delegates to `arb_math` above).
+#[cfg(test)]
 fn isqrt_reference(n: U256) -> u128 {
     let mut lo: u128 = 1;
     let mut hi: u128 = u128::MAX;
@@ -375,24 +348,6 @@ fn isqrt_reference(n: U256) -> u128 {
         }
     }
     lo
-}
-
-/// Smallest power of two at or above `sqrt(n)`; for `n` below `2^256` this
-/// never exceeds the u128 domain, with the top of the domain as the clip.
-fn isqrt_seed(n: U256) -> u128 {
-    let bits = if n.hi != 0 {
-        128 + (128 - n.hi.leading_zeros() as usize)
-    } else if n.lo != 0 {
-        128 - n.lo.leading_zeros() as usize
-    } else {
-        0
-    };
-    let half = bits.div_ceil(2) as u32;
-    if half >= 128 {
-        u128::MAX
-    } else {
-        1u128 << half
-    }
 }
 
 #[cfg(test)]

@@ -89,21 +89,37 @@ pub const LAYOUT_VERSION_TRACKED_AMOUNTS: u8 = 1;
 /// Fully decoded pricing-relevant `Pool` state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolState {
+    /// Mint of token A, the first side of the pair.
     pub token_a_mint: Pubkey,
+    /// Mint of token B, the second side of the pair.
     pub token_b_mint: Pubkey,
+    /// Vault account holding token A reserves for this pool.
     pub token_a_vault: Pubkey,
+    /// Vault account holding token B reserves for this pool.
     pub token_b_vault: Pubkey,
+    /// Constant liquidity `L` of the single concentrated range.
     pub liquidity: u128,
+    /// Lower bound of the pool's concentrated square-root price range.
     pub sqrt_min_price: u128,
+    /// Upper bound of the pool's concentrated square-root price range.
     pub sqrt_max_price: u128,
+    /// Current square-root price, validated to lie within the range above.
     pub sqrt_price: u128,
+    /// Slot or timestamp (per `activation_type`) at which the pool activates.
     pub activation_point: u64,
+    /// `ActivationType` tag: whether `activation_point` is a slot or a timestamp.
     pub activation_type: u8,
+    /// `PoolStatus` tag; only `POOL_STATUS_ENABLE` pools are quotable.
     pub pool_status: u8,
+    /// `CollectFeeMode` tag selecting how protocol/LP fees are collected.
     pub collect_fee_mode: u8,
+    /// Tracked token A amount (layout v1), used by compounding constant-product legs.
     pub token_a_amount: u64,
+    /// Tracked token B amount (layout v1), used by compounding constant-product legs.
     pub token_b_amount: u64,
+    /// Pool account layout version; 1 tracks the token amounts above.
     pub layout_version: u8,
+    /// Base, dynamic, and protocol fee parameters decoded from the pool.
     pub fees: FeeParams,
 }
 

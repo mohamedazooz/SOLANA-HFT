@@ -316,12 +316,14 @@ pub struct RaydiumCpmmAdapter {
 }
 
 impl RaydiumCpmmAdapter {
+    /// Mainnet Raydium CPMM (`raydium-cp-swap`) program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = CPMM_PROGRAM_ID;
 
     /// Raydium CPMM devnet program id.
     pub const DEVNET_PROGRAM_ID: Pubkey =
         Pubkey::from_str_const("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
 
+    /// Creates an adapter for `program_id`, deriving its vault-authority PDA.
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> ArbResult<Self> {
         let (authority, _bump) = Pubkey::find_program_address(&[AUTH_SEED], &program_id);
         Ok(Self {
@@ -1363,6 +1365,79 @@ mod tests {
         assert_eq!(protocol, 0);
         // split: floor(total * creator / (trade + creator))
         assert_eq!(split_creator_fee(9, 2500, 2500), Some(4));
+        // Upstream `Fees::floor_div` returns None on a zero denominator
+        // (fees.rs at rev 3d69122790e97cd6aff24e8ba95940793773f58c).
+        assert_eq!(split_creator_fee(100, 0, 0), None);
+    }
+
+    #[test]
+    fn creator_fee_on_mapping_matches_upstream_pool_state() {
+        // Upstream `PoolState::is_creator_fee_on_input`
+        // (raydium-cp-swap `states/pool.rs:278-286` at rev
+        // 3d69122790e97cd6aff24e8ba95940793773f58c), with
+        // `CreatorFeeOn::{BothToken=0, OnlyToken0=1, OnlyToken1=2}`
+        // (`states/pool.rs:26-55`): BothToken is always on input,
+        // OnlyToken0 only for ZeroForOne (input token_0),
+        // OnlyToken1 only for OneForZero (input token_1).
+        // Expected values below are that upstream table verbatim,
+        // exercised for both directions.
+        let adapter = RaydiumCpmmAdapter::mainnet(0).expect("adapter");
+        let mut state = CpmmPoolState {
+            amm_config: Pubkey::new_unique(),
+            token_0_vault: Pubkey::new_unique(),
+            token_1_vault: Pubkey::new_unique(),
+            token_0_mint: Pubkey::new_unique(),
+            token_1_mint: Pubkey::new_unique(),
+            token_0_program: Pubkey::new_unique(),
+            token_1_program: Pubkey::new_unique(),
+            observation_key: Pubkey::new_unique(),
+            auth_bump: 0,
+            status: 0,
+            open_time: 0,
+            creator_fee_on: CREATOR_FEE_ON_BOTH,
+            enable_creator_fee: true,
+            protocol_fees: (0, 0),
+            fund_fees: (0, 0),
+            creator_fees: (0, 0),
+        };
+        let cases: &[(u8, bool, bool)] = &[
+            (CREATOR_FEE_ON_BOTH, true, true),
+            (CREATOR_FEE_ON_BOTH, false, true),
+            (CREATOR_FEE_ON_ONLY_TOKEN0, true, true),
+            (CREATOR_FEE_ON_ONLY_TOKEN0, false, false),
+            (CREATOR_FEE_ON_ONLY_TOKEN1, true, false),
+            (CREATOR_FEE_ON_ONLY_TOKEN1, false, true),
+        ];
+        for &(creator_fee_on, zero_for_one, expected) in cases {
+            state.creator_fee_on = creator_fee_on;
+            state.enable_creator_fee = true;
+            assert_eq!(
+                adapter
+                    .is_creator_fee_on_input(&state, zero_for_one)
+                    .expect("creator_fee_on in range"),
+                expected,
+                "creator_fee_on={creator_fee_on} zero_for_one={zero_for_one}"
+            );
+        }
+        // Local gate (see CPMM_UPSTREAM_PARITY.md): with creator fees
+        // disabled the adapter reports off-input for every direction;
+        // upstream instead zeroes the rate via
+        // `adjust_creator_fee_rate`. Amounts are identical either way.
+        for &(creator_fee_on, zero_for_one, _) in cases {
+            state.creator_fee_on = creator_fee_on;
+            state.enable_creator_fee = false;
+            assert!(
+                !adapter
+                    .is_creator_fee_on_input(&state, zero_for_one)
+                    .expect("creator_fee_on in range"),
+                "disabled creator_fee_on={creator_fee_on} zero_for_one={zero_for_one}"
+            );
+        }
+        // Upstream `CreatorFeeOn::from_u8` rejects values above 2.
+        state.creator_fee_on = 3;
+        state.enable_creator_fee = true;
+        assert!(adapter.is_creator_fee_on_input(&state, true).is_err());
+        assert!(adapter.is_creator_fee_on_input(&state, false).is_err());
     }
 
     #[test]

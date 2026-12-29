@@ -711,7 +711,7 @@ fn golden_kamino_price_ratio_matches_hand_calculation_and_rejects_stale() {
 }
 
 /// Independent transcription of klend `ReserveFees::calculate_flash_loan_fees`
-/// at rev `686913ee`: exclusive `amount * flash_loan_fee_sf`, minimum 1,
+/// at rev `c3258aa`: exclusive `amount * flash_loan_fee_sf`, minimum 1,
 /// `to_round` (half away from zero), referral fee 0 when `has_referrer` is false.
 fn official_exclusive_flash_fee(sf: u64, amount: u64) -> Option<u64> {
     use klend_interface::Fraction;
@@ -838,5 +838,250 @@ fn configured_local_fee_floor_rejects_values_above_one() {
             .with_minimum_flash_loan_fee_sf(invalid_fee_sf)
             .is_err(),
         "a fee rate above 100% must fail closed"
+    );
+}
+
+/// Differential vs local IDL `klend.json` (instructions[39]/[40]) for the
+/// borrow/repay pair the adapter emits: full 12-account order, signer and
+/// writability flags, Sysvar1nstructions meta (Anchor `address =
+/// sysvar::instructions::ID` on-chain), absent-referrer program placeholder,
+/// and the on-chain couple rule (borrow/repay account pubkeys equal at every
+/// index, `flash_borrow_check_matching_repay`). Also pins wire widths:
+/// borrow data = 8 disc + u64 amount; repay data adds exactly one trailing
+/// `u8` borrow_instruction_index (IDL type `u8`), no widening.
+#[test]
+fn differential_idl_layout_sysvar_placeholder_and_u8_index() {
+    let f = build_fixture(Some(None), 10_000_000);
+    let terms = f
+        .adapter
+        .flash_loan_terms(&f.reserve_key, &f.view, 1_000_000)
+        .expect("terms");
+
+    let user = Pubkey::new_unique();
+    // On-chain couple check requires the same user token account at index 6
+    // of both instructions; production caller (arb-tx) passes one ATA twice.
+    let user_liquidity = Pubkey::new_unique();
+    let borrow_index: u8 = 200;
+
+    let (borrow_ix, repay_ix) = f
+        .adapter
+        .build_flash_instructions(
+            &f.reserve_key,
+            &f.view,
+            &terms,
+            &user,
+            &user_liquidity,
+            &user_liquidity,
+            borrow_index,
+        )
+        .expect("ixs");
+
+    // Tuple order is (borrow, repay): top-level instructions, borrow first.
+    assert_eq!(
+        borrow_ix.data[..8],
+        klend_interface::discriminators::FLASH_BORROW_RESERVE_LIQUIDITY
+    );
+    assert_eq!(
+        repay_ix.data[..8],
+        klend_interface::discriminators::FLASH_REPAY_RESERVE_LIQUIDITY
+    );
+
+    // Wire widths.
+    assert_eq!(borrow_ix.data.len(), 16, "disc + u64 amount only");
+    assert_eq!(&borrow_ix.data[8..16], &1_000_000u64.to_le_bytes());
+    assert_eq!(repay_ix.data.len(), 17, "disc + u64 amount + u8 index");
+    assert_eq!(&repay_ix.data[8..16], &1_000_000u64.to_le_bytes());
+    assert_eq!(
+        repay_ix.data[16], borrow_index,
+        "u8 borrow_instruction_index"
+    );
+
+    let program = f.adapter.program_id();
+    let (market_authority, _) =
+        klend_interface::pda::lending_market_authority(&program, &f.reserve.lending_market);
+    let sysvar_instructions = solana_sdk::sysvar::instructions::ID;
+    // (pubkey, is_signer, is_writable) per IDL, with indices 5/6 supplied per-ix.
+    let expected_common: [(Pubkey, bool, bool); 12] = [
+        (user, true, false),
+        (market_authority, false, false),
+        (f.reserve.lending_market, false, false),
+        (f.reserve_key, false, true),
+        (f.reserve.liquidity.mint_pubkey, false, false),
+        (f.reserve.liquidity.supply_vault, false, true),
+        (user_liquidity, false, true),
+        (f.reserve.liquidity.fee_vault, false, true),
+        (program, false, false), // referrer_token_state absent -> program placeholder, readonly
+        (program, false, false), // referrer_account absent -> program placeholder, readonly
+        (sysvar_instructions, false, false),
+        (spl_token::ID, false, false),
+    ];
+    for (label, ix) in [("borrow", &borrow_ix), ("repay", &repay_ix)] {
+        assert_eq!(ix.program_id, program, "{label} program id");
+        assert_eq!(ix.accounts.len(), 12, "{label} account count");
+        for (idx, (expected, meta)) in expected_common.iter().zip(&ix.accounts).enumerate() {
+            assert_eq!(
+                (meta.pubkey, meta.is_signer, meta.is_writable),
+                *expected,
+                "{label} account[{idx}]"
+            );
+        }
+    }
+
+    // On-chain couple rule: identical pubkey sequence in borrow and repay.
+    let borrow_keys: Vec<Pubkey> = borrow_ix.accounts.iter().map(|m| m.pubkey).collect();
+    let repay_keys: Vec<Pubkey> = repay_ix.accounts.iter().map(|m| m.pubkey).collect();
+    assert_eq!(borrow_keys, repay_keys, "flash couple account equality");
+}
+
+/// The on-chain fee path (`ReserveFees::calculate_fees`, exclusive) ends in
+/// `Fraction::to_round()` (round half away from zero), NOT ceiling. This case
+/// distinguishes them: rate = trunc(2^60/3)/2^60, amount 10 -> 3.33.. ->
+/// round = 3 while ceil = 4. The adapter model must reproduce the on-chain
+/// value exactly, so the modelled fee can never underpay the program.
+#[test]
+fn flash_fee_uses_onchain_round_not_ceiling() {
+    let sf = (SF_ONE / 3) as u64;
+    let independent = official_exclusive_flash_fee(sf, 10).expect("legal fee");
+    assert_eq!(
+        independent, 3,
+        "transcription sanity: round(3.33..) = 3, ceil = 4"
+    );
+
+    let f = build_fixture(Some(Some(u128::from(sf))), 10_000_000);
+    let terms = f
+        .adapter
+        .flash_loan_terms(&f.reserve_key, &f.view, 10)
+        .expect("terms");
+    assert_eq!(terms.origination_fee, 3);
+    assert_eq!(terms.total_repayment().unwrap(), 13);
+}
+
+/// `flash_loan_fee_sf == u64::MAX` (disabled sentinel) must reject on every
+/// public path, not only in `flash_loan_terms`.
+#[test]
+fn disabled_sentinel_rejects_on_all_public_paths() {
+    let f = build_fixture(None, 10_000_000);
+    let err = f
+        .adapter
+        .flash_loan_terms(&f.reserve_key, &f.view, 1_000)
+        .expect_err("terms must reject sentinel");
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(
+        f.adapter.flash_fee_fraction(&f.reserve_key, &f.view),
+        None,
+        "fee fraction must be None for sentinel reserve"
+    );
+    assert_eq!(
+        f.adapter.flash_loan_max_amount(&f.reserve_key, &f.view),
+        None,
+        "max amount must be None for sentinel reserve"
+    );
+    assert_eq!(
+        f.adapter.flash_fee_minimum_raw(&f.reserve_key, &f.view),
+        None,
+        "fee minimum must be None for sentinel reserve"
+    );
+}
+
+/// Two reserves with different live `flash_loan_fee_sf` must model
+/// proportionally different fees on both the exact path
+/// (`flash_loan_terms`) and the sizing path (`flash_fee_fraction`, the
+/// fraction scanner sizing consumes). No assumed/default rate is involved:
+/// the fixtures' default adapter floor is 0.
+#[test]
+fn two_reserves_with_different_sf_yield_proportional_live_fees() {
+    // 0.05% vs 0.5%: exactly 10x apart.
+    let cheap = build_fixture(Some(Some(SF_ONE / 2_000)), 10_000_000);
+    let dear = build_fixture(Some(Some(SF_ONE / 200)), 10_000_000);
+    assert_eq!(cheap.adapter.minimum_flash_loan_fee_sf(), 0);
+    assert_eq!(dear.adapter.minimum_flash_loan_fee_sf(), 0);
+
+    let amount = 1_000_000u64;
+    let cheap_terms = cheap
+        .adapter
+        .flash_loan_terms(&cheap.reserve_key, &cheap.view, amount)
+        .expect("cheap reserve terms");
+    let dear_terms = dear
+        .adapter
+        .flash_loan_terms(&dear.reserve_key, &dear.view, amount)
+        .expect("dear reserve terms");
+    assert_eq!(cheap_terms.origination_fee, 500);
+    assert_eq!(dear_terms.origination_fee, 5_000);
+    assert_eq!(dear_terms.origination_fee, cheap_terms.origination_fee * 10);
+
+    // Sizing fraction is the live per-reserve sf over 2^60 for each reserve.
+    let sf_one_u64 = u64::try_from(SF_ONE).expect("SF_ONE fits u64");
+    assert_eq!(
+        cheap
+            .adapter
+            .flash_fee_fraction(&cheap.reserve_key, &cheap.view),
+        Some((sf_one_u64 / 2_000, sf_one_u64))
+    );
+    assert_eq!(
+        dear.adapter
+            .flash_fee_fraction(&dear.reserve_key, &dear.view),
+        Some((sf_one_u64 / 200, sf_one_u64))
+    );
+}
+
+/// Missing reserve, disabled sentinel (even with a configured floor), and
+/// a live rate above 100% all fail closed: no path may substitute an
+/// assumed fee (e.g. the historical 0.001% docs example).
+#[test]
+fn missing_disabled_or_over_100pct_sf_fails_closed_without_assumed_fee() {
+    // Disabled sentinel + explicit floor: floor must not resurrect it.
+    let mut disabled = build_fixture(None, 10_000_000);
+    disabled.adapter = disabled
+        .adapter
+        .with_minimum_flash_loan_fee_sf((SF_ONE / 100_000) as u64)
+        .expect("valid floor");
+    let err = disabled
+        .adapter
+        .flash_loan_terms(&disabled.reserve_key, &disabled.view, 1_000_000)
+        .expect_err("disabled reserve must reject even with a floor configured");
+    assert!(err.to_string().contains("disabled"), "{err}");
+    assert_eq!(
+        disabled
+            .adapter
+            .flash_fee_fraction(&disabled.reserve_key, &disabled.view),
+        None
+    );
+    assert_eq!(
+        disabled
+            .adapter
+            .flash_fee_minimum_raw(&disabled.reserve_key, &disabled.view),
+        None
+    );
+
+    // Missing reserve snapshot: sizing fraction is None, terms reject.
+    let present = build_fixture(Some(Some(SF_ONE / 2_000)), 10_000_000);
+    let missing_key = Pubkey::new_unique();
+    assert_eq!(
+        present
+            .adapter
+            .flash_fee_fraction(&missing_key, &present.view),
+        None,
+        "missing reserve must not yield an assumed fee fraction"
+    );
+    assert!(
+        present
+            .adapter
+            .flash_loan_terms(&missing_key, &present.view, 1_000_000)
+            .is_err(),
+        "missing reserve must not yield terms at an assumed fee"
+    );
+
+    // Live rate above 100% (but below the sentinel): fail closed.
+    let over = build_fixture(Some(Some(SF_ONE + 1)), 10_000_000);
+    let err = over
+        .adapter
+        .flash_loan_terms(&over.reserve_key, &over.view, 1_000_000)
+        .expect_err("sf above 100% must reject");
+    assert!(err.to_string().contains("exceeds 2^60"), "{err}");
+    assert_eq!(
+        over.adapter
+            .flash_fee_fraction(&over.reserve_key, &over.view),
+        None,
+        "sf above 100% must not yield a sizing fraction"
     );
 }

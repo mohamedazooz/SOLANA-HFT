@@ -35,24 +35,38 @@ fn optimizer_count(message: &str, field: &str) -> u64 {
 /// Material needed to compose/simulate/submit after discovery stages pass.
 #[derive(Debug)]
 pub struct PreparedLoop {
+    /// Coherent snapshot view the plan was quoted against.
     pub view: SnapshotView,
+    /// Sized arbitrage plan built from that view.
     pub plan: ArbPlan,
+    /// Priority fee required to execute the plan, in lamports.
     pub priority_fee_lamports: u64,
+    /// Jito tip required to execute the plan, in lamports.
     pub tip_lamports: u64,
+    /// Oracle-derived lamports-to-loan-mint conversion rate as `(num, den)`, meaning one lamport buys `num / den` raw loan-mint units, when available.
     pub raw_per_lamport: Option<(u64, u64)>,
+    /// Minimum required net profit for this plan, in raw loan-mint units.
     pub min_required_profit_raw: i128,
+    /// Oracle quote used for lamport-cost valuation, when available.
     pub oracle_quote: Option<OracleQuote>,
+    /// Borrow-size optimization report that produced the plan.
     pub sizing: SizingReport,
+    /// Exact on-chain minimum-output floor for the first leg, in raw units.
     pub min_out_a: u64,
+    /// On-chain minimum-output floor for the closing leg, combining slippage and profit floors, in raw units.
     pub min_out_b: u64,
+    /// Profit breakdown calculated for the plan.
     pub breakdown: ProfitBreakdown,
 }
 
 /// Result of evaluating one loop without touching signers or submission transports.
 #[derive(Debug)]
 pub struct LoopEvaluationOutcome {
+    /// Discovery stage reached by this evaluation.
     pub stage: OpportunityStage,
+    /// Profit breakdown calculated during evaluation.
     pub breakdown: ProfitBreakdown,
+    /// Prepared material for composition, simulation, and submission, present only when discovery stages passed.
     pub prepared: Option<PreparedLoop>,
 }
 

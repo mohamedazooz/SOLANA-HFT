@@ -97,6 +97,7 @@ pub struct SizingBounds {
 /// Inputs for scored sizing. Keeping the scoring policy with the search limits
 /// avoids an oversized positional API and makes candidate objectives explicit.
 pub struct ScoredSizingOptions<'a, F> {
+    /// Loan-size domain searched by this sizing run.
     pub bounds: SizingBounds,
     /// Exact evaluation budget. `0` selects the adaptive policy: the budget
     /// is derived from the domain width and the search still terminates on
@@ -108,12 +109,17 @@ pub struct ScoredSizingOptions<'a, F> {
     /// Additional safety discount (bps of 10_000) applied on top of the
     /// utilization fraction. 10_000 = no extra discount.
     pub depth_safety_bps: u64,
+    /// External lamport costs converted and deducted in every candidate objective.
     pub costs: &'a ExternalCosts,
+    /// Caller scoring function applied to each feasible candidate value to rank it.
     pub score: F,
 }
 
 /// A deterministic lexicographic candidate comparison. Expected value is
 /// the primary objective; conservative net profit breaks exact EV ties.
+/// Exercised by unit tests; the production winner check below uses the
+/// principal-tie-breaking variant, so this helper is test-only in practice.
+#[allow(dead_code)]
 fn is_better_score(candidate: (i128, i128), current: Option<(i128, i128)>) -> bool {
     current.is_none_or(|best| candidate > best)
 }
@@ -159,6 +165,7 @@ pub struct SizingScratch {
 }
 
 impl SizingScratch {
+    /// Empty scratch buffers (equivalent to `Default::default()`).
     pub fn new() -> Self {
         Self::default()
     }
@@ -652,7 +659,7 @@ pub fn optimize_loan_amount_fast_scratch(
     let fallback_budget = if max_candidates == 0 {
         FAST_SIZING_FALLBACK_BUDGET
     } else {
-        max_candidates.min(FAST_SIZING_FALLBACK_BUDGET).max(1)
+        max_candidates.clamp(1, FAST_SIZING_FALLBACK_BUDGET)
     };
     let mut report = optimize_loan_amount_with_tip_scratch(
         loop_def,
@@ -964,6 +971,9 @@ fn integer_golden_cut(low: u64, high: u64, use_hi: bool) -> Option<u64> {
     }
     (point > low && point < high).then_some(point)
 }
+
+/// Top-plateau gap candidate: `((score-class, score, amount), lo, hi, evals)`.
+type BestGap = ((u8, i128, u64), u64, u64, usize);
 
 #[allow(clippy::too_many_arguments)]
 fn optimize_loan_amount_engine<'a, F>(
@@ -1606,7 +1616,7 @@ where
                 let b_score = best_score.map_or(i128::MIN, |s| s.0);
                 let b_amt = best_amount.unwrap_or(lo);
                 let len = scratch.sorted_evals.len();
-                let mut best_gap: Option<((u8, i128, u64), u64, u64, usize)> = None;
+                let mut best_gap: Option<BestGap> = None;
                 // If best_amount sits at the rightmost feasible point and there is an
                 // unprobed gap up to effective_hi (or highest_monotonic_fail - 1),
                 // include that right-tail interval so rising curves never walk +1 by +1.
@@ -1818,7 +1828,7 @@ where
     let no_top_gap = (winner_pos == 0 || scratch.sorted_evals[winner_pos - 1].0 + 1 == chosen)
         && (winner_pos + 1 >= scratch.sorted_evals.len()
             || chosen + 1 == scratch.sorted_evals[winner_pos + 1].0);
-    let all_domain_seen = u128::from(effective_hi - lo) + 1 <= max_candidates as u128
+    let all_domain_seen = u128::from(effective_hi - lo) < max_candidates as u128
         && (lo..=effective_hi).all(|a| scratch.seen_amounts.contains(&a));
     let globally_optimal = all_domain_seen
         || (boundary_collection.is_complete()
@@ -2774,6 +2784,9 @@ fn closed_form_two_cpmm_amount(
 /// neither pool is DAMM v2, both adapters publish a single fee-folded CP
 /// curve, and the live flash-fee fraction is known. Overflow or missing
 /// state returns `None` and leaves the exact-quote search unchanged.
+/// Reserved advisory seed: not yet wired into the search, retained pending
+/// its integration milestone rather than deleted.
+#[allow(dead_code)]
 fn closed_form_two_cpmm_seed(
     loop_def: &ArbLoop,
     dex: &dyn DexAdapter,

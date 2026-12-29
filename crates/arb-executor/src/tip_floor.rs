@@ -84,8 +84,11 @@ pub fn split_send_transaction_fee_tip(
 /// explicitly configured aggressive windows instead of collapsing to one value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TipFloorSnapshot {
+    /// Jito landed-tip p50 percentile, in lamports.
     pub p50_lamports: u64,
+    /// Jito landed-tip p75 percentile, in lamports.
     pub p75_lamports: u64,
+    /// Jito landed-tip p95 percentile, in lamports.
     pub p95_lamports: u64,
     /// Jito's published EMA of the landed p50 tip.
     pub ema_p50_lamports: u64,
@@ -155,16 +158,30 @@ impl Default for JitoTipStrategy {
 /// the leader slot and the tip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JitoTipRejection {
+    /// The requested compute-unit limit was zero, so auction efficiency cannot be computed.
     InvalidComputeLimit,
+    /// Gross profit was not positive, so no tip can be funded from profit.
     NoPositiveProfit,
-    BudgetBelowProtocolMinimum { budget: u64 },
-    BudgetBelowMarketFloor { budget: u64, required: u64 },
+    /// The profit-share tip budget was below the configured protocol minimum tip.
+    BudgetBelowProtocolMinimum {
+        /// Profit-share tip budget available, in lamports.
+        budget: u64,
+    },
+    /// The profit-share tip budget was below the required market/efficiency floor.
+    BudgetBelowMarketFloor {
+        /// Profit-share tip budget available, in lamports.
+        budget: u64,
+        /// Minimum tip required to clear the market floor and auction-efficiency floor, in lamports.
+        required: u64,
+    },
+    /// No Jito leader was expected in the target window.
     NoJitoLeader,
 }
 
 /// One competitive tip decision with its auction provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitoTipQuote {
+    /// Selected bundle tip, in lamports.
     pub tip_lamports: u64,
     /// Market percentile the tip was compared against (0 when data is stale).
     pub market_floor_lamports: u64,
@@ -172,15 +189,20 @@ pub struct JitoTipQuote {
     pub profit_share_budget_lamports: u64,
     /// Realized tip per requested CU, in micro-lamports (auction efficiency).
     pub tip_per_cu_micro_lamports: u64,
+    /// Target market percentile, in basis points, used for this quote.
     pub target_percentile_bps: u16,
     /// True only when fresh market data exists and the tip clears it.
     pub competitive: bool,
+    /// Whether the market data behind this quote was stale or unavailable.
     pub data_stale: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Decision returned by [`select_jito_tip`]: either a funded tip quote or a rejection reason.
 pub enum JitoTipDecision {
+    /// A competitive tip was formed; carries the [`JitoTipQuote`].
     Tip(JitoTipQuote),
+    /// No tip could be formed competitively; carries the [`JitoTipRejection`] reason.
     Rejected(JitoTipRejection),
 }
 

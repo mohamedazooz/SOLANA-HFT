@@ -1,3 +1,6 @@
+//! Pins tests: program-ID byte arrays decode to the pinned base58 strings,
+//! and the mainnet Jito tip accounts match the canonical list.
+
 use arb_config::pins;
 use arb_config::JitoConfig;
 use solana_pubkey::Pubkey;

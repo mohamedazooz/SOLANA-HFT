@@ -60,12 +60,14 @@ pub struct RaydiumClmmAdapter {
 }
 
 impl RaydiumClmmAdapter {
+    /// Mainnet Raydium CLMM program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = CLMM_PROGRAM_ID;
 
     /// Raydium CLMM devnet program id.
     pub const DEVNET_PROGRAM_ID: Pubkey =
         Pubkey::from_str_const("DRayAUgENGQBKVaX8owNhgzkEDyoHTGVEGHVJT1E9pfH");
 
+    /// Creates an adapter for `program_id`, rejecting a zero tick-array cap.
     pub fn new(program_id: Pubkey, max_tick_arrays: usize, max_slot_skew: u64) -> ArbResult<Self> {
         if max_tick_arrays == 0 {
             return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -82,6 +84,8 @@ impl RaydiumClmmAdapter {
         })
     }
 
+    /// Overrides the tick-walk step and extension-navigation caps, rejecting
+    /// a zero value for either limit.
     pub fn with_walk_limits(
         mut self,
         max_walk_steps: usize,
@@ -420,15 +424,36 @@ impl RaydiumClmmAdapter {
             }
             Err(error) => return Err(error),
         };
-        let current_start = ClmmTickArrayState::get_array_start_index(state.tick_current, spacing);
-        let first = if initialized {
+        // Align with analytic_curve_profile: when a zero-for-one walk sits
+        // exactly on `get_sqrt_price_at_tick(tick_current)`, the on-chain
+        // walker has already crossed that tick and begins at the preceding
+        // tick. If that tick belongs to the previous tick array, the walk
+        // must start there, not in the array containing `tick_current`.
+        let effective_tick = match effective_current_tick(state, zero_for_one) {
+            Some(tick) => tick,
+            None => {
+                return Ok(TickArrayWalk {
+                    starts: Vec::new(),
+                    requires_bitmap_extension: false,
+                });
+            }
+        };
+        let current_start = ClmmTickArrayState::get_array_start_index(effective_tick, spacing);
+        let first = if initialized && first == current_start {
             first
         } else {
+            // Uninitialized current array (or the aligned preceding array
+            // differs from the initialized one containing tick_current):
+            // probe for the next initialized array in the walk direction.
+            // When initialized but misaligned we probe from `first` (the
+            // initialized array at/above the effective tick) so the
+            // preceding array itself is not skipped.
+            let probe_from = if initialized { first } else { current_start };
             match next_initialized_tick_array_start_with_ext_cap(
                 state.tick_array_bitmap,
                 spacing,
                 ext,
-                current_start,
+                probe_from,
                 zero_for_one,
                 self.extension_nav_cap,
             ) {
@@ -787,13 +812,7 @@ impl DexAdapter for RaydiumClmmAdapter {
         let mut current_liquidity = state.liquidity;
         // On an exact tick boundary the on-chain walker has already crossed
         // that tick for zero_for_one and begins at the preceding tick.
-        let mut current_tick = if zero_for_one
-            && get_sqrt_price_at_tick(state.tick_current).ok()? == state.sqrt_price_x64
-        {
-            state.tick_current.checked_sub(1)?
-        } else {
-            state.tick_current
-        };
+        let mut current_tick = effective_current_tick(state, zero_for_one)?;
         let mut input_start = 0u128;
         let mut output_start = 0u128;
         let mut segments = Vec::new();
@@ -874,10 +893,8 @@ impl DexAdapter for RaydiumClmmAdapter {
                     if price_q64.hi != 0 || price_q64.lo == 0 {
                         return None;
                     }
-                    let (marginal_rate_num, marginal_rate_den) = reduce_ratio(
-                        price_q64.lo.checked_mul(fee_keep)?,
-                        q64.checked_mul(1_000_000)?,
-                    )?;
+                    let (marginal_rate_num, marginal_rate_den) =
+                        marginal_rate_from_price_q64(price_q64.lo, fee_keep)?;
 
                     // Keep the virtual reserve exact as a rational. R = L/sqrt(P)
                     // for token0 input and L*sqrt(P) for token1 input.
@@ -1523,6 +1540,35 @@ fn fill_boundary_capacities(ends: impl Iterator<Item = u128>, out: &mut [u128]) 
     }
 }
 
+/// Tick the directional walker actually starts from. On an exact tick
+/// boundary (`get_sqrt_price_at_tick(tick_current) == sqrt_price_x64`) a
+/// zero-for-one walk has already crossed that tick on-chain and begins at
+/// the preceding tick; every other case starts at `tick_current`.
+/// `None` only when the preceding tick underflows (callers reject).
+fn effective_current_tick(state: &ClmmPoolState, zero_for_one: bool) -> Option<i32> {
+    if zero_for_one && get_sqrt_price_at_tick(state.tick_current).ok()? == state.sqrt_price_x64 {
+        state.tick_current.checked_sub(1)
+    } else {
+        Some(state.tick_current)
+    }
+}
+
+/// Marginal output/input rate for one analytic segment from the Q64.64
+/// price derived above the U256 `current_sqrt^2` (zero-for-one:
+/// `square >> 64` = floor((sqrt^2 / 2^128) * 2^64); inverse direction:
+/// `2^192 / square`). The fee scaling `price_q64.lo * fee_keep /
+/// (2^64 * 1_000_000)` is reduced through [`reduce_product_ratio`] so the
+/// multiplication itself is exact checked integer math (gcd-stripped
+/// before multiplying) instead of overflowing u128 for large prices.
+/// Integer U256 inputs only — no floating point.
+fn marginal_rate_from_price_q64(price_q64_lo: u128, fee_keep: u128) -> Option<(u128, u128)> {
+    if price_q64_lo == 0 || fee_keep == 0 {
+        return None;
+    }
+    let q64 = 1u128.checked_shl(64)?;
+    reduce_product_ratio(price_q64_lo, fee_keep, q64.checked_mul(1_000_000)?)
+}
+
 fn reduce_ratio(mut numerator: u128, mut denominator: u128) -> Option<(u128, u128)> {
     if numerator == 0 || denominator == 0 {
         return None;
@@ -2043,6 +2089,99 @@ mod tests {
             .decode_pool(&seeded_pool.1)
             .expect("nonzero seed-index PDA");
         assert_eq!(decoded.seed_index, seed_index);
+    }
+
+    fn decoded_pool(
+        tick_current: i32,
+        sqrt_price: u128,
+        bits: &[usize],
+    ) -> (Pubkey, ClmmPoolState) {
+        let config = Pubkey::new_from_array([2u8; 32]);
+        let mint_0 = Pubkey::new_from_array([3u8; 32]);
+        let mint_1 = Pubkey::new_from_array([4u8; 32]);
+        let pool_key = pool_pda(config, mint_0, mint_1);
+        let data = pool_data(
+            config,
+            mint_0,
+            mint_1,
+            Pubkey::new_from_array([5u8; 32]),
+            Pubkey::new_from_array([6u8; 32]),
+            Pubkey::new_from_array([7u8; 32]),
+            sqrt_price,
+            tick_current,
+            1_000_000,
+            bmp1024(bits),
+            0,
+            0,
+            1_600_000_000,
+            false,
+        );
+        let (_, snapshot) = snap(pool_key, crate::CLMM_PROGRAM_ID, data);
+        let state = adapter().decode_pool(&snapshot).expect("pool decodes");
+        (pool_key, state)
+    }
+
+    #[test]
+    fn exact_tick_boundary_zero_for_one_walks_from_preceding_tick_array() {
+        // Spacing 10 => 600 ticks/array. Arrays at -600 (bit 511) and 0
+        // (bit 512) are initialized. tick_current = 0 sits exactly on the
+        // array boundary with sqrt == get_sqrt_price_at_tick(0).
+        let (pool_key, state) = decoded_pool(0, get_sqrt_price_at_tick(0).unwrap(), &[511, 512]);
+        assert_eq!(effective_current_tick(&state, true), Some(-1));
+        assert_eq!(effective_current_tick(&state, false), Some(0));
+
+        let a = adapter();
+        let walk = a
+            .tick_array_starts_in_direction(&pool_key, &state, None, true, 4)
+            .expect("walk");
+        assert_eq!(
+            walk.starts.first(),
+            Some(&-600),
+            "zero-for-one boundary walk must start in the preceding tick array"
+        );
+
+        // One-for-zero from the same boundary keeps the current array.
+        let walk_up = a
+            .tick_array_starts_in_direction(&pool_key, &state, None, false, 4)
+            .expect("walk up");
+        assert_eq!(walk_up.starts.first(), Some(&0));
+
+        // Interior tick (sqrt exactly at tick 5, inside array 0): the
+        // preceding tick is 4, still in array 0, so the walk is unchanged.
+        let (_, interior) = decoded_pool(5, get_sqrt_price_at_tick(5).unwrap(), &[511, 512]);
+        assert_eq!(effective_current_tick(&interior, true), Some(4));
+        let walk_interior = a
+            .tick_array_starts_in_direction(&pool_key, &interior, None, true, 4)
+            .expect("walk interior");
+        assert_eq!(walk_interior.starts.first(), Some(&0));
+
+        // Exact boundary but sqrt not equal to the tick price: unchanged.
+        let (_, off_boundary) = decoded_pool(
+            0,
+            get_sqrt_price_at_tick(0).unwrap().checked_add(1).unwrap(),
+            &[511, 512],
+        );
+        assert_eq!(effective_current_tick(&off_boundary, true), Some(0));
+    }
+
+    #[test]
+    fn marginal_rate_from_price_q64_is_exact_and_overflow_safe() {
+        // fee_keep = 1_000_000 (zero fee): rate = price_q64 / 2^64 reduced.
+        assert_eq!(
+            marginal_rate_from_price_q64(1u128 << 64, 1_000_000),
+            Some((1, 1))
+        );
+        // price = 1.5, fee_keep = 500_000: 1.5 * 0.5 = 3/4.
+        assert_eq!(marginal_rate_from_price_q64(3 << 63, 500_000), Some((3, 4)));
+        // Large price whose naive product with fee_keep overflows u128:
+        // (2^127 * 1_000_000) / (2^64 * 1_000_000) reduces via gcd
+        // stripping to 2^63 exactly.
+        assert_eq!(
+            marginal_rate_from_price_q64(1u128 << 127, 1_000_000),
+            Some((1u128 << 63, 1))
+        );
+        assert_eq!(marginal_rate_from_price_q64(0, 1_000_000), None);
+        assert_eq!(marginal_rate_from_price_q64(1u128 << 64, 0), None);
     }
 
     #[test]

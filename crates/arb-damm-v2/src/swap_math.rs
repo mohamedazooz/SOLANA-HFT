@@ -21,7 +21,10 @@ use crate::u256::{mul_u128, U256};
 /// Result of one concentrated-range swap leg.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConcentratedSwapOutput {
+    /// Net output amount after the concentrated-range swap, before fees
+    /// already excluded from the input by the caller.
     pub amount_out: u64,
+    /// Square-root price after the swap, still inside the pool's price range.
     pub next_sqrt_price: u128,
 }
 

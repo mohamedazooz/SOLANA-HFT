@@ -1,5 +1,24 @@
 use super::*;
 
+/// Structured tag carried by every pool-drift error from
+/// [`ensure_pool_unchanged`]. The evaluation retry classifier matches on
+/// this prefix (in addition to the typed `ArbError::State` variant) so a
+/// drift stays retryable even if the error is re-boxed as text upstream.
+pub(crate) const DRIFT_ERROR_PREFIX: &str = "pool_snapshot_drift:";
+
+/// Maximum local-quota `retry_after` this process will honor inline before
+/// failing the route for this pass. A bucket needing longer must not block
+/// a quote worker; the route is retried on a later pass instead.
+pub(crate) const QUOTA_WAIT_CAP_MS: u64 = 5_000;
+
+fn quota_wait_within_cap(wait_ms: u64) -> bool {
+    wait_ms <= QUOTA_WAIT_CAP_MS
+}
+
+fn quota_wait_capped_ms(wait_ms: u64) -> u64 {
+    wait_ms.min(QUOTA_WAIT_CAP_MS)
+}
+
 type RpcClientCacheKey = (String, u64);
 
 #[derive(Default)]
@@ -488,6 +507,44 @@ fn fetch_validated_snapshot_view(
     .into())
 }
 
+/// Conservative static-key derivation for
+/// [`AccountStore::bundle_live_with_static`] from data already present in
+/// the store: an account is static only when its snapshot proves it is an
+/// SPL Token / Token-2022 **mint** (token-program owner and the exact
+/// 82-byte mint layout) and it is not the Clock sysvar.
+///
+/// Supervisor seam: the remaining immutable categories named in the locked
+/// scope (`AmmConfig`, Kamino `LendingMarket`, venue `Global` config
+/// accounts) are owned by the same programs as their dynamic pool/reserve
+/// state, so they cannot be derived soundly from owner+length alone in this
+/// generic snapshot layer. Classifying them here by guessing discriminators
+/// would risk treating a mutable account as static. Until a venue-owned
+/// discriminator registry supplies those classifications (owned by the
+/// supervisor/caller, not this file), such accounts stay dynamic and keep
+/// the strict live-notification requirement — safe, only slower.
+fn static_keys_for_live_bundle(
+    store: &AccountStore,
+    requested_keys: &[Pubkey],
+    clock_sysvar: &Pubkey,
+) -> HashSet<Pubkey> {
+    const SPL_TOKEN_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+    const TOKEN_2022_PROGRAM_ID: Pubkey =
+        Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+    const SPL_MINT_LEN: usize = 82;
+    requested_keys
+        .iter()
+        .copied()
+        .filter(|key| *key != *clock_sysvar)
+        .filter(|key| {
+            store.get(key).is_some_and(|snapshot| {
+                (snapshot.owner == SPL_TOKEN_PROGRAM_ID || snapshot.owner == TOKEN_2022_PROGRAM_ID)
+                    && snapshot.data.len() == SPL_MINT_LEN
+            })
+        })
+        .collect()
+}
+
 pub(super) fn live_or_rpc_snapshot_view(
     urls: &[String],
     requested_keys: &[Pubkey],
@@ -503,11 +560,13 @@ pub(super) fn live_or_rpc_snapshot_view(
         let fully_observed = !requested_keys.is_empty()
             && requested_keys.iter().all(|key| observed.contains(key))
             && store.contains_all_snapshots(requested_keys);
-        if let Ok(view) = store.bundle_live(
+        let static_keys = static_keys_for_live_bundle(store, requested_keys, &CLOCK_SYSVAR_ID);
+        if let Ok(view) = store.bundle_live_with_static(
             requested_keys,
             optional_keys,
             &CLOCK_SYSVAR_ID,
             &observed,
+            &static_keys,
             max_staleness_slots,
         ) {
             return Ok(view);
@@ -626,10 +685,9 @@ pub(super) fn fetch_snapshot_view(
             }
             let min_wait_ms = quota_waits
                 .iter()
-                .map(|(_, _, w)| *w)
+                .map(|(_, _, w)| quota_wait_capped_ms(*w))
                 .min()
-                .unwrap_or(0)
-                .min(1_500);
+                .unwrap_or(0);
             if min_wait_ms > 0 {
                 std::thread::sleep(Duration::from_millis(min_wait_ms));
             }
@@ -646,11 +704,11 @@ pub(super) fn fetch_snapshot_view(
                 if let Err(wait_ms) =
                     try_reserve_snapshot_quota(url, "getMultipleAccounts", batches.len() as u64)
                 {
-                    if pass == 0 && wait_ms <= 1_500 {
+                    if pass == 0 && quota_wait_within_cap(wait_ms) {
                         quota_waits.push((provider_index, url, wait_ms));
                         break;
                     }
-                    if wait_ms <= 1_500 {
+                    if quota_wait_within_cap(wait_ms) {
                         std::thread::sleep(Duration::from_millis(wait_ms));
                         if try_reserve_snapshot_quota(
                             url,
@@ -1033,7 +1091,14 @@ pub(super) fn ensure_pool_unchanged(
     let before_digest = before.get(pool).map(AccountSnapshot::data_digest);
     let after_digest = after.get(pool).map(AccountSnapshot::data_digest);
     if before_digest.is_none() || before_digest != after_digest {
-        return Err(format!("pool {pool} changed while discovering its quote account set; retry on the next WebSocket update").into());
+        // Typed retryable state error (matched by `is_retryable_route_error`
+        // via `ArbError::State`) carrying the `DRIFT_ERROR_PREFIX` tag so
+        // the classifier also recognizes it after any string re-boxing.
+        return Err(Box::new(arb_errors::ArbError::State(
+            arb_errors::StateError::Incoherent(format!(
+                "{DRIFT_ERROR_PREFIX} pool {pool} changed while discovering its quote account set; retry on the next WebSocket update"
+            )),
+        )));
     }
     Ok(())
 }
@@ -1272,8 +1337,13 @@ mod shared_rpc_client_cache_eviction_tests {
 
 #[cfg(test)]
 mod recovery_anchor_tests {
-    use super::recovery_anchor_keys;
-    use solana_sdk::{pubkey::Pubkey, sysvar::clock::ID as CLOCK_SYSVAR_ID};
+    use super::{recovery_anchor_keys, static_keys_for_live_bundle};
+    use arb_ingestion::AccountUpdate;
+    use arb_state::AccountStore;
+    use arb_types::{ProviderId, UnixTimestampNs};
+    use solana_pubkey::Pubkey;
+    use solana_sdk::sysvar::clock::ID as CLOCK_SYSVAR_ID;
+    use std::sync::Arc;
 
     #[test]
     fn recovery_anchor_uses_only_the_clock_sysvar() {
@@ -1287,5 +1357,108 @@ mod recovery_anchor_tests {
     #[test]
     fn recovery_anchor_rejects_an_empty_tracked_account_set() {
         assert!(recovery_anchor_keys(&[]).is_err());
+    }
+
+    #[test]
+    fn static_key_derivation_accepts_only_82byte_token_mints() {
+        const SPL_TOKEN_PROGRAM_ID: Pubkey =
+            Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let store = AccountStore::new();
+        let mint = Pubkey::new_unique();
+        let token_account = Pubkey::new_unique();
+        let clock_like = Pubkey::new_unique();
+        let apply = |key: Pubkey, owner: Pubkey, len: usize| {
+            store
+                .apply(AccountUpdate {
+                    pubkey: key,
+                    owner,
+                    data: Arc::from(vec![0u8; len].into_boxed_slice()),
+                    slot: 10,
+                    write_version: 1,
+                    provider: ProviderId::new("ws-test"),
+                    received_at_ns: UnixTimestampNs(0),
+                })
+                .unwrap();
+        };
+        apply(mint, SPL_TOKEN_PROGRAM_ID, 82);
+        // A 165-byte token *account* (vault-like) is dynamic, not a mint.
+        apply(token_account, SPL_TOKEN_PROGRAM_ID, 165);
+        // Even a mint-shaped Clock key is never classified static.
+        apply(clock_like, SPL_TOKEN_PROGRAM_ID, 82);
+
+        let requested = [mint, token_account, clock_like];
+        assert_eq!(
+            static_keys_for_live_bundle(&store, &requested, &clock_like),
+            std::collections::HashSet::from([mint])
+        );
+    }
+}
+
+#[cfg(test)]
+mod drift_and_quota_cap_tests {
+    use super::*;
+
+    fn view_with_pool(pool: Pubkey, data: Vec<u8>, slot: u64) -> SnapshotView {
+        SnapshotView::new(
+            ClockContext {
+                slot: Slot(slot),
+                epoch: 1,
+                unix_timestamp: 2,
+            },
+            HashMap::from([(
+                pool,
+                AccountSnapshot {
+                    pubkey: pool,
+                    owner: Pubkey::new_unique(),
+                    data: Arc::from(data),
+                    slot: Slot(slot),
+                    write_version: WriteVersion(0),
+                    provider: ProviderId::new("test"),
+                    received_at_ns: arb_types::UnixTimestampNs(1),
+                },
+            )]),
+        )
+    }
+
+    #[test]
+    fn pool_drift_error_is_typed_state_error_with_drift_prefix() {
+        let pool = Pubkey::new_unique();
+        let before = view_with_pool(pool, vec![1, 2, 3], 1);
+        let after = view_with_pool(pool, vec![9, 9, 9], 2);
+        let error = ensure_pool_unchanged(&before, &after, &pool).expect_err("drift");
+        let text = error.to_string();
+        assert!(
+            text.contains(DRIFT_ERROR_PREFIX),
+            "drift prefix missing from: {text}"
+        );
+        assert!(text.contains("changed while discovering its quote account set"));
+        assert!(
+            matches!(
+                error.downcast_ref::<arb_errors::ArbError>(),
+                Some(arb_errors::ArbError::State(
+                    arb_errors::StateError::Incoherent(_)
+                ))
+            ),
+            "drift error must be a typed ArbError::State, got: {text}"
+        );
+    }
+
+    #[test]
+    fn unchanged_pool_passes_drift_check() {
+        let pool = Pubkey::new_unique();
+        let before = view_with_pool(pool, vec![1, 2, 3], 1);
+        let after = view_with_pool(pool, vec![1, 2, 3], 2);
+        assert!(ensure_pool_unchanged(&before, &after, &pool).is_ok());
+    }
+
+    #[test]
+    fn quota_wait_cap_honors_retry_after_up_to_5000ms_only() {
+        assert_eq!(QUOTA_WAIT_CAP_MS, 5_000);
+        assert!(quota_wait_within_cap(0));
+        assert!(quota_wait_within_cap(1_500));
+        assert!(quota_wait_within_cap(5_000));
+        assert!(!quota_wait_within_cap(5_001));
+        assert_eq!(quota_wait_capped_ms(1_500), 1_500);
+        assert_eq!(quota_wait_capped_ms(9_999), 5_000);
     }
 }

@@ -79,12 +79,15 @@ pub enum LandingStatus {
 /// Reference to a submission: a direct-RPC signature or a Jito bundle id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubmissionRef<'a> {
+    /// Direct-RPC submission identified by its transaction signature.
     Signature(&'a str),
+    /// Jito bundle submission identified by its bundle id.
     Bundle(&'a str),
 }
 
 /// Transport interface for landing status.
 pub trait LandingStatusSource: Send + Sync {
+    /// Returns the observed [`LandingStatus`] for `submission`.
     fn status(&self, submission: SubmissionRef<'_>) -> ArbResult<LandingStatus>;
 }
 
@@ -92,26 +95,41 @@ pub trait LandingStatusSource: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BucketScheme {
     /// Uniform linear width (`key = fee / width_lamports`). Legacy v1 default.
-    Fixed { width_lamports: u64 },
+    /// Uniform bucket width in lamports; the bucket key is `fee / width_lamports`.
+    Fixed {
+        /// Uniform bucket width in lamports; the bucket key is `fee / width_lamports`.
+        width_lamports: u64,
+    },
     /// Constant-relative-width logarithmic buckets with `sub_buckets_per_doubling`
     /// linear subdivisions inside each power-of-two octave above `base_lamports`.
     Logarithmic {
+        /// Fee in lamports at and above which logarithmic (power-of-two octave) bucketing starts.
         base_lamports: u64,
+        /// Number of linear sub-buckets inside each doubling above `base_lamports`.
         sub_buckets_per_doubling: u8,
     },
     /// High-resolution linear grid in the low-fee zone, medium linear grid in
     /// the mid-fee zone, and bounded logarithmic tail above `mid_max_lamports`.
     Hybrid {
+        /// Exclusive upper bound of the fine, low-fee linear zone, in lamports.
         fine_max_lamports: u64,
+        /// Bucket width in lamports inside the fine zone.
         fine_width_lamports: u64,
+        /// Exclusive upper bound of the mid-fee linear zone, in lamports.
         mid_max_lamports: u64,
+        /// Bucket width in lamports inside the mid zone.
         mid_width_lamports: u64,
+        /// Number of linear sub-buckets per doubling in the logarithmic tail above `mid_max_lamports`.
         log_sub_buckets_per_doubling: u8,
     },
     /// Sorted inclusive lower-bound cut-points derived from empirical fee samples.
     /// Key `0` covers `[0, b[0] - 1]`; key `i` covers `[b[i-1], b[i] - 1]`;
     /// key `len` covers `[b[len-1], u64::MAX]`.
-    Adaptive { boundaries: Vec<u64> },
+    /// Sorted inclusive lower-bound fee cut-points in lamports; see the variant documentation for the key ranges they define.
+    Adaptive {
+        /// Sorted inclusive lower-bound fee cut-points in lamports; see the variant documentation for the key ranges they define.
+        boundaries: Vec<u64>,
+    },
 }
 
 impl Default for BucketScheme {
@@ -434,7 +452,9 @@ fn octave_sub_start_u128(octave: u64, sub_idx: u64, sub: u8) -> u128 {
 pub struct BucketSnapshot {
     /// EWMA probability in `0..=PROBABILITY_SCALE`.
     pub ewma: u128,
+    /// Total observations recorded in this bucket.
     pub samples: u64,
+    /// Observations in this bucket that landed.
     pub landed: u64,
 }
 
@@ -458,11 +478,17 @@ impl BucketSnapshot {
 /// Versioned snapshot of tracker state for persistence, monitoring, and safe migration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingTrackerSnapshot {
+    /// Schema version of the exported snapshot.
     pub schema_version: u32,
+    /// Fee-bucket scheme in effect for the exported state.
     pub scheme: BucketScheme,
+    /// EWMA smoothing weight, in basis points, recorded in the exported state.
     pub alpha_bps: u16,
+    /// Minimum samples required before a bucket estimate is exposed, recorded in the exported state.
     pub min_samples: u32,
+    /// Global (all-fees) bucket aggregate in the exported state.
     pub global: BucketSnapshot,
+    /// Per-fee-bucket aggregates keyed by bucket key in the exported state.
     pub buckets: BTreeMap<u64, BucketSnapshot>,
     /// Original schema version if this state was migrated from an older tracker.
     pub migrated_from_version: Option<u32>,
@@ -475,12 +501,18 @@ pub struct LandingTrackerSnapshot {
 /// without an intentional migration step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingMigrationError {
+    /// The snapshot's schema version does not match the version this build can load.
     IncompatibleSchemaVersion {
+        /// Schema version expected by this build.
         expected: u32,
+        /// Schema version found in the snapshot being loaded.
         actual: u32,
     },
+    /// The snapshot's bucket scheme does not match the scheme this build expects.
     IncompatibleScheme {
+        /// Bucket-scheme kind expected by this build.
         expected_kind: &'static str,
+        /// Bucket-scheme kind found in the snapshot being loaded.
         actual_kind: &'static str,
     },
 }
@@ -508,13 +540,21 @@ impl std::error::Error for LandingMigrationError {}
 /// Per-bucket diagnostic row for monitoring distribution, sparsity, and hit rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BucketDiagnostic {
+    /// Bucket key this diagnostic row describes.
     pub key: u64,
+    /// Inclusive lower bound of this bucket's fee range, in lamports.
     pub range_start_lamports: u64,
+    /// Inclusive upper bound of this bucket's fee range, in lamports.
     pub range_end_lamports: u64,
+    /// Total observations recorded in this bucket.
     pub samples: u64,
+    /// Observations in this bucket that landed.
     pub landed: u64,
+    /// EWMA landing-probability numerator for this bucket (over `ewma_den`).
     pub ewma_num: u128,
+    /// EWMA landing-probability denominator for this bucket.
     pub ewma_den: u128,
+    /// Whether this bucket has at least the minimum samples required to expose an estimate.
     pub warm: bool,
 }
 
@@ -533,21 +573,32 @@ struct TrackerState {
 /// Snapshot of the tracker for logs/metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LandingTrackerStats {
+    /// Schema version of the tracker whose statistics were taken.
     pub schema_version: u32,
+    /// Number of fee buckets currently active.
     pub active_buckets: usize,
+    /// Total observations in the global bucket.
     pub samples: u64,
+    /// Landed observations in the global bucket.
     pub landed: u64,
+    /// Global EWMA landing-probability numerator (over `ewma_den`).
     pub ewma_num: u128,
+    /// Global EWMA landing-probability denominator.
     pub ewma_den: u128,
+    /// Historical observations retained only in the global bucket after a scheme migration.
     pub migrated_global_only_samples: u64,
 }
 
 /// Result of a probability lookup with explicit provenance (bucket vs global fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProbabilityEstimate {
+    /// Landing-probability numerator (over `denominator`).
     pub numerator: u128,
+    /// Landing-probability denominator.
     pub denominator: u128,
+    /// Fee bucket key the estimate was looked up by.
     pub bucket_key: u64,
+    /// Observations recorded in that fee bucket, whether or not it supplied the estimate.
     pub bucket_samples: u64,
     /// `true` when the specific fee bucket met `min_samples`; `false` when
     /// the global fallback supplied the estimate.

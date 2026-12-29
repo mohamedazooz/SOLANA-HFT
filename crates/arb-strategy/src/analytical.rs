@@ -22,16 +22,24 @@ use std::collections::BTreeSet;
 type Rat = BigRational;
 
 #[derive(Debug, Clone, Copy)]
+/// One hop of an analytical route: a pool and the direction swapped on it.
 pub struct AnalyticalHop {
+    /// Pool address modelled for this hop.
     pub pool: Pubkey,
+    /// Direction swapped on `pool` (`X_TO_Y` or `Y_TO_X`).
     pub swap_for_y: SwapForY,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Analytical (continuous-model) sizing result for one route, before exact-quote validation.
 pub struct AnalyticalSizing {
+    /// Selected loan principal, in raw loan-mint units.
     pub loan_amount: u64,
+    /// Model gross profit (final modelled output minus borrowed principal) at `loan_amount`, in raw loan-mint units.
     pub modeled_gross_profit_raw: i128,
+    /// Model net profit at `loan_amount` in raw loan-mint units, after the flash fee, fixed external costs, and any modelled tip.
     pub modeled_net_profit_raw: i128,
+    /// Number of composed curve segments in the continuous model that produced this sizing.
     pub curve_segments: usize,
     /// The continuous rational objective's maximum is proven over the
     /// requested risk domain or the fully modeled feasible-liquidity domain.
@@ -41,23 +49,37 @@ pub struct AnalyticalSizing {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Policy turning modelled gross profit into a Jito tip, denominated in lamports.
 pub struct ProfitSharePolicy {
+    /// Share of gross profit paid as tip, in basis points of 10,000; values at or above 10,000 yield no modelled tip.
     pub profit_bps: u16,
+    /// Profit-mint raw units per lamport as `(num, den)`, used to value the tip in the loan mint.
     pub raw_per_lamport: (u64, u64),
+    /// Minimum tip (lamports) applied whenever the computed tip is non-zero.
     pub min_tip_lamports: u64,
+    /// Maximum tip (lamports); the computed profit share is clamped to this cap.
     pub max_tip_lamports: u64,
 }
 
 /// All state and bounds required for one analytical route solve.
 pub struct AnalyticalRouteRequest<'a> {
+    /// Route hops in loan-flow order.
     pub hops: &'a [AnalyticalHop],
+    /// Kamino reserve to borrow the loan mint from.
     pub flash_reserve: &'a Pubkey,
+    /// Flash-loan source consulted for fee terms at each candidate size.
     pub flash_source: &'a dyn FlashLoanSource,
+    /// DEX adapter providing exact quotes and curve segments for every hop.
     pub dex: &'a dyn DexAdapter,
+    /// Consistent snapshot all quotes and curve segments are read from.
     pub view: &'a SnapshotView,
+    /// Lower bound of the loan-size domain, in raw loan-mint units.
     pub min_loan_amount: u64,
+    /// Upper bound of the loan-size domain, in raw loan-mint units.
     pub max_loan_amount: u64,
+    /// Fixed external costs already converted to raw loan-mint units, subtracted from modelled net profit.
     pub fixed_external_cost_raw: u128,
+    /// Optional profit-share tip policy; when set, the modelled tip is deducted from modelled net profit.
     pub tip_policy: Option<ProfitSharePolicy>,
 }
 
@@ -813,6 +835,58 @@ fn optimize_analytical_route_inner(
                 Rat::one()
             };
         if terminal_slope > terminal_repayment_slope {
+            if allow_unprofitable {
+                // Best-effort advisory mode only: coverage ends while the
+                // marginal profit is still rising, so the unseen continuation
+                // may improve further — but the covered edge is still a
+                // useful exact-quote seed. Return it explicitly unproven;
+                // callers must not treat it as the continuous maximizer and
+                // must re-score it with exact protocol quotes.
+                let loan_amount = floor_u64(&covered_upper).ok_or_else(|| {
+                    ArbError::Optimizer(
+                        "partial analytical coverage edge is outside the u64 loan domain".into(),
+                    )
+                })?;
+                if loan_amount < min_loan_amount || loan_amount > max_loan_amount {
+                    return Err(ArbError::Optimizer(format!(
+                        "analytical curve coverage ends at {loan_amount} while marginal profit is still positive, outside the risk bounds [{min_loan_amount}, {max_loan_amount}]; refusing a local optimum"
+                    )));
+                }
+                let modeled_profit = profit_at(
+                    last,
+                    loan_amount,
+                    &fee_rate,
+                    &minimum_flash_fee,
+                    &fixed_external_cost,
+                    tip_policy,
+                )
+                .ok_or_else(|| {
+                    ArbError::Optimizer(
+                        "invalid modeled profit at partial analytical coverage edge".into(),
+                    )
+                })?;
+                let modeled_gross_profit =
+                    gross_profit_at(last, &covered_upper, &fee_rate, &minimum_flash_fee)
+                        .ok_or_else(|| {
+                            ArbError::Optimizer(
+                                "invalid modeled gross profit at partial analytical coverage edge"
+                                    .into(),
+                            )
+                        })?;
+                return Ok(AnalyticalSizing {
+                    loan_amount,
+                    modeled_gross_profit_raw: floor_integer(&modeled_gross_profit)
+                        .to_i128()
+                        .ok_or_else(|| {
+                            ArbError::Optimizer("modeled gross profit exceeds i128".into())
+                        })?,
+                    modeled_net_profit_raw: floor_integer(&modeled_profit).to_i128().ok_or_else(
+                        || ArbError::Optimizer("modeled net profit exceeds i128".into()),
+                    )?,
+                    curve_segments: model_segments,
+                    continuous_model_maximum_proven: false,
+                });
+            }
             return Err(ArbError::Optimizer(
                 "analytical curve coverage ends while marginal profit is still positive; refusing a local optimum"
                     .into()
@@ -1524,6 +1598,70 @@ mod tests {
             sizing.loan_amount
         );
         assert_eq!(crate::marginal_stepper::fast_path_hits(), 0);
+    }
+
+    #[test]
+    fn best_effort_returns_partial_coverage_edge_as_unproven_seed() {
+        // Two linear hops (rate 2, capacity 100 each): second-hop capacity
+        // ends at loan 50 while the composed marginal slope is 4 > 1
+        // (zero flash fee), so coverage ends mid-profit.
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let dex = RouteDex {
+            linear_pool: pool_a,
+            hyperbolic_pool: pool_b,
+            linear: vec![linear_segment(100, 2, 1)],
+            hyperbolic: vec![linear_segment(100, 2, 1)],
+        };
+        let flash = FlatFlash {
+            fee_num: 0,
+            fee_den: 1,
+            minimum: 0,
+            max_amount: 10_000,
+        };
+        let reserve = Pubkey::new_unique();
+        let view = empty_view();
+        let hops = [
+            AnalyticalHop {
+                pool: pool_a,
+                swap_for_y: SwapForY::X_TO_Y,
+            },
+            AnalyticalHop {
+                pool: pool_b,
+                swap_for_y: SwapForY::X_TO_Y,
+            },
+        ];
+
+        let sizing = optimize_analytical_route_best_effort(AnalyticalRouteRequest {
+            hops: &hops,
+            flash_reserve: &reserve,
+            flash_source: &flash,
+            dex: &dex,
+            view: &view,
+            min_loan_amount: 1,
+            max_loan_amount: 10_000,
+            fixed_external_cost_raw: 0,
+            tip_policy: None,
+        })
+        .expect("best-effort partial coverage edge");
+        assert_eq!(sizing.loan_amount, 50);
+        assert!(!sizing.continuous_model_maximum_proven);
+        assert_eq!(sizing.modeled_gross_profit_raw, 150);
+        assert_eq!(sizing.modeled_net_profit_raw, 150);
+
+        // The strict entry point keeps refusing the local optimum.
+        assert!(optimize_analytical_route(AnalyticalRouteRequest {
+            hops: &hops,
+            flash_reserve: &reserve,
+            flash_source: &flash,
+            dex: &dex,
+            view: &view,
+            min_loan_amount: 1,
+            max_loan_amount: 10_000,
+            fixed_external_cost_raw: 0,
+            tip_policy: None,
+        })
+        .is_err());
     }
 
     struct RouteDex {

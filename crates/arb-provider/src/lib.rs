@@ -12,15 +12,23 @@ use tracing::warn;
 
 pub mod capabilities;
 pub mod quota;
+/// Connection-pooled JSON-RPC transport with endpoint failover, health cooldowns, and optional quota management.
 pub mod rpc_transport;
-pub use rpc_transport::{PooledRpcTransport, RpcTransportPolicy};
+pub use rpc_transport::{
+    with_v1_read_support, PooledRpcTransport, RpcTransportPolicy, MAX_SUPPORTED_TRANSACTION_VERSION,
+};
 
 /// Fetches account snapshots and cluster clock context.
 pub trait AccountFetcher: Send + Sync {
+    /// Identity of this provider, stamped on every snapshot it returns and used in health/failover reporting.
     fn provider_id(&self) -> &ProviderId;
 
+    /// Fetch current snapshots for `keys` from this provider alone.
     fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<AccountSnapshot>>;
 
+    /// Fetch this provider's current cluster clock context alone. Pair it with
+    /// `fetch_accounts` from the same provider when slot coherence matters
+    /// (see `fetch_clock_and_accounts`).
     fn fetch_clock(&self) -> ArbResult<ClockContext>;
 
     /// Fetch clock and account snapshots through the same provider instance.
@@ -62,10 +70,15 @@ pub struct ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    /// Create a registry with the default failure threshold and cooldown.
+    /// Rejects an empty provider list.
     pub fn new(providers: Vec<Box<dyn AccountFetcher>>) -> ArbResult<Self> {
         Self::with_policy(providers, MAX_FAILURES_BEFORE_COOLDOWN, COOLDOWN_MS)
     }
 
+    /// Create a registry with an explicit consecutive-failure threshold and
+    /// cooldown in milliseconds. Rejects an empty provider list and clamps
+    /// the failure threshold to at least 1.
     pub fn with_policy(
         providers: Vec<Box<dyn AccountFetcher>>,
         max_failures_before_cooldown: u32,
@@ -83,10 +96,13 @@ impl ProviderRegistry {
         })
     }
 
+    /// Number of registered providers, including any currently cooling down.
     pub fn len(&self) -> usize {
         self.providers.len()
     }
 
+    /// True when no providers are registered. Construction rejects empty
+    /// lists, so a successfully built registry normally returns false here.
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
     }
@@ -180,6 +196,8 @@ impl ProviderRegistry {
         Err(ArbError::Provider(ProviderError::NoProvider))
     }
 
+    /// Fetch the cluster clock from the first available provider that
+    /// answers, failing over to the next provider on error.
     pub fn fetch_clock(&mut self) -> ArbResult<ClockContext> {
         for idx in 0..self.providers.len() {
             if !self.available(idx) {
@@ -260,10 +278,15 @@ pub mod probe {
     /// Typed `getEpochInfo` result.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct EpochInfo {
+        /// Absolute slot reported by `getEpochInfo`.
         pub absolute_slot: u64,
+        /// Block height reported by `getEpochInfo`.
         pub block_height: u64,
+        /// Current epoch number.
         pub epoch: u64,
+        /// Number of slots already elapsed within the current epoch.
         pub slot_index: u64,
+        /// Total number of slots in the current epoch.
         pub slots_in_epoch: u64,
         /// Absent on nodes that do not report a cumulative transaction count.
         pub transaction_count: Option<u64>,
@@ -329,6 +352,7 @@ pub mod probe {
     }
 
     impl RpcProbe {
+        /// Create a probe for `url` using `DEFAULT_PROBE_TIMEOUT`.
         pub fn new(url: impl Into<String>) -> Self {
             let timeout = DEFAULT_PROBE_TIMEOUT;
             let agent = ureq::Agent::config_builder()
@@ -342,6 +366,8 @@ pub mod probe {
             }
         }
 
+        /// Replace the per-request timeout (rebuilding the HTTP agent with
+        /// it) and return this probe for chaining.
         pub fn with_timeout(mut self, timeout: Duration) -> Self {
             self.timeout = timeout;
             self.agent = ureq::Agent::config_builder()
@@ -351,14 +377,18 @@ pub mod probe {
             self
         }
 
+        /// Endpoint URL this probe calls. It may carry a provider API key
+        /// in its query string; redact it before logging.
         pub fn endpoint(&self) -> &str {
             &self.url
         }
 
+        /// Fetch and parse `getEpochInfo` from this probe's endpoint.
         pub fn epoch_info(&self) -> ArbResult<EpochInfo> {
             parse_epoch_info(&self.call("getEpochInfo")?)
         }
 
+        /// Fetch the current cluster slot (`getSlot`) from this probe's endpoint.
         pub fn slot(&self) -> ArbResult<u64> {
             self.call("getSlot")?.as_u64().ok_or_else(|| {
                 ArbError::Provider(ProviderError::Transport(format!(

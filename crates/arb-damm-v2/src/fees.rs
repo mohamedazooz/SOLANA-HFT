@@ -170,8 +170,14 @@ impl DynamicFeeParams {
 /// Everything the total trading-fee numerator needs, decoded from the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeeParams {
+    /// `BaseFeeMode` tag selecting the time, rate-limiter, or market-cap
+    /// base-fee scheduler used to derive the current fee numerator.
     pub base_fee_mode: u8,
+    /// Trading-fee numerator charged at the start of the schedule (period 0),
+    /// in units of [`FEE_DENOMINATOR`], before scheduler reductions apply.
     pub cliff_fee_numerator: u64,
+    /// Number of scheduler periods over which the base fee decays from the
+    /// cliff numerator; the elapsed period is clamped to this count.
     pub number_of_period: u16,
     /// Time scheduler only; meaningless for market-cap modes.
     pub period_frequency: u64,
@@ -179,12 +185,24 @@ pub struct FeeParams {
     pub sqrt_price_step_bps: u32,
     /// Market-cap scheduler only.
     pub scheduler_expiration_duration: u32,
+    /// Per-period fee reduction: subtracted linearly per period by linear
+    /// schedulers, or applied as a basis-points decay factor
+    /// (`cliff * (1 - reduction_factor / 10_000)^period`) by exponential ones.
     pub reduction_factor: u64,
+    /// Protocol share of the trading fee, as a percentage (0-100) of the fee.
     pub protocol_fee_percent: u8,
+    /// Basis points of the LP fee retained for compounding into reserves in
+    /// compounding collect-fee mode; not an additional trader fee.
     pub compounding_fee_bps: u16,
+    /// Volatility dynamic-fee parameters paired with this base schedule.
     pub dynamic: DynamicFeeParams,
+    /// Pool square-root price at initialization; the reference from which
+    /// market-cap scheduler periods are counted.
     pub init_sqrt_price: u128,
+    /// Activation point (slot or timestamp per the pool activation type) at
+    /// which the pool's fee schedule starts.
     pub activation_point: u64,
+    /// Pool fee version selecting the maximum-fee-numerator cap (0 or 1).
     pub fee_version: u8,
 }
 

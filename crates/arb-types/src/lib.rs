@@ -31,6 +31,7 @@ pub struct WriteVersion(pub u64);
 pub struct ProviderId(pub Arc<str>);
 
 impl ProviderId {
+    /// Creates an identifier from a provider name (e.g. an RPC endpoint or feed label).
     pub fn new(name: &str) -> Self {
         Self(Arc::from(name))
     }
@@ -49,12 +50,19 @@ pub struct UnixTimestampNs(pub u64);
 /// Immutable snapshot of one on-chain account as observed by one provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountSnapshot {
+    /// Address of the observed account.
     pub pubkey: Pubkey,
+    /// Program that owns the account.
     pub owner: Pubkey,
+    /// Raw account bytes, shared immutably across snapshots of the same data.
     pub data: Arc<[u8]>,
+    /// Slot at which the account state was observed.
     pub slot: Slot,
+    /// Ordering version used to rank snapshots from the same slot/provider.
     pub write_version: WriteVersion,
+    /// Provider that supplied this snapshot.
     pub provider: ProviderId,
+    /// Local time the snapshot was received, in nanoseconds since the Unix epoch.
     pub received_at_ns: UnixTimestampNs,
 }
 
@@ -75,6 +83,8 @@ impl AccountSnapshot {
         self.data.get(8..)
     }
 
+    /// Returns `true` if this snapshot is strictly newer than `other`,
+    /// comparing `(slot, write_version)` lexicographically.
     pub fn is_newer_than(&self, other: &AccountSnapshot) -> bool {
         (self.slot, self.write_version) > (other.slot, other.write_version)
     }
@@ -87,8 +97,10 @@ pub struct SwapForY(pub bool);
 impl SwapForY {
     /// `true` means X -> Y ("buy Y"), `false` means Y -> X.
     pub const X_TO_Y: SwapForY = SwapForY(true);
+    /// `false` means Y -> X ("buy X").
     pub const Y_TO_X: SwapForY = SwapForY(false);
 
+    /// Returns the opposite swap direction.
     pub fn invert(self) -> Self {
         SwapForY(!self.0)
     }
@@ -97,19 +109,24 @@ impl SwapForY {
 /// A canonical, order-fixed token pair (x, y).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TokenPair {
+    /// First (canonical X) mint of the pair.
     pub x: Pubkey,
+    /// Second (canonical Y) mint of the pair.
     pub y: Pubkey,
 }
 
 impl TokenPair {
+    /// Creates a pair with `x` and `y` in the given canonical order.
     pub fn new(x: Pubkey, y: Pubkey) -> Self {
         Self { x, y }
     }
 
+    /// Returns `true` if `mint` is either side of the pair.
     pub fn contains(&self, mint: &Pubkey) -> bool {
         self.x == *mint || self.y == *mint
     }
 
+    /// Returns the mint opposite `mint`, or `None` if `mint` is not in the pair.
     pub fn other(&self, mint: &Pubkey) -> Option<Pubkey> {
         if *mint == self.x {
             Some(self.y)
@@ -125,8 +142,11 @@ impl TokenPair {
 /// Epoch sensitivity matters for Token-2022 transfer-fee evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClockContext {
+    /// Slot at which the context was captured.
     pub slot: Slot,
+    /// Epoch at capture; relevant to epoch-sensitive fees (e.g. Token-2022 transfer fees).
     pub epoch: u64,
+    /// Unix timestamp in seconds at capture.
     pub unix_timestamp: i64,
 }
 
@@ -134,15 +154,26 @@ pub struct ClockContext {
 /// These are policy outcomes, not transport errors.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotRejection {
+    /// No snapshot was present for a required account.
     #[error("missing snapshot for {pubkey}")]
     Missing {
+        /// Address for which no snapshot was present.
         #[allow(dead_code)]
         pubkey: Pubkey,
     },
+    /// A snapshot was older than the allowed slot age.
     #[error("snapshot stale: age {age_slots} slots")]
-    Stale { age_slots: u64 },
+    Stale {
+        /// Age of the stale snapshot, in slots.
+        age_slots: u64,
+    },
+    /// Snapshots in the view span more slots than the coherence bound allows.
     #[error("snapshot incoherent: spread {spread_slots} slots")]
-    Incoherent { spread_slots: u64 },
+    Incoherent {
+        /// Slot spread (`max - min` slot) across the view's snapshots.
+        spread_slots: u64,
+    },
+    /// The snapshot view contained no entries.
     #[error("snapshot view empty")]
     Empty,
 }
@@ -154,27 +185,33 @@ pub enum SnapshotRejection {
 /// the bundle must be rejected, never silently used.
 #[derive(Debug, Clone)]
 pub struct SnapshotView {
+    /// Clock context captured for this bundle of snapshots.
     pub clock: ClockContext,
     entries: HashMap<Pubkey, AccountSnapshot>,
 }
 
 impl SnapshotView {
+    /// Creates a view from a clock context and snapshots keyed by account address.
     pub fn new(clock: ClockContext, entries: HashMap<Pubkey, AccountSnapshot>) -> Self {
         Self { clock, entries }
     }
 
+    /// Returns the snapshot for `pubkey`, if present in the view.
     pub fn get(&self, pubkey: &Pubkey) -> Option<&AccountSnapshot> {
         self.entries.get(pubkey)
     }
 
+    /// Returns the number of snapshots in the view.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// Returns `true` if the view contains no snapshots.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Iterates over the account addresses present in the view.
     pub fn keys(&self) -> impl Iterator<Item = &Pubkey> + '_ {
         self.entries.keys()
     }
@@ -220,30 +257,43 @@ impl SnapshotView {
 /// output; only independent external costs may be subtracted from profit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FeeComponent {
+    /// Flash-loan principal borrowed from Kamino (counted for ledger completeness, not a fee).
     KaminoPrincipal,
+    /// Kamino flash-loan origination fee.
     KaminoOriginationFee,
+    /// Referrer share of the Kamino flash-loan fee.
     KaminoReferrerFee,
+    /// Base network fee, denominated in lamports.
     NetworkFeeLamports,
+    /// Priority (compute-unit price) fee, denominated in lamports.
     PriorityFeeLamports,
+    /// Jito tip, denominated in lamports.
     JitoTipLamports,
+    /// DEX swap fee charged by the venue on a swap leg.
     DexFee,
+    /// Protocol fee retained by the DEX venue, separate from the swap fee.
     DexProtocolFee,
     /// Pool creator fee, denominated in the actual creator-fee mint.
     DexCreatorFee,
     /// Token-2022 transfer fee withheld on an input or output transfer.
     TokenTransferFee,
+    /// Any other counted cost not covered by the categories above.
     Other,
 }
 
 /// One counted cost, in raw units of `mint` (lamports for network fees).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeEntry {
+    /// Category of this cost.
     pub component: FeeComponent,
+    /// Amount in raw units of `mint` (lamports for lamport-denominated components).
     pub raw: u128,
+    /// Mint the amount is denominated in.
     pub mint: Pubkey,
 }
 
 impl FeeEntry {
+    /// Creates an entry from a `u64` raw amount, widened to `u128`.
     pub fn new(component: FeeComponent, raw: u64, mint: Pubkey) -> Self {
         Self {
             component,
@@ -260,24 +310,29 @@ pub struct FeeLedger {
 }
 
 impl FeeLedger {
+    /// Creates an empty ledger.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends an existing [`FeeEntry`] to the ledger.
     pub fn push(&mut self, entry: FeeEntry) {
         self.entries.push(entry);
     }
 
+    /// Records a cost of `raw` units of `mint`; zero amounts are ignored.
     pub fn add(&mut self, component: FeeComponent, raw: u64, mint: Pubkey) {
         if raw > 0 {
             self.entries.push(FeeEntry::new(component, raw, mint));
         }
     }
 
+    /// Returns all ledger entries in insertion order.
     pub fn entries(&self) -> &[FeeEntry] {
         &self.entries
     }
 
+    /// Returns the saturating (`u128::MAX`-clamped) total of entries denominated in `mint`.
     pub fn total_for(&self, mint: &Pubkey) -> u128 {
         // Saturating accumulation: an overflowing ledger must clamp at
         // u128::MAX (fail-visible in callers' comparisons), never wrap
@@ -288,6 +343,7 @@ impl FeeLedger {
             .fold(0u128, |acc, e| acc.saturating_add(e.raw))
     }
 
+    /// Returns the saturating total of lamport-denominated entries (network/priority fees, Jito tips).
     pub fn total_lamports(&self) -> u128 {
         self.entries
             .iter()
@@ -303,12 +359,14 @@ impl FeeLedger {
             .retain(|entry| !entry.component.lamports_denominated());
     }
 
+    /// Returns `true` if the ledger contains no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 }
 
 impl FeeComponent {
+    /// Returns `true` if this component is denominated in lamports (SOL), not a loan/quote mint.
     pub fn lamports_denominated(&self) -> bool {
         matches!(
             self,
@@ -322,13 +380,18 @@ impl FeeComponent {
 /// Provenance attached to every quote: which slot, which provider, which bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuoteProvenance {
+    /// Slot (from the clock context) at which the quote was computed.
     pub slot: Slot,
+    /// Provider that supplied the underlying snapshots.
     pub provider: ProviderId,
+    /// `(account, data_digest)` pairs for every snapshot the quote was computed from, sorted by account.
     pub account_digests: Vec<(Pubkey, u64)>,
+    /// Local time the quote finished computing, in nanoseconds since the Unix epoch.
     pub computed_at_ns: UnixTimestampNs,
 }
 
 impl QuoteProvenance {
+    /// Builds provenance from a clock context and the snapshots a quote was computed from.
     pub fn from_snapshots<'a>(
         clock: &ClockContext,
         computed_at_ns: UnixTimestampNs,
@@ -348,6 +411,7 @@ impl QuoteProvenance {
     }
 }
 
+/// Returns the current system time as nanoseconds since the Unix epoch (0 if before the epoch).
 pub fn now_unix_ns() -> UnixTimestampNs {
     UnixTimestampNs(
         std::time::SystemTime::now()

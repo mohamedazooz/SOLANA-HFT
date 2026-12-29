@@ -425,3 +425,319 @@ Priority order:
 5. Shared contract P1s that remain: unknown-fee representation, DAMM pin, canary/default contradiction.
 
 Dirty tree still contains overlapping uncommitted adapter/strategy work. Any later code slice must keep using `git show 03c5fb9:path` or a clean worktree, and must not mix dirty files into the baseline.
+
+## 12. P0 verification matrix — 2026-12-27
+
+Evidence-verified recheck of the P0 claim list (2026-12-27). Verdicts below are
+the evidence-pass conclusions; "Already fixed" means the claimed defect was
+not reproduced in the current tree — it does **not** by itself prove on-chain
+parity. This docs-only append did not re-run cargo; the verification counts
+in §12.2 are recorded as reported by the 2026-12-27 evidence pass.
+
+### 12.1 Claim verdicts
+
+| Claim | Verdict | Key evidence (file:line) |
+| --- | --- | --- |
+| Kamino kLend accounts / sysvar / u8 index / sentinel / round-half | **Already fixed** (pinned `c3258aa`; report's ceil claim refuted) | `Cargo.lock:3492` (`klend?rev=c3258aaab68c1820fb0e34cab33d0d5e09ebf118`); `crates/arb-kamino-klend/src/lib.rs:187-188` (round-half-away-from-zero) |
+| Pump `i128` negative `virtual_quote_reserves` | **False conflation** — `arb-pump` is the bonding-curve program (`6EF8…`), `virtual_quote_reserves: u64` at offset 16; PumpSwap `pAMMBay…` is a different program, not implemented here | `crates/arb-pump/src/lib.rs:33`, `:110`, `:176-183` (verified-live note), `:203` (`read_u64(&snap.data, 16)`) |
+| Raydium Stable post-2026-06-22 layout | **Already fixed** | `crates/arb-raydium-stable/src/lib.rs:25`, `:961`, `:1262` (9-account post-2026-06-22 layout) |
+| Raydium AMM v4 `swap_base_in_v2` | **Already fixed** | `crates/arb-raydium-amm-v4/src/lib.rs:15`, `:21-23`, `:60`, `:656` |
+| CPMM creator-fee semantics | **Matches docs mirror; Unverified parity** — pinned `raydium-cp-swap` source absent from repo | `crates/arb-raydium/src/cpmm.rs:101-102` (`creator_fee_on`, `enable_creator_fee`); no git pin (see §3.3) |
+| Solana v1/v0 budget + RPC `V1` read + `v1_priority` | **Already fixed** | `crates/arb-executor/src/tx_budget.rs:3`, `:38-41`, `:365` (`for_v1_simd0385`) |
+| Token-2022 double fee | **Real on-chain cost, correctly netted** — not a profit double-subtraction | `crates/arb-meteora-dlmm/src/lib.rs:1063` (T22 fee applied in exact quote, rejected in analytical sizing) |
+| DLMM negative bins / `swap2` / volatility | **Already fixed** | `crates/arb-meteora-dlmm/src/lib.rs:13`, `:59`, `:1032`, `:1260` |
+| DLMM Pro tick indexing | **Already fixed** in code; PDA endianness separately **Unverified** (see `OPEN_QUESTIONS.md` #13) | `crates/arb-meteora-dlmm-pro/src/lib.rs:1541-1562`, `:1750-1755` |
+| DAMM v2 fee modes + caps | **Already fixed** | `crates/arb-damm-v2/src/lib.rs:1190` (RateLimiter mode gate; see also §12.1.1) |
+| DAMM v1 unlocked vault | **Already fixed** | `crates/arb-meteora-damm-v1/src/lib.rs` (vault-lock gate; no line pinned in this pass) |
+
+### 12.1.1 Confirmed gaps fixed this round
+
+| # | Fix | Files |
+| --- | --- | --- |
+| 1 | `arb-pump` Token-2022 `TransferFeeConfig` netting, fail-closed on malformed/unknown mint TLV | `crates/arb-pump/src/lib.rs:13`, `:18`, `:42-47`, `:445-448` |
+| 2 | `tx_budget` private fields + re-validation on gated conversions + `#[cfg(test)]`-only dead production APIs | `crates/arb-executor/src/tx_budget.rs:200-220`, `:248` (`validate_fields`), `:50` |
+| 3 | DAMM v2 builder rejects RateLimiter pools (legacy `swap` carries no remaining accounts; `swap2` support deferred) | `crates/arb-damm-v2/src/lib.rs:1183-1195` (gate at `:1190`; test `:1624`) |
+| 4 | Shared `MAX_KAMINO_PRICE_AGE_SECS = 300` dedup + pricing single-flight TOCTOU fix | `apps/bot/src/scanner/scan_multi/mod.rs:69-74`, `kamino.rs:228-255`, `pricing.rs:1277-1294` |
+| 5 | `arb-state` dead sibling helpers removed | `crates/arb-state/src/lib.rs` |
+
+### 12.2 Verification results (as reported 2026-12-27)
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | **1243 passed / 0 failed / 2 ignored** |
+| `cargo fmt --all -- --check` | **clean** |
+| `cargo clippy --workspace --all-targets -- -D warnings` (verbatim) | **fails (pre-existing)** — `arb-types` `missing_docs` (88), local `cfg_attr(not(ci))` |
+| `cargo clippy --cfg ci …` | **passes** (with `ci` cfg the local `missing_docs` lint is not applied) |
+
+Both clippy outcomes are recorded as-is: the verbatim failure is a
+pre-existing local-cfg lint artifact, not introduced by this round, and the
+`--cfg ci` pass does not erase the verbatim result.
+
+### 12.3 Open items
+
+1. **Operator confirmation:** Kamino price-age ceiling 300s (current
+   `MAX_KAMINO_PRICE_AGE_SECS`) vs 120s — needs an operator decision.
+2. **Vendoring:** Pump IDL and pinned `raydium-cp-swap` source are absent;
+   CPMM creator-fee parity stays Unverified until vendored.
+3. **DLMM Pro PDA endianness:** `i32` LE tick-array seed unverified vs
+   upstream — tracked as `OPEN_QUESTIONS.md` #13 in the DLMM KB.
+4. **Transfer hooks:** active transfer-hook support deferred (fail-closed
+   reject), consistent with §7.3 D6.
+
+## 13. Round 2 (P1+P2 + shadow prep) — 2026-12-27
+
+Round-2 record (P1+P2 fixes plus shadow-deployment preparation), appended
+2026-12-27 in the §12 style. Counts in §13.2 are recorded verbatim as
+reported by the round-2 verification pass; this docs-only append did not
+re-run cargo. "VERIFIED" below means verified against the named pinned
+source/IDL, not on-chain program-binary parity unless stated.
+
+### 13.1 Changes recorded
+
+| # | Item | Outcome | Key evidence (file:line) |
+| --- | --- | --- | --- |
+| 1 | Kamino price-age ceiling | Reverted 300s → **120s** shared const; stale-uplift tier restored at **60s**, reachable band effectively **61–119s** (strict freshness `<` excludes 120) | `apps/bot/src/scanner/scan_multi/mod.rs:74` (`MAX_KAMINO_PRICE_AGE_SECS = 120`); `apps/bot/src/scanner/scan_multi/pricing.rs:1234` (`STALE_UPLIFT_THRESHOLD_SECS = 60`), `:1247` (`age > threshold`) |
+| 2 | CPMM upstream parity | **VERIFIED** vs `raydium-cp-swap@3d691227`: quote math agrees line-by-line; one amount-neutral boolean nuance when creator fees are disabled. `creator_fee_on` mapping test added | `docs/knowledge/protocols/raydium/CPMM_UPSTREAM_PARITY.md`; `crates/arb-raydium/src/cpmm.rs:101-102` |
+| 3 | Pump IDL parity | **VERIFIED** vs `pump-fun/pump-public-docs@e244b35` snapshot (SHA-256 `a6c28543705f154d55215f6b12ecebdd1208bde6b68ea3b0dd30021b522a09c7`): buy 16 / sell 14 account orders + discriminators agree; ordered-vector test added | `docs/knowledge/protocols/pump/README.md:5-17`, `:24-46` (buy), `:53-70` (sell) |
+| 4 | DLMM Pro tick-array PDA | LE seed **VERIFIED** vs `dlmm-pro-sdk@908b1d8` commons `pda.rs`; `OPEN_QUESTIONS.md` #13 closed; pinning test added | `docs/knowledge/protocols/meteora-dlmm/OPEN_QUESTIONS.md:77`, `:87-88`, `:98` |
+| 5 | DLMM classic TransferHook plumbing | Fail-closed plumbing implemented (`ExtraAccountMetaList` under hook-program PDA, slices X/Y before bin arrays, `u8::try_from` lengths); **live-mint parity UNVERIFIED**, risks documented | `crates/arb-meteora-dlmm/src/lib.rs:14`, `:48-88`, `:194`, `:1014-1028` |
+| 6 | DAMM v2 builder | Migrated legacy `swap` → **`swap2`** (25 bytes, discriminator from in-repo IDL `meteora-damm-v2-idl.json`, 14 accounts unchanged); RateLimiter still fail-closed reject. `SwapMode 0 = ExactIn` not enumerated in IDL — confirm by simulation before live use | `crates/arb-damm-v2/src/lib.rs:57-82`, `:1193-1205`, `:1234`, `:1695-1716` |
+| 7 | U256 partial dedup | `arb-math` `wide.rs` is **U512, not U256**; canonical U256 (`arb-math/src/lib.rs`) lacks inherent ops (orphan rule), so add/sub/mul/isqrt delegated while Knuth division/shifts stay local, divergences documented in module headers. Raydium `checked_mul_u128` `hi != 0` rejection divergence preserved | `crates/arb-math/src/lib.rs:201` (`pub struct U256`); `crates/arb-math/src/wide.rs:11` (`pub struct U512`) |
+| 8 | God-file splits | Pure moves, test counts preserved: `arb-strategy` `graph.rs` 4594 lines → facade + 7 submodules (19 tests); `arb-executor` `engine.rs` 3437 → facade 273 + 6 submodules (21 tests, cargo check passed); `scan_multi` `run.rs` 4899 → `run/mod.rs` + 7 submodules (35 tests). `run/entry.rs` 3256-line `run()` monolith remains — needs behavior-preserving extraction later | `crates/arb-strategy/src/graph/` (7 files); `apps/bot/src/scanner/scan_multi/run/entry.rs` |
+| 9 | Telegram extraction | Extracted to `apps/notifier` crate (bounded 256 channel `try_send`, detached worker, JSON-lines sidecar bin); bot shims ~10 lines; env vars/message bytes unchanged. True process separation is future work; dashboard poller still in-process | `apps/notifier/src/lib.rs`, `notifier.rs`, `main.rs`, `format.rs`, `reporter.rs` |
+| 10 | Build / ops | Release profile `lto=fat` / `codegen-units=1` / opt3, panic kept `unwind` (metrics-server `catch_unwind` reason), multi-stage `Dockerfile`, `.dockerignore` excludes `Solana-DeFi-Knowledge`; `docs/ops/SHADOW_DEPLOYMENT.md` created with honest findings (no Yellowstone/ShredStream env wired in `apps/bot`, landing gates unmeasurable in pure shadow, no frontend/Vercel source in repo, daily-loss cap default `UNLIMITED_CAP`, all deployment steps APPROVAL-GATED) | `Cargo.toml`; `Dockerfile`; `.dockerignore`; `docs/ops/SHADOW_DEPLOYMENT.md` |
+
+### 13.2 Verification results (verbatim, round 2)
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | **1253 passed / 0 failed / 2 ignored** (70 suites) |
+| Targeted: `arb-pump` | **13 passed** |
+| Targeted: `arb-raydium` | **92 passed** |
+| Targeted: `arb-damm-v2` | **76 passed** |
+| Targeted: `arb-meteora-dlmm` | **73 passed** |
+| Targeted: `arb-meteora-dlmm-pro` | **16 passed** |
+| Targeted: `arb-strategy` | **246 passed / 1 ignored** |
+| Targeted: `arb-executor` | **86 passed / 1 ignored** |
+| Targeted: notifier | **11 passed** |
+| Targeted: bot `scanner::` | **174 passed** |
+| `cargo fmt --all -- --check` | **clean** |
+| `cargo clippy --workspace --all-targets -- -D warnings` (verbatim) | **fails (pre-existing)** — `arb-types` `missing_docs` 88, local `not(ci)` cfg |
+| `cargo clippy --cfg ci …` | **passes** (same local-cfg artifact as §12.2) |
+
+Honest mid-round note: DLMM compile breakage (E0769/E0407/E0599) occurred
+during round 2 and was fixed mechanically by the verification worker
+(`HookSeed` tuple variant + inherent impl move) before the counts above.
+The breakage and its fix are recorded here rather than omitted.
+
+### 13.3 Still open
+
+1. **Live-mint TransferHook parity** for DLMM classic (item 5) — UNVERIFIED.
+2. **DAMM v2 `SwapMode`** simulation confirmation (item 6) before live use.
+3. **U256 full migration** round (item 7) — division/shifts still local.
+4. **`run/entry.rs` monolith extraction** (item 8) — behavior-preserving
+   refactor still owed.
+5. **Runbook approval gates** in `docs/ops/SHADOW_DEPLOYMENT.md` remain
+   APPROVAL-GATED; no deployment step was executed.
+6. **Verbatim clippy** `arb-types` `missing_docs` (88) — pre-existing, local
+   `not(ci)` cfg only.
+7. **Commit not yet made** — dirty tree preserved; this append is docs-only.
+
+## 14. Round 3 — zero warnings, debug sweep, borrow/profit measurement — 2026-12-27
+
+Round-3 record (zero-warnings closure, debug sweep, and borrow/profit
+measurement), appended 2026-12-27 in the §12/§13 style. Counts and headlines
+in §14.1–§14.3 are recorded verbatim as reported by the round-3 verification
+pass; this docs-only append did not re-run cargo. The earlier rounds'
+verbatim clippy failure (`arb-types` `missing_docs` 88, §12.2 / §13.2) is
+now closed (see §14.1).
+
+### 14.1 Zero warnings achieved
+
+All 1,209+88 `missing_docs` across 20 crates documented with semantic `///`
+docs (no `#[allow]` additions, `cfg_attr` untouched).
+
+| Check | Result |
+| --- | --- |
+| `cargo clippy --workspace --all-targets -- -D warnings` (verbatim, `RUSTFLAGS` unset, no `--cfg ci`) | **exit 0, first run** |
+| `cargo fmt --all -- --check` | **exit 0** |
+| `cargo check --workspace --all-targets` | **zero warning lines** |
+| `cargo test --workspace` | **1254 passed / 0 failed / 2 ignored** (ignored = `bench_shadow_run_once` + `oracle_5000_scenarios` opt-in suites) |
+
+### 14.2 Debug sweep
+
+**0 CRITICAL/HIGH confirmed;** production `unwrap`/`expect`/`panic` = **0**
+workspace-wide (grep-classified, test code excluded).
+
+| # | Item | Outcome | Key evidence (file) |
+| --- | --- | --- | --- |
+| 1 | `pending.rs` `as`-`i64` wrapping casts | **LOW fix:** saturating `saturating_i64_from_i128` helper + regression test `saturating_deviation_clamps_instead_of_wrapping` | `apps/bot/src/pending.rs` |
+| 2 | Notifier spawn/retry + poller/legacy send failures swallowed with `let _ =` | **LOW fix:** now `warn!`-logged instead of `let _ =` | `apps/notifier/` |
+| 3 | `dead_pool_skipped_reevals` counter not surfaced | **LOW fix:** counter wired into shutdown report | `apps/bot/src/scanner/scan_multi/run/entry.rs` |
+
+Hypotheses **NOT** fixed (design decisions, recorded not actioned):
+
+| # | Hypothesis | Why not fixed |
+| --- | --- | --- |
+| H1 | Mint-as-static classification in `scan_multi/snapshot.rs` (82-byte token account restamped, supply/authority mutable on classic mints) | Design decision |
+| H2 | Duplicated notifier env parsing | Design decision |
+| H3 | `render_view` poisoned-lock swallow | Design decision |
+| H4 | `get_array_start_index` `pub fn` `tick_spacing == 0` panic (unreachable internal) | Design decision |
+
+### 14.3 Borrow/profit measurement
+
+Full record: `docs/audit/PROFIT_MEASUREMENT_2026-12-27.md`. **NOT a live
+profit claim.** Headlines verbatim:
+
+| Track | Headline |
+| --- | --- |
+| Track A (live-readonly shadow simulate pass) | 172 pools / 306 reserves truncated 1-page, 207 candidate routes, 0 positive, best `net_profit_raw = -6`, simulation skipped entries; drain timeout prevented self-termination, worker stopped only its own exe |
+| Track B (Kamino fee 0.05% fixture) | 75,000 raw per SOL-equiv ($150), borrow 1 raw rejected `BorrowTooSmall` |
+| CPMM→CPMM 1e6 reserves | No net-positive scenario; +5% skew optimal gross borrow 10,759 raw, gross +240 vs priority 50,000 ⇒ NET_jito -50,760 / NET_direct -49,760; break-even skew ~55bps (T22 0%) vs ~1,142bps (5% double T22); at 1000x reserves +5% NET_jito +118,239 |
+
+### 14.4 Still open
+
+1. **Hypotheses above** (§14.2 H1–H4) — design decisions, not fixed.
+2. **Live-mint TransferHook parity** for DLMM classic — UNVERIFIED (§13.3 item 1).
+3. **DAMM v2 `SwapMode`** simulation confirmation before live use (§13.3 item 2).
+4. **U256 full migration** round (§13.3 item 3) — division/shifts still local.
+5. **`run/entry.rs` monolith extraction** (§13.3 item 4) — behavior-preserving
+   refactor still owed.
+6. **Notifier true process separation** — still in-process (§13.1 item 9).
+7. **Commit pending** — dirty tree preserved; this append is docs-only, no commit.
+
+## 15. Round 4 — Kamino fee correction, fail-closed screening, deep pools, exhaustive pagination — 2026-12-27
+
+Round-4 record (Kamino live-fee fail-closed correction, absent-reserve
+fail-closed screening, deep-pool defaults, and exhaustive-by-default
+pagination), appended 2026-12-27 in the §12/§13/§14 style. Numbers below are
+verbatim as verified this session. This docs-only append did not re-run cargo
+or the live run described in §15.6.
+
+### 15.1 Kamino fee correction
+
+Code is now fail-closed on the live per-reserve `flash_loan_fee_sf`:
+`max(live, floor)` only raises the fee; sentinel `u64::MAX` and values
+`>100%` reject; `live_flash_fee_sf` helper lives in
+`apps/bot/src/scanner/scan_multi/kamino.rs`;
+`calculate_origination_fee` self-checks the live field (rejects sentinel
+rather than treating it as a fee).
+
+| Item | Outcome | Key evidence (file:line) |
+| --- | --- | --- |
+| Default floor | `DEFAULT_MIN_FLASH_LOAN_FEE_SF` changed `11_529_215_046_069` (0.001%) → `0` | `crates/arb-config/src/lib.rs:35` |
+| `.env.example` | commented opt-in only (no active floor shipped) | `.env.example` |
+| Scanner comment | floor comment updated to match the `0` default | `apps/bot/src/scanner/scan_multi/mod.rs` (comment) |
+| Docs | flash-loan fee section updated | `docs/FLASH_LOAN_EXECUTION.md:42-49` |
+
+**Operator warning:** a real `.env` explicitly setting
+`MIN_FLASH_LOAN_FEE_SF=11529215046069` keeps the old floor by opt-in — the
+code default no longer supplies it. Verified this session: the real `.env`
+does **NOT** set `SCAN_MIN_POOL_TVL_USD` / `SCAN_MIN_VOLUME_24H_USD`.
+`MIN_FLASH_LOAN_FEE_SF` presence in the real `.env` was **not checked** in
+this round and remains an open operator check (§15.7).
+
+### 15.2 Absent-reserve fail-closed screening
+
+| # | Site | Defect → fix | Evidence |
+| --- | --- | --- | --- |
+| 1 | `spot_filter.rs` | absent Kamino fee previously mapped to `Pass` at fee `0`; now absent fee → `Unknown` (not `Pass@0`). Present-zero fee path unchanged. Regression test added | `apps/bot/src/scanner/scan_multi/spot_filter.rs` |
+| 2 | `candidates.rs` | known-reserve tier now evaluated before depth tier. The fee lookup was already `unwrap_or(u64::MAX)`; the defect was ordering (depth-first let unknown-reserve routes rank ahead). Regression test added | `apps/bot/src/scanner/scan_multi/candidates.rs` |
+
+### 15.3 Deep pools
+
+| Item | Change | Evidence |
+| --- | --- | --- |
+| TVL floor | `min_tvl_usd` **$2,000 → $50,000** | `apps/bot/src/universe.rs` (`PoolScanFilters`); env `SCAN_MIN_POOL_TVL_USD` preserved; `0` disables |
+| Volume floor | `min_volume_24h_usd` **$500 → $5,000** | `apps/bot/src/universe.rs`; env `SCAN_MIN_VOLUME_24H_USD` preserved; `0` disables |
+| Missing TVL | fails closed when the floor is `> 0` (unknown TVL does not pass a positive floor) | `apps/bot/src/universe.rs` |
+| Ranking | depth-only: `depth_rank` / `route_depth_key`, unknown depth last | `apps/bot/src/scanner/scan_multi/candidates.rs` |
+| Spot depth | `depth_xy` / `depth_yx` derived from `absorbable_input` | `apps/bot/src/scanner/scan_multi/spot_filter.rs` |
+| Script alignment | scan script params aligned to the new defaults and propagated to the bot child env | `apps/bot/scripts/scan_multi.ps1` (~757-759) |
+| `.env.example` | new keys documented | `.env.example:296-297` |
+
+**Tradeoff (recorded, not hidden):** fewer routes survive the deep floors;
+Pump / small pools are excluded unless the operator lowers the env values
+(`0` disables a floor).
+
+### 15.4 Exhaustive pagination
+
+| Item | Outcome | Evidence |
+| --- | --- | --- |
+| Silent cap removed | `MAX_GPA_V2_PAGES=400` removed from discovery; no silent truncation | `apps/bot/src/scanner/scan_multi/discovery.rs` |
+| Cap semantics | `DISCOVERY_MAX_PAGES` unset / `0` / invalid = unlimited cursor walk; a positive cap is allowed but sets `pagination_complete=false` loudly (never silent) | `apps/bot/src/scanner/scan_multi/discovery.rs` |
+| Walk safety | dedupe by pubkey; empty / repeated / no-progress page fails closed; 120ms pacing between pages | `apps/bot/src/scanner/scan_multi/discovery.rs` |
+| Tests | 7 new pagination tests | `apps/bot/src/scanner/scan_multi/discovery.rs` (tests) |
+| Script gaps fixed | `$MaxPages` default already `0`; probe now walks past reported totals, dedupes, fails loud mid-pagination, and hands `DISCOVERY_MAX_PAGES` off via env | `apps/bot/scripts/scan_multi.ps1` |
+| Pump in-bot discovery (new) | visibility-only `arb-pump` API; mint resolved via owner-memcmp token GPA + dual PDA check (`curve_pda` + ATA); ambiguity fails closed; 7 tests. Scale risk noted: ~1M curves | `crates/arb-pump` (visibility API); `apps/bot/src/scanner/scan_multi/discovery.rs` |
+
+### 15.5 Final gate (verbatim)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | **exit 0** |
+| `cargo clippy --workspace --all-targets -- -D warnings` (`RUSTFLAGS` unset) | **exit 0** |
+| `cargo test --workspace` | **1288 passed / 0 failed / 2 ignored / 70 suites** |
+| Warning count | **0** |
+
+Bot clippy errors fixed to reach the gate (2): `RecordedCursors` alias in
+`apps/bot/src/scanner/scan_multi/discovery.rs`, and cast removal at
+`apps/bot/src/scanner/scan_multi/kamino.rs:435`.
+
+This closes the verbatim clippy failure recorded in §12.2 / §13.2
+(`arb-types` `missing_docs` 88) and supersedes the §14.1 zero-warnings
+result (1254 passed) with the round-4 counts above (1288 passed).
+
+### 15.6 Live shadow run evidence
+
+Safety posture for the run: `APP_MODE=shadow`,
+`ENABLE_LIVE_SUBMIT=false`, `SIGNER_BACKEND=disabled`, cluster
+`mainnet-beta`; script defaults `MaxPages=0` / TVL `50000` / Vol `5000`
+matching §15.3/§15.4.
+
+Completed exhaustive walks (verbatim):
+
+| Venue | Pages | Unique pools | Duplicates | Complete |
+| --- | --- | --- | --- | --- |
+| Meteora DLMM | 279/279 | 100,134 | 39,340 dup | `True` |
+| Meteora DAMM v2 | 330/330 | 125,488 | 39,199 dup | `True` |
+| Meteora DLMM-Pro | 8 pages | 3,562 | — | `True` |
+| Meteora DAMM v1 | 432 pages | 79,149 | — | `True` |
+
+Raydium walk did **not** complete: at ~48min it was at page 1,034+ with
+`hasNextPage` still true (~200k rows), and the volume sort had not started.
+The worker stopped **ONLY its own PID 24380**. Consequently Kamino / Pump /
+bot routes were **NOT** reached in this run, and after-deep-filter totals
+were **not observed**.
+
+The prior inventory artifact (`pools=172`, `reserves=306`,
+`complete=False`, cf. §14.3 Track A) is from an earlier run, **not** this
+round-4 run; it must not be quoted as round-4 evidence.
+
+**Operational conclusion:** exhaustive-by-default is operationally `>1h` on
+Raydium alone. Operator decision needed: accept the `>1h` Raydium walk, or
+run with a `-MaxPages` cap (loud `pagination_complete=false`, §15.4).
+
+### 15.7 Not done / still open
+
+1. **Live Kamino fee observation** on a completed run — not observed (§15.6
+   stopped before Kamino); operator check for real-`.env`
+   `MIN_FLASH_LOAN_FEE_SF` presence also not done (§15.1).
+2. **Pump count** — in-bot Pump discovery added (§15.4) but the round-4 run
+   never reached Pump; count not observed.
+3. **Candidate routes / positives after deep filters** — not observed; the
+   run stopped in the Raydium walk before route construction (§15.6).
+4. **TransferHook live-mint parity** for DLMM classic — still UNVERIFIED
+   (§13.3 item 1, §14.4 item 2).
+5. **DAMM v2 `SwapMode=0` simulation confirmation** — still owed before
+   live use (§13.3 item 2, §14.4 item 3).
+6. **U256 full migration** — still owed (§13.3 item 3, §14.4 item 4).
+7. **`entry.rs` extraction** — 3256-line `run()` monolith still needs the
+   behavior-preserving extraction (§13.3 item 4, §14.4 item 5).
+8. **Notifier true process separation** — still in-process (§13.1 item 9,
+   §14.4 item 6).
+9. **Mint-as-static classification hypothesis** (§14.2 H1) — design
+   decision, not fixed.
+10. **No commit made** — dirty tree preserved; this append edits only this
+    file, no commit.
+

@@ -1,1302 +1,14 @@
-fn route_rejection_reason(evaluation: &Value) -> Option<String> {
-    let status = evaluation.get("status").and_then(Value::as_str)?;
-    if status == "awaiting_exact_quote" || status.starts_with("positive_") {
-        return None;
-    }
-    evaluation
-        .get("rejection_reason")
-        .or_else(|| evaluation.get("reason"))
-        .or_else(|| {
-            evaluation
-                .get("simulation")
-                .and_then(|simulation| simulation.get("reason"))
-        })
-        .and_then(Value::as_str)
-        .map(super::evaluation::safe_route_reason)
-        .filter(|reason| !reason.trim().is_empty())
-}
-
-fn targeted_mainnet_inventory_mode(
-    cluster: &str,
-    configured: Option<&str>,
-) -> Result<bool, String> {
-    match configured
-        .unwrap_or("full")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "" | "full" | "onchain" => Ok(false),
-        "targeted" if cluster == "mainnet-beta" => Ok(true),
-        "targeted" => Err("SCAN_INVENTORY_MODE=targeted is supported only on mainnet-beta".into()),
-        other => Err(format!(
-            "unsupported SCAN_INVENTORY_MODE={other}; use full or targeted"
-        )),
-    }
-}
-
-fn positive_cost_coverage_counts(evaluations: &[Value]) -> (usize, usize) {
-    let mut fully_costed = 0usize;
-    let mut incomplete_costs = 0usize;
-    for evaluation in evaluations {
-        let status = evaluation
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("missing_status");
-        if !status.starts_with("positive_") {
-            continue;
-        }
-        if evaluation.get("costs_complete").and_then(Value::as_bool) == Some(true) {
-            fully_costed = fully_costed.saturating_add(1);
-        } else {
-            incomplete_costs = incomplete_costs.saturating_add(1);
-        }
-    }
-    (fully_costed, incomplete_costs)
-}
-
-use super::*;
-use arb_errors::ArbResult;
-use providers::{documented_quota, endpoint_weights, WeightedRotation};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// One WebSocket shard connects to its quota-assigned primary endpoint and
-/// keeps the remaining configured endpoints as failovers. Without weights,
-/// every shard connects to the first URL and one provider absorbs the whole
-/// subscription set (breaking concurrent-connection caps, e.g. Helius free
-/// tier = 5 connections).
-pub(super) fn discovery_funnel_counts(
-    status_counts: &std::collections::BTreeMap<String, usize>,
-    discovered_candidates: usize,
-    schedulable_routes: usize,
-    in_flight_routes: usize,
-    fully_costed_candidates: usize,
-    positive_candidate_evaluations: usize,
-) -> Value {
-    let count = |status: &str| status_counts.get(status).copied().unwrap_or(0);
-    let below_floor = count("positive_candidate_below_minimum_net_profit_floor");
-    let requires_simulation = count("positive_candidate_requires_simulation")
-        + count("positive_candidate_bounded_exact_search_not_global_proof");
-    let simulation_passed = count("positive_candidate_simulation_passed");
-    let simulation_failed = count("positive_candidate_simulation_failed");
-    let quote_rejected = count("quote_rejected");
-    let awaiting_quote = count("awaiting_exact_quote");
-    let status_total = status_counts.values().copied().sum::<usize>();
-    let evaluated = status_total.saturating_sub(awaiting_quote);
-    let quote_completed = evaluated.saturating_sub(quote_rejected);
-    let rejected = quote_rejected
-        + count("no_positive_size_after_modeled_costs")
-        + count("price_impact_rejected")
-        + count("price_impact_unknown");
-    // Routes still awaiting an exact quote are queued. Routes held by live
-    // workers are reported through the in_flight count instead.
-    let queued = awaiting_quote.saturating_sub(in_flight_routes);
-    let accounted = evaluated
-        .saturating_add(queued)
-        .saturating_add(in_flight_routes);
-    let deferred = schedulable_routes.saturating_sub(accounted);
-
-    serde_json::json!({
-        "awaiting_exact_quote": awaiting_quote,
-        "quote_rejected": quote_rejected,
-        "no_positive_size_after_modeled_costs": count("no_positive_size_after_modeled_costs"),
-        "positive_below_minimum_net_profit_floor": below_floor,
-        "positive_requires_simulation": requires_simulation,
-        "positive_simulation_passed": simulation_passed,
-        "positive_simulation_failed": simulation_failed,
-        "positive_estimate_costs_incomplete": count("positive_estimate_costs_incomplete"),
-        "price_impact_rejected": count("price_impact_rejected"),
-        "price_impact_unknown": count("price_impact_unknown"),
-        "discovered": discovered_candidates,
-        "schedulable": schedulable_routes,
-        // Hydration has no dedicated counter in this report.
-        "hydrated": null,
-        "queued": queued,
-        "in_flight": in_flight_routes,
-        "evaluated": evaluated,
-        "quoted": quote_completed,
-        "cost_complete": fully_costed_candidates,
-        "positive": positive_candidate_evaluations,
-        "rejected": rejected,
-        "deferred": deferred,
-    })
-}
-
-/// Temporary quarantine duration for pools whose active bin/tick window has
-/// no initialized liquidity, preventing repeated wasted discovery and quote
-/// cycles while still allowing automatic re-evaluation once liquidity returns.
-const DEAD_POOL_TTL: Duration = Duration::from_secs(600);
-
-pub(super) fn is_dead_pool_rejection_code(code: &str) -> bool {
-    matches!(
-        code,
-        "insufficient_bin_array_coverage" | "no_initialized_tick_in_range"
-    )
-}
-
-pub(super) fn dead_pool_pubkey_from_reason(reason: &str, candidate: &Candidate) -> Option<Pubkey> {
-    let lower = reason.to_ascii_lowercase();
-    if !(lower.contains("no bin array with liquidity") || lower.contains("no initialized tick")) {
-        return None;
-    }
-    for hop in &candidate.route_hops {
-        if reason.contains(&hop.pool.to_string()) {
-            return Some(hop.pool);
-        }
-    }
-    if reason.contains(&candidate.pool_a.to_string()) {
-        return Some(candidate.pool_a);
-    }
-    if reason.contains(&candidate.pool_b.to_string()) {
-        return Some(candidate.pool_b);
-    }
-    None
-}
-
-pub(super) fn candidate_has_active_dead_pool(
-    candidate: &Candidate,
-    dead_pools: &mut HashMap<Pubkey, Instant>,
-    now: Instant,
-) -> bool {
-    dead_pools.retain(|_, expires_at| *expires_at > now);
-    candidate
-        .route_hops
-        .iter()
-        .any(|hop| dead_pools.contains_key(&hop.pool))
-        || dead_pools.contains_key(&candidate.pool_a)
-        || dead_pools.contains_key(&candidate.pool_b)
-}
-
-/// Prefer the stable rejection code emitted with quote-rejected evaluations.
-/// Fall back to a short label extracted from the verbose reason.
-fn quote_rejection_reason_label(evaluation: &Value) -> String {
-    evaluation
-        .get("rejection_code")
-        .and_then(Value::as_str)
-        .filter(|code| !code.is_empty() && *code != "unclassified")
-        .map(str::to_owned)
-        .or_else(|| {
-            evaluation
-                .get("reason")
-                .and_then(Value::as_str)
-                .and_then(stable_rejection_label)
-        })
-        .unwrap_or_else(|| "unclassified".to_string())
-}
-
-/// Reduce a verbose reason to a short stable label: the segment before the
-/// first ':' is kept, restricted to alphanumerics, '_', '-' and spaces, and
-/// capped at 48 characters.
-fn stable_rejection_label(reason: &str) -> Option<String> {
-    let label = reason
-        .split(':')
-        .next()
-        .unwrap_or("unknown")
-        .chars()
-        .filter(|character| {
-            character.is_ascii_alphanumeric()
-                || *character == '_'
-                || *character == '-'
-                || *character == ' '
-        })
-        .take(48)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if label.is_empty() {
-        None
-    } else {
-        Some(label)
-    }
-}
-fn connect_ws_shard(
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
-) -> ArbResult<SolanaWebSocketProvider> {
-    let endpoints = if !weighted || ws_urls.len() <= 1 {
-        ws_urls.to_vec()
-    } else {
-        let primary = rotation.next();
-        let mut endpoints = Vec::with_capacity(ws_urls.len());
-        endpoints.push(ws_urls[primary].clone());
-        for (index, url) in ws_urls.iter().enumerate() {
-            if index != primary {
-                endpoints.push(url.clone());
-            }
-        }
-        endpoints
-    };
-    SolanaWebSocketProvider::connect(endpoints)
-}
-
-const DEFAULT_WS_INITIAL_CONFIRM_WAIT_MS: u64 = 15_000;
-const MAX_WS_INITIAL_CONFIRM_WAIT_MS: u64 = 60_000;
-const WS_INITIAL_CONFIRM_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-fn parse_ws_initial_confirm_wait_ms(raw: Option<&str>) -> u64 {
-    raw.and_then(|value| value.trim().parse::<u64>().ok())
-        .map(|ms| ms.min(MAX_WS_INITIAL_CONFIRM_WAIT_MS))
-        .unwrap_or(DEFAULT_WS_INITIAL_CONFIRM_WAIT_MS)
-}
-
-pub(super) fn wait_for_ws_shard_confirmations<F>(
-    expected_shards: usize,
-    timeout: Duration,
-    poll_interval: Duration,
-    mut all_confirmed: F,
-) -> bool
-where
-    F: FnMut() -> bool,
-{
-    if expected_shards == 0 || all_confirmed() {
-        return true;
-    }
-    if timeout.is_zero() {
-        return false;
-    }
-    let deadline = Instant::now() + timeout;
-    let step = if poll_interval.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        poll_interval
-    };
-    loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return all_confirmed();
-        }
-        std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
-        if all_confirmed() {
-            return true;
-        }
-    }
-}
-
-pub(super) fn confirmed_ws_keys_for_shards(
-    shard_keys: &[Vec<Pubkey>],
-    shard_confirmed: &[bool],
-) -> HashSet<Pubkey> {
-    let mut confirmed = HashSet::new();
-    for (keys, is_confirmed) in shard_keys.iter().zip(shard_confirmed.iter().copied()) {
-        if is_confirmed {
-            confirmed.extend(keys.iter().copied());
-        }
-    }
-    confirmed
-}
-
-fn confirmed_ws_subscription_keys(
-    account_keys: &[Pubkey],
-    shard_confirmation: &[(bool, usize)],
-) -> HashSet<Pubkey> {
-    let mut confirmed = HashSet::new();
-    let mut offset = 0usize;
-    for (is_confirmed, shard_size) in shard_confirmation {
-        if *is_confirmed {
-            confirmed.extend(account_keys.iter().skip(offset).take(*shard_size).copied());
-        }
-        offset = offset.saturating_add(*shard_size);
-    }
-    debug_assert_eq!(offset, account_keys.len());
-    confirmed
-}
-
-fn confirmed_pool_universe_watch_key_count(
-    pool_universe_watch_keys: &HashSet<Pubkey>,
-    healthy_subscribed_keys: &HashSet<Pubkey>,
-) -> usize {
-    pool_universe_watch_keys
-        .intersection(healthy_subscribed_keys)
-        .count()
-}
-
-fn route_monitor_dependencies_accepted(
-    required_keys: &HashSet<Pubkey>,
-    accepted_keys: &HashSet<Pubkey>,
-) -> bool {
-    !required_keys.is_empty() && required_keys.iter().all(|key| accepted_keys.contains(key))
-}
-
-fn configured_ws_subscription_limit(
-    configured: Option<&str>,
-) -> Result<usize, std::num::ParseIntError> {
-    configured
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| value.trim().parse::<usize>())
-        .transpose()
-        .map(|value| value.unwrap_or(0))
-}
-
-const DEFAULT_SCAN_WS_MAX_CONNECTIONS: usize = 32;
-const MAX_SCAN_WS_MAX_CONNECTIONS: usize = 128;
-
-fn configured_ws_connection_limit(configured: Option<&str>) -> Result<usize, String> {
-    let parsed = match configured.filter(|value| !value.trim().is_empty()) {
-        Some(value) => value
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| "SCAN_WS_MAX_CONNECTIONS must be an integer".to_string())?,
-        None => DEFAULT_SCAN_WS_MAX_CONNECTIONS,
-    };
-    if !(1..=MAX_SCAN_WS_MAX_CONNECTIONS).contains(&parsed) {
-        return Err(format!(
-            "SCAN_WS_MAX_CONNECTIONS must be in 1..={MAX_SCAN_WS_MAX_CONNECTIONS}"
-        ));
-    }
-    Ok(parsed)
-}
-
-fn ws_connection_capacity_available(current_connections: usize, max_connections: usize) -> bool {
-    current_connections < max_connections
-}
-
-fn configured_ws_account_budget(
-    configured: Option<&str>,
-    shard_size: usize,
-    max_connections: usize,
-) -> usize {
-    let requested = configured
-        .filter(|value| !value.trim().is_empty())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(320);
-    requested.min(max_connections.saturating_mul(shard_size))
-}
-
-fn ws_feed_set_is_healthy(feed_count: usize, all_feeds_healthy: bool) -> bool {
-    // Iterator::all returns true for an empty iterator. An empty feed set is
-    // degraded, never healthy; otherwise a failed WS setup can be mistaken for
-    // a live feed and route refreshes silently stop.
-    feed_count > 0 && all_feeds_healthy
-}
-
-fn feed_set_ready_for_quote_drain(
-    feed_count: usize,
-    all_feeds_healthy: bool,
-    all_subscriptions_confirmed: bool,
-) -> bool {
-    ws_feed_set_is_healthy(feed_count, all_feeds_healthy) && all_subscriptions_confirmed
-}
-
-fn should_recover_account_store(
-    watch_expired: bool,
-    all_feeds_healthy: bool,
-    feed_healthy: bool,
-    store_uncertain: bool,
-) -> bool {
-    (all_feeds_healthy && (!feed_healthy || store_uncertain)) || (watch_expired && store_uncertain)
-}
-
-fn final_drain_timeout_seconds_from_value(configured: Option<&str>) -> u64 {
-    configured
-        .filter(|value| !value.trim().is_empty())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(300)
-        .clamp(30, 1_800)
-}
-
-fn configured_final_drain_timeout_seconds() -> u64 {
-    final_drain_timeout_seconds_from_value(
-        std::env::var("SCAN_FINAL_DRAIN_TIMEOUT_SECONDS")
-            .ok()
-            .as_deref(),
-    )
-}
-
-fn configured_parallel_reeval_workers(configured: Option<&str>) -> usize {
-    configured
-        .filter(|value| !value.trim().is_empty())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(2)
-        .clamp(1, 8)
-}
-
-/// Bounded quote-job queue capacity. The previous `workers * 2` cap (4 jobs
-/// at 2 workers) starved the pool: each exact quote takes seconds of RPC
-/// I/O, so a 4-deep queue kept routes dirty again and capped the
-/// whole scanner at a handful of jobs per watch window. The queue is
-/// deliberately much deeper than the worker count so submission never
-/// blocks on RPC latency; backpressure still applies at this bound.
-fn quote_queue_capacity_from_value(configured: Option<&str>) -> usize {
-    configured
-        .filter(|value| !value.trim().is_empty())
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(128)
-        .clamp(8, 4096)
-}
-
-fn configured_quote_queue_capacity() -> usize {
-    quote_queue_capacity_from_value(std::env::var("SCAN_QUOTE_QUEUE_CAPACITY").ok().as_deref())
-}
-
-#[cfg(test)]
-fn order_candidate_batch_results(
-    mut results: Vec<(usize, usize, Value, u64)>,
-) -> Vec<(usize, Value, u64)> {
-    results.sort_unstable_by_key(|(position, _, _, _)| *position);
-    results
-        .into_iter()
-        .map(|(_, route_index, evaluation, duration_us)| (route_index, evaluation, duration_us))
-        .collect()
-}
-
-#[derive(Clone)]
-struct QuoteTask {
-    route_index: usize,
-    revision: u64,
-    candidate: Candidate,
-}
-
-struct QuoteResult {
-    route_index: usize,
-    revision: u64,
-    evaluation: Value,
-    duration_us: u64,
-}
-
-enum QuoteSubmitError {
-    Full(usize),
-    Disconnected(usize),
-}
-
-struct QuoteWorkerPool {
-    jobs: crossbeam_channel::Sender<QuoteTask>,
-    results: crossbeam_channel::Receiver<QuoteResult>,
-    jobs_started: Arc<AtomicU64>,
-    jobs_completed: Arc<AtomicU64>,
-    _workers: Vec<std::thread::JoinHandle<()>>,
-}
-
-impl QuoteWorkerPool {
-    fn try_submit(&self, task: QuoteTask) -> Result<(), QuoteSubmitError> {
-        let route_index = task.route_index;
-        self.jobs.try_send(task).map_err(|error| match error {
-            crossbeam_channel::TrySendError::Full(_) => QuoteSubmitError::Full(route_index),
-            crossbeam_channel::TrySendError::Disconnected(_) => {
-                QuoteSubmitError::Disconnected(route_index)
-            }
-        })
-    }
-
-    fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
-        self.results.try_recv()
-    }
-
-    fn queued_jobs(&self) -> usize {
-        self.jobs.len()
-    }
-
-    fn queued_results(&self) -> usize {
-        self.results.len()
-    }
-
-    fn jobs_started(&self) -> u64 {
-        self.jobs_started.load(Ordering::Relaxed)
-    }
-
-    fn jobs_completed(&self) -> u64 {
-        self.jobs_completed.load(Ordering::Relaxed)
-    }
-}
-
-/// Long-lived bounded workers keep HTTP and optimizer work off the WS event
-/// loop. Workers receive owned candidates and never mutate scanner state.
-#[allow(clippy::too_many_arguments)] // pre-existing worker bootstrap; context-object refactor tracked separately
-fn start_quote_workers(
-    worker_count: usize,
-    rpc_urls: Vec<String>,
-    dex_router: Arc<MultiDexRouter>,
-    flash_source: Arc<KaminoKlendAdapter>,
-    max_price_impact_limit_bps: u32,
-    max_staleness_slots: u64,
-    account_store: Arc<AccountStore>,
-    observed_ws_account_keys: Arc<RwLock<HashSet<Pubkey>>>,
-) -> Result<QuoteWorkerPool, Box<dyn Error>> {
-    let worker_count = worker_count.clamp(1, 8);
-    let (job_sender, job_receiver) =
-        crossbeam_channel::bounded::<QuoteTask>(configured_quote_queue_capacity());
-    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
-    let jobs_started = Arc::new(AtomicU64::new(0));
-    let jobs_completed = Arc::new(AtomicU64::new(0));
-    let mut workers = Vec::with_capacity(worker_count);
-
-    for worker_index in 0..worker_count {
-        let jobs = job_receiver.clone();
-        let results = result_sender.clone();
-        let rpc_urls = rpc_urls.clone();
-        let dex_router = Arc::clone(&dex_router);
-        let flash_source = Arc::clone(&flash_source);
-        let account_store = Arc::clone(&account_store);
-        let observed_ws_account_keys = Arc::clone(&observed_ws_account_keys);
-        let jobs_started = Arc::clone(&jobs_started);
-        let jobs_completed = Arc::clone(&jobs_completed);
-        let worker = std::thread::Builder::new()
-            .name(format!("solana-hft-quote-{worker_index}"))
-            .spawn(move || {
-                while let Ok(task) = jobs.recv() {
-                    jobs_started.fetch_add(1, Ordering::Relaxed);
-                    let started_at = Instant::now();
-                    let evaluation = evaluate_candidate(
-                        &rpc_urls,
-                        &task.candidate,
-                        dex_router.as_ref(),
-                        flash_source.as_ref(),
-                        max_price_impact_limit_bps,
-                        max_staleness_slots,
-                        account_store.as_ref(),
-                        observed_ws_account_keys.as_ref(),
-                    )
-                    .unwrap_or_else(|error| {
-                        serde_json::json!({
-                            "status": "quote_rejected",
-                            "loan_mint": task.candidate.loan_mint,
-                            "pool_a": task.candidate.pool_a,
-                            "pool_b": task.candidate.pool_b,
-                            "reason": error.to_string()
-                        })
-                    });
-                    let duration_us =
-                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    jobs_completed.fetch_add(1, Ordering::Relaxed);
-                    if results
-                        .send(QuoteResult {
-                            route_index: task.route_index,
-                            revision: task.revision,
-                            evaluation,
-                            duration_us,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
-        workers.push(worker);
-    }
-    drop(job_receiver);
-    drop(result_sender);
-
-    Ok(QuoteWorkerPool {
-        jobs: job_sender,
-        results: result_receiver,
-        jobs_started,
-        jobs_completed,
-        _workers: workers,
-    })
-}
-
-fn bump_route_revisions<I>(routes: I, revisions: &mut [u64])
-where
-    I: IntoIterator<Item = usize>,
-{
-    for route in routes {
-        if let Some(revision) = revisions.get_mut(route) {
-            *revision = revision.saturating_add(1);
-        }
-    }
-}
-
-/// A WebSocket update invalidates the prior exact quote immediately. Retain
-/// only a compact summary for diagnostics; the old net PnL must never remain
-/// eligible for positive-route counts or downstream decisions.
-fn invalidate_route_evaluations<I>(evaluations: &mut [Value], routes: I, reason: &'static str)
-where
-    I: IntoIterator<Item = usize>,
-{
-    for route_index in routes {
-        let Some(evaluation) = evaluations.get_mut(route_index) else {
-            continue;
-        };
-        if evaluation.get("status").and_then(Value::as_str) == Some("awaiting_exact_quote") {
-            continue;
-        }
-
-        let previous = serde_json::json!({
-            "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
-            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
-            "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
-            "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
-            "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
-        });
-        *evaluation = serde_json::json!({
-            "status": "awaiting_exact_quote",
-            "reason": reason,
-            "stale_previous_quote": previous
-        });
-    }
-}
-
-fn has_atomic_snapshot_check(evaluation: &Value) -> bool {
-    evaluation
-        .get("all_quote_accounts_same_slot")
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-fn has_atomic_exact_quote(evaluation: &Value) -> bool {
-    has_atomic_snapshot_check(evaluation)
-        && evaluation
-            .get("exact_quote_attempted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-}
-
-fn route_quote_covers_update(evaluation: &Value, update_slot: u64) -> bool {
-    evaluation
-        .get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|status| status != "awaiting_exact_quote")
-        && evaluation
-            .get("all_quote_accounts_same_slot")
-            .and_then(Value::as_bool)
-            == Some(true)
-        && evaluation
-            .get("quote_slot")
-            .and_then(Value::as_u64)
-            .is_some_and(|quote_slot| quote_slot > update_slot)
-}
-
-/// Invalidate only routes whose saved quote is not already newer than this
-/// update. A newer coherent quote already contains the account state and must
-/// not be thrown away merely because a delayed WS notification arrived.
-fn invalidate_route_evaluations_for_update<I>(
-    evaluations: &mut [Value],
-    routes: I,
-    update_slot: u64,
-    reason: &'static str,
-) -> Vec<usize>
-where
-    I: IntoIterator<Item = usize>,
-{
-    let mut needs_refresh = Vec::new();
-    for route_index in routes {
-        let Some(evaluation) = evaluations.get_mut(route_index) else {
-            continue;
-        };
-        if route_quote_covers_update(evaluation, update_slot) {
-            continue;
-        }
-
-        if evaluation.get("status").and_then(Value::as_str) != Some("awaiting_exact_quote") {
-            let previous = serde_json::json!({
-                "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
-                "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
-                "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
-                "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
-                "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
-            });
-            *evaluation = serde_json::json!({
-                "status": "awaiting_exact_quote",
-                "reason": reason,
-                "stale_previous_quote": previous
-            });
-        }
-        needs_refresh.push(route_index);
-    }
-    needs_refresh
-}
-
-fn quote_result_is_current(
-    route_revisions: &[u64],
-    route_index: usize,
-    result_revision: u64,
-) -> bool {
-    route_revisions.get(route_index).copied() == Some(result_revision)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QuoteResultFreshness {
-    CurrentRevision,
-    NewerCoherentSnapshot,
-}
-
-/// Accept a changed-revision quote only if it uses one coherent HTTP snapshot
-/// strictly newer than every WebSocket update observed for that route.
-fn quote_result_freshness(
-    route_revisions: &[u64],
-    latest_update_slots: &[u64],
-    route_index: usize,
-    result_revision: u64,
-    result_quote_slot: Option<u64>,
-    all_quote_accounts_same_slot: Option<bool>,
-) -> Option<QuoteResultFreshness> {
-    if quote_result_is_current(route_revisions, route_index, result_revision) {
-        return Some(QuoteResultFreshness::CurrentRevision);
-    }
-
-    let latest_update_slot = latest_update_slots.get(route_index).copied()?;
-    let quote_slot = result_quote_slot?;
-    if all_quote_accounts_same_slot == Some(true) && quote_slot > latest_update_slot {
-        Some(QuoteResultFreshness::NewerCoherentSnapshot)
-    } else {
-        None
-    }
-}
-
-fn record_route_update_slots<I>(routes: I, update_slot: u64, latest_update_slots: &mut [u64])
-where
-    I: IntoIterator<Item = usize>,
-{
-    if update_slot == 0 {
-        return;
-    }
-    for route in routes {
-        if let Some(slot) = latest_update_slots.get_mut(route) {
-            *slot = (*slot).max(update_slot);
-        }
-    }
-}
-
-fn queue_post_deadline_retry(
-    route_index: usize,
-    attempted: &mut HashSet<usize>,
-    retry_queue: &mut BTreeSet<usize>,
-) -> bool {
-    if attempted.insert(route_index) {
-        retry_queue.insert(route_index);
-        true
-    } else {
-        false
-    }
-}
-
-#[cfg(test)]
-mod quote_revision_tests {
-    use super::{
-        bump_route_revisions, has_atomic_exact_quote, has_atomic_snapshot_check,
-        invalidate_route_evaluations, invalidate_route_evaluations_for_update,
-        queue_post_deadline_retry, quote_queue_capacity_from_value, quote_result_freshness,
-        quote_result_is_current, record_route_update_slots, route_quote_covers_update,
-        QuoteResultFreshness,
-    };
-    use serde_json::json;
-    use std::collections::{BTreeSet, HashSet};
-
-    #[test]
-    fn quote_queue_capacity_defaults_well_above_worker_count_and_clamps() {
-        // Regression: capacity was workers*2 = 4, which starved 2 workers
-        // behind multi-second RPC quotes and capped runs at a handful of
-        // submitted jobs. The default must be far deeper than the worker
-        // count, with configured values clamped to a sane bound.
-        assert_eq!(quote_queue_capacity_from_value(None), 128);
-        assert_eq!(quote_queue_capacity_from_value(Some("")), 128);
-        assert_eq!(quote_queue_capacity_from_value(Some("32")), 32);
-        assert_eq!(quote_queue_capacity_from_value(Some("1")), 8);
-        assert_eq!(quote_queue_capacity_from_value(Some("999999")), 4096);
-        assert_eq!(quote_queue_capacity_from_value(Some("bogus")), 128);
-    }
-
-    #[test]
-    fn atomic_route_check_metrics_count_only_coherent_latest_snapshots() {
-        let coherent_quote = json!({
-            "all_quote_accounts_same_slot": true,
-            "exact_quote_attempted": true
-        });
-        let coherent_early_reject = json!({
-            "all_quote_accounts_same_slot": true,
-            "exact_quote_attempted": false
-        });
-        let incoherent = json!({
-            "all_quote_accounts_same_slot": false,
-            "exact_quote_attempted": true
-        });
-        let rejected_before_snapshot = json!({"status": "quote_rejected"});
-
-        assert!(has_atomic_snapshot_check(&coherent_quote));
-        assert!(has_atomic_snapshot_check(&coherent_early_reject));
-        assert!(!has_atomic_snapshot_check(&incoherent));
-        assert!(!has_atomic_snapshot_check(&rejected_before_snapshot));
-        assert!(has_atomic_exact_quote(&coherent_quote));
-        assert!(!has_atomic_exact_quote(&coherent_early_reject));
-        assert!(!has_atomic_exact_quote(&incoherent));
-    }
-
-    #[test]
-    fn quote_results_are_accepted_only_for_the_current_route_revision() {
-        let revisions = [4u64, 9, 12];
-        assert!(quote_result_is_current(&revisions, 1, 9));
-        assert!(!quote_result_is_current(&revisions, 1, 8));
-        assert!(!quote_result_is_current(&revisions, 3, 0));
-    }
-
-    #[test]
-    fn updates_invalidate_only_affected_route_revisions() {
-        let mut revisions = vec![0u64; 4];
-        bump_route_revisions([1usize, 3, 3], &mut revisions);
-        assert_eq!(revisions, vec![0, 1, 0, 2]);
-    }
-
-    #[test]
-    fn changed_revision_accepts_only_a_newer_coherent_snapshot() {
-        let revisions = [4u64];
-        let latest_slots = [482_500_020u64];
-
-        assert_eq!(
-            quote_result_freshness(
-                &revisions,
-                &latest_slots,
-                0,
-                3,
-                Some(482_500_021),
-                Some(true)
-            ),
-            Some(QuoteResultFreshness::NewerCoherentSnapshot)
-        );
-        for (slot, coherent) in [
-            (Some(482_500_020), Some(true)),
-            (Some(482_500_019), Some(true)),
-            (Some(482_500_021), Some(false)),
-            (None, Some(true)),
-            (Some(482_500_021), None),
-        ] {
-            assert_eq!(
-                quote_result_freshness(&revisions, &latest_slots, 0, 3, slot, coherent),
-                None
-            );
-        }
-    }
-
-    #[test]
-    fn unchanged_revision_accepts_non_slot_quote_rejections() {
-        let revisions = [4u64];
-        let latest_slots = [482_500_020u64];
-        assert_eq!(
-            quote_result_freshness(&revisions, &latest_slots, 0, 4, None, None),
-            Some(QuoteResultFreshness::CurrentRevision)
-        );
-    }
-
-    #[test]
-    fn route_dependency_slots_are_monotonic_and_route_scoped() {
-        let mut slots = vec![0u64; 4];
-        record_route_update_slots([1usize, 3, 3], 482_500_020, &mut slots);
-        record_route_update_slots([1usize, 2], 482_500_018, &mut slots);
-        record_route_update_slots([3usize], 482_500_025, &mut slots);
-        assert_eq!(slots, vec![0, 482_500_020, 482_500_018, 482_500_025]);
-    }
-
-    #[test]
-    fn delayed_ws_update_preserves_a_strictly_newer_coherent_quote() {
-        let mut evaluations = vec![json!({
-            "status": "no_positive_size_after_modeled_costs",
-            "net_profit_raw": "-5125",
-            "quote_slot": 482_500_960,
-            "all_quote_accounts_same_slot": true
-        })];
-
-        let refresh = invalidate_route_evaluations_for_update(
-            &mut evaluations,
-            [0usize],
-            482_500_950,
-            "websocket_account_update",
-        );
-
-        assert!(refresh.is_empty());
-        assert!(route_quote_covers_update(&evaluations[0], 482_500_950));
-        assert_eq!(
-            evaluations[0]["status"],
-            "no_positive_size_after_modeled_costs"
-        );
-        assert_eq!(evaluations[0]["net_profit_raw"], "-5125");
-    }
-
-    #[test]
-    fn same_or_newer_ws_update_invalidates_the_saved_quote() {
-        for update_slot in [482_500_960u64, 482_500_961] {
-            let mut evaluations = vec![json!({
-                "status": "no_positive_size_after_modeled_costs",
-                "net_profit_raw": "-5125",
-                "quote_slot": 482_500_960,
-                "all_quote_accounts_same_slot": true
-            })];
-
-            let refresh = invalidate_route_evaluations_for_update(
-                &mut evaluations,
-                [0usize],
-                update_slot,
-                "websocket_account_update",
-            );
-
-            assert_eq!(refresh, vec![0]);
-            assert_eq!(evaluations[0]["status"], "awaiting_exact_quote");
-            assert!(evaluations[0].get("net_profit_raw").is_none());
-        }
-    }
-
-    #[test]
-    fn incoherent_or_slotless_quotes_are_invalidated_even_by_delayed_updates() {
-        for evaluation in [
-            json!({
-                "status": "no_positive_size_after_modeled_costs",
-                "quote_slot": 482_500_999,
-                "all_quote_accounts_same_slot": false
-            }),
-            json!({
-                "status": "no_positive_size_after_modeled_costs",
-                "quote_slot": null,
-                "all_quote_accounts_same_slot": true
-            }),
-        ] {
-            let mut evaluations = vec![evaluation];
-            let refresh = invalidate_route_evaluations_for_update(
-                &mut evaluations,
-                [0usize],
-                482_500_950,
-                "websocket_account_update",
-            );
-            assert_eq!(refresh, vec![0]);
-            assert_eq!(evaluations[0]["status"], "awaiting_exact_quote");
-        }
-    }
-
-    #[test]
-    fn route_revision_saturates_without_wrapping_to_an_old_quote() {
-        let mut revisions = vec![u64::MAX];
-        bump_route_revisions([0usize], &mut revisions);
-        assert_eq!(revisions, vec![u64::MAX]);
-    }
-
-    #[test]
-    fn out_of_range_route_updates_do_not_mutate_other_revisions() {
-        let mut revisions = vec![4u64, 8];
-        bump_route_revisions([usize::MAX, 1], &mut revisions);
-        assert_eq!(revisions, vec![4, 9]);
-    }
-
-    #[test]
-    fn post_deadline_retry_is_scheduled_at_most_once_per_route() {
-        let mut attempted = HashSet::new();
-        let mut retries = BTreeSet::new();
-
-        assert!(queue_post_deadline_retry(7, &mut attempted, &mut retries));
-        assert!(!queue_post_deadline_retry(7, &mut attempted, &mut retries));
-        assert_eq!(retries, BTreeSet::from([7usize]));
-        assert_eq!(attempted, HashSet::from([7usize]));
-    }
-
-    #[test]
-    fn websocket_invalidation_removes_stale_profit_from_current_status() {
-        let mut evaluations = vec![json!({
-            "status": "positive_after_all_costs",
-            "net_profit_raw": "12000",
-            "best_evaluated_loan_amount_raw": "5000000",
-            "quote_slot": 482554000,
-            "timestamp_unix_ns": 123456
-        })];
-
-        invalidate_route_evaluations(&mut evaluations, [0usize], "websocket_account_update");
-        let current = &evaluations[0];
-        assert_eq!(current["status"], "awaiting_exact_quote");
-        assert_eq!(current["reason"], "websocket_account_update");
-        assert_eq!(
-            current["stale_previous_quote"]["status"],
-            "positive_after_all_costs"
-        );
-        assert_eq!(current["stale_previous_quote"]["net_profit_raw"], "12000");
-        assert!(current.get("net_profit_raw").is_none());
-
-        invalidate_route_evaluations(
-            &mut evaluations,
-            [0usize],
-            "second_update_must_not_overwrite_first_stale_quote",
-        );
-        assert_eq!(
-            evaluations[0]["stale_previous_quote"]["net_profit_raw"],
-            "12000"
-        );
-    }
-
-    #[test]
-    fn invalidating_awaiting_or_missing_routes_is_idempotent_and_safe() {
-        let mut evaluations = vec![json!({"status":"awaiting_exact_quote"})];
-        invalidate_route_evaluations(&mut evaluations, [0usize, 1], "test_update");
-        assert_eq!(evaluations[0]["status"], "awaiting_exact_quote");
-        assert_eq!(evaluations.len(), 1);
-    }
-}
-
-fn try_queue_ws_account_key(
-    key: Pubkey,
-    ws_account_keys: &mut Vec<Pubkey>,
-    subscribed_keys: &mut HashSet<Pubkey>,
-    max_accounts: usize,
-) -> bool {
-    if subscribed_keys.contains(&key) {
-        return true;
-    }
-    if max_accounts > 0 && ws_account_keys.len() >= max_accounts {
-        return false;
-    }
-    subscribed_keys.insert(key);
-    ws_account_keys.push(key);
-    true
-}
-
-/// Cap speculative background pool/vault prefill to half of the effective
-/// WebSocket subscription budget so dynamically discovered `TickArray` and
-/// `BinArray` dependencies retain dedicated headroom after exact quoting.
-pub(super) fn speculative_pool_watch_subscription_limit(
-    effective_ws_subscription_limit: usize,
-) -> usize {
-    if effective_ws_subscription_limit == 0 {
-        0
-    } else {
-        (effective_ws_subscription_limit / 2).max(1)
-    }
-}
-
-/// Best-effort live monitoring for an already-schedulable route dependency.
-/// A WS failure must never abort the RPC-based exact-quote queue.
-/// Dynamic keys are always appended to the final shard so the account-key
-/// vector remains partitioned by the parallel shard-size vector.
-#[allow(clippy::too_many_arguments)] // pre-existing subscription helper; context-object refactor tracked separately
-fn try_subscribe_ws_account_key(
-    key: Pubkey,
-    ws_urls: &[String],
-    weighted: bool,
-    rotation: &mut WeightedRotation,
-    shard_size: usize,
-    max_connections: usize,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
-) -> Option<usize> {
-    if feeds.is_empty() {
-        return None;
-    }
-
-    let safe_error = |error: String| {
-        let mut safe = error;
-        for endpoint in ws_urls {
-            safe = safe.replace(endpoint, "<redacted-ws-endpoint>");
-        }
-        safe
-    };
-
-    let last_shard = feeds.len().checked_sub(1)?;
-    if feed_shard_sizes
-        .get(last_shard)
-        .copied()
-        .unwrap_or(shard_size)
-        < shard_size
-        && feeds[last_shard].is_healthy()
-    {
-        if let Err(error) = feeds[last_shard].subscribe(&[key]) {
-            eprintln!(
-                "WebSocket dependency subscription skipped (account={key}): {}",
-                safe_error(error.to_string())
-            );
-            return None;
-        }
-        feed_shard_sizes[last_shard] += 1;
-        return Some(last_shard);
-    }
-
-    if !ws_connection_capacity_available(feeds.len(), max_connections) {
-        return None;
-    }
-
-    let mut feed = match connect_ws_shard(ws_urls, weighted, rotation) {
-        Ok(feed) => feed,
-        Err(error) => {
-            eprintln!(
-                "WebSocket dependency connection skipped (account={key}): {}",
-                safe_error(error.to_string())
-            );
-            return None;
-        }
-    };
-    if let Err(error) = feed.subscribe(&[key]) {
-        eprintln!(
-            "WebSocket dependency subscription skipped (account={key}): {}",
-            safe_error(error.to_string())
-        );
-        return None;
-    }
-    let shard = feeds.len();
-    feeds.push(feed);
-    feed_shard_sizes.push(1);
-    Some(shard)
-}
-
-/// Remove one account subscription after its final route reference disappears.
-/// Empty secondary shards are dropped; shard zero is retained for the Clock
-/// account and its independent slot heartbeat.
-fn try_unsubscribe_ws_account_key(
-    key: Pubkey,
-    feeds: &mut Vec<SolanaWebSocketProvider>,
-    feed_shard_sizes: &mut Vec<usize>,
-    ws_account_keys: &mut Vec<Pubkey>,
-    subscribed_keys: &mut HashSet<Pubkey>,
-    ws_shard_by_key: &mut HashMap<Pubkey, usize>,
-) -> bool {
-    if key == CLOCK_SYSVAR_ID {
-        return false;
-    }
-    let Some(shard) = ws_shard_by_key.get(&key).copied() else {
-        return false;
-    };
-    let Some(feed) = feeds.get_mut(shard) else {
-        return false;
-    };
-    if feed.unsubscribe(&[key]).is_err() {
-        return false;
-    }
-
-    ws_shard_by_key.remove(&key);
-    subscribed_keys.remove(&key);
-    ws_account_keys.retain(|queued| *queued != key);
-    let Some(shard_size) = feed_shard_sizes.get_mut(shard) else {
-        return false;
-    };
-    *shard_size = shard_size.saturating_sub(1);
-
-    // Remove empty secondary sockets. Their zero-length shard range does not
-    // occupy entries in ws_account_keys, so removing it preserves range order.
-    if shard > 0 && *shard_size == 0 {
-        feeds.remove(shard);
-        feed_shard_sizes.remove(shard);
-        shift_ws_shard_indices_after_removal(shard, ws_shard_by_key);
-    }
-    true
-}
-
-/// Drop a route's references to dependencies it no longer needs. A key stays
-/// live while another route references it or while the pool-universe monitor
-/// owns it. Only unshared, non-global dependencies are candidates for WS
-/// unsubscribe and reuse of the bounded account budget.
-fn release_unused_route_dependencies(
-    route_index: usize,
-    previous_keys: &HashSet<Pubkey>,
-    next_keys: &HashSet<Pubkey>,
-    account_routes: &mut HashMap<Pubkey, Vec<usize>>,
-    pool_universe_watch_keys: &HashSet<Pubkey>,
-) -> Vec<Pubkey> {
-    let mut releasable = Vec::new();
-    for key in previous_keys.difference(next_keys).copied() {
-        let Some(routes) = account_routes.get_mut(&key) else {
-            continue;
-        };
-        routes.retain(|route| *route != route_index);
-        if routes.is_empty() {
-            account_routes.remove(&key);
-            if key != CLOCK_SYSVAR_ID && !pool_universe_watch_keys.contains(&key) {
-                releasable.push(key);
-            }
-        }
-    }
-    releasable.sort_unstable();
-    releasable
-}
-
-fn shift_ws_shard_indices_after_removal(
-    removed_shard: usize,
-    ws_shard_by_key: &mut HashMap<Pubkey, usize>,
-) {
-    for shard in ws_shard_by_key.values_mut() {
-        if *shard > removed_shard {
-            *shard -= 1;
-        }
-    }
-}
-
-type RescanCandidateIdentity = (
-    Pubkey,
-    Pubkey,
-    Option<Pubkey>,
-    u8,
-    Vec<(Pubkey, Pubkey, Pubkey)>,
-);
-
-fn rescan_candidate_identity(candidate: &Candidate) -> RescanCandidateIdentity {
-    if candidate.route_hops.len() == 2 {
-        let (_, _, _, first_pool, second_pool) = two_leg_candidate_identity(
-            candidate.flash_reserve,
-            candidate.loan_mint,
-            candidate.wsol_reserve,
-            candidate.route_hops[0].pool,
-            candidate.route_hops[1].pool,
-        );
-        (
-            candidate.flash_reserve,
-            candidate.loan_mint,
-            candidate.wsol_reserve,
-            0,
-            vec![
-                (first_pool, Pubkey::default(), Pubkey::default()),
-                (second_pool, Pubkey::default(), Pubkey::default()),
-            ],
-        )
-    } else {
-        (
-            candidate.flash_reserve,
-            candidate.loan_mint,
-            candidate.wsol_reserve,
-            1,
-            candidate
-                .route_hops
-                .iter()
-                .map(|hop| {
-                    (
-                        hop.pool,
-                        hop.direction.input_mint,
-                        hop.direction.output_mint,
-                    )
-                })
-                .collect(),
-        )
-    }
-}
-
-fn is_ws_only_http_url(http_url: &str) -> bool {
-    let without_scheme = http_url
-        .strip_prefix("https://")
-        .or_else(|| http_url.strip_prefix("http://"))
-        .unwrap_or(http_url);
-    let host_port = without_scheme.split(['/', '?']).next().unwrap_or("");
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    host.starts_with("ws.") || host.starts_with("wss.")
-}
-
-fn scanner_simulation_enabled() -> bool {
-    std::env::var("SCAN_SIMULATE").ok().is_some_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes"
-        )
-    })
-}
-
-fn strategy_pools_for_base_currency(pools: Vec<Pool>, _sol_base_only: bool) -> (Vec<Pool>, usize) {
-    // The base currency constrains the flash-loan mint and route closure, not
-    // the intermediate token universe. Keep non-WSOL pools for multi-hop paths.
-    (pools, 0)
-}
-
-fn strategy_reserves_for_base_currency(
-    reserves: &HashMap<Pubkey, LoanReserve>,
-    sol_base_only: bool,
-) -> Result<HashMap<Pubkey, LoanReserve>, Box<dyn Error>> {
-    if !sol_base_only {
-        return Ok(reserves.clone());
-    }
-    let wsol_reserves = reserves
-        .values()
-        .filter(|reserve| reserve.mint == WSOL_MINT)
-        .cloned()
-        .map(|reserve| (reserve.key, reserve))
-        .collect::<HashMap<_, _>>();
-    if wsol_reserves.is_empty() {
-        return Err(
-            "SCAN_BASE_CURRENCY=SOL requires an active, flash-loanable Kamino WSOL reserve".into(),
-        );
-    }
-    Ok(wsol_reserves)
-}
+//! Scanner orchestration entry point: bootstrap, live WebSocket monitoring,
+//! exact-quote evaluation loop, and report output.
+
+use super::super::providers::{documented_quota, endpoint_weights, WeightedRotation};
+use super::super::*;
+use super::config::*;
+use super::dead_pool::*;
+use super::quote_workers::*;
+use super::report::*;
+use super::route_support::*;
+use super::ws::*;
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     load_dotenv()?;
@@ -1394,7 +106,12 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     // Risk configuration is process-static for this scan. Load it once rather
     // than performing filesystem/config work inside every route quote.
-    let risk_config = arb_config::Config::load_or_default(None)?.risk;
+    let scan_config = arb_config::Config::load_or_default(None)?;
+    let clmm_program_id = scan_config.raydium.clmm_program_id;
+    let clmm_tick_arrays = scan_config.raydium.clmm_tick_arrays_per_quote;
+    let clmm_max_walk_steps = scan_config.raydium.clmm_max_walk_steps;
+    let clmm_extension_nav_cap = scan_config.raydium.clmm_extension_nav_cap;
+    let risk_config = scan_config.risk;
     let max_price_impact_limit_bps = risk_config.max_price_impact_bps;
     let max_staleness_slots = risk_config.max_staleness_slots;
     let (bin_take, max_bins, slot_skew) = execution_quote_depth();
@@ -1407,14 +124,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let minimum_kamino_flash_fee_sf = configured_minimum_kamino_flash_fee_sf()?;
     let (clmm, cpmm, flash_source) = if cluster == "devnet" {
         (
-            RaydiumClmmAdapter::devnet(slot_skew)?,
+            RaydiumClmmAdapter::devnet(slot_skew)?
+                .with_walk_limits(clmm_max_walk_steps, clmm_extension_nav_cap)?,
             RaydiumCpmmAdapter::devnet(slot_skew)?,
             KaminoKlendAdapter::devnet(slot_skew)
                 .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
         )
     } else {
         (
-            RaydiumClmmAdapter::mainnet(slot_skew)?,
+            RaydiumClmmAdapter::new(clmm_program_id, clmm_tick_arrays, slot_skew)?
+                .with_walk_limits(clmm_max_walk_steps, clmm_extension_nav_cap)?,
             RaydiumCpmmAdapter::mainnet(slot_skew)?,
             KaminoKlendAdapter::mainnet(slot_skew)
                 .with_minimum_flash_loan_fee_sf(minimum_kamino_flash_fee_sf)?,
@@ -1431,6 +150,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             slot_skew,
             25,
         )?)
+    };
+
+    // Expansion venues have no wired devnet deployment; bind them on
+    // mainnet only, mirroring `router.rs` production registry construction.
+    let damm_v1 = if cluster == "devnet" {
+        None
+    } else {
+        Some(DammV1Adapter::mainnet(slot_skew))
+    };
+    let dlmm_pro = if cluster == "devnet" {
+        None
+    } else {
+        Some(DlmmProAdapter::new(
+            DlmmProAdapter::DEFAULT_PROGRAM_ID,
+            // Tick arrays hold 128 ticks each; floor at 16 so a small
+            // classic-DLMM bin-array take cannot truncate Pro walks.
+            usize::from(bin_take).max(16),
+            slot_skew,
+        ))
+    };
+    let amm_v4 = if cluster == "devnet" {
+        None
+    } else {
+        Some(AmmV4Adapter::mainnet(slot_skew))
+    };
+    let stable = if cluster == "devnet" {
+        None
+    } else {
+        Some(StableAdapter::mainnet(slot_skew))
     };
 
     let targeted_mainnet_inventory = targeted_mainnet_inventory_mode(
@@ -1468,6 +216,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .entry(pool.dex.to_string())
             .or_default() += 1;
     }
+    let dex_coverage: &[&str] = if cluster == "devnet" {
+        &DEX_COVERAGE_DEVNET
+    } else {
+        &DEX_COVERAGE_MAINNET
+    };
     let mut inventory_coverage = if targeted_mainnet_inventory {
         serde_json::json!({
             "complete": false,
@@ -1495,15 +248,31 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "full_live_program_discovery_performed": true,
             "pool_count": pools.len(),
             "reserve_count": reserves.len(),
-            "dex_coverage": ["Meteora-DLMM", "DAMM-V2", "Raydium-CLMM", "Raydium-CPMM"],
+            "dex_coverage": dex_coverage,
             "exact_quote_live_state_revalidation": true
         })
     };
-    let (best_reserve, active_reserve_accounts) = {
-        let active = select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
-        let list = active.values().cloned().collect::<Vec<_>>();
-        (active, list)
-    };
+    let (mut best_reserve, mut kamino_flash_fee_sf) =
+        select_active_kamino_reserves(&rpc_urls, &reserves, &flash_source)?;
+    // Stage 0 hygiene (batched Mint Token-2022 checks + TVL/volume/fee and
+    // allow/denylist filtering; Agent 1 seam in `discovery.rs`) runs before
+    // graph construction and may also prune reserves from `best_reserve`.
+    let pre_hygiene_pool_count = pools.len();
+    let (hygiene_filtered_pools, _mint_hygiene_summary) =
+        discovery::filter_pools_by_hygiene(pools, &mut best_reserve, &rpc_urls, &risk_config)?;
+    pools = hygiene_filtered_pools;
+    eprintln!(
+        "Mint hygiene filter: pools_before={}, pools_after={}, active_reserves_after={}",
+        pre_hygiene_pool_count,
+        pools.len(),
+        best_reserve.len()
+    );
+    if let Some(coverage) = inventory_coverage.as_object_mut() {
+        if coverage.contains_key("pool_count") {
+            coverage.insert("pool_count".to_string(), serde_json::json!(pools.len()));
+        }
+    }
+    let active_reserve_accounts = best_reserve.values().cloned().collect::<Vec<_>>();
     if let Some(coverage) = inventory_coverage.as_object_mut() {
         coverage.insert(
             "active_reserve_accounts".to_string(),
@@ -1594,8 +363,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let damm_count = pools.iter().filter(|p| p.dex == "DAMM-V2").count();
     let clmm_count = pools.iter().filter(|p| p.dex == "Raydium-CLMM").count();
     let cpmm_count = pools.iter().filter(|p| p.dex == "Raydium-CPMM").count();
+    let pump_count = pools.iter().filter(|p| p.dex == "Pump").count();
+    let damm_v1_count = pools.iter().filter(|p| p.dex == "DAMM-V1").count();
+    let dlmm_pro_count = pools.iter().filter(|p| p.dex == "DLMM-Pro").count();
+    let amm_v4_count = pools.iter().filter(|p| p.dex == "Raydium-AMMv4").count();
+    let stable_count = pools.iter().filter(|p| p.dex == "Raydium-Stable").count();
     eprintln!(
-        "Inventory file: DLMM={dlmm_count}, DAMM={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}"
+        "Inventory file: DLMM={dlmm_count}, DAMM-V2={damm_count}, CLMM={clmm_count}, CPMM={cpmm_count}, Pump={pump_count}, DAMM-V1={damm_v1_count}, DLMM-Pro={dlmm_pro_count}, AMMv4={amm_v4_count}, Stable={stable_count}"
     );
 
     let max_route_hops = std::env::var("SCAN_MAX_ROUTE_HOPS")
@@ -1629,15 +403,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
 
     let discovered_route_candidate_count = candidates.len();
 
-    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![
-        Arc::new(dlmm.clone()),
-        Arc::new(clmm.clone()),
-        Arc::new(cpmm.clone()),
-    ];
+    // Registry order mirrors `router.rs` production construction.
+    let mut adapters: Vec<Arc<dyn DexAdapter>> = vec![Arc::new(dlmm.clone())];
     if let Some(damm) = &damm {
         adapters.push(Arc::new(damm.clone()));
     }
+    adapters.push(Arc::new(cpmm.clone()));
+    adapters.push(Arc::new(clmm.clone()));
     adapters.push(Arc::new(PumpFunAdapter::new(slot_skew)));
+    if let Some(damm_v1) = damm_v1 {
+        adapters.push(Arc::new(damm_v1));
+    }
+    if let Some(dlmm_pro) = dlmm_pro {
+        adapters.push(Arc::new(dlmm_pro));
+    }
+    if let Some(amm_v4) = amm_v4 {
+        adapters.push(Arc::new(amm_v4));
+    }
+    if let Some(stable) = stable {
+        adapters.push(Arc::new(stable));
+    }
     let dex_router = Arc::new(MultiDexRouter::new(adapters)?);
     // Every discovered candidate is eligible for exact evaluation. There is
     // no route-level exact-quote quota: the candidate-universe cap above is
@@ -1645,6 +430,34 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     // same evaluate_candidate implementation.
     prioritize_candidates_with_reserves(&mut candidates, &strategy_reserves);
     candidates.truncate(max_route_candidates);
+    // Integer U256 spot pre-screener: batch-hydrate candidate pools and prune
+    // negative-spread cycles before WS subscriptions and exact-quote
+    // queueing. `Pass` routes are ordered first, `Unknown` routes fail open
+    // to exact quoting (preserving their relative priority), and only
+    // `RejectNegativeSpread` routes are dropped here.
+    let (mut spot_table, spot_summary) = spot_filter::PoolSpotTable::hydrate_and_screen(
+        &rpc_urls,
+        &pools,
+        &mut candidates,
+        &strategy_reserves,
+        &dex_router,
+        &dlmm,
+        &clmm,
+        &cpmm,
+        slot_skew,
+        spot_filter::configured_prefilter_max_pools(),
+        spot_filter::configured_prefilter_tolerance_bps(),
+    );
+    eprintln!(
+        "Spot pre-screener: unique_pools_considered={}, hydrated_pools={}, routes_total={}, pass={}, reject={}, unknown={}, elapsed_us={}",
+        spot_summary.unique_pools_considered,
+        spot_summary.hydrated_pools,
+        spot_summary.routes_total,
+        spot_summary.prefilter_passed,
+        spot_summary.prefilter_rejected,
+        spot_summary.prefilter_unknown,
+        spot_summary.elapsed_us
+    );
     let mut schedulable_route_count = candidates.len();
     let route_build_elapsed_us =
         u64::try_from(route_build_started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1897,7 +710,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             .then_with(|| a.key.cmp(&b.key))
     });
     let background_pool_watch_limit =
-        speculative_pool_watch_subscription_limit(effective_ws_subscription_limit);
+        speculative_background_watch_limit(effective_ws_subscription_limit, ws_account_keys.len());
     for pool in ranked_pools {
         let mut group = vec![pool.key];
         if pool.vault_x != Pubkey::default() {
@@ -2117,6 +930,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     }
 
     let mut pool_keys: HashSet<Pubkey> = pools.iter().map(|pool| pool.key).collect();
+    // P0 hot-gate prefilter (arb-pool-filter): WS-fed freshness gate run
+    // at quote dispatch, before any HTTP snapshot fetch is spent.
+    let filter_bridge = super::super::filter_gate::build_major_bridge(
+        &pool_keys.iter().copied().collect::<Vec<_>>(),
+    );
+    if filter_bridge.is_none() {
+        eprintln!(
+            "pool-filter bridge unavailable (duplicate registration); continuing without prefilter"
+        );
+    }
+    let filter_config = super::super::filter_gate::major_filter_config();
+    let mut filter_precheck_skipped = 0usize;
+    let mut filter_precheck_passed = 0usize;
     let mut pool_slots: HashMap<Pubkey, u64> = HashMap::new();
     let mut ws_notifications = 0usize;
     let mut ws_clock_account_notifications = 0usize;
@@ -2276,8 +1102,24 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             };
             fresh_pools.sort_by_key(|pool| (pool.dex, pool.key));
             fresh_pools.dedup_by_key(|pool| pool.key);
-            let fresh_best =
+            let (mut fresh_best, fresh_kamino_flash_fee_sf) =
                 select_active_kamino_reserves(&rpc_urls, &fresh_reserves, &flash_source)?;
+            kamino_flash_fee_sf = fresh_kamino_flash_fee_sf;
+            let pre_hygiene_fresh_pool_count = fresh_pools.len();
+            let (hygiene_filtered_fresh_pools, _fresh_mint_hygiene_summary) =
+                discovery::filter_pools_by_hygiene(
+                    fresh_pools,
+                    &mut fresh_best,
+                    &rpc_urls,
+                    &risk_config,
+                )?;
+            fresh_pools = hygiene_filtered_fresh_pools;
+            eprintln!(
+                "Mint hygiene filter (rescan): pools_before={}, pools_after={}, active_reserves_after={}",
+                pre_hygiene_fresh_pool_count,
+                fresh_pools.len(),
+                fresh_best.len()
+            );
             inventory_coverage = serde_json::json!({
                 "complete": true,
                 "source": format!("{cluster}-onchain-program-account-discovery"),
@@ -2286,7 +1128,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "reserve_count": fresh_reserves.len(),
                 "active_reserve_accounts": fresh_best.len(),
                 "active_loan_mints": unique_loanable_mint_count(&fresh_best),
-                "dex_coverage": ["Meteora-DLMM", "DAMM-V2", "Raydium-CLMM", "Raydium-CPMM"],
+                "dex_coverage": dex_coverage,
                 "exact_quote_live_state_revalidation": true
             });
             if let Some(path) = std::env::var("SCAN_EXPORT_INVENTORY_FILE")
@@ -2352,12 +1194,40 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 max_cycles_per_reserve,
             );
             prioritize_candidates_with_reserves(&mut fresh_candidates, &fresh_strategy_reserves);
+            // Incrementally hydrate newly discovered pools and prune
+            // negative-spread routes before they join the exact-quote queue
+            // (`Unknown` routes fail open, as at startup).
+            let fresh_spot_summary = spot_table.hydrate_missing_and_filter(
+                &rpc_urls,
+                &fresh_pools,
+                &mut fresh_candidates,
+                &fresh_strategy_reserves,
+                &dex_router,
+                &dlmm,
+                &clmm,
+                &cpmm,
+                slot_skew,
+                spot_filter::configured_prefilter_max_pools(),
+                spot_filter::configured_prefilter_tolerance_bps(),
+            );
+            eprintln!(
+                "Spot pre-screener (rescan): unique_pools_considered={}, hydrated_pools={}, routes_total={}, pass={}, reject={}, unknown={}, elapsed_us={}",
+                fresh_spot_summary.unique_pools_considered,
+                fresh_spot_summary.hydrated_pools,
+                fresh_spot_summary.routes_total,
+                fresh_spot_summary.prefilter_passed,
+                fresh_spot_summary.prefilter_rejected,
+                fresh_spot_summary.prefilter_unknown,
+                fresh_spot_summary.elapsed_us
+            );
 
             // Expand the live pool-state watch set on every successful
             // inventory refresh, while preserving half the WS budget for
             // dynamic TickArray/BinArray route dependencies.
-            let rescan_pool_watch_limit =
-                speculative_pool_watch_subscription_limit(effective_ws_subscription_limit);
+            let rescan_pool_watch_limit = speculative_background_watch_limit(
+                effective_ws_subscription_limit,
+                ws_account_keys.len(),
+            );
             for pool in &fresh_pools {
                 pool_keys.insert(pool.key);
                 pool_vaults_by_key.insert(pool.key, (pool.vault_x, pool.vault_y));
@@ -2649,6 +1519,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                     ws_head_slot = ws_head_slot.max(update.slot);
+                    if let Some(bridge) = &filter_bridge {
+                        bridge.on_account_update(
+                            &update.pubkey,
+                            update.slot,
+                            Some(update.write_version),
+                        );
+                    }
                     match classify_ws_account_update_role(
                         update.pubkey,
                         update.owner,
@@ -2728,6 +1605,13 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
                         ws_head_slot = ws_head_slot.max(update.slot);
+                        if let Some(bridge) = &filter_bridge {
+                            bridge.on_account_update(
+                                &update.pubkey,
+                                update.slot,
+                                Some(update.write_version),
+                            );
+                        }
                         match classify_ws_account_update_role(
                             update.pubkey,
                             update.owner,
@@ -2790,6 +1674,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // subscriptions are confirmed. Do not mix these commitment
                     // levels in AccountStore's confirmed snapshot watermark.
                     ws_slot_notifications += 1;
+                    if let Some(bridge) = &filter_bridge {
+                        bridge.on_slot(slot);
+                    }
                     if slot > ws_head_slot {
                         ws_head_slot = slot;
                         last_slot_advance_at = Instant::now();
@@ -2812,6 +1699,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // Do not compare pre-gap WS account slots with updates
                     // received after reconnect.
                     pool_slots.clear();
+                    if let Some(bridge) = &filter_bridge {
+                        bridge.on_disconnect();
+                    }
                     eprintln!(
                         "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
                     );
@@ -2973,6 +1863,8 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     "ws_slot_notifications": ws_slot_notifications,
                     "ws_connected_events": ws_connected_events,
                     "ws_disconnect_events": ws_disconnect_events,
+                    "filter_precheck_skipped": filter_precheck_skipped,
+                    "filter_precheck_passed": filter_precheck_passed,
                     "ws_account_subscription_requests_accepted": ws_account_keys.len(),
                     "ws_account_subscriptions_confirmed": feeds
                         .iter()
@@ -3323,8 +2215,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 };
                 if candidate_has_active_dead_pool(&candidate, &mut dead_pools, Instant::now()) {
                     dead_pool_skipped_reevals = dead_pool_skipped_reevals.saturating_add(1);
-                    let _ = dead_pool_skipped_reevals;
                     continue;
+                }
+                // P0 prefilter: skip quote dispatch (and its HTTP snapshot
+                // fetch) while any hop pool is dirty/stale/skewed on the
+                // WS-fed bridge. The route is re-dirtied by the next WS
+                // update for its pools and re-evaluated then. Bootstrap
+                // (bridge not live yet) falls through to the HTTP path.
+                if let Some(bridge) = &filter_bridge {
+                    if bridge.is_live() {
+                        match super::super::filter_gate::precheck_candidate(
+                            bridge,
+                            &filter_config,
+                            &candidate.route_hops,
+                        ) {
+                            Ok(()) => {
+                                filter_precheck_passed = filter_precheck_passed.saturating_add(1);
+                            }
+                            Err(_reason) => {
+                                filter_precheck_skipped = filter_precheck_skipped.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 let revision = route_revisions.get(route_index).copied().unwrap_or(0);
                 let was_awaiting_exact_quote = exact_evaluations
@@ -4029,6 +2942,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         count_multi_pool_pairs(&pools)
     );
     put!("kamino_loanable_reserves", best_reserve.len());
+    // D4: live-fee distribution over the reserve set used for filtering
+    // (most recent `select_active_kamino_reserves` call); see
+    // `KaminoFlashFeeDistribution` for population semantics.
+    put!("kamino_flash_fee_sf", kamino_flash_fee_sf.as_json());
     put!(
         "kamino_loanable_mints",
         unique_loanable_mint_count(&best_reserve)
@@ -4243,7 +3160,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let mut redacted = evaluation.clone();
             if let Some(reason) = redacted.get("reason").and_then(Value::as_str) {
                 redacted["reason"] =
-                    serde_json::json!(super::snapshot::redact_snapshot_error(reason, ""));
+                    serde_json::json!(super::super::snapshot::redact_snapshot_error(reason, ""));
             }
             redacted
         })
@@ -4374,6 +3291,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             "post_deadline_retry_attempted_count": post_deadline_retry_attempted.len(),
             "quote_worker_in_flight_routes_at_shutdown": in_flight_routes.len(),
             "websocket_triggered_route_refreshes": websocket_triggered_route_refreshes,
+            "dead_pool_skipped_reevals": dead_pool_skipped_reevals,
             "dirty_to_refresh_p95_us": latency_percentile_us(&reevaluation_latency_samples_us, 95),
             "quote_duration_p95_us": latency_percentile_us(&reevaluation_duration_samples_us, 95),
             "report_path": report_path
@@ -4398,321 +3316,4 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod route_queue_tests {
-    use super::{
-        configured_parallel_reeval_workers, configured_ws_account_budget,
-        configured_ws_connection_limit, configured_ws_subscription_limit,
-        confirmed_pool_universe_watch_key_count, confirmed_ws_subscription_keys,
-        feed_set_ready_for_quote_drain, final_drain_timeout_seconds_from_value,
-        order_candidate_batch_results, positive_cost_coverage_counts,
-        release_unused_route_dependencies, route_monitor_dependencies_accepted,
-        route_rejection_reason, shift_ws_shard_indices_after_removal, should_recover_account_store,
-        targeted_mainnet_inventory_mode, try_queue_ws_account_key,
-        ws_connection_capacity_available, ws_feed_set_is_healthy, DEFAULT_SCAN_WS_MAX_CONNECTIONS,
-        MAX_SCAN_WS_MAX_CONNECTIONS,
-    };
-    use solana_sdk::pubkey::Pubkey;
-    use std::collections::{HashMap, HashSet};
-
-    #[test]
-    fn positive_cost_coverage_counts_status_family_and_explicit_cost_completeness() {
-        let evaluations = vec![
-            serde_json::json!({
-                "status": "positive_candidate_requires_simulation",
-                "costs_complete": true
-            }),
-            serde_json::json!({
-                "status": "positive_route_requires_simulation",
-                "costs_complete": true
-            }),
-            serde_json::json!({
-                "status": "positive_estimate_costs_incomplete",
-                "costs_complete": false
-            }),
-            serde_json::json!({"status": "positive_new_status_without_cost_metadata"}),
-            serde_json::json!({
-                "status": "no_positive_size_after_modeled_costs",
-                "costs_complete": true
-            }),
-            serde_json::json!({"status": "quote_rejected", "costs_complete": false}),
-        ];
-
-        assert_eq!(positive_cost_coverage_counts(&evaluations), (2, 2));
-    }
-
-    #[test]
-    fn stale_route_dependencies_release_only_when_unshared_and_not_pool_watched() {
-        let obsolete = Pubkey::new_unique();
-        let shared = Pubkey::new_unique();
-        let pool_watched = Pubkey::new_unique();
-        let previous = [obsolete, shared, pool_watched].into_iter().collect();
-        let next = HashSet::new();
-        let mut account_routes = HashMap::from([
-            (obsolete, vec![1]),
-            (shared, vec![0, 1]),
-            (pool_watched, vec![1]),
-        ]);
-        let pool_universe_watch_keys = [pool_watched].into_iter().collect();
-
-        let releasable = release_unused_route_dependencies(
-            1,
-            &previous,
-            &next,
-            &mut account_routes,
-            &pool_universe_watch_keys,
-        );
-
-        assert_eq!(releasable, vec![obsolete]);
-        assert!(!account_routes.contains_key(&obsolete));
-        assert_eq!(account_routes.get(&shared), Some(&vec![0]));
-        assert!(!account_routes.contains_key(&pool_watched));
-    }
-
-    #[test]
-    fn websocket_connection_limit_defaults_and_rejects_invalid_values() {
-        assert_eq!(
-            configured_ws_connection_limit(None),
-            Ok(DEFAULT_SCAN_WS_MAX_CONNECTIONS)
-        );
-        assert_eq!(configured_ws_connection_limit(Some("1")), Ok(1));
-        assert_eq!(
-            configured_ws_connection_limit(Some("128")),
-            Ok(MAX_SCAN_WS_MAX_CONNECTIONS)
-        );
-        assert!(configured_ws_connection_limit(Some("0")).is_err());
-        assert!(configured_ws_connection_limit(Some("129")).is_err());
-        assert!(configured_ws_connection_limit(Some("unlimited")).is_err());
-    }
-
-    #[test]
-    fn websocket_connection_capacity_is_enforced_for_new_shards() {
-        assert!(ws_connection_capacity_available(0, 1));
-        assert!(ws_connection_capacity_available(2, 3));
-        assert!(!ws_connection_capacity_available(3, 3));
-        assert!(!ws_connection_capacity_available(4, 3));
-        assert!(!ws_connection_capacity_available(0, 0));
-    }
-
-    #[test]
-    fn websocket_account_budget_is_capped_by_connection_and_shard_capacity() {
-        assert_eq!(configured_ws_account_budget(Some("1200"), 120, 4), 480);
-        assert_eq!(configured_ws_account_budget(Some("300"), 120, 4), 300);
-        assert_eq!(configured_ws_account_budget(Some("1200"), 120, 0), 0);
-        assert_eq!(configured_ws_account_budget(None, 120, 4), 320);
-        assert_eq!(configured_ws_account_budget(Some("invalid"), 120, 4), 320);
-    }
-
-    #[test]
-    fn route_monitor_completion_is_recomputed_after_dynamic_dependencies_are_admitted() {
-        let first = Pubkey::new_unique();
-        let second = Pubkey::new_unique();
-        let required = HashSet::from([first, second]);
-        let mut accepted = HashSet::from([first]);
-
-        assert!(!route_monitor_dependencies_accepted(&required, &accepted));
-        // A quote discovers a new tick/bin account and the WS subscription is
-        // accepted. Completion must be recomputed after this admission step.
-        accepted.insert(second);
-        assert!(route_monitor_dependencies_accepted(&required, &accepted));
-        assert!(!route_monitor_dependencies_accepted(
-            &HashSet::new(),
-            &accepted
-        ));
-    }
-
-    #[test]
-    fn removing_an_empty_websocket_shard_reindexes_later_shards() {
-        let first = Pubkey::new_unique();
-        let later_a = Pubkey::new_unique();
-        let later_b = Pubkey::new_unique();
-        let mut shard_by_key = HashMap::from([(first, 0), (later_a, 2), (later_b, 4)]);
-
-        shift_ws_shard_indices_after_removal(1, &mut shard_by_key);
-
-        assert_eq!(shard_by_key.get(&first), Some(&0));
-        assert_eq!(shard_by_key.get(&later_a), Some(&1));
-        assert_eq!(shard_by_key.get(&later_b), Some(&3));
-    }
-
-    #[test]
-    fn targeted_mainnet_inventory_mode_is_explicit_and_fails_closed() {
-        assert!(targeted_mainnet_inventory_mode("mainnet-beta", Some("targeted")).unwrap());
-        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", None).unwrap());
-        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", Some("full")).unwrap());
-        assert!(!targeted_mainnet_inventory_mode("mainnet-beta", Some("onchain")).unwrap());
-        assert!(targeted_mainnet_inventory_mode("devnet", Some("targeted")).is_err());
-        assert!(targeted_mainnet_inventory_mode("mainnet-beta", Some("unknown")).is_err());
-    }
-
-    #[test]
-    fn final_route_rejection_reason_uses_explicit_and_simulation_reasons() {
-        let no_positive = serde_json::json!({
-            "status": "no_positive_size_after_modeled_costs",
-            "rejection_reason": "no_evaluated_loan_size_has_positive_profit_after_modeled_costs"
-        });
-        assert_eq!(
-            route_rejection_reason(&no_positive).as_deref(),
-            Some("no_evaluated_loan_size_has_positive_profit_after_modeled_costs")
-        );
-
-        let quote_rejected = serde_json::json!({
-            "status": "quote_rejected",
-            "simulation": {"reason": "rpc account unavailable"}
-        });
-        assert_eq!(
-            route_rejection_reason(&quote_rejected).as_deref(),
-            Some("rpc account unavailable")
-        );
-
-        let positive = serde_json::json!({"status": "positive_candidate_requires_simulation"});
-        let awaiting = serde_json::json!({"status": "awaiting_exact_quote"});
-        assert_eq!(route_rejection_reason(&positive), None);
-        assert_eq!(route_rejection_reason(&awaiting), None);
-    }
-
-    #[test]
-    fn positive_cost_coverage_is_derived_from_costs_complete_not_status_names() {
-        let evaluations = vec![
-            serde_json::json!({
-                "status": "positive_candidate_requires_simulation",
-                "costs_complete": true
-            }),
-            serde_json::json!({
-                "status": "positive_estimate_costs_incomplete",
-                "costs_complete": false
-            }),
-            serde_json::json!({
-                "status": "positive_future_status",
-                "costs_complete": true
-            }),
-            serde_json::json!({
-                "status": "positive_missing_cost_metadata"
-            }),
-            serde_json::json!({
-                "status": "quote_rejected",
-                "costs_complete": true
-            }),
-        ];
-        assert_eq!(positive_cost_coverage_counts(&evaluations), (2, 2));
-    }
-
-    #[test]
-    fn parallel_reevaluation_workers_are_bounded_and_default_to_two() {
-        assert_eq!(configured_parallel_reeval_workers(None), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("")), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("invalid")), 2);
-        assert_eq!(configured_parallel_reeval_workers(Some("0")), 1);
-        assert_eq!(configured_parallel_reeval_workers(Some("3")), 3);
-        assert_eq!(configured_parallel_reeval_workers(Some("99")), 8);
-    }
-
-    #[test]
-    fn parallel_quote_results_restore_original_queue_order() {
-        let results = order_candidate_batch_results(vec![
-            (2, 30, serde_json::json!({ "route": 30 }), 300),
-            (0, 10, serde_json::json!({ "route": 10 }), 100),
-            (1, 20, serde_json::json!({ "route": 20 }), 200),
-        ]);
-
-        assert_eq!(
-            results
-                .iter()
-                .map(|(route, _, _)| *route)
-                .collect::<Vec<_>>(),
-            vec![10, 20, 30]
-        );
-        assert_eq!(
-            results
-                .iter()
-                .map(|(_, _, duration)| *duration)
-                .collect::<Vec<_>>(),
-            vec![100, 200, 300]
-        );
-    }
-
-    #[test]
-    fn final_http_drain_timeout_is_configurable_and_bounded() {
-        assert_eq!(final_drain_timeout_seconds_from_value(None), 300);
-        assert_eq!(final_drain_timeout_seconds_from_value(Some("600")), 600);
-        assert_eq!(final_drain_timeout_seconds_from_value(Some("1")), 30);
-        assert_eq!(final_drain_timeout_seconds_from_value(Some("99999")), 1_800);
-        assert_eq!(final_drain_timeout_seconds_from_value(Some("invalid")), 300);
-    }
-
-    #[test]
-    fn account_store_recovery_uses_http_after_watch_cutoff_even_if_ws_is_down() {
-        assert!(should_recover_account_store(true, false, false, true));
-        assert!(!should_recover_account_store(true, false, false, false));
-        assert!(should_recover_account_store(true, true, false, true));
-        assert!(!should_recover_account_store(false, false, false, true));
-        assert!(!should_recover_account_store(false, true, true, false));
-    }
-
-    #[test]
-    fn quote_drain_readiness_requires_every_live_subscription() {
-        assert!(feed_set_ready_for_quote_drain(4, true, true));
-        assert!(!feed_set_ready_for_quote_drain(4, true, false));
-        assert!(!feed_set_ready_for_quote_drain(4, false, true));
-        assert!(!feed_set_ready_for_quote_drain(0, true, true));
-    }
-
-    #[test]
-    fn websocket_feed_set_requires_a_real_healthy_shard() {
-        assert!(!ws_feed_set_is_healthy(0, true));
-        assert!(!ws_feed_set_is_healthy(0, false));
-        assert!(ws_feed_set_is_healthy(1, true));
-        assert!(!ws_feed_set_is_healthy(1, false));
-    }
-
-    #[test]
-    fn websocket_subscription_limit_is_opt_in_and_validated() {
-        assert_eq!(configured_ws_subscription_limit(None).unwrap(), 0);
-        assert_eq!(configured_ws_subscription_limit(Some("")).unwrap(), 0);
-        assert_eq!(configured_ws_subscription_limit(Some("100")).unwrap(), 100);
-        assert!(configured_ws_subscription_limit(Some("invalid")).is_err());
-    }
-
-    #[test]
-    fn websocket_subscription_queue_deduplicates_and_enforces_cap() {
-        let first = Pubkey::new_unique();
-        let second = Pubkey::new_unique();
-        let mut queue = Vec::new();
-        let mut seen = HashSet::new();
-
-        assert!(try_queue_ws_account_key(first, &mut queue, &mut seen, 1));
-        assert!(try_queue_ws_account_key(first, &mut queue, &mut seen, 1));
-        assert!(!try_queue_ws_account_key(second, &mut queue, &mut seen, 1));
-        assert_eq!(queue, vec![first]);
-        assert_eq!(seen.len(), 1);
-    }
-
-    #[test]
-    fn pool_watch_coverage_counts_healthy_shards_independently() {
-        let keys = (0..5).map(|_| Pubkey::new_unique()).collect::<Vec<_>>();
-        let healthy = confirmed_ws_subscription_keys(&keys, &[(true, 2), (false, 2), (true, 1)]);
-        let pool_watch_keys = [keys[0], keys[2], keys[4]]
-            .into_iter()
-            .collect::<HashSet<_>>();
-
-        assert_eq!(
-            confirmed_pool_universe_watch_key_count(&pool_watch_keys, &healthy),
-            2
-        );
-    }
-
-    #[test]
-    fn websocket_confirmed_keys_only_include_healthy_confirmed_shard_ranges() {
-        let keys = (0..5).map(|_| Pubkey::new_unique()).collect::<Vec<_>>();
-        let confirmed = confirmed_ws_subscription_keys(&keys, &[(true, 2), (false, 2), (true, 1)]);
-
-        assert_eq!(confirmed.len(), 3);
-        assert!(confirmed.contains(&keys[0]));
-        assert!(confirmed.contains(&keys[1]));
-        assert!(!confirmed.contains(&keys[2]));
-        assert!(!confirmed.contains(&keys[3]));
-        assert!(confirmed.contains(&keys[4]));
-    }
 }

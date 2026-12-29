@@ -584,9 +584,15 @@ fn build_swap_instruction_shape_and_encoding() {
     assert_eq!(ix.accounts[11].pubkey, DAMM_V2_PROGRAM_ID);
     assert_eq!(ix.accounts[13].pubkey, DAMM_V2_PROGRAM_ID);
 
-    let mut data = vec![0xf8, 0xc6, 0x9e, 0x91, 0xe1, 0x75, 0x87, 0xc8];
+    // swap2 data (25 bytes): discriminator || amount_in || min_amount_out
+    // || swap_mode (ExactIn = 0).
+    let mut data = vec![65, 75, 63, 76, 235, 91, 91, 136];
     data.extend_from_slice(&quote.consumed_input.to_le_bytes());
     data.extend_from_slice(&min_amount_out.to_le_bytes());
+    data.push(0);
+    assert_eq!(ix.data.len(), 25);
+    assert_eq!(&ix.data[..8], &data[..8]);
+    assert_eq!(ix.data[24], 0);
     assert_eq!(ix.data, data);
 
     // Repeated metas are legal (v1 deduplicates keys at the message level):

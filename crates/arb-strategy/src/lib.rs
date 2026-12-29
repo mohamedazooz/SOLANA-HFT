@@ -85,20 +85,30 @@ pub struct ArbLoop {
 /// Direction of one pool leg, derived from pool mints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegDirection {
+    /// Swap direction for this leg (`SwapForY::X_TO_Y` sells X for Y; `Y_TO_X` sells Y for X).
     pub swap_for_y: SwapForY,
+    /// Mint sold / paid into this leg.
     pub input_mint: Pubkey,
+    /// Mint bought / received from this leg.
     pub output_mint: Pubkey,
 }
 
 /// Full evaluation of one loop at one loan size, with all costs accounted.
 #[derive(Debug, Clone)]
 pub struct ArbPlan {
+    /// Loop topology evaluated: flash reserve, loan mint, and both pools.
     pub loop_def: ArbLoop,
+    /// Flash-loan principal borrowed, in raw loan-mint units.
     pub loan_amount: u64,
+    /// Flash-loan terms for `loan_amount` (origination fee and repayment inputs).
     pub flash_terms: FlashLoanTerms,
+    /// Exact quote of the first swap (`pool_a`: loan mint to mid mint) at `loan_amount`.
     pub leg_a: ProtocolQuote,
+    /// Exact quote of the second swap (`pool_b`: mid mint back to loan mint) at the first leg's output.
     pub leg_b: ProtocolQuote,
+    /// Derived input/output mints and direction of the first leg.
     pub leg_a_direction: LegDirection,
+    /// Derived input/output mints and direction of the second leg.
     pub leg_b_direction: LegDirection,
     /// Repayment required in raw loan-mint units (principal + origination fee).
     pub total_repayment: u64,

@@ -9,20 +9,33 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Kind of upstream stream an update arrived from, used for dedup and
+/// authority decisions in [`MultiSourceNormalizer`].
 pub enum StreamSourceKind {
+    /// Yellowstone/Geyser gRPC stream; its `write_version` is the on-chain chain version.
     YellowstoneGrpc,
+    /// Standard Solana RPC WebSocket subscription; authoritative for account
+    /// state, keyed by feed-local write versions.
     RpcWebSocket,
+    /// Best-effort shred-derived stream; never admitted as authoritative
+    /// account state on its own.
     ShredStream,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Connection settings for a Yellowstone gRPC subscription.
 pub struct YellowstoneGrpcConfig {
+    /// gRPC endpoint URL; must start with `http://` or `https://`
+    /// (enforced by `validate`).
     pub endpoint: String,
+    /// Optional access token sent with the subscription, for providers that require one.
     pub x_token: Option<String>,
+    /// Commitment level requested for streamed account state.
     pub commitment: String,
 }
 
 impl YellowstoneGrpcConfig {
+    /// Reject configs whose endpoint is not an `http://` or `https://` URL.
     pub fn validate(&self) -> ArbResult<()> {
         if !(self.endpoint.starts_with("https://") || self.endpoint.starts_with("http://")) {
             return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -37,11 +50,17 @@ impl YellowstoneGrpcConfig {
 /// Raw account payload emitted by a Yellowstone Geyser subscription.
 #[derive(Debug, Clone)]
 pub struct YellowstoneAccountNotice {
+    /// Account that changed.
     pub pubkey: Pubkey,
+    /// Program that owns the account.
     pub owner: Pubkey,
+    /// Raw account data bytes notified by the stream.
     pub data: Arc<[u8]>,
+    /// Bank slot of the notified account state.
     pub slot: u64,
+    /// On-chain Geyser write (chain) version of this account state.
     pub write_version: u64,
+    /// Name of the provider that emitted this notice; becomes the normalized update's provider identity.
     pub provider_name: String,
 }
 
@@ -52,6 +71,8 @@ pub fn is_chain_provider(provider: &ProviderId) -> bool {
     matches!(provider.0.as_ref(), "yellowstone-grpc" | "geyser")
 }
 
+/// Convert a raw Yellowstone notice into a normalized [`AccountUpdate`],
+/// stamping it with the current receive time.
 pub fn normalize_yellowstone_update(notice: YellowstoneAccountNotice) -> AccountUpdate {
     AccountUpdate {
         pubkey: notice.pubkey,
@@ -65,9 +86,14 @@ pub fn normalize_yellowstone_update(notice: YellowstoneAccountNotice) -> Account
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Per-provider arrival counters maintained by [`MultiSourceNormalizer`].
 pub struct ProviderArrivalStats {
+    /// Events that were the first arrival of their dedup key across all sources.
     pub first_arrivals: u64,
+    /// Total events ingested from this provider, duplicates included.
     pub total_events: u64,
+    /// Sum, over later duplicate arrivals, of the nanoseconds elapsed since
+    /// the same dedup key first arrived from any source.
     pub cumulative_lag_ns: u64,
 }
 
@@ -114,6 +140,7 @@ pub struct MultiSourceNormalizer {
 }
 
 impl MultiSourceNormalizer {
+    /// Create an empty normalizer with no seen keys or arrival statistics.
     pub fn new() -> Self {
         Self::default()
     }
@@ -160,6 +187,7 @@ impl MultiSourceNormalizer {
         Some(update)
     }
 
+    /// Per-provider arrival statistics keyed by provider name.
     pub fn stats(&self) -> &HashMap<String, ProviderArrivalStats> {
         &self.stats
     }

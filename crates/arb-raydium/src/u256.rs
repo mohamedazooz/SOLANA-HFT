@@ -9,6 +9,22 @@
 //!
 //! Overflow policy: every operation that can overflow returns `None` and the
 //! callers surface a typed rejection; nothing wraps silently.
+//!
+//! Canonical home / dedup notes: the overlapping primitives (`checked_add`,
+//! `checked_sub`, widening `u128 * u128`, `* u128` / `* u64`) delegate to
+//! `arb_math` (`U256`, `mul_u256`, `u256_mul_u128` in
+//! `crates/arb-math/src/lib.rs`). `arb-math`'s `wide.rs` is a distinct
+//! `[u128; 4]`-limb `U512`/`U1024` for `sqrt_ratio_q256`, not this `U256`,
+//! and offers no 512-bit wide-divide equivalent.
+//! `arb-math::U256` is not re-exported here: it has no inherent
+//! `checked_shl`/`checked_shr`/`bit`/`checked_div_rem`/`ZERO`/`from_u128`,
+//! and inherent impls cannot be added from another crate (orphan rule), so
+//! re-exporting it would break every caller in this crate.
+//! DIVERGENCE kept local: `checked_mul_u128` rejects any `hi != 0`
+//! (`hi == 1, other == 1` -> `None`) whereas `arb_math::u256_mul_u128`
+//! returns `Some(2^128)`; the guard in that method preserves the observed
+//! semantics. `checked_div_rem`/`checked_div_ceil` (Knuth Algorithm D) and
+//! the `U512` wide ops stay local: `arb-math` has no `U256 / U256` division.
 
 use std::cmp::Ordering;
 
@@ -16,21 +32,37 @@ use std::cmp::Ordering;
 /// `hi` bits `[128, 256)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct U256 {
+    /// Low limb: bits `[0, 128)`.
     pub lo: u128,
+    /// High limb: bits `[128, 256)`.
     pub hi: u128,
 }
 
+/// Field-for-field conversion to the canonical `arb_math::U256` (same
+/// `hi`/`lo` limbs, no arithmetic) so overlapping ops can delegate to it.
+fn to_math(v: U256) -> arb_math::U256 {
+    arb_math::U256 { hi: v.hi, lo: v.lo }
+}
+
+fn from_math(v: arb_math::U256) -> U256 {
+    U256 { lo: v.lo, hi: v.hi }
+}
+
 impl U256 {
+    /// The value zero.
     pub const ZERO: U256 = U256 { lo: 0, hi: 0 };
 
+    /// Widens a `u128` into a `U256` with a zero high limb.
     pub fn from_u128(v: u128) -> Self {
         U256 { lo: v, hi: 0 }
     }
 
+    /// Returns whether both limbs are zero.
     pub fn is_zero(&self) -> bool {
         self.lo == 0 && self.hi == 0
     }
 
+    /// Returns bit `index` (0-based from the least-significant bit).
     pub fn bit(&self, index: usize) -> bool {
         if index < 128 {
             self.lo >> index & 1 == 1
@@ -47,45 +79,39 @@ impl U256 {
         }
     }
 
+    /// Checked addition; `None` on overflow past 256 bits.
     pub fn checked_add(self, other: U256) -> Option<U256> {
-        let (lo, carry) = self.lo.overflowing_add(other.lo);
-        let hi = self
-            .hi
-            .checked_add(other.hi)?
-            .checked_add(u128::from(carry))?;
-        Some(U256 { lo, hi })
+        to_math(self).checked_add(to_math(other)).map(from_math)
     }
 
+    /// Checked subtraction; `None` when `other` exceeds `self`.
     pub fn checked_sub(self, other: U256) -> Option<U256> {
-        if self < other {
-            return None;
-        }
-        let lo = self.lo.wrapping_sub(other.lo);
-        let borrow = u128::from(self.lo < other.lo);
-        let hi = self.hi.checked_sub(other.hi)?.checked_sub(borrow)?;
-        Some(U256 { lo, hi })
+        to_math(self).checked_sub(to_math(other)).map(from_math)
     }
 
+    /// Checked multiplication by a `u128`; `None` on overflow, and also when
+    /// `self.hi != 0` and `other != 0` (this crate's observed guard, unlike
+    /// `arb_math::u256_mul_u128`).
     pub fn checked_mul_u128(self, other: u128) -> Option<U256> {
-        // self = hi*2^128 + lo; hi*other*2^128 always overflows for other > 0.
+        // DIVERGENCE from `arb_math::u256_mul_u128` (see module doc):
+        // self = hi*2^128 + lo; any hi != 0 with other != 0 is rejected
+        // here even when the product would fit in 256 bits.
         if self.hi != 0 && other != 0 {
             return None;
         }
-        let (hi, lo) = umul_wide(self.lo, other);
-        Some(U256 { lo, hi })
+        arb_math::u256_mul_u128(to_math(self), other)
+            .ok()
+            .map(from_math)
     }
 
+    /// Checked multiplication by a `u64`; `None` on overflow past 256 bits.
     pub fn checked_mul_u64(self, other: u64) -> Option<U256> {
-        let rhs = u128::from(other);
-        let (carry, lo) = umul_wide(self.lo, rhs);
-        let (overflow, hi_low) = umul_wide(self.hi, rhs);
-        if overflow != 0 {
-            return None;
-        }
-        let hi = hi_low.checked_add(carry)?;
-        Some(U256 { lo, hi })
+        arb_math::u256_mul_u128(to_math(self), u128::from(other))
+            .ok()
+            .map(from_math)
     }
 
+    /// Checked left shift; `None` for shifts >= 256 or bits shifted out.
     pub fn checked_shl(self, shift: u32) -> Option<U256> {
         if shift >= 256 {
             return None;
@@ -110,6 +136,7 @@ impl U256 {
         }
     }
 
+    /// Checked logical right shift; `None` for shifts >= 256.
     pub fn checked_shr(self, shift: u32) -> Option<U256> {
         if shift >= 256 {
             return None;
@@ -181,6 +208,8 @@ impl U256 {
         Some((quotient, remainder))
     }
 
+    /// Checked exact division, discarding the remainder; `None` on a zero
+    /// divisor or the overflow regime documented on [`Self::checked_div_rem`].
     pub fn checked_div(self, divisor: U256) -> Option<U256> {
         self.checked_div_rem(divisor).map(|(q, _)| q)
     }
@@ -192,6 +221,7 @@ impl U256 {
         self.checked_add(bump)?.checked_div(divisor)
     }
 
+    /// Converts to `u64`; `None` when the value exceeds `u64::MAX`.
     pub fn to_u64_checked(self) -> Option<u64> {
         if self.hi != 0 {
             return None;
@@ -213,24 +243,6 @@ impl Ord for U256 {
             ord => ord,
         }
     }
-}
-
-/// 128x128 -> 256 wide multiply as `(hi, lo)`; cannot overflow for u128 inputs.
-fn umul_wide(a: u128, b: u128) -> (u128, u128) {
-    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
-    let a_hi = a >> 64;
-    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
-    let b_hi = b >> 64;
-
-    let ll = a_lo * b_lo;
-    let lh = a_lo * b_hi;
-    let hl = a_hi * b_lo;
-    let hh = a_hi * b_hi;
-
-    let mid = (ll >> 64) + (lh & 0xFFFF_FFFF_FFFF_FFFF) + (hl & 0xFFFF_FFFF_FFFF_FFFF);
-    let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | (mid << 64);
-    let hi = hh + (lh >> 64) + (hl >> 64) + (mid >> 64);
-    (hi, lo)
 }
 
 #[cfg(test)]
@@ -286,11 +298,14 @@ mod tests {
 /// only to hold the wide product of `mul_div` before an exact division.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct U512 {
+    /// Low 256 bits.
     pub lo: U256,
+    /// High 256 bits.
     pub hi: U256,
 }
 
 impl U512 {
+    /// The value zero.
     pub const ZERO: U512 = U512 {
         lo: U256::ZERO,
         hi: U256::ZERO,

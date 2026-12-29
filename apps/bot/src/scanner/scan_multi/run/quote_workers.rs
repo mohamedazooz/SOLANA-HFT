@@ -1,0 +1,343 @@
+//! Exact-quote worker pool and route-revision freshness tracking.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::super::*;
+use super::config::configured_quote_queue_capacity;
+
+#[cfg(test)]
+pub(super) fn order_candidate_batch_results(
+    mut results: Vec<(usize, usize, Value, u64)>,
+) -> Vec<(usize, Value, u64)> {
+    results.sort_unstable_by_key(|(position, _, _, _)| *position);
+    results
+        .into_iter()
+        .map(|(_, route_index, evaluation, duration_us)| (route_index, evaluation, duration_us))
+        .collect()
+}
+
+#[derive(Clone)]
+pub(super) struct QuoteTask {
+    pub(super) route_index: usize,
+    pub(super) revision: u64,
+    pub(super) candidate: Candidate,
+}
+
+pub(super) struct QuoteResult {
+    pub(super) route_index: usize,
+    pub(super) revision: u64,
+    pub(super) evaluation: Value,
+    pub(super) duration_us: u64,
+}
+
+pub(super) enum QuoteSubmitError {
+    Full(usize),
+    Disconnected(usize),
+}
+
+pub(super) struct QuoteWorkerPool {
+    pub(super) jobs: crossbeam_channel::Sender<QuoteTask>,
+    pub(super) results: crossbeam_channel::Receiver<QuoteResult>,
+    pub(super) jobs_started: Arc<AtomicU64>,
+    pub(super) jobs_completed: Arc<AtomicU64>,
+    pub(super) _workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl QuoteWorkerPool {
+    pub(super) fn try_submit(&self, task: QuoteTask) -> Result<(), QuoteSubmitError> {
+        let route_index = task.route_index;
+        self.jobs.try_send(task).map_err(|error| match error {
+            crossbeam_channel::TrySendError::Full(_) => QuoteSubmitError::Full(route_index),
+            crossbeam_channel::TrySendError::Disconnected(_) => {
+                QuoteSubmitError::Disconnected(route_index)
+            }
+        })
+    }
+
+    pub(super) fn try_result(&self) -> Result<QuoteResult, crossbeam_channel::TryRecvError> {
+        self.results.try_recv()
+    }
+
+    pub(super) fn queued_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    pub(super) fn queued_results(&self) -> usize {
+        self.results.len()
+    }
+
+    pub(super) fn jobs_started(&self) -> u64 {
+        self.jobs_started.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn jobs_completed(&self) -> u64 {
+        self.jobs_completed.load(Ordering::Relaxed)
+    }
+}
+
+/// Long-lived bounded workers keep HTTP and optimizer work off the WS event
+/// loop. Workers receive owned candidates and never mutate scanner state.
+#[allow(clippy::too_many_arguments)] // pre-existing worker bootstrap; context-object refactor tracked separately
+pub(super) fn start_quote_workers(
+    worker_count: usize,
+    rpc_urls: Vec<String>,
+    dex_router: Arc<MultiDexRouter>,
+    flash_source: Arc<KaminoKlendAdapter>,
+    max_price_impact_limit_bps: u32,
+    max_staleness_slots: u64,
+    account_store: Arc<AccountStore>,
+    observed_ws_account_keys: Arc<RwLock<HashSet<Pubkey>>>,
+) -> Result<QuoteWorkerPool, Box<dyn Error>> {
+    let worker_count = worker_count.clamp(1, 8);
+    let (job_sender, job_receiver) =
+        crossbeam_channel::bounded::<QuoteTask>(configured_quote_queue_capacity());
+    let (result_sender, result_receiver) = crossbeam_channel::unbounded::<QuoteResult>();
+    let jobs_started = Arc::new(AtomicU64::new(0));
+    let jobs_completed = Arc::new(AtomicU64::new(0));
+    let mut workers = Vec::with_capacity(worker_count);
+
+    for worker_index in 0..worker_count {
+        let jobs = job_receiver.clone();
+        let results = result_sender.clone();
+        let rpc_urls = rpc_urls.clone();
+        let dex_router = Arc::clone(&dex_router);
+        let flash_source = Arc::clone(&flash_source);
+        let account_store = Arc::clone(&account_store);
+        let observed_ws_account_keys = Arc::clone(&observed_ws_account_keys);
+        let jobs_started = Arc::clone(&jobs_started);
+        let jobs_completed = Arc::clone(&jobs_completed);
+        let worker = std::thread::Builder::new()
+            .name(format!("solana-hft-quote-{worker_index}"))
+            .spawn(move || {
+                while let Ok(task) = jobs.recv() {
+                    jobs_started.fetch_add(1, Ordering::Relaxed);
+                    let started_at = Instant::now();
+                    let evaluation = evaluate_candidate(
+                        &rpc_urls,
+                        &task.candidate,
+                        dex_router.as_ref(),
+                        flash_source.as_ref(),
+                        max_price_impact_limit_bps,
+                        max_staleness_slots,
+                        account_store.as_ref(),
+                        observed_ws_account_keys.as_ref(),
+                    )
+                    .unwrap_or_else(|error| {
+                        serde_json::json!({
+                            "status": "quote_rejected",
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": error.to_string()
+                        })
+                    });
+                    let duration_us =
+                        u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    jobs_completed.fetch_add(1, Ordering::Relaxed);
+                    if results
+                        .send(QuoteResult {
+                            route_index: task.route_index,
+                            revision: task.revision,
+                            evaluation,
+                            duration_us,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        workers.push(worker);
+    }
+    drop(job_receiver);
+    drop(result_sender);
+
+    Ok(QuoteWorkerPool {
+        jobs: job_sender,
+        results: result_receiver,
+        jobs_started,
+        jobs_completed,
+        _workers: workers,
+    })
+}
+
+pub(super) fn bump_route_revisions<I>(routes: I, revisions: &mut [u64])
+where
+    I: IntoIterator<Item = usize>,
+{
+    for route in routes {
+        if let Some(revision) = revisions.get_mut(route) {
+            *revision = revision.saturating_add(1);
+        }
+    }
+}
+
+/// A WebSocket update invalidates the prior exact quote immediately. Retain
+/// only a compact summary for diagnostics; the old net PnL must never remain
+/// eligible for positive-route counts or downstream decisions.
+pub(super) fn invalidate_route_evaluations<I>(
+    evaluations: &mut [Value],
+    routes: I,
+    reason: &'static str,
+) where
+    I: IntoIterator<Item = usize>,
+{
+    for route_index in routes {
+        let Some(evaluation) = evaluations.get_mut(route_index) else {
+            continue;
+        };
+        if evaluation.get("status").and_then(Value::as_str) == Some("awaiting_exact_quote") {
+            continue;
+        }
+
+        let previous = serde_json::json!({
+            "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+            "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+            "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+            "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+            "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
+        });
+        *evaluation = serde_json::json!({
+            "status": "awaiting_exact_quote",
+            "reason": reason,
+            "stale_previous_quote": previous
+        });
+    }
+}
+
+pub(super) fn has_atomic_snapshot_check(evaluation: &Value) -> bool {
+    evaluation
+        .get("all_quote_accounts_same_slot")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(super) fn has_atomic_exact_quote(evaluation: &Value) -> bool {
+    has_atomic_snapshot_check(evaluation)
+        && evaluation
+            .get("exact_quote_attempted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+pub(super) fn route_quote_covers_update(evaluation: &Value, update_slot: u64) -> bool {
+    evaluation
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status != "awaiting_exact_quote")
+        && evaluation
+            .get("all_quote_accounts_same_slot")
+            .and_then(Value::as_bool)
+            == Some(true)
+        && evaluation
+            .get("quote_slot")
+            .and_then(Value::as_u64)
+            .is_some_and(|quote_slot| quote_slot > update_slot)
+}
+
+/// Invalidate only routes whose saved quote is not already newer than this
+/// update. A newer coherent quote already contains the account state and must
+/// not be thrown away merely because a delayed WS notification arrived.
+pub(super) fn invalidate_route_evaluations_for_update<I>(
+    evaluations: &mut [Value],
+    routes: I,
+    update_slot: u64,
+    reason: &'static str,
+) -> Vec<usize>
+where
+    I: IntoIterator<Item = usize>,
+{
+    let mut needs_refresh = Vec::new();
+    for route_index in routes {
+        let Some(evaluation) = evaluations.get_mut(route_index) else {
+            continue;
+        };
+        if route_quote_covers_update(evaluation, update_slot) {
+            continue;
+        }
+
+        if evaluation.get("status").and_then(Value::as_str) != Some("awaiting_exact_quote") {
+            let previous = serde_json::json!({
+                "status": evaluation.get("status").cloned().unwrap_or(Value::Null),
+                "net_profit_raw": evaluation.get("net_profit_raw").cloned().unwrap_or(Value::Null),
+                "best_evaluated_loan_amount_raw": evaluation.get("best_evaluated_loan_amount_raw").cloned().unwrap_or(Value::Null),
+                "quote_slot": evaluation.get("quote_slot").cloned().unwrap_or(Value::Null),
+                "timestamp_unix_ns": evaluation.get("timestamp_unix_ns").cloned().unwrap_or(Value::Null)
+            });
+            *evaluation = serde_json::json!({
+                "status": "awaiting_exact_quote",
+                "reason": reason,
+                "stale_previous_quote": previous
+            });
+        }
+        needs_refresh.push(route_index);
+    }
+    needs_refresh
+}
+
+pub(super) fn quote_result_is_current(
+    route_revisions: &[u64],
+    route_index: usize,
+    result_revision: u64,
+) -> bool {
+    route_revisions.get(route_index).copied() == Some(result_revision)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QuoteResultFreshness {
+    CurrentRevision,
+    NewerCoherentSnapshot,
+}
+
+/// Accept a changed-revision quote only if it uses one coherent HTTP snapshot
+/// strictly newer than every WebSocket update observed for that route.
+pub(super) fn quote_result_freshness(
+    route_revisions: &[u64],
+    latest_update_slots: &[u64],
+    route_index: usize,
+    result_revision: u64,
+    result_quote_slot: Option<u64>,
+    all_quote_accounts_same_slot: Option<bool>,
+) -> Option<QuoteResultFreshness> {
+    if quote_result_is_current(route_revisions, route_index, result_revision) {
+        return Some(QuoteResultFreshness::CurrentRevision);
+    }
+
+    let latest_update_slot = latest_update_slots.get(route_index).copied()?;
+    let quote_slot = result_quote_slot?;
+    if all_quote_accounts_same_slot == Some(true) && quote_slot > latest_update_slot {
+        Some(QuoteResultFreshness::NewerCoherentSnapshot)
+    } else {
+        None
+    }
+}
+
+pub(super) fn record_route_update_slots<I>(
+    routes: I,
+    update_slot: u64,
+    latest_update_slots: &mut [u64],
+) where
+    I: IntoIterator<Item = usize>,
+{
+    if update_slot == 0 {
+        return;
+    }
+    for route in routes {
+        if let Some(slot) = latest_update_slots.get_mut(route) {
+            *slot = (*slot).max(update_slot);
+        }
+    }
+}
+
+pub(super) fn queue_post_deadline_retry(
+    route_index: usize,
+    attempted: &mut HashSet<usize>,
+    retry_queue: &mut BTreeSet<usize>,
+) -> bool {
+    if attempted.insert(route_index) {
+        retry_queue.insert(route_index);
+        true
+    } else {
+        false
+    }
+}

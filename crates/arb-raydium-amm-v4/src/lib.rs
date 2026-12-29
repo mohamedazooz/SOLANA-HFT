@@ -68,18 +68,32 @@ const STATUS_WAITING_TRADE: u64 = 7;
 /// Decoded subset of `AmmInfo` needed for quoting/building.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AmmInfoState {
+    /// `AmmStatus` word; zero is uninitialized and rejected at decode.
     pub status: u64,
+    /// Authority bump seed (`nonce`) for the pool's amm-authority PDA.
     pub nonce: u64,
+    /// Numerator of the swap-fee fraction charged on the input amount.
     pub swap_fee_numerator: u64,
+    /// Denominator of the swap-fee fraction.
     pub swap_fee_denominator: u64,
+    /// Numerator of the PnL fee fraction applied to the swap fee.
     pub pnl_numerator: u64,
+    /// Denominator of the PnL fee fraction.
     pub pnl_denominator: u64,
+    /// Coin-side PnL amount accrued but not yet taken from the coin vault,
+    /// subtracted from the coin reserve before pricing.
     pub need_take_pnl_coin: u64,
+    /// PC-side PnL amount accrued but not yet taken, subtracted from the PC reserve.
     pub need_take_pnl_pc: u64,
+    /// Unix time at which the pool opens for trading.
     pub pool_open_time: u64,
+    /// Vault account holding coin (token X) reserves.
     pub coin_vault: Pubkey,
+    /// Vault account holding PC (token Y) reserves.
     pub pc_vault: Pubkey,
+    /// Mint of the coin vault's token.
     pub coin_vault_mint: Pubkey,
+    /// Mint of the PC vault's token.
     pub pc_vault_mint: Pubkey,
 }
 
@@ -236,8 +250,10 @@ struct QuoteContext {
 }
 
 impl AmmV4Adapter {
+    /// Mainnet Raydium AMM v4 program id used by default.
     pub const DEFAULT_PROGRAM_ID: Pubkey = AMM_V4_PROGRAM_ID;
 
+    /// Creates an adapter for `program_id`, deriving its amm-authority PDA.
     pub fn new(program_id: Pubkey, max_slot_skew: u64) -> Self {
         let (authority, _) = Pubkey::find_program_address(&[AUTHORITY_SEED], &program_id);
         Self {
@@ -252,6 +268,7 @@ impl AmmV4Adapter {
         Self::new(Self::DEFAULT_PROGRAM_ID, max_slot_skew)
     }
 
+    /// Decode and validate a raw AMM v4 `AmmInfo` account snapshot.
     pub fn decode_pool_snapshot(&self, snap: &AccountSnapshot) -> ArbResult<AmmInfoState> {
         if snap.owner != self.program_id {
             return Err(DecodeError::Owner {

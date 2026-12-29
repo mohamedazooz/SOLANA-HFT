@@ -9,150 +9,316 @@
 use arb_types::SnapshotRejection;
 use thiserror::Error;
 
+/// Workspace-wide result alias: every fallible operation returns [`ArbError`]
+/// on failure, so callers match one typed error instead of per-crate error types.
 pub type ArbResult<T> = Result<T, ArbError>;
 
+/// The single typed error type returned across the whole workspace.
+///
+/// Each variant wraps a domain submodule error (via `#[from]`, so `?`
+/// converts automatically) or, for `Protocol`/`Routing`/`Optimizer`/
+/// `Executor`, a free-form message built at the call site where no typed
+/// submodule exists yet. Policy (module docs): rejections are explicit —
+/// callers must not silently retry, default, or swallow these.
 #[derive(Debug, Error)]
 pub enum ArbError {
+    /// Checked-arithmetic failure from fixed-point/math code (see [`MathError`]);
+    /// converted automatically from `MathError` via `?`.
     #[error("math: {0}")]
     Math(#[from] MathError),
 
+    /// Configuration validation failure (see [`ConfigError`]), e.g. an
+    /// `InvalidValue` produced while parsing environment/config values.
     #[error("config: {0}")]
     Config(#[from] ConfigError),
 
+    /// Account/state decoding failure (see [`DecodeError`]): short buffer,
+    /// wrong owner/discriminator, unsupported layout version, or malformed
+    /// field, raised by protocol adapters while decoding on-chain accounts.
     #[error("decode: {0}")]
     Decode(#[from] DecodeError),
 
+    /// Snapshot coherence/freshness rejection from `arb-types`
+    /// ([`SnapshotRejection`], e.g. `Empty`); adapters and the risk gate
+    /// surface it unchanged rather than quoting against incoherent state.
     #[error("snapshot: {0}")]
     Snapshot(#[from] SnapshotRejection),
 
+    /// Shared-state store failure (see [`StateError`]): missing snapshot,
+    /// detected fork, uncertain state after a provider gap, or incoherence.
     #[error("state: {0}")]
     State(#[from] StateError),
 
+    /// Ingestion-channel failure (see [`IngestionError`]): closed channel,
+    /// malformed update, or backpressure drop in the data feed.
     #[error("ingestion: {0}")]
     Ingestion(#[from] IngestionError),
 
+    /// RPC/data-provider failure (see [`ProviderError`]): transport error,
+    /// unhealthy/exhausted provider, or typed HTTP 429 rate limiting.
     #[error("provider: {0}")]
     Provider(#[from] ProviderError),
 
+    /// Protocol-level rejection with a free-form message, constructed by
+    /// adapters/strategy code (e.g. `"amount_in is zero"`, curve/fee
+    /// overflow) where no typed submodule variant covers the cause.
     #[error("protocol: {0}")]
     Protocol(String),
 
+    /// Route-graph rejection with a free-form message: unknown pool/mint in
+    /// the route, missing direction, or a route that does not connect.
     #[error("routing: {0}")]
     Routing(String),
 
+    /// Borrow-size optimizer failure with a free-form message: no feasible
+    /// loan amount, tip exceeding modeled costs, or sizing bounds empty.
     #[error("optimizer: {0}")]
     Optimizer(String),
 
+    /// Flash-loan (Kamino reserve) failure (see [`FlashLoanError`]):
+    /// disabled reserve, insufficient liquidity, or reserve decode failure.
     #[error("flash loan: {0}")]
     FlashLoan(#[from] FlashLoanError),
 
+    /// Transaction composition failure (see [`TransactionError`]): account
+    /// or size limits, compute budget, or message compilation failure.
     #[error("transaction: {0}")]
     Transaction(#[from] TransactionError),
 
+    /// Pre-submission simulation failure (see [`SimulationError`]): the
+    /// simulated transaction failed, exceeded compute units, or simulation
+    /// was unavailable/untrusted.
     #[error("simulation: {0}")]
     Simulation(#[from] SimulationError),
 
+    /// Deterministic risk-gate rejection (see [`RiskRejection`]): kill
+    /// switch, caps, allowlists, staleness, or profit-threshold failures.
     #[error("risk rejection: {0}")]
     Risk(#[from] RiskRejection),
 
+    /// Executor/journal failure with a free-form message: submission-intent
+    /// journal problems or invalid transaction budget, raised via
+    /// `.map_err(ArbError::Executor)` in pending/executor code.
     #[error("executor: {0}")]
     Executor(String),
 
+    /// Underlying `std::io::Error` (file/journal I/O), converted via `?`.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 
+    /// Underlying `serde_json::Error` (RPC/config JSON parsing), converted via `?`.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
 }
 
+/// Checked integer/fixed-point arithmetic failures.
+///
+/// Produced by `arb-math` and strategy code using `checked_*` operations
+/// and `try_from` conversions; any occurrence must reject the operation
+/// rather than wrap, saturate, or fall back to a default value.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum MathError {
+    /// A checked addition overflowed its target integer type.
     #[error("checked add overflow")]
     AddOverflow,
+    /// A checked subtraction underflowed (result would be negative for an
+    /// unsigned type).
     #[error("checked sub underflow")]
     SubUnderflow,
+    /// Checked negation overflowed (e.g. negating the signed minimum).
     #[error("checked neg overflow")]
     NegOverflow,
+    /// A checked multiplication overflowed its target integer type.
     #[error("checked mul overflow")]
     MulOverflow,
+    /// Division (or fixed-point division/scaling) attempted with a zero
+    /// denominator/divisor.
     #[error("division by zero")]
     DivByZero,
+    /// A wider integer value (e.g. `u128`/`i128` cost or amount) does not
+    /// fit in `u64` when converted for a `u64`-denominated field.
     #[error("value does not fit in u64")]
     NotU64,
+    /// Borrowed amount is too small to cover its own fee: the computed fee
+    /// is greater than or equal to the amount being borrowed/charged.
     #[error("borrow amount is too small to cover fees")]
     BorrowTooSmall,
+    /// A fixed-point operand is outside the valid domain for the operation
+    /// (e.g. an out-of-range Q64.64 input rejected before repricing).
     #[error("invalid fixed point operand")]
     InvalidFixedOperand,
 }
 
+/// Configuration parsing/validation failures (primarily `arb-config` and
+/// bot bootstrap/universe code). A `ConfigError` means the process must
+/// fail closed at startup rather than run with a guessed configuration.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    /// A required configuration field is absent; the payload names the
+    /// missing field (static config/env key name).
     #[error("missing required field: {0}")]
     MissingField(&'static str),
+    /// A configuration field was present but its value failed to parse or
+    /// violated a range/enum constraint.
     #[error("invalid value for {field}: {reason}")]
-    InvalidValue { field: &'static str, reason: String },
+    InvalidValue {
+        /// Static name of the offending configuration field (env key or
+        /// config property, e.g. `"max_priority_fee_lamports"`).
+        field: &'static str,
+        /// Human-readable reason the value was rejected (parse error or
+        /// violated constraint), suitable for operator diagnostics.
+        reason: String,
+    },
+    /// Live submission was requested in an application mode that forbids
+    /// it; the payload is the mode name (`&'static str`) in which live
+    /// submit was attempted.
     #[error("live submission is not permitted in app mode {0:?}")]
     LiveSubmitForbidden(&'static str),
+    /// Live mode was selected but a required runtime dependency is missing
+    /// (no RPC HTTP URL and/or no signer backend configured).
     #[error("live mode requires an rpc http url and a signer backend")]
     LiveModeIncomplete,
+    /// Mainnet-beta was requested without the required safety combination
+    /// (explicit live-submit opt-in, signer isolation, and risk caps).
     #[error("mainnet-beta requires live-submit opt-in, signer isolation, and risk caps")]
     MainnetSafetyViolated,
+    /// Strict config parsing rejected an environment variable that matches
+    /// no known key; the payload is the unknown variable's name.
     #[error("strict config rejected unknown environment variable: {0}")]
     StrictUnknownEnv(String),
 }
 
+/// On-chain account decoding failures raised by protocol adapters while
+/// validating account owner, discriminator, layout version, and field
+/// values before any quote is produced. Any `DecodeError` rejects the
+/// account/pool — decoding never guesses at missing bytes.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DecodeError {
+    /// The account buffer is shorter than the layout being decoded.
     #[error("account too short: need {need}, got {got}")]
-    TooShort { need: usize, got: usize },
+    TooShort {
+        /// Minimum byte length the layout requires.
+        need: usize,
+        /// Actual byte length of the supplied account data.
+        got: usize,
+    },
+    /// The first 8 account bytes do not match the expected Anchor-style
+    /// discriminator for the account type.
     #[error("unexpected discriminator: expected {expected:02x?} got {actual:02x?}")]
-    Discriminator { expected: [u8; 8], actual: Vec<u8> },
+    Discriminator {
+        /// Expected 8-byte discriminator for this account type.
+        expected: [u8; 8],
+        /// Discriminator bytes actually read from the account (may be
+        /// shorter than 8 bytes for truncated/extended layouts).
+        actual: Vec<u8>,
+    },
+    /// The account is owned by a different program than the one this
+    /// adapter decodes for (owner program is validated before decoding).
     #[error("unexpected account owner: expected {expected}, got {actual}")]
-    Owner { expected: String, actual: String },
+    Owner {
+        /// Expected owner program id, as a base58 string.
+        expected: String,
+        /// Owner program id actually found on the account, as a base58 string.
+        actual: String,
+    },
+    /// The account carries a layout/version byte this adapter does not
+    /// support; the payload is the unsupported version value.
     #[error("unsupported layout version: {0}")]
     UnsupportedVersion(u8),
+    /// A named field failed validation after the length/owner/discriminator
+    /// checks passed (e.g. out-of-range fee, rate, or enum byte).
     #[error("malformed field {field}: {reason}")]
-    Malformed { field: &'static str, reason: String },
+    Malformed {
+        /// Static name of the field that failed validation.
+        field: &'static str,
+        /// Why the field value was rejected (range/consistency detail).
+        reason: String,
+    },
 }
 
+/// Shared snapshot/state-store failures (`arb-state` and bot bookkeeping):
+/// the in-memory view of on-chain accounts cannot be trusted for quoting
+/// or execution until the condition is resolved/rebuilt.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StateError {
+    /// No snapshot exists for the requested key; the payload identifies it
+    /// (typically a mint or account pubkey stringified by the caller).
     #[error("no snapshot for {0}")]
     MissingSnapshot(String),
+    /// A snapshot update arrived for a slot lower than the slot already
+    /// stored for the same key, indicating a fork/reorg or replayed data.
     #[error("fork detected: {key} moved from slot {from} to lower slot {to}")]
-    ForkDetected { key: String, from: u64, to: u64 },
+    ForkDetected {
+        /// Snapshot key (account identifier) whose slot moved backwards.
+        key: String,
+        /// Slot previously stored for `key`.
+        from: u64,
+        /// Lower slot carried by the conflicting incoming update.
+        to: u64,
+    },
+    /// State was marked uncertain after a provider gap/disconnect; callers
+    /// must rebuild snapshots before quoting or submitting.
     #[error("state marked uncertain after provider gap; rebuild required")]
     Uncertain,
+    /// Snapshots violate a coherence invariant; the payload describes the
+    /// violated condition (e.g. slot spread across related accounts).
     #[error("coherence violation: {0}")]
     Incoherent(String),
 }
 
+/// Account-update ingestion failures (`arb-ingestion` feeds and composite
+/// feeds): the live update stream could not deliver a trustworthy update.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum IngestionError {
+    /// The subscription/update channel was closed (sender dropped or feed
+    /// terminated) before an update could be delivered.
     #[error("subscription channel closed")]
     ChannelClosed,
+    /// An update arrived but could not be parsed/validated; the payload
+    /// identifies the update/account it concerned.
     #[error("malformed update for {0}")]
     MalformedUpdate(String),
+    /// The bounded ingestion queue is full and the update was dropped by
+    /// the backpressure policy rather than blocking the producer.
     #[error("backpressure bound exceeded; update dropped by policy")]
     Backpressure,
 }
 
+/// RPC/data-provider failures (`arb-provider`, bot RPC transports):
+/// transport errors, provider health exhaustion, and typed rate limiting.
+/// Callers retry/fail over by variant — notably [`ProviderError::RateLimited`]
+/// — never by matching on display text.
 #[derive(Debug, Error)]
 pub enum ProviderError {
+    /// Free-form transport failure detail (method name plus the underlying
+    /// RPC/HTTP error text, URL-redacted by the provider layer), e.g.
+    /// `"getAccountInfo: <msg>"` built at the call site.
     #[error("rpc transport: {0}")]
     Transport(String),
+    /// The named provider (endpoint identifier, URL-redacted) was marked
+    /// unhealthy after repeated consecutive failures and excluded from
+    /// failover selection.
     #[error("provider {0} unhealthy after repeated failures")]
     Unhealthy(String),
+    /// No provider is currently healthy/available to serve the request
+    /// (empty endpoint set or all endpoints unhealthy/exhausted).
     #[error("no healthy provider available")]
     NoProvider,
     /// HTTP 429 from a provider. The display text keeps the "429" marker so
     /// legacy log scans still match; new code must match this variant
     /// instead of string matching. See ADR 0007.
     #[error("rpc rate limited (429); retry_after_ms={retry_after_ms:?}")]
-    RateLimited { retry_after_ms: Option<u64> },
+    RateLimited {
+        /// Provider-advised delay before retrying, in milliseconds, when
+        /// the provider supplied one (e.g. `Retry-After`); `None` when the
+        /// 429 carried no retry hint. Callers gate retries on this value.
+        retry_after_ms: Option<u64>,
+    },
 }
 
 impl ProviderError {
+    /// True when this is the typed HTTP 429 variant
+    /// ([`ProviderError::RateLimited`]); prefer over string matching (ADR 0007).
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::RateLimited { .. })
     }
@@ -166,111 +332,294 @@ impl ArbError {
     }
 }
 
+/// Kamino KLend flash-loan reserve failures (`arb-kamino-klend`): reserve
+/// decoding, availability, and fee/liquidity semantics of borrowing.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum FlashLoanError {
+    /// Flash borrowing is disabled on the reserve (e.g. the reserve's
+    /// flash-loan fee sentinel is at its disabled value); the payload
+    /// identifies the reserve.
     #[error("flash loans disabled on reserve {0}")]
     Disabled(String),
+    /// The reserve's available liquidity cannot fund the requested borrow.
     #[error("insufficient reserve liquidity: need {need}, have {have}")]
-    InsufficientLiquidity { need: u64, have: u64 },
+    InsufficientLiquidity {
+        /// Borrow amount requested, in raw loan-mint units.
+        need: u64,
+        /// Liquidity actually available on the reserve, in raw units.
+        have: u64,
+    },
+    /// The required repayment (principal plus origination fee) exceeds the
+    /// output the route can produce, so the atomic loan cannot close.
     #[error("repayment {repay} exceeds available output {available}")]
-    RepaymentImpossible { repay: u64, available: u64 },
+    RepaymentImpossible {
+        /// Total repayment owed, in raw loan-mint units.
+        repay: u64,
+        /// Output available to repay from, in raw loan-mint units.
+        available: u64,
+    },
+    /// Transaction composition referenced a flash-borrow instruction index
+    /// before the instruction list was frozen; the payload is that index.
     #[error("borrow instruction index {0} not frozen before composition")]
     IndexNotFrozen(u8),
+    /// The Kamino reserve account failed to decode/validate; the payload
+    /// carries the reserve decode rejection detail.
     #[error("reserve decode rejected: {0}")]
     Decode(String),
 }
 
+/// Unsigned-transaction composition failures (`arb-tx`, executor sealing):
+/// the built v1 message violates size/account/compute constraints or
+/// cannot be compiled. These reject before signing/submission.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum TransactionError {
+    /// The transaction references more accounts than a v1 message can
+    /// address (compiled account-key limit).
     #[error("instruction list exceeds {max} accounts (addressable)")]
-    TooManyAccounts { max: usize },
+    TooManyAccounts {
+        /// Maximum addressable accounts for the message version in use.
+        max: usize,
+    },
+    /// The serialized message exceeds the maximum packet/message size.
     #[error("serialized message too large: {size} > {max}")]
-    TooLarge { size: usize, max: usize },
+    TooLarge {
+        /// Serialized byte size of the composed message.
+        size: usize,
+        /// Maximum permitted serialized size in bytes.
+        max: usize,
+    },
+    /// The requested compute-unit limit exceeds the configured cap.
     #[error("compute unit limit {cu} exceeds cap {max}")]
-    ComputeBudget { cu: u32, max: u32 },
+    ComputeBudget {
+        /// Compute-unit limit requested for the transaction.
+        cu: u32,
+        /// Maximum permitted compute-unit limit.
+        max: u32,
+    },
+    /// The recent blockhash is expired or invalid for landing the
+    /// transaction within its validity window.
     #[error("blockhash expired or invalid")]
     Blockhash,
+    /// The flash-borrow instruction index does not point inside the frozen
+    /// instruction list being composed.
     #[error("flash borrow index {index} invalid for frozen instruction list of length {len}")]
-    InvalidBorrowIndex { index: u8, len: usize },
+    InvalidBorrowIndex {
+        /// Borrow instruction index supplied by the composer.
+        index: u8,
+        /// Length of the frozen instruction list the index was checked against.
+        len: usize,
+    },
+    /// Message compilation failed; the payload carries the compiler's
+    /// rejection detail (e.g. missing account metadatas or key mismatch).
     #[error("instruction compilation failed: {0}")]
     Compile(String),
 }
 
+/// Pre-submission simulation failures (executor/bot transports): the
+/// `simulateTransaction` result failed, exceeded compute limits, or could
+/// not be obtained/trusted, so the transaction must not be submitted.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum SimulationError {
+    /// Simulation executed but the transaction failed on-chain; the
+    /// payload carries the simulator's error detail (program error/logs).
     #[error("transaction simulation failed: {0}")]
     Failed(String),
+    /// Simulated compute-unit consumption exceeds the permitted cap.
     #[error("simulation reports {units} compute units, exceeding cap {max}")]
-    ComputeUnits { units: u64, max: u64 },
+    ComputeUnits {
+        /// Compute units reported by simulation.
+        units: u64,
+        /// Maximum compute units permitted for this transaction.
+        max: u64,
+    },
+    /// The simulation succeeded but its logs failed inspection (e.g. inner
+    /// instructions or balances inconsistent with the admitted plan); the
+    /// payload describes the rejected log evidence.
     #[error("simulation log inspection rejected: {0}")]
     LogRejected(String),
+    /// Simulation is not available in the current mode/configuration, so
+    /// there is no simulation evidence to admit the transaction on.
     #[error("simulation unavailable in this mode")]
     Unavailable,
 }
 
+/// Typed deterministic risk-gate rejections (`arb-strategy` risk gate,
+/// executor admission, adapter leave-one-out checks).
+///
+/// Every variant maps to exactly one [`RejectionStage`] and stable
+/// canonical code via [`RiskRejection::stage`] /
+/// [`RiskRejection::canonical_code`] (total over all variants). Constructed
+/// by the risk gate with the observed value and the violated cap so the
+/// rejection is auditable without re-running the check.
 #[derive(Debug, Error, PartialEq, Eq, Clone)]
 pub enum RiskRejection {
+    /// The kill switch is engaged (automatic or manual operator stop); the
+    /// payload is the recorded engagement reason.
     #[error("kill switch engaged: {0}")]
     KillSwitch(String),
+    /// Net profit is below the configured minimum threshold (also used with
+    /// threshold `0` when gross profit/repayment coverage is negative).
     #[error("net profit {net} below threshold {threshold}")]
-    NetProfitBelowThreshold { net: i128, threshold: i128 },
+    NetProfitBelowThreshold {
+        /// Net profit computed for the candidate, in raw loan-mint units
+        /// (signed; negative means the route loses money after costs).
+        net: i128,
+        /// Minimum net profit required for admission, in the same units.
+        threshold: i128,
+    },
+    /// Loan/input notional exceeds the configured notional cap.
     #[error("input {input} exceeds notional cap {cap}")]
-    NotionalCap { input: u64, cap: u64 },
-    #[error("state stale: age {age_slots} slots > {max_slots}")]
-    StaleState { age_slots: u64, max_slots: u64 },
-    #[error("snapshot incoherent: spread {spread_slots} slots > {max_slots}")]
-    IncoherentState { spread_slots: u64, max_slots: u64 },
-    #[error("required account {0} missing from snapshot")]
-    MissingAccount(String),
-    #[error("fee input unknown or ambiguous: {0}")]
-    UnknownFeeInput(String),
-    #[error("transaction constraints fail: {0}")]
-    TransactionConstraints(String),
-    #[error("blockhash/landing window unsafe: {0}")]
-    LandingWindow(String),
-    #[error("mint {0} not allowlisted")]
-    MintNotAllowed(String),
-    #[error("pool {0} not allowlisted")]
-    PoolNotAllowed(String),
-    #[error("bin array bound exceeded: need {need}, max {max}")]
-    BinArrayBound { need: usize, max: usize },
-    #[error("price impact {observed_bps} bps exceeds cap {limit_bps} bps")]
-    PriceImpactLimit { observed_bps: u32, limit_bps: u32 },
-    #[error("price impact unavailable for {unknown_legs} route legs")]
-    PriceImpactUnavailable { unknown_legs: usize },
-    #[error("priority fee {requested} exceeds cap {cap}")]
-    PriorityFeeCap { requested: u64, cap: u64 },
-    #[error("daily loss limit reached: loss {loss} lamports >= limit {limit}")]
-    DailyLossLimit { loss: u64, limit: u64 },
-    #[error("hourly loss limit reached: loss {loss} lamports >= limit {limit}")]
-    HourlyLossLimit { loss: u64, limit: u64 },
-    #[error("trade rate limit reached: {count} trades in {window_ms} ms >= limit {limit}")]
-    TradeRateLimit {
-        count: u32,
-        window_ms: u64,
-        limit: u32,
-    },
-    #[error("reconciliation divergence: {0}")]
-    Reconciliation(String),
-    #[error("signer/provider integrity uncertain: {0}")]
-    Integrity(String),
-    #[error("quote parity unproven for pinned program version")]
-    ParityUnproven,
-    #[error("pool inactive or incompatible: {0}")]
-    PoolState(String),
-    #[error("oracle quote stale: age {age_ms} ms > {max_age_ms} ms")]
-    OracleStale { age_ms: u64, max_age_ms: u64 },
-    #[error("oracle confidence too wide: {confidence_bps} bps > {max_confidence_bps} bps")]
-    OracleConfidence {
-        confidence_bps: u64,
-        max_confidence_bps: u64,
-    },
-    #[error("pool {pool} exposure {exposure_raw} exceeds cap {cap}")]
-    PoolExposureLimit {
-        pool: String,
-        exposure_raw: u64,
+    NotionalCap {
+        /// Input (loan) amount presented for admission, in raw units.
+        input: u64,
+        /// Configured maximum permitted input amount, in raw units.
         cap: u64,
     },
+    /// Snapshot/account state is older than the configured staleness limit.
+    #[error("state stale: age {age_slots} slots > {max_slots}")]
+    StaleState {
+        /// Age of the stale state (head slot minus snapshot slot), in slots.
+        age_slots: u64,
+        /// Maximum age permitted by configuration, in slots.
+        max_slots: u64,
+    },
+    /// Snapshot slots are spread wider than the coherence limit permits.
+    #[error("snapshot incoherent: spread {spread_slots} slots > {max_slots}")]
+    IncoherentState {
+        /// Observed slot spread across the snapshot's accounts, in slots.
+        spread_slots: u64,
+        /// Maximum slot spread permitted by configuration, in slots.
+        max_slots: u64,
+    },
+    /// An account required to quote/compose was absent from the snapshot;
+    /// the payload identifies the missing account (pubkey/purpose).
+    #[error("required account {0} missing from snapshot")]
+    MissingAccount(String),
+    /// A fee/cost input required for exact economics is unknown or
+    /// ambiguous (also used when a Jito tip exceeds its cap); the payload
+    /// describes the unknown input. Fail-closed: unknown fees never
+    /// default to zero.
+    #[error("fee input unknown or ambiguous: {0}")]
+    UnknownFeeInput(String),
+    /// The composed transaction violates execution constraints (e.g. final
+    /// message differs from the admitted message, TOCTOU guard); the
+    /// payload describes the violated constraint.
+    #[error("transaction constraints fail: {0}")]
+    TransactionConstraints(String),
+    /// The blockhash/landing window is unsafe (expiry risk); the payload
+    /// describes the landing-window condition.
+    #[error("blockhash/landing window unsafe: {0}")]
+    LandingWindow(String),
+    /// A mint involved in the plan is not on the configured mint allowlist;
+    /// the payload is the offending mint (base58 string).
+    #[error("mint {0} not allowlisted")]
+    MintNotAllowed(String),
+    /// A pool involved in the plan is not on the configured pool allowlist;
+    /// the payload is the offending pool (base58 string).
+    #[error("pool {0} not allowlisted")]
+    PoolNotAllowed(String),
+    /// A swap would traverse more bin arrays than the configured bound.
+    #[error("bin array bound exceeded: need {need}, max {max}")]
+    BinArrayBound {
+        /// Bin arrays the quote/traversal requires for one swap leg.
+        need: usize,
+        /// Configured maximum bin arrays permitted per swap.
+        max: usize,
+    },
+    /// Observed price impact exceeds the configured per-hop cap.
+    #[error("price impact {observed_bps} bps exceeds cap {limit_bps} bps")]
+    PriceImpactLimit {
+        /// Worst observed leg price impact, in basis points.
+        observed_bps: u32,
+        /// Configured maximum permitted price impact, in basis points.
+        limit_bps: u32,
+    },
+    /// Price impact could not be measured for some legs (missing/`None`
+    /// measurement or truncated quote list); missing is never treated as 0.
+    #[error("price impact unavailable for {unknown_legs} route legs")]
+    PriceImpactUnavailable {
+        /// Number of route legs whose price impact is unknown.
+        unknown_legs: usize,
+    },
+    /// Requested priority fee exceeds the configured lamport cap.
+    #[error("priority fee {requested} exceeds cap {cap}")]
+    PriorityFeeCap {
+        /// Priority fee requested by the plan's fee ledger, in lamports.
+        requested: u64,
+        /// Configured maximum permitted priority fee, in lamports.
+        cap: u64,
+    },
+    /// Realized losses reached the configured daily loss limit.
+    #[error("daily loss limit reached: loss {loss} lamports >= limit {limit}")]
+    DailyLossLimit {
+        /// Realized loss accumulated in the current UTC-day window, in lamports.
+        loss: u64,
+        /// Configured daily loss limit, in lamports.
+        limit: u64,
+    },
+    /// Realized losses reached the configured trailing-hour loss limit.
+    #[error("hourly loss limit reached: loss {loss} lamports >= limit {limit}")]
+    HourlyLossLimit {
+        /// Net realized loss in the trailing-hour window, in lamports.
+        loss: u64,
+        /// Configured hourly loss limit, in lamports.
+        limit: u64,
+    },
+    /// The rolling trade-rate limit was reached.
+    #[error("trade rate limit reached: {count} trades in {window_ms} ms >= limit {limit}")]
+    TradeRateLimit {
+        /// Trades recorded inside the current rolling window when rejected.
+        count: u32,
+        /// Rolling window length over which `count` was measured, in ms.
+        window_ms: u64,
+        /// Configured maximum trades permitted per window.
+        limit: u32,
+    },
+    /// Post-submission reconciliation diverged from expected state/balances;
+    /// the payload describes the divergence.
+    #[error("reconciliation divergence: {0}")]
+    Reconciliation(String),
+    /// Signer/provider integrity is uncertain (state cannot be trusted to
+    /// have landed as intended); the payload describes the uncertainty.
+    #[error("signer/provider integrity uncertain: {0}")]
+    Integrity(String),
+    /// Quote parity with the pinned program/SDK version is unproven for
+    /// this pool/program, so the quote must not be trusted for execution.
+    #[error("quote parity unproven for pinned program version")]
+    ParityUnproven,
+    /// The pool is inactive or incompatible with quoting (duplicate pool in
+    /// a loop, fewer than 2 hops, missing bin arrays/ticks, curve rejection);
+    /// the payload carries the adapter/gate's specific reason.
+    #[error("pool inactive or incompatible: {0}")]
+    PoolState(String),
+    /// The oracle quote used for valuation is older than permitted.
+    #[error("oracle quote stale: age {age_ms} ms > {max_age_ms} ms")]
+    OracleStale {
+        /// Age of the oracle quote at evaluation time, in milliseconds.
+        age_ms: u64,
+        /// Maximum permitted oracle-quote age, in milliseconds.
+        max_age_ms: u64,
+    },
+    /// The oracle confidence interval is wider than permitted for valuation.
+    #[error("oracle confidence too wide: {confidence_bps} bps > {max_confidence_bps} bps")]
+    OracleConfidence {
+        /// Observed oracle confidence width, in basis points.
+        confidence_bps: u64,
+        /// Maximum permitted oracle confidence width, in basis points.
+        max_confidence_bps: u64,
+    },
+    /// Projected per-pool exposure would exceed the configured pool cap.
+    #[error("pool {pool} exposure {exposure_raw} exceeds cap {cap}")]
+    PoolExposureLimit {
+        /// Pool whose exposure cap would be exceeded (base58 string).
+        pool: String,
+        /// Projected exposure (current plus candidate amount), in raw units.
+        exposure_raw: u64,
+        /// Configured maximum permitted exposure for the pool, in raw units.
+        cap: u64,
+    },
+    /// Signer policy rejected the transaction before dispatch; the payload
+    /// carries the signer policy's rejection reason.
     #[error("signer policy rejected transaction: {0}")]
     SignerPolicyViolation(String),
 }
@@ -304,6 +653,8 @@ pub enum RejectionStage {
 }
 
 impl RejectionStage {
+    /// Stable snake_case name of this stage (`"discovery"`, `"quote"`, …),
+    /// matching the report/log vocabulary used by the scanner funnel.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Discovery => "discovery",
@@ -323,8 +674,13 @@ impl RejectionStage {
 /// preserving the original diagnostic text in `detail`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifiedRejection {
+    /// Canonical pipeline stage this rejection is attributed to.
     pub stage: RejectionStage,
+    /// Stable snake_case rejection code (report vocabulary), e.g.
+    /// `"stale_state"` or `"unclassified"`.
     pub code: &'static str,
+    /// Original diagnostic text, preserved verbatim (never reworded) from
+    /// the typed rejection or free-form source string.
     pub detail: String,
 }
 
@@ -337,10 +693,16 @@ impl ClassifiedRejection {
         }
     }
 
+    /// Build the fallback classification for text no rule matched: stage
+    /// `Quote`, code `"unclassified"`, with `detail` preserved verbatim.
+    /// Scanner code uses [`ClassifiedRejection::is_unclassified`] to keep
+    /// historical fallback handling for these.
     pub fn unclassified(detail: &str) -> Self {
         Self::new(RejectionStage::Quote, "unclassified", detail)
     }
 
+    /// True when this classification is the `unclassified` fallback (no
+    /// canonical rule matched the original rejection text).
     pub fn is_unclassified(&self) -> bool {
         self.code == "unclassified"
     }

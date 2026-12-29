@@ -1,0 +1,20 @@
+[package]
+name = "notifier"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Telegram notifications extracted from the bot hot path: pure formatting, bounded non-blocking delivery worker, periodic/dedup reporter and dashboard poller"
+
+[[bin]]
+name = "notifier"
+path = "src/main.rs"
+
+[dependencies]
+arb-executor = { workspace = true }
+arb-strategy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ureq = { workspace = true }

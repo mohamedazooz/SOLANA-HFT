@@ -70,8 +70,9 @@ pub fn clamp_pages(pages: u32) -> u32 {
 }
 
 /// Every directed two-pool loop for a mint pair that has a flash reserve.
-/// Cross-venue directions are emitted before same-venue ones. Nothing after
-/// this list is dropped for report size or an exact-quote cap.
+/// Deepest pairs (by weaker-pool rank) are emitted first; cross-venue pairs
+/// win ties. Nothing after this list is dropped for report size or an
+/// exact-quote cap.
 /// This compatibility API remains exhaustive for bot/bootstrap callers.
 #[allow(dead_code)]
 pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> Vec<TwoLegLoop> {
@@ -79,9 +80,12 @@ pub fn two_leg_loops(pools: &[InventoryPool], reserves: &[InventoryReserve]) -> 
 }
 
 /// Bounded scanner candidate generation. Mint-pair groups and pools within each
-/// group are visited by descending aggregate/liquidity rank; cross-venue pairs
-/// are emitted before same-venue pairs. The limit applies during combination
-/// enumeration, not after materializing the full Cartesian product.
+/// group are visited by descending aggregate/liquidity rank; pairs within a
+/// group are emitted by descending bottleneck depth (the weaker pool's rank),
+/// then descending aggregate depth, with cross-venue pairs first only when
+/// depth ties — so a bounded loop budget keeps the deepest pairs instead of
+/// spending it on shallow cross-venue pairs. The limit applies during
+/// combination enumeration, not after materializing the full Cartesian product.
 pub fn two_leg_loops_bounded(
     pools: &[InventoryPool],
     reserves: &[InventoryReserve],
@@ -117,7 +121,29 @@ pub fn two_leg_loops_bounded(
                     .then(a.key.cmp(&b.key))
             });
             let bottleneck_rank = group.get(1).map(|pool| pool.rank).unwrap_or(0);
-            (pair, group, aggregate_rank, bottleneck_rank)
+            // Depth-first pair emission order for this group: bottleneck
+            // (weaker-pool) rank desc, aggregate rank desc, cross-venue
+            // before same-venue on ties, then index order for determinism.
+            let mut pair_order: Vec<(usize, usize)> = Vec::new();
+            for i in 0..group.len() {
+                pair_order.extend(((i + 1)..group.len()).map(|j| (i, j)));
+            }
+            pair_order.sort_by(|&(i1, j1), &(i2, j2)| {
+                let (a1, b1) = (group[i1], group[j1]);
+                let (a2, b2) = (group[i2], group[j2]);
+                b2.rank
+                    .min(a2.rank)
+                    .cmp(&b1.rank.min(a1.rank))
+                    .then_with(|| {
+                        b2.rank
+                            .saturating_add(a2.rank)
+                            .cmp(&b1.rank.saturating_add(a1.rank))
+                    })
+                    .then_with(|| (a2.dex != b2.dex).cmp(&(a1.dex != b1.dex)))
+                    .then_with(|| i1.cmp(&i2))
+                    .then_with(|| j1.cmp(&j2))
+            });
+            (pair, group, aggregate_rank, bottleneck_rank, pair_order)
         })
         .collect::<Vec<_>>();
     ordered_groups.sort_by(|left, right| {
@@ -133,7 +159,7 @@ pub fn two_leg_loops_bounded(
     let mut seen: HashSet<(Pubkey, Pubkey, Pubkey, Pubkey)> = HashSet::new();
     for reserve_round in 0..max_reserves_per_mint {
         let mut emitted_in_round = false;
-        for ((mint_x, mint_y), group, _, _) in &ordered_groups {
+        for ((mint_x, mint_y), group, _, _, pair_order) in &ordered_groups {
             if out.len() >= max_loops {
                 return out;
             }
@@ -149,36 +175,29 @@ pub fn two_leg_loops_bounded(
             if rx.is_none() && ry.is_none() {
                 continue;
             }
-            for cross_dex_only in [true, false] {
-                for i in 0..group.len() {
-                    for j in (i + 1)..group.len() {
-                        let a = group[i];
-                        let b = group[j];
-                        if (a.dex != b.dex) != cross_dex_only {
-                            continue;
-                        }
-                        if let Some(reserve) = rx {
-                            emitted_in_round = true;
-                            push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, a, b);
-                            if out.len() >= max_loops {
-                                return out;
-                            }
-                            push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, b, a);
-                            if out.len() >= max_loops {
-                                return out;
-                            }
-                        }
-                        if let Some(reserve) = ry {
-                            emitted_in_round = true;
-                            push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, a, b);
-                            if out.len() >= max_loops {
-                                return out;
-                            }
-                            push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, b, a);
-                            if out.len() >= max_loops {
-                                return out;
-                            }
-                        }
+            for &(i, j) in pair_order {
+                let a = group[i];
+                let b = group[j];
+                if let Some(reserve) = rx {
+                    emitted_in_round = true;
+                    push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, a, b);
+                    if out.len() >= max_loops {
+                        return out;
+                    }
+                    push_loop(&mut out, &mut seen, reserve, *mint_x, *mint_y, b, a);
+                    if out.len() >= max_loops {
+                        return out;
+                    }
+                }
+                if let Some(reserve) = ry {
+                    emitted_in_round = true;
+                    push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, a, b);
+                    if out.len() >= max_loops {
+                        return out;
+                    }
+                    push_loop(&mut out, &mut seen, reserve, *mint_y, *mint_x, b, a);
+                    if out.len() >= max_loops {
+                        return out;
                     }
                 }
             }
@@ -695,6 +714,7 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         }));
     }
     let pages = clamp_pages(max_pages);
+    let filters = pool_scan_filters_from_env();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
@@ -706,6 +726,7 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         "Meteora-DLMM",
         pages,
         100,
+        &filters,
         &mut pools,
     )?;
     fetch_meteora_pages(
@@ -714,10 +735,28 @@ pub fn fetch_and_write(path: &str, max_pages: u32, cluster: Cluster) -> ArbResul
         "DAMM-V2",
         pages,
         100,
+        &filters,
         &mut pools,
     )?;
-    fetch_raydium_pages(&agent, "concentrated", pages, &mut pools)?;
-    fetch_raydium_pages(&agent, "standard", pages, &mut pools)?;
+    // Newer venue inventory endpoints are best-effort additions to the
+    // established DLMM/DAMM-v2/Raydium universe: an outage there warns and
+    // continues rather than discarding the whole refresh, mirroring the
+    // try/catch fallback in `apps/bot/scripts/scan_multi.ps1`.
+    if let Err(error) = fetch_meteora_pages(
+        &agent,
+        "https://dlmm-pro.datapi.meteora.ag/pools",
+        "DLMM-Pro",
+        pages,
+        100,
+        &filters,
+        &mut pools,
+    ) {
+        tracing::warn!(%error, "DLMM-Pro inventory unavailable; continuing without it");
+    }
+    if let Err(error) = fetch_damm_v1_pages(&agent, pages, &filters, &mut pools) {
+        tracing::warn!(%error, "DAMM-V1 inventory unavailable; continuing without it");
+    }
+    fetch_raydium_all_pages(&agent, pages, &filters, &mut pools)?;
     let reserves = fetch_kamino_reserves(&agent)?;
     if pools.is_empty() {
         return Err(ArbError::Config(ConfigError::InvalidValue {
@@ -938,6 +977,7 @@ fn process_meteora_page(
     dex: &str,
     page: u32,
     page_size: u32,
+    filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
 ) -> ArbResult<bool> {
     let rows = body["data"].as_array().ok_or_else(|| {
@@ -953,7 +993,13 @@ fn process_meteora_page(
         if row["is_blacklisted"].as_bool() == Some(true) {
             continue;
         }
-        let Some(pool) = pool_from_meteora(row, dex) else {
+        // DLMM-Pro rows carry `swap_enabled`; a disabled pool can never be
+        // quoted, so it never enters the inventory. Rows without the field
+        // (classic DLMM/DAMM-v2 payloads) are unaffected.
+        if row["swap_enabled"].as_bool() == Some(false) {
+            continue;
+        }
+        let Some(pool) = pool_from_meteora(row, dex, filters) else {
             continue;
         };
         out.push(pool);
@@ -967,6 +1013,7 @@ fn fetch_meteora_pages(
     dex: &str,
     pages: u32,
     page_size: u32,
+    filters: &PoolScanFilters,
     out: &mut Vec<InventoryPool>,
 ) -> ArbResult<()> {
     let mut reached_terminal_page = false;
@@ -976,7 +1023,7 @@ fn fetch_meteora_pages(
         // failed page. Callers must retain the previous snapshot and report
         // incomplete discovery rather than presenting a partial universe.
         let body = get_json(agent, &url)?;
-        if process_meteora_page(&body, dex, page, page_size, out)? {
+        if process_meteora_page(&body, dex, page, page_size, filters, out)? {
             reached_terminal_page = true;
             break;
         }
@@ -992,11 +1039,16 @@ fn fetch_meteora_pages(
     Ok(())
 }
 
-fn pool_from_meteora(row: &Value, dex: &str) -> Option<InventoryPool> {
+fn pool_from_meteora(row: &Value, dex: &str, filters: &PoolScanFilters) -> Option<InventoryPool> {
     let key = Pubkey::from_str(row["address"].as_str()?).ok()?;
     let mint_x = Pubkey::from_str(row["token_x"]["address"].as_str()?).ok()?;
     let mint_y = Pubkey::from_str(row["token_y"]["address"].as_str()?).ok()?;
     if mint_x == mint_y {
+        return None;
+    }
+    let tvl = json_decimal_scaled(&row["tvl"], 0);
+    let volume_24h = optional_decimal_scaled(&row["volume"]["24h"], 0);
+    if !pool_passes_filters(tvl, volume_24h, None, filters) {
         return None;
     }
     Some(InventoryPool {
@@ -1004,56 +1056,314 @@ fn pool_from_meteora(row: &Value, dex: &str) -> Option<InventoryPool> {
         mint_x,
         mint_y,
         dex: dex.to_string(),
-        rank: json_u128(&row["tvl"]),
+        rank: depth_rank(tvl.unwrap_or_default()),
     })
 }
 
-fn fetch_raydium_pages(
-    agent: &ureq::Agent,
-    pool_type: &str,
-    pages: u32,
-    out: &mut Vec<InventoryPool>,
-) -> ArbResult<()> {
-    let mut reached_terminal_page = false;
-    for page in 1..=pages {
-        let url = format!(
-            "https://api-v3.raydium.io/pools/info/list?poolType={pool_type}&poolSortField=liquidity&sortType=desc&pageSize=100&page={page}"
-        );
-        // Pagination failures and a configured page cap reached before the
-        // upstream terminal marker are fatal; never export truncated coverage.
-        let body = get_json(agent, &url)?;
-        let rows = body["data"]["data"].as_array().ok_or_else(|| {
-            ArbError::Config(ConfigError::InvalidValue {
-                field: "DISCOVERY_INVENTORY_FILE",
-                reason: format!("Raydium {pool_type} page {page} did not contain data.data"),
-            })
-        })?;
-        if rows.is_empty() {
-            reached_terminal_page = true;
-            break;
-        }
-        for row in rows {
-            if let Some(pool) = pool_from_raydium(row) {
-                out.push(pool);
-            }
-        }
-        if body["data"]["hasNextPage"].as_bool() == Some(false) || rows.len() < 100 {
-            reached_terminal_page = true;
-            break;
+/// Configurable discovery-quality filters shared by every venue inventory
+/// source (REST metadata only; exact quotes remain authoritative). The
+/// defaults select DEEP pools: TVL >= $50,000 and 24h volume >= $5,000, pool
+/// fee <= 250 bps. Rationale relative to the previous $2,000/$500 floors
+/// (mirrored in `apps/bot/scripts/scan_multi.ps1` — update that script's
+/// parameter defaults to match): a $2,000-TVL pool holds only ~$1,000 per
+/// side when balanced, so even a $1,000 borrow moves its price ~50%+ and
+/// cannot support a profitable flash-loan size after fees; $50,000 TVL
+/// (~$25,000 per side balanced) absorbs a $5,000–$10,000 borrow at
+/// 20–40% per-side depth, which is the smallest size at which post-fee
+/// spreads routinely survive. The $5,000/day volume floor (10x the old
+/// floor) keeps purely dormant pools out without excluding quiet-but-deep
+/// majors whose TVL dwarfs the floor. Environment overrides (same names as
+/// before): `SCAN_MIN_POOL_TVL_USD`, `SCAN_MIN_VOLUME_24H_USD`,
+/// `SCAN_MAX_POOL_FEE_BPS`; setting a floor env var to `0` disables that
+/// boundary, including the missing-TVL rejection below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolScanFilters {
+    pub min_tvl_usd: u128,
+    pub min_volume_24h_usd: u128,
+    pub max_pool_fee_bps: u128,
+}
+
+impl Default for PoolScanFilters {
+    fn default() -> Self {
+        Self {
+            min_tvl_usd: 50_000,
+            min_volume_24h_usd: 5_000,
+            max_pool_fee_bps: 250,
         }
     }
-    if !reached_terminal_page {
-        return Err(ArbError::Config(ConfigError::InvalidValue {
-            field: "DISCOVERY_INVENTORY_FILE",
-            reason: format!(
-                "Raydium {pool_type} page cap {pages} reached before hasNextPage=false; increase max_pages or set it to 0 for exhaustive discovery"
-            ),
-        }));
+}
+
+fn parse_env_u128(name: &str, default: u128) -> u128 {
+    parse_env_u128_value(std::env::var(name).ok(), default)
+}
+
+/// Pure core of [`parse_env_u128`] so env-override semantics are unit-testable
+/// without mutating process-global environment shared by parallel tests.
+fn parse_env_u128_value(raw: Option<String>, default: u128) -> u128 {
+    let Some(raw) = raw else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    // Accept plain integers and decimal strings; fractional dollars truncate.
+    let whole = trimmed.split('.').next().unwrap_or_default();
+    whole.parse::<u128>().unwrap_or(default)
+}
+
+pub fn pool_scan_filters_from_env() -> PoolScanFilters {
+    let defaults = PoolScanFilters::default();
+    PoolScanFilters {
+        min_tvl_usd: parse_env_u128("SCAN_MIN_POOL_TVL_USD", defaults.min_tvl_usd),
+        min_volume_24h_usd: parse_env_u128("SCAN_MIN_VOLUME_24H_USD", defaults.min_volume_24h_usd),
+        max_pool_fee_bps: parse_env_u128("SCAN_MAX_POOL_FEE_BPS", defaults.max_pool_fee_bps),
+    }
+}
+
+/// A present field below/above its configured boundary rejects the row.
+/// TVL is the depth signal, so fail-closed applies to it specifically: when
+/// a positive TVL floor is configured, a row with NO reported TVL is
+/// rejected — unknown depth is not deep depth, and such rows also carry
+/// rank 0 everywhere downstream. (Setting `SCAN_MIN_POOL_TVL_USD=0`
+/// disables both the floor and this rejection.) Absent volume/fee fields
+/// never reject: they are not depth signals, and some venue payloads omit
+/// them for pools whose TVL is reported normally.
+fn pool_passes_filters(
+    tvl_usd: Option<u128>,
+    volume_24h_usd: Option<u128>,
+    fee_bps: Option<u128>,
+    filters: &PoolScanFilters,
+) -> bool {
+    if tvl_usd.is_none() && filters.min_tvl_usd > 0 {
+        return false;
+    }
+    if tvl_usd.is_some_and(|tvl| tvl < filters.min_tvl_usd) {
+        return false;
+    }
+    if volume_24h_usd.is_some_and(|volume| volume < filters.min_volume_24h_usd) {
+        return false;
+    }
+    if fee_bps.is_some_and(|fee| fee > filters.max_pool_fee_bps) {
+        return false;
+    }
+    true
+}
+
+/// Discovery-only ordering metadata (never a profit/sizing input): the pool's
+/// reported TVL itself, i.e. depth in USD. Ranking is depth-first so every
+/// downstream cap (`keep_most_liquid`, per-pair/per-route caps, bounded loop
+/// budgets) retains the deepest pools when budgets bind. Volume deliberately
+/// contributes nothing: the previous `TVL + min(volume, 4*TVL)` rank let a
+/// shallow hyper-active pool (e.g. $30k TVL) outrank a pool 3x deeper
+/// ($100k TVL), spending subscription/quote budget on pools that cannot
+/// absorb profitable borrow sizes. Activity is still enforced as an
+/// admission floor (`min_volume_24h_usd`), not as rank inflation. Missing
+/// TVL maps to rank 0 = unknown depth, which sorts last at every cap.
+fn depth_rank(tvl_usd: u128) -> u128 {
+    tvl_usd
+}
+
+/// Parse a JSON number/string as an unsigned decimal scaled by
+/// `10^scale_digits`, truncating extra fractional digits. Absent, negative,
+/// or unparsable values yield `None` (the unit-aware helpers below map that
+/// to "field not measured" rather than zero). Integer-only arithmetic; no
+/// floating point is involved at any scale.
+fn optional_decimal_scaled(value: &Value, scale_digits: u32) -> Option<u128> {
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_string(),
+        _ => return None,
+    };
+    if text.is_empty() || text.starts_with('-') {
+        return None;
+    }
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (text.as_str(), ""),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    if !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole_value: u128 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let scale = 10u128.checked_pow(scale_digits)?;
+    let mut scaled = whole_value.checked_mul(scale)?;
+    if scale_digits > 0 && !fraction.is_empty() {
+        let kept: String = fraction.chars().take(scale_digits as usize).collect();
+        let mut fraction_value: u128 = kept.parse().ok()?;
+        // Right-pad when the payload carries fewer digits than the scale.
+        for _ in kept.len()..scale_digits as usize {
+            fraction_value = fraction_value.checked_mul(10)?;
+        }
+        scaled = scaled.checked_add(fraction_value)?;
+    }
+    Some(scaled)
+}
+
+fn json_decimal_scaled(value: &Value, scale_digits: u32) -> Option<u128> {
+    optional_decimal_scaled(value, scale_digits)
+}
+
+/// Raydium v3 `feeRate` normalization to bps. Payloads encode the fee either
+/// as a fraction (<= 1, e.g. 0.0025) or as a bps-scale number (e.g. 25);
+/// both describe the same quantity, so the filter compares like with like.
+fn raydium_fee_bps(row: &Value) -> Option<u128> {
+    let scaled = optional_decimal_scaled(&row["feeRate"], 4)?;
+    if scaled <= 10_000 {
+        Some(scaled)
+    } else {
+        Some(scaled / 10_000)
+    }
+}
+
+fn fetch_damm_v1_pages(
+    agent: &ureq::Agent,
+    pages: u32,
+    filters: &PoolScanFilters,
+    out: &mut Vec<InventoryPool>,
+) -> ArbResult<()> {
+    // DAMM v1 search API: 0-indexed pages, fixed size 200, TVL descending.
+    let mut seen: HashSet<Pubkey> = out.iter().map(|pool| pool.key).collect();
+    for page in 0..pages {
+        let url = format!(
+            "https://damm-api.meteora.ag/pools/search?page={page}&size=200&sort_key=tvl&order_by=desc"
+        );
+        let body = get_json(agent, &url)?;
+        let rows = body["data"]
+            .as_array()
+            .or_else(|| body["pools"].as_array())
+            .or_else(|| body.as_array());
+        let Some(rows) = rows else {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!("DAMM-V1 page {page} did not contain a pools array"),
+            }));
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for row in rows {
+            if let Some(pool) = pool_from_damm_v1(row, filters) {
+                if seen.insert(pool.key) {
+                    out.push(pool);
+                }
+            }
+        }
+        if rows.len() < 200 {
+            return Ok(());
+        }
+    }
+    Err(ArbError::Config(ConfigError::InvalidValue {
+        field: "DISCOVERY_INVENTORY_FILE",
+        reason: format!(
+            "DAMM-V1 page cap {pages} reached before a short page; increase max_pages or set it to 0 for exhaustive discovery"
+        ),
+    }))
+}
+
+fn pool_from_damm_v1(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
+    // ConstantProduct DAMM v1 only: stable-curve pools are rejected by the
+    // adapter at exact-quote time, so they never enter the inventory.
+    if row["pool_type"]
+        .as_str()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("stable"))
+    {
+        return None;
+    }
+    let key = Pubkey::from_str(row["pool_address"].as_str()?).ok()?;
+    let mints = row["pool_token_mints"].as_array()?;
+    if mints.len() < 2 {
+        return None;
+    }
+    let mint_x = Pubkey::from_str(mints[0].as_str()?).ok()?;
+    let mint_y = Pubkey::from_str(mints[1].as_str()?).ok()?;
+    if mint_x == mint_y {
+        return None;
+    }
+    let tvl = json_decimal_scaled(&row["pool_tvl"], 0);
+    let volume = optional_decimal_scaled(&row["trading_volume"], 0);
+    // `total_fee_pct` is a percentage: 2.5 (% ) == 250 bps, and the scaled
+    // percent value (x10^4) therefore compares against `max_bps * 100`.
+    let fee_within_cap = optional_decimal_scaled(&row["total_fee_pct"], 4)
+        .map(|pct_scaled| pct_scaled <= filters.max_pool_fee_bps.saturating_mul(100))
+        .unwrap_or(true);
+    if !fee_within_cap || !pool_passes_filters(tvl, volume, None, filters) {
+        return None;
+    }
+    Some(InventoryPool {
+        key,
+        mint_x,
+        mint_y,
+        dex: "DAMM-V1".to_string(),
+        rank: depth_rank(tvl.unwrap_or_default()),
+    })
+}
+
+fn fetch_raydium_all_pages(
+    agent: &ureq::Agent,
+    pages: u32,
+    filters: &PoolScanFilters,
+    out: &mut Vec<InventoryPool>,
+) -> ArbResult<()> {
+    // `poolType=all` under both sort orders, deduplicated by pool id: the
+    // liquidity sort surfaces deep majors, the volume sort surfaces active
+    // mid-cap pools whose TVL alone would rank below the page cutoff.
+    let mut seen: HashSet<Pubkey> = out.iter().map(|pool| pool.key).collect();
+    for pool_sort_field in ["liquidity", "volume24h"] {
+        let mut reached_terminal_page = false;
+        for page in 1..=pages {
+            let url = format!(
+                "https://api-v3.raydium.io/pools/info/list?poolType=all&poolSortField={pool_sort_field}&sortType=desc&pageSize=100&page={page}"
+            );
+            // Pagination failures and a configured page cap reached before the
+            // upstream terminal marker are fatal; never export truncated coverage.
+            let body = get_json(agent, &url)?;
+            let rows = body["data"]["data"].as_array().ok_or_else(|| {
+                ArbError::Config(ConfigError::InvalidValue {
+                    field: "DISCOVERY_INVENTORY_FILE",
+                    reason: format!(
+                        "Raydium all/{pool_sort_field} page {page} did not contain data.data"
+                    ),
+                })
+            })?;
+            if rows.is_empty() {
+                reached_terminal_page = true;
+                break;
+            }
+            for row in rows {
+                if let Some(pool) = pool_from_raydium(row, filters) {
+                    if seen.insert(pool.key) {
+                        out.push(pool);
+                    }
+                }
+            }
+            if body["data"]["hasNextPage"].as_bool() == Some(false) || rows.len() < 100 {
+                reached_terminal_page = true;
+                break;
+            }
+        }
+        if !reached_terminal_page {
+            return Err(ArbError::Config(ConfigError::InvalidValue {
+                field: "DISCOVERY_INVENTORY_FILE",
+                reason: format!(
+                    "Raydium all/{pool_sort_field} page cap {pages} reached before hasNextPage=false; increase max_pages or set it to 0 for exhaustive discovery"
+                ),
+            }));
+        }
     }
     Ok(())
 }
 
-fn pool_from_raydium(row: &Value) -> Option<InventoryPool> {
+fn pool_from_raydium(row: &Value, filters: &PoolScanFilters) -> Option<InventoryPool> {
     let key = Pubkey::from_str(row["id"].as_str()?).ok()?;
     let program = Pubkey::from_str(row["programId"].as_str()?).ok()?;
     let mint_x = Pubkey::from_str(row["mintA"]["address"].as_str()?).ok()?;
@@ -1065,15 +1375,42 @@ fn pool_from_raydium(row: &Value) -> Option<InventoryPool> {
         "Raydium-CLMM"
     } else if program == RaydiumCpmmAdapter::DEFAULT_PROGRAM_ID {
         "Raydium-CPMM"
+    } else if program == AmmV4Adapter::DEFAULT_PROGRAM_ID {
+        "Raydium-AMMv4"
+    } else if program == StableAdapter::DEFAULT_PROGRAM_ID {
+        "Raydium-Stable"
     } else {
         return None;
     };
+    // AMM v4 / Stable adapters quote classic SPL mints only (fail-closed at
+    // exact-quote time on Token-2022 owners), so Token-2022-mint pools on
+    // those two programs are excluded at discovery. CLMM/CPMM adapters are
+    // Token-2022 aware and keep their pools.
+    if matches!(dex, "Raydium-AMMv4" | "Raydium-Stable") {
+        let token_2022 = arb_config::pins::token_2022_program_id();
+        let mint_a_is_2022 = row["mintA"]["programId"]
+            .as_str()
+            .and_then(|raw| Pubkey::from_str(raw).ok())
+            == Some(token_2022);
+        let mint_b_is_2022 = row["mintB"]["programId"]
+            .as_str()
+            .and_then(|raw| Pubkey::from_str(raw).ok())
+            == Some(token_2022);
+        if mint_a_is_2022 || mint_b_is_2022 {
+            return None;
+        }
+    }
+    let tvl = json_decimal_scaled(&row["tvl"], 0);
+    let volume_24h = optional_decimal_scaled(&row["day"]["volume"], 0);
+    if !pool_passes_filters(tvl, volume_24h, raydium_fee_bps(row), filters) {
+        return None;
+    }
     Some(InventoryPool {
         key,
         mint_x,
         mint_y,
         dex: dex.to_string(),
-        rank: json_u128(&row["tvl"]),
+        rank: depth_rank(tvl.unwrap_or_default()),
     })
 }
 
@@ -1177,6 +1514,14 @@ fn fetch_kamino_reserves(agent: &ureq::Agent) -> ArbResult<Vec<InventoryReserve>
 mod tests {
     use super::*;
 
+    fn no_filters() -> PoolScanFilters {
+        PoolScanFilters {
+            min_tvl_usd: 0,
+            min_volume_24h_usd: 0,
+            max_pool_fee_bps: u128::MAX,
+        }
+    }
+
     fn pool(key: Pubkey, mint_x: Pubkey, mint_y: Pubkey, dex: &str) -> InventoryPool {
         InventoryPool {
             key,
@@ -1244,7 +1589,7 @@ mod tests {
             "hasNextPage": false,
         });
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 100, &mut out)
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 100, &no_filters(), &mut out)
             .expect("terminal page parses");
         assert!(terminal, "hasNextPage=false must mark the page terminal");
         assert_eq!(
@@ -1263,7 +1608,7 @@ mod tests {
             "hasNextPage": true,
         });
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 2, 100, &mut out)
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 2, 100, &no_filters(), &mut out)
             .expect("short page parses");
         assert!(
             terminal,
@@ -1281,8 +1626,8 @@ mod tests {
             .collect();
         let body = json!({"data": rows, "hasNextPage": true});
         let mut out = Vec::new();
-        let terminal =
-            process_meteora_page(&body, "Meteora-DLMM", 1, 3, &mut out).expect("full page parses");
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 1, 3, &no_filters(), &mut out)
+            .expect("full page parses");
         assert!(
             !terminal,
             "a full page with hasNextPage=true is not terminal"
@@ -1294,7 +1639,7 @@ mod tests {
     fn meteora_empty_page_is_terminal_without_rows() {
         let body = json!({"data": [], "hasNextPage": true});
         let mut out = Vec::new();
-        let terminal = process_meteora_page(&body, "Meteora-DLMM", 3, 100, &mut out)
+        let terminal = process_meteora_page(&body, "Meteora-DLMM", 3, 100, &no_filters(), &mut out)
             .expect("empty page parses");
         assert!(terminal, "an empty page is terminal");
         assert!(out.is_empty());
@@ -1316,11 +1661,11 @@ mod tests {
             "hasNextPage": false,
         });
         let mut out = Vec::new();
-        let terminal1 =
-            process_meteora_page(&page1, "Meteora-DLMM", 1, 3, &mut out).expect("page 1 parses");
+        let terminal1 = process_meteora_page(&page1, "Meteora-DLMM", 1, 3, &no_filters(), &mut out)
+            .expect("page 1 parses");
         assert!(!terminal1);
-        let terminal2 =
-            process_meteora_page(&page2, "Meteora-DLMM", 2, 3, &mut out).expect("page 2 parses");
+        let terminal2 = process_meteora_page(&page2, "Meteora-DLMM", 2, 3, &no_filters(), &mut out)
+            .expect("page 2 parses");
         assert!(terminal2);
         assert_eq!(
             out.len(),
@@ -1333,7 +1678,9 @@ mod tests {
     fn meteora_page_without_data_array_is_an_error() {
         let body = json!({"hasNextPage": false});
         let mut out = Vec::new();
-        assert!(process_meteora_page(&body, "Meteora-DLMM", 1, 100, &mut out).is_err());
+        assert!(
+            process_meteora_page(&body, "Meteora-DLMM", 1, 100, &no_filters(), &mut out).is_err()
+        );
     }
 
     #[test]
@@ -1382,6 +1729,242 @@ mod tests {
         assert_eq!(classify_dex(&row).as_deref(), Some("Raydium-Stable"));
         let hinted = json!({"dex": "Raydium-Stable"});
         assert_eq!(classify_dex(&hinted).as_deref(), Some("Raydium-Stable"));
+    }
+
+    #[test]
+    fn raydium_pool_from_accepts_amm_v4_and_stable_and_skips_token_2022_on_them() {
+        let filters = no_filters();
+        let mk = |program: &str, mint_a_program: &str| {
+            json!({
+                "id": Pubkey::new_unique().to_string(),
+                "programId": program,
+                "mintA": {"address": Pubkey::new_unique().to_string(), "programId": mint_a_program},
+                "mintB": {"address": Pubkey::new_unique().to_string(), "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"},
+                "tvl": "10000",
+                "day": {"volume": "10000"},
+            })
+        };
+        let amm_v4 = pool_from_raydium(
+            &mk(
+                &AmmV4Adapter::DEFAULT_PROGRAM_ID.to_string(),
+                "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            ),
+            &filters,
+        )
+        .expect("classic AMMv4 pool accepted");
+        assert_eq!(amm_v4.dex, "Raydium-AMMv4");
+        assert_eq!(amm_v4.rank, 10_000, "rank = tvl (depth only, no volume)");
+        let stable = pool_from_raydium(
+            &mk(
+                &StableAdapter::DEFAULT_PROGRAM_ID.to_string(),
+                "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            ),
+            &filters,
+        )
+        .expect("classic Stable pool accepted");
+        assert_eq!(stable.dex, "Raydium-Stable");
+        assert!(
+            pool_from_raydium(
+                &mk(
+                    &AmmV4Adapter::DEFAULT_PROGRAM_ID.to_string(),
+                    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                ),
+                &filters,
+            )
+            .is_none(),
+            "Token-2022 mint on classic-only AMMv4 must be skipped"
+        );
+        assert!(
+            pool_from_raydium(
+                &mk(
+                    &RaydiumClmmAdapter::DEFAULT_PROGRAM_ID.to_string(),
+                    "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                ),
+                &filters,
+            )
+            .is_some(),
+            "Token-2022 mint on CLMM (Token-2022 aware adapter) is kept"
+        );
+    }
+
+    #[test]
+    fn raydium_pool_filters_apply_tvl_volume_and_fee_boundaries() {
+        let filters = PoolScanFilters::default();
+        let row = json!({
+            "id": Pubkey::new_unique().to_string(),
+            "programId": RaydiumClmmAdapter::DEFAULT_PROGRAM_ID.to_string(),
+            "mintA": {"address": Pubkey::new_unique().to_string(), "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"},
+            "mintB": {"address": Pubkey::new_unique().to_string(), "programId": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"},
+            "tvl": "100000",
+            "day": {"volume": "10000"},
+            "feeRate": 2500,
+        });
+        assert!(
+            pool_from_raydium(&row, &filters).is_none(),
+            "2500 bps fee exceeds the 250 bps cap"
+        );
+        let mut cheap = row.clone();
+        cheap["feeRate"] = json!(0.0025);
+        assert!(
+            pool_from_raydium(&cheap, &filters).is_some(),
+            "0.0025 fraction == 25 bps passes the cap"
+        );
+        let mut low_tvl = cheap.clone();
+        low_tvl["tvl"] = json!("100");
+        assert!(
+            pool_from_raydium(&low_tvl, &filters).is_none(),
+            "tvl below the $50,000 deep-pool floor is filtered"
+        );
+    }
+
+    #[test]
+    fn damm_v1_pool_from_keeps_constant_product_and_applies_fee_cap() {
+        let filters = PoolScanFilters::default();
+        let row = json!({
+            "pool_address": Pubkey::new_unique().to_string(),
+            "pool_token_mints": [Pubkey::new_unique().to_string(), Pubkey::new_unique().to_string()],
+            "pool_tvl": "60000",
+            "trading_volume": "10000",
+            "total_fee_pct": 0.25,
+            "pool_type": "constantProduct",
+        });
+        let pool = pool_from_damm_v1(&row, &filters).expect("CP DAMM-V1 pool accepted");
+        assert_eq!(pool.dex, "DAMM-V1");
+        assert_eq!(pool.rank, 60_000, "rank = tvl (depth only, no volume)");
+        let mut stable = row.clone();
+        stable["pool_type"] = json!("Stable");
+        assert!(pool_from_damm_v1(&stable, &filters).is_none());
+        let mut pricey = row;
+        pricey["total_fee_pct"] = json!(3.0);
+        assert!(
+            pool_from_damm_v1(&pricey, &filters).is_none(),
+            "3.0% == 300 bps exceeds the 250 bps cap"
+        );
+    }
+
+    #[test]
+    fn depth_rank_is_tvl_only_so_deeper_pools_always_outrank_active_shallow_ones() {
+        // Under the old TVL + min(volume, 4*TVL) rank the $10k pool below
+        // would have scored 50_000 and outranked the $40k pool's 40_000.
+        // Depth-only ranking keeps the deeper pool first under every cap.
+        assert_eq!(depth_rank(40_000), 40_000);
+        assert!(depth_rank(40_000) > depth_rank(10_000));
+        assert_eq!(depth_rank(0), 0, "missing TVL = unknown depth = rank 0");
+    }
+
+    #[test]
+    fn deep_default_filters_reject_shallow_and_unknown_depth_pools() {
+        let filters = PoolScanFilters::default();
+        assert_eq!(filters.min_tvl_usd, 50_000);
+        assert_eq!(filters.min_volume_24h_usd, 5_000);
+        // (i) Shallow pools below the deep defaults are excluded, at and
+        // below each boundary.
+        assert!(!pool_passes_filters(
+            Some(49_999),
+            Some(10_000),
+            None,
+            &filters
+        ));
+        assert!(!pool_passes_filters(Some(2_000), Some(500), None, &filters));
+        assert!(!pool_passes_filters(
+            Some(50_000),
+            Some(4_999),
+            None,
+            &filters
+        ));
+        assert!(pool_passes_filters(
+            Some(50_000),
+            Some(5_000),
+            None,
+            &filters
+        ));
+        // Unknown depth (no reported TVL) is not treated as deep.
+        assert!(!pool_passes_filters(None, Some(10_000), None, &filters));
+        assert!(!pool_passes_filters(None, None, None, &filters));
+        // Absent volume is not a depth signal and still never rejects.
+        assert!(pool_passes_filters(Some(50_000), None, None, &filters));
+    }
+
+    #[test]
+    fn env_override_still_disables_or_lowers_the_deep_floors() {
+        // (iii) Same env names/semantics as before, via the pure parser core:
+        // explicit value wins, 0 disables, absent/garbage falls back.
+        assert_eq!(parse_env_u128_value(Some("2000".into()), 50_000), 2_000);
+        assert_eq!(parse_env_u128_value(Some("0".into()), 50_000), 0);
+        assert_eq!(
+            parse_env_u128_value(Some(" 75000.9 ".into()), 50_000),
+            75_000
+        );
+        assert_eq!(parse_env_u128_value(None, 50_000), 50_000);
+        assert_eq!(parse_env_u128_value(Some("garbage".into()), 50_000), 50_000);
+        // With the floor overridden to 0, shallow and unknown-TVL rows pass
+        // again exactly as the legacy configuration behaved.
+        let legacy = PoolScanFilters {
+            min_tvl_usd: parse_env_u128_value(Some("0".into()), 50_000),
+            min_volume_24h_usd: parse_env_u128_value(Some("500".into()), 5_000),
+            max_pool_fee_bps: 250,
+        };
+        assert!(pool_passes_filters(Some(2_000), Some(500), None, &legacy));
+        assert!(pool_passes_filters(None, Some(500), None, &legacy));
+    }
+
+    #[test]
+    fn route_universe_cap_keeps_deepest_pools_per_dex() {
+        // (ii) Under a per-DEX cap the deepest pools survive, shallow ones
+        // are cut — ranking is by depth_rank (TVL) descending.
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let mk = |rank: u128| InventoryPool {
+            key: Pubkey::new_unique(),
+            mint_x,
+            mint_y,
+            dex: "Meteora-DLMM".to_string(),
+            rank,
+        };
+        let shallow = mk(10_000);
+        let deepest = mk(500_000);
+        let middle = mk(50_000);
+        let selected =
+            select_route_universe(vec![shallow.clone(), deepest.clone(), middle.clone()], 2);
+        let keys: HashSet<Pubkey> = selected.iter().map(|p| p.key).collect();
+        assert!(keys.contains(&deepest.key) && keys.contains(&middle.key));
+        assert!(!keys.contains(&shallow.key), "shallow pool cut by the cap");
+        assert_eq!(selected[0].key, deepest.key, "deepest pool first");
+    }
+
+    #[test]
+    fn bounded_two_leg_loops_emit_deepest_pair_first_under_budget() {
+        // (ii) Bottleneck depth beats the old cross-venue-first emission:
+        // the deep same-venue pair (300k/200k) is emitted before shallow
+        // cross-venue pairs involving the 100k pool, so a 2-loop budget
+        // retains the deepest pair.
+        let mint_x = Pubkey::new_unique();
+        let mint_y = Pubkey::new_unique();
+        let mk = |dex: &str, rank: u128| InventoryPool {
+            key: Pubkey::new_unique(),
+            mint_x,
+            mint_y,
+            dex: dex.to_string(),
+            rank,
+        };
+        let deep_a = mk("Raydium-CLMM", 300_000);
+        let deep_b = mk("Raydium-CLMM", 200_000);
+        let shallow = mk("Meteora-DLMM", 100_000);
+        let reserve = InventoryReserve {
+            key: Pubkey::new_unique(),
+            mint: mint_x,
+        };
+        let loops = two_leg_loops_bounded(
+            &[shallow.clone(), deep_b.clone(), deep_a.clone()],
+            &[reserve],
+            2,
+        );
+        assert_eq!(loops.len(), 2);
+        let mut pair: Vec<Pubkey> = vec![loops[0].pool_a, loops[0].pool_b];
+        pair.sort();
+        let mut expected = vec![deep_a.key, deep_b.key];
+        expected.sort();
+        assert_eq!(pair, expected, "deepest pair emitted first under budget");
     }
 
     #[test]

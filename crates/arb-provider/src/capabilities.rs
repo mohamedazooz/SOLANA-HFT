@@ -14,8 +14,12 @@
 /// site; it is not evidence of support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
+    /// Documentation explicitly states the feature is available.
     Supported,
+    /// Documentation explicitly states the feature is unavailable.
     Unsupported,
+    /// Documentation does not state support either way; callers must fail
+    /// conservative and never infer support from it.
     Unknown,
 }
 
@@ -23,8 +27,12 @@ pub enum Support {
 /// explicitly documented unmetered allowance is `Unlimited`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaValue {
+    /// Documented numeric limit, in the units this field describes
+    /// (requests/second, connections, or the provider's documented quota unit).
     Known(u64),
+    /// No documented value; never treated as unlimited.
     Unknown,
+    /// Explicitly documented as unmetered.
     Unlimited,
 }
 
@@ -47,8 +55,11 @@ pub struct ProviderLimits {
 /// Static documented capabilities of one provider's free tier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderCapabilities {
+    /// Documented HTTP JSON-RPC availability.
     pub http_rpc: Support,
+    /// Documented WebSocket availability; never inferred from `http_rpc`.
     pub websocket: Support,
+    /// Documented `sendTransaction` availability.
     pub transaction_submission: Support,
     /// `getMultipleAccounts` batch account retrieval.
     pub batch_account_retrieval: Support,
@@ -60,6 +71,7 @@ pub struct ProviderCapabilities {
     /// Documented method-specific rate limits, e.g. Helius
     /// `getProgramAccounts` at 5 req/s (10 credits each).
     pub method_requests_per_sec: &'static [(&'static str, u64)],
+    /// Documented free-tier rate and quota limits for this provider.
     pub limits: ProviderLimits,
     /// True when the record comes from unverified or third-party sources and
     /// must be treated as an assumption.

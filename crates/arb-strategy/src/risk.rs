@@ -23,8 +23,11 @@ pub const TRADE_WINDOW_MS: u64 = 60_000;
 /// non-mainnet tests; `0` is a literal cap of zero (never "disabled").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiskLimits {
+    /// Daily realized-loss cap in lamports. Built from config this is forced to `UNLIMITED_CAP` (daily loss limits were removed); a literal value here is a hard cap and `0` caps at zero.
     pub max_daily_loss_lamports: u64,
+    /// Trailing-hour realized-loss cap in lamports. Built from config this is forced to `UNLIMITED_CAP` (hourly loss limits were removed); a literal value here is a hard cap and `0` caps at zero.
     pub max_hourly_loss_lamports: u64,
+    /// Maximum admissions inside the trailing `TRADE_WINDOW_MS` (60 second) window.
     pub max_trades_per_minute: u32,
 }
 
@@ -68,6 +71,7 @@ impl Default for RiskLedger {
 }
 
 impl RiskLedger {
+    /// Ledger whose day window starts at `now_ms`, with daily PnL starting at zero.
     pub fn new(now_ms: u64) -> Self {
         Self {
             state: Mutex::new(RiskLedgerState {
@@ -192,10 +196,12 @@ pub struct PoolExposureLedger {
 }
 
 impl PoolExposureLedger {
+    /// Empty per-pool exposure tracker.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Reject when adding `amount` of exposure to `pool` would exceed `cap` (`UNLIMITED_CAP` always passes); does not mutate.
     pub fn check(&self, pool: &Pubkey, amount: u64, cap: u64) -> ArbResult<()> {
         if cap == UNLIMITED_CAP {
             return Ok(());
@@ -216,6 +222,7 @@ impl PoolExposureLedger {
         Ok(())
     }
 
+    /// Add `amount` (raw units) to `pool`'s recorded exposure, saturating on overflow.
     pub fn record(&self, pool: Pubkey, amount: u64) {
         let mut guard = self
             .exposure
@@ -225,6 +232,7 @@ impl PoolExposureLedger {
         *entry = entry.saturating_add(amount);
     }
 
+    /// Subtract `amount` from `pool`'s recorded exposure, saturating at zero.
     pub fn release(&self, pool: &Pubkey, amount: u64) {
         let mut guard = self
             .exposure
@@ -235,6 +243,7 @@ impl PoolExposureLedger {
         }
     }
 
+    /// Current recorded exposure of `pool` in raw units (`0` when untracked).
     pub fn exposure_raw(&self, pool: &Pubkey) -> u64 {
         let guard = self
             .exposure
@@ -270,6 +279,7 @@ struct KillSwitchInner {
 pub struct KillSwitch(Arc<KillSwitchInner>);
 
 impl KillSwitch {
+    /// Disengaged kill switch with no recorded reason and no manual latch.
     pub fn new() -> Self {
         Self::default()
     }
@@ -314,10 +324,12 @@ impl KillSwitch {
         self.0.manual_latched.load(Ordering::SeqCst)
     }
 
+    /// Whether the kill switch is currently engaged, by an automatic or manual stop.
     pub fn is_engaged(&self) -> bool {
         self.0.engaged.load(Ordering::SeqCst)
     }
 
+    /// Reason recorded for the current engagement, if any.
     pub fn reason(&self) -> Option<String> {
         self.0
             .reason
@@ -326,6 +338,7 @@ impl KillSwitch {
             .clone()
     }
 
+    /// Unix-ms time the current engagement began (`0` when never engaged).
     pub fn engaged_at_ms(&self) -> u64 {
         self.0.engaged_at_ms.load(Ordering::SeqCst)
     }
@@ -398,6 +411,7 @@ impl KillSwitch {
         false
     }
 
+    /// Shallow clone sharing the same underlying switch state (`Arc`), so engagements stay visible to every handle.
     pub fn clone_handle(&self) -> Self {
         Self(Arc::clone(&self.0))
     }
@@ -435,18 +449,22 @@ impl AdmittedExecution {
         }
     }
 
+    /// 32-byte hash of the admitted final transaction message.
     pub fn message_hash(&self) -> &[u8; 32] {
         &self.message_hash
     }
 
+    /// FNV-1a fingerprint of the admitted plan's decisive economic fields.
     pub fn plan_fingerprint(&self) -> u64 {
         self.plan_fingerprint
     }
 
+    /// Slot of the snapshot the admitted plan was evaluated against.
     pub fn snapshot_slot(&self) -> u64 {
         self.snapshot_slot
     }
 
+    /// Lamport total recorded in the admitted plan's validated fee ledger.
     pub fn fee_ledger_total_lamports(&self) -> u64 {
         self.fee_ledger_total_lamports
     }
@@ -532,12 +550,16 @@ fn ledger_component_total(
         .sum()
 }
 
+/// Deterministic admission gate binding a `RiskConfig` to a shared `KillSwitch`; it validates plans without mutating state.
 pub struct RiskGate<'a> {
+    /// Limits and allowlists enforced by this gate.
     pub config: &'a RiskConfig,
+    /// Global stop consulted before every admission decision.
     pub kill_switch: &'a KillSwitch,
 }
 
 impl<'a> RiskGate<'a> {
+    /// Gate enforcing `config` while honouring `kill_switch`.
     pub fn new(config: &'a RiskConfig, kill_switch: &'a KillSwitch) -> Self {
         Self {
             config,
@@ -818,6 +840,7 @@ impl<'a> RiskGate<'a> {
         Ok(())
     }
 
+    /// Reject `mint` when a non-empty mint allowlist does not contain it.
     pub fn admit_mint(&self, mint: &Pubkey) -> ArbResult<()> {
         if !self.config.mint_allowlist.is_empty() && !self.config.mint_allowlist.contains(mint) {
             return Err(ArbError::Risk(RiskRejection::MintNotAllowed(
@@ -827,6 +850,7 @@ impl<'a> RiskGate<'a> {
         Ok(())
     }
 
+    /// Reject `pool` when a non-empty pool allowlist does not contain it.
     pub fn admit_pool(&self, pool: &Pubkey) -> ArbResult<()> {
         if !self.config.pool_allowlist.is_empty() && !self.config.pool_allowlist.contains(pool) {
             return Err(ArbError::Risk(RiskRejection::PoolNotAllowed(
