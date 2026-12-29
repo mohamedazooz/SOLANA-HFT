@@ -122,6 +122,18 @@ pub mod pins {
     pub const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
     /// SPL Memo program (required by swap2).
     pub const MEMO_PROGRAM_ID: &str = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+    /// Meteora DAMM v1 (`dynamic-amm` 0.6.1) mainnet.
+    pub const DAMM_V1_PROGRAM_ID: &str = "Eo7WjKq67rjJQSZxS6z3YkapzY3eMj6Xy8X5EQVn5UaB";
+    /// Meteora Dynamic Vault mainnet.
+    pub const DYNAMIC_VAULT_PROGRAM_ID: &str = "24Uqj9JCLxUeoC3hGfh5W3s9FM9uCHDS2SG3LYwBpyTi";
+    /// Meteora DLMM Pro mainnet.
+    pub const DLMM_PRO_PROGRAM_ID: &str = "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n";
+    /// Raydium AMM v4 mainnet.
+    pub const RAYDIUM_AMM_V4_PROGRAM_ID: &str = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
+    /// Raydium Stable AMM mainnet.
+    pub const RAYDIUM_STABLE_PROGRAM_ID: &str = "5quBtoiQqxF9Jv6KYKctB59NT3gtJD2Y65kdnB1Uev3h";
+    /// Pump.fun AMM mainnet.
+    pub const PUMP_PROGRAM_ID: &str = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P";
 
     // Byte forms of the pinned program IDs (source of truth: the base58
     // strings above). Constructing from these constants avoids a
@@ -205,6 +217,36 @@ pub mod pins {
     /// Returns the pinned Memo program ID built from [`MEMO_PROGRAM_ID_BYTES`] (no parse-time panic).
     pub fn memo_program_id() -> Pubkey {
         Pubkey::new_from_array(MEMO_PROGRAM_ID_BYTES)
+    }
+
+    /// Returns the pinned Meteora DAMM v1 program ID (compile-time validated).
+    pub const fn damm_v1_program_id() -> Pubkey {
+        Pubkey::from_str_const(DAMM_V1_PROGRAM_ID)
+    }
+
+    /// Returns the pinned Meteora Dynamic Vault program ID (compile-time validated).
+    pub const fn dynamic_vault_program_id() -> Pubkey {
+        Pubkey::from_str_const(DYNAMIC_VAULT_PROGRAM_ID)
+    }
+
+    /// Returns the pinned Meteora DLMM Pro program ID (compile-time validated).
+    pub const fn dlmm_pro_program_id() -> Pubkey {
+        Pubkey::from_str_const(DLMM_PRO_PROGRAM_ID)
+    }
+
+    /// Returns the pinned Raydium AMM v4 program ID (compile-time validated).
+    pub const fn raydium_amm_v4_program_id() -> Pubkey {
+        Pubkey::from_str_const(RAYDIUM_AMM_V4_PROGRAM_ID)
+    }
+
+    /// Returns the pinned Raydium Stable AMM program ID (compile-time validated).
+    pub const fn raydium_stable_program_id() -> Pubkey {
+        Pubkey::from_str_const(RAYDIUM_STABLE_PROGRAM_ID)
+    }
+
+    /// Returns the pinned Pump.fun program ID (compile-time validated).
+    pub const fn pump_program_id() -> Pubkey {
+        Pubkey::from_str_const(PUMP_PROGRAM_ID)
     }
 }
 
@@ -775,6 +817,17 @@ impl Default for DiscoveryConfig {
     }
 }
 
+/// WebSocket subscription commitment level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WsCommitment {
+    /// Confirmed commitment (default safe mode).
+    #[default]
+    Confirmed,
+    /// Processed commitment (lowest latency, higher reorg exposure).
+    Processed,
+}
+
 /// Runtime loop, feed/polling, RPC timeout and cooldown, metrics-server, bundle and kill-switch settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -817,6 +870,12 @@ pub struct RuntimeConfig {
     pub kill_switch_auto_reset_after_secs: u64,
     /// Seconds the feed may stay degraded (data loss) before recovery rebuilds anyway and logs an error; `0` disables that warning path in the bot feed recovery check.
     pub max_data_loss_secs: u64,
+    /// WebSocket `accountSubscribe` commitment level (`confirmed` default, `processed` for lowest latency).
+    pub ws_commitment: WsCommitment,
+    /// Enables immediate 0ms HTTP micro-batch recovery when `bundle_live` rejects due to slot skew.
+    pub slot_skew_recovery_enabled: bool,
+    /// Maximum lagging keys fetched per cycle during 0ms slot-skew micro-batch recovery.
+    pub slot_skew_micro_batch_max: usize,
 }
 
 impl Default for RuntimeConfig {
@@ -841,6 +900,9 @@ impl Default for RuntimeConfig {
             kill_switch_file: None,
             kill_switch_auto_reset_after_secs: 0,
             max_data_loss_secs: 60,
+            ws_commitment: WsCommitment::Confirmed,
+            slot_skew_recovery_enabled: true,
+            slot_skew_micro_batch_max: 16,
         }
     }
 }
@@ -1308,6 +1370,52 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    #[test]
+    fn validate_rejects_processed_ws_commitment_on_live_modes_only() {
+        for mode in [AppMode::Production, AppMode::Canary] {
+            let mut cfg = Config {
+                app_mode: mode,
+                enable_live_submit: false,
+                ..Config::default()
+            };
+            cfg.runtime.ws_commitment = WsCommitment::Processed;
+            if mode == AppMode::Canary {
+                cfg.risk.max_trades_per_minute = CANARY_MAX_TRADES_PER_MINUTE;
+            }
+            let err = cfg
+                .validate()
+                .expect_err("processed must reject on live modes");
+            assert!(
+                err.to_string().contains("ws_commitment"),
+                "unexpected error: {err}"
+            );
+        }
+        // Shadow/read-only processed remains a legitimate latency choice.
+        for mode in [AppMode::Shadow, AppMode::ReadOnly] {
+            let mut cfg = Config {
+                app_mode: mode,
+                enable_live_submit: false,
+                ..Config::default()
+            };
+            cfg.runtime.ws_commitment = WsCommitment::Processed;
+            assert!(cfg.validate().is_ok(), "processed must pass for {mode:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_skew_micro_batch_max() {
+        for bad in [0usize, 65, 1_000] {
+            let mut cfg = read_only_config();
+            cfg.runtime.slot_skew_micro_batch_max = bad;
+            assert!(cfg.validate().is_err(), "value {bad} must reject");
+        }
+        for good in [1usize, 16, 64] {
+            let mut cfg = read_only_config();
+            cfg.runtime.slot_skew_micro_batch_max = good;
+            assert!(cfg.validate().is_ok(), "value {good} must pass");
+        }
+    }
+
     fn read_only_config() -> Config {
         Config {
             app_mode: AppMode::ReadOnly,
@@ -1573,6 +1681,7 @@ mod tests {
             "RPC_HTTP_URL",
             "SOLANA_RPC_PRIMARY",
             "SOLANA_RPC_URL",
+            "SOLANA_MAINNET_RPC_FALLBACK",
             "ALCHEMY_RPC_URL",
             "HELIUS_RPC_URL",
             "ONFINALITY_RPC_URL",
@@ -1607,6 +1716,7 @@ mod tests {
             }
             std::env::set_var("APP_MODE", "read-only");
             std::env::set_var("SOLANA_RPC_PRIMARY", "https://rpc.primary.example");
+            std::env::set_var("SOLANA_MAINNET_RPC_FALLBACK", "https://rpc.solami.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_1", "https://rpc.backup.example");
             std::env::set_var("SOLANA_RPC_FALLBACK_2", "https://rpc.backup-2.example");
             std::env::set_var(
@@ -1641,6 +1751,7 @@ mod tests {
             vec![
                 "https://rpc.backup.example",
                 "https://rpc.backup-2.example",
+                "https://rpc.solami.example",
                 "https://solana.api.onfinality.example/rpc?apikey=test"
             ]
         );

@@ -928,15 +928,15 @@ impl DexAdapter for DammV1Adapter {
             u128::from(in_token_total),
         )
         .ok();
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 && exec <= spot => {
-                let diff = spot - exec;
-                diff.checked_mul(10_000)
-                    .and_then(|scaled| scaled.checked_add(spot / 2))
-                    .map(|rounded| (rounded / spot) as i32)
-            }
-            _ => None,
-        };
+        // Pure fee-excluded reserve spot move (aligned with CPMM, DAMM v2, and Pump).
+        let price_impact_bps = in_token_total
+            .checked_add(actual_in_after_fee)
+            .zip(out_token_total.checked_sub(destination_amount_swapped))
+            .and_then(|(new_in, new_out)| {
+                let post_spot_x64 =
+                    arb_math::price_x64_from_ratio(u128::from(new_out), u128::from(new_in))?;
+                arb_math::price_impact_bps_from_prices(post_spot_x64, spot_price_x64?)
+            });
         if price_impact_bps.is_none() || execution_price_x64.is_none() {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "pool {pool}: DAMM v1 quote could not measure execution price or impact"
@@ -1416,6 +1416,8 @@ mod tests {
         assert_eq!(quote.fee_mint, fx.token_a);
         assert_eq!(quote.creator_fee, 0);
         assert!(quote.execution_price_x64.is_some());
+        // Pure reserve spot move excludes the 25 bps LP+protocol fee.
+        assert!(matches!(quote.price_impact_bps, Some(bps) if bps > 0));
         quote
             .validate_exact_in(10_000, &fx.token_a, &fx.token_b, SwapForY::X_TO_Y)
             .expect("quote passes shared exact-in validation");

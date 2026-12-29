@@ -6,7 +6,7 @@
 use arb_errors::{ArbError, ArbResult};
 use arb_executor::metrics::Metrics;
 use arb_executor::BlockhashSource;
-use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent};
+use arb_ingestion::{AccountUpdate, DataFeedProvider, FeedEvent, SubscriptionLifecycleSnapshot};
 use solana_pubkey::Pubkey;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Instant;
@@ -59,15 +59,23 @@ pub(crate) fn has_disconnect_after(events: &[FeedEvent], index: usize) -> bool {
         .any(|event| matches!(event, FeedEvent::Disconnected { .. }))
 }
 
-/// Attempts an internal HTTP snapshot rebuild when the feed is healthy and the
-/// local state is degraded/uncertain (C1/C2/C3/C5), clearing `is_uncertain()`
-/// atomically on success.
+/// Attempts an internal HTTP snapshot rebuild when the local state is
+/// degraded/uncertain (C1/C2/C3/C5), clearing `is_uncertain()` atomically
+/// on success.
+///
+/// Recovery gate (partial recovery): the Clock sysvar's shard must be live
+/// with the Clock subscription ACK-confirmed. Other shards may still be
+/// restoring — the rebuild itself is a same-provider HTTP bundle installed
+/// atomically after an epoch clear, and routes re-validate coherence at
+/// quote time, so waiting for every shard merely freezes recovery behind
+/// the slowest reconnect. `Live` is only re-entered when the Clock-shard
+/// condition still holds after the rebuild.
 pub(crate) fn try_recover_degraded(
     bot: &mut Bot,
     feed_state: &mut FeedState,
     consecutive_failures: &mut u32,
 ) -> bool {
-    if !bot.feed.is_healthy() {
+    if !bot.feed.clock_shard_live() {
         return false;
     }
     if let FeedState::Degraded { since_ms, reason } = feed_state {
@@ -88,11 +96,23 @@ pub(crate) fn try_recover_degraded(
     Metrics::inc(&bot.metrics.backpressure_rebuilds_total);
     match bot.rebuild_snapshot() {
         Ok(()) => {
-            bot.store.set_live_feed_active(true);
-            bot.mark_all_loops_dirty();
-            *feed_state = FeedState::Live;
-            *consecutive_failures = 0;
-            info!("internal HTTP snapshot rebuild succeeded; feed state restored to Live");
+            if bot.feed.clock_shard_live() {
+                bot.store.set_live_feed_active(true);
+                bot.mark_all_loops_dirty();
+                *feed_state = FeedState::Live;
+                *consecutive_failures = 0;
+                info!("internal HTTP snapshot rebuild succeeded; feed state restored to Live");
+            } else {
+                // Coherent HTTP store installed, but the live watermark
+                // cannot be re-established yet: stay degraded (quotes use
+                // the slot-spread-checked bundle path, not bundle_live).
+                bot.store.set_live_feed_active(false);
+                feed_state
+                    .degrade("rebuild succeeded but clock shard is not live; staying degraded");
+                info!(
+                    "internal HTTP snapshot rebuild succeeded; clock shard not live, staying degraded"
+                );
+            }
             false
         }
         Err(err) => {
@@ -439,6 +459,40 @@ fn drain_websocket_shards(
     Ok(())
 }
 
+/// Pure fold of per-shard subscription lifecycle snapshots: saturating sums
+/// for counters/gauges, minimum for last-notification age. Kept free of
+/// provider types so aggregation semantics are unit-testable without live
+/// sockets (shards have no test double).
+pub(crate) fn aggregate_subscription_lifecycle(
+    snapshots: &[SubscriptionLifecycleSnapshot],
+) -> SubscriptionLifecycleSnapshot {
+    let mut out = SubscriptionLifecycleSnapshot::default();
+    for snapshot in snapshots {
+        out.pending = out.pending.saturating_add(snapshot.pending);
+        out.confirmed = out.confirmed.saturating_add(snapshot.confirmed);
+        out.healthy_first_notification = out
+            .healthy_first_notification
+            .saturating_add(snapshot.healthy_first_notification);
+        out.failed_cumulative = out
+            .failed_cumulative
+            .saturating_add(snapshot.failed_cumulative);
+        out.timed_out_cumulative = out
+            .timed_out_cumulative
+            .saturating_add(snapshot.timed_out_cumulative);
+        out.duplicate_requests_suppressed = out
+            .duplicate_requests_suppressed
+            .saturating_add(snapshot.duplicate_requests_suppressed);
+        out.last_notification_age_ms = match (
+            out.last_notification_age_ms,
+            snapshot.last_notification_age_ms,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    out
+}
+
 fn last_available_shard(counts: &[usize], per_shard_limit: usize) -> Option<usize> {
     counts.iter().rposition(|count| *count < per_shard_limit)
 }
@@ -460,13 +514,19 @@ pub(crate) struct ShardedAccountFeed {
     /// long hydration burst cannot park the engine past its budget; the
     /// ingestion layer additionally bounds each acknowledgement wait.
     subscribe_deadline: Option<Instant>,
+    commitment: solana_sdk::commitment_config::CommitmentConfig,
 }
 
 impl ShardedAccountFeed {
-    pub(crate) fn connect(endpoints: Vec<String>, capacity: usize) -> ArbResult<Self> {
-        let first = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
+    pub(crate) fn connect_with_commitment(
+        endpoints: Vec<String>,
+        capacity: usize,
+        commitment: solana_sdk::commitment_config::CommitmentConfig,
+    ) -> ArbResult<Self> {
+        let first = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity_and_commitment(
             endpoints.clone(),
             capacity,
+            commitment,
         )?;
         let shard_size = clamp_ws_shard_size(
             std::env::var("WS_SHARD_SIZE")
@@ -486,6 +546,7 @@ impl ShardedAccountFeed {
                 std::env::var("WS_MAX_ACCOUNT_SUBS").ok().as_deref(),
             ),
             subscribe_deadline: None,
+            commitment,
         })
     }
 
@@ -541,9 +602,10 @@ impl ShardedAccountFeed {
             let index = match last_available_shard(&self.counts, self.shard_size) {
                 Some(index) => index,
                 None => {
-                    let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity(
+                    let shard = arb_ingestion::SolanaWebSocketProvider::connect_with_capacity_and_commitment(
                         self.endpoints.clone(),
                         self.capacity,
+                        self.commitment,
                     )?;
                     self.shards.push(shard);
                     self.counts.push(0);
@@ -628,6 +690,47 @@ impl ShardedAccountFeed {
         self.shards.iter().all(|shard| shard.is_healthy())
     }
 
+    /// Aggregated per-subscription lifecycle across shards (Pending /
+    /// Confirmed / healthy-first-notification gauges plus cumulative
+    /// Failed/TimedOut transitions). Companion to the scanner heartbeat's
+    /// per-feed sums; bot consumers use it for recovery gating and logs.
+    pub(crate) fn subscription_lifecycle_snapshot(&self) -> SubscriptionLifecycleSnapshot {
+        let snapshots: Vec<SubscriptionLifecycleSnapshot> = self
+            .shards
+            .iter()
+            .map(|shard| shard.subscription_lifecycle_snapshot())
+            .collect();
+        aggregate_subscription_lifecycle(&snapshots)
+    }
+
+    /// Total ACK-confirmed subscriptions across shards (gauge; zeroed on a
+    /// shard's session teardown). Compare with `account_subscription_count`
+    /// (intent) and the lifecycle snapshot's cumulative counters before
+    /// diagnosing a zero.
+    pub(crate) fn confirmed_subscription_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.confirmed_subscription_count())
+            .sum()
+    }
+
+    /// Partial-recovery watermark condition: the shard owning the Clock
+    /// sysvar subscription is healthy and the Clock subscription is
+    /// ACK-confirmed on its current session. Other shards may still be
+    /// restoring; HTTP recovery does not wait for them.
+    pub(crate) fn clock_shard_live(&self) -> bool {
+        let Some(&shard_index) = self.shard_by_key.get(&solana_sdk::sysvar::clock::ID) else {
+            return false;
+        };
+        let Some(shard) = self.shards.get(shard_index) else {
+            return false;
+        };
+        shard.is_healthy()
+            && shard
+                .confirmed_subscription_keys()
+                .contains(&solana_sdk::sysvar::clock::ID)
+    }
+
     pub(crate) fn describe(&self) -> String {
         format!(
             "sharded-websocket(shards={}, size={}, accounts={}/{})",
@@ -668,6 +771,7 @@ impl ShardedAccountFeed {
             shard_by_key: HashMap::new(),
             max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
             subscribe_deadline: None,
+            commitment: solana_sdk::commitment_config::CommitmentConfig::confirmed(),
         }
     }
 }
@@ -692,6 +796,43 @@ mod feed_batch_barrier_tests {
         assert_eq!(clamp_account_subscription_limit(Some("512")), 512);
         assert_eq!(clamp_account_subscription_limit(Some("20000")), 10_000);
         assert_eq!(clamp_account_subscription_limit(Some("invalid")), 1_024);
+    }
+
+    #[test]
+    fn subscription_lifecycle_aggregation_sums_and_takes_freshest_age() {
+        let snapshots = [
+            SubscriptionLifecycleSnapshot {
+                pending: 3,
+                confirmed: 10,
+                healthy_first_notification: 90,
+                failed_cumulative: 1,
+                timed_out_cumulative: 2,
+                duplicate_requests_suppressed: 4,
+                last_notification_age_ms: Some(500),
+            },
+            SubscriptionLifecycleSnapshot {
+                pending: 0,
+                confirmed: 5,
+                healthy_first_notification: 95,
+                failed_cumulative: 0,
+                timed_out_cumulative: 7,
+                duplicate_requests_suppressed: 1,
+                last_notification_age_ms: Some(120),
+            },
+            SubscriptionLifecycleSnapshot::default(),
+        ];
+        let aggregate = aggregate_subscription_lifecycle(&snapshots);
+        assert_eq!(aggregate.pending, 3);
+        assert_eq!(aggregate.confirmed, 15);
+        assert_eq!(aggregate.healthy_first_notification, 185);
+        assert_eq!(aggregate.failed_cumulative, 1);
+        assert_eq!(aggregate.timed_out_cumulative, 9);
+        assert_eq!(aggregate.duplicate_requests_suppressed, 5);
+        assert_eq!(aggregate.last_notification_age_ms, Some(120));
+        assert_eq!(
+            aggregate_subscription_lifecycle(&[]),
+            SubscriptionLifecycleSnapshot::default()
+        );
     }
 
     #[test]

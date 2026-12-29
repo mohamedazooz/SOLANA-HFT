@@ -10,6 +10,9 @@ use std::str::FromStr;
 
 const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "APP_MODE",
+    "WS_COMMITMENT",
+    "BOT_SLOT_SKEW_RECOVERY",
+    "BOT_SLOT_SKEW_MICRO_BATCH_MAX",
     "SOLANA_CLUSTER",
     "CONFIG_PATH",
     "CONFIG_DUMP",
@@ -29,6 +32,7 @@ const KNOWN_STRICT_ENV_KEYS: &[&str] = &[
     "SHYFT_DEVNET_RPC_URL",
     "SOLANA_RPC_PRIMARY",
     "SOLANA_RPC_URL",
+    "SOLANA_MAINNET_RPC_FALLBACK",
     "SOLANA_RPC_FALLBACK_URLS",
     "SOLANA_RPC_FALLBACK_1",
     "SOLANA_RPC_FALLBACK_2",
@@ -538,6 +542,7 @@ fn apply_endpoint_overrides(cfg: &mut Config) {
         for key in [
             "SOLAMI_RPC_URL",
             "SOLAMI_RPC_2",
+            "SOLANA_MAINNET_RPC_FALLBACK",
             "ALCHEMY_SOLANA_RPC_1",
             "HELIUS_RPC_URL_1",
             "HELIUS_RPC_URL_2",
@@ -1358,6 +1363,43 @@ fn apply_runtime_overrides(cfg: &mut Config) -> ArbResult<()> {
         cfg.runtime.metrics_write_timeout_ms = v;
         cfg.origins
             .insert("runtime.metrics_write_timeout_ms", ConfigOrigin::Env);
+    }
+    if let Some(raw) = std::env::var("WS_COMMITMENT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let parsed = match raw.trim().to_ascii_lowercase().as_str() {
+            "confirmed" => crate::WsCommitment::Confirmed,
+            "processed" => crate::WsCommitment::Processed,
+            other => {
+                return Err(arb_errors::ArbError::Config(ConfigError::InvalidValue {
+                    field: "WS_COMMITMENT",
+                    reason: format!("unsupported value '{other}'; expected confirmed or processed"),
+                }));
+            }
+        };
+        cfg.runtime.ws_commitment = parsed;
+        cfg.origins
+            .insert("runtime.ws_commitment", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_bool("BOT_SLOT_SKEW_RECOVERY", "BOT_SLOT_SKEW_RECOVERY")? {
+        cfg.runtime.slot_skew_recovery_enabled = v;
+        cfg.origins
+            .insert("runtime.slot_skew_recovery_enabled", ConfigOrigin::Env);
+    }
+    if let Some(v) = env_usize(
+        "BOT_SLOT_SKEW_MICRO_BATCH_MAX",
+        "BOT_SLOT_SKEW_MICRO_BATCH_MAX",
+    )? {
+        if !(1..=64).contains(&v) {
+            return Err(arb_errors::ArbError::Config(ConfigError::InvalidValue {
+                field: "BOT_SLOT_SKEW_MICRO_BATCH_MAX",
+                reason: format!("value {v} out of range; expected 1..=64"),
+            }));
+        }
+        cfg.runtime.slot_skew_micro_batch_max = v;
+        cfg.origins
+            .insert("runtime.slot_skew_micro_batch_max", ConfigOrigin::Env);
     }
     if let Some(v) = env_u64("MIN_BUNDLE_TIP_LAMPORTS", "MIN_BUNDLE_TIP_LAMPORTS")? {
         cfg.runtime.min_bundle_tip_lamports = v;

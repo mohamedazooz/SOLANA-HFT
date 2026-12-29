@@ -204,7 +204,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
             return Ok(0);
         }
 
-        if (!feed_state.is_live() || bot.store.is_uncertain()) && bot.feed.is_healthy() {
+        if (!feed_state.is_live() || bot.store.is_uncertain()) && bot.feed.clock_shard_live() {
             if feed_state.is_live() {
                 feed_state.degrade("account store became uncertain during engine cycle");
             }
@@ -270,7 +270,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                     );
                 }
                 FeedEvent::Connected { provider } => {
-                    if disconnect_after[index] || !bot.feed.is_healthy() {
+                    if disconnect_after[index] || !bot.feed.clock_shard_live() {
                         bot.store.mark_uncertain_external(
                             "ignoring reconnect event superseded by a later disconnect",
                         );
@@ -290,7 +290,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
                         continue;
                     }
 
-                    if !bot.feed.is_healthy() {
+                    if !bot.feed.clock_shard_live() {
                         bot.store.mark_uncertain_external(
                             "WebSocket disconnected during reconnect snapshot recovery",
                         );

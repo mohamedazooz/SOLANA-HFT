@@ -1,0 +1,108 @@
+{
+ "exists": true,
+ "path": " %TEMP%\\solana-hft-multi-dex-inventory.json",
+ "bytes": 189930,
+ "mtime_utc": "2026-12-28T16:44:58.326182+00:00",
+ "top_type": "dict",
+ "pool_records": 351,
+ "sample_keys": [
+  "dex",
+  "fee_bps",
+  "has_dynamic_fee",
+  "key",
+  "mint_x",
+  "mint_y",
+  "program_id",
+  "rank"
+ ],
+ "by_dex": {
+  "Raydium-CLMM": 146,
+  "Meteora-DLMM": 110,
+  "DLMM-Pro": 3,
+  "DAMM-V1": 5,
+  "Raydium-AMMv4": 70,
+  "Raydium-CPMM": 14,
+  "DAMM-V2": 3
+ },
+ "distinct_pairs": 286,
+ "overlap_with_repo_candidate_route_pools": 48,
+ "repo_candidate_route_pools_total": 145,
+ "top_pairs": [
+  {
+   "pair": "USDC|SOL/WSOL",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|So11111111111111111111111111111111111111112",
+   "pools": 14
+  },
+  {
+   "pair": "Es9vMFrz\u2026|SOL/WSOL",
+   "full_pair": "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB|So11111111111111111111111111111111111111112",
+   "pools": 4
+  },
+  {
+   "pair": "SOL/WSOL|cbbtcf3a\u2026",
+   "full_pair": "So11111111111111111111111111111111111111112|cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+   "pools": 3
+  },
+  {
+   "pair": "USDC|Xsc9qvGR\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+   "pools": 3
+  },
+  {
+   "pair": "ANTBTZQ1\u2026|USDC",
+   "full_pair": "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe|EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+   "pools": 3
+  },
+  {
+   "pair": "USDC|cbbtcf3a\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij",
+   "pools": 3
+  },
+  {
+   "pair": "METvsvVR\u2026|SOL/WSOL",
+   "full_pair": "METvsvVRapdj9cFLzq4Tr43xK4tAjQfwX76z3n6mWQL|So11111111111111111111111111111111111111112",
+   "pools": 3
+  },
+  {
+   "pair": "4k3Dyjzv\u2026|SOL/WSOL",
+   "full_pair": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R|So11111111111111111111111111111111111111112",
+   "pools": 3
+  },
+  {
+   "pair": "USDC|J6pQQ3FA\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|J6pQQ3FAcJQeWPPGppWRb4nM8jU3wLyYbRrLh7feMfvd",
+   "pools": 3
+  },
+  {
+   "pair": "USDC|MUxEsUKS\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|MUxEsUKSMACyw5fZf68wxf5FLnZVhtU9CwH8uNNGay1",
+   "pools": 3
+  },
+  {
+   "pair": "SOL/WSOL|pumpCmXq\u2026",
+   "full_pair": "So11111111111111111111111111111111111111112|pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+   "pools": 3
+  },
+  {
+   "pair": "4k3Dyjzv\u2026|USDC",
+   "full_pair": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R|EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+   "pools": 3
+  },
+  {
+   "pair": "USDC|Es9vMFrz\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+   "pools": 2
+  },
+  {
+   "pair": "J1toso1u\u2026|SOL/WSOL",
+   "full_pair": "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn|So11111111111111111111111111111111111111112",
+   "pools": 2
+  },
+  {
+   "pair": "USDC|XsoCS1Tf\u2026",
+   "full_pair": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v|XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+   "pools": 2
+  }
+ ],
+ "pairs_with_multiple_pools": 41
+}

@@ -269,7 +269,7 @@ Kamino flash-loan fee parity re-verified against pinned on-chain source
 
 **In practice:** Rounding errors tend to cancel out; empirical observation from test suites shows errors typically within ±1 raw unit.
 
-**Mitigation:** 
+**Mitigation:**
 - Evaluate neighbor amounts (root ± 1..±4) to absorb rounding offset
 - Use checked arithmetic; fail-closed on overflow
 - Never mix raw units with human-readable amounts in same computation

@@ -254,14 +254,10 @@ pub(super) fn build_global_candidates(
     // profit, whereas a higher-fee reserve with strictly higher liquidity IS
     // preserved so large-borrow opportunities are never dropped.
     loan_reserves = filter_pareto_reserves_per_mint(loan_reserves);
-    // Cycle-discovery reserve dedup: exactly one loan reserve per loan mint
-    // (freshest, then lowest flash fee, then deepest — the sort order above)
-    // drives graph discovery, so several Kamino reserves for one mint (WSOL
-    // typically has four) cannot burn 4x the discovery budget rediscovering
-    // the same cycles. Exact evaluation still prices the chosen reserve's
-    // on-chain fee terms; Pareto-kept deeper-but-pricier reserves are the
-    // documented trade-off of this dedup (see `dedup_best_reserve_per_mint`).
-    loan_reserves = dedup_best_reserve_per_mint(loan_reserves);
+    // Preserve every non-dominated reserve for a mint. Each reserve has
+    // distinct borrow liquidity and flash-fee terms; collapsing the Pareto
+    // frontier to one reserve hides larger-borrow opportunities. Per-reserve
+    // graph budgets plus the global round-robin route cap bound the work.
 
     // Generate a small, deterministic route set for each non-dominated reserve
     // first, then merge round-robin. This prevents the first reserve with many
@@ -271,8 +267,12 @@ pub(super) fn build_global_candidates(
     let mut reserve_candidates = Vec::with_capacity(loan_reserves.len());
     let mut seen_routes = HashSet::new();
     let mut seen_two_leg_identities = HashSet::new();
-    let mut routes_per_pair: HashMap<(Pubkey, (Pubkey, Pubkey)), usize> = HashMap::new();
+    let mut routes_per_pair: HashMap<(Pubkey, Pubkey, (Pubkey, Pubkey)), usize> = HashMap::new();
     let mut reserve_search_truncated = false;
+    // Tier-4 generation opt-in (see tiered generation below).
+    let allow_4hop = std::env::var("SCAN_ENABLE_4HOP")
+        .map(|value| value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     for reserve in loan_reserves {
         // Explicit two-hop vs 3+ hop budget split. Two-hop cycles first:
@@ -296,19 +296,45 @@ pub(super) fn build_global_candidates(
         let two_hop_routes = graph.discover_cycles(reserve.key, reserve.mint, 2, two_hop_budget);
         let mut routes = two_hop_routes.clone();
         let mut multi_fetch_truncated = false;
-        if max_hops > 2 {
+        // Hop-tiered generation (throughput): depth-3 DFS is orders of
+        // magnitude cheaper than depth->=4 exploration, which did not
+        // complete in >14 min (debug) / >8 min (release) over the full
+        // 9,305-pool universe. Tier 3 runs whenever the configured hop
+        // limit allows it; tier 4 runs only under the explicit
+        // SCAN_ENABLE_4HOP=1 opt-in. Admission selectivity for hops>=3
+        // (multi-venue routes only) is applied in the candidate loop
+        // below; exact quotes remain the profitability authority for
+        // every admitted route.
+        if max_hops >= 3 {
             let unused_two_hop = two_hop_budget.saturating_sub(two_hop_routes.len());
             let multi_hop_budget = multi_hop_reserve.saturating_add(unused_two_hop);
-            let multi_fetch_budget = multi_hop_budget.saturating_add(two_hop_budget);
-            let multi_fetch =
-                graph.discover_cycles(reserve.key, reserve.mint, max_hops, multi_fetch_budget);
-            multi_fetch_truncated = multi_fetch.len() >= multi_fetch_budget;
+            let tier3_fetch_budget = multi_hop_budget.saturating_add(two_hop_budget);
+            let tier3_fetch =
+                graph.discover_cycles(reserve.key, reserve.mint, 3, tier3_fetch_budget);
+            multi_fetch_truncated |= tier3_fetch.len() >= tier3_fetch_budget;
             routes.extend(
-                multi_fetch
+                tier3_fetch
                     .into_iter()
-                    .filter(|route| route.hops.len() > 2)
+                    .filter(|route| route.hops.len() == 3)
                     .take(multi_hop_budget),
             );
+            if allow_4hop && max_hops >= 4 {
+                let tier4_budget = multi_hop_budget / 2;
+                if tier4_budget > 0 {
+                    let tier4_fetch_budget = tier4_budget
+                        .saturating_add(two_hop_budget)
+                        .saturating_add(multi_hop_budget);
+                    let tier4_fetch =
+                        graph.discover_cycles(reserve.key, reserve.mint, 4, tier4_fetch_budget);
+                    multi_fetch_truncated |= tier4_fetch.len() >= tier4_fetch_budget;
+                    routes.extend(
+                        tier4_fetch
+                            .into_iter()
+                            .filter(|route| route.hops.len() == 4)
+                            .take(tier4_budget),
+                    );
+                }
+            }
         }
         if routes.len() >= per_reserve_budget || multi_fetch_truncated {
             reserve_search_truncated = true;
@@ -351,6 +377,22 @@ pub(super) fn build_global_candidates(
             let Some(last_pool) = pool_by_key.get(&last.pool) else {
                 continue;
             };
+            // Generation selectivity for multi-hop routes: hops>=3 must
+            // span at least two DEXs. Single-venue triangular paths are
+            // overwhelmingly dominated by the direct two-hop cycle on the
+            // same pools, so generation budget is spent where
+            // cross-venue dislocation is actually possible. This gates
+            // discovery only; exact quotes remain authoritative.
+            if route.hops.len() >= 3 {
+                let distinct_dexes: HashSet<&str> = route
+                    .hops
+                    .iter()
+                    .filter_map(|hop| pool_by_key.get(&hop.pool).map(|pool| pool.dex))
+                    .collect();
+                if distinct_dexes.len() < 2 {
+                    continue;
+                }
+            }
             let route_identity = route
                 .hops
                 .iter()
@@ -377,11 +419,11 @@ pub(super) fn build_global_candidates(
                 }
             }
             // Per-pair route cap (`SCAN_MAX_ROUTES_PER_PAIR`, default 16),
-            // keyed by the loan mint plus the unordered mint pair of the
-            // route's first leg (for two-hop routes that is exactly the
-            // loan/mid pair). Cross-DEX routes were sorted ahead above, so
-            // the cap retains them before same-DEX routes of the same pair.
+            // scoped to this exact reserve and its loan mint. Otherwise the
+            // first reserve would consume the pair cap and starve the other
+            // Pareto-optimal reserves of the same mint.
             let pair_key = (
+                reserve.key,
                 reserve.mint,
                 if first.direction.input_mint < first.direction.output_mint {
                     (first.direction.input_mint, first.direction.output_mint)
@@ -506,26 +548,6 @@ fn configured_pair_cap(env_name: &str, default: usize) -> usize {
         },
         Err(_) => default,
     }
-}
-
-/// Keep only the best reserve per loan mint from an input already ordered
-/// by (mint, price_fresh desc, flash_fee_sf asc, available_liquidity desc):
-/// the freshest, then cheapest-fee, then deepest reserve wins. This is the
-/// cycle-discovery dedup — the Pareto frontier kept by
-/// [`filter_pareto_reserves_per_mint`] is collapsed to its head so multiple
-/// reserves of one mint cannot multiply graph-discovery work. Trade-off,
-/// documented for the supervisor: a pricier-but-deeper reserve that could
-/// fund a larger borrow than the cheapest reserve is no longer discovered
-/// here; relaxing this is a one-line removal of the call site.
-pub(super) fn dedup_best_reserve_per_mint(reserves: Vec<LoanReserve>) -> Vec<LoanReserve> {
-    let mut kept: Vec<LoanReserve> = Vec::with_capacity(reserves.len());
-    let mut seen_mints: HashSet<Pubkey> = HashSet::new();
-    for reserve in reserves {
-        if seen_mints.insert(reserve.mint) {
-            kept.push(reserve);
-        }
-    }
-    kept
 }
 
 /// Filter Kamino reserves per loan mint to the non-dominated Pareto frontier
@@ -850,6 +872,32 @@ mod tests {
         expected.sort();
         assert_eq!(kept, expected, "deepest pair retained under the cap");
         assert_eq!(route_bottleneck_liquidity_rank(&candidates[0]), 200_000);
+    }
+
+    #[test]
+    fn global_candidates_preserve_pareto_reserves_for_same_loan_mint() {
+        let mint = WSOL_MINT;
+        let mid = Pubkey::new_unique();
+        let pools = [
+            ranked_pool(mint, mid, "Meteora-DLMM", 300_000),
+            ranked_pool(mint, mid, "Raydium-CLMM", 200_000),
+        ];
+        let cheap_key = Pubkey::new_unique();
+        let deep_key = Pubkey::new_unique();
+        let mut cheap = reserve(cheap_key, mint, 10, true);
+        cheap.available_liquidity = 1_000_000;
+        let mut deep = reserve(deep_key, mint, 20, true);
+        deep.available_liquidity = 2_000_000;
+        let reserves = HashMap::from([(cheap_key, cheap), (deep_key, deep)]);
+
+        let (candidates, _) = build_global_candidates(&pools, &reserves, None, 2, 10, 10);
+        let selected_reserves = candidates
+            .iter()
+            .map(|candidate| candidate.flash_reserve)
+            .collect::<HashSet<_>>();
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(selected_reserves, HashSet::from([cheap_key, deep_key]));
     }
 
     #[test]

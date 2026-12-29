@@ -624,9 +624,12 @@ impl PubsubClient {
                                     let json_result = json.get("result").ok_or_else(|| {
                                         PubsubClientError::RequestFailed { reason: "missing `result` field".into(), message: text.clone() }
                                     })?;
-                                    if response_sender.send(Ok(json_result.clone())).is_err() {
-                                        break;
-                                    }
+                                    // Local patch: a dropped receiver means the caller
+                                    // abandoned this request. Discard the result
+                                    // instead of breaking the socket loop — one
+                                    // abandoned request must not poison every other
+                                    // subscription on this connection.
+                                    let _ = response_sender.send(Ok(json_result.clone()));
                                 }
                             }
                         } else if let Some(response_sender) = requests_unsubscribe.remove(&id) {
@@ -653,10 +656,17 @@ impl PubsubClient {
                                         }
                                     }.boxed());
 
-                                    if response_sender.send(Ok((notifications_receiver, unsubscribe))).is_err() {
-                                        break;
+                                    // Local patch: if the receiver was dropped (caller
+                                    // abandoned/timed out this subscribe), discard the
+                                    // just-created subscription instead of breaking
+                                    // `run_ws`. Stock 2.3.13 breaks here, so a single
+                                    // slow ack destroys every healthy subscription on
+                                    // the socket. The orphaned server-side
+                                    // subscription dies with the notifications
+                                    // receiver dropped below.
+                                    if response_sender.send(Ok((notifications_receiver, unsubscribe))).is_ok() {
+                                        subscriptions.insert(sid, notifications_sender);
                                     }
-                                    subscriptions.insert(sid, notifications_sender);
                                 }
                             }
                         } else {

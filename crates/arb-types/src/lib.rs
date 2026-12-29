@@ -170,7 +170,7 @@ pub enum SnapshotRejection {
     /// Snapshots in the view span more slots than the coherence bound allows.
     #[error("snapshot incoherent: spread {spread_slots} slots")]
     Incoherent {
-        /// Slot spread (`max - min` slot) across the view's snapshots.
+        /// Slot spread (`max - min` slot) across the view's snapshots and clock.
         spread_slots: u64,
     },
     /// The snapshot view contained no entries.
@@ -181,8 +181,10 @@ pub enum SnapshotRejection {
 /// A coherent, immutable bundle of account snapshots used to compute one quote.
 ///
 /// Coherence invariant (checked by [`SnapshotView::coherent`]): the slot spread
-/// across all member snapshots must be within the configured bound; otherwise
-/// the bundle must be rejected, never silently used.
+/// across all member snapshots plus the captured clock must be within the
+/// configured bound. Provider/source policy is enforced by the snapshot builder:
+/// static accounts may use HTTP while dynamic route accounts require one coherent
+/// live source.
 #[derive(Debug, Clone)]
 pub struct SnapshotView {
     /// Clock context captured for this bundle of snapshots.
@@ -216,25 +218,21 @@ impl SnapshotView {
         self.entries.keys()
     }
 
-    /// Validate the slot spread across all snapshots.
-    /// `max_slot_skew = 0` requires a single-slot coherent view.
+    /// Validate the slot spread across all snapshots and the captured clock.
+    /// Provider/source policy is enforced by the builder that knows which
+    /// accounts are static and which are dynamic. `max_slot_skew = 0` requires
+    /// a single-slot coherent view.
     pub fn coherent(&self, max_slot_skew: u64) -> Result<(), SnapshotRejection> {
-        let mut min_slot: Option<Slot> = None;
-        let mut max_slot: Option<Slot> = None;
-        for snap in self.entries.values() {
-            min_slot = Some(match min_slot {
-                Some(cur) if cur <= snap.slot => cur,
-                _ => snap.slot,
-            });
-            max_slot = Some(match max_slot {
-                Some(cur) if cur >= snap.slot => cur,
-                _ => snap.slot,
-            });
+        if self.entries.is_empty() {
+            return Err(SnapshotRejection::Empty);
         }
-        let (min_slot, max_slot) = match (min_slot, max_slot) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return Err(SnapshotRejection::Empty),
-        };
+
+        let mut min_slot = self.clock.slot;
+        let mut max_slot = self.clock.slot;
+        for snap in self.entries.values() {
+            min_slot = min_slot.min(snap.slot);
+            max_slot = max_slot.max(snap.slot);
+        }
         let spread = max_slot.0.saturating_sub(min_slot.0);
         if spread > max_slot_skew {
             return Err(SnapshotRejection::Incoherent {
@@ -468,6 +466,24 @@ mod tests {
             view.require(&missing),
             Err(SnapshotRejection::Missing { .. })
         ));
+    }
+
+    #[test]
+    fn coherence_includes_clock_slot_in_the_spread() {
+        let pool = Pubkey::new_unique();
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: Slot(12),
+                epoch: 0,
+                unix_timestamp: 0,
+            },
+            HashMap::from([(pool, snap(&pool, 10, b"pool"))]),
+        );
+        assert_eq!(
+            view.coherent(1),
+            Err(SnapshotRejection::Incoherent { spread_slots: 2 })
+        );
+        assert!(view.coherent(2).is_ok());
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub(super) fn validate_multi_hop_route_topology(
     dex: &dyn DexAdapter,
     view: &SnapshotView,
 ) -> ArbResult<()> {
+    view.coherent(0).map_err(ArbError::from)?;
     if route.hops.len() < 2 {
         return Err(ArbError::Routing(format!(
             "multi-hop route requires at least 2 hops, got {}",

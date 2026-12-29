@@ -20,10 +20,10 @@ use solana_client::{
 };
 use solana_sdk::{commitment_config::CommitmentConfig, pubkey::Pubkey};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     str::FromStr,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex, OnceLock,
     },
@@ -83,6 +83,57 @@ fn ws_ack_deadline() -> Duration {
     configured_ws_ack_deadline(std::env::var("WS_ACK_DEADLINE_MS").ok().as_deref())
 }
 
+/// Caller-side wait budget for one `Subscribe` command covering `n_keys`.
+///
+/// The worker fans out in batches of `concurrency`, sleeping `pacing_ms`
+/// between batches, and every subscribe attempt draws from the endpoint's
+/// token bucket (`bucket_rps` sustained). A 1,000-key shard against an
+/// 8 rps bucket therefore needs ≥125 s of bucket time alone — far beyond
+/// the old fixed 30 s caller wait, which timed out deterministically and
+/// (in the scanner) caused the feed to be dropped permanently. The budget
+/// is `bucket_time + pacing_time + one full per-batch ACK deadline + 5 s`
+/// slack, clamped to [30 s, 900 s] so small batches keep prior behavior.
+pub(crate) fn scaled_subscribe_ack_timeout_ms(
+    n_keys: usize,
+    concurrency: usize,
+    pacing_ms: u64,
+    ack_deadline_ms: u64,
+    bucket_rps: u64,
+) -> u64 {
+    const MIN_TIMEOUT_MS: u64 = 30_000;
+    const MAX_TIMEOUT_MS: u64 = 900_000;
+    let n = u64::try_from(n_keys).unwrap_or(u64::MAX);
+    let concurrency = u64::try_from(concurrency.max(1)).unwrap_or(1);
+    let batches = n.div_ceil(concurrency).max(1);
+    let bucket_ms = n.saturating_mul(1_000).div_ceil(bucket_rps.max(1));
+    let pacing_total_ms = batches.saturating_mul(pacing_ms);
+    let total_ms = bucket_ms
+        .saturating_add(pacing_total_ms)
+        .saturating_add(ack_deadline_ms)
+        .saturating_add(5_000);
+    total_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+}
+
+/// Caller-side wait budget for a batch subscribe on this provider, scaled
+/// to the fresh key count (see [`scaled_subscribe_ack_timeout_ms`]).
+impl SolanaWebSocketProvider {
+    fn subscribe_call_timeout(&self, n_keys: usize) -> Duration {
+        let endpoint = self
+            .active_endpoint
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default();
+        let rps = ws_provider_subscribe_rps(&endpoint);
+        Duration::from_millis(scaled_subscribe_ack_timeout_ms(
+            n_keys,
+            account_subscribe_concurrency(),
+            account_subscribe_pacing_ms(),
+            ws_ack_deadline().as_millis().min(u128::from(u64::MAX)) as u64,
+            rps,
+        ))
+    }
+}
+
 fn ws_monotonic_ms(origin: std::time::Instant) -> u64 {
     origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
@@ -137,6 +188,177 @@ impl WsMetricsCounters {
             subscription_failures: self.subscription_failures.load(Ordering::Acquire),
         }
     }
+}
+
+/// Per-account `accountSubscribe` lifecycle state. The four stages are
+/// deliberately distinct: a request can be transmitted (Pending), explicitly
+/// acknowledged by the server (Confirmed), failed (Failed/TimedOut), and
+/// only proven healthy once its first notification arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscriptionState {
+    /// Request transmitted (or retained intent awaiting (re)transmission);
+    /// no server acknowledgement observed for the current session.
+    Pending,
+    /// Server acknowledgement received for the current session.
+    Confirmed,
+    /// Subscribe attempt failed for a non-timeout reason.
+    Failed,
+    /// Subscribe attempt exceeded the acknowledgement deadline.
+    TimedOut,
+}
+
+/// Point-in-time subscription lifecycle counts. `pending`/`confirmed`/
+/// `healthy_first_notification` are instantaneous gauges for the current
+/// session; `failed_cumulative`/`timed_out_cumulative` never decrease, so a
+/// gauge sampled at zero during a reconnect remains diagnosable afterwards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SubscriptionLifecycleSnapshot {
+    /// Transmitted (or retained) subscriptions with no acknowledgement yet
+    /// on the current session.
+    pub pending: usize,
+    /// Server-acknowledged subscriptions that have not notified yet.
+    pub confirmed: usize,
+    /// Acknowledged subscriptions whose first notification has arrived.
+    pub healthy_first_notification: usize,
+    /// Cumulative non-timeout subscribe failures (all sessions).
+    pub failed_cumulative: u64,
+    /// Cumulative ACK-deadline timeouts (all sessions).
+    pub timed_out_cumulative: u64,
+    /// Subscribe requests suppressed as duplicates (already Pending or
+    /// Confirmed for the session).
+    pub duplicate_requests_suppressed: u64,
+    /// Age of the most recent account notification, when one has arrived.
+    pub last_notification_age_ms: Option<u64>,
+}
+
+#[derive(Default)]
+struct SubscriptionLifecycleInner {
+    states: HashMap<Pubkey, (SubscriptionState, std::time::Instant)>,
+    notified: HashSet<Pubkey>,
+    failed_cumulative: u64,
+    timed_out_cumulative: u64,
+    duplicates_suppressed: u64,
+    first_pending_at: Option<std::time::Instant>,
+    last_notification_at: Option<std::time::Instant>,
+}
+
+type SharedSubscriptionLifecycle = Arc<Mutex<SubscriptionLifecycleInner>>;
+
+fn lifecycle_lock(
+    lifecycle: &SharedSubscriptionLifecycle,
+) -> std::sync::MutexGuard<'_, SubscriptionLifecycleInner> {
+    lifecycle
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl SubscriptionLifecycleInner {
+    /// Record a transmitted subscribe request. Returns false (and counts a
+    /// suppressed duplicate) when the key is already Pending or Confirmed
+    /// for this session.
+    fn record_pending(&mut self, key: Pubkey, now: std::time::Instant) -> bool {
+        if self.first_pending_at.is_none() {
+            self.first_pending_at = Some(now);
+        }
+        match self.states.get(&key) {
+            Some((SubscriptionState::Pending, _)) | Some((SubscriptionState::Confirmed, _)) => {
+                self.duplicates_suppressed = self.duplicates_suppressed.saturating_add(1);
+                false
+            }
+            _ => {
+                self.states.insert(key, (SubscriptionState::Pending, now));
+                true
+            }
+        }
+    }
+
+    fn record_confirmed(&mut self, key: Pubkey, now: std::time::Instant) {
+        self.states.insert(key, (SubscriptionState::Confirmed, now));
+    }
+
+    fn record_failure(&mut self, key: Pubkey, timed_out: bool, now: std::time::Instant) {
+        let state = if timed_out {
+            self.timed_out_cumulative = self.timed_out_cumulative.saturating_add(1);
+            SubscriptionState::TimedOut
+        } else {
+            self.failed_cumulative = self.failed_cumulative.saturating_add(1);
+            SubscriptionState::Failed
+        };
+        self.states.insert(key, (state, now));
+    }
+
+    fn note_notification(&mut self, key: Pubkey, now: std::time::Instant) {
+        self.notified.insert(key);
+        self.last_notification_at = Some(now);
+    }
+
+    /// Session teardown: every retained key returns to Pending (it must be
+    /// re-acknowledged on the next session) and notification health resets,
+    /// while cumulative failure counters survive for diagnosis.
+    fn reset_to_pending(&mut self, keys: impl Iterator<Item = Pubkey>, now: std::time::Instant) {
+        self.notified.clear();
+        for key in keys {
+            self.states.insert(key, (SubscriptionState::Pending, now));
+        }
+    }
+
+    /// Transition Pending entries older than `ttl` to TimedOut. Returns the
+    /// number transitioned. Only ever moves Pending -> TimedOut, so a late
+    /// worker-side outcome for the same key still wins afterwards.
+    fn expire_pending(&mut self, now: std::time::Instant, ttl: Duration) -> usize {
+        let mut expired = 0usize;
+        for (state, since) in self.states.values_mut() {
+            if *state == SubscriptionState::Pending && now.duration_since(*since) > ttl {
+                *state = SubscriptionState::TimedOut;
+                self.timed_out_cumulative = self.timed_out_cumulative.saturating_add(1);
+                expired = expired.saturating_add(1);
+            }
+        }
+        expired
+    }
+
+    fn snapshot(&self, now: std::time::Instant) -> SubscriptionLifecycleSnapshot {
+        let mut pending = 0usize;
+        let mut confirmed = 0usize;
+        let mut healthy = 0usize;
+        for (key, (state, _)) in &self.states {
+            match state {
+                SubscriptionState::Pending => pending = pending.saturating_add(1),
+                SubscriptionState::Confirmed => {
+                    if self.notified.contains(key) {
+                        healthy = healthy.saturating_add(1);
+                    } else {
+                        confirmed = confirmed.saturating_add(1);
+                    }
+                }
+                SubscriptionState::Failed | SubscriptionState::TimedOut => {}
+            }
+        }
+        SubscriptionLifecycleSnapshot {
+            pending,
+            confirmed,
+            healthy_first_notification: healthy,
+            failed_cumulative: self.failed_cumulative,
+            timed_out_cumulative: self.timed_out_cumulative,
+            duplicate_requests_suppressed: self.duplicates_suppressed,
+            last_notification_age_ms: self
+                .last_notification_at
+                .map(|at| u64::try_from(now.duration_since(at).as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+
+    fn is_stalled(&self, now: std::time::Instant, max_age: Duration) -> bool {
+        match self.last_notification_at {
+            Some(last) => now.duration_since(last) > max_age,
+            None => self
+                .first_pending_at
+                .is_some_and(|first| now.duration_since(first) > max_age),
+        }
+    }
+}
+
+fn subscribe_failure_is_timeout(reason: &str) -> bool {
+    reason.contains("acknowledgement timed out")
 }
 
 #[derive(Debug, Clone)]
@@ -206,15 +428,10 @@ fn endpoint_salt(endpoint: &str) -> u64 {
     }
     hash
 }
-/// Upper bound for the synchronous `subscribe` acknowledgement wait. This
-/// only covers bursts submitted while the session is connected (the bot
-/// layer chunks requests to a few keys), where the wait window plus margin
-/// is ample. The previous
-/// 180s bound let a dead/reconnecting session park the caller's thread for
-/// minutes, blowing past any caller-side runtime budget; on timeout the
-/// caller defers the keys and retries them on a later cycle, while the
-/// worker retains subscription intent internally.
-const ACCOUNT_SUBSCRIBE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+// The caller-side subscribe wait is scaled per batch by
+// `scaled_subscribe_ack_timeout_ms` (bucket-bound); there is no fixed
+// synchronous bound anymore. On timeout the worker retains subscription
+// intent internally and keeps fanning out in the background.
 const ACCOUNT_UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 // A timed-out accountSubscribe future must not be retried on the same
 // PubSubClient session: Solana's multiplexer retains the request ID, and
@@ -294,6 +511,7 @@ pub struct SolanaWebSocketProvider {
     confirmed_subscriptions: Arc<AtomicUsize>,
     confirmed_keys: Arc<Mutex<BTreeSet<Pubkey>>>,
     metrics: Arc<WsMetricsCounters>,
+    subscription_lifecycle: SharedSubscriptionLifecycle,
 }
 
 impl SolanaWebSocketProvider {
@@ -306,6 +524,27 @@ impl SolanaWebSocketProvider {
     /// Connect like `connect`, but size the internal event channel to
     /// `capacity` buffered events instead of the default.
     pub fn connect_with_capacity(endpoints: Vec<String>, capacity: usize) -> ArbResult<Self> {
+        Self::connect_with_capacity_and_commitment(
+            endpoints,
+            capacity,
+            CommitmentConfig::confirmed(),
+        )
+    }
+
+    /// Connect with an explicit internal channel `capacity` and WebSocket
+    /// subscription `commitment` (`confirmed` or `processed`).
+    ///
+    /// Policy boundary: this transport crate is mode-agnostic, so the
+    /// commitment must come from the caller's validated configuration.
+    /// `arb_config::validate` rejects `processed` for production/canary
+    /// (live) modes; `processed` here is reserved for shadow/read-only
+    /// ingestion whose quotes are still gated by same-slot coherence and
+    /// strict slot-coverage checks. Never pass `processed` from raw env.
+    pub fn connect_with_capacity_and_commitment(
+        endpoints: Vec<String>,
+        capacity: usize,
+        commitment: CommitmentConfig,
+    ) -> ArbResult<Self> {
         let endpoints: Vec<String> = endpoints
             .into_iter()
             .map(|url| url.trim().to_string())
@@ -339,6 +578,9 @@ impl SolanaWebSocketProvider {
         let worker_confirmed_subscriptions = Arc::clone(&confirmed_subscriptions);
         let worker_confirmed_keys = Arc::clone(&confirmed_keys);
         let worker_metrics = Arc::clone(&metrics);
+        let subscription_lifecycle: SharedSubscriptionLifecycle =
+            Arc::new(Mutex::new(SubscriptionLifecycleInner::default()));
+        let worker_subscription_lifecycle = Arc::clone(&subscription_lifecycle);
 
         std::thread::Builder::new()
             .name("solana-websocket-feed".to_string())
@@ -355,7 +597,9 @@ impl SolanaWebSocketProvider {
                         confirmed_subscriptions: worker_confirmed_subscriptions,
                         confirmed_keys: worker_confirmed_keys,
                         metrics: worker_metrics,
+                        subscription_lifecycle: worker_subscription_lifecycle,
                     },
+                    commitment,
                 );
             })
             .map_err(|err| transport_error(format!("failed to spawn WebSocket worker: {err}")))?;
@@ -371,6 +615,7 @@ impl SolanaWebSocketProvider {
                 confirmed_subscriptions,
                 confirmed_keys,
                 metrics,
+                subscription_lifecycle,
             }),
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -409,6 +654,32 @@ impl SolanaWebSocketProvider {
     /// Snapshot of WebSocket delivery, ACK timeout, reconnect, and drop counters.
     pub fn metrics_snapshot(&self) -> WsFeedMetrics {
         self.metrics.snapshot()
+    }
+
+    /// Per-account subscription lifecycle snapshot: Pending (transmitted,
+    /// unacked), Confirmed (server-acked this session), healthy
+    /// first-notification count, and cumulative Failed/TimedOut transitions.
+    /// Unlike [`Self::confirmed_subscription_count`] (an instantaneous gauge
+    /// zeroed on teardown), the cumulative fields survive reconnects so a
+    /// zero gauge at sample time stays diagnosable.
+    pub fn subscription_lifecycle_snapshot(&self) -> SubscriptionLifecycleSnapshot {
+        lifecycle_lock(&self.subscription_lifecycle).snapshot(std::time::Instant::now())
+    }
+
+    /// Transition Pending subscriptions older than the configured ACK
+    /// deadline to TimedOut. Returns how many transitioned. Safe to call
+    /// periodically from the consumer loop; a late worker-side outcome for
+    /// the same key still overwrites the state afterwards.
+    pub fn expire_overdue_pending_subscriptions(&self) -> usize {
+        lifecycle_lock(&self.subscription_lifecycle)
+            .expire_pending(std::time::Instant::now(), ws_ack_deadline())
+    }
+
+    /// True when no account notification has arrived within `max_age`
+    /// (or none ever arrived despite pending/confirmed intent older than
+    /// `max_age`) — the socket may be open but silent.
+    pub fn subscription_notifications_stalled(&self, max_age: Duration) -> bool {
+        lifecycle_lock(&self.subscription_lifecycle).is_stalled(std::time::Instant::now(), max_age)
     }
 
     fn endpoint_label(&self) -> String {
@@ -484,15 +755,18 @@ impl DataFeedProvider for SolanaWebSocketProvider {
             .try_send(FeedCommand::Subscribe(fresh.clone(), ack_tx))
             .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
 
-        match ack_rx.recv_timeout(ACCOUNT_SUBSCRIBE_ACK_TIMEOUT) {
+        let call_timeout = self.subscribe_call_timeout(fresh.len());
+        match ack_rx.recv_timeout(call_timeout) {
             Ok(Ok(())) => {
                 self.subscribed.extend(fresh);
                 Ok(())
             }
             Ok(Err(reason)) => Err(transport_error(reason)),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(format!(
-                "timed out waiting for accountSubscribe acknowledgements ({} seconds)",
-                ACCOUNT_SUBSCRIBE_ACK_TIMEOUT.as_secs()
+                "timed out waiting for accountSubscribe acknowledgements \
+                 ({} keys, {} seconds budget)",
+                fresh.len(),
+                call_timeout.as_secs()
             ))),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(transport_error("WebSocket subscription worker stopped"))
@@ -564,15 +838,17 @@ impl SolanaWebSocketProvider {
             .try_send(FeedCommand::SubscribeLogs(fresh.clone(), ack_tx))
             .map_err(|_| transport_error("WebSocket worker command channel closed"))?;
 
-        match ack_rx.recv_timeout(Duration::from_secs(60)) {
+        let call_timeout = self.subscribe_call_timeout(fresh.len());
+        match ack_rx.recv_timeout(call_timeout) {
             Ok(Ok(())) => {
                 self.log_programs.extend(fresh);
                 Ok(())
             }
             Ok(Err(reason)) => Err(transport_error(reason)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(
-                "timed out waiting for logsSubscribe acknowledgements (60 seconds)",
-            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(transport_error(format!(
+                "timed out waiting for logsSubscribe acknowledgements ({} seconds budget)",
+                call_timeout.as_secs()
+            ))),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 Err(transport_error("WebSocket subscription worker stopped"))
             }
@@ -587,6 +863,7 @@ struct FeedWorkerState {
     confirmed_subscriptions: Arc<AtomicUsize>,
     confirmed_keys: Arc<Mutex<BTreeSet<Pubkey>>>,
     metrics: Arc<WsMetricsCounters>,
+    subscription_lifecycle: SharedSubscriptionLifecycle,
 }
 
 fn sync_confirmed_keys(
@@ -618,7 +895,13 @@ fn run_worker(
     event_tx: Sender<ArbResult<FeedEvent>>,
     first_ready_tx: SyncSender<Result<(), String>>,
     state: FeedWorkerState,
+    commitment: CommitmentConfig,
 ) {
+    // Distinguish independent feed workers even when they connect to the same
+    // provider host. Their processed streams can be at different slots.
+    static NEXT_FEED_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+    let feed_instance_id = NEXT_FEED_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+
     let FeedWorkerState {
         active_endpoint,
         write_version,
@@ -626,6 +909,7 @@ fn run_worker(
         confirmed_subscriptions,
         confirmed_keys,
         metrics,
+        subscription_lifecycle,
     } = state;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -768,7 +1052,7 @@ fn run_worker(
                 continue;
             };
 
-            let provider_name = provider_name(&endpoint);
+            let provider_name = provider_name(&endpoint, feed_instance_id, active_idx);
             let provider_id = ProviderId::new(&provider_name);
             if let Ok(mut active) = active_endpoint.lock() {
                 *active = endpoint.clone();
@@ -782,6 +1066,7 @@ fn run_worker(
             // leave streams alive while the worker connects to a new endpoint.
             let mut subscription_tasks = Vec::new();
             let mut account_tasks = HashMap::<Pubkey, AccountSubscriptionTask>::new();
+            let session_alive = Arc::new(AtomicBool::new(true));
             let account_subscription_context = AccountSubscriptionContext {
                 client: Arc::clone(&client),
                 provider: provider_id,
@@ -790,6 +1075,9 @@ fn run_worker(
                 write_version: Arc::clone(&write_version),
                 ack_deadline: ws_ack_deadline(),
                 metrics: Arc::clone(&metrics),
+                commitment,
+                subscription_lifecycle: Arc::clone(&subscription_lifecycle),
+                session_alive: Arc::clone(&session_alive),
             };
             let startup_result = async {
                 start_slot_subscription(
@@ -817,6 +1105,7 @@ fn run_worker(
                         program,
                         event_tx.clone(),
                         &mut subscription_tasks,
+                        commitment,
                     )
                     .await
                     {
@@ -833,16 +1122,15 @@ fn run_worker(
             .await;
 
             if let Err(reason) = startup_result {
-                for (_, task) in account_tasks.drain() {
-                    task.join.abort();
-                    let _ = task.join.await;
-                }
-                for task in subscription_tasks.drain(..) {
-                    task.abort();
-                    let _ = task.await;
-                }
+                session_alive.store(false, Ordering::Release);
+                abort_account_tasks_bounded(&mut account_tasks).await;
+                abort_join_handles_bounded(&mut subscription_tasks).await;
                 healthy.store(false, Ordering::Release);
                 clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
+                lifecycle_lock(&subscription_lifecycle).reset_to_pending(
+                    subscribed.iter().copied(),
+                    std::time::Instant::now(),
+                );
                 let _ = endpoint_health[active_idx]
                     .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
 
@@ -910,13 +1198,10 @@ fn run_worker(
                         match command {
                             None | Some(FeedCommand::Shutdown) => {
                                 healthy.store(false, Ordering::Release);
+                                session_alive.store(false, Ordering::Release);
                                 clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
-                                for task in account_tasks.values() {
-                                    task.join.abort();
-                                }
-                                for task in subscription_tasks.drain(..) {
-                                    task.abort();
-                                }
+                                abort_account_tasks_bounded(&mut account_tasks).await;
+                                abort_join_handles_bounded(&mut subscription_tasks).await;
                                 return;
                             },
                             Some(FeedCommand::Subscribe(keys, ack)) => {
@@ -960,11 +1245,33 @@ fn run_worker(
                             }
                             Some(FeedCommand::Unsubscribe(keys, ack)) => {
                                 for key in keys {
-                                    if let Some(task) = account_tasks.remove(&key) {
+                                    if let Some(mut task) = account_tasks.remove(&key) {
                                         let _ = task.cancel.send(());
-                                        let _ = task.join.await;
+                                        // A task still awaiting its ACK cannot observe
+                                        // cancel (it is only polled after subscribe
+                                        // resolves); bound the graceful wait, then abort.
+                                        if tokio::time::timeout(
+                                            ACCOUNT_UNSUBSCRIBE_TIMEOUT,
+                                            &mut task.join,
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            task.join.abort();
+                                            let _ = tokio::time::timeout(
+                                                ACCOUNT_UNSUBSCRIBE_TIMEOUT,
+                                                &mut task.join,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     subscribed.remove(&key);
+                                    {
+                                        let mut lifecycle =
+                                            lifecycle_lock(&subscription_lifecycle);
+                                        lifecycle.states.remove(&key);
+                                        lifecycle.notified.remove(&key);
+                                    }
                                 }
                                 sync_confirmed_keys(&confirmed_subscriptions, &confirmed_keys, &account_tasks);
                                 let _ = ack.send(Ok(()));
@@ -980,6 +1287,7 @@ fn run_worker(
                                         program,
                                         event_tx.clone(),
                                         &mut subscription_tasks,
+                                        commitment,
                                     )
                                     .await
                                     {
@@ -1015,6 +1323,10 @@ fn run_worker(
 
             healthy.store(false, Ordering::Release);
             clear_confirmed_keys(&confirmed_subscriptions, &confirmed_keys);
+            lifecycle_lock(&subscription_lifecycle).reset_to_pending(
+                subscribed.iter().copied(),
+                std::time::Instant::now(),
+            );
             let cooldown = endpoint_health[active_idx]
                 .record_failure(std::time::Instant::now(), endpoint_salt(&endpoint));
             tracing::warn!(
@@ -1033,13 +1345,11 @@ fn run_worker(
 
             // Abort all old streams before reconnecting; otherwise their Arc client
             // handles can keep the previous socket alive and emit stale updates.
-            for task in account_tasks.values() {
-                task.join.abort();
-            }
-            account_tasks.clear();
-            for task in subscription_tasks.drain(..) {
-                task.abort();
-            }
+            // Awaited (bounded) so pending subscribe futures are dropped only
+            // as part of this deliberate teardown, never on a live socket.
+            session_alive.store(false, Ordering::Release);
+            abort_account_tasks_bounded(&mut account_tasks).await;
+            abort_join_handles_bounded(&mut subscription_tasks).await;
             drop(client);
             endpoint_index = (active_idx + 1) % endpoints.len();
         }
@@ -1055,6 +1365,12 @@ struct AccountSubscriptionContext {
     write_version: Arc<AtomicU64>,
     ack_deadline: Duration,
     metrics: Arc<WsMetricsCounters>,
+    commitment: CommitmentConfig,
+    subscription_lifecycle: SharedSubscriptionLifecycle,
+    /// Per-session liveness flag: cleared at deliberate teardown so a task
+    /// whose ACK lands late unsubscribes and exits instead of forwarding
+    /// notifications into a dead epoch.
+    session_alive: Arc<AtomicBool>,
 }
 
 struct AccountSubscriptionTask {
@@ -1064,6 +1380,30 @@ struct AccountSubscriptionTask {
 
 fn retain_subscription_intent(keys: &[Pubkey], subscribed: &mut BTreeSet<Pubkey>) {
     subscribed.extend(keys.iter().copied());
+}
+
+/// Abort every registered account task and await each (bounded) so pending
+/// subscribe futures are dropped only during deliberate session teardown —
+/// while the client is being dropped — never as a side effect of a waiter
+/// timeout on a socket that stays alive (the SDK ACK-poison path).
+async fn abort_account_tasks_bounded(tasks: &mut HashMap<Pubkey, AccountSubscriptionTask>) {
+    for task in tasks.values() {
+        task.join.abort();
+    }
+    for task in tasks.values_mut() {
+        let _ = tokio::time::timeout(ACCOUNT_UNSUBSCRIBE_TIMEOUT, &mut task.join).await;
+    }
+    tasks.clear();
+}
+
+async fn abort_join_handles_bounded(handles: &mut Vec<tokio::task::JoinHandle<()>>) {
+    for handle in handles.iter() {
+        handle.abort();
+    }
+    for handle in handles.iter_mut() {
+        let _ = tokio::time::timeout(ACCOUNT_UNSUBSCRIBE_TIMEOUT, handle).await;
+    }
+    handles.clear();
 }
 
 async fn start_account_subscriptions(
@@ -1080,6 +1420,14 @@ async fn start_account_subscriptions(
     let provider_name = context.provider.clone();
     let mut seen = BTreeSet::new();
     let pending_keys: Vec<Pubkey> = keys.into_iter().filter(|key| seen.insert(*key)).collect();
+    // Lifecycle: every key in this batch is now transmitted-but-unacked
+    // (Pending) until its per-key outcome below proves otherwise.
+    {
+        let mut lifecycle = lifecycle_lock(&context.subscription_lifecycle);
+        for key in &pending_keys {
+            lifecycle.record_pending(*key, std::time::Instant::now());
+        }
+    }
     let mut terminal_failures = Vec::new();
     let configured_concurrency = account_subscribe_concurrency();
     let pacing_ms = account_subscribe_pacing_ms();
@@ -1094,38 +1442,84 @@ async fn start_account_subscriptions(
                 continue;
             }
             // Reserved 1 token cleanly: execute a 1-key batch immediately.
+            // Spawn and REGISTER the handle before awaiting ACK; the waiter
+            // owns the deadline so this future is never dropped live.
             let key = pending_keys[offset];
             offset += 1;
-            let result = start_account_subscription(context.clone(), key).await;
-            match result {
-                Ok(task) => {
+            let spawned = spawn_account_subscription(context.clone(), key);
+            tasks.insert(key, spawned.task);
+            match tokio::time::timeout(context.ack_deadline, spawned.ready).await {
+                Ok(Ok(Ok(()))) => {
                     context
                         .metrics
                         .subscription_acks
                         .fetch_add(1, Ordering::AcqRel);
+                    lifecycle_lock(&context.subscription_lifecycle)
+                        .record_confirmed(key, std::time::Instant::now());
                     subscribed.insert(key);
-                    tasks.insert(key, task);
                 }
-                Err(reason) if is_session_level_failure(&reason) => {
+                Ok(Ok(Err(reason))) => {
+                    if let Some(task) = tasks.remove(&key) {
+                        task.join.abort();
+                    }
                     context
                         .metrics
                         .subscription_failures
                         .fetch_add(1, Ordering::AcqRel);
+                    if is_session_level_failure(&reason) {
+                        tracing::warn!(
+                            provider = %provider_name,
+                            account = %key,
+                            reason = %reason,
+                            "accountSubscribe failure requires rebuilding the WebSocket session"
+                        );
+                        retain_subscription_intent(&pending_keys, subscribed);
+                        return Err(format!("{key}: {reason}"));
+                    }
+                    lifecycle_lock(&context.subscription_lifecycle).record_failure(
+                        key,
+                        subscribe_failure_is_timeout(&reason),
+                        std::time::Instant::now(),
+                    );
+                    terminal_failures.push(format!("{key}: {reason}"));
+                }
+                Ok(Err(_closed)) => {
+                    if let Some(task) = tasks.remove(&key) {
+                        task.join.abort();
+                    }
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    terminal_failures.push(format!(
+                        "{key}: account subscription task exited before acknowledgement"
+                    ));
+                }
+                Err(_elapsed) => {
+                    // Deliberate rebuild: record TimedOut, retain intent, and
+                    // let session teardown abort the still-registered task
+                    // while the client is dropped. The subscribe future was
+                    // never dropped on a live socket.
+                    context.metrics.ack_timeouts.fetch_add(1, Ordering::AcqRel);
+                    context
+                        .metrics
+                        .subscription_failures
+                        .fetch_add(1, Ordering::AcqRel);
+                    lifecycle_lock(&context.subscription_lifecycle).record_failure(
+                        key,
+                        true,
+                        std::time::Instant::now(),
+                    );
                     tracing::warn!(
                         provider = %provider_name,
                         account = %key,
-                        reason = %reason,
-                        "accountSubscribe failure requires rebuilding the WebSocket session"
+                        "accountSubscribe acknowledgement timed out; rebuilding WebSocket session"
                     );
                     retain_subscription_intent(&pending_keys, subscribed);
-                    return Err(format!("{key}: {reason}"));
-                }
-                Err(reason) => {
-                    context
-                        .metrics
-                        .subscription_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    terminal_failures.push(format!("{key}: {reason}"));
+                    return Err(format!(
+                        "{key}: accountSubscribe acknowledgement timed out for {key} after {} seconds",
+                        context.ack_deadline.as_secs()
+                    ));
                 }
             }
             if offset < pending_keys.len() && pacing_ms > 0 {
@@ -1146,57 +1540,126 @@ async fn start_account_subscriptions(
             }
         }
         let batch_len = reserved.max(1);
-        let window = &pending_keys[offset..offset + batch_len];
+        let window: Vec<Pubkey> = pending_keys[offset..offset + batch_len].to_vec();
         offset += batch_len;
 
-        let requests = window
-            .iter()
-            .copied()
-            .map(|key| {
-                let context = context.clone();
-                async move {
-                    let result = start_account_subscription(context, key).await;
-                    (key, result)
-                }
-            })
-            .collect::<Vec<_>>();
+        // Spawn every key in the window and register handles BEFORE awaiting
+        // ACKs. The batch waiter owns the deadline; dropping the join_all
+        // future on timeout drops only waiters, never SDK subscribe futures.
+        let mut ready_futures = Vec::with_capacity(window.len());
+        for key in &window {
+            let spawned = spawn_account_subscription(context.clone(), *key);
+            tasks.insert(*key, spawned.task);
+            let ready = spawned.ready;
+            let key = *key;
+            ready_futures.push(async move {
+                let outcome = ready.await;
+                (key, outcome)
+            });
+        }
 
-        for (key, result) in futures_util::future::join_all(requests).await {
-            match result {
-                Ok(task) => {
-                    // Subscription intent becomes durable only after the server
-                    // acknowledges accountSubscribe.
-                    context
-                        .metrics
-                        .subscription_acks
-                        .fetch_add(1, Ordering::AcqRel);
-                    subscribed.insert(key);
-                    tasks.insert(key, task);
+        match tokio::time::timeout(
+            context.ack_deadline,
+            futures_util::future::join_all(ready_futures),
+        )
+        .await
+        {
+            Ok(results) => {
+                for (key, outcome) in results {
+                    match outcome {
+                        Ok(Ok(())) => {
+                            // Subscription intent becomes durable only after the
+                            // server acknowledges accountSubscribe. (The task
+                            // handle was registered at spawn; nothing to insert.)
+                            context
+                                .metrics
+                                .subscription_acks
+                                .fetch_add(1, Ordering::AcqRel);
+                            lifecycle_lock(&context.subscription_lifecycle)
+                                .record_confirmed(key, std::time::Instant::now());
+                            subscribed.insert(key);
+                        }
+                        Ok(Err(reason)) if is_session_level_failure(&reason) => {
+                            if let Some(task) = tasks.remove(&key) {
+                                task.join.abort();
+                            }
+                            context
+                                .metrics
+                                .subscription_failures
+                                .fetch_add(1, Ordering::AcqRel);
+                            tracing::warn!(
+                                provider = %provider_name,
+                                account = %key,
+                                reason = %reason,
+                                "accountSubscribe failure requires rebuilding the WebSocket session"
+                            );
+                            // Preserve the complete requested set, including accounts
+                            // whose ACK was pending when the session failed. The next
+                            // endpoint must restore all keys, not only earlier ACKs.
+                            retain_subscription_intent(&pending_keys, subscribed);
+                            return Err(format!("{key}: {reason}"));
+                        }
+                        Ok(Err(reason)) => {
+                            if let Some(task) = tasks.remove(&key) {
+                                task.join.abort();
+                            }
+                            context
+                                .metrics
+                                .subscription_failures
+                                .fetch_add(1, Ordering::AcqRel);
+                            lifecycle_lock(&context.subscription_lifecycle).record_failure(
+                                key,
+                                subscribe_failure_is_timeout(&reason),
+                                std::time::Instant::now(),
+                            );
+                            terminal_failures.push(format!("{key}: {reason}"));
+                        }
+                        Err(_closed) => {
+                            if let Some(task) = tasks.remove(&key) {
+                                task.join.abort();
+                            }
+                            context
+                                .metrics
+                                .subscription_failures
+                                .fetch_add(1, Ordering::AcqRel);
+                            terminal_failures.push(format!(
+                                "{key}: account subscription task exited before acknowledgement"
+                            ));
+                        }
+                    }
                 }
-                Err(reason) if is_session_level_failure(&reason) => {
-                    context
-                        .metrics
-                        .subscription_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    tracing::warn!(
-                        provider = %provider_name,
-                        account = %key,
-                        reason = %reason,
-                        "accountSubscribe failure requires rebuilding the WebSocket session"
-                    );
-                    // Preserve the complete requested set, including accounts
-                    // whose ACK was pending when the session failed. The next
-                    // endpoint must restore all keys, not only earlier ACKs.
-                    retain_subscription_intent(&pending_keys, subscribed);
-                    return Err(format!("{key}: {reason}"));
+            }
+            Err(_elapsed) => {
+                // Batch deadline exceeded with the window still unacked.
+                // Deliberate rebuild: TimedOut recorded per key, intent
+                // retained, registered tasks aborted during teardown while
+                // the client is dropped. No future was dropped live.
+                context.metrics.ack_timeouts.fetch_add(
+                    u64::try_from(window.len()).unwrap_or(u64::MAX),
+                    Ordering::AcqRel,
+                );
+                context
+                    .metrics
+                    .subscription_failures
+                    .fetch_add(1, Ordering::AcqRel);
+                {
+                    let mut lifecycle = lifecycle_lock(&context.subscription_lifecycle);
+                    let now = std::time::Instant::now();
+                    for key in &window {
+                        lifecycle.record_failure(*key, true, now);
+                    }
                 }
-                Err(reason) => {
-                    context
-                        .metrics
-                        .subscription_failures
-                        .fetch_add(1, Ordering::AcqRel);
-                    terminal_failures.push(format!("{key}: {reason}"));
-                }
+                tracing::warn!(
+                    provider = %provider_name,
+                    keys = window.len(),
+                    "accountSubscribe batch acknowledgement timed out; rebuilding WebSocket session"
+                );
+                retain_subscription_intent(&pending_keys, subscribed);
+                return Err(format!(
+                    "accountSubscribe acknowledgement timed out for {} keys after {} seconds; WebSocket session must be rebuilt",
+                    window.len(),
+                    context.ack_deadline.as_secs()
+                ));
             }
         }
 
@@ -1225,31 +1688,53 @@ fn is_session_level_failure(reason: &str) -> bool {
         || reason.contains("WebSocket session must be rebuilt")
 }
 
-async fn start_account_subscription(
+struct SpawnedAccountSubscription {
+    task: AccountSubscriptionTask,
+    ready: oneshot::Receiver<Result<(), String>>,
+}
+
+/// Spawn the per-key subscribe task without awaiting its ACK. The task
+/// awaits the SDK subscribe future unbounded — it is never dropped while
+/// the socket lives (a dropped future makes the late ACK break the SDK
+/// socket loop and poison every sibling subscription). Callers register
+/// `task` for teardown BEFORE waiting and enforce `ack_deadline` on
+/// `ready`; a waiter timeout becomes a deliberate session rebuild.
+fn spawn_account_subscription(
     context: AccountSubscriptionContext,
     key: Pubkey,
-) -> Result<AccountSubscriptionTask, String> {
+) -> SpawnedAccountSubscription {
     let AccountSubscriptionContext {
         client,
         provider,
         event_tx,
         failure_tx,
         write_version,
-        ack_deadline,
+        // The ACK deadline is enforced by the waiter, not inside the task.
+        ack_deadline: _,
         metrics,
+        commitment,
+        subscription_lifecycle,
+        session_alive,
     } = context;
     let (ready_tx, ready_rx) = oneshot::channel();
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
     let task = tokio::task::spawn_local(async move {
         let config = RpcAccountInfoConfig {
             encoding: Some(solana_account_decoder_client_types::UiAccountEncoding::Base64),
-            commitment: Some(CommitmentConfig::confirmed()),
+            commitment: Some(commitment),
             ..RpcAccountInfoConfig::default()
         };
-        let subscription =
-            tokio::time::timeout(ack_deadline, client.account_subscribe(&key, Some(config))).await;
-        match subscription {
-            Ok(Ok((mut notifications, unsubscribe))) => {
+        // Never time out internally: dropping this future while the socket
+        // lives poisons the SDK connection (see spawn_account_subscription).
+        match client.account_subscribe(&key, Some(config)).await {
+            Ok((mut notifications, unsubscribe)) => {
+                if !session_alive.load(Ordering::Acquire) {
+                    // Session was deliberately torn down while this ACK was
+                    // in flight: unsubscribe and exit without forwarding
+                    // notifications into a dead epoch.
+                    let _ = tokio::time::timeout(ACCOUNT_UNSUBSCRIBE_TIMEOUT, unsubscribe()).await;
+                    return;
+                }
                 let _ = ready_tx.send(Ok(()));
                 loop {
                     tokio::select! {
@@ -1268,6 +1753,10 @@ async fn start_account_subscription(
                             let Some(notification) = notification else {
                                 break;
                             };
+                            // First notification proves the subscription is
+                            // healthy end-to-end (acked AND delivering).
+                            lifecycle_lock(&subscription_lifecycle)
+                                .note_notification(key, std::time::Instant::now());
                             let version = write_version.fetch_add(1, Ordering::Relaxed);
                             let update = map_account_update(
                                 key,
@@ -1296,36 +1785,19 @@ async fn start_account_subscription(
                     .send(format!("accountSubscribe stream ended for account {key}"))
                     .await;
             }
-            Ok(Err(err)) => {
+            Err(err) => {
                 let reason = format!("accountSubscribe failed for {key}: {err}");
-                let _ = ready_tx.send(Err(reason));
-            }
-            Err(_) => {
-                metrics.ack_timeouts.fetch_add(1, Ordering::AcqRel);
-                let reason = format!(
-                    "accountSubscribe acknowledgement timed out for {key} after {} seconds",
-                    ack_deadline.as_secs()
-                );
                 let _ = ready_tx.send(Err(reason));
             }
         }
     });
 
-    match ready_rx.await {
-        Ok(Ok(())) => Ok(AccountSubscriptionTask {
+    SpawnedAccountSubscription {
+        task: AccountSubscriptionTask {
             cancel: cancel_tx,
             join: task,
-        }),
-        Ok(Err(reason)) => {
-            task.abort();
-            Err(reason)
-        }
-        Err(_) => {
-            task.abort();
-            Err(format!(
-                "account subscription task exited before acknowledgement for {key}"
-            ))
-        }
+        },
+        ready: ready_rx,
     }
 }
 
@@ -1337,11 +1809,12 @@ async fn start_logs_subscription(
     program: Pubkey,
     event_tx: Sender<ArbResult<FeedEvent>>,
     tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    commitment: CommitmentConfig,
 ) -> Result<(), String> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let task = tokio::task::spawn_local(async move {
         let config = RpcTransactionLogsConfig {
-            commitment: Some(CommitmentConfig::confirmed()),
+            commitment: Some(commitment),
         };
         let filter = RpcTransactionLogsFilter::Mentions(vec![program.to_string()]);
         match client.logs_subscribe(filter, config).await {
@@ -1439,7 +1912,7 @@ fn map_account_update(
     })
 }
 
-fn provider_name(endpoint: &str) -> String {
+fn provider_name(endpoint: &str, feed_instance_id: u64, endpoint_index: usize) -> String {
     let without_query = endpoint
         .split('?')
         .next()
@@ -1455,7 +1928,9 @@ fn provider_name(endpoint: &str) -> String {
         .next()
         .unwrap_or("unknown");
     let host = authority.rsplit('@').next().unwrap_or(authority);
-    format!("ws:{host}")
+    // Keep credentials and paths out of the identity/logs, but distinguish
+    // separate feed workers and fallback endpoints on the same host.
+    format!("ws:{host}:feed-{feed_instance_id}:endpoint-{endpoint_index}")
 }
 
 fn redact_url(url: &str) -> String {
@@ -1722,6 +2197,44 @@ mod ws_resilience_tests {
     }
 
     #[test]
+    fn scaled_subscribe_timeout_covers_bucket_bound_shard() {
+        // The live failure shape: 1,000 keys, concurrency 32, pacing 450ms,
+        // per-batch ACK deadline 15s, Helius bucket 8 rps. Bucket time
+        // alone is 125s; the old fixed 30s caller wait could never succeed.
+        let ms = scaled_subscribe_ack_timeout_ms(1_000, 32, 450, 15_000, 8);
+        // batches=32 -> pacing 14_400; bucket 125_000; +15_000 +5_000 slack.
+        assert_eq!(ms, 125_000 + 14_400 + 15_000 + 5_000);
+        assert!(ms > 30_000);
+        // Small batches keep the historical 30s floor.
+        assert_eq!(
+            scaled_subscribe_ack_timeout_ms(1, 32, 450, 15_000, 8),
+            30_000
+        );
+        assert_eq!(
+            scaled_subscribe_ack_timeout_ms(32, 32, 450, 15_000, 8),
+            30_000
+        );
+        // Unknown-provider conservative bucket (2 rps) scales up, capped.
+        let big = scaled_subscribe_ack_timeout_ms(10_000, 4, 25, 30_000, 2);
+        assert_eq!(big, 900_000);
+        // Zero inputs never underflow or divide by zero.
+        assert_eq!(scaled_subscribe_ack_timeout_ms(0, 0, 0, 0, 0), 30_000);
+    }
+
+    #[test]
+    fn batch_ack_deadline_expiry_classifies_as_session_level_rebuild() {
+        // The waiter-side batch deadline (spawn/wait split) must produce the
+        // session-level rebuild classification, exactly like the old
+        // per-key internal timeout did — without dropping any subscribe
+        // future on a live socket.
+        let batch_msg = "accountSubscribe acknowledgement timed out for 4 keys after 15 seconds; WebSocket session must be rebuilt";
+        assert!(is_session_level_failure(batch_msg));
+        let single_msg = "accountSubscribe acknowledgement timed out for X after 15 seconds";
+        assert!(is_session_level_failure(single_msg));
+        assert!(subscribe_failure_is_timeout(batch_msg));
+    }
+
+    #[test]
     fn ws_ack_deadline_clamps_within_bounds() {
         assert_eq!(configured_ws_ack_deadline(None), Duration::from_secs(15));
         assert_eq!(
@@ -1757,6 +2270,88 @@ mod ws_resilience_tests {
         assert_eq!(health.retry_budget_remaining, DEFAULT_WS_RETRY_BUDGET);
         assert!(!health.is_cooling_down(now));
     }
+
+    #[test]
+    fn subscription_lifecycle_distinguishes_pending_confirmed_healthy() {
+        let mut lifecycle = SubscriptionLifecycleInner::default();
+        let now = std::time::Instant::now();
+        let (a, b, c) = (
+            Pubkey::new_from_array([1; 32]),
+            Pubkey::new_from_array([2; 32]),
+            Pubkey::new_from_array([3; 32]),
+        );
+        assert!(lifecycle.record_pending(a, now));
+        assert!(lifecycle.record_pending(b, now));
+        assert!(lifecycle.record_pending(c, now));
+        // Duplicate transmission while Pending is suppressed and counted.
+        assert!(!lifecycle.record_pending(a, now));
+        lifecycle.record_confirmed(a, now);
+        lifecycle.record_confirmed(b, now);
+        lifecycle.note_notification(a, now);
+        let snapshot = lifecycle.snapshot(now);
+        assert_eq!(snapshot.pending, 1);
+        assert_eq!(snapshot.confirmed, 1);
+        assert_eq!(snapshot.healthy_first_notification, 1);
+        assert_eq!(snapshot.duplicate_requests_suppressed, 1);
+        assert_eq!(snapshot.failed_cumulative, 0);
+        assert_eq!(snapshot.timed_out_cumulative, 0);
+    }
+
+    #[test]
+    fn subscription_lifecycle_failures_timeouts_and_expiry() {
+        let mut lifecycle = SubscriptionLifecycleInner::default();
+        let start = std::time::Instant::now();
+        let (a, b, c) = (
+            Pubkey::new_from_array([1; 32]),
+            Pubkey::new_from_array([2; 32]),
+            Pubkey::new_from_array([3; 32]),
+        );
+        for key in [a, b, c] {
+            assert!(lifecycle.record_pending(key, start));
+        }
+        lifecycle.record_failure(a, false, start);
+        lifecycle.record_failure(b, true, start);
+        // c stays Pending past the TTL and expires to TimedOut.
+        let later = start + Duration::from_secs(20);
+        assert_eq!(lifecycle.expire_pending(later, Duration::from_secs(15)), 1);
+        // Second sweep is a no-op: nothing left Pending.
+        assert_eq!(lifecycle.expire_pending(later, Duration::from_secs(15)), 0);
+        let snapshot = lifecycle.snapshot(later);
+        assert_eq!(snapshot.pending, 0);
+        assert_eq!(snapshot.failed_cumulative, 1);
+        assert_eq!(snapshot.timed_out_cumulative, 2);
+        assert!(subscribe_failure_is_timeout(
+            "accountSubscribe acknowledgement timed out for X after 15 seconds"
+        ));
+        assert!(!subscribe_failure_is_timeout(
+            "accountSubscribe failed for X: -32000"
+        ));
+    }
+
+    #[test]
+    fn subscription_lifecycle_reset_returns_retained_keys_to_pending() {
+        // Regression shape for the 1050-accepted/0-confirmed report: after a
+        // teardown every retained key is Pending again (gauge zero), while
+        // cumulative failure counters from the dead session survive.
+        let mut lifecycle = SubscriptionLifecycleInner::default();
+        let start = std::time::Instant::now();
+        let keys: Vec<Pubkey> = (0..4u8)
+            .map(|byte| Pubkey::new_from_array([byte + 1; 32]))
+            .collect();
+        for key in &keys {
+            assert!(lifecycle.record_pending(*key, start));
+            lifecycle.record_confirmed(*key, start);
+            lifecycle.note_notification(*key, start);
+        }
+        lifecycle.record_failure(keys[0], true, start);
+        lifecycle.reset_to_pending(keys.iter().copied(), start + Duration::from_secs(1));
+        let snapshot = lifecycle.snapshot(start + Duration::from_secs(2));
+        assert_eq!(snapshot.pending, 4);
+        assert_eq!(snapshot.confirmed, 0);
+        assert_eq!(snapshot.healthy_first_notification, 0);
+        assert_eq!(snapshot.timed_out_cumulative, 1);
+        assert!(lifecycle.is_stalled(start + Duration::from_secs(120), Duration::from_secs(60)));
+    }
 }
 
 #[cfg(test)]
@@ -1771,6 +2366,9 @@ mod url_redaction_tests {
         assert!(!redacted.contains("password"));
         assert!(!redacted.contains("path-secret"));
         assert!(!redacted.contains("query-secret"));
-        assert_eq!(provider_name(url), "ws:stream.example");
+        let primary = provider_name(url, 1, 0);
+        assert_eq!(primary, "ws:stream.example:feed-1:endpoint-0");
+        assert_ne!(primary, provider_name(url, 2, 0));
+        assert_ne!(primary, provider_name(url, 1, 1));
     }
 }

@@ -1,0 +1,10 @@
+Mainnet Meteora DLMM LbPair: querying 8 RPC providers with timeout_ms=60000 attempts_per_provider=4
+Mainnet Meteora DLMM LbPair: provider #1 (getProgramAccountsV2) returned 172475 filtered accounts across 690 page(s) (duplicates_skipped=0, pagination_complete=true)
+Mainnet inventory timing: stage=dlmm_program_accounts rows=172475 elapsed_us=339706901
+Mainnet Raydium CLMM PoolState: querying 8 RPC providers with timeout_ms=60000 attempts_per_provider=4
+Mainnet Raydium CLMM PoolState: provider #1 (getProgramAccountsV2) returned 200365 filtered accounts across 802 page(s) (duplicates_skipped=0, pagination_complete=true)
+Mainnet inventory timing: stage=clmm_program_accounts rows=200365 elapsed_us=260264677
+Mainnet Raydium CPMM PoolState: querying 8 RPC providers with timeout_ms=60000 attempts_per_provider=4
+Mainnet Raydium CPMM PoolState: provider #1 (getProgramAccountsV2) returned 248012 filtered accounts across 993 page(s) (duplicates_skipped=0, pagination_complete=true)
+Mainnet inventory timing: stage=cpmm_program_accounts rows=248012 elapsed_us=299099787
+Mainnet Meteora DAMM v2 Pool: querying 8 RPC providers with timeout_ms=60000 attempts_per_provider=4

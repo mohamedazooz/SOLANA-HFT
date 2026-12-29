@@ -29,10 +29,23 @@ pub(super) fn build_major_bridge(extra_pools: &[Pubkey]) -> Option<LiveBridge> {
     LiveBridge::for_major_seeds(extra_pools)
 }
 
-/// Filter configuration for scanner prechecks: spec defaults
-/// (`max_slot_lag=1`, `max_leg_slot_skew=1`, `max_ws_silence_ms=1000`).
+/// Filter configuration for scanner prechecks.
+///
+/// Deliberately looser than the HFT hot-gate defaults
+/// (`max_slot_lag=1`, `max_leg_slot_skew=1`, `max_ws_silence_ms=1000`):
+/// the scanner precheck exists to stop *provably* bad dispatches —
+/// dirty-after-reconnect pools and dead WS feeds — not to enforce
+/// same-slot coherence, which the HTTP snapshot fetch already
+/// guarantees before quoting. Tight lag/skew here starved the scanner
+/// (measured: 1729 skips vs 4 passes, 1 exact reevaluation) because
+/// subscribed pools update asynchronously across slots.
 pub(super) fn major_filter_config() -> FilterConfig {
-    FilterConfig::default()
+    FilterConfig {
+        max_slot_lag: 10,
+        max_leg_slot_skew: 10,
+        max_ws_silence_ms: 5_000,
+        ..FilterConfig::default()
+    }
 }
 
 /// Freshness precheck for one candidate route's hop pools.

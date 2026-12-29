@@ -18,6 +18,7 @@ pub trait TipFloorSource: Send + Sync {
         Ok(self.tip_floor_lamports()?.map(|floor| TipFloorSnapshot {
             p50_lamports: floor,
             p75_lamports: floor,
+            p90_lamports: floor,
             p95_lamports: floor,
             ..TipFloorSnapshot::default()
         }))
@@ -88,6 +89,9 @@ pub struct TipFloorSnapshot {
     pub p50_lamports: u64,
     /// Jito landed-tip p75 percentile, in lamports.
     pub p75_lamports: u64,
+    /// Jito landed-tip p90 percentile, in lamports (0 when the provider
+    /// does not publish it; selection then falls back to p75).
+    pub p90_lamports: u64,
     /// Jito landed-tip p95 percentile, in lamports.
     pub p95_lamports: u64,
     /// Jito's published EMA of the landed p50 tip.
@@ -103,12 +107,20 @@ pub struct TipFloorSnapshot {
 
 impl TipFloorSnapshot {
     /// Conservative step-function percentile over the published points:
-    /// p50 below 7500 bps, p75 from 7500, p95 from 9500. Values are never
-    /// interpolated upward past the published data.
+    /// p50 below 7500 bps, p75 from 7500, p90 from 9000 (falling back to
+    /// p75 when unpublished), p95 from 9500. Values are never interpolated
+    /// upward past the published data.
     pub fn percentile_lamports(&self, percentile_bps: u16) -> u64 {
         match percentile_bps.min(10_000) {
             0..=7_499 => self.p50_lamports,
-            7_500..=9_499 => self.p75_lamports.max(self.p50_lamports),
+            7_500..=8_999 => self.p75_lamports.max(self.p50_lamports),
+            9_000..=9_499 => {
+                if self.p90_lamports > 0 {
+                    self.p90_lamports.max(self.p75_lamports)
+                } else {
+                    self.p75_lamports.max(self.p50_lamports)
+                }
+            }
             _ => self.p95_lamports.max(self.p75_lamports),
         }
     }
@@ -327,6 +339,7 @@ mod tests {
         TipFloorSnapshot {
             p50_lamports: 1_000,
             p75_lamports: 1_444,
+            p90_lamports: 9_000,
             p95_lamports: 141_736,
             ema_p50_lamports: 1_632,
             fetched_at_ms: 1_000,
@@ -340,7 +353,7 @@ mod tests {
         let snap = snapshot();
         assert_eq!(snap.percentile_lamports(7_000), 1_000);
         assert_eq!(snap.percentile_lamports(7_500), 1_444);
-        assert_eq!(snap.percentile_lamports(9_000), 1_444);
+        assert_eq!(snap.percentile_lamports(9_000), 9_000);
         assert_eq!(snap.percentile_lamports(9_500), 141_736);
         assert_eq!(snap.percentile_lamports(20_000), 141_736);
     }

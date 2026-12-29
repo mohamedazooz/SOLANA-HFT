@@ -3106,15 +3106,13 @@ impl DexAdapter for DlmmProAdapter {
             arb_math::mul_div_floor(u128::from(amount_out), 1u128 << 64, u128::from(amount_in))
                 .ok();
         let spot_price_x64 = spot_price_x64_dir(pool_state.sqrt_price, swap_for_y.0);
-        let price_impact_bps = match (execution_price_x64, spot_price_x64) {
-            (Some(exec), Some(spot)) if spot > 0 && exec <= spot => {
-                let diff = spot - exec;
-                diff.checked_mul(10_000)
-                    .and_then(|s| s.checked_add(spot / 2))
-                    .map(|r| (r / spot) as i32)
-            }
-            _ => None,
-        };
+        // Pure concentrated-curve price move excluding swap and transfer fees
+        // (aligned with Raydium CLMM and DAMM v2).
+        let price_impact_bps = concentrated_price_impact_bps(
+            pool_state.sqrt_price,
+            port.next_sqrt_price,
+            swap_for_y.0,
+        );
         if price_impact_bps.is_none() || execution_price_x64.is_none() {
             return Err(ArbError::Risk(RiskRejection::PoolState(format!(
                 "pool {pool}: DLMM Pro quote could not measure execution price or impact"
@@ -3359,12 +3357,65 @@ fn spot_price_x64_dir(sqrt_price: u128, swap_for_y: bool) -> Option<u128> {
     }
 }
 
+/// Absolute concentrated-curve spot-price move in basis points, rounded half-up.
+/// Uses the initial and terminal `sqrt_price` only (excluding swap and transfer fees),
+/// matching Raydium CLMM and DAMM v2.
+fn concentrated_price_impact_bps(
+    initial_sqrt_price: u128,
+    terminal_sqrt_price: u128,
+    swap_for_y: bool,
+) -> Option<i32> {
+    if initial_sqrt_price == 0 || terminal_sqrt_price == 0 {
+        return None;
+    }
+    let init_sq = U256::from(initial_sqrt_price).checked_mul(U256::from(initial_sqrt_price))?;
+    let term_sq = U256::from(terminal_sqrt_price).checked_mul(U256::from(terminal_sqrt_price))?;
+    let (diff, denom) = if swap_for_y {
+        let d = if term_sq >= init_sq {
+            term_sq.checked_sub(init_sq)?
+        } else {
+            init_sq.checked_sub(term_sq)?
+        };
+        (d, init_sq)
+    } else {
+        let d = if init_sq >= term_sq {
+            init_sq.checked_sub(term_sq)?
+        } else {
+            term_sq.checked_sub(init_sq)?
+        };
+        (d, term_sq)
+    };
+    let num = U512::from(diff).checked_mul(U512::from(10_000u64))?;
+    let den = U512::from(denom);
+    let half = den >> 1;
+    let bps = num.checked_add(half)?.checked_div(den)?;
+    i32::try_from(bps).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use arb_types::{ClockContext, ProviderId, Slot, UnixTimestampNs, WriteVersion};
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn concentrated_price_impact_bps_matches_clmm_and_excludes_fees() {
+        let q64 = 1u128 << 64;
+        assert_eq!(concentrated_price_impact_bps(q64, q64, true), Some(0));
+        // 1.1x sqrt price -> 1.21x price -> +2100 bps when swap_for_y
+        let sqrt_1_1 = (q64 * 11) / 10;
+        assert_eq!(
+            concentrated_price_impact_bps(q64, sqrt_1_1, true),
+            Some(2_100)
+        );
+        // Inverse direction (!swap_for_y): |1/1.21 - 1| / 1 = 0.21 / 1.21 ≈ 1736 bps
+        assert_eq!(
+            concentrated_price_impact_bps(q64, sqrt_1_1, false),
+            Some(1_736)
+        );
+        assert_eq!(concentrated_price_impact_bps(0, q64, true), None);
+    }
 
     #[test]
     fn sqrt_price_at_tick_zero_and_bounds() {

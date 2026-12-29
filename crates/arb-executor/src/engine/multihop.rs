@@ -474,11 +474,12 @@ impl Engine {
                 unique_pools.push(hop.pool);
             }
         }
-        let quoted_priority_fee_lamports = self.resolve_priority_fee_quote(
-            &unique_pools,
-            self.risk.compute_unit_limit,
-            clock.slot.0,
-        )?;
+        let (quoted_priority_fee_lamports, priority_fee_source, priority_fallback_flags) = self
+            .resolve_priority_fee_quote_detailed(
+                &unique_pools,
+                self.risk.compute_unit_limit,
+                clock.slot.0,
+            )?;
         // V1 fee is CU-independent: the quoted fee is final in both modes
         // (no provisional zero during measured-mode sizing).
         let mut priority_fee_lamports = quoted_priority_fee_lamports;
@@ -541,6 +542,31 @@ impl Engine {
 
         let limits = TxExecutionLimits::from(&effective_risk);
 
+        // Immutable fee snapshot for this route evaluation, built from the
+        // converged priority/tip. Gated-tip and measured-CU reprices below
+        // construct new snapshots (never mutate) and re-verify the route.
+        let mut fee_snapshot = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+            lamports_per_signature: self.lamports_per_signature,
+            billed_signature_count: 1,
+            priority_fee_lamports,
+            jito_tip_lamports: tip_lamports,
+            // Tip transfers here are either Jito bundle tips (dispatcher
+            // present) or send-transaction validator tips; the source
+            // label distinguishes them. Zero tip is always authorized.
+            bundle_enabled: true,
+            compute_unit_limit: Some(self.risk.compute_unit_limit),
+            priority_fee_source,
+            jito_tip_source: if tip_lamports > 0 {
+                "multi-hop-dynamic-tip-convergence".to_string()
+            } else {
+                "none".to_string()
+            },
+            observation_timestamp_ms: now_ms,
+            fallback_flags: priority_fallback_flags,
+            base_fee_defaulted: self.lamports_per_signature
+                == arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        })?;
+
         for pool in &unique_pools {
             if let Some(exposure) = &self.pool_exposure {
                 exposure.check(pool, plan.loan_amount, self.risk.max_pool_exposure_raw)?;
@@ -566,12 +592,8 @@ impl Engine {
         // convergence sizing; always reprice net profit, re-run risk
         // admission, and recompute min outputs before composing.
         if gated_tip_lamports != tip_lamports {
-            let gated_costs = ExternalCosts {
-                network_fee_lamports: self.lamports_per_signature,
-                priority_fee_lamports,
-                tip_lamports: gated_tip_lamports,
-                raw_per_lamport,
-            };
+            fee_snapshot = fee_snapshot.with_jito_tip(gated_tip_lamports, "jito-tip-floor-gated");
+            let gated_costs = fee_snapshot.to_external_costs(raw_per_lamport);
             plan.reprice_external_costs(&gated_costs)?;
             if plan.net_profit_raw <= 0 || plan.net_profit_raw < min_required_profit_raw {
                 self.funnel
@@ -649,6 +671,13 @@ impl Engine {
                 dont_front_account: self.dont_front_account,
             },
         )?;
+        arb_tx::validate_fee_snapshot(
+            &fee_snapshot,
+            &composed,
+            &accounts.user,
+            self.lamports_per_signature,
+            self.max_lamports_per_signature,
+        )?;
         if plan.total_required_accounts > TX_V1_MAX_ADDRESSES {
             return Err(ArbError::Transaction(
                 arb_errors::TransactionError::TooManyAccounts {
@@ -685,12 +714,9 @@ impl Engine {
             )?;
             let priority_fee_changed = measured_priority_fee != priority_fee_lamports;
             priority_fee_lamports = measured_priority_fee;
-            let measured_costs = ExternalCosts {
-                network_fee_lamports: self.lamports_per_signature,
-                priority_fee_lamports,
-                tip_lamports,
-                raw_per_lamport,
-            };
+            fee_snapshot =
+                fee_snapshot.with_priority_fee(priority_fee_lamports, "measured-cu-reprice");
+            let measured_costs = fee_snapshot.to_external_costs(raw_per_lamport);
             plan.reprice_external_costs(&measured_costs)?;
 
             if plan.net_profit_raw < min_required_profit_raw {
@@ -734,6 +760,13 @@ impl Engine {
                         max_lamports_per_signature: self.max_lamports_per_signature,
                         dont_front_account: self.dont_front_account,
                     },
+                )?;
+                arb_tx::validate_fee_snapshot(
+                    &fee_snapshot,
+                    &composed,
+                    &accounts.user,
+                    self.lamports_per_signature,
+                    self.max_lamports_per_signature,
                 )?;
                 sealed = seal_message_v1(
                     &accounts.user,

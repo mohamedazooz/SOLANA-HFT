@@ -23,7 +23,10 @@ pub mod data_feed;
 pub mod yellowstone;
 pub use channel_feed::ChannelAccountFeed;
 pub use composite_feed::CompositeDataFeed;
-pub use data_feed::{DataFeedProvider, FeedEvent, SolanaWebSocketProvider};
+pub use data_feed::{
+    DataFeedProvider, FeedEvent, SolanaWebSocketProvider, SubscriptionLifecycleSnapshot,
+    SubscriptionState,
+};
 pub use yellowstone::{
     is_chain_provider, normalize_yellowstone_update, MultiSourceNormalizer, ProviderArrivalStats,
     StreamSourceKind, YellowstoneAccountNotice, YellowstoneGrpcConfig,

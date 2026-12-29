@@ -18,6 +18,24 @@ pub(super) fn websocket_to_http(url: &str) -> Option<String> {
             .map(|rest| format!("http://{rest}"))
     }
 }
+
+/// A WebSocket endpoint is not automatically a valid HTTP RPC provider.
+/// Require an explicit opt-in before deriving HTTP URLs from WS feeds.
+pub(super) fn ws_http_fallback_enabled_from_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        ["1", "true", "yes", "on"]
+            .iter()
+            .any(|accepted| raw.trim().eq_ignore_ascii_case(accepted))
+    })
+}
+
+pub(super) fn ws_http_fallback_enabled() -> bool {
+    ws_http_fallback_enabled_from_value(
+        std::env::var("SCAN_ALLOW_WS_HTTP_FALLBACKS")
+            .ok()
+            .as_deref(),
+    )
+}
 pub(super) fn env_urls_or_default(primary: &str, fallbacks: &[&str], default: &str) -> Vec<String> {
     let mut urls = env_urls(primary, fallbacks).unwrap_or_default();
     if urls.is_empty() {
@@ -79,6 +97,28 @@ pub(super) fn env_urls(primary: &str, fallbacks: &[&str]) -> Result<Vec<String>,
     Ok(urls)
 }
 
+/// Sensitive-key blocklist unified with `apps/bot/scripts/scan_multi.ps1`
+/// (`$blockedEnvKeyPattern`): wallet/signing/service secrets are never
+/// imported into the read-only scanner process, whichever launcher is used.
+/// RPC URLs (which embed read credentials) and provider `*_API_KEY` names do
+/// not match and still load, preserving operator workflows. Matching is
+/// case-insensitive: substring `PRIVATE|SECRET|SEED|MNEMONIC|KEYPAIR|DBI_`, or
+/// prefix `TELEGRAM_|WALLET_|JWT_`, or exact `SENTINEL_WS_SECRET`.
+/// (`DBI_` as a substring also covers `JITO_DBI_UUID`.)
+pub(super) fn is_blocked_dotenv_key(key: &str) -> bool {
+    let upper = key.trim().to_ascii_uppercase();
+    upper.contains("PRIVATE")
+        || upper.contains("SECRET")
+        || upper.contains("SEED")
+        || upper.contains("MNEMONIC")
+        || upper.contains("KEYPAIR")
+        || upper.contains("DBI_")
+        || upper.starts_with("TELEGRAM_")
+        || upper.starts_with("WALLET_")
+        || upper.starts_with("JWT_")
+        || upper == "SENTINEL_WS_SECRET"
+}
+
 pub(super) fn load_dotenv() -> Result<(), Box<dyn Error>> {
     let raw = match std::fs::read_to_string(".env") {
         Ok(raw) => raw,
@@ -96,7 +136,7 @@ pub(super) fn load_dotenv() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let key = key.trim();
-        if key.is_empty() || std::env::var_os(key).is_some() {
+        if key.is_empty() || is_blocked_dotenv_key(key) || std::env::var_os(key).is_some() {
             continue;
         }
         let value = raw_value.trim();
@@ -114,4 +154,82 @@ pub(super) fn load_dotenv() -> Result<(), Box<dyn Error>> {
         std::env::set_var(key, value);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod dotenv_blocklist_tests {
+    use super::env_urls;
+
+    #[test]
+    fn mainnet_rpc_fallback_alias_is_included_and_deduplicated() {
+        let keys = [
+            "RPC_HTTP_URL",
+            "RPC_HTTP_FALLBACK_URLS",
+            "SOLANA_MAINNET_RPC_FALLBACK",
+        ];
+        let previous = keys.map(|key| (key, std::env::var_os(key)));
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        std::env::set_var("RPC_HTTP_URL", "https://primary.example");
+        std::env::set_var(
+            "RPC_HTTP_FALLBACK_URLS",
+            "https://alchemy.example,https://solami.example",
+        );
+        std::env::set_var("SOLANA_MAINNET_RPC_FALLBACK", "https://solami.example");
+
+        let urls = env_urls(
+            "RPC_HTTP_URL",
+            &["RPC_HTTP_FALLBACK_URLS", "SOLANA_MAINNET_RPC_FALLBACK"],
+        )
+        .expect("configured mainnet providers");
+        assert_eq!(
+            urls,
+            vec![
+                "https://primary.example",
+                "https://alchemy.example",
+                "https://solami.example"
+            ]
+        );
+
+        for (key, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    use super::is_blocked_dotenv_key;
+
+    #[test]
+    fn dotenv_blocklist_matches_scan_multi_ps1_sensitive_keys() {
+        for blocked in [
+            "SOLANA_PRIVATE_KEY",
+            "EVM_PRIVATE_KEY",
+            "OPERATOR_PRIVATE_KEY",
+            "JWT_SECRET",
+            "SENTINEL_WS_SECRET",
+            "TELEGRAM_BOT_TOKEN",
+            "WALLET_PUBKEY",
+            "SIGNER_KEYPAIR_JSON",
+            "DBI_UUID",
+            "JITO_DBI_UUID",
+            "SOME_SEED_PHRASE",
+            "MNEMONIC_VALUE",
+            "lowercase_private_key",
+        ] {
+            assert!(is_blocked_dotenv_key(blocked), "{blocked} must be blocked");
+        }
+        for allowed in [
+            "RPC_HTTP_URL",
+            "HELIUS_API_KEY",
+            "WS_COMMITMENT",
+            "SOLANA_CLUSTER",
+            "APP_MODE",
+            "SCAN_MAX_WS_ACCOUNT_SUBSCRIPTIONS",
+        ] {
+            assert!(!is_blocked_dotenv_key(allowed), "{allowed} must load");
+        }
+    }
 }

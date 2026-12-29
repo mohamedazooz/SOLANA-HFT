@@ -17,7 +17,7 @@
 | **Borrow amount validation** | ✅ | `calculate_origination_fee(amount, fee_sf)` with `max(Fraction::ONE)` minimum; `>= amount → BorrowTooSmall` |
 | **Liquidity check** | ✅ | Reserve `available_liquidity` compared against borrow amount; infeasible → `InsufficientLiquidity` |
 | **Price freshness** | ✅ | `price_age` against `MAX_PRICE_AGE_MS` (120000ms); stale reserve → `UnknownFeeInput` |
-| **Atomicity** | ✅ | Borrow and repay are separate CPIs; if repay fails, atomic transaction fails entirely | 
+| **Atomicity** | ✅ | Borrow and repay are separate CPIs; if repay fails, atomic transaction fails entirely |
 | **Index encoding** | ✅ | `borrow_index` computed from final assembled vector; `u8::try_from` with truncation check (V-002) |
 
 ### Failure Propagation
@@ -192,7 +192,7 @@ let (mut sealed, mut execution_risk, mut measured_simulation) = self.seal_for_ex
    - `Err(ArbError::Risk(...))` → risk gate rejected, abort
    - `Err(ArbError::Transaction(...))` → account meta or size error, abort
 
-**Fail-Closed Guarantee:** 
+**Fail-Closed Guarantee:**
 - A successful quote is **not** proof of a successful transaction
 - A successful simulation is **not** proof of landing
 - A successful landing is **not** proof of realized profit

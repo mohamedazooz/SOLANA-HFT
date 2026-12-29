@@ -102,6 +102,9 @@ pub(crate) struct Bot {
     pub(crate) realized_pnl_ledger: RealizedPnlLedger,
     pub(crate) risk_ledger: Arc<RiskLedger>,
     pub(crate) wallet: Pubkey,
+    /// Wallet ATA inventory (startup fetch + cycle/pending refreshes).
+    /// Rent state only; never consulted for route profitability.
+    pub(crate) ata_inventory: Arc<crate::ata_inventory::AtaInventoryManager>,
     pub(crate) jito_bundle_enabled: bool,
     pub(crate) jito_block_engine_url: String,
     pub(crate) jito_tip_accounts: Vec<String>,
@@ -131,6 +134,9 @@ pub(crate) struct Bot {
     pub(crate) search_started_at: Instant,
     /// When the live-submit budget first became exhausted. Starts the confirmation wait.
     pub(crate) budget_exhausted_at: Option<Instant>,
+    pub(crate) max_slot_skew: u64,
+    pub(crate) slot_skew_recovery_enabled: bool,
+    pub(crate) slot_skew_micro_batch_max: usize,
 }
 
 impl Bot {
@@ -240,8 +246,16 @@ impl Bot {
     }
 
     pub(crate) fn log_ws_tick_summary(&self) {
+        let lifecycle = self.feed.subscription_lifecycle_snapshot();
         tracing::info!(
             subscribed_accounts = self.feed.account_subscription_count(),
+            ws_confirmed_gauge = self.feed.confirmed_subscription_count(),
+            ws_subscriptions_pending = lifecycle.pending,
+            ws_subscriptions_confirmed = lifecycle.confirmed,
+            ws_subscriptions_healthy = lifecycle.healthy_first_notification,
+            ws_subscriptions_failed_cumulative = lifecycle.failed_cumulative,
+            ws_subscriptions_timed_out_cumulative = lifecycle.timed_out_cumulative,
+            ws_clock_shard_live = self.feed.clock_shard_live(),
             total = self.ws_tick_stats.total,
             clock = self.ws_tick_stats.clock,
             pool = self.ws_tick_stats.pool,

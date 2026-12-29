@@ -1491,6 +1491,107 @@ struct QuoteState {
 
 /// The pinned commons quote exposes gross trading fee plus its protocol
 /// subset. Keep only the non-protocol share in ProtocolQuote::fee.
+/// Reconstruct the gross (pre-transfer-fee) curve output from the net
+/// `quote.amount_out` only when the reconstruction is provably unique.
+///
+/// Pinned commons `quote_exact_in` internally walks to a gross
+/// `total_amount_out` and then applies
+/// `calculate_transfer_fee_excluded_amount`, but `SwapExactInQuote` exposes
+/// only the net amount. The naïve inverse
+/// (`net + calculate_transfer_fee_included_amount(net).transfer_fee`) is
+/// NOT always the true gross: the forward fee `g - fee(g)` is flat wherever
+/// the rounded fee increments by 1 (e.g. 3333 bps: g=3 and g=4 both map to
+/// net 2), so several gross amounts can share one net amount. Returning a
+/// guessed gross would fabricate a `price_impact_bps`. Instead, verify the
+/// candidate against the forward commons function and require both
+/// neighbours to map to a different net amount; otherwise return `None`
+/// (price impact stays unknown, fail-closed for that diagnostic only —
+/// `amount_out` itself is already net and exact).
+fn unique_gross_output(
+    output_mint_account: &Account,
+    net_amount_out: u64,
+    epoch: u64,
+) -> Option<u64> {
+    if net_amount_out == 0 {
+        return Some(0);
+    }
+    let included =
+        calculate_transfer_fee_included_amount(output_mint_account, net_amount_out, epoch).ok()?;
+    if included.transfer_fee == 0 {
+        return Some(net_amount_out);
+    }
+    let gross = included.amount;
+    let forward = |g: u64| -> Option<u64> {
+        calculate_transfer_fee_excluded_amount(output_mint_account, g, epoch)
+            .ok()
+            .map(|excluded| excluded.amount)
+    };
+    if forward(gross)? != net_amount_out {
+        return None;
+    }
+    if gross > 0 && forward(gross - 1) == Some(net_amount_out) {
+        return None;
+    }
+    if let Some(above) = gross.checked_add(1) {
+        if forward(above) == Some(net_amount_out) {
+            return None;
+        }
+    }
+    Some(gross)
+}
+
+#[cfg(test)]
+mod unique_gross_output_tests {
+    use super::unique_gross_output;
+    use solana_sdk::account::Account;
+    use spl_token_2022::extension::transfer_fee::{TransferFee, TransferFeeConfig};
+
+    fn mint_with_transfer_fee(fee_bps: u16, max_fee: u64) -> Account {
+        // Classic mint layout + multisig padding + account type + TLV,
+        // mirroring tests/fixtures.rs::token_2022_mint_bytes_with_transfer_fee.
+        let mut data = vec![0u8; 82];
+        data[36..44].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        data[44] = 9;
+        data[45] = 1;
+        data.extend_from_slice(&[0u8; 83]);
+        data.push(spl_token_2022::extension::AccountType::Mint as u8);
+        let fee = TransferFee {
+            epoch: u64::MAX.into(),
+            maximum_fee: max_fee.into(),
+            transfer_fee_basis_points: fee_bps.into(),
+        };
+        let config = TransferFeeConfig {
+            older_transfer_fee: fee,
+            newer_transfer_fee: fee,
+            ..TransferFeeConfig::default()
+        };
+        let payload = bytemuck::bytes_of(&config);
+        let tlv_type = spl_token_2022::extension::ExtensionType::TransferFeeConfig as u16;
+        data.extend_from_slice(&tlv_type.to_le_bytes());
+        data.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        data.extend_from_slice(payload);
+        Account {
+            lamports: 1_000_000,
+            data,
+            owner: spl_token_2022::ID,
+            executable: false,
+            rent_epoch: 0,
+        }
+    }
+
+    #[test]
+    fn non_unique_gross_reconstruction_returns_none() {
+        // 3333 bps: forward fee of g=3 is 1 and of g=4 is 2, so both map
+        // to net 2. The gross must not be guessed.
+        let mint = mint_with_transfer_fee(3333, u64::MAX);
+        assert_eq!(unique_gross_output(&mint, 2, 0), None);
+        // Zero fee reconstructs trivially and uniquely.
+        let free = mint_with_transfer_fee(0, u64::MAX);
+        assert_eq!(unique_gross_output(&free, 2, 0), Some(2));
+        assert_eq!(unique_gross_output(&mint, 0, 0), Some(0));
+    }
+}
+
 fn non_protocol_fee(total_fee: u64, protocol_fee: u64) -> ArbResult<u64> {
     total_fee.checked_sub(protocol_fee).ok_or_else(|| {
         ArbError::Protocol(format!(
@@ -2648,11 +2749,6 @@ impl DexAdapter for MeteoraDlmmAdapter {
         };
         let _ = bitmap_ext;
 
-        let execution_price_x64 = arb_math::execution_price_x64(quote.amount_out, amount_in);
-        let price_impact_bps = execution_price_x64
-            .zip(spot_price_x64)
-            .and_then(|(execution, spot)| arb_math::price_impact_bps_from_prices(execution, spot));
-
         let (input_mint, output_mint, input_mint_account, output_mint_account) = if swap_for_y.0 {
             (lb_pair.token_x_mint, lb_pair.token_y_mint, &mint_x, &mint_y)
         } else {
@@ -2669,11 +2765,43 @@ impl DexAdapter for MeteoraDlmmAdapter {
         )
         .map_err(|e| protocol_err("dlmm output transfer fee", e))?
         .transfer_fee;
-        let fee_mint = if lb_pair.fee_on_input(swap_for_y.0) {
+        let fee_on_input = lb_pair.fee_on_input(swap_for_y.0);
+        let fee_mint = if fee_on_input {
             input_mint
         } else {
             output_mint
         };
+
+        // Keep `execution_price_x64` as the net wallet execution price, while
+        // measuring `price_impact_bps` from the fee-excluded curve flow so
+        // swap fees and Token-2022 transfer fees are not double-counted as
+        // price impact (aligned with CLMM, CPMM, DAMM v2, and Pump).
+        let execution_price_x64 = arb_math::execution_price_x64(quote.amount_out, amount_in);
+        // Gross curve output reconstructed only when unique (see
+        // `unique_gross_output`); non-unique reconstruction yields `None`
+        // price impact below rather than a fabricated gross amount.
+        let curve_gross_out =
+            unique_gross_output(output_mint_account, quote.amount_out, view.clock.epoch);
+        let (curve_in, curve_out) = if fee_on_input {
+            (
+                amount_in
+                    .checked_sub(input_transfer_fee)
+                    .and_then(|v| v.checked_sub(quote.fee)),
+                curve_gross_out,
+            )
+        } else {
+            (
+                amount_in.checked_sub(input_transfer_fee),
+                curve_gross_out.and_then(|v| v.checked_add(quote.fee)),
+            )
+        };
+        let price_impact_bps = curve_out
+            .zip(curve_in)
+            .and_then(|(out_amt, in_amt)| arb_math::execution_price_x64(out_amt, in_amt))
+            .zip(spot_price_x64)
+            .and_then(|(curve_exec, spot)| {
+                arb_math::price_impact_bps_from_prices(curve_exec, spot)
+            });
         // commons::quote_exact_in returns the gross trading fee and its
         // protocol subset. The shared quote contract stores only the
         // non-protocol portion here.

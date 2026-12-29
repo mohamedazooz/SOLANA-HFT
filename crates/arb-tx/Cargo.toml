@@ -17,6 +17,7 @@ solana-instruction = { workspace = true }
 solana-sdk = { workspace = true }
 solana-system-interface = { workspace = true }
 spl-token = { workspace = true }
+spl-token-2022 = { workspace = true }
 # 4.x line for the v1 message/envelope (SIMD-0296 / SIMD-0385).
 solana-message-4 = { workspace = true }
 solana-transaction-4 = { workspace = true }

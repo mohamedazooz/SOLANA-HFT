@@ -27,6 +27,7 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
                 "RPC_HTTP_FALLBACK_URLS",
                 "SOLANA_RPC_PRIMARY",
                 "SOLANA_RPC_URL",
+                "SOLANA_MAINNET_RPC_FALLBACK",
                 "ALCHEMY_RPC_URL",
                 "HELIUS_RPC_URL",
                 "SOLANA_RPC_FALLBACK_URLS",
@@ -73,7 +74,9 @@ pub fn run_cu_probe() -> Result<(), Box<dyn Error>> {
     };
 
     let (pools, reserves) = if cluster == "devnet" {
-        discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?
+        let (pools, reserves, _funnel) =
+            discover_devnet_inventory(&rpc_urls, &dlmm, &clmm, &cpmm, &flash_source)?;
+        (pools, reserves)
     } else {
         load_inventory()?
     };

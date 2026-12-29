@@ -88,9 +88,11 @@ clamped by the fee-version maximum. Its fee denominator is 1,000,000,000;
 fee rounding and protocol split are different from Raydium's 1,000,000
 convention. The collect-fee mode also determines whether fees are charged on
 input or output. Token-2022 transfer fees are separate from swap fees.
-RateLimiter mode is rejected because the adapter does not reconstruct its
-historical-volume/instruction-sysvar fee state; do not replace it with a flat
-cliff estimate.
+RateLimiter mode was deprecated in cp-amm 0.2.3 and removed in 0.2.6
+(mainnet 2026-12-23): existing pools charge `cliff_fee_numerator` flat on
+every swap, with no instructions-sysvar or single-swap constraint. The
+adapter quotes and builds those pools accordingly (flat cliff is the exact
+on-chain fee, not an estimate).
 
 ## Optimizer rules
 
@@ -149,3 +151,16 @@ reference, not as a wholesale replacement for the Rust engine:
 Do not copy a complete TypeScript or Anchor runtime into the hot Rust path.
 Port only required arithmetic/state decoders with source revision pins,
 then compare every port against upstream vectors and on-chain simulation.
+
+## ATA rent accounting (2026-12-29)
+
+ATA creation rent is wallet inventory state, not a trading cost. Route net profit
+deducts only flash-loan fees, DEX/transfer fees (inside exact quotes), base
+network fee, priority fee, and Jito tip — exactly the components in
+ExternalCosts. Missing ATAs are created at execution from the wallet ATA
+inventory (arb_tx::AtaInventory in crates/arb-tx/src/ata_inventory.rs; bot
+AtaInventoryManager fetches SPL + Token-2022 accounts by owner at startup),
+funded from wallet SOL under a typed execution-readiness check, and tracked
+as wallet_locked_rent_lamports / missing_ata_creation_funding_lamports.
+Recovered rent from dust closes is reported separately
+(recovered_rent_lamports) and is never arbitrage profit.

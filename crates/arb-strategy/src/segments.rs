@@ -5,8 +5,8 @@
 //! on hops `0..i`. Profit is the existing exact-quote evaluator. Production
 //! sizing inserts those inverted breakpoints, both integer neighbors, and a
 //! bounded set of interior interval samples, then ranks exact quotes by net
-//! profit. Refinement is an integer ternary search of at most twelve
-//! exact-quote probes (six ternary iterations) inside the open interval
+//! profit. Refinement is an integer golden-section search of at most twelve
+//! exact-quote probes inside the open interval
 //! between the best point's evaluated neighbors. A missing
 //! or incomplete analytical curve does not block that bracket. The winning
 //! amount is quoted again before admission.
@@ -14,7 +14,7 @@
 use crate::evaluation::SpreadVerdict;
 use crate::graph::MAX_ROUTE_HOPS;
 use arb_errors::{ArbError, ArbResult};
-use arb_math::{mul_u256, u256_mul_u128};
+use arb_math::{isqrt_u128, mul_u256, u256_mul_u128};
 use arb_protocol_interface::{DexAdapter, PoolMechanism};
 use arb_types::{SnapshotView, SwapForY};
 use solana_pubkey::Pubkey;
@@ -171,6 +171,19 @@ pub fn interval_interior_samples_into(
             };
             if sample > lower && sample < upper {
                 samples.push(sample);
+            }
+        }
+        // Log-spaced (geometric-mean) probe for wide intervals: the linear
+        // quarters cluster near the top, so a peak hugging the small end of
+        // a >=8x-wide interval can fall between knots. `sqrt(lower*upper)`
+        // splits the interval evenly in log space; exact integer sqrt, no
+        // floating point. Counts against the same global cap.
+        if samples.len() < global_cap && lower > 0 && upper >= lower.saturating_mul(8) {
+            let geo = isqrt_u128(u128::from(lower) * u128::from(upper));
+            if let Ok(sample) = u64::try_from(geo) {
+                if sample > lower && sample < upper && !samples.contains(&sample) {
+                    samples.push(sample);
+                }
             }
         }
     }
@@ -654,9 +667,9 @@ fn certify_crossing(
     Some(found)
 }
 
-/// Evaluate every breakpoint, then an integer ternary search (at most twelve
-/// exact-quote probes) inside the open interval between the best point's
-/// evaluated neighbors.
+/// Evaluate every breakpoint, then an integer golden-section search (at most
+/// twelve exact-quote probes) inside the open interval between the best
+/// point's evaluated neighbors.
 ///
 /// Real breakpoints are the discontinuities. A missing or incomplete analytical
 /// curve does not block refinement. A probe that is not strictly better than
@@ -760,13 +773,14 @@ where
         let left = scored[best_index - 1].0;
         let right = scored[best_index + 1].0;
         let breakpoint_amounts = points;
-        let (interior, steps_used) = refine_open_interval(left, right, |amount| {
-            let amount = clamp_off_breakpoints(amount, left, right, breakpoint_amounts)?;
-            match eval_objective(amount, &mut eval, &mut objective) {
-                Ok((objective, _)) => Some(objective),
-                Err(_) => None,
-            }
-        });
+        let (interior, steps_used) =
+            refine_open_interval_golden(left, right, MAX_TERNARY_STEPS, |amount| {
+                let amount = clamp_off_breakpoints(amount, left, right, breakpoint_amounts)?;
+                match eval_objective(amount, &mut eval, &mut objective) {
+                    Ok((objective, _)) => Some(objective),
+                    Err(_) => None,
+                }
+            });
         evaluated = evaluated.saturating_add(steps_used);
         if let Some((amount, objective)) = interior {
             if amount > left
@@ -897,6 +911,127 @@ where
     (best, steps)
 }
 
+/// Integer Golden Section search on the open interval `(left, right)`.
+///
+/// Uses the Fibonacci ratio `1597 / 4181` and `2584 / 4181` in integer
+/// arithmetic (`mul_div_floor`) and reuses one interior probe per step,
+/// requiring only one new objective evaluation per iteration after setup.
+/// Returns the best probed interior point and the exact evaluation count.
+pub fn refine_open_interval_golden<F>(
+    left: u64,
+    right: u64,
+    max_steps: usize,
+    mut objective: F,
+) -> (Option<(u64, Objective)>, usize)
+where
+    F: FnMut(u64) -> Option<Objective>,
+{
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Untried,
+        Infeasible,
+        Val(Objective),
+    }
+    if right <= left.saturating_add(1) || max_steps == 0 {
+        return (None, 0);
+    }
+    let mut low = left;
+    let mut high = right;
+    let mut steps = 0usize;
+    let mut best: Option<(u64, Objective)> = None;
+    // Probe state per interior point. `Infeasible` (objective returned
+    // `None`) must not abort the whole search: the other probe and, for
+    // tiny spans, the remaining interior points are still evaluated.
+    let mut lp = ternary_point(low, high, 1_597, 4_181);
+    let mut rp = ternary_point(low, high, 2_584, 4_181);
+    let mut lv = Probe::Untried;
+    let mut rv = Probe::Untried;
+
+    macro_rules! probe {
+        ($point:expr) => {{
+            steps += 1;
+            match objective($point) {
+                Some(value) => {
+                    best = prefer(best, $point, value);
+                    Probe::Val(value)
+                }
+                None => Probe::Infeasible,
+            }
+        }};
+    }
+
+    while steps < max_steps && high.saturating_sub(low) > 2 {
+        let (Some(l), Some(r)) = (lp, rp) else {
+            break;
+        };
+        if l <= low || l >= high || r <= low || r >= high {
+            break;
+        }
+        if matches!(lv, Probe::Untried) {
+            lv = probe!(l);
+        }
+        if l == r {
+            // Coincident golden points (tiny spans): the single cut was
+            // evaluated once above. Spend remaining budget on the other
+            // interior point instead of exiting with the span unsearched.
+            if steps < max_steps && high - low > 2 {
+                let other = if l == low.saturating_add(1) {
+                    l + 1
+                } else {
+                    l - 1
+                };
+                if other > low && other < high && other != l {
+                    let _ = probe!(other);
+                }
+            }
+            break;
+        }
+        if matches!(rv, Probe::Untried) {
+            if steps >= max_steps {
+                break;
+            }
+            rv = probe!(r);
+        }
+        let (Probe::Val(left_val), Probe::Val(right_val)) = (lv, rv) else {
+            // At least one probe infeasible: shrinking is unsafe, but the
+            // feasible side already probed must be kept and untried
+            // interior points must not be skipped. Probe midpoint once.
+            if steps < max_steps && high.saturating_sub(low) > 3 {
+                let mid = low + (high - low) / 2;
+                if mid > low && mid < high && mid != l && mid != r {
+                    let _ = probe!(mid);
+                }
+            }
+            break;
+        };
+        if left_val.key >= right_val.key {
+            high = r;
+            rp = Some(l);
+            rv = Probe::Val(left_val);
+            lp = ternary_point(low, high, 1_597, 4_181);
+            lv = Probe::Untried;
+            if lp.is_none_or(|n| n <= low || n >= high || n >= l) {
+                break;
+            }
+        } else {
+            low = l;
+            lp = Some(r);
+            lv = Probe::Val(right_val);
+            rp = ternary_point(low, high, 2_584, 4_181);
+            rv = Probe::Untried;
+            if rp.is_none_or(|n| n <= low || n >= high || n <= r) {
+                break;
+            }
+        }
+    }
+    if steps < max_steps && high.saturating_sub(low) == 2 {
+        if let Some(value) = objective(low + 1) {
+            steps += 1;
+            best = prefer(best, low + 1, value);
+        }
+    }
+    (best, steps)
+}
 fn prefer(
     current: Option<(u64, Objective)>,
     amount: u64,
@@ -973,10 +1108,16 @@ mod tests {
         AnalyticCurveSegment, DepthBoundary, DiscoveredKeys, FlashLoanSource, FlashLoanTerms,
         MintIdentity, PoolDepth, ProtocolQuote,
     };
-    use arb_types::{now_unix_ns, ClockContext, QuoteProvenance, Slot, TokenPair, UnixTimestampNs};
+    use arb_types::{
+        now_unix_ns, AccountSnapshot, ClockContext, ProviderId, QuoteProvenance, Slot, TokenPair,
+        UnixTimestampNs, WriteVersion,
+    };
     use solana_instruction::Instruction;
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
 
     struct LadderDex {
         program: Pubkey,
@@ -1243,13 +1384,25 @@ mod tests {
     }
 
     fn view() -> SnapshotView {
+        let pubkey = Pubkey::new_unique();
         SnapshotView::new(
             ClockContext {
                 slot: Slot(1),
                 epoch: 0,
                 unix_timestamp: 0,
             },
-            HashMap::new(),
+            HashMap::from([(
+                pubkey,
+                AccountSnapshot {
+                    pubkey,
+                    owner: Pubkey::new_unique(),
+                    data: Arc::from(Vec::<u8>::new()),
+                    slot: Slot(1),
+                    write_version: WriteVersion(0),
+                    provider: ProviderId::new("test-provider"),
+                    received_at_ns: UnixTimestampNs(0),
+                },
+            )]),
         )
     }
 
@@ -1495,6 +1648,61 @@ mod tests {
         assert!((60..90).contains(&amount), "amount={amount}");
     }
 
+    #[test]
+    fn golden_refinement_finds_interior_peak_of_unimodal_objective() {
+        let (best, steps) = refine_open_interval_golden(100, 400, 16, |amount| {
+            let d = i128::from(amount) - 250;
+            let score = 10_000 - d * d;
+            Some(Objective {
+                key: (score, score, 0),
+                profitable: score > 0,
+            })
+        });
+        let (amount, _) = best.expect("golden probe");
+        assert!(
+            amount.abs_diff(250) <= 5,
+            "golden peak {amount} must be near 250"
+        );
+        assert!(amount > 100 && amount < 400);
+        assert!(steps <= 16);
+    }
+
+    #[test]
+    fn golden_refinement_probes_remaining_interior_point_when_cuts_coincide() {
+        // Span (0,3): both golden cuts land on 1; the peak at 2 must still
+        // be probed instead of exiting after evaluating 1.
+        let (best, steps) = refine_open_interval_golden(0, 3, 12, |amount| {
+            let score = if amount == 2 { 100 } else { 1 };
+            Some(Objective {
+                key: (score, score, 0),
+                profitable: true,
+            })
+        });
+        let (amount, _) = best.expect("tiny-span probe");
+        assert_eq!(amount, 2);
+        assert_eq!(steps, 2);
+    }
+
+    #[test]
+    fn golden_refinement_does_not_abort_on_infeasible_probe() {
+        // Left cut infeasible (None); the right side / midpoint must still
+        // be probed, and the feasible best must be returned.
+        let (best, steps) = refine_open_interval_golden(100, 400, 16, |amount| {
+            if amount < 250 {
+                return None;
+            }
+            let d = i128::from(amount) - 300;
+            let score = 10_000 - d * d;
+            Some(Objective {
+                key: (score, score, 0),
+                profitable: score > 0,
+            })
+        });
+        let (amount, _) = best.expect("feasible probe must survive a None cut");
+        assert!(amount >= 250, "amount={amount}");
+        assert!(steps <= 16);
+    }
+
     fn route_refines_between_real_breakpoints(
         mechanism: PoolMechanism,
         curve_complete: Option<bool>,
@@ -1663,6 +1871,64 @@ mod tests {
         let samples = interval_interior_samples(1, 10_000, &[100, 200, 300, 400], 3, 4);
         assert_eq!(samples.len(), 4);
         assert!(samples.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn interval_samples_add_geometric_probe_on_wide_intervals_only() {
+        // [1, 10_000] is >=8x wide: linear quarters are 2500/5000/7500-ish
+        // (offsets from width 9999), and the log-spaced probe lands at
+        // isqrt(1 * 10_000) = 100, near the small end linear probes miss.
+        let samples = interval_interior_samples(1, 10_000, &[], 3, 48);
+        assert!(
+            samples.contains(&100),
+            "geometric probe missing: {samples:?}"
+        );
+        assert!(samples.iter().all(|a| *a > 1 && *a < 10_000));
+        // Narrow intervals keep the exact historical quartile set.
+        assert_eq!(
+            interval_interior_samples(100, 500, &[300], 3, 48),
+            vec![150, 200, 250, 350, 400, 450]
+        );
+    }
+
+    #[test]
+    fn breakpoint_search_golden_refinement_respects_eval_budget() {
+        // Production path (search_breakpoints_with_completeness) now refines
+        // with golden section: total eval calls must stay within
+        // breakpoints + MAX_TERNARY_STEPS refinement probes + 1 admission
+        // re-quote, and the winner must beat every evaluated breakpoint.
+        let points = [100u64, 400, 700, 1000];
+        let mut calls = 0usize;
+        let score = |amount: u64| -> i128 {
+            let d = i128::from(amount) - 550;
+            100_000 - d * d
+        };
+        let search = search_breakpoints_with_completeness(
+            &points,
+            true,
+            |amount| {
+                calls += 1;
+                Ok::<u64, ArbError>(amount)
+            },
+            |amount| {
+                let s = score(*amount);
+                Ok(Objective {
+                    key: (s, s, 0),
+                    profitable: s > 0,
+                })
+            },
+        )
+        .expect("breakpoint search");
+        assert!(
+            calls <= points.len() + MAX_TERNARY_STEPS + 1,
+            "golden refinement exceeded budget: calls={calls}"
+        );
+        assert!(
+            search.amount > 400 && search.amount < 700,
+            "winner must refine inside the winning interval, got {}",
+            search.amount
+        );
+        assert!(search.refined, "interior peak must be found by refinement");
     }
 
     #[test]

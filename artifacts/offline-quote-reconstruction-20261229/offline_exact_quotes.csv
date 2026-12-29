@@ -1,0 +1,2 @@
+route_key,pool_a,pool_b,borrow_mint,borrow_raw,gross_profit_raw,flash_fee_raw,base_fee_lamports,priority_fee_lamports,jito_tip_lamports,total_cost_raw,net_profit_raw,price_impact_bps,source,note
+,,,,,,,,,,,,,NO OFFLINE REPLAY PERFORMED: insufficient local account state for every pool (see reconstructed_pool_states.csv)
