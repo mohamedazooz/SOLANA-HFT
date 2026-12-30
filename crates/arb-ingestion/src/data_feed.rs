@@ -729,6 +729,19 @@ impl SolanaWebSocketProvider {
     }
 }
 
+impl SolanaWebSocketProvider {
+    /// Client-side shutdown of THIS provider's own connection only
+    /// (additive, Phase-3 fault injection): sends the same `Shutdown`
+    /// command `Drop` uses, so the worker ends its session, marks itself
+    /// unhealthy, and clears confirmed-key state. No reconnect is
+    /// attempted for a shut-down provider instance; callers restore by
+    /// constructing a fresh provider. Never affects other providers or
+    /// any external infrastructure beyond this client's own socket.
+    pub fn close(&self) {
+        let _ = self.command_tx.try_send(FeedCommand::Shutdown);
+    }
+}
+
 impl Drop for SolanaWebSocketProvider {
     fn drop(&mut self) {
         let _ = self.command_tx.try_send(FeedCommand::Shutdown);

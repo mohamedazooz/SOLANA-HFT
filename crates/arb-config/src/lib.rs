@@ -1364,10 +1364,71 @@ mod tests {
 
     static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn env_test_lock() -> MutexGuard<'static, ()> {
-        ENV_TEST_LOCK
+    /// Config-affecting ambient keys cleared for the duration of an
+    /// env test (P3 hermeticity): an operator shell exporting e.g.
+    /// `CONFIG_PROFILE=shadow` + `APP_MODE=production` must not change
+    /// what these tests observe — each test sets exactly the keys it
+    /// exercises after taking the lock. Saved values are restored on
+    /// drop so the guard is transparent to the surrounding process.
+    const AMBIENT_CONFIG_ENV_KEYS: &[&str] = &[
+        "APP_MODE",
+        "ARB_LIVE",
+        "ARB_MODE",
+        "CONFIG_PATH",
+        "CONFIG_PROFILE",
+        "CONFIG_STRICT",
+        "DEVNET_RPC_HTTP_FALLBACK_URLS",
+        "DEVNET_RPC_HTTP_URL",
+        "DEVNET_WS_FALLBACK_URLS",
+        "DEVNET_WS_URL",
+        "DRY_RUN",
+        "ENABLE_LIVE_SUBMIT",
+        "EXECUTE_LIVE",
+        "HELIUS_RPC_URL",
+        "HELIUS_WS_URL",
+        "I_UNDERSTAND_LIVE_TRADING",
+        "LIVE",
+        "MIN_FLASH_LOAN_FEE_SF",
+        "RPC_HTTP_URL",
+        "SIGNER_BACKEND",
+        "KAMINO_PROBE_RESERVES",
+        "SCAN_CURATED_MARKETS",
+        "SCAN_FAULT_INJECT_AFTER_SECS",
+        "SCAN_FAULT_INJECT_RESTORE_AFTER_SECS",
+        "SCAN_FAULT_INJECT_SHARD",
+        "SOLANA_CLUSTER",
+        "SOLANA_LIVE_EXECUTION",
+        "SOLANA_RPC_HTTP_URL",
+        "SOLANA_WS_URL",
+        "WS_URL",
+    ];
+
+    struct EnvTestGuard {
+        _lock: MutexGuard<'static, ()>,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl Drop for EnvTestGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    fn env_test_lock() -> EnvTestGuard {
+        let lock = ENV_TEST_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut saved = Vec::with_capacity(AMBIENT_CONFIG_ENV_KEYS.len());
+        for key in AMBIENT_CONFIG_ENV_KEYS {
+            saved.push((*key, std::env::var_os(key)));
+            std::env::remove_var(key);
+        }
+        EnvTestGuard { _lock: lock, saved }
     }
 
     #[test]

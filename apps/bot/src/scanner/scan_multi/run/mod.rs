@@ -13,6 +13,10 @@ mod scheduler;
 mod ws;
 
 #[allow(unused_imports)]
+pub(super) use config::{
+    classify_recovery_failure, recovery_probe_plan, sanitize_recovery_error, RecoveryFailureClass,
+};
+#[allow(unused_imports)]
 pub(super) use dead_pool::{
     candidate_dead_pool_retry_at, dead_pool_pubkey_from_reason, is_dead_pool_rejection_code,
 };

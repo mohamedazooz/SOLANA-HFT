@@ -1,0 +1,98 @@
+cargo :     Finished `test` profile [unoptimized + debuginfo] target(s) in 15.08s
+At C:\Users\azoozz\AppData\Local\Temp\ps-script-0a867e87-2dc0-4736-992f-ae76cea6a21e.ps1:684 char:1
++ cargo test --workspace *> artifacts/shadow-readiness-20261230/workspa ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `t...et(s) in 15.08s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+     Running unittests src\lib.rs (target\debug\build\arb-config/bfec6965a4200808\out\arb_config-bfec6965a4200808.exe)
+
+running 48 tests
+test default_kamino_flash_fee_tests::default_flash_loan_fee_is_zero_live_rate_only ... ok
+test tests::damm_config_defaults_to_pinned_program ... ok
+test tests::canary_requires_signer_and_rpc ... ok
+test tests::dbi_requires_endpoint_and_separate_nonempty_credential ... ok
+test tests::damm_config_program_id_overridable_and_unknown_fields_rejected ... ok
+test tests::dbi_secret_debug_output_is_redacted ... ok
+test tests::agreeing_profile_and_app_mode_are_accepted ... ok
+test tests::default_price_age_matches_the_documented_shared_policy ... ok
+test tests::default_min_flash_loan_fee_sf_is_zero_live_rate_only ... ok
+test tests::defaults_are_shadow_without_live_submission ... ok
+test tests::app_mode_canary_clamps_exposure_without_a_profile ... ok
+test tests::jito_defaults_are_canonical_mainnet ... ok
+test tests::http_rpc_primary_and_fallbacks_require_http_schemes ... ok
+test tests::json_canary_config_with_production_caps_is_rejected ... ok
+test tests::json_round_trip ... ok
+test tests::kamino_reserve_must_match_a_loop ... ok
+test tests::landing_prior_must_be_a_probability ... ok
+test tests::live_submit_flag_rejected_outside_the_live_mode_rung ... ok
+test tests::conflicting_profile_and_app_mode_are_rejected ... ok
+test tests::live_authorization_matrix_rejects_every_incomplete_combination ... ok
+test tests::mainnet_production_rejects_file_keypair_without_override ... ok
+test tests::mainnet_shadow_accepts_explicit_unlimited_borrow_and_loss_caps ... ok
+test tests::message_size_cap_is_hard ... ok
+test tests::meteora_quote_bin_array_count_is_bounded_by_risk_cap ... ok
+test tests::devnet_cluster_isolates_devnet_endpoints_from_mainnet_env_vars ... ok
+test tests::min_net_profit_must_fit_the_onchain_u64_output_floor ... ok
+test tests::negative_min_net_profit_is_rejected_in_all_modes ... ok
+test tests::normalized_notional_cap_converts_per_mint_and_fails_closed ... ok
+test tests::devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set ... FAILED
+test tests::legacy_live_flags_never_grant_live_authorization ... ok
+test tests::live_authorization_ack_parsing_is_exact ... ok
+test tests::live_gate_requires_explicit_env_authorization ... FAILED
+test tests::load_or_default_live_json_with_conflicting_env_stays_fail_closed ... FAILED
+test tests::min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero ... FAILED
+test tests::testnet_validation_rejects_live_signer_and_bundle_config_even_programmatically ... ok
+test tests::no_single_source_enables_live_submission_alone ... FAILED
+test tests::unknown_fields_rejected ... ok
+test tests::validate_rejects_out_of_range_slot_skew_micro_batch_max ... ok
+test tests::validate_rejects_processed_ws_commitment_on_live_modes_only ... ok
+test tests::websocket_endpoints_require_a_websocket_scheme ... ok
+test tests::operator_env_aliases_build_distinct_rpc_and_pubsub_pools ... ok
+test tests::zero_caps_are_rejected_and_unlimited_must_be_explicit ... ok
+test tests::risk_env_overrides_cannot_widen_a_canary_run ... ok
+test tests::runtime_env_overrides_drive_the_full_unlock_policy ... ok
+test tests::shadow_profile_keeps_signer_without_live_submit ... ok
+test tests::strict_env_rejects_unknown_keys_and_dump_redacts_secrets ... ok
+test tests::testnet_cluster_is_read_only_and_ignores_mainnet_endpoint_and_signer_env ... ok
+test tests::underscores_are_rejected_in_numeric_env_values ... ok
+
+failures:
+
+---- tests::devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set stdout ----
+
+thread 'tests::devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set' (340) panicked at crates\arb-config\src\lib.rs:2589:58:
+called `Result::unwrap()` on an `Err` value: Config(InvalidValue { field: "CONFIG_PROFILE / APP_MODE", reason: "conflicting mode selection: CONFIG_PROFILE selects Shadow but APP_MODE selects ReadOnly; set only one, or make both agree" })
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::live_gate_requires_explicit_env_authorization stdout ----
+
+thread 'tests::live_gate_requires_explicit_env_authorization' (14164) panicked at crates\arb-config\src\lib.rs:2926:9:
+armed devnet live config plus the acknowledgment must validate
+
+---- tests::load_or_default_live_json_with_conflicting_env_stays_fail_closed stdout ----
+
+thread 'tests::load_or_default_live_json_with_conflicting_env_stays_fail_closed' (17064) panicked at crates\arb-config\src\lib.rs:2048:13:
+assertion failed: format!("{err}").contains("MAINNET_LIVE_EXECUTION_DISABLED")
+
+---- tests::min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero stdout ----
+
+thread 'tests::min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero' (17896) panicked at crates\arb-config\src\lib.rs:1507:18:
+explicit MIN_FLASH_LOAN_FEE_SF env loads: Config(InvalidValue { field: "CONFIG_PROFILE / APP_MODE", reason: "conflicting mode selection: CONFIG_PROFILE selects Shadow but APP_MODE selects Production; set only one, or make both agree" })
+
+---- tests::no_single_source_enables_live_submission_alone stdout ----
+
+thread 'tests::no_single_source_enables_live_submission_alone' (1636) panicked at crates\arb-config\src\lib.rs:3045:58:
+loads: Config(InvalidValue { field: "CONFIG_PROFILE / APP_MODE", reason: "conflicting mode selection: CONFIG_PROFILE selects Shadow but APP_MODE selects Production; set only one, or make both agree" })
+
+
+failures:
+    tests::devnet_cluster_prefers_devnet_urls_even_when_mainnet_rpc_and_ws_are_set
+    tests::live_gate_requires_explicit_env_authorization
+    tests::load_or_default_live_json_with_conflicting_env_stays_fail_closed
+    tests::min_flash_loan_fee_sf_env_override_is_honored_and_unset_is_zero
+    tests::no_single_source_enables_live_submission_alone
+
+test result: FAILED. 43 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+error: test failed, to rerun pass `-p arb-config --lib`

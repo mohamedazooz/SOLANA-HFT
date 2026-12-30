@@ -1,4 +1,74 @@
+use super::run::{
+    classify_recovery_failure, recovery_probe_plan, sanitize_recovery_error, RecoveryFailureClass,
+};
 use super::*;
+
+/// Typed, counted watermark-recovery failure (F-01). `summary` is a
+/// single sanitized line; `classes` carries one entry per failed probe
+/// (plus cooldown/no-provider aggregates) for the caller's counters.
+#[derive(Debug)]
+pub(super) struct RecoveryFailure {
+    pub(super) classes: Vec<RecoveryFailureClass>,
+    pub(super) summary: String,
+}
+
+impl std::fmt::Display for RecoveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.summary)
+    }
+}
+
+impl Error for RecoveryFailure {}
+
+/// Phase-3 per-stage latency samples (microseconds), process-local like
+/// the provider-latency cache. Stages separate RPC time (batch fetch,
+/// provider attempts) from CPU time (assembly, validation) so stale
+/// results can be attributed instead of guessed from aggregate latency.
+/// Bounded: each stage keeps a draining-half ring (see `push_sample`
+/// semantics in the scheduler; here capped at 2,048 samples/stage).
+static STAGE_SAMPLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<&'static str, Vec<u64>>>,
+> = std::sync::OnceLock::new();
+
+const STAGE_SAMPLE_CAP: usize = 2_048;
+
+pub(super) fn record_stage_sample(stage: &'static str, elapsed: Duration) {
+    let map = STAGE_SAMPLES.get_or_init(Default::default);
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let samples = guard.entry(stage).or_default();
+    if samples.len() >= STAGE_SAMPLE_CAP {
+        samples.drain(..STAGE_SAMPLE_CAP / 2);
+    }
+    samples.push(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+}
+
+/// Per-stage p50/p95/p99 + sample counts for the final report.
+/// Keys are stage names; `*_rpc` stages are provider/network time,
+/// `*_cpu` stages are local CPU work.
+pub(super) fn stage_latency_summary() -> serde_json::Value {
+    let map = STAGE_SAMPLES.get_or_init(Default::default);
+    let guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut out = serde_json::Map::new();
+    let mut stages: Vec<&'static str> = guard.keys().copied().collect();
+    stages.sort_unstable();
+    for stage in stages {
+        let samples = &guard[stage];
+        out.insert(
+            stage.to_string(),
+            serde_json::json!({
+                "count": samples.len(),
+                "p50_us": latency_percentile_us(samples, 50),
+                "p95_us": latency_percentile_us(samples, 95),
+                "p99_us": latency_percentile_us(samples, 99),
+            }),
+        );
+    }
+    serde_json::Value::Object(out)
+}
 
 /// Structured tag carried by every pool-drift error from
 /// [`ensure_pool_unchanged`]. The evaluation retry classifier matches on
@@ -345,32 +415,73 @@ pub(super) fn recover_account_store_watermark(
     requested_keys: &[Pubkey],
     store: &AccountStore,
     max_staleness_slots: u64,
-) -> Result<(usize, u64), Box<dyn Error>> {
+) -> Result<(usize, u64), RecoveryFailure> {
     // A global snapshot of hundreds of accounts cannot reliably share one
     // RPC context slot across multiple requests. Re-establish only the Clock
     // watermark with one same-provider request; every route is then fetched
     // and validated as its own complete same-provider, same-slot view.
-    let anchor_keys = recovery_anchor_keys(requested_keys).map_err(str::to_string)?;
-    let providers = ordered_snapshot_providers(urls)
-        .into_iter()
-        .filter(|(_, url)| snapshot_provider_cooldown_remaining(url).is_none())
-        .collect::<Vec<_>>();
-    let mut failures = Vec::new();
-    for (provider_index, url) in providers {
+    //
+    // F-01: recovery probes are independent of the ordinary quote-provider
+    // cooldown. The bounded probe plan tries every non-cooled provider,
+    // plus at most ONE cooled provider (the first) when none are healthy,
+    // so a total quote-provider cooldown no longer makes recovery fail
+    // with an empty reason — while keeping recovery traffic at one cheap
+    // single-account Clock read per round at most.
+    let anchor_error =
+        |summary: String, classes: Vec<RecoveryFailureClass>| RecoveryFailure { classes, summary };
+    let anchor_keys = recovery_anchor_keys(requested_keys).map_err(|error| {
+        anchor_error(
+            format!("clock_decode_failure: {error}"),
+            vec![RecoveryFailureClass::ClockDecodeFailure],
+        )
+    })?;
+    let ordered = ordered_snapshot_providers(urls);
+    let cooled_flags: Vec<bool> = ordered
+        .iter()
+        .map(|(_, url)| snapshot_provider_cooldown_remaining(url).is_some())
+        .collect();
+    let (probe_indices, cooled_skipped) = recovery_probe_plan(&cooled_flags);
+    if probe_indices.is_empty() {
+        return Err(anchor_error(
+            format!(
+                "no_available_provider: {} configured providers, cooled skipped={cooled_skipped}",
+                ordered.len()
+            ),
+            vec![RecoveryFailureClass::NoAvailableProvider],
+        ));
+    }
+    let probe_timeout = configured_snapshot_timeout();
+    let mut failures: Vec<String> = Vec::new();
+    let mut classes: Vec<RecoveryFailureClass> = Vec::new();
+    if cooled_skipped > 0 {
+        classes.push(RecoveryFailureClass::ProviderCooldown);
+        failures.push(format!(
+            "provider_cooldown: {cooled_skipped} cooled providers skipped this round"
+        ));
+    }
+    for probe_position in probe_indices {
+        let (provider_index, url) = ordered[probe_position];
+        let started = Instant::now();
         let view = match fetch_snapshot_view(std::slice::from_ref(url), &anchor_keys) {
             Ok(view) => view,
             Err(error) => {
+                let elapsed = started.elapsed();
+                let class = classify_recovery_failure(&error.to_string(), elapsed, probe_timeout);
+                classes.push(class);
                 failures.push(format!(
-                    "provider #{} Clock fetch failed: {error}",
-                    provider_index + 1
+                    "provider #{} {}: {}",
+                    provider_index + 1,
+                    class.as_str(),
+                    sanitize_recovery_error(&error.to_string())
                 ));
                 continue;
             }
         };
         let recovered_accounts = view.len();
         if recovered_accounts != 1 {
+            classes.push(RecoveryFailureClass::ClockDecodeFailure);
             failures.push(format!(
-                "provider #{} returned {recovered_accounts} Clock watermark accounts instead of one",
+                "provider #{} clock_decode_failure: returned {recovered_accounts} Clock watermark accounts instead of one",
                 provider_index + 1
             ));
             cool_down_snapshot_provider(url, Duration::from_secs(2));
@@ -380,19 +491,29 @@ pub(super) fn recover_account_store_watermark(
         match store.replace_from_snapshot_view_with_max_head_lag(&view, max_staleness_slots) {
             Ok(()) => return Ok((recovered_accounts, recovered_slot)),
             Err(error) => {
+                let elapsed = started.elapsed();
+                let class = classify_recovery_failure(&error.to_string(), elapsed, probe_timeout);
+                classes.push(class);
                 cool_down_snapshot_provider(url, Duration::from_secs(2));
                 failures.push(format!(
-                    "provider #{} Clock watermark rejected at slot {recovered_slot}: {error}",
-                    provider_index + 1
+                    "provider #{} {}: Clock watermark rejected at slot {recovered_slot}: {}",
+                    provider_index + 1,
+                    class.as_str(),
+                    sanitize_recovery_error(&error.to_string())
                 ));
             }
         }
     }
-    Err(format!(
-        "no HTTP provider produced a current Clock watermark: {}",
-        failures.join("; ")
-    )
-    .into())
+    if classes.is_empty() {
+        classes.push(RecoveryFailureClass::NoAvailableProvider);
+    }
+    Err(anchor_error(
+        format!(
+            "no HTTP provider produced a current Clock watermark: {}",
+            failures.join("; ")
+        ),
+        classes,
+    ))
 }
 
 fn ordered_snapshot_providers(urls: &[String]) -> Vec<(usize, &String)> {
@@ -515,10 +636,12 @@ fn fetch_validated_snapshot_view(
     route_dependencies_fully_observed: bool,
     store: &AccountStore,
 ) -> Result<SnapshotView, Box<dyn Error>> {
+    let selection_started = Instant::now();
     let providers = ordered_snapshot_providers(urls)
         .into_iter()
         .filter(|(_, url)| snapshot_provider_cooldown_remaining(url).is_none())
         .collect::<Vec<_>>();
+    record_stage_sample("provider_selection_cpu", selection_started.elapsed());
     if providers.is_empty() {
         return Err("all HTTP snapshot providers are cooling down".into());
     }
@@ -540,26 +663,31 @@ fn fetch_validated_snapshot_view(
                 requested_keys,
                 min_context_slot,
             ) {
-                Ok(view) => match store.validate_rpc_snapshot_view_for_route(
-                    &view,
-                    max_staleness_slots,
-                    route_dependencies_fully_observed,
-                ) {
-                    Ok(()) => return Ok(view),
-                    Err(error) => {
-                        let latest_head = store.head_slot();
-                        if attempt == 0 && latest_head > observed_head {
-                            continue;
+                Ok(view) => {
+                    let validation_started = Instant::now();
+                    let validation = store.validate_rpc_snapshot_view_for_route(
+                        &view,
+                        max_staleness_slots,
+                        route_dependencies_fully_observed,
+                    );
+                    record_stage_sample("snapshot_validation_cpu", validation_started.elapsed());
+                    match validation {
+                        Ok(()) => return Ok(view),
+                        Err(error) => {
+                            let latest_head = store.head_slot();
+                            if attempt == 0 && latest_head > observed_head {
+                                continue;
+                            }
+                            cool_down_snapshot_provider(url, Duration::from_secs(2));
+                            failures.push(format!(
+                                "provider #{} route snapshot rejected at min_context_slot={}: {error}",
+                                provider_index + 1,
+                                min_context_slot.unwrap_or_default()
+                            ));
+                            break;
                         }
-                        cool_down_snapshot_provider(url, Duration::from_secs(2));
-                        failures.push(format!(
-                            "provider #{} route snapshot rejected at min_context_slot={}: {error}",
-                            provider_index + 1,
-                            min_context_slot.unwrap_or_default()
-                        ));
-                        break;
                     }
-                },
+                }
                 Err(error) => {
                     failures.push(format!(
                         "provider #{} route snapshot fetch failed at min_context_slot={}: {error}",
@@ -672,11 +800,14 @@ pub(super) fn live_or_rpc_snapshot_view(
         // before cache application completes. Re-read the watermark and make
         // one bounded retry pinned to that newer minContextSlot; never relax
         // per-account freshness to force a quote through.
-        match store.validate_rpc_snapshot_view_for_route(
+        let validation_started = Instant::now();
+        let validation_result = store.validate_rpc_snapshot_view_for_route(
             &view,
             max_staleness_slots,
             route_dependencies_fully_observed,
-        ) {
+        );
+        record_stage_sample("snapshot_validation_cpu", validation_started.elapsed());
+        match validation_result {
             Ok(()) => return Ok(view),
             Err(_error)
                 if should_retry_snapshot_after_head_advance(
@@ -874,6 +1005,7 @@ fn fetch_snapshot_view_with_min_context_slot(
                         break;
                     }
                 }
+                let batch_fetch_started = Instant::now();
                 let responses = if batches.len() == 1 {
                     let batch = batches[0].clone();
                     let rpc = shared_rpc_client(url, configured_snapshot_timeout());
@@ -962,6 +1094,7 @@ fn fetch_snapshot_view_with_min_context_slot(
                         }
                     }
                 };
+                record_stage_sample("account_batch_fetch_rpc", batch_fetch_started.elapsed());
                 if responses.is_empty() {
                     failures.push(format!(
                         "provider #{} returned no snapshot batches",
@@ -1091,6 +1224,7 @@ fn fetch_snapshot_view_with_min_context_slot(
                     continue;
                 };
 
+                let assembly_started = Instant::now();
                 let mut clock_context: Option<ClockContext> = None;
                 let mut entries = HashMap::new();
                 let received_at_ns = now_unix_ns();
@@ -1173,6 +1307,8 @@ fn fetch_snapshot_view_with_min_context_slot(
                     ));
                     continue;
                 };
+                record_stage_sample("snapshot_assembly_cpu", assembly_started.elapsed());
+                record_stage_sample("provider_attempt_total_rpc", provider_started_at.elapsed());
                 reset_snapshot_failures(url);
                 record_snapshot_provider_latency(url, provider_started_at.elapsed(), true);
                 provider_succeeded = true;

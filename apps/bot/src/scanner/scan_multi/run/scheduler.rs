@@ -152,6 +152,13 @@ struct FamilyState {
     in_flight: usize,
     served: u64,
     first_seen_order: usize,
+    /// Genuine exact-quote execution samples (microseconds) for this family.
+    execution_samples_us: Vec<u64>,
+    /// Fast-reject completions (worker never reached an RPC snapshot fetch,
+    /// e.g. WS-uncertain) sampled separately so they cannot bimodalize the
+    /// genuine percentiles or drive AIMD.
+    fast_reject_samples_us: Vec<u64>,
+    fast_reject_total: u64,
 }
 
 const SAMPLE_CAP: usize = 4_096;
@@ -191,7 +198,11 @@ pub(super) struct QuoteScheduler {
     dispatched_total: u64,
     // Latency samples (microseconds), drained-half ring at SAMPLE_CAP.
     scheduler_wait_samples_us: Vec<u64>,
+    /// Genuine exact-quote executions only (fast-rejects excluded).
     execution_samples_us: Vec<u64>,
+    /// Fast-reject executions (no RPC snapshot fetch was attempted).
+    fast_reject_samples_us: Vec<u64>,
+    fast_reject_total: u64,
 }
 
 impl QuoteScheduler {
@@ -226,6 +237,8 @@ impl QuoteScheduler {
             dispatched_total: 0,
             scheduler_wait_samples_us: Vec::new(),
             execution_samples_us: Vec::new(),
+            fast_reject_samples_us: Vec::new(),
+            fast_reject_total: 0,
         }
     }
 
@@ -240,6 +253,9 @@ impl QuoteScheduler {
                     in_flight: 0,
                     served: 0,
                     first_seen_order: order,
+                    execution_samples_us: Vec::new(),
+                    fast_reject_samples_us: Vec::new(),
+                    fast_reject_total: 0,
                 },
             );
         }
@@ -480,15 +496,47 @@ impl QuoteScheduler {
     /// Record a finished worker execution: frees the family's concurrency
     /// slot, samples execution latency, and adapts the in-flight window
     /// (AIMD against the rolling p50 execution baseline).
+    #[cfg(test)]
     pub(super) fn record_completion(
         &mut self,
         family: DexFamily,
         execution_us: u64,
-        _queue_wait_us: u64,
+        queue_wait_us: u64,
     ) {
+        self.record_completion_classified(family, execution_us, queue_wait_us, false);
+    }
+
+    /// Record a finished worker execution, split by outcome class.
+    /// Fast-rejects (the worker never reached an RPC snapshot fetch, e.g.
+    /// the store was WS-uncertain) are sampled separately and excluded
+    /// from the AIMD baseline/window adaptation: their microsecond
+    /// durations previously inflated the fast-completion streak and
+    /// bimodalized execution percentiles, while genuinely slow RPC
+    /// snapshot fetches are provider latency, not worker congestion.
+    /// The AIMD window remains floored at the worker count
+    /// (`min_window`), so dispatch can never fall below real capacity.
+    pub(super) fn record_completion_classified(
+        &mut self,
+        family: DexFamily,
+        execution_us: u64,
+        _queue_wait_us: u64,
+        fast_reject: bool,
+    ) {
+        if fast_reject {
+            push_sample(&mut self.fast_reject_samples_us, execution_us);
+            self.fast_reject_total = self.fast_reject_total.saturating_add(1);
+            if let Some(state) = self.families.get_mut(&family) {
+                state.in_flight = state.in_flight.saturating_sub(1);
+                push_sample(&mut state.fast_reject_samples_us, execution_us);
+                state.fast_reject_total = state.fast_reject_total.saturating_add(1);
+            }
+            self.in_flight_total = self.in_flight_total.saturating_sub(1);
+            return;
+        }
         push_sample(&mut self.execution_samples_us, execution_us);
         if let Some(state) = self.families.get_mut(&family) {
             state.in_flight = state.in_flight.saturating_sub(1);
+            push_sample(&mut state.execution_samples_us, execution_us);
         }
         self.in_flight_total = self.in_flight_total.saturating_sub(1);
         let Some(baseline) = latency_percentile_us(&self.execution_samples_us, 50) else {
@@ -527,7 +575,30 @@ impl QuoteScheduler {
         latency_percentile_us(&self.execution_samples_us, percentile)
     }
 
+    pub(super) fn fast_reject_percentile_us(&self, percentile: usize) -> Option<u64> {
+        latency_percentile_us(&self.fast_reject_samples_us, percentile)
+    }
+
     pub(super) fn summary(&self) -> Value {
+        let per_family: serde_json::Map<String, Value> = self
+            .families
+            .iter()
+            .map(|(family, state)| {
+                (
+                    format!("{}->{}", family.first, family.second),
+                    serde_json::json!({
+                        "served": state.served,
+                        "in_flight": state.in_flight,
+                        "execution_p50_us": latency_percentile_us(&state.execution_samples_us, 50),
+                        "execution_p95_us": latency_percentile_us(&state.execution_samples_us, 95),
+                        "execution_p99_us": latency_percentile_us(&state.execution_samples_us, 99),
+                        "fast_reject_total": state.fast_reject_total,
+                        "fast_reject_p50_us": latency_percentile_us(&state.fast_reject_samples_us, 50),
+                        "fast_reject_p95_us": latency_percentile_us(&state.fast_reject_samples_us, 95),
+                    }),
+                )
+            })
+            .collect();
         serde_json::json!({
             "pending": self.pending.len(),
             "in_flight": self.in_flight_total,
@@ -548,6 +619,11 @@ impl QuoteScheduler {
             "execution_p50_us": self.execution_percentile_us(50),
             "execution_p95_us": self.execution_percentile_us(95),
             "execution_p99_us": self.execution_percentile_us(99),
+            "fast_reject_total": self.fast_reject_total,
+            "fast_reject_p50_us": self.fast_reject_percentile_us(50),
+            "fast_reject_p95_us": self.fast_reject_percentile_us(95),
+            "fast_reject_p99_us": self.fast_reject_percentile_us(99),
+            "per_family": per_family,
         })
     }
 }
@@ -845,6 +921,63 @@ mod tests {
             scheduler.pop_next(now, &revisions, &HashSet::new()),
             PopOutcome::Empty
         ));
+    }
+
+    #[test]
+    fn fast_rejects_are_split_from_genuine_samples_and_skip_aimd() {
+        let mut scheduler = QuoteScheduler::new(128, Duration::from_secs(60), 16, 2);
+        let family = DexFamily {
+            first: "Meteora-DLMM",
+            second: "Raydium-CLMM",
+        };
+        let initial_window = scheduler.window();
+        // Family state is created at enqueue time (as in production).
+        scheduler.enqueue(
+            task(0, 0, candidate("Meteora-DLMM", "Raydium-CLMM", 10)),
+            TIER_FIRST_QUOTE,
+            4,
+            0,
+            Instant::now(),
+        );
+        // Seed a genuine baseline.
+        for _ in 0..16 {
+            scheduler.in_flight_total = scheduler.in_flight_total.saturating_add(1);
+            scheduler.record_completion_classified(family, 800_000, 10, false);
+        }
+        // A burst of microsecond fast-rejects must not enter the genuine
+        // percentiles nor grow the AIMD window via the fast streak.
+        let window_after_genuine = scheduler.window();
+        for _ in 0..64 {
+            scheduler.in_flight_total = scheduler.in_flight_total.saturating_add(1);
+            scheduler.record_completion_classified(family, 44, 10, true);
+        }
+        assert_eq!(scheduler.fast_reject_total, 64);
+        assert_eq!(
+            scheduler.execution_percentile_us(50),
+            Some(800_000),
+            "genuine p50 must exclude fast-rejects"
+        );
+        assert_eq!(scheduler.fast_reject_percentile_us(50), Some(44));
+        assert_eq!(
+            scheduler.window(),
+            window_after_genuine,
+            "fast-rejects must not adapt the AIMD window"
+        );
+        assert!(
+            scheduler.window() >= initial_window,
+            "window floor is worker capacity"
+        );
+        // Per-family emission carries both populations separately.
+        let summary = scheduler.summary();
+        let fam = summary
+            .get("per_family")
+            .and_then(|v| v.get("Meteora-DLMM->Raydium-CLMM"))
+            .expect("family present in summary");
+        assert_eq!(fam.get("fast_reject_total"), Some(&serde_json::json!(64)));
+        assert_eq!(
+            fam.get("execution_p50_us"),
+            Some(&serde_json::json!(800_000))
+        );
     }
 
     #[test]

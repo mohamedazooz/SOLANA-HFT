@@ -380,6 +380,21 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let per_dex_limit = monitored_pools_per_dex();
     let (strategy_pools, base_currency_pool_dropped) =
         strategy_pools_for_base_currency(pools, sol_base_only);
+    // F-03 explicit curated inventory mode: restrict the monitored
+    // universe to pools of the eight tasked mint pairs (verified majors
+    // catalog). Off by default; funnel emission in the final report is
+    // gated by the same flag.
+    let strategy_pools = if curated_markets_enabled() {
+        let filtered = curated_pair_pools(&strategy_pools);
+        eprintln!(
+            "SCAN_CURATED_MARKETS=1: curated inventory restriction pools={} (from {})",
+            filtered.len(),
+            strategy_pools.len()
+        );
+        filtered
+    } else {
+        strategy_pools
+    };
     let pre_selection_keys: Vec<(Pubkey, &'static str)> = strategy_pools
         .iter()
         .map(|pool| (pool.key, pool.dex))
@@ -657,6 +672,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     );
     let account_store = Arc::new(AccountStore::new());
     let observed_ws_account_keys = Arc::new(RwLock::new(HashSet::<Pubkey>::new()));
+    // Phase C: shared route-revision snapshot for worker-side obsolete
+    // cancellation. The event loop republishes it before each dispatch
+    // turn; workers consult it before spending any RPC snapshot fetch.
+    let shared_route_revisions = Arc::new(RwLock::new(Vec::<u64>::new()));
     let quote_workers = start_quote_workers(
         parallel_reeval_workers,
         rpc_urls.clone(),
@@ -666,6 +685,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         max_staleness_slots,
         Arc::clone(&account_store),
         Arc::clone(&observed_ws_account_keys),
+        Arc::clone(&shared_route_revisions),
     )?;
     // Materialize the route status vector and initial pool/vault watch keys.
     // Exact quotes are evaluated only after every route enters the shared queue.
@@ -1114,6 +1134,51 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let mut ws_disconnect_events = 0usize;
     let mut ws_reconnect_pending = false;
     let mut ws_head_slot = 0u64;
+    // Per-shard slot heads (F-01): each WS shard tracks its own head so one
+    // dead slotSubscribe stream cannot freeze the healthy shards' head.
+    let mut shard_slot_heads: Vec<u64> = vec![0u64; feeds.len()];
+    // Phase D priority markets (JUP/WBTC/ZEC/PUMP): routes touching these
+    // pools are admitted at WS-triggered tier in curated mode.
+    let curated_priority_pool_keys: HashSet<Pubkey> = if curated_markets_enabled() {
+        priority_market_pool_keys(&pools)
+    } else {
+        HashSet::new()
+    };
+    // Phase A controlled fault injection (default OFF): shuts down this
+    // scanner's OWN target-shard connection after a delay, then restores
+    // it on a fresh provider with the same key set. Records heads +
+    // quote counters at each transition for the final report.
+    let fault_config = fault_injection_config_from(
+        std::env::var("SCAN_FAULT_INJECT_SHARD").ok().as_deref(),
+        std::env::var("SCAN_FAULT_INJECT_AFTER_SECS")
+            .ok()
+            .as_deref(),
+        std::env::var("SCAN_FAULT_INJECT_RESTORE_AFTER_SECS")
+            .ok()
+            .as_deref(),
+    );
+    // NOTE: no shard-count filter here — feeds can grow after this point
+    // when dependency subscriptions open new shards. The count/target
+    // guard is evaluated at injection time instead.
+    let mut fault_injected = false;
+    let mut fault_restored = false;
+    let mut fault_injected_at: Option<Instant> = None;
+    let mut fault_heads_at_inject: Vec<u64> = Vec::new();
+    let mut fault_heads_at_restore: Vec<u64> = Vec::new();
+    let mut fault_jobs_at_inject = 0usize;
+    let mut fault_jobs_at_restore = 0usize;
+    let mut fault_reevals_at_inject = 0usize;
+    let mut fault_reevals_at_restore = 0usize;
+    let mut fault_uncertain_at_restore = false;
+    let mut fault_next_restore_at: Option<Instant> = None;
+    let mut fault_restore_attempts = 0u64;
+    // Watermark-recovery backoff + typed failure counters (F-01).
+    let mut account_store_recovery_attempt: u32 = 0;
+    let mut next_account_store_recovery_at: Option<Instant> = None;
+    let mut recovery_failure_class_counts = [0u64; 8];
+    let mut recovery_attempts_total = 0u64;
+    let mut recovery_successes_total = 0u64;
+    let mut recovery_last_latency_ms = 0u64;
     let mut last_slot_advance_at = Instant::now();
     let mut slot_stall_warned = false;
     const SLOT_STALL_WARN_SECS: u64 = 30;
@@ -1136,7 +1201,6 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         feeds.len(),
         feeds.iter().all(SolanaWebSocketProvider::is_healthy),
     );
-    let mut last_account_store_recovery: Option<Instant> = None;
     let mut watch_cutoff_reconciled = false;
     let mut dirty_routes: BTreeSet<usize> = (0..candidates.len()).collect();
     let mut dead_pools: HashMap<Pubkey, Instant> = HashMap::new();
@@ -1309,6 +1373,92 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     route_index,
                     quote_inflight_stall_budget.as_millis()
                 );
+            }
+        }
+        // Phase A controlled fault injection transitions (client-side only:
+        // closes THIS scanner's target-shard provider connection, then
+        // reconnects the same key set on a fresh provider). No-op unless
+        // SCAN_FAULT_INJECT_SHARD was set at startup with >=2 shards.
+        if let Some(cfg) = fault_config {
+            if !fault_injected
+                && feeds.len() > 1
+                && cfg.shard < feeds.len()
+                && scanner_started_at.elapsed() >= Duration::from_secs(cfg.after_secs)
+            {
+                fault_heads_at_inject = shard_slot_heads.clone();
+                fault_jobs_at_inject = quote_jobs_submitted;
+                fault_reevals_at_inject = exact_route_reevaluations;
+                if let Some(feed) = feeds.get(cfg.shard) {
+                    feed.close();
+                }
+                fault_injected = true;
+                fault_injected_at = Some(Instant::now());
+                eprintln!(
+                    "FAULT_INJECT shard={} action=shutdown heads_at_inject={:?} jobs_submitted={} exact_reevals={} store_uncertain={}",
+                    cfg.shard,
+                    fault_heads_at_inject,
+                    fault_jobs_at_inject,
+                    fault_reevals_at_inject,
+                    account_store.is_uncertain()
+                );
+            } else if fault_injected
+                && !fault_restored
+                && fault_injected_at
+                    .is_some_and(|at| at.elapsed() >= Duration::from_secs(cfg.restore_after_secs))
+                && fault_next_restore_at.is_none_or(|next| Instant::now() >= next)
+            {
+                fault_heads_at_restore = shard_slot_heads.clone();
+                fault_jobs_at_restore = quote_jobs_submitted;
+                fault_reevals_at_restore = exact_route_reevaluations;
+                fault_uncertain_at_restore = account_store.is_uncertain();
+                let shard_keys: Vec<Pubkey> = ws_shard_by_key
+                    .iter()
+                    .filter(|(_, owner)| **owner == cfg.shard)
+                    .map(|(key, _)| *key)
+                    .collect();
+                fault_restore_attempts = fault_restore_attempts.saturating_add(1);
+                match connect_ws_shard(
+                    &ws_urls,
+                    weighted_sharding,
+                    &mut ws_rotation,
+                    ws_commitment_config,
+                ) {
+                    Ok(mut new_feed) => match new_feed.subscribe(&shard_keys) {
+                        Ok(()) => {
+                            if let Some(slot) = feeds.get_mut(cfg.shard) {
+                                *slot = new_feed;
+                            }
+                            eprintln!(
+                                    "FAULT_INJECT shard={} action=restored keys_restored={} heads_at_restore={:?} jobs_submitted={} exact_reevals={} store_uncertain={}",
+                                    cfg.shard,
+                                    shard_keys.len(),
+                                    fault_heads_at_restore,
+                                    fault_jobs_at_restore,
+                                    fault_reevals_at_restore,
+                                    fault_uncertain_at_restore
+                                );
+                            fault_restored = true;
+                        }
+                        Err(error) => {
+                            fault_next_restore_at = Some(Instant::now() + Duration::from_secs(5));
+                            eprintln!(
+                                "FAULT_INJECT shard={} action=restore_subscribe_failed attempt={} error={}",
+                                cfg.shard,
+                                fault_restore_attempts,
+                                sanitize_recovery_error(&error.to_string())
+                            );
+                        }
+                    },
+                    Err(error) => {
+                        fault_next_restore_at = Some(Instant::now() + Duration::from_secs(5));
+                        eprintln!(
+                            "FAULT_INJECT shard={} action=restore_connect_failed attempt={} error={}",
+                            cfg.shard,
+                            fault_restore_attempts,
+                            sanitize_recovery_error(&error.to_string())
+                        );
+                    }
+                }
             }
         }
         // Subscription pending-expiry sweep: keys still unacked past the ACK
@@ -1715,8 +1865,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         }
         // Drain a bounded burst from every shard. Repeated updates coalesce
         // into one refresh per affected route without starving other shards.
-        let mut events = Vec::with_capacity(512);
+        // Events carry their source shard index (F-01): slot heads and
+        // disconnect handling are per-shard, never global.
+        if shard_slot_heads.len() < feeds.len() {
+            shard_slot_heads.resize(feeds.len(), 0);
+        }
+        let feed_healthy_snapshot: Vec<bool> = feeds
+            .iter()
+            .map(SolanaWebSocketProvider::is_healthy)
+            .collect();
+        let mut events: Vec<(usize, FeedEvent)> = Vec::with_capacity(512);
         for (shard_index, feed) in feeds.iter_mut().enumerate() {
+            // Fault-injected shard: do not poll its closed channel (would
+            // spin channel-closed errors); its head stays frozen as proof.
+            if fault_injected
+                && !fault_restored
+                && fault_config.is_some_and(|cfg| cfg.shard == shard_index)
+            {
+                continue;
+            }
             let timeout = if shard_index == 0 {
                 // Poll worker completions frequently while quotes are running;
                 // otherwise retain the lower-CPU idle wait.
@@ -1729,14 +1896,32 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 Err(error) => {
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
-                    observed_ws_account_keys
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clear();
-                    pool_slots.clear();
+                    clear_shard_observations(
+                        shard_index,
+                        &ws_shard_by_key,
+                        &observed_ws_account_keys,
+                        &mut pool_slots,
+                    );
                     let mut safe_error = error.to_string();
                     for endpoint in &ws_urls {
                         safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                    }
+                    // Phase A: read failures use the same scoped-disconnect
+                    // policy as Disconnected events (degrade vs uncertain).
+                    let healthy_others = feed_healthy_snapshot
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, healthy)| *index != shard_index && **healthy)
+                        .count();
+                    match disconnect_scope(feed_healthy_snapshot.len(), healthy_others) {
+                        DisconnectScope::DegradeToHttp => {
+                            account_store.set_live_feed_active(false);
+                        }
+                        DisconnectScope::MarkUncertain => {
+                            account_store.mark_uncertain_external(format!(
+                                "WebSocket shard {shard_index} read failed: {safe_error}"
+                            ));
+                        }
                     }
                     eprintln!(
                         "WebSocket shard {shard_index} read failed: {safe_error}; RPC route queue continues"
@@ -1745,22 +1930,38 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             };
             if let Some(event) = first_event {
-                events.push(event);
+                events.push((shard_index, event));
                 for _ in 1..256 {
                     match feed.next_event(Duration::ZERO) {
-                        Ok(Some(event)) => events.push(event),
+                        Ok(Some(event)) => events.push((shard_index, event)),
                         Ok(None) => break,
                         Err(error) => {
                             ws_disconnect_events += 1;
                             ws_reconnect_pending = true;
-                            observed_ws_account_keys
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clear();
-                            pool_slots.clear();
+                            clear_shard_observations(
+                                shard_index,
+                                &ws_shard_by_key,
+                                &observed_ws_account_keys,
+                                &mut pool_slots,
+                            );
                             let mut safe_error = error.to_string();
                             for endpoint in &ws_urls {
                                 safe_error = safe_error.replace(endpoint, "<redacted-ws-endpoint>");
+                            }
+                            let healthy_others = feed_healthy_snapshot
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, healthy)| *index != shard_index && **healthy)
+                                .count();
+                            match disconnect_scope(feed_healthy_snapshot.len(), healthy_others) {
+                                DisconnectScope::DegradeToHttp => {
+                                    account_store.set_live_feed_active(false);
+                                }
+                                DisconnectScope::MarkUncertain => {
+                                    account_store.mark_uncertain_external(format!(
+                                        "WebSocket shard {shard_index} event drain failed: {safe_error}"
+                                    ));
+                                }
                             }
                             eprintln!(
                                 "WebSocket shard {shard_index} event drain failed: {safe_error}; RPC route queue continues"
@@ -1835,7 +2036,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        for event in events {
+        for (shard_index, event) in events {
             match event {
                 FeedEvent::Account(update) => {
                     if let Err(error) = account_store.apply(update.clone()) {
@@ -1853,7 +2054,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     }
                     ws_notifications += 1;
                     *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
-                    ws_head_slot = ws_head_slot.max(update.slot);
+                    if let Some(head) = shard_slot_heads.get_mut(shard_index) {
+                        *head = (*head).max(update.slot);
+                    }
                     if let Some(bridge) = &filter_bridge {
                         bridge.on_account_update(
                             &update.pubkey,
@@ -1938,7 +2141,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     for update in updates {
                         ws_notifications += 1;
                         *ws_account_update_counts.entry(update.pubkey).or_default() += 1;
-                        ws_head_slot = ws_head_slot.max(update.slot);
+                        if let Some(head) = shard_slot_heads.get_mut(shard_index) {
+                            *head = (*head).max(update.slot);
+                        }
                         if let Some(bridge) = &filter_bridge {
                             bridge.on_account_update(
                                 &update.pubkey,
@@ -2007,37 +2212,73 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     // slotSubscribe reports the processed head, while account
                     // subscriptions are confirmed. Do not mix these commitment
                     // levels in AccountStore's confirmed snapshot watermark.
+                    // Per-shard head (F-01): advance only this shard's head;
+                    // the global head is the max over healthy shards, so a
+                    // dead shard's slotSubscribe stream cannot freeze it.
                     ws_slot_notifications += 1;
                     if let Some(bridge) = &filter_bridge {
                         bridge.on_slot(slot);
                     }
-                    if slot > ws_head_slot {
-                        ws_head_slot = slot;
+                    if let Some(head) = shard_slot_heads.get_mut(shard_index) {
+                        *head = (*head).max(slot);
+                    }
+                    let healthy_flags: Vec<bool> = feeds
+                        .iter()
+                        .map(SolanaWebSocketProvider::is_healthy)
+                        .collect();
+                    let effective = effective_head_slot(&shard_slot_heads, &healthy_flags);
+                    if effective > ws_head_slot {
+                        ws_head_slot = effective;
                         last_slot_advance_at = Instant::now();
                         slot_stall_warned = false;
                     }
                 }
                 FeedEvent::Disconnected { provider, reason } => {
-                    account_store.mark_uncertain_external(format!(
-                        "WebSocket provider {provider} disconnected: {reason}"
-                    ));
                     ws_disconnect_events += 1;
                     ws_reconnect_pending = true;
-                    // A disconnect breaks continuity. Do not use pre-gap WS
-                    // payloads as evidence for the new live snapshot epoch.
-                    observed_ws_account_keys
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clear();
-                    // Do not compare pre-gap WS account slots with updates
-                    // received after reconnect.
-                    pool_slots.clear();
+                    // F-01 scoped disconnect: one dead shard degrades the
+                    // store to per-route HTTP snapshots (live WS bundle
+                    // path disabled) WITHOUT marking the global store
+                    // uncertain, so routes on healthy shards keep quoting.
+                    // Only when no healthy shard remains do we fail closed
+                    // with the previous global uncertainty. Either way,
+                    // only the dead shard's observation evidence is cleared
+                    // when another shard survives; a total outage clears all.
+                    let healthy_after = feeds
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, feed)| *index != shard_index && feed.is_healthy())
+                        .count();
+                    match disconnect_scope(feeds.len(), healthy_after) {
+                        DisconnectScope::DegradeToHttp => {
+                            account_store.set_live_feed_active(false);
+                            clear_shard_observations(
+                                shard_index,
+                                &ws_shard_by_key,
+                                &observed_ws_account_keys,
+                                &mut pool_slots,
+                            );
+                            eprintln!(
+                                "WebSocket shard {shard_index} disconnected ({provider}): {reason}; degrading to HTTP snapshots, healthy_shards={healthy_after}"
+                            );
+                        }
+                        DisconnectScope::MarkUncertain => {
+                            account_store.mark_uncertain_external(format!(
+                                "WebSocket provider {provider} disconnected: {reason}"
+                            ));
+                            observed_ws_account_keys
+                                .write()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .clear();
+                            pool_slots.clear();
+                            eprintln!(
+                                "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
+                            );
+                        }
+                    }
                     if let Some(bridge) = &filter_bridge {
                         bridge.on_disconnect();
                     }
-                    eprintln!(
-                        "WebSocket shard disconnected ({provider}): {reason}; pausing route refresh"
-                    );
                 }
 
                 FeedEvent::Connected { provider } => {
@@ -2077,6 +2318,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
         }
 
+        // Account payloads also carry slots; fold per-shard heads into the
+        // global head (max over healthy shards) once per turn.
+        {
+            let healthy_flags: Vec<bool> = feeds
+                .iter()
+                .map(SolanaWebSocketProvider::is_healthy)
+                .collect();
+            let effective = effective_head_slot(&shard_slot_heads, &healthy_flags);
+            if effective > ws_head_slot {
+                ws_head_slot = effective;
+                last_slot_advance_at = Instant::now();
+                slot_stall_warned = false;
+            }
+        }
         let shard_confirmation = feeds
             .iter()
             .zip(feed_shard_sizes.iter())
@@ -2112,11 +2367,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         // and each route re-validates its own same-provider/same-slot HTTP
         // snapshot before exact quoting. WS-fed live views stay gated on
         // all-shards-confirmed via `live_feed_active` below.
-        if should_recover_account_store(account_store.is_uncertain())
-            && last_account_store_recovery
-                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
-        {
-            last_account_store_recovery = Some(Instant::now());
+        // F-01: bounded exponential backoff + jitter replaces the fixed 2s
+        // synchronized retry. Attempt N waits recovery_backoff(N, jitter)
+        // (2s, 4s, 8s, … capped 30s + ≤25% jitter); success resets the
+        // schedule. Jitter derives from attempt + a monotonic-ish mix so
+        // concurrent processes/shards do not retry in lockstep.
+        let recovery_due = should_recover_account_store(account_store.is_uncertain())
+            && next_account_store_recovery_at.is_none_or(|next| Instant::now() >= next);
+        if recovery_due {
+            let recovery_started = Instant::now();
+            recovery_attempts_total = recovery_attempts_total.saturating_add(1);
             let mut recovered_slot = None;
             match recover_account_store_watermark(
                 &rpc_urls,
@@ -2125,7 +2385,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 max_staleness_slots,
             ) {
                 Ok((anchor_accounts, slot)) => {
-                    last_account_store_recovery = None;
+                    recovery_last_latency_ms =
+                        u64::try_from(recovery_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    recovery_successes_total = recovery_successes_total.saturating_add(1);
+                    account_store_recovery_attempt = 0;
+                    next_account_store_recovery_at = None;
                     // New epoch: pre-recovery WS payload observations must
                     // not qualify the rebuilt HTTP store as live-observed.
                     // (Disconnect paths clear these too; recovery does it
@@ -2143,6 +2407,25 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                     );
                 }
                 Err(error) => {
+                    // Typed, counted, single-line (F-01): the snapshot layer
+                    // classifies each probe; here we only tally + schedule.
+                    for class in &error.classes {
+                        recovery_failure_class_counts[class.index()] =
+                            recovery_failure_class_counts[class.index()].saturating_add(1);
+                    }
+                    recovery_last_latency_ms =
+                        u64::try_from(recovery_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    let jitter_per_mille = (account_store_recovery_attempt as u64)
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(
+                            u64::try_from(recovery_started.elapsed().as_nanos())
+                                .unwrap_or_default(),
+                        )
+                        % 1_000;
+                    let delay = recovery_backoff(account_store_recovery_attempt, jitter_per_mille);
+                    account_store_recovery_attempt =
+                        account_store_recovery_attempt.saturating_add(1);
+                    next_account_store_recovery_at = Some(Instant::now() + delay);
                     account_store.set_live_feed_active(false);
                     account_store.mark_uncertain_external(format!(
                         "AccountStore HTTP watermark recovery failed: {error}"
@@ -2337,10 +2620,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }
             quote_scheduler_wait_samples_us.push(result.scheduler_wait_us);
             if let Some(candidate) = candidates.get(result.route_index) {
-                quote_scheduler.record_completion(
+                quote_scheduler.record_completion_classified(
                     DexFamily::of(candidate),
                     result.duration_us,
                     result.queue_wait_us,
+                    result.fast_reject,
                 );
             }
             let result_quote_slot = result.evaluation.get("quote_slot").and_then(Value::as_u64);
@@ -2747,6 +3031,20 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 } else {
                     TIER_FIRST_QUOTE
                 };
+                // Phase D: priority-market routes must not starve at
+                // first-quote tier behind the full universe.
+                let tier = if tier > TIER_WS_TRIGGERED
+                    && (curated_priority_pool_keys.contains(&candidate.pool_a)
+                        || curated_priority_pool_keys.contains(&candidate.pool_b)
+                        || candidate
+                            .route_hops
+                            .iter()
+                            .any(|hop| curated_priority_pool_keys.contains(&hop.pool)))
+                {
+                    TIER_WS_TRIGGERED
+                } else {
+                    tier
+                };
                 let bottleneck_rank = candidate.route_ranks.iter().min().copied().unwrap_or(0);
                 let latest_update_slot = route_latest_update_slots
                     .get(route_index)
@@ -2793,6 +3091,10 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             // the adaptive window has room. Expired/obsolete pops never
             // reach workers (no RPC spent); their routes are re-dirtied
             // for a fresh admission with current candidate state.
+            // Publish current revisions for worker-side cancellation.
+            *shared_route_revisions
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = route_revisions.clone();
             while quote_scheduler.can_dispatch() {
                 match quote_scheduler.pop_next(Instant::now(), &route_revisions, &in_flight_routes)
                 {
@@ -3472,6 +3774,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("quote_jobs_submitted", quote_jobs_submitted);
     put!("quote_jobs_started", quote_workers.jobs_started());
     put!("quote_jobs_completed", quote_workers.jobs_completed());
+    put!(
+        "quote_stale_revision_cancellations",
+        quote_workers.stale_cancellations()
+    );
+    // Phase B: per-stage snapshot latency (RPC vs CPU stages labelled).
+    put!("stage_latency", stage_latency_summary());
+    // Phase A: controlled fault-injection record (present only when armed).
+    if let Some(cfg) = fault_config {
+        put!(
+            "fault_injection",
+            serde_json::json!({
+                "shard": cfg.shard,
+                "injected": fault_injected,
+                "restored": fault_restored,
+                "heads_at_inject": fault_heads_at_inject,
+                "heads_at_restore": fault_heads_at_restore,
+                "jobs_submitted_at_inject": fault_jobs_at_inject,
+                "jobs_submitted_at_restore": fault_jobs_at_restore,
+                "exact_reevals_at_inject": fault_reevals_at_inject,
+                "exact_reevals_at_restore": fault_reevals_at_restore,
+                "store_uncertain_at_restore": fault_uncertain_at_restore,
+                "restore_attempts": fault_restore_attempts,
+                "store_uncertain_at_end": account_store.is_uncertain(),
+                "recovery_attempts": recovery_attempts_total,
+                "recovery_successes": recovery_successes_total,
+                "shard_healthy_at_end": feeds.iter().map(SolanaWebSocketProvider::is_healthy).collect::<Vec<_>>()
+            })
+        );
+    }
     put!("quote_queue_capacity", configured_quote_queue_capacity());
     put!(
         "quote_results_accepted_by_revision",
@@ -3507,6 +3838,54 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         "account_store_uncertainty_reason",
         account_store.uncertainty_reason()
     );
+    // F-01 recovery accounting: typed failure-class counters (transport,
+    // 429, 403, cooldown, slot lag, clock decode, timeout, no provider),
+    // attempts/successes, last probe latency, and per-shard slot heads.
+    put!(
+        "account_store_recovery",
+        serde_json::json!({
+            "attempts": recovery_attempts_total,
+            "successes": recovery_successes_total,
+            "last_latency_ms": recovery_last_latency_ms,
+            "failure_class_counts": {
+                "transport_error": recovery_failure_class_counts[RecoveryFailureClass::TransportError.index()],
+                "http_429": recovery_failure_class_counts[RecoveryFailureClass::RateLimited429.index()],
+                "http_403": recovery_failure_class_counts[RecoveryFailureClass::Forbidden403.index()],
+                "provider_cooldown": recovery_failure_class_counts[RecoveryFailureClass::ProviderCooldown.index()],
+                "slot_lag": recovery_failure_class_counts[RecoveryFailureClass::SlotLag.index()],
+                "clock_decode_failure": recovery_failure_class_counts[RecoveryFailureClass::ClockDecodeFailure.index()],
+                "timeout": recovery_failure_class_counts[RecoveryFailureClass::Timeout.index()],
+                "no_available_provider": recovery_failure_class_counts[RecoveryFailureClass::NoAvailableProvider.index()]
+            },
+            "shard_slot_heads": shard_slot_heads,
+            "shard_healthy": feeds.iter().map(SolanaWebSocketProvider::is_healthy).collect::<Vec<_>>(),
+            "ws_head_slot": ws_head_slot
+        })
+    );
+    // F-03 per-market funnel (explicit state per curated market; emitted
+    // only in curated mode so default reports are unchanged).
+    if curated_markets_enabled() {
+        let curated_ws_confirmed = !feeds.is_empty()
+            && feeds
+                .iter()
+                .zip(feed_shard_sizes.iter())
+                .all(|(feed, size)| {
+                    feed.is_healthy() && feed.confirmed_subscription_count() == *size
+                });
+        let observed_snapshot: HashSet<Pubkey> = observed_ws_account_keys
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let funnels = build_market_funnels(
+            &pools,
+            &candidates,
+            &exact_evaluations,
+            &subscribed_keys,
+            &observed_snapshot,
+            curated_ws_confirmed,
+        );
+        put!("curated_market_funnel", funnels);
+    }
     put!(
         "route_quote_scheduling",
         serde_json::json!({
@@ -3803,6 +4182,35 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     put!("quote_jobs_submitted", quote_jobs_submitted);
     put!("quote_jobs_started", quote_workers.jobs_started());
     put!("quote_jobs_completed", quote_workers.jobs_completed());
+    put!(
+        "quote_stale_revision_cancellations",
+        quote_workers.stale_cancellations()
+    );
+    // Phase B: per-stage snapshot latency (RPC vs CPU stages labelled).
+    put!("stage_latency", stage_latency_summary());
+    // Phase A: controlled fault-injection record (present only when armed).
+    if let Some(cfg) = fault_config {
+        put!(
+            "fault_injection",
+            serde_json::json!({
+                "shard": cfg.shard,
+                "injected": fault_injected,
+                "restored": fault_restored,
+                "heads_at_inject": fault_heads_at_inject,
+                "heads_at_restore": fault_heads_at_restore,
+                "jobs_submitted_at_inject": fault_jobs_at_inject,
+                "jobs_submitted_at_restore": fault_jobs_at_restore,
+                "exact_reevals_at_inject": fault_reevals_at_inject,
+                "exact_reevals_at_restore": fault_reevals_at_restore,
+                "store_uncertain_at_restore": fault_uncertain_at_restore,
+                "restore_attempts": fault_restore_attempts,
+                "store_uncertain_at_end": account_store.is_uncertain(),
+                "recovery_attempts": recovery_attempts_total,
+                "recovery_successes": recovery_successes_total,
+                "shard_healthy_at_end": feeds.iter().map(SolanaWebSocketProvider::is_healthy).collect::<Vec<_>>()
+            })
+        );
+    }
     put!("quote_queue_capacity", configured_quote_queue_capacity());
     put!(
         "quote_results_accepted_by_revision",

@@ -40,6 +40,10 @@ pub(super) struct QuoteResult {
     pub(super) queue_wait_us: u64,
     /// Scheduler wait carried from dispatch (see `QuoteTask`).
     pub(super) scheduler_wait_us: u64,
+    /// True when evaluation was rejected before any RPC snapshot fetch
+    /// (e.g. store WS-uncertain): excluded from genuine quote-latency
+    /// samples and from scheduler AIMD adaptation.
+    pub(super) fast_reject: bool,
 }
 
 pub(super) enum QuoteSubmitError {
@@ -52,7 +56,27 @@ pub(super) struct QuoteWorkerPool {
     pub(super) results: crossbeam_channel::Receiver<QuoteResult>,
     pub(super) jobs_started: Arc<AtomicU64>,
     pub(super) jobs_completed: Arc<AtomicU64>,
+    /// Tasks cancelled before any RPC work because their route revision
+    /// had already moved on when a worker picked them up (Phase C:
+    /// obsolete-work cancellation; harvest would have discarded their
+    /// results as stale anyway, now without spending snapshot fetches).
+    pub(super) stale_cancellations: Arc<AtomicU64>,
     pub(super) _workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Pre-execution revision check against the shared revision snapshot the
+/// event loop publishes before dispatch. `None` (no snapshot published
+/// yet, or route out of range) is treated as current — fail-open here is
+/// safe because harvest freshness still discards stale results; this
+/// check only saves wasted RPC work.
+pub(super) fn task_revision_is_current(
+    shared_revisions: &[u64],
+    route_index: usize,
+    task_revision: u64,
+) -> bool {
+    shared_revisions
+        .get(route_index)
+        .is_none_or(|current| *current == task_revision)
 }
 
 impl QuoteWorkerPool {
@@ -85,6 +109,10 @@ impl QuoteWorkerPool {
     pub(super) fn jobs_completed(&self) -> u64 {
         self.jobs_completed.load(Ordering::Relaxed)
     }
+
+    pub(super) fn stale_cancellations(&self) -> u64 {
+        self.stale_cancellations.load(Ordering::Relaxed)
+    }
 }
 
 /// Long-lived bounded workers keep HTTP and optimizer work off the WS event
@@ -99,6 +127,7 @@ pub(super) fn start_quote_workers(
     max_staleness_slots: u64,
     account_store: Arc<AccountStore>,
     observed_ws_account_keys: Arc<RwLock<HashSet<Pubkey>>>,
+    shared_route_revisions: Arc<RwLock<Vec<u64>>>,
 ) -> Result<QuoteWorkerPool, Box<dyn Error>> {
     let worker_count = worker_count.clamp(1, 8);
     let (job_sender, job_receiver) =
@@ -111,6 +140,7 @@ pub(super) fn start_quote_workers(
         crossbeam_channel::bounded::<QuoteResult>(configured_quote_queue_capacity());
     let jobs_started = Arc::new(AtomicU64::new(0));
     let jobs_completed = Arc::new(AtomicU64::new(0));
+    let stale_cancellations = Arc::new(AtomicU64::new(0));
     let mut workers = Vec::with_capacity(worker_count);
 
     for worker_index in 0..worker_count {
@@ -121,8 +151,10 @@ pub(super) fn start_quote_workers(
         let flash_source = Arc::clone(&flash_source);
         let account_store = Arc::clone(&account_store);
         let observed_ws_account_keys = Arc::clone(&observed_ws_account_keys);
+        let shared_route_revisions = Arc::clone(&shared_route_revisions);
         let jobs_started = Arc::clone(&jobs_started);
         let jobs_completed = Arc::clone(&jobs_completed);
+        let stale_cancellations = Arc::clone(&stale_cancellations);
         let worker = std::thread::Builder::new()
             .name(format!("solana-hft-quote-{worker_index}"))
             .spawn(move || {
@@ -136,10 +168,35 @@ pub(super) fn start_quote_workers(
                     )
                     .unwrap_or(u64::MAX);
                     let scheduler_wait_us = task.scheduler_wait_us;
+                    // Phase C obsolete-work cancellation: if the route
+                    // revision moved on while this task waited in channel
+                    // queues, skip the snapshot fetch entirely. Harvest
+                    // freshness would discard the result as stale anyway;
+                    // cancelling here saves the RPC seconds. Synthesized
+                    // as a fast-reject so it never pollutes genuine
+                    // latency samples or AIMD.
+                    let revision_current = {
+                        let shared = shared_route_revisions
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        task_revision_is_current(&shared, task.route_index, task.revision)
+                    };
+                    let evaluation = if !revision_current {
+                        stale_cancellations.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "status": "quote_rejected",
+                            "fast_reject": true,
+                            "rejection_code": "stale_revision_cancelled",
+                            "loan_mint": task.candidate.loan_mint,
+                            "pool_a": task.candidate.pool_a,
+                            "pool_b": task.candidate.pool_b,
+                            "reason": "route revision advanced before worker execution; cancelled without RPC snapshot fetch"
+                        })
+                    } else {
                     // A panic inside one evaluation must not kill the worker
                     // thread and strand its route in-flight forever: recover
                     // and synthesize a rejection the harvest loop classifies.
-                    let evaluation = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                         || {
                             evaluate_candidate(
                                 &rpc_urls,
@@ -154,13 +211,22 @@ pub(super) fn start_quote_workers(
                         },
                     )) {
                         Ok(Ok(value)) => value,
-                        Ok(Err(error)) => serde_json::json!({
-                            "status": "quote_rejected",
-                            "loan_mint": task.candidate.loan_mint,
-                            "pool_a": task.candidate.pool_a,
-                            "pool_b": task.candidate.pool_b,
-                            "reason": error.to_string()
-                        }),
+                        Ok(Err(error)) => {
+                            let reason = error.to_string();
+                            // The WS-uncertain gate in the snapshot layer
+                            // rejects before any provider RPC call; flag it
+                            // so latency accounting never mixes these
+                            // microsecond fast-rejects with genuine quotes.
+                            let fast_reject = reason.contains("live account state is uncertain");
+                            serde_json::json!({
+                                "status": "quote_rejected",
+                                "fast_reject": fast_reject,
+                                "loan_mint": task.candidate.loan_mint,
+                                "pool_a": task.candidate.pool_a,
+                                "pool_b": task.candidate.pool_b,
+                                "reason": reason
+                            })
+                        }
                         Err(_) => serde_json::json!({
                             "status": "quote_rejected",
                             "rejection_code": "worker_panic",
@@ -169,10 +235,15 @@ pub(super) fn start_quote_workers(
                             "pool_b": task.candidate.pool_b,
                             "reason": "quote worker panicked; recovered without losing the route"
                         }),
+                    }
                     };
                     let duration_us =
                         u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
                     jobs_completed.fetch_add(1, Ordering::Relaxed);
+                    let fast_reject = evaluation
+                        .get("fast_reject")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
                     if results
                         .send(QuoteResult {
                             route_index: task.route_index,
@@ -181,6 +252,7 @@ pub(super) fn start_quote_workers(
                             duration_us,
                             queue_wait_us,
                             scheduler_wait_us,
+                            fast_reject,
                         })
                         .is_err()
                     {
@@ -198,6 +270,7 @@ pub(super) fn start_quote_workers(
         results: result_receiver,
         jobs_started,
         jobs_completed,
+        stale_cancellations,
         _workers: workers,
     })
 }
@@ -387,5 +460,22 @@ pub(super) fn queue_post_deadline_retry(
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_precheck_cancels_only_moved_on_tasks() {
+        let shared = vec![3u64, 7, 0];
+        assert!(task_revision_is_current(&shared, 0, 3));
+        assert!(!task_revision_is_current(&shared, 0, 2));
+        assert!(!task_revision_is_current(&shared, 1, 6));
+        // Out-of-range / unpublished snapshot: treated current (harvest
+        // freshness remains the correctness gate).
+        assert!(task_revision_is_current(&shared, 99, 1));
+        assert!(task_revision_is_current(&[], 0, 0));
     }
 }

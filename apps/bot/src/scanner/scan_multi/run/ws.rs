@@ -328,6 +328,31 @@ pub(super) fn release_unused_route_dependencies(
     releasable
 }
 
+/// Clear WS-observation evidence for ONE shard's keys only (F-01): after a
+/// single-shard gap, healthy shards' observations remain valid evidence for
+/// the HTTP-fallback quote path; only the dead shard's keys lose their
+/// live-observed qualification.
+pub(super) fn clear_shard_observations(
+    shard: usize,
+    ws_shard_by_key: &std::collections::HashMap<Pubkey, usize>,
+    observed: &std::sync::RwLock<std::collections::HashSet<Pubkey>>,
+    pool_slots: &mut std::collections::HashMap<Pubkey, u64>,
+) {
+    let shard_keys: std::collections::HashSet<Pubkey> = ws_shard_by_key
+        .iter()
+        .filter(|(_, owner)| **owner == shard)
+        .map(|(key, _)| *key)
+        .collect();
+    if shard_keys.is_empty() {
+        return;
+    }
+    observed
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|key| !shard_keys.contains(key));
+    pool_slots.retain(|key, _| !shard_keys.contains(key));
+}
+
 pub(super) fn shift_ws_shard_indices_after_removal(
     removed_shard: usize,
     ws_shard_by_key: &mut HashMap<Pubkey, usize>,
