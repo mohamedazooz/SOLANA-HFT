@@ -286,6 +286,46 @@ impl DammV2Adapter {
                 reason: format!("{mint}: {error}"),
             })
         })?;
+        for ext in &extension_types {
+            match ext {
+                ExtensionType::Uninitialized
+                | ExtensionType::TransferFeeConfig
+                | ExtensionType::MintCloseAuthority
+                | ExtensionType::MetadataPointer
+                | ExtensionType::TokenMetadata
+                | ExtensionType::GroupPointer
+                | ExtensionType::TokenGroup
+                | ExtensionType::GroupMemberPointer
+                | ExtensionType::TokenGroupMember
+                | ExtensionType::InterestBearingConfig
+                | ExtensionType::ScaledUiAmount
+                | ExtensionType::CpiGuard
+                | ExtensionType::TransferHook
+                | ExtensionType::DefaultAccountState
+                | ExtensionType::Pausable => {}
+                ExtensionType::PermanentDelegate => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has PermanentDelegate extension; rejected by default"
+                    ))));
+                }
+                ExtensionType::ConfidentialTransferMint
+                | ExtensionType::ConfidentialTransferFeeConfig => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has ConfidentialTransfer extension; rejected by default"
+                    ))));
+                }
+                ExtensionType::NonTransferable => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} is non-transferable; cannot be swapped"
+                    ))));
+                }
+                other => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {mint} has unsupported Token-2022 extension {other:?}"
+                    ))));
+                }
+            }
+        }
         if extension_types.contains(&ExtensionType::TransferHook) {
             let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
                 ArbError::Decode(DecodeError::Malformed {
@@ -301,9 +341,6 @@ impl DammV2Adapter {
                 ))));
             }
         }
-        // PermanentDelegate is passive for raw-amount quoting (amounts and
-        // fees unchanged; mirrored from the DLMM/Raydium policy), so a
-        // present delegate no longer rejects the mint here.
         if extension_types.contains(&ExtensionType::DefaultAccountState) {
             let default_state = unpacked
                 .get_extension::<spl_token_2022::extension::default_account_state::DefaultAccountState>()
@@ -319,14 +356,6 @@ impl DammV2Adapter {
                 ))));
             }
         }
-        if extension_types.contains(&ExtensionType::NonTransferable) {
-            return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                "mint {mint} is non-transferable; cannot be swapped"
-            ))));
-        }
-        // ScaledUiAmount scales display amounts only (raw math unaffected).
-        // Pausable is admitted only while unpaused, since a paused mint
-        // rejects every transfer on-chain.
         if extension_types.contains(&ExtensionType::Pausable) {
             let config = unpacked
                 .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
@@ -1467,15 +1496,39 @@ mod tests {
     }
 
     #[test]
-    fn load_mint_accepts_permanent_delegate_and_rejects_frozen_default_accounts() {
+    fn load_mint_rejects_permanent_delegate_confidential_transfer_and_frozen_default_accounts() {
+        use spl_token_2022::extension::confidential_transfer::ConfidentialTransferMint;
+
         let adapter = DammV2Adapter::mainnet(10).expect("adapter");
         let mint = Pubkey::new_unique();
 
         let permanent_delegate = token_2022_mint_with_permanent_delegate(Pubkey::new_unique());
         let permanent_view = view_with_mint(mint, permanent_delegate);
         assert!(
-            adapter.load_mint(mint, &permanent_view).is_ok(),
-            "permanent delegate is passive for raw-amount quoting"
+            adapter.load_mint(mint, &permanent_view).is_err(),
+            "permanent delegate must be rejected by default"
+        );
+
+        let len = ExtensionType::try_calculate_account_len::<Mint>(&[
+            ExtensionType::ConfidentialTransferMint,
+        ])
+        .expect("ct len");
+        let mut ct_data = vec![0u8; len];
+        {
+            let mut state =
+                StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut ct_data).expect("uninit");
+            state.base.is_initialized = true;
+            state.base.decimals = 6;
+            state.pack_base();
+            state.init_account_type().expect("type");
+            state
+                .init_extension::<ConfidentialTransferMint>(true)
+                .expect("ct");
+        }
+        let ct_view = view_with_mint(mint, ct_data);
+        assert!(
+            adapter.load_mint(mint, &ct_view).is_err(),
+            "confidential transfer mint must be rejected by default"
         );
 
         let frozen =

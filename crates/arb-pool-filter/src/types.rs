@@ -306,6 +306,10 @@ pub struct StaticPoolProfile {
     pub transfer_fee_x_bps: u16,
     /// Transfer fee (bps) charged when `mint_y` is transferred, if any.
     pub transfer_fee_y_bps: u16,
+    /// Maximum transfer fee (raw units of `mint_x`) per transfer (`u64::MAX` = uncapped).
+    pub transfer_fee_x_max: u64,
+    /// Maximum transfer fee (raw units of `mint_y`) per transfer (`u64::MAX` = uncapped).
+    pub transfer_fee_y_max: u64,
     /// CLMM tick spacing, when applicable.
     pub tick_spacing: Option<u32>,
     /// DLMM bin step, when applicable.
@@ -319,6 +323,24 @@ impl StaticPoolProfile {
             Some(self.transfer_fee_x_bps)
         } else if *mint == self.mint_y {
             Some(self.transfer_fee_y_bps)
+        } else {
+            None
+        }
+    }
+
+    /// Full transfer-fee schedule (`current_bps` and `maximum_fee`) for a side
+    /// mint; `None` if the mint is not in the pool.
+    pub fn transfer_fee_info_for(&self, mint: &Pubkey) -> Option<TransferFeeInfo> {
+        if *mint == self.mint_x {
+            Some(TransferFeeInfo {
+                current_bps: self.transfer_fee_x_bps,
+                maximum_fee: self.transfer_fee_x_max,
+            })
+        } else if *mint == self.mint_y {
+            Some(TransferFeeInfo {
+                current_bps: self.transfer_fee_y_bps,
+                maximum_fee: self.transfer_fee_y_max,
+            })
         } else {
             None
         }

@@ -216,6 +216,8 @@ mod tests {
             fee_ppm: 2_500,
             transfer_fee_x_bps: 0,
             transfer_fee_y_bps: 0,
+            transfer_fee_x_max: u64::MAX,
+            transfer_fee_y_max: u64::MAX,
             tick_spacing: None,
             bin_step: None,
         };

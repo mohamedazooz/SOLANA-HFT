@@ -153,13 +153,17 @@ fn evaluate_static_inner(
         }
     }
 
-    let fee_for =
-        |mint: &MintMeta| -> u16 { mint.transfer_fee.map(|f| f.current_bps).unwrap_or(0) };
-    let (transfer_fee_x_bps, transfer_fee_y_bps) = if pool.mint_x == mint_a.pubkey {
-        (fee_for(mint_a), fee_for(mint_b))
-    } else {
-        (fee_for(mint_b), fee_for(mint_a))
+    let fee_for = |mint: &MintMeta| -> (u16, u64) {
+        mint.transfer_fee
+            .map(|f| (f.current_bps, f.maximum_fee))
+            .unwrap_or((0, u64::MAX))
     };
+    let ((transfer_fee_x_bps, transfer_fee_x_max), (transfer_fee_y_bps, transfer_fee_y_max)) =
+        if pool.mint_x == mint_a.pubkey {
+            (fee_for(mint_a), fee_for(mint_b))
+        } else {
+            (fee_for(mint_b), fee_for(mint_a))
+        };
 
     Ok(StaticPoolProfile {
         pool: pool.pubkey,
@@ -170,6 +174,8 @@ fn evaluate_static_inner(
         fee_ppm: pool.fee_ppm,
         transfer_fee_x_bps,
         transfer_fee_y_bps,
+        transfer_fee_x_max,
+        transfer_fee_y_max,
         tick_spacing: pool.tick_spacing,
         bin_step: pool.bin_step,
     })
@@ -272,11 +278,17 @@ pub fn parse_mint_meta(
                     .map_err(|_| RejectReason::MintUninitialized)?;
                 meta.is_paused = config.paused.0 != 0;
             }
-            // Known, modelled/safe for raw amounts (mirrors the Kamino
-            // liquidity-mint extension allowlist in arb-kamino-klend).
-            ExtensionType::MintCloseAuthority
+            // Known, modelled/safe for raw amounts (aligned across DEX
+            // adapters and arb-kamino-klend).
+            ExtensionType::Uninitialized
+            | ExtensionType::MintCloseAuthority
             | ExtensionType::MetadataPointer
             | ExtensionType::TokenMetadata
+            | ExtensionType::GroupPointer
+            | ExtensionType::TokenGroup
+            | ExtensionType::GroupMemberPointer
+            | ExtensionType::TokenGroupMember
+            | ExtensionType::InterestBearingConfig
             | ExtensionType::ScaledUiAmount
             | ExtensionType::CpiGuard => {}
             // Confidential transfers cannot be modelled in raw units.
@@ -367,7 +379,9 @@ mod tests {
         let profile = evaluate_static(&pool, &a, &b, &kamino(reserve), &cfg_with_reserve(reserve))
             .expect("valid stable pool");
         assert_eq!(profile.transfer_fee_x_bps, 25);
+        assert_eq!(profile.transfer_fee_x_max, 5_000);
         assert_eq!(profile.transfer_fee_y_bps, 0);
+        assert_eq!(profile.transfer_fee_y_max, u64::MAX);
         assert_eq!(profile.curve, CK::StableSwap);
     }
 

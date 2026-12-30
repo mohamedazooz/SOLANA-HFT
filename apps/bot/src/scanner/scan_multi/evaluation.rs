@@ -901,6 +901,15 @@ fn evaluate_candidate_inner(
         )
         .into());
     }
+    super::filter_gate::evaluate_candidate_static_gates(
+        candidate.flash_reserve,
+        candidate.loan_mint,
+        &candidate.route_hops,
+        dex,
+        flash,
+        &view,
+    )
+    .map_err(|reason| format!("static_gate rejected route: {reason:?}"))?;
     // Ordered segment hops for the multi-hop marginal verdict. This runs for
     // every 2..=6 hop route before `external_costs()`; `Unknown` (missing
     // depth rate / fee input) never rejects and fails open to exact quoting,
@@ -975,11 +984,26 @@ fn evaluate_candidate_inner(
         ));
     }
 
-    let route_pool_keys = candidate
-        .route_hops
-        .iter()
-        .map(|hop| hop.pool)
-        .collect::<Vec<_>>();
+    // Priority-fee writable set: route pools alone understate the locks of
+    // the composed transaction (Kamino borrow/repay also write-locks the
+    // reserve, lending market, mint and supply/fee vaults). Include the
+    // flash source's required accounts, deduplicated.
+    let route_pool_keys = {
+        let mut keys = candidate
+            .route_hops
+            .iter()
+            .map(|hop| hop.pool)
+            .collect::<Vec<_>>();
+        keys.extend(
+            flash
+                .required_accounts(&candidate.flash_reserve, &view)
+                .map_err(|error| -> Box<dyn Error> { error.to_string().into() })?,
+        );
+        keys.push(candidate.loan_mint);
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    };
     let external_costs_started_at = Instant::now();
     let cost_quote = external_costs(
         urls,
@@ -1586,6 +1610,9 @@ fn evaluate_candidate_inner(
         "jito_tip_cap_lamports": cost_quote.max_tip_lamports,
         "jito_tip_minimum_lamports": cost_quote.min_jito_tip_lamports,
         "valuation_fallback_reason": cost_quote.valuation_fallback_reason,
+        "priority_fee_writable_account_count": route_pool_keys.len(),
+        "max_notional_raw_env": std::env::var("MAX_NOTIONAL_RAW").ok(),
+        "max_notional_lamports_env": std::env::var("MAX_NOTIONAL_LAMPORTS").ok(),
         "min_loan_amount_raw": min_loan_amount,
         "max_loan_amount_raw": max_loan_amount,
         "candidate_budget": max_loan_size_evaluations,

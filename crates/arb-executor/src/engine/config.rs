@@ -28,6 +28,7 @@ impl Engine {
     ) -> Self {
         Self {
             dex,
+            dex_router: None,
             flash,
             store,
             risk,
@@ -46,7 +47,40 @@ impl Engine {
             dont_front_account: None,
             confirmed_live_keys: None,
             funnel: DiscoveryFunnel::default(),
+            cu_estimate_cache: super::seal::CuEstimateCache::default(),
         }
+    }
+
+    /// Installs `router` so per-pool adapter verification status is resolved
+    /// via [`arb_protocol_interface::MultiDexRouter::pool_verification_status`].
+    pub fn with_dex_router(mut self, router: Arc<arb_protocol_interface::MultiDexRouter>) -> Self {
+        self.dex_router = Some(router);
+        self
+    }
+
+    /// Resolve the [`arb_protocol_interface::AdapterVerificationStatus`] of
+    /// each participating pool for `LiveSubmit` eligibility checks.
+    pub(crate) fn pool_verification_statuses(
+        &self,
+        pools: &[solana_pubkey::Pubkey],
+        view: &arb_types::SnapshotView,
+    ) -> Vec<(
+        solana_pubkey::Pubkey,
+        arb_protocol_interface::AdapterVerificationStatus,
+    )> {
+        pools
+            .iter()
+            .map(|pool| {
+                let status = if let Some(router) = &self.dex_router {
+                    view.get(pool)
+                        .and_then(|snap| router.pool_verification_status(&snap.owner))
+                        .unwrap_or(arb_protocol_interface::AdapterVerificationStatus::Unverified)
+                } else {
+                    self.dex.verification_status()
+                };
+                (*pool, status)
+            })
+            .collect()
     }
 
     /// Counts for the latest cycle: marginal-filter passes, exact sizes, and

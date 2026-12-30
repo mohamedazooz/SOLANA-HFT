@@ -186,16 +186,6 @@ fn raydium_mint_extension_allowed(extension: ExtensionType) -> bool {
             | ExtensionType::TokenMetadata
             | ExtensionType::InterestBearingConfig
             | ExtensionType::ScaledUiAmount
-            // Passive capabilities that never alter transfer amounts or
-            // quote math for ordinary token accounts (mirrors the DLMM
-            // adapter): PermanentDelegate (delegate may move tokens,
-            // amounts unchanged), ConfidentialTransferMint (mint-level
-            // config only; ordinary accounts stay non-confidential),
-            // CpiGuard (privileged-op restriction, transfers unaffected).
-            // Pausable/DefaultAccountState are allowed here but gated on
-            // their decoded state in `decode_mint_with_registry`.
-            | ExtensionType::PermanentDelegate
-            | ExtensionType::ConfidentialTransferMint
             | ExtensionType::CpiGuard
             | ExtensionType::Pausable
             | ExtensionType::DefaultAccountState
@@ -324,6 +314,31 @@ fn decode_mint_with_registry<'a>(
                 )));
             }
         }
+        if extension_types.contains(&ExtensionType::ConfidentialTransferMint)
+            || extension_types.contains(&ExtensionType::ConfidentialTransferFeeConfig)
+        {
+            return Err(ArbError::Protocol(format!(
+                "mint {} has ConfidentialTransfer extension; rejected by default",
+                snap.pubkey
+            )));
+        }
+        if extension_types.contains(&ExtensionType::PermanentDelegate) {
+            let delegate_ext = unpacked
+                .get_extension::<spl_token_2022::extension::permanent_delegate::PermanentDelegate>()
+                .map_err(|error| {
+                    ArbError::Decode(DecodeError::Malformed {
+                        field: "mint_permanent_delegate",
+                        reason: format!("{}: {error}", snap.pubkey),
+                    })
+                })?;
+            let delegate: Option<Pubkey> = delegate_ext.delegate.into();
+            if !registry_ok || delegate.is_some() {
+                return Err(ArbError::Protocol(format!(
+                    "mint {} has PermanentDelegate extension; rejected by default",
+                    snap.pubkey
+                )));
+            }
+        }
         if !registry_ok {
             if let Some(blocked) = extension_types
                 .iter()
@@ -331,7 +346,7 @@ fn decode_mint_with_registry<'a>(
                 .find(|extension| !raydium_mint_extension_allowed(*extension))
             {
                 return Err(ArbError::Protocol(format!(
-                    "mint {} has unsupported Token-2022 extension {blocked:?}; Raydium allow-list is TransferFeeConfig, MetadataPointer, TokenMetadata, InterestBearingConfig, ScaledUiAmount, PermanentDelegate, ConfidentialTransferMint, CpiGuard, plus Pausable/DefaultAccountState in their live (unpaused/initialized) states",
+                    "mint {} has unsupported Token-2022 extension {blocked:?}; Raydium allow-list is TransferFeeConfig, MetadataPointer, TokenMetadata, InterestBearingConfig, ScaledUiAmount, CpiGuard, plus Pausable/DefaultAccountState in their live (unpaused/initialized) states",
                     snap.pubkey
                 )));
             }
@@ -494,10 +509,10 @@ mod transfer_hook_revocation_tests {
     }
 
     #[test]
-    fn decode_mint_rejects_non_transferable_and_accepts_passive_extensions() {
-        // NonTransferable actively blocks every transfer and stays rejected.
-        // ConfidentialTransferMint/PermanentDelegate/Pausable(unpaused) are
-        // passive for raw-amount quoting and are accepted (paused is
+    fn decode_mint_rejects_unsafe_extensions_and_accepts_live_pausable() {
+        // NonTransferable, ConfidentialTransferMint, and PermanentDelegate are
+        // rejected by default (aligned with static_gate). Pausable(unpaused)
+        // is passive for raw-amount quoting and is accepted (paused is
         // covered by its own rejection path in decode).
         use crate::decode_mint;
         use arb_types::{AccountSnapshot, ProviderId, Slot, UnixTimestampNs, WriteVersion};
@@ -535,9 +550,10 @@ mod transfer_hook_revocation_tests {
                             .expect("ext");
                     }
                     ExtensionType::PermanentDelegate => {
-                        state
+                        let pd = state
                             .init_extension::<PermanentDelegate>(true)
                             .expect("ext");
+                        pd.delegate = Some(Pubkey::new_unique()).try_into().expect("delegate");
                     }
                     ExtensionType::Pausable => {
                         state.init_extension::<PausableConfig>(true).expect("ext");
@@ -554,7 +570,12 @@ mod transfer_hook_revocation_tests {
                 provider: ProviderId::new("test"),
                 received_at_ns: UnixTimestampNs(0),
             };
-            if ext == ExtensionType::NonTransferable {
+            if matches!(
+                ext,
+                ExtensionType::NonTransferable
+                    | ExtensionType::ConfidentialTransferMint
+                    | ExtensionType::PermanentDelegate
+            ) {
                 assert!(
                     decode_mint(&snap, &spl_token_2022::ID).is_err(),
                     "expected {ext:?} to be rejected"

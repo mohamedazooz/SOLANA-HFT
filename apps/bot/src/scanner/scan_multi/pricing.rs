@@ -1038,6 +1038,49 @@ struct JitoTipPolicy {
     dynamic_profit_bps: Option<u16>,
 }
 
+/// Pure shadow guard for Jito bundle fee modeling. A raw
+/// `JITO_BUNDLE_ENABLED=true` env value is necessary but not sufficient:
+/// bundles are only modeled when the process is actually authorized to
+/// submit (production/canary app mode + `ENABLE_LIVE_SUBMIT=true`) and no
+/// shadow config profile is active. Missing/unrecognized mode values fail
+/// closed to disabled, matching `Config::default` (Shadow, no live submit).
+fn jito_bundle_effective(
+    bundle_env_enabled: bool,
+    app_mode: Option<&str>,
+    config_profile: Option<&str>,
+    live_submit_enabled: bool,
+) -> bool {
+    if !bundle_env_enabled || !live_submit_enabled {
+        return false;
+    }
+    if config_profile
+        .map(str::trim)
+        .is_some_and(|profile| profile.eq_ignore_ascii_case("shadow"))
+    {
+        return false;
+    }
+    matches!(
+        app_mode.map(str::trim),
+        Some(mode)
+            if mode.eq_ignore_ascii_case("production") || mode.eq_ignore_ascii_case("canary")
+    )
+}
+
+/// Env-reading wrapper for [`jito_bundle_effective`]; unset values keep the
+/// fail-closed defaults (shadow mode, live submit off).
+fn jito_bundle_enabled_for_scanner() -> Result<bool, Box<dyn Error>> {
+    let bundle_env_enabled = env_bool("JITO_BUNDLE_ENABLED", false)?;
+    let live_submit_enabled = env_bool("ENABLE_LIVE_SUBMIT", false)?;
+    let app_mode = std::env::var("APP_MODE").ok();
+    let config_profile = std::env::var("CONFIG_PROFILE").ok();
+    Ok(jito_bundle_effective(
+        bundle_env_enabled,
+        app_mode.as_deref(),
+        config_profile.as_deref(),
+        live_submit_enabled,
+    ))
+}
+
 fn resolve_jito_tip_policy(
     bundle_enabled: bool,
     profit_bps: Option<u16>,
@@ -1128,7 +1171,13 @@ pub(super) fn external_costs(
 
     // Match the engine's Jito policy: no Jito tip is modeled when bundle mode
     // is disabled; when enabled, use its profit-share bps and hard cap.
-    let bundle_enabled = env_bool("JITO_BUNDLE_ENABLED", false)?;
+    // Shadow guard: `JITO_BUNDLE_ENABLED=true` in `.env` alone must never
+    // make a shadow/read-only evaluation model a tip (or fail every route
+    // as "tip not configured"). A bundle is only modeled when submission
+    // is actually authorized: production/canary mode, live submit on, and
+    // no shadow config profile. All other combinations fail closed to
+    // bundle-disabled with a zero tip.
+    let bundle_enabled = jito_bundle_enabled_for_scanner()?;
     let jito_tip_profit_bps = optional_u16_env("JITO_TIP_PROFIT_BPS")?;
     let (max_tip_lamports, _) = configured_lamports("MAX_TIP_LAMPORTS", 500_000)?;
     let min_jito_tip_lamports = arb_tx::MIN_BUNDLE_TIP_LAMPORTS;
@@ -2789,6 +2838,66 @@ mod tests {
                 tip_lamports: 0,
                 configured: false,
                 source: "jito-tip-policy-missing",
+                dynamic_profit_bps: None
+            }
+        );
+    }
+
+    #[test]
+    fn jito_bundle_effective_requires_submission_authorization() {
+        // Shadow scanner with the raw env flag set (the deployed .env
+        // combination) must never model a bundle tip.
+        assert!(!jito_bundle_effective(
+            true,
+            Some("shadow"),
+            Some("shadow"),
+            false
+        ));
+        assert!(!jito_bundle_effective(true, Some("shadow"), None, true));
+        assert!(!jito_bundle_effective(true, Some("read-only"), None, true));
+        // Production-shaped authorization is required in full.
+        assert!(!jito_bundle_effective(
+            true,
+            Some("production"),
+            None,
+            false
+        ));
+        assert!(!jito_bundle_effective(
+            true,
+            Some("production"),
+            Some("shadow"),
+            true
+        ));
+        assert!(!jito_bundle_effective(
+            false,
+            Some("production"),
+            None,
+            true
+        ));
+        assert!(!jito_bundle_effective(true, None, None, true));
+        assert!(!jito_bundle_effective(true, Some("live"), None, true));
+        assert!(jito_bundle_effective(true, Some("production"), None, true));
+        assert!(jito_bundle_effective(
+            true,
+            Some("Canary"),
+            Some("production"),
+            true
+        ));
+        // The guarded-disabled policy is configured-complete with tip 0, so
+        // shadow evaluations are not rejected as "tip not configured".
+        assert_eq!(
+            resolve_jito_tip_policy(
+                jito_bundle_effective(true, Some("shadow"), Some("shadow"), false),
+                None,
+                0,
+                100_000,
+                1_000,
+            )
+            .unwrap(),
+            JitoTipPolicy {
+                tip_lamports: 0,
+                configured: true,
+                source: "jito-bundle-disabled",
                 dynamic_profit_bps: None
             }
         );

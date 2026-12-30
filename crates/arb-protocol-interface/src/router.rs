@@ -62,6 +62,18 @@ impl MultiDexRouter {
         &self.adapters
     }
 
+    /// Verification status of the registered adapter owning `program_id`, or
+    /// `None` if no adapter is registered for that program.
+    pub fn pool_verification_status(
+        &self,
+        program_id: &Pubkey,
+    ) -> Option<crate::AdapterVerificationStatus> {
+        self.adapters
+            .iter()
+            .find(|a| a.program_id() == *program_id)
+            .map(|a| a.verification_status())
+    }
+
     /// Resolve the child adapter for `pool` from the pool account's owner in
     /// the view. The account must already be present: adapters never fetch,
     /// and neither does the router.
@@ -240,11 +252,25 @@ mod tests {
 
     struct StubAdapter {
         program: Pubkey,
+        verification_status: crate::AdapterVerificationStatus,
+    }
+
+    impl StubAdapter {
+        fn unverified(program: Pubkey) -> Self {
+            Self {
+                program,
+                verification_status: crate::AdapterVerificationStatus::Unverified,
+            }
+        }
     }
 
     impl DexAdapter for StubAdapter {
         fn program_id(&self) -> Pubkey {
             self.program
+        }
+
+        fn verification_status(&self) -> crate::AdapterVerificationStatus {
+            self.verification_status
         }
 
         fn pool_mints(&self, pool: &Pubkey, view: &SnapshotView) -> ArbResult<TokenPair> {
@@ -344,12 +370,8 @@ mod tests {
 
     #[test]
     fn dispatches_by_pool_owner() {
-        let a = Arc::new(StubAdapter {
-            program: Pubkey::new_from_array([1u8; 32]),
-        });
-        let b = Arc::new(StubAdapter {
-            program: Pubkey::new_from_array([2u8; 32]),
-        });
+        let a = Arc::new(StubAdapter::unverified(Pubkey::new_from_array([1u8; 32])));
+        let b = Arc::new(StubAdapter::unverified(Pubkey::new_from_array([2u8; 32])));
         let programs = (a.program_id(), b.program_id());
         let router = MultiDexRouter::new(vec![a, b]).expect("no duplicates");
 
@@ -379,9 +401,7 @@ mod tests {
 
     #[test]
     fn rejects_unregistered_owner_and_absent_pool() {
-        let a = Arc::new(StubAdapter {
-            program: Pubkey::new_from_array([1u8; 32]),
-        });
+        let a = Arc::new(StubAdapter::unverified(Pubkey::new_from_array([1u8; 32])));
         let router = MultiDexRouter::new(vec![a]).expect("ok");
 
         let pool = Pubkey::new_from_array([9u8; 32]);
@@ -399,10 +419,52 @@ mod tests {
     fn rejects_duplicate_programs() {
         let program = Pubkey::new_from_array([1u8; 32]);
         let err = MultiDexRouter::new(vec![
-            Arc::new(StubAdapter { program }),
-            Arc::new(StubAdapter { program }),
+            Arc::new(StubAdapter::unverified(program)),
+            Arc::new(StubAdapter::unverified(program)),
         ])
         .unwrap_err();
         assert!(err.to_string().contains("duplicate adapter program"));
+    }
+
+    #[test]
+    fn pool_verification_status_looks_up_by_program_id() {
+        let prog_unverified = Pubkey::new_from_array([10u8; 32]);
+        let prog_ref = Pubkey::new_from_array([11u8; 32]);
+        let prog_live = Pubkey::new_from_array([12u8; 32]);
+        let prog_unknown = Pubkey::new_from_array([99u8; 32]);
+        let router = MultiDexRouter::new(vec![
+            Arc::new(StubAdapter::unverified(prog_unverified)),
+            Arc::new(StubAdapter {
+                program: prog_ref,
+                verification_status: crate::AdapterVerificationStatus::ReferenceTested,
+            }),
+            Arc::new(StubAdapter {
+                program: prog_live,
+                verification_status: crate::AdapterVerificationStatus::LiveApproved,
+            }),
+        ])
+        .expect("router");
+
+        assert_eq!(
+            router.pool_verification_status(&prog_unverified),
+            Some(crate::AdapterVerificationStatus::Unverified)
+        );
+        assert_eq!(
+            router.pool_verification_status(&prog_ref),
+            Some(crate::AdapterVerificationStatus::ReferenceTested)
+        );
+        assert_eq!(
+            router.pool_verification_status(&prog_live),
+            Some(crate::AdapterVerificationStatus::LiveApproved)
+        );
+        assert!(router
+            .pool_verification_status(&prog_live)
+            .expect("live")
+            .is_live_eligible());
+        assert!(!router
+            .pool_verification_status(&prog_ref)
+            .expect("ref")
+            .is_live_eligible());
+        assert_eq!(router.pool_verification_status(&prog_unknown), None);
     }
 }

@@ -637,6 +637,8 @@ pub struct MeteoraDlmmAdapter {
     max_bin_arrays: usize,
     /// Max slot spread accepted inside a snapshot view before quoting.
     max_slot_skew: u64,
+    /// Token-2022 mints explicitly allowlisted for active `TransferHook` execution.
+    transfer_hook_allowlist: Vec<Pubkey>,
 }
 
 impl MeteoraDlmmAdapter {
@@ -673,7 +675,25 @@ impl MeteoraDlmmAdapter {
             bin_array_take_count,
             max_bin_arrays,
             max_slot_skew,
+            transfer_hook_allowlist: Vec::new(),
         })
+    }
+
+    /// Explicitly allowlist Token-2022 mints whose active `TransferHook` may be
+    /// resolved via `ExtraAccountMetaList` and executed in `swap2`. Empty by
+    /// default (fail-closed).
+    pub fn with_transfer_hook_allowlist(mut self, allowlist: Vec<Pubkey>) -> Self {
+        self.transfer_hook_allowlist = allowlist;
+        self
+    }
+
+    /// Configured Token-2022 mints allowlisted for active `TransferHook` execution.
+    pub fn transfer_hook_allowlist(&self) -> &[Pubkey] {
+        &self.transfer_hook_allowlist
+    }
+
+    fn allows_transfer_hook(&self, mint: &Pubkey) -> bool {
+        self.transfer_hook_allowlist.iter().any(|m| m == mint)
     }
 
     /// Default mainnet adapter with a bounded four-array working set.
@@ -963,25 +983,26 @@ impl MeteoraDlmmAdapter {
                 | ExtensionType::TokenGroupMember
                 | ExtensionType::InterestBearingConfig
                 // Passive capabilities that never alter transfer amounts,
-                // fees, or quote math for ordinary (non-confidential)
-                // token accounts, so supported explicitly (RUN14 follow-up:
-                // tokenized-stock mints such as MU carry several at once):
-                // - PermanentDelegate: a delegate *may* move holders'
-                //   tokens; it does not change what a swap transfers.
-                //   Exposure is bounded by the atomic transaction plus
-                //   pre-submission simulation of the exact state.
-                // - ConfidentialTransferMint: mint-level configuration
-                //   only; transfers to/from ordinary accounts stay
-                //   non-confidential (vaults/ATAs have no account-level
-                //   confidential extension), so raw amounts are exact.
+                // fees, or quote math for ordinary token accounts:
                 // - ScaledUiAmount: scales *displayed* UI amounts only;
                 //   all pool/accounting math here is raw units.
                 // - CpiGuard: restricts privileged mint operations via
                 //   CPI; ordinary transfers are unaffected.
-                | ExtensionType::PermanentDelegate
-                | ExtensionType::ConfidentialTransferMint
                 | ExtensionType::ScaledUiAmount
                 | ExtensionType::CpiGuard => {}
+                ExtensionType::PermanentDelegate => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {} has PermanentDelegate extension; rejected by default",
+                        snap.pubkey
+                    ))));
+                }
+                ExtensionType::ConfidentialTransferMint
+                | ExtensionType::ConfidentialTransferFeeConfig => {
+                    return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                        "mint {} has ConfidentialTransfer extension; rejected by default",
+                        snap.pubkey
+                    ))));
+                }
                 ExtensionType::Pausable => {
                     let config =
                         unpacked
@@ -1028,15 +1049,17 @@ impl MeteoraDlmmAdapter {
                         // unchanged). The mint stays hook-free.
                     } else if Option::<Pubkey>::from(hook.program_id).is_some()
                         && *expected_owner == spl_token_2022::ID
+                        && self.allows_transfer_hook(&snap.pubkey)
                     {
-                        // Active hook on a Token-2022 mint: admitted past
-                        // decode only so the fail-closed ExtraAccountMetaList
-                        // checks in the quote/builder paths can run. A hook
-                        // whose program is zero (authority-only) still
-                        // rejects below, exactly as before.
+                        // Active hook on an explicitly allowlisted Token-2022
+                        // mint: admitted past decode only so the fail-closed
+                        // ExtraAccountMetaList checks in the quote/builder
+                        // paths can run. A hook whose program is zero
+                        // (authority-only) or a mint not on the allowlist
+                        // still rejects below.
                     } else {
                         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
-                            "mint {} has an active transfer-hook extension; hook extra accounts are not supported",
+                            "mint {} has an active transfer-hook extension that is not allowlisted",
                             snap.pubkey
                         ))));
                     }
@@ -3443,7 +3466,9 @@ mod transfer_hook_swap2_tests {
             entries.insert(s.pubkey, s);
         }
         let f = HookFixture {
-            adapter: f0.adapter,
+            adapter: f0
+                .adapter
+                .with_transfer_hook_allowlist(vec![lb_pair.token_x_mint, lb_pair.token_y_mint]),
             pool: f0.pool,
             bin_array_key: f0.bin_array_key,
             view: SnapshotView::new(f0.view.clock, entries),
@@ -3532,7 +3557,9 @@ mod transfer_hook_swap2_tests {
         let s = validation_snap(&lb_pair.token_x_mint, &hook_x, &metas);
         entries.insert(s.pubkey, s);
         let f = HookFixture {
-            adapter: f0.adapter,
+            adapter: f0
+                .adapter
+                .with_transfer_hook_allowlist(vec![lb_pair.token_x_mint]),
             pool: f0.pool,
             bin_array_key: f0.bin_array_key,
             view: SnapshotView::new(f0.view.clock, entries),
@@ -3547,5 +3574,90 @@ mod transfer_hook_swap2_tests {
             err.to_string().contains("255"),
             "expected u8 length rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn active_hook_not_in_allowlist_rejects_even_with_meta_list() {
+        let hook_x = Pubkey::new_from_array([7; 32]);
+        let extra_x = Pubkey::new_from_array([21; 32]);
+        let f0 = build_fixture(
+            token2022_mint_with_hook(&hook_x),
+            token2022_plain_mint(),
+            vec![],
+        );
+        let lb_pair: LbPair =
+            bytemuck::pod_read_unaligned(&f0.view.get(&f0.pool).expect("pool snap").data[8..]);
+        let mut entries: HashMap<Pubkey, AccountSnapshot> = f0
+            .view
+            .keys()
+            .map(|k| (*k, f0.view.get(k).expect("snap").clone()))
+            .collect();
+        let s = validation_snap(
+            &lb_pair.token_x_mint,
+            &hook_x,
+            &[static_extra_meta(&extra_x, false, false)],
+        );
+        entries.insert(s.pubkey, s);
+        // Default adapter has empty transfer_hook_allowlist.
+        let f = HookFixture {
+            adapter: f0.adapter,
+            pool: f0.pool,
+            bin_array_key: f0.bin_array_key,
+            view: SnapshotView::new(f0.view.clock, entries),
+        };
+        let err = f
+            .adapter
+            .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+            .expect_err("unallowlisted active hook must reject even with ExtraAccountMetaList");
+        assert!(
+            err.to_string().contains("allowlist"),
+            "expected allowlist rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn permanent_delegate_and_confidential_transfer_reject_by_default() {
+        use spl_token_2022::extension::{
+            confidential_transfer::ConfidentialTransferMint, permanent_delegate::PermanentDelegate,
+            BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+        };
+        use spl_token_2022::state::Mint;
+
+        for ext in [
+            ExtensionType::PermanentDelegate,
+            ExtensionType::ConfidentialTransferMint,
+        ] {
+            let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext]).expect("mint len");
+            let mut data = vec![0u8; len];
+            {
+                let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                    .expect("uninit");
+                state.base.is_initialized = true;
+                state.base.decimals = 6;
+                state.pack_base();
+                state.init_account_type().expect("account type");
+                match ext {
+                    ExtensionType::PermanentDelegate => {
+                        let pd = state.init_extension::<PermanentDelegate>(true).expect("pd");
+                        pd.delegate = Some(Pubkey::new_unique()).try_into().expect("delegate");
+                    }
+                    ExtensionType::ConfidentialTransferMint => {
+                        state
+                            .init_extension::<ConfidentialTransferMint>(true)
+                            .expect("ct");
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let f = build_fixture(data, token2022_plain_mint(), vec![]);
+            let err = f
+                .adapter
+                .quote_exact_in(&f.pool, &f.view, 100_000, SwapForY::X_TO_Y)
+                .expect_err("extension must be rejected by default");
+            assert!(
+                err.to_string().contains("rejected by default"),
+                "unexpected error for {ext:?}: {err}"
+            );
+        }
     }
 }

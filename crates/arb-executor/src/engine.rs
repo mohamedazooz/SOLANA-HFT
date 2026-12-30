@@ -115,6 +115,9 @@ mod reserve_sizing_bounds_tests {
 pub struct Engine {
     /// DEX adapter used to quote and build swap instructions for every hop.
     pub dex: Arc<dyn DexAdapter>,
+    /// Optional multi-DEX router used to resolve per-pool adapter verification
+    /// status via [`arb_protocol_interface::MultiDexRouter::pool_verification_status`].
+    pub dex_router: Option<Arc<arb_protocol_interface::MultiDexRouter>>,
     /// Flash-loan source used to borrow and repay the loan mint.
     pub flash: Arc<dyn FlashLoanSource>,
     /// Account store holding the latest known account snapshots.
@@ -160,6 +163,8 @@ pub struct Engine {
         Option<Arc<std::sync::RwLock<std::collections::HashSet<solana_pubkey::Pubkey>>>>,
     /// Per-cycle discovery funnel counters (reset at cycle start).
     pub funnel: DiscoveryFunnel,
+    /// Bounded CU-estimate cache keyed by route shape / bin-or-tick count.
+    pub(crate) cu_estimate_cache: seal::CuEstimateCache,
 }
 
 /// Exact token flow and fee components for one quoted DEX hop.

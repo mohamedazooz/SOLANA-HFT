@@ -2673,6 +2673,42 @@ fn load_mint(mint: &Pubkey, view: &SnapshotView) -> ArbResult<(MintLoad, Pubkey,
             reason: format!("{mint}: {error}"),
         })
     })?;
+    for ext in &extension_types {
+        match ext {
+            ExtensionType::Uninitialized
+            | ExtensionType::TransferFeeConfig
+            | ExtensionType::MintCloseAuthority
+            | ExtensionType::MetadataPointer
+            | ExtensionType::TokenMetadata
+            | ExtensionType::GroupPointer
+            | ExtensionType::TokenGroup
+            | ExtensionType::GroupMemberPointer
+            | ExtensionType::TokenGroupMember
+            | ExtensionType::InterestBearingConfig
+            | ExtensionType::ScaledUiAmount
+            | ExtensionType::CpiGuard
+            | ExtensionType::TransferHook
+            | ExtensionType::NonTransferable
+            | ExtensionType::Pausable
+            | ExtensionType::DefaultAccountState => {}
+            ExtensionType::PermanentDelegate => {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} has PermanentDelegate extension; rejected by default"
+                ))));
+            }
+            ExtensionType::ConfidentialTransferMint
+            | ExtensionType::ConfidentialTransferFeeConfig => {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} has ConfidentialTransfer extension; rejected by default"
+                ))));
+            }
+            other => {
+                return Err(ArbError::Risk(RiskRejection::PoolState(format!(
+                    "mint {mint} has unsupported Token-2022 extension {other:?}"
+                ))));
+            }
+        }
+    }
     if extension_types.contains(&ExtensionType::TransferHook) {
         let hook = unpacked.get_extension::<TransferHook>().map_err(|error| {
             ArbError::Decode(DecodeError::Malformed {
@@ -2688,16 +2724,11 @@ fn load_mint(mint: &Pubkey, view: &SnapshotView) -> ArbResult<(MintLoad, Pubkey,
             ))));
         }
     }
-    // PermanentDelegate is passive for raw-amount quoting (amounts/fees
-    // unchanged); mirrored from the classic DLMM/Raydium policy.
     if extension_types.contains(&ExtensionType::NonTransferable) {
         return Err(ArbError::Risk(RiskRejection::PoolState(format!(
             "mint {mint} is non-transferable; cannot be swapped"
         ))));
     }
-    // ScaledUiAmount scales display amounts only (raw math unaffected);
-    // Pausable is admitted only while unpaused, since a paused mint
-    // rejects every transfer on-chain.
     if extension_types.contains(&ExtensionType::Pausable) {
         let config = unpacked
             .get_extension::<spl_token_2022::extension::pausable::PausableConfig>()
@@ -3838,5 +3869,73 @@ mod tests {
         );
         assert!(missing.unsupported);
         assert_eq!(missing.written, 0);
+    }
+
+    #[test]
+    fn load_mint_rejects_permanent_delegate_confidential_transfer_and_active_hooks() {
+        use spl_token_2022::extension::{
+            confidential_transfer::ConfidentialTransferMint, permanent_delegate::PermanentDelegate,
+            scaled_ui_amount::ScaledUiAmountConfig, BaseStateWithExtensionsMut,
+            StateWithExtensionsMut,
+        };
+
+        let make_mint_with =
+            |ext: ExtensionType, configure: &dyn Fn(&mut StateWithExtensionsMut<Mint>)| {
+                let len = ExtensionType::try_calculate_account_len::<Mint>(&[ext]).expect("len");
+                let mut data = vec![0u8; len];
+                {
+                    let mut state = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data)
+                        .expect("uninit");
+                    state.base.is_initialized = true;
+                    state.base.decimals = 6;
+                    state.pack_base();
+                    state.init_account_type().expect("type");
+                    configure(&mut state);
+                }
+                data
+            };
+
+        let mint = Pubkey::new_unique();
+        let make_view = |data: Vec<u8>| {
+            SnapshotView::new(
+                ClockContext {
+                    slot: Slot(100),
+                    epoch: 0,
+                    unix_timestamp: 1_700_000_000,
+                },
+                [snap(mint, spl_token_2022::ID, data)].into_iter().collect(),
+            )
+        };
+
+        let pd = make_mint_with(ExtensionType::PermanentDelegate, &|state| {
+            let ext = state.init_extension::<PermanentDelegate>(true).expect("pd");
+            ext.delegate = Some(Pubkey::new_unique()).try_into().expect("delegate");
+        });
+        assert!(load_mint(&mint, &make_view(pd)).is_err());
+
+        let ct = make_mint_with(ExtensionType::ConfidentialTransferMint, &|state| {
+            state
+                .init_extension::<ConfidentialTransferMint>(true)
+                .expect("ct");
+        });
+        assert!(load_mint(&mint, &make_view(ct)).is_err());
+
+        let active_hook = make_mint_with(ExtensionType::TransferHook, &|state| {
+            let hook = state.init_extension::<TransferHook>(true).expect("hook");
+            hook.program_id = Some(Pubkey::new_unique()).try_into().expect("program");
+        });
+        assert!(load_mint(&mint, &make_view(active_hook)).is_err());
+
+        let revoked_hook = make_mint_with(ExtensionType::TransferHook, &|state| {
+            state.init_extension::<TransferHook>(true).expect("hook");
+        });
+        assert!(load_mint(&mint, &make_view(revoked_hook)).is_ok());
+
+        let scaled = make_mint_with(ExtensionType::ScaledUiAmount, &|state| {
+            state
+                .init_extension::<ScaledUiAmountConfig>(true)
+                .expect("scaled");
+        });
+        assert!(load_mint(&mint, &make_view(scaled)).is_ok());
     }
 }

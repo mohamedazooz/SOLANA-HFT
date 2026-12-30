@@ -49,6 +49,9 @@ pub struct DiscoveryFunnel {
     pub multi_hop_priority_fee_preselection_bound_lamports: AtomicU64,
     /// Multi-hop routes rejected by post-measured-CU profit repricing.
     pub multi_hop_post_measured_profit_reject: AtomicU64,
+    /// Multi-hop routes rejected by the fast marginal spread filter (after
+    /// borrow, pool, and Token-2022 fees) before exact sizing.
+    pub multi_hop_marginal_reject: AtomicU64,
     /// Multi-hop routes rejected during borrow-size selection.
     pub multi_hop_sizing_reject: AtomicU64,
     /// Multi-hop routes rejected because their profit did not clear the required threshold.
@@ -115,6 +118,8 @@ pub struct DiscoveryFunnelSnapshot {
     pub multi_hop_priority_fee_preselection_bound_lamports: u64,
     /// Snapshot of `multi_hop_post_measured_profit_reject`.
     pub multi_hop_post_measured_profit_reject: u64,
+    /// Snapshot of `multi_hop_marginal_reject`.
+    pub multi_hop_marginal_reject: u64,
     /// Snapshot of `multi_hop_sizing_reject`.
     pub multi_hop_sizing_reject: u64,
     /// Snapshot of `multi_hop_profit_reject`.
@@ -159,6 +164,7 @@ impl DiscoveryFunnel {
             &self.multi_hop_priority_fee_reject,
             &self.multi_hop_priority_fee_preselection_bound_lamports,
             &self.multi_hop_post_measured_profit_reject,
+            &self.multi_hop_marginal_reject,
             &self.multi_hop_sizing_reject,
             &self.multi_hop_profit_reject,
             &self.multi_hop_selected,
@@ -234,6 +240,7 @@ impl DiscoveryFunnel {
             multi_hop_post_measured_profit_reject: self
                 .multi_hop_post_measured_profit_reject
                 .load(Ordering::Relaxed),
+            multi_hop_marginal_reject: self.multi_hop_marginal_reject.load(Ordering::Relaxed),
             multi_hop_sizing_reject: self.multi_hop_sizing_reject.load(Ordering::Relaxed),
             multi_hop_profit_reject: self.multi_hop_profit_reject.load(Ordering::Relaxed),
             multi_hop_selected: self.multi_hop_selected.load(Ordering::Relaxed),

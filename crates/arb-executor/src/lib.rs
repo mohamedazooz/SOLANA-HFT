@@ -116,6 +116,44 @@ pub struct JitoBundleStatus {
     pub transactions: Vec<String>,
 }
 
+/// Classification of a Jito bundle dispatch failure used to decide whether
+/// a distinct tip-free RPC fallback signature may be submitted safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JitoDispatchFailureKind {
+    /// Rejected deterministically before bundle acceptance (local rate
+    /// limiter, missing/invalid BAM DBI config, invalid wire/bundle shape,
+    /// HTTP 4xx/429, or explicit JSON-RPC error response). Safe to submit
+    /// the tip-free fallback envelope.
+    DeterministicPreAccept,
+    /// Ambiguous transport, timeout, 5xx, or decode failure after dispatch may
+    /// have reached the Block Engine. Must fail closed without submitting a
+    /// second signature.
+    AmbiguousInflight,
+}
+
+/// Classifies a Jito bundle dispatch error as a deterministic pre-acceptance
+/// rejection or an ambiguous inflight failure. Unrecognized errors fail closed
+/// as [`JitoDispatchFailureKind::AmbiguousInflight`].
+pub fn classify_jito_dispatch_error(err: &ArbError) -> JitoDispatchFailureKind {
+    let ArbError::Executor(msg) = err else {
+        return JitoDispatchFailureKind::AmbiguousInflight;
+    };
+    if msg.starts_with("Jito rate limit active")
+        || msg.contains("requires BAM DBI")
+        || msg.contains("Jito dispatch accepts Solana Transaction v1 envelopes only")
+        || msg.contains("exceeds the 4096-byte limit")
+        || msg.contains("Jito bundle must contain at least 1 transaction")
+        || msg.contains("exceeding max ")
+        || msg.contains("signed transaction is not valid base64")
+        || msg.contains("Jito sendBundle RPC error:")
+        || msg.contains("Jito sendBundle HTTP status 4")
+    {
+        JitoDispatchFailureKind::DeterministicPreAccept
+    } else {
+        JitoDispatchFailureKind::AmbiguousInflight
+    }
+}
+
 /// Transport-level Jito bundle dispatch. Receives the already-signed base64
 /// v1 envelope and submits it as a single-transaction bundle; the returned
 /// string is the bundle id (`received` does not imply `landed`; status must
@@ -123,6 +161,12 @@ pub struct JitoBundleStatus {
 pub trait BundleDispatcher: Send + Sync {
     /// Dispatches the already-signed base64 v1 transaction as a Jito bundle and returns its bundle id.
     fn dispatch(&self, tx_b64: &str) -> ArbResult<String>;
+
+    /// Classifies a failure returned by [`Self::dispatch`] as either a
+    /// deterministic pre-acceptance rejection or an ambiguous inflight failure.
+    fn classify_error(&self, err: &ArbError) -> JitoDispatchFailureKind {
+        classify_jito_dispatch_error(err)
+    }
 }
 
 /// Maximum bundle IDs accepted by Jito `getBundleStatuses` / `getInflightBundleStatuses`.
@@ -229,6 +273,7 @@ pub struct JitoBundleDispatcher {
     dbi: Option<JitoDbiEndpoint>,
     agent: ureq::Agent,
     rate_limiter: std::sync::Arc<JitoRateLimiter>,
+    status_endpoint_cursor: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Clone)]
@@ -297,6 +342,7 @@ impl JitoBundleDispatcher {
             dbi: None,
             agent,
             rate_limiter: std::sync::Arc::new(JitoRateLimiter::block_engine_default()),
+            status_endpoint_cursor: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -345,12 +391,22 @@ impl JitoBundleDispatcher {
         if let Some(uuid) = auth_uuid {
             request = request.header("x-jito-auth", uuid);
         }
-        let response = request.send_json(&body).map_err(|e| {
-            let msg = redacted_transport_error(url, e);
-            if msg.contains("429") {
-                self.rate_limiter.record_rate_limited(url);
+        let response = request.send_json(&body).map_err(|e| match e {
+            ureq::Error::StatusCode(code) => {
+                if code == 429 {
+                    self.rate_limiter.record_rate_limited(url);
+                    ArbError::Executor("Jito sendBundle HTTP status 429 (rate limited)".into())
+                } else {
+                    ArbError::Executor(format!("Jito sendBundle HTTP status {code}"))
+                }
             }
-            ArbError::Executor(format!("Jito sendBundle transport error: {msg}"))
+            other => {
+                let msg = redacted_transport_error(url, other);
+                if msg.contains("429") {
+                    self.rate_limiter.record_rate_limited(url);
+                }
+                ArbError::Executor(format!("Jito sendBundle transport error: {msg}"))
+            }
         })?;
         if response.status().as_u16() == 429 {
             self.rate_limiter.record_rate_limited(url);
@@ -396,12 +452,22 @@ impl JitoBundleDispatcher {
         if let Some(uuid) = auth_uuid {
             request = request.header("x-jito-auth", uuid);
         }
-        let response = request.send_json(body).map_err(|e| {
-            let msg = redacted_transport_error(url, e);
-            if msg.contains("429") {
-                self.rate_limiter.record_rate_limited(url);
+        let response = request.send_json(body).map_err(|e| match e {
+            ureq::Error::StatusCode(code) => {
+                if code == 429 {
+                    self.rate_limiter.record_rate_limited(url);
+                    ArbError::Executor(format!("Jito {method} HTTP status 429 (rate limited)"))
+                } else {
+                    ArbError::Executor(format!("Jito {method} HTTP status {code}"))
+                }
             }
-            ArbError::Executor(format!("Jito {method} transport error: {msg}"))
+            other => {
+                let msg = redacted_transport_error(url, other);
+                if msg.contains("429") {
+                    self.rate_limiter.record_rate_limited(url);
+                }
+                ArbError::Executor(format!("Jito {method} transport error: {msg}"))
+            }
         })?;
         if response.status().as_u16() == 429 {
             self.rate_limiter.record_rate_limited(url);
@@ -489,7 +555,18 @@ impl JitoBundleDispatcher {
                         Ok(Ok(bundle_id)) => return Ok(bundle_id),
                         Ok(Err(err)) => {
                             failures += 1;
-                            last_err = Some(err);
+                            let replace = match &last_err {
+                                None => true,
+                                Some(prev) => {
+                                    classify_jito_dispatch_error(prev)
+                                        == JitoDispatchFailureKind::DeterministicPreAccept
+                                        && classify_jito_dispatch_error(&err)
+                                            == JitoDispatchFailureKind::AmbiguousInflight
+                                }
+                            };
+                            if replace {
+                                last_err = Some(err);
+                            }
                         }
                         Err(_) => break,
                     }
@@ -573,6 +650,10 @@ impl JitoBundleDispatcher {
         if bundle_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let mut endpoints = Vec::with_capacity(1 + self.fallback_block_engine_urls.len());
+        endpoints.push(self.block_engine_url.as_str());
+        endpoints.extend(self.fallback_block_engine_urls.iter().map(String::as_str));
+
         let mut out = Vec::with_capacity(bundle_ids.len());
         for chunk in bundle_ids.chunks(MAX_JITO_STATUS_BUNDLE_IDS) {
             let body = json!({
@@ -581,52 +662,79 @@ impl JitoBundleDispatcher {
                 "method": method,
                 "params": [chunk]
             });
-            let val = self.post_jito_json(
-                &self.block_engine_url,
-                &body,
-                self.block_engine_auth_uuid.as_deref(),
-                method,
-            )?;
-            let entries = val
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    ArbError::Executor(format!("Jito {method} missing result.value array"))
-                })?;
-            for entry in entries {
-                let bundle_id = entry
-                    .get("bundle_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned();
-                let confirmation_status = entry
-                    .get("confirmation_status")
-                    .or_else(|| entry.get("status"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned);
-                let slot = entry
-                    .get("slot")
-                    .or_else(|| entry.get("landed_slot"))
-                    .and_then(|v| v.as_u64());
-                let err = entry.get("err").filter(|v| !v.is_null()).cloned();
-                let transactions = entry
-                    .get("transactions")
+            let start = self
+                .status_endpoint_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % endpoints.len();
+            let mut last_err: Option<ArbError> = None;
+            let mut chunk_entries: Option<Vec<JitoBundleStatus>> = None;
+            for offset in 0..endpoints.len() {
+                let url = endpoints[(start + offset) % endpoints.len()];
+                let val = match self.post_jito_json(
+                    url,
+                    &body,
+                    self.block_engine_auth_uuid.as_deref(),
+                    method,
+                ) {
+                    Ok(val) => val,
+                    Err(err) => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                };
+                let Some(entries) = val
+                    .get("result")
+                    .and_then(|r| r.get("value"))
                     .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                out.push(JitoBundleStatus {
-                    bundle_id,
-                    confirmation_status,
-                    slot,
-                    err,
-                    transactions,
-                });
+                else {
+                    last_err = Some(ArbError::Executor(format!(
+                        "Jito {method} missing result.value array"
+                    )));
+                    continue;
+                };
+                let mut decoded = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let bundle_id = entry
+                        .get("bundle_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let confirmation_status = entry
+                        .get("confirmation_status")
+                        .or_else(|| entry.get("status"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let slot = entry
+                        .get("slot")
+                        .or_else(|| entry.get("landed_slot"))
+                        .and_then(|v| v.as_u64());
+                    let err = entry.get("err").filter(|v| !v.is_null()).cloned();
+                    let transactions = entry
+                        .get("transactions")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_owned))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    decoded.push(JitoBundleStatus {
+                        bundle_id,
+                        confirmation_status,
+                        slot,
+                        err,
+                        transactions,
+                    });
+                }
+                chunk_entries = Some(decoded);
+                break;
             }
+            let Some(decoded) = chunk_entries else {
+                return Err(last_err.unwrap_or_else(|| {
+                    ArbError::Executor(format!("Jito {method} failed on all endpoints"))
+                }));
+            };
+            out.extend(decoded);
         }
         Ok(out)
     }
@@ -719,6 +827,17 @@ pub mod v1_priority;
 pub use engine::RunOnceResult;
 pub use funnel::{DiscoveryFunnel, DiscoveryFunnelSnapshot};
 pub use loop_eval::{LoopEvaluationOutcome, PreparedLoop};
+
+/// Tip-free fallback transaction envelope used for direct RPC submission
+/// only when Jito bundle dispatch fails with a deterministic pre-acceptance
+/// rejection.
+#[derive(Debug, Clone, Copy)]
+pub struct FallbackEnvelope<'a> {
+    /// Composed tip-free instructions and fee summary.
+    pub composed: &'a ComposedFlashArb,
+    /// Sealed V1 transaction built from `composed` without a Jito tip.
+    pub sealed: &'a SealedV1,
+}
 
 /// Terminal result of one execution attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -828,8 +947,13 @@ impl Executor {
         plan: &ArbPlan,
         view: &SnapshotView,
         head_slot: u64,
-        _composed: &ComposedFlashArb,
+        composed: &ComposedFlashArb,
         sealed: &SealedV1,
+        fallback_envelope: Option<FallbackEnvelope<'_>>,
+        pool_verification_statuses: &[(
+            solana_pubkey::Pubkey,
+            arb_protocol_interface::AdapterVerificationStatus,
+        )],
         blockhash: &BlockhashContext,
         block_height: u64,
         risk: &arb_config::RiskConfig,
@@ -842,8 +966,8 @@ impl Executor {
             head_slot,
             message_hash,
         )?;
-        let verify_intact = |admitted: &AdmittedExecution| -> ArbResult<()> {
-            let current = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+        let verify_intact = |admitted: &AdmittedExecution, envelope: &SealedV1| -> ArbResult<()> {
+            let current = solana_sdk::hash::hash(&envelope.unsigned_wire()).to_bytes();
             admitted.verify_message_hash(&current)
         };
 
@@ -873,6 +997,22 @@ impl Executor {
 
         match self.policy.decide() {
             LandingDecision::LiveSubmit => {
+                if pool_verification_statuses.is_empty() {
+                    return Err(ArbError::Risk(arb_errors::RiskRejection::PoolState(
+                        "live submission requires participating pool adapter verification statuses"
+                            .into(),
+                    )));
+                }
+                for (pool, status) in pool_verification_statuses {
+                    if !status.is_live_eligible() {
+                        return Err(ArbError::Risk(arb_errors::RiskRejection::PoolState(
+                            format!(
+                                "pool {pool} adapter verification status {} is not live-eligible",
+                                status.as_str()
+                            ),
+                        )));
+                    }
+                }
                 let submitter = self.submitter.as_ref().ok_or_else(|| {
                     ArbError::Executor(
                         "live submission enabled but no submitter is configured".into(),
@@ -883,9 +1023,9 @@ impl Executor {
                         "live submission attempted with no signer policy installed".into(),
                     ))
                 })?;
-                policy.validate(sealed, &_composed.instructions)?;
+                policy.validate(sealed, &composed.instructions)?;
                 if let Some(dispatcher) = &self.bundle_dispatcher {
-                    verify_intact(&admitted)?;
+                    verify_intact(&admitted, sealed)?;
                     let tx_b64 = submitter.signed_wire(&admitted, sealed)?;
                     let signature = submitter.signature_from_wire(sealed, &tx_b64)?.to_string();
                     if let Some(sink) = &self.submission_intent_sink {
@@ -903,13 +1043,72 @@ impl Executor {
                             });
                         }
                         Err(bundle_err) => {
-                            // Unified submission: fall back to direct RPC
-                            // with the *identical* signed wire. Same
-                            // signature => the network dedupes, so this
-                            // cannot double-execute even if a region
-                            // accepted the bundle ambiguously. The
-                            // durable intent for this signature was
-                            // already recorded above; do not journal twice.
+                            if let Some(fallback) = fallback_envelope {
+                                match dispatcher.classify_error(&bundle_err) {
+                                    JitoDispatchFailureKind::DeterministicPreAccept => {
+                                        if fallback.composed.tip_lamports != 0 {
+                                            return Err(ArbError::Executor(
+                                                "tip-free fallback envelope must carry zero tip"
+                                                    .into(),
+                                            ));
+                                        }
+                                        policy.validate(
+                                            fallback.sealed,
+                                            &fallback.composed.instructions,
+                                        )?;
+                                        let fallback_hash = solana_sdk::hash::hash(
+                                            &fallback.sealed.unsigned_wire(),
+                                        )
+                                        .to_bytes();
+                                        let fallback_admitted =
+                                            RiskGate::new(risk, &self.kill_switch)
+                                                .admit_for_execution(
+                                                    plan,
+                                                    view,
+                                                    head_slot,
+                                                    fallback_hash,
+                                                )?;
+                                        verify_intact(&fallback_admitted, fallback.sealed)?;
+                                        let fallback_wire = submitter
+                                            .signed_wire(&fallback_admitted, fallback.sealed)?;
+                                        let fallback_sig = submitter
+                                            .signature_from_wire(fallback.sealed, &fallback_wire)?
+                                            .to_string();
+                                        if let Some(sink) = &self.submission_intent_sink {
+                                            sink.before_dispatch(&fallback_sig)?;
+                                        }
+                                        let rpc_signature = submitter.submit_signed_wire(
+                                            &fallback_admitted,
+                                            fallback.sealed,
+                                            &fallback_wire,
+                                        )?;
+                                        if rpc_signature.to_string() != fallback_sig {
+                                            return Err(ArbError::Executor(
+                                                "fallback RPC signature differs from durably journaled signed V1 payload"
+                                                    .into(),
+                                            ));
+                                        }
+                                        tracing::warn!(
+                                            primary_signature = %signature,
+                                            fallback_signature = %fallback_sig,
+                                            error = %bundle_err,
+                                            "Jito bundle dispatch deterministically rejected pre-accept; submitted tip-free fallback via direct RPC"
+                                        );
+                                        return Ok(ExecutionOutcome::Submitted {
+                                            signature: fallback_sig,
+                                            units_consumed: report.units_consumed,
+                                        });
+                                    }
+                                    JitoDispatchFailureKind::AmbiguousInflight => {
+                                        return Err(ArbError::Executor(format!(
+                                            "Jito bundle dispatch failed with ambiguous inflight error; refusing fallback submission to prevent double-execution: {bundle_err}"
+                                        )));
+                                    }
+                                }
+                            }
+                            // Legacy single-envelope fallback when caller supplied no
+                            // separate tip-free envelope: reuse the *identical* signed
+                            // wire so the network deduplicates by signature.
                             let rpc_signature =
                                 submitter.submit_signed_wire(&admitted, sealed, &tx_b64)?;
                             if rpc_signature.to_string() != signature {
@@ -930,7 +1129,7 @@ impl Executor {
                         }
                     }
                 }
-                verify_intact(&admitted)?;
+                verify_intact(&admitted, sealed)?;
                 let wire = submitter.signed_wire(&admitted, sealed)?;
                 let expected_signature = submitter.signature_from_wire(sealed, &wire)?;
                 if let Some(sink) = &self.submission_intent_sink {
@@ -1180,6 +1379,24 @@ mod tests {
         }
     }
 
+    fn live_pool_statuses(
+        plan: &ArbPlan,
+    ) -> [(
+        solana_pubkey::Pubkey,
+        arb_protocol_interface::AdapterVerificationStatus,
+    ); 2] {
+        [
+            (
+                plan.loop_def.pool_a,
+                arb_protocol_interface::AdapterVerificationStatus::LiveApproved,
+            ),
+            (
+                plan.loop_def.pool_b,
+                arb_protocol_interface::AdapterVerificationStatus::LiveApproved,
+            ),
+        ]
+    }
+
     fn risk() -> arb_config::RiskConfig {
         arb_config::RiskConfig::default()
     }
@@ -1239,12 +1456,15 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let plan = test_plan();
         let result = exec.execute(
-            &test_plan(),
+            &plan,
             &empty_view(),
             1,
             &test_composed(),
             &sealed(),
+            None,
+            &live_pool_statuses(&plan),
             &blockhash_ctx(),
             999,
             &risk(),
@@ -1276,12 +1496,15 @@ mod tests {
             })),
             ks,
         );
+        let plan = test_plan();
         let result = exec.execute(
-            &test_plan(),
+            &plan,
             &empty_view(),
             1,
             &test_composed(),
             &sealed(),
+            None,
+            &live_pool_statuses(&plan),
             &blockhash_ctx(),
             1,
             &risk(),
@@ -1310,13 +1533,16 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let plan = test_plan();
         let err = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &test_composed(),
                 &sealed(),
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1344,13 +1570,16 @@ mod tests {
             KillSwitch::new(),
         )
         .with_signer_policy(signer_policy);
+        let plan = test_plan();
         let error = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &sealed_tx,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1383,13 +1612,16 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let plan = test_plan();
         let outcome = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &test_composed(),
                 &sealed(),
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1431,13 +1663,16 @@ mod tests {
             })),
             KillSwitch::new(),
         );
+        let plan = test_plan();
         let err = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &sealed_tx,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1468,13 +1703,16 @@ mod tests {
             KillSwitch::new(),
         )
         .with_signer_policy(signer_policy);
+        let plan = test_plan();
         let outcome = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &sealed_tx,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1503,13 +1741,16 @@ mod tests {
             None,
             KillSwitch::new(),
         );
+        let plan = test_plan();
         let err = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &test_composed(),
                 &sealed(),
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1726,13 +1967,16 @@ mod tests {
         }));
 
         assert!(sealed_tx.size_bytes <= 1_232);
+        let plan = test_plan();
         let outcome = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &sealed_tx,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1793,13 +2037,16 @@ mod tests {
         .with_bundle_dispatcher(Box::new(FailingDispatcher {
             calls: Arc::clone(&dispatch_calls),
         }));
+        let plan = test_plan();
         let outcome = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &sealed_tx,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -1845,13 +2092,16 @@ mod tests {
 
         assert!(large_v1.size_bytes > 1_232);
         assert!(large_v1.size_bytes <= arb_tx::TX_V1_MAX_SIZE);
+        let plan = test_plan();
         let outcome = exec
             .execute(
-                &test_plan(),
+                &plan,
                 &empty_view(),
                 1,
                 &composed,
                 &large_v1,
+                None,
+                &live_pool_statuses(&plan),
                 &blockhash_ctx(),
                 1,
                 &risk(),
@@ -2266,5 +2516,568 @@ mod tests {
         let id = live.dispatch(&tx_b64).expect("authenticated dispatch");
         assert_eq!(id, "bundle-auth-ok");
         handle.join().unwrap();
+    }
+
+    fn dual_envelope_fixtures() -> (
+        ComposedFlashArb,
+        SealedV1,
+        ComposedFlashArb,
+        SealedV1,
+        arb_tx::SignerPolicy,
+    ) {
+        use arb_tx::{seal_message_v1, TxConstraints, V1Budget, TX_V1_MAX_SIZE};
+        use solana_instruction::{AccountMeta, Instruction};
+
+        let payer = solana_pubkey::Pubkey::new_unique();
+        let tip = solana_pubkey::Pubkey::new_unique();
+        let prog = solana_pubkey::Pubkey::new_unique();
+        let swap_ix = Instruction::new_with_bytes(
+            prog,
+            &[1, 2, 3],
+            vec![AccountMeta::new_readonly(payer, true)],
+        );
+        let tip_ix = solana_sdk::system_instruction::transfer(&payer, &tip, 1_000);
+        let primary_ixs = vec![swap_ix.clone(), tip_ix];
+        let fallback_ixs = vec![swap_ix];
+
+        let budget = V1Budget {
+            compute_unit_limit: 100_000,
+            loaded_accounts_data_size_limit: 64 * 1024 * 1024,
+            priority_fee_lamports: 10_000,
+            heap_size: None,
+        };
+        let constraints = TxConstraints {
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+            max_message_size: TX_V1_MAX_SIZE,
+        };
+        let bh = solana_sdk::hash::Hash::new_unique();
+        let primary_sealed =
+            seal_message_v1(&payer, &primary_ixs, &budget, bh, &constraints).expect("primary seal");
+        let fallback_sealed = seal_message_v1(&payer, &fallback_ixs, &budget, bh, &constraints)
+            .expect("fallback seal");
+
+        let primary_composed = ComposedFlashArb {
+            instructions: primary_ixs,
+            borrow_index: 0,
+            priority_fee_lamports: 10_000,
+            tip_lamports: 1_000,
+            network_fee_lamports: 5_000,
+        };
+        let fallback_composed = ComposedFlashArb {
+            instructions: fallback_ixs,
+            borrow_index: 0,
+            priority_fee_lamports: 10_000,
+            tip_lamports: 0,
+            network_fee_lamports: 5_000,
+        };
+        let signer_policy = arb_tx::SignerPolicy {
+            allowed_programs: vec![prog],
+            allowed_tip_accounts: vec![tip],
+            max_tx_value_lamports: 1_000_000,
+            max_priority_fee_lamports: 1_000_000,
+            max_tip_lamports: 1_000_000,
+        };
+        (
+            primary_composed,
+            primary_sealed,
+            fallback_composed,
+            fallback_sealed,
+            signer_policy,
+        )
+    }
+
+    struct HashDerivedSubmitter {
+        submit_calls: Arc<AtomicUsize>,
+        submitted_wires: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl HashDerivedSubmitter {
+        fn new() -> Self {
+            Self {
+                submit_calls: Arc::new(AtomicUsize::new(0)),
+                submitted_wires: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Submitter for HashDerivedSubmitter {
+        fn signed_wire(
+            &self,
+            _admitted: &AdmittedExecution,
+            sealed: &SealedV1,
+        ) -> ArbResult<String> {
+            let mut wire = sealed.unsigned_wire();
+            let hash = solana_sdk::hash::hash(&wire).to_bytes();
+            let mut sig = [0u8; 64];
+            sig[..32].copy_from_slice(&hash);
+            sig[32..].copy_from_slice(&hash);
+            let count = usize::from(sealed.num_signatures);
+            let start = wire.len().saturating_sub(count * 64);
+            let (sig_chunks, _) = wire[start..].as_chunks_mut::<64>();
+            for chunk in sig_chunks {
+                chunk.copy_from_slice(&sig);
+            }
+            Ok(BASE64.encode(wire))
+        }
+
+        fn submit(&self, _admitted: &AdmittedExecution, sealed: &SealedV1) -> ArbResult<Signature> {
+            self.submit_calls.fetch_add(1, Ordering::SeqCst);
+            let hash = solana_sdk::hash::hash(&sealed.unsigned_wire()).to_bytes();
+            let mut sig = [0u8; 64];
+            sig[..32].copy_from_slice(&hash);
+            sig[32..].copy_from_slice(&hash);
+            Ok(Signature::from(sig))
+        }
+
+        fn submit_signed_wire(
+            &self,
+            admitted: &AdmittedExecution,
+            sealed: &SealedV1,
+            wire_b64: &str,
+        ) -> ArbResult<Signature> {
+            self.submitted_wires
+                .lock()
+                .unwrap()
+                .push(wire_b64.to_string());
+            self.submit(admitted, sealed)
+        }
+    }
+
+    struct RecordingIntentSink {
+        before_sigs: std::sync::Mutex<Vec<String>>,
+        bundle_calls: Arc<AtomicUsize>,
+    }
+
+    impl RecordingIntentSink {
+        fn new() -> Self {
+            Self {
+                before_sigs: std::sync::Mutex::new(Vec::new()),
+                bundle_calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    impl SubmissionIntentSink for RecordingIntentSink {
+        fn before_dispatch(&self, signature: &str) -> ArbResult<()> {
+            self.before_sigs.lock().unwrap().push(signature.to_string());
+            Ok(())
+        }
+
+        fn after_bundle_dispatch(&self, _signature: &str, _bundle_id: &str) -> ArbResult<()> {
+            self.bundle_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) {
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 2048];
+        let body_start = loop {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = std::str::from_utf8(&request[..body_start])
+            .unwrap()
+            .to_ascii_lowercase();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                (name.trim() == "content-length")
+                    .then(|| value.trim().parse().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < body_start + content_length {
+            let read = stream.read(&mut buffer).unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+        }
+    }
+
+    #[test]
+    fn deterministic_pre_accept_jito_error_submits_and_journals_tip_free_fallback() {
+        let (primary_composed, primary_sealed, fallback_composed, fallback_sealed, signer_policy) =
+            dual_envelope_fixtures();
+
+        // Local mock Jito server returning HTTP 429 (deterministic pre-accept rejection).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock jito");
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let body = r#"{"error":"rate limited"}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let sink = Arc::new(RecordingIntentSink::new());
+        let submitter = HashDerivedSubmitter::new();
+        let submit_calls = Arc::clone(&submitter.submit_calls);
+        let plan = test_plan();
+
+        let primary_hash = solana_sdk::hash::hash(&primary_sealed.unsigned_wire()).to_bytes();
+        let mut expected_primary_sig_bytes = [0u8; 64];
+        expected_primary_sig_bytes[..32].copy_from_slice(&primary_hash);
+        expected_primary_sig_bytes[32..].copy_from_slice(&primary_hash);
+        let expected_primary_sig = Signature::from(expected_primary_sig_bytes).to_string();
+
+        let fallback_hash = solana_sdk::hash::hash(&fallback_sealed.unsigned_wire()).to_bytes();
+        let mut expected_fallback_sig_bytes = [0u8; 64];
+        expected_fallback_sig_bytes[..32].copy_from_slice(&fallback_hash);
+        expected_fallback_sig_bytes[32..].copy_from_slice(&fallback_hash);
+        let expected_fallback_sig = Signature::from(expected_fallback_sig_bytes).to_string();
+        assert_ne!(expected_primary_sig, expected_fallback_sig);
+
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(submitter)),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy)
+        .with_submission_intent_sink(Arc::clone(&sink) as Arc<dyn SubmissionIntentSink>)
+        .with_bundle_dispatcher(Box::new(JitoBundleDispatcher::new(format!(
+            "http://{addr}/api/v1/bundles"
+        ))));
+
+        let outcome = exec
+            .execute(
+                &plan,
+                &empty_view(),
+                1,
+                &primary_composed,
+                &primary_sealed,
+                Some(FallbackEnvelope {
+                    composed: &fallback_composed,
+                    sealed: &fallback_sealed,
+                }),
+                &live_pool_statuses(&plan),
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .expect("deterministic pre-accept Jito 429 must submit tip-free fallback");
+        handle.join().unwrap();
+
+        match outcome {
+            ExecutionOutcome::Submitted {
+                signature,
+                units_consumed,
+            } => {
+                assert_eq!(signature, expected_fallback_sig);
+                assert_eq!(units_consumed, 100);
+            }
+            other => panic!("expected tip-free Submitted outcome, got {other:?}"),
+        }
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.bundle_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *sink.before_sigs.lock().unwrap(),
+            vec![expected_primary_sig, expected_fallback_sig]
+        );
+    }
+
+    #[test]
+    fn ambiguous_jito_timeout_fails_closed_without_submitting_second_signature() {
+        let (primary_composed, primary_sealed, fallback_composed, fallback_sealed, signer_policy) =
+            dual_envelope_fixtures();
+
+        // Region 1 returns deterministic HTTP 400; Region 2 accepts and closes
+        // without an HTTP response (ambiguous connection reset after write).
+        // Racing both must classify as AmbiguousInflight and fail closed.
+        let det_listener = TcpListener::bind("127.0.0.1:0").expect("bind det");
+        let det_addr = det_listener.local_addr().unwrap();
+        let det_handle = thread::spawn(move || {
+            let (mut stream, _) = det_listener.accept().unwrap();
+            read_http_request(&mut stream);
+            let body = r#"{"error":"bad request"}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let amb_listener = TcpListener::bind("127.0.0.1:0").expect("bind amb");
+        let amb_addr = amb_listener.local_addr().unwrap();
+        let amb_handle = thread::spawn(move || {
+            let (mut stream, _) = amb_listener.accept().unwrap();
+            read_http_request(&mut stream);
+            drop(stream);
+        });
+
+        let sink = Arc::new(RecordingIntentSink::new());
+        let submitter = HashDerivedSubmitter::new();
+        let submit_calls = Arc::clone(&submitter.submit_calls);
+        let plan = test_plan();
+
+        let primary_hash = solana_sdk::hash::hash(&primary_sealed.unsigned_wire()).to_bytes();
+        let mut expected_primary_sig_bytes = [0u8; 64];
+        expected_primary_sig_bytes[..32].copy_from_slice(&primary_hash);
+        expected_primary_sig_bytes[32..].copy_from_slice(&primary_hash);
+        let expected_primary_sig = Signature::from(expected_primary_sig_bytes).to_string();
+
+        let dispatcher = JitoBundleDispatcher::new(format!("http://{det_addr}/api/v1/bundles"))
+            .with_fallback_urls(vec![format!("http://{amb_addr}/api/v1/bundles")]);
+
+        let exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(submitter)),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy)
+        .with_submission_intent_sink(Arc::clone(&sink) as Arc<dyn SubmissionIntentSink>)
+        .with_bundle_dispatcher(Box::new(dispatcher));
+
+        let err = exec
+            .execute(
+                &plan,
+                &empty_view(),
+                1,
+                &primary_composed,
+                &primary_sealed,
+                Some(FallbackEnvelope {
+                    composed: &fallback_composed,
+                    sealed: &fallback_sealed,
+                }),
+                &live_pool_statuses(&plan),
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .expect_err("ambiguous inflight Jito failure must fail closed");
+        det_handle.join().unwrap();
+        amb_handle.join().unwrap();
+
+        assert!(
+            err.to_string().contains("ambiguous inflight"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            submit_calls.load(Ordering::SeqCst),
+            0,
+            "fail-closed must not submit a second signature"
+        );
+        assert_eq!(
+            *sink.before_sigs.lock().unwrap(),
+            vec![expected_primary_sig],
+            "fallback signature must never be journaled on ambiguous timeout"
+        );
+    }
+
+    #[test]
+    fn live_submit_rejected_when_any_pool_adapter_is_not_live_approved_while_simulate_only_succeeds(
+    ) {
+        use arb_protocol_interface::AdapterVerificationStatus;
+
+        let (composed, sealed_tx, signer_policy) = live_fixture();
+        let plan = test_plan();
+        let mixed_statuses = [
+            (
+                plan.loop_def.pool_a,
+                AdapterVerificationStatus::LiveApproved,
+            ),
+            (
+                plan.loop_def.pool_b,
+                AdapterVerificationStatus::ReferenceTested,
+            ),
+        ];
+
+        // LiveSubmit must reject ReferenceTested (and Unverified) adapters before signing/dispatch.
+        let submit_calls = Arc::new(AtomicUsize::new(0));
+        let dispatch_calls = Arc::new(AtomicUsize::new(0));
+        let live_exec = Executor::new(
+            policy(AppMode::Canary, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy.clone())
+        .with_bundle_dispatcher(Box::new(MockDispatcher {
+            calls: Arc::clone(&dispatch_calls),
+        }));
+
+        let err = live_exec
+            .execute(
+                &plan,
+                &empty_view(),
+                1,
+                &composed,
+                &sealed_tx,
+                None,
+                &mixed_statuses,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .expect_err("non-LiveApproved adapter must be blocked on LiveSubmit");
+        assert!(err.to_string().contains("not live-eligible"), "{err}");
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dispatch_calls.load(Ordering::SeqCst), 0);
+
+        // SimulateOnly (Shadow) must succeed for Unverified and ReferenceTested adapters.
+        let unverified_statuses = [
+            (plan.loop_def.pool_a, AdapterVerificationStatus::Unverified),
+            (
+                plan.loop_def.pool_b,
+                AdapterVerificationStatus::ReferenceTested,
+            ),
+        ];
+        let shadow_exec = Executor::new(
+            policy(AppMode::Shadow, true),
+            Box::new(MockSimulator {
+                units: 100,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Some(Box::new(MockSubmitter {
+                calls: Arc::clone(&submit_calls),
+            })),
+            KillSwitch::new(),
+        )
+        .with_signer_policy(signer_policy);
+
+        let outcome = shadow_exec
+            .execute(
+                &plan,
+                &empty_view(),
+                1,
+                &composed,
+                &sealed_tx,
+                None,
+                &unverified_statuses,
+                &blockhash_ctx(),
+                1,
+                &risk(),
+                None,
+            )
+            .expect("SimulateOnly must allow Unverified and ReferenceTested adapters");
+        assert!(matches!(outcome, ExecutionOutcome::SimulatedOnly { .. }));
+        assert_eq!(submit_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn jito_query_bundle_statuses_rotates_across_fallback_urls() {
+        let primary_listener = TcpListener::bind("127.0.0.1:0").expect("bind primary");
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let primary_hits_srv = Arc::clone(&primary_hits);
+        let primary_handle = thread::spawn(move || {
+            // Primary returns 429 on the first call, then succeeds on a later rotated call.
+            for idx in 0..2 {
+                let (mut stream, _) = primary_listener.accept().unwrap();
+                read_http_request(&mut stream);
+                primary_hits_srv.fetch_add(1, Ordering::SeqCst);
+                if idx == 0 {
+                    let body = r#"{"error":"rate limited"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let body = json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"value": [{
+                            "bundle_id": "b-inflight",
+                            "status": "Landed",
+                            "landed_slot": 77,
+                            "err": null,
+                            "transactions": ["sig-b"]
+                        }]}
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let fallback_listener = TcpListener::bind("127.0.0.1:0").expect("bind fallback");
+        let fallback_addr = fallback_listener.local_addr().unwrap();
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+        let fallback_handle = thread::spawn(move || {
+            let (mut stream, _) = fallback_listener.accept().unwrap();
+            read_http_request(&mut stream);
+            fallback_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {"value": [{
+                    "bundle_id": "b-primary-429",
+                    "confirmation_status": "confirmed",
+                    "slot": 55,
+                    "err": null,
+                    "transactions": ["sig-a"]
+                }]}
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let dispatcher = JitoBundleDispatcher::new(format!("http://{primary_addr}/api/v1/bundles"))
+            .with_fallback_urls(vec![format!("http://{fallback_addr}/api/v1/bundles")]);
+
+        // First query starts on primary (429) and rotates to fallback (200).
+        let first = dispatcher
+            .get_bundle_statuses(&["b-primary-429"])
+            .expect("fallback URL must satisfy status query when primary returns 429");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].bundle_id, "b-primary-429");
+        assert_eq!(first[0].slot, Some(55));
+
+        // Second query cursor rotates cleanly back across endpoints.
+        let second = dispatcher
+            .get_inflight_bundle_statuses(&["b-inflight"])
+            .expect("rotated inflight status query succeeds");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].bundle_id, "b-inflight");
+        assert_eq!(second[0].slot, Some(77));
+
+        primary_handle.join().unwrap();
+        fallback_handle.join().unwrap();
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
     }
 }

@@ -4,23 +4,30 @@
 use arb_errors::{ArbError, ArbResult, ProviderError, StateError};
 use arb_executor::metrics::Metrics;
 use arb_executor::{BlockhashContext, BlockhashSource, RunOnceResult};
-use arb_ingestion::AccountUpdate;
-use arb_protocol_interface::PoolMechanism;
+use arb_ingestion::{AccountUpdate, DedupTracker, FeedEvent};
+use arb_pool_filter::hot_gate::evaluate_hot_route;
+use arb_pool_filter::static_gate::{evaluate_static, parse_mint_meta};
+use arb_pool_filter::types::PPM_ONE;
+use arb_pool_filter::{
+    CurveKind, FilterConfig, KaminoReserveAllowlistEntry, KaminoReserveMeta, LegView,
+    MarketSnapshot, PoolLifecycle, PoolMeta, RejectReason, RouteView,
+};
+use arb_protocol_interface::{DexAdapter, FlashLoanSource, PoolMechanism};
 use arb_provider::AccountFetcher;
+use arb_state::AccountStore;
 use arb_strategy::costs::WSOL_MINT;
-use arb_strategy::graph::{MultiHopRoute, RouteGraph, MAX_ROUTE_HOPS};
-use arb_strategy::ArbLoop;
+use arb_strategy::graph::{MultiHopRoute, RouteGraph, RouteHop, MAX_ROUTE_HOPS};
+use arb_strategy::{ArbLoop, LegDirection};
 use arb_tx::{
-    create_associated_token_account, create_associated_token_account_idempotent, FlashArbAccounts,
+    assumed_token_account_space, create_associated_token_account,
+    create_associated_token_account_idempotent, rent_exempt_lamports, AtaKey, FlashArbAccounts,
     MultiHopFlashArbAccounts, TemporaryTokenAccount,
 };
-use arb_types::ClockContext;
-use arb_types::OpportunityStage;
-use arb_types::SnapshotRejection;
+use arb_types::{ClockContext, OpportunityStage, SnapshotRejection, SnapshotView, SwapForY};
 use solana_pubkey::Pubkey;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
@@ -57,8 +64,263 @@ const MAX_MULTI_HOP_NEW_SUBSCRIPTIONS_PER_CYCLE: usize = 128;
 const MAX_MULTI_HOP_DEPENDENCY_ROUNDS: usize = 8;
 const MAX_MULTI_HOP_HTTP_HYDRATE_KEYS_PER_CYCLE: usize = 100;
 const MULTI_HOP_SUBSCRIPTION_LEASE_CYCLES: u64 = 32;
+const DEFAULT_FEED_COALESCER_MAX_KEYS: usize = 4_096;
+const DEFAULT_FEED_COALESCER_MAX_BARRIERS: usize = 64;
+const MAX_RELIEF_DRAIN_BATCHES: usize = 128;
+const MULTI_HOP_FULL_SWEEP_INTERVAL: u64 = 16;
 type ExpectedWalletTokenAccount = (Pubkey, Pubkey, Pubkey);
 type LoopAccountBuild = (FlashArbAccounts, Vec<ExpectedWalletTokenAccount>);
+
+/// Bounded per-pubkey feed event coalescer used by [`Bot::relieve_feed_pressure`]
+/// so live pool/vault updates drained mid-cycle are never silently dropped while
+/// `Disconnected`/`Connected` barriers remain ordered.
+#[derive(Debug, Clone)]
+enum CoalescedSegment {
+    Updates(HashMap<Pubkey, AccountUpdate>),
+    Disconnected { provider: String, reason: String },
+    Connected { provider: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoalescerOverflow;
+
+#[derive(Debug, Clone)]
+pub(crate) struct BoundedFeedCoalescer {
+    max_keys: usize,
+    max_barriers: usize,
+    segments: VecDeque<CoalescedSegment>,
+    buffered_keys: usize,
+    barrier_count: usize,
+    overflowed: bool,
+}
+
+impl BoundedFeedCoalescer {
+    pub(crate) fn new(max_keys: usize) -> Self {
+        Self {
+            max_keys: max_keys.max(1),
+            max_barriers: DEFAULT_FEED_COALESCER_MAX_BARRIERS,
+            segments: VecDeque::new(),
+            buffered_keys: 0,
+            barrier_count: 0,
+            overflowed: false,
+        }
+    }
+
+    pub(crate) fn with_default_capacity() -> Self {
+        Self::new(DEFAULT_FEED_COALESCER_MAX_KEYS)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.segments.is_empty() && !self.overflowed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffered_key_count(&self) -> usize {
+        self.buffered_keys
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.segments.clear();
+        self.buffered_keys = 0;
+        self.barrier_count = 0;
+        self.overflowed = false;
+    }
+
+    fn push_account_update(&mut self, update: AccountUpdate) -> Result<(), CoalescerOverflow> {
+        if self.overflowed {
+            return Err(CoalescerOverflow);
+        }
+        if !matches!(self.segments.back(), Some(CoalescedSegment::Updates(_))) {
+            self.segments
+                .push_back(CoalescedSegment::Updates(HashMap::new()));
+        }
+        let Some(CoalescedSegment::Updates(map)) = self.segments.back_mut() else {
+            return Ok(());
+        };
+        if let Some(existing) = map.get_mut(&update.pubkey) {
+            if (update.slot, update.write_version) >= (existing.slot, existing.write_version) {
+                *existing = update;
+            }
+            return Ok(());
+        }
+        if self.buffered_keys >= self.max_keys {
+            self.overflowed = true;
+            self.segments.clear();
+            self.buffered_keys = 0;
+            self.barrier_count = 0;
+            return Err(CoalescerOverflow);
+        }
+        map.insert(update.pubkey, update);
+        self.buffered_keys = self.buffered_keys.saturating_add(1);
+        Ok(())
+    }
+
+    pub(crate) fn push_event(&mut self, event: FeedEvent) -> Result<(), CoalescerOverflow> {
+        if self.overflowed {
+            return Err(CoalescerOverflow);
+        }
+        match event {
+            FeedEvent::Account(update) => self.push_account_update(update),
+            FeedEvent::AccountBatch(batch) => {
+                for update in batch {
+                    self.push_account_update(update)?;
+                }
+                Ok(())
+            }
+            FeedEvent::Disconnected { provider, reason } => {
+                // Pre-disconnect updates cannot be trusted across a session gap;
+                // drop prior buffered segments while keeping the barrier order.
+                self.segments.clear();
+                self.buffered_keys = 0;
+                self.barrier_count = 1;
+                self.segments
+                    .push_back(CoalescedSegment::Disconnected { provider, reason });
+                Ok(())
+            }
+            FeedEvent::Connected { provider } => {
+                if self.barrier_count >= self.max_barriers {
+                    self.overflowed = true;
+                    self.segments.clear();
+                    self.buffered_keys = 0;
+                    self.barrier_count = 0;
+                    return Err(CoalescerOverflow);
+                }
+                self.barrier_count = self.barrier_count.saturating_add(1);
+                self.segments
+                    .push_back(CoalescedSegment::Connected { provider });
+                Ok(())
+            }
+            FeedEvent::Slot { .. } | FeedEvent::ProgramLogs { .. } => Ok(()),
+        }
+    }
+
+    fn take_segments(&mut self) -> (VecDeque<CoalescedSegment>, bool) {
+        let overflowed = self.overflowed;
+        let segments = std::mem::take(&mut self.segments);
+        self.buffered_keys = 0;
+        self.barrier_count = 0;
+        self.overflowed = false;
+        (segments, overflowed)
+    }
+}
+
+fn feed_coalescer_registry() -> &'static Mutex<HashMap<usize, BoundedFeedCoalescer>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, BoundedFeedCoalescer>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type RouteDepsMap = HashMap<RouteIdentity, HashSet<Pubkey>>;
+
+fn multi_hop_route_deps_registry() -> &'static Mutex<HashMap<usize, RouteDepsMap>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<usize, RouteDepsMap>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn drain_feed_into_coalescer<F>(
+    mut next_events: F,
+    coalescer: &mut BoundedFeedCoalescer,
+    store: &AccountStore,
+    max_events_per_tick: usize,
+) where
+    F: FnMut(Duration, usize) -> ArbResult<Vec<FeedEvent>>,
+{
+    let batch_size = max_events_per_tick.max(1);
+    for batch_idx in 0..MAX_RELIEF_DRAIN_BATCHES {
+        match next_events(Duration::ZERO, batch_size) {
+            Ok(events) if events.is_empty() => break,
+            Ok(events) => {
+                for event in events {
+                    if coalescer.push_event(event).is_err() {
+                        store.mark_uncertain_external(
+                            "feed pressure coalescer capacity exceeded during cycle",
+                        );
+                        coalescer.clear();
+                        return;
+                    }
+                }
+                if batch_idx + 1 == MAX_RELIEF_DRAIN_BATCHES {
+                    store.mark_uncertain_external(
+                        "feed pressure drain batch budget exceeded during cycle",
+                    );
+                    coalescer.clear();
+                    return;
+                }
+            }
+            Err(err) => {
+                debug!(error = %err, "feed pressure drain stopped");
+                break;
+            }
+        }
+    }
+}
+
+fn replay_coalesced_events_into_store<F>(
+    coalescer: &mut BoundedFeedCoalescer,
+    store: &AccountStore,
+    dedup: &mut DedupTracker,
+    dirty_keys: &mut HashSet<Pubkey>,
+    all_loops_dirty: &mut bool,
+    mut on_applied: F,
+) where
+    F: FnMut(Pubkey, Pubkey, &[u8]),
+{
+    let (segments, overflowed) = coalescer.take_segments();
+    if overflowed {
+        store.mark_uncertain_external("feed pressure coalescer capacity exceeded");
+        *all_loops_dirty = true;
+        return;
+    }
+    if segments.is_empty() {
+        return;
+    }
+    for segment in segments {
+        match segment {
+            CoalescedSegment::Disconnected { provider, reason } => {
+                store.mark_uncertain_external(format!(
+                    "WebSocket disconnected from {provider} during cycle: {reason}"
+                ));
+                *all_loops_dirty = true;
+                return;
+            }
+            CoalescedSegment::Connected { provider } => {
+                debug!(
+                    provider = %provider,
+                    "replayed WebSocket Connected barrier from feed coalescer"
+                );
+                *all_loops_dirty = true;
+            }
+            CoalescedSegment::Updates(updates) => {
+                let mut sorted: Vec<AccountUpdate> = updates.into_values().collect();
+                sorted.sort_unstable_by_key(|u| (u.slot, u.write_version, u.pubkey));
+                for update in sorted {
+                    if !dedup.accept_identical(&update) {
+                        continue;
+                    }
+                    let pubkey = update.pubkey;
+                    let slot = update.slot;
+                    let owner = update.owner;
+                    let data = Arc::clone(&update.data);
+                    let prev_slot = store.get(&pubkey).map(|existing| existing.slot.0);
+                    if let Err(err) = store.apply(update) {
+                        if is_fatal_state_error(&err) {
+                            store.mark_uncertain_external(format!(
+                                "coalesced feed replay state failure: {err}"
+                            ));
+                            *all_loops_dirty = true;
+                            return;
+                        }
+                        debug!(pubkey = %pubkey, error = %err, "coalesced account update rejected on replay");
+                        continue;
+                    }
+                    on_applied(pubkey, owner, &data);
+                    if prev_slot.is_none_or(|s| slot >= s) {
+                        dirty_keys.insert(pubkey);
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// WS-update → route invalidation (incremental evaluation): map the keys
 /// changed by applied WebSocket payloads to exactly the loop indices that
@@ -101,6 +363,19 @@ fn bounded_multi_hop_http_batch(
     batch
 }
 
+fn mechanism_from_inventory_dex(dex: &str) -> PoolMechanism {
+    match dex {
+        "Meteora-DLMM" => PoolMechanism::SingleBinLadder,
+        "Raydium-CLMM" | "DLMM-Pro" => PoolMechanism::ConcentratedTick,
+        "DAMM-V2" => PoolMechanism::ConcentratedRange,
+        "Raydium-CPMM" | "Raydium-AMMv4" | "Raydium-Stable" | "DAMM-V1" | "Pump" => {
+            PoolMechanism::ConstantProduct
+        }
+        _ => PoolMechanism::Unknown,
+    }
+}
+
+#[cfg(test)]
 fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
     let mut graph = RouteGraph::new();
     for pool in pools {
@@ -108,12 +383,371 @@ fn route_graph_from_inventory(pools: &[InventoryPool]) -> RouteGraph {
             pool.key,
             pool.mint_x,
             pool.mint_y,
-            PoolMechanism::Unknown,
+            mechanism_from_inventory_dex(&pool.dex),
             None,
             None,
         );
     }
     graph
+}
+
+fn route_graph_from_inventory_with_view(
+    pools: &[InventoryPool],
+    dex: &dyn DexAdapter,
+    view: &SnapshotView,
+) -> RouteGraph {
+    let mut graph = RouteGraph::new();
+    for pool in pools {
+        let (mechanism, rate_xy, rate_yx) = if view.get(&pool.key).is_some() {
+            let detected = dex.mechanism(&pool.key, view);
+            let mechanism = if detected == PoolMechanism::Unknown {
+                mechanism_from_inventory_dex(&pool.dex)
+            } else {
+                detected
+            };
+            let rate_xy = dex
+                .depth_profile(&pool.key, view, SwapForY::X_TO_Y)
+                .and_then(|d| d.rate());
+            let rate_yx = dex
+                .depth_profile(&pool.key, view, SwapForY::Y_TO_X)
+                .and_then(|d| d.rate());
+            (mechanism, rate_xy, rate_yx)
+        } else {
+            (mechanism_from_inventory_dex(&pool.dex), None, None)
+        };
+        graph.add_bidirectional_pool(
+            pool.key,
+            pool.mint_x,
+            pool.mint_y,
+            mechanism,
+            rate_xy,
+            rate_yx,
+        );
+    }
+    graph
+}
+
+fn filter_multi_hop_routes_by_dirty_keys(
+    routes: &[MultiHopRoute],
+    dirty_keys: &HashSet<Pubkey>,
+    route_deps: &HashMap<RouteIdentity, HashSet<Pubkey>>,
+) -> Vec<MultiHopRoute> {
+    let effective_dirty: HashSet<Pubkey> = dirty_keys
+        .iter()
+        .copied()
+        .filter(|key| *key != solana_sdk::sysvar::clock::ID)
+        .collect();
+    if effective_dirty.is_empty() {
+        return Vec::new();
+    }
+    routes
+        .iter()
+        .filter(|route| {
+            let identity = RouteIdentity::from_route(route);
+            if let Some(deps) = route_deps.get(&identity) {
+                if deps.iter().any(|key| effective_dirty.contains(key)) {
+                    return true;
+                }
+            }
+            effective_dirty.contains(&route.flash_reserve)
+                || effective_dirty.contains(&route.loan_mint)
+                || route.hops.iter().any(|hop| {
+                    effective_dirty.contains(&hop.pool)
+                        || effective_dirty.contains(&hop.direction.input_mint)
+                        || effective_dirty.contains(&hop.direction.output_mint)
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn cached_ata_snapshot(
+    ata: Pubkey,
+    wallet: Pubkey,
+    mint: Pubkey,
+    token_program: Pubkey,
+    balance_raw: u64,
+    state: u8,
+) -> arb_types::AccountSnapshot {
+    let mut data = vec![0u8; 165];
+    data[0..32].copy_from_slice(mint.as_ref());
+    data[32..64].copy_from_slice(wallet.as_ref());
+    data[64..72].copy_from_slice(&balance_raw.to_le_bytes());
+    data[108] = state;
+    let _ = rent_exempt_lamports(assumed_token_account_space(&token_program));
+    arb_types::AccountSnapshot {
+        pubkey: ata,
+        owner: token_program,
+        data: Arc::from(data.into_boxed_slice()),
+        slot: arb_types::Slot(0),
+        write_version: arb_types::WriteVersion(0),
+        provider: arb_types::ProviderId::new("ata-inventory-cache"),
+        received_at_ns: arb_types::UnixTimestampNs(0),
+    }
+}
+
+fn resolve_wallet_token_accounts_with_cache(
+    wallet: &Pubkey,
+    expected_sets: &[&[ExpectedWalletTokenAccount]],
+    store: &AccountStore,
+    ata_inventory: &crate::ata_inventory::AtaInventoryManager,
+    fetcher: &dyn AccountFetcher,
+) -> ArbResult<HashMap<Pubkey, arb_types::AccountSnapshot>> {
+    let store_uncertain = store.is_uncertain();
+    let inventory = if store_uncertain {
+        None
+    } else {
+        Some(ata_inventory.snapshot())
+    };
+    let mut by_key: HashMap<Pubkey, arb_types::AccountSnapshot> = HashMap::new();
+    let mut to_fetch_keys: Vec<Pubkey> = Vec::new();
+    let mut to_fetch_seen: HashSet<Pubkey> = HashSet::new();
+    let mut fetched_expected: Vec<ExpectedWalletTokenAccount> = Vec::new();
+
+    for expected in expected_sets {
+        for &(ata, mint, token_program) in *expected {
+            if by_key.contains_key(&ata) || to_fetch_seen.contains(&ata) {
+                continue;
+            }
+            if !store_uncertain {
+                if let Some(snapshot) = store.get(&ata) {
+                    by_key.insert(ata, snapshot);
+                    continue;
+                }
+                if let Some(inv) = inventory.as_ref() {
+                    let key = AtaKey::new(*wallet, mint, token_program);
+                    if let Some(entry) = inv.get(&key) {
+                        if !entry.exists {
+                            continue;
+                        }
+                        if entry.address == ata && entry.state == Some(1) {
+                            by_key.insert(
+                                ata,
+                                cached_ata_snapshot(
+                                    ata,
+                                    *wallet,
+                                    mint,
+                                    token_program,
+                                    entry.balance_raw.unwrap_or(0),
+                                    1,
+                                ),
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+            if to_fetch_seen.insert(ata) {
+                to_fetch_keys.push(ata);
+                fetched_expected.push((ata, mint, token_program));
+            }
+        }
+    }
+
+    if !to_fetch_keys.is_empty() {
+        to_fetch_keys.sort_unstable();
+        let snapshots = fetcher.fetch_accounts(&to_fetch_keys)?;
+        let mut fetched_by_key = HashMap::with_capacity(snapshots.len());
+        for snapshot in snapshots {
+            fetched_by_key.insert(snapshot.pubkey, snapshot.clone());
+            by_key.insert(snapshot.pubkey, snapshot);
+        }
+        ata_inventory.observe_snapshots(&fetched_expected, &fetched_by_key);
+    }
+
+    Ok(by_key)
+}
+
+fn curve_kind_from_mechanism(mechanism: PoolMechanism) -> CurveKind {
+    match mechanism {
+        PoolMechanism::ConstantProduct | PoolMechanism::Unknown => CurveKind::ConstantProduct,
+        PoolMechanism::ConcentratedTick => CurveKind::Clmm,
+        PoolMechanism::ConcentratedRange => CurveKind::DammV2,
+        PoolMechanism::SingleBinLadder => CurveKind::Dlmm,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_bot_route_gates(
+    flash_reserve: Pubkey,
+    loan_mint: Pubkey,
+    hops: &[RouteHop],
+    kamino_accounts: &[Pubkey],
+    signer: Pubkey,
+    dex: &dyn DexAdapter,
+    flash: &dyn FlashLoanSource,
+    view: &SnapshotView,
+    cfg: &FilterConfig,
+    feed_healthy: bool,
+    store_uncertain: bool,
+    enforce_strict_missing: bool,
+) -> Result<(), RejectReason> {
+    if hops.is_empty() || hops.len() > cfg.max_hops {
+        return Err(RejectReason::InvalidRoute);
+    }
+    if view.get(&flash_reserve).is_none() {
+        return if enforce_strict_missing {
+            Err(RejectReason::NoKaminoReserve)
+        } else {
+            Ok(())
+        };
+    }
+    let Some((fee_num, fee_den)) = flash.flash_fee_fraction(&flash_reserve, view) else {
+        return if enforce_strict_missing {
+            Err(RejectReason::KaminoReserveInactive)
+        } else {
+            Ok(())
+        };
+    };
+    if fee_den == 0 {
+        return Err(RejectReason::KaminoFeeInvalid);
+    }
+    let fee_ppm = arb_math::mul_div_ceil(
+        u128::from(fee_num),
+        u128::from(PPM_ONE),
+        u128::from(fee_den),
+    )
+    .map_err(|_| RejectReason::KaminoFeeInvalid)?;
+    let flash_fee_ppm = u32::try_from(fee_ppm).map_err(|_| RejectReason::KaminoFeeInvalid)?;
+    let available_amount = flash
+        .flash_loan_max_amount(&flash_reserve, view)
+        .unwrap_or(0);
+    let kamino = KaminoReserveMeta {
+        reserve: flash_reserve,
+        mint: loan_mint,
+        is_active: true,
+        flash_enabled: true,
+        flash_fee_ppm,
+        available_amount,
+    };
+
+    let mut profiles = Vec::with_capacity(hops.len());
+    for hop in hops {
+        let Some(_) = view.get(&hop.pool) else {
+            return if enforce_strict_missing {
+                Err(RejectReason::PoolNotActive)
+            } else {
+                Ok(())
+            };
+        };
+        let pair = dex
+            .pool_mints(&hop.pool, view)
+            .map_err(|_| RejectReason::PoolNotActive)?;
+        let (Some(snap_x), Some(snap_y)) = (view.get(&pair.x), view.get(&pair.y)) else {
+            return if enforce_strict_missing {
+                Err(RejectReason::MintUninitialized)
+            } else {
+                Ok(())
+            };
+        };
+        let meta_x = parse_mint_meta(
+            pair.x,
+            &snap_x.owner,
+            &snap_x.data,
+            view.clock.epoch,
+            cfg.reject_unknown_extensions,
+        )?;
+        let meta_y = parse_mint_meta(
+            pair.y,
+            &snap_y.owner,
+            &snap_y.data,
+            view.clock.epoch,
+            cfg.reject_unknown_extensions,
+        )?;
+        let curve = curve_kind_from_mechanism(dex.mechanism(&hop.pool, view));
+        let pool_meta = PoolMeta {
+            pubkey: hop.pool,
+            mint_x: pair.x,
+            mint_y: pair.y,
+            lifecycle: PoolLifecycle::Active,
+            curve,
+            venue: None,
+            fee_ppm: 0,
+            tick_spacing: matches!(curve, CurveKind::Clmm | CurveKind::DlmmPro).then_some(1),
+            bin_step: (curve == CurveKind::Dlmm).then_some(1),
+        };
+        let profile = evaluate_static(&pool_meta, &meta_x, &meta_y, &kamino, cfg)?;
+        profiles.push(profile);
+    }
+
+    let mut pool_keys: Vec<Pubkey> = Vec::with_capacity(hops.len());
+    let mut leg_depths: Vec<(u128, u128, u64)> = Vec::with_capacity(hops.len());
+    let mut leg_accounts: Vec<Vec<Pubkey>> = Vec::with_capacity(hops.len());
+    for hop in hops {
+        if !pool_keys.contains(&hop.pool) {
+            pool_keys.push(hop.pool);
+        }
+        let Some(depth) = dex.depth_profile(&hop.pool, view, hop.direction.swap_for_y) else {
+            return Ok(());
+        };
+        let Some((spot_num, spot_den)) = depth.rate() else {
+            return Ok(());
+        };
+        let effective_depth_in = u64::try_from(depth.absorbable_input).unwrap_or(u64::MAX);
+        let accounts = dex
+            .discover_account_keys(&hop.pool, view, hop.direction.swap_for_y)
+            .map(|d| d.required)
+            .unwrap_or_else(|_| vec![hop.pool]);
+        leg_depths.push((spot_num, spot_den, effective_depth_in));
+        leg_accounts.push(accounts);
+    }
+
+    let snapshot = MarketSnapshot::new(&pool_keys).ok_or(RejectReason::InvalidRoute)?;
+    snapshot.on_slot(view.clock.slot.0);
+    for (idx, pool_key) in pool_keys.iter().enumerate() {
+        let slot = view
+            .get(pool_key)
+            .map(|snap| snap.slot.0)
+            .unwrap_or(view.clock.slot.0);
+        snapshot.on_account_update_at(idx, slot, None);
+    }
+    if !feed_healthy || store_uncertain {
+        snapshot.on_disconnect();
+    }
+
+    let mut legs: Vec<LegView<'_>> = Vec::with_capacity(hops.len());
+    for ((profile, hop), (accounts, (spot_num, spot_den, effective_depth_in))) in profiles
+        .iter()
+        .zip(hops.iter())
+        .zip(leg_accounts.iter().zip(leg_depths.iter().copied()))
+    {
+        let slot_index = pool_keys
+            .iter()
+            .position(|key| *key == hop.pool)
+            .ok_or(RejectReason::LegNotRegistered)?;
+        legs.push(LegView {
+            profile,
+            input_mint: hop.direction.input_mint,
+            output_mint: hop.direction.output_mint,
+            slot_index,
+            spot_num,
+            spot_den,
+            effective_depth_in,
+            vault_out: 0,
+            cu_cost: 50_000,
+            ix_data_len: 16,
+            accounts: accounts.as_slice(),
+        });
+    }
+
+    let route = RouteView {
+        borrow_mint: loan_mint,
+        kamino: &kamino,
+        legs: &legs,
+        kamino_accounts,
+        signer,
+    };
+    let _ = evaluate_hot_route(&route, &snapshot, cfg, |_, amount_in| {
+        let mut current = amount_in;
+        for hop in hops {
+            let quote = dex
+                .quote_exact_in(&hop.pool, view, current, hop.direction.swap_for_y)
+                .ok()?;
+            current = quote.amount_out;
+        }
+        Some(current)
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -702,6 +1336,17 @@ impl Bot {
         blockhash_source: &dyn BlockhashSource,
         wallet: &Pubkey,
     ) -> ArbResult<bool> {
+        self.replay_coalesced_feed_events();
+        let result = self.run_cycle_inner(blockhash_source, wallet);
+        self.replay_coalesced_feed_events();
+        result
+    }
+
+    fn run_cycle_inner(
+        &mut self,
+        blockhash_source: &dyn BlockhashSource,
+        wallet: &Pubkey,
+    ) -> ArbResult<bool> {
         if !self.live_submit_budget.allows_execution() {
             info!("live submit budget exhausted; engine cycle skipped");
             return Ok(false);
@@ -768,13 +1413,15 @@ impl Bot {
         Metrics::observe(&self.metrics.blockhash_latency, blockhash_elapsed);
 
         self.cycle_sweep_counter = self.cycle_sweep_counter.saturating_add(1);
+        let cycle_all_dirty = self.all_loops_dirty;
+        let cycle_dirty_keys = self.dirty_keys.clone();
         let full_sweep =
-            self.all_loops_dirty || self.loops.len() <= 8 || self.cycle_sweep_counter % 16 == 1;
+            cycle_all_dirty || self.loops.len() <= 8 || self.cycle_sweep_counter % 16 == 1;
         let dirty_loop_set: Option<std::collections::HashSet<usize>> = if full_sweep {
             None
         } else {
             Some(affected_loop_indices(
-                &self.dirty_keys,
+                &cycle_dirty_keys,
                 &self.loop_account_index,
             ))
         };
@@ -1299,31 +1946,26 @@ impl Bot {
             return Ok(true);
         }
 
-        // Validate all two-leg wallet ATAs with one bounded batch RPC.
-        // Existing accounts must match wallet/mint/program and be initialized;
-        // missing accounts receive idempotent setup instructions in the same tx.
+        // Validate all two-leg wallet ATAs using cached AtaInventoryManager / WS
+        // store snapshots first, falling back to a single bounded batch RPC
+        // only for cache misses or when the store is uncertain.
         if !ready_receive_accounts.is_empty() {
-            let mut required_keys: Vec<Pubkey> = ready_receive_accounts
-                .iter()
-                .flatten()
-                .map(|(ata, _, _)| *ata)
-                .collect();
-            required_keys.sort_unstable();
-            required_keys.dedup();
-            match self.fetcher.fetch_accounts(&required_keys) {
-                Ok(snapshots) => {
-                    let by_key: std::collections::HashMap<Pubkey, arb_types::AccountSnapshot> =
-                        snapshots
-                            .into_iter()
-                            .map(|snapshot| (snapshot.pubkey, snapshot))
-                            .collect();
+            let expected_slices: Vec<&[ExpectedWalletTokenAccount]> =
+                ready_receive_accounts.iter().map(Vec::as_slice).collect();
+            match resolve_wallet_token_accounts_with_cache(
+                wallet,
+                &expected_slices,
+                &self.store,
+                &self.ata_inventory,
+                &self.fetcher,
+            ) {
+                Ok(by_key) => {
                     let mut verified_loops = Vec::with_capacity(ready_loops.len());
                     for ((loop_def, mut accounts), expected) in
                         ready_loops.drain(..).zip(ready_receive_accounts.drain(..))
                     {
                         match validate_wallet_token_account_set(wallet, &expected, &by_key) {
                             Ok((ata_setup_instructions, temporary_token_accounts)) => {
-                                self.ata_inventory.observe_snapshots(&expected, &by_key);
                                 // Wallet must fund any genuinely missing ATA
                                 // creations (rent-exempt lamports). This is
                                 // an execution-readiness gate, not a profit
@@ -1340,6 +1982,18 @@ impl Bot {
                                         "loop rejected before execution: wallet cannot fund missing ATA creation"
                                     );
                                     cycle_had_error = true;
+                                    continue;
+                                }
+                                if let Err(reason) =
+                                    self.filter_gate_check_two_leg(&loop_def, clock, wallet)
+                                {
+                                    debug!(
+                                        pool_a = %loop_def.pool_a,
+                                        pool_b = %loop_def.pool_b,
+                                        reason = reason.as_str(),
+                                        "loop rejected by pool-filter gate before evaluation"
+                                    );
+                                    Metrics::inc(&self.metrics.plans_rejected);
                                     continue;
                                 }
                                 accounts.ata_setup_instructions = ata_setup_instructions;
@@ -1362,7 +2016,6 @@ impl Bot {
                 Err(err) => {
                     warn!(
                         error = %err,
-                        requested = required_keys.len(),
                         "failed to batch-check loop receiving token accounts; cycle skipped"
                     );
                     self.mark_all_loops_dirty();
@@ -1677,7 +2330,15 @@ impl Bot {
         if !self.live_submit_budget.allows_execution() {
             info!("skipping multi-hop execution because the live submit budget is exhausted");
         } else {
-            match self.run_multi_hop_stage(&loops, clock, wallet, &blockhash, block_height) {
+            match self.run_multi_hop_stage(
+                &loops,
+                clock,
+                wallet,
+                &blockhash,
+                block_height,
+                &cycle_dirty_keys,
+                cycle_all_dirty,
+            ) {
                 Ok(false) => {}
                 Ok(true) => cycle_had_error = true,
                 Err(err) => {
@@ -1759,23 +2420,260 @@ impl Bot {
         Ok(cycle_had_error)
     }
 
-    /// Discard queued feed events while a cycle is quoting. Applying them
-    /// mid-cycle can mark a fork. Leaving them queued overflows the feed
-    /// before the marginal filter runs.
+    fn feed_coalescer_key(&self) -> usize {
+        Arc::as_ptr(&self.store) as usize
+    }
+
+    /// Coalesce queued feed events by pubkey while a cycle is quoting so live
+    /// pool/vault updates are replayed on the next cycle instead of silently
+    /// discarded, preserving `Disconnected`/`Connected` barriers and marking
+    /// the store uncertain if bounded coalescer capacity is exceeded.
     fn relieve_feed_pressure(&mut self) {
-        loop {
-            match self
-                .feed
-                .next_events(Duration::ZERO, self.max_feed_events_per_tick.max(1))
-            {
-                Ok(events) if events.is_empty() => break,
-                Ok(_) => {}
-                Err(err) => {
-                    debug!(error = %err, "feed pressure drain stopped");
-                    break;
+        let key = self.feed_coalescer_key();
+        let mut coalescer = feed_coalescer_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+            .unwrap_or_else(BoundedFeedCoalescer::with_default_capacity);
+        let max_events = self.max_feed_events_per_tick;
+        let feed = &mut self.feed;
+        let store = &self.store;
+        drain_feed_into_coalescer(
+            |timeout, limit| feed.next_events(timeout, limit),
+            &mut coalescer,
+            store,
+            max_events,
+        );
+        if !coalescer.is_empty() {
+            feed_coalescer_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, coalescer);
+        }
+    }
+
+    /// Replay any feed updates coalesced during [`Self::relieve_feed_pressure`]
+    /// into the canonical `AccountStore` and `dirty_keys`.
+    fn replay_coalesced_feed_events(&mut self) {
+        let key = self.feed_coalescer_key();
+        let Some(mut coalescer) = feed_coalescer_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key)
+        else {
+            return;
+        };
+        let mut applied_records: Vec<(Pubkey, Pubkey, Vec<u8>)> = Vec::new();
+        replay_coalesced_events_into_store(
+            &mut coalescer,
+            &self.store,
+            &mut self.dedup,
+            &mut self.dirty_keys,
+            &mut self.all_loops_dirty,
+            |pubkey, owner, data| {
+                applied_records.push((pubkey, owner, data.to_vec()));
+            },
+        );
+        for (pubkey, owner, data) in applied_records {
+            self.record_ws_account_update(pubkey, owner, &data);
+        }
+    }
+
+    fn bot_filter_config(&self, loan_mint: Pubkey, flash_reserve: Pubkey) -> FilterConfig {
+        let mut borrow_mints = if !self.risk.mint_allowlist.is_empty() {
+            self.risk.mint_allowlist.clone()
+        } else {
+            let mut mints = FilterConfig::default().borrow_mints;
+            let mut seen: HashSet<Pubkey> = mints.iter().copied().collect();
+            for loop_def in self.loops.iter() {
+                if seen.insert(loop_def.loan_mint) {
+                    mints.push(loop_def.loan_mint);
                 }
             }
+            for reserve in &self.flash_reserves {
+                if seen.insert(reserve.mint) {
+                    mints.push(reserve.mint);
+                }
+            }
+            for pool in &self.pool_universe {
+                if seen.insert(pool.mint_x) {
+                    mints.push(pool.mint_x);
+                }
+                if seen.insert(pool.mint_y) {
+                    mints.push(pool.mint_y);
+                }
+            }
+            if seen.insert(loan_mint) {
+                mints.push(loan_mint);
+            }
+            mints
+        };
+        if self.risk.mint_allowlist.is_empty() {
+            borrow_mints.sort_unstable();
+            borrow_mints.dedup();
         }
+
+        let mut kamino_reserves: Vec<KaminoReserveAllowlistEntry> = Vec::new();
+        let active_reserve_known = self.flash_reserves.is_empty()
+            || self
+                .flash_reserves
+                .iter()
+                .any(|r| r.key == flash_reserve && r.mint == loan_mint)
+            || self
+                .loops
+                .iter()
+                .any(|l| l.flash_reserve == flash_reserve && l.loan_mint == loan_mint);
+        if active_reserve_known || !self.live_submit_enabled {
+            kamino_reserves.push(KaminoReserveAllowlistEntry {
+                mint: loan_mint,
+                reserve: flash_reserve,
+            });
+        }
+        for reserve in &self.flash_reserves {
+            if reserve.mint != loan_mint {
+                kamino_reserves.push(KaminoReserveAllowlistEntry {
+                    mint: reserve.mint,
+                    reserve: reserve.key,
+                });
+            }
+        }
+        let reject_freeze_authority = std::env::var("POOL_FILTER_REJECT_FREEZE_AUTHORITY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let raw_per_lamport = self.engine.strategy.loan_mint_raw_per_lamport;
+        FilterConfig {
+            borrow_mints,
+            kamino_reserves,
+            transfer_hook_allowlist: Vec::new(),
+            reject_freeze_authority,
+            max_hops: MAX_ROUTE_HOPS,
+            min_trade_size: self.engine.strategy.min_loan_amount.max(1),
+            min_depth_multiplier: 1,
+            max_slot_lag: self.max_slot_skew.max(1),
+            max_leg_slot_skew: self.max_slot_skew.max(1),
+            network_fee_lamports: 0,
+            priority_fee_lamports: 0,
+            jito_tip_lamports: 0,
+            raw_per_lamport,
+            ..FilterConfig::default()
+        }
+    }
+
+    fn filter_gate_check_two_leg(
+        &self,
+        loop_def: &ArbLoop,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> Result<(), RejectReason> {
+        let view = match self.engine.build_view(loop_def, clock) {
+            Ok(view) => view,
+            Err(_) => {
+                return if self.live_submit_enabled {
+                    Err(RejectReason::StaleLeg)
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        let pair_a = self
+            .engine
+            .dex
+            .pool_mints(&loop_def.pool_a, &view)
+            .map_err(|_| RejectReason::PoolNotActive)?;
+        let mid_mint = pair_a
+            .other(&loop_def.loan_mint)
+            .ok_or(RejectReason::InvalidRoute)?;
+        let hops = [
+            RouteHop {
+                pool: loop_def.pool_a,
+                direction: LegDirection {
+                    swap_for_y: if pair_a.x == loop_def.loan_mint {
+                        SwapForY::X_TO_Y
+                    } else {
+                        SwapForY::Y_TO_X
+                    },
+                    input_mint: loop_def.loan_mint,
+                    output_mint: mid_mint,
+                },
+            },
+            RouteHop {
+                pool: loop_def.pool_b,
+                direction: {
+                    let pair_b = self
+                        .engine
+                        .dex
+                        .pool_mints(&loop_def.pool_b, &view)
+                        .map_err(|_| RejectReason::PoolNotActive)?;
+                    LegDirection {
+                        swap_for_y: if pair_b.x == mid_mint {
+                            SwapForY::X_TO_Y
+                        } else {
+                            SwapForY::Y_TO_X
+                        },
+                        input_mint: mid_mint,
+                        output_mint: loop_def.loan_mint,
+                    }
+                },
+            },
+        ];
+        let kamino_accounts = self
+            .engine
+            .flash
+            .required_accounts(&loop_def.flash_reserve, &view)
+            .unwrap_or_else(|_| vec![loop_def.flash_reserve]);
+        let cfg = self.bot_filter_config(loop_def.loan_mint, loop_def.flash_reserve);
+        evaluate_bot_route_gates(
+            loop_def.flash_reserve,
+            loop_def.loan_mint,
+            &hops,
+            &kamino_accounts,
+            *wallet,
+            self.engine.dex.as_ref(),
+            self.engine.flash.as_ref(),
+            &view,
+            &cfg,
+            self.feed.is_healthy(),
+            self.store.is_uncertain(),
+            self.live_submit_enabled,
+        )
+    }
+
+    fn filter_gate_check_multi_hop(
+        &self,
+        route: &MultiHopRoute,
+        clock: ClockContext,
+        wallet: &Pubkey,
+    ) -> Result<(), RejectReason> {
+        let view = match self.engine.build_route_view(route, clock) {
+            Ok(view) => view,
+            Err(_) => {
+                return if self.live_submit_enabled {
+                    Err(RejectReason::StaleLeg)
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        let kamino_accounts = self
+            .engine
+            .flash
+            .required_accounts(&route.flash_reserve, &view)
+            .unwrap_or_else(|_| vec![route.flash_reserve]);
+        let cfg = self.bot_filter_config(route.loan_mint, route.flash_reserve);
+        evaluate_bot_route_gates(
+            route.flash_reserve,
+            route.loan_mint,
+            &route.hops,
+            &kamino_accounts,
+            *wallet,
+            self.engine.dex.as_ref(),
+            self.engine.flash.as_ref(),
+            &view,
+            &cfg,
+            self.feed.is_healthy(),
+            self.store.is_uncertain(),
+            self.live_submit_enabled,
+        )
     }
 
     /// Fetches every retained subscription through confirmed HTTP RPC and
@@ -1847,11 +2745,22 @@ impl Bot {
     }
 
     /// Build candidate topology from the full ranked inventory when available.
-    /// Inventory metadata only contributes edges; every candidate is later
-    /// checked against actual account state before dependency discovery/quoting.
+    /// Populates real [`PoolMechanism`] and marginal spot rates from stored pool
+    /// snapshots when hydrated, falling back to inventory venue classification.
     fn build_route_graph(&self, loops: &[ArbLoop], clock: ClockContext) -> ArbResult<RouteGraph> {
         if !self.pool_universe.is_empty() {
-            return Ok(route_graph_from_inventory(&self.pool_universe));
+            let mut accounts = HashMap::with_capacity(self.store.len());
+            for key in self.store.keys() {
+                if let Some(snapshot) = self.store.get(&key) {
+                    accounts.insert(key, snapshot);
+                }
+            }
+            let view = SnapshotView::new(clock, accounts);
+            return Ok(route_graph_from_inventory_with_view(
+                &self.pool_universe,
+                self.engine.dex.as_ref(),
+                &view,
+            ));
         }
 
         let mut graph = RouteGraph::new();
@@ -2295,6 +3204,16 @@ impl Bot {
                 }
 
                 if converged {
+                    let mut deps: HashSet<Pubkey> =
+                        Self::multi_hop_bootstrap_keys(route).into_iter().collect();
+                    deps.extend(discovered.required.iter().copied());
+                    deps.extend(discovered.optional.iter().copied());
+                    multi_hop_route_deps_registry()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(self.feed_coalescer_key())
+                        .or_default()
+                        .insert(RouteIdentity::from_route(route), deps);
                     if round_ready.len() < MAX_MULTI_HOP_READY_PER_CYCLE {
                         round_ready.push(route.clone());
                     }
@@ -2516,16 +3435,14 @@ impl Bot {
         Vec<solana_sdk::instruction::Instruction>,
         Vec<TemporaryTokenAccount>,
     )> {
-        let mut keys: Vec<Pubkey> = expected.iter().map(|(ata, _, _)| *ata).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let snapshots = self.fetcher.fetch_accounts(&keys)?;
-        let by_key: std::collections::HashMap<Pubkey, _> = snapshots
-            .into_iter()
-            .map(|snapshot| (snapshot.pubkey, snapshot))
-            .collect();
+        let by_key = resolve_wallet_token_accounts_with_cache(
+            wallet,
+            &[expected],
+            &self.store,
+            &self.ata_inventory,
+            &self.fetcher,
+        )?;
         let (setup, temporary) = validate_wallet_token_account_set(wallet, expected, &by_key)?;
-        self.ata_inventory.observe_snapshots(expected, &by_key);
         self.ata_inventory
             .ensure_setup_funded(&setup)
             .map_err(ArbError::Protocol)?;
@@ -2570,6 +3487,7 @@ impl Bot {
     /// loop pools. Returns whether the stage produced a soft error. Routes of
     /// 2 hops are skipped: they duplicate the configured 2-pool loops.
     /// Routes of 3 to 6 hops are evaluated and may be submitted on this cycle.
+    #[allow(clippy::too_many_arguments)]
     fn run_multi_hop_stage(
         &mut self,
         loops: &[ArbLoop],
@@ -2577,6 +3495,8 @@ impl Bot {
         wallet: &Pubkey,
         blockhash: &BlockhashContext,
         block_height: u64,
+        dirty_keys: &HashSet<Pubkey>,
+        all_dirty: bool,
     ) -> ArbResult<bool> {
         let mut graph_pools = 0usize;
         let mut reserve_start_count = 0usize;
@@ -2694,16 +3614,42 @@ impl Bot {
             return Ok(false);
         }
 
+        let multi_hop_full_sweep = all_dirty
+            || !routes_from_cache
+            || routes.len() <= 8
+            || self.cycle_sweep_counter % MULTI_HOP_FULL_SWEEP_INTERVAL == 1;
+        let active_routes = if multi_hop_full_sweep {
+            routes
+        } else {
+            let route_deps = multi_hop_route_deps_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&self.feed_coalescer_key())
+                .cloned()
+                .unwrap_or_default();
+            let filtered = filter_multi_hop_routes_by_dirty_keys(&routes, dirty_keys, &route_deps);
+            if filtered.is_empty() {
+                debug!(
+                    cached_routes = routes.len(),
+                    dirty_keys = dirty_keys.len(),
+                    "skipping multi-hop stage: no cached multi-hop routes affected by WS dirty keys"
+                );
+                return Ok(false);
+            }
+            filtered
+        };
+
         debug!(
             inventory_pools = self.pool_universe.len(),
             routes_from_cache,
+            multi_hop_full_sweep,
             graph_pools,
             reserve_starts = reserve_start_count,
-            candidate_routes = routes.len(),
+            candidate_routes = active_routes.len(),
             candidate_cap = MAX_MULTI_HOP_CANDIDATES,
             "route universe projected into multi-hop graph"
         );
-        let ready_routes = self.hydrate_multi_hop_routes(&routes, clock);
+        let ready_routes = self.hydrate_multi_hop_routes(&active_routes, clock);
         if ready_routes.is_empty() {
             return Ok(false);
         }
@@ -2712,12 +3658,33 @@ impl Bot {
         // store clock (oracle freshness and bundle views), not the
         // stage-start snapshot.
         let selection_clock = self.clock_from_store().unwrap_or(clock);
+        let gated_routes: Vec<MultiHopRoute> = ready_routes
+            .into_iter()
+            .filter(|route| {
+                match self.filter_gate_check_multi_hop(route, selection_clock, wallet) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        debug!(
+                            loan_mint = %route.loan_mint,
+                            flash_reserve = %route.flash_reserve,
+                            hops = route.hops.len(),
+                            reason = reason.as_str(),
+                            "multi-hop route rejected by pool-filter gate"
+                        );
+                        false
+                    }
+                }
+            })
+            .collect();
+        if gated_routes.is_empty() {
+            return Ok(false);
+        }
         let selection_result = self
             .engine
-            .select_best_multi_hop_route(&ready_routes, selection_clock);
+            .select_best_multi_hop_route(&gated_routes, selection_clock);
         let selection_funnel = self.engine.funnel_snapshot();
         info!(
-            ready_routes = ready_routes.len(),
+            ready_routes = gated_routes.len(),
             selection_routes_seen = selection_funnel.multi_hop_routes_seen,
             invalid_routes = selection_funnel.multi_hop_invalid_route,
             snapshot_rejects = selection_funnel.multi_hop_view_reject,
@@ -3541,5 +4508,756 @@ mod route_universe_graph_tests {
         assert_eq!(saturating_i128_to_i64(i128::MAX), i64::MAX);
         assert_eq!(saturating_i128_to_i64(i128::MIN), i64::MIN);
         assert_eq!(saturating_i128_to_i64(-42), -42);
+    }
+
+    fn feed_update(pubkey: Pubkey, slot: u64, write_version: u64, marker: u8) -> AccountUpdate {
+        AccountUpdate {
+            pubkey,
+            owner: Pubkey::new_unique(),
+            data: Arc::from(vec![marker; 32].into_boxed_slice()),
+            slot,
+            write_version,
+            provider: arb_types::ProviderId::new("ws-test"),
+            received_at_ns: arb_types::UnixTimestampNs(slot),
+        }
+    }
+
+    #[test]
+    fn relieve_feed_pressure_coalesces_per_pubkey_and_replays_into_store_and_dirty_keys() {
+        let store = AccountStore::new();
+        let mut coalescer = BoundedFeedCoalescer::new(8);
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+
+        let mut batches = std::collections::VecDeque::from(vec![
+            vec![
+                FeedEvent::Account(feed_update(pool_a, 10, 1, 1)),
+                FeedEvent::Account(feed_update(pool_a, 12, 1, 2)), // newer slot wins
+                FeedEvent::Slot { slot: 12 },
+            ],
+            vec![
+                FeedEvent::AccountBatch(vec![
+                    feed_update(pool_a, 11, 9, 99), // older slot must NOT overwrite 12
+                    feed_update(pool_b, 12, 1, 3),
+                ]),
+                FeedEvent::Connected {
+                    provider: "shard-0".into(),
+                },
+            ],
+        ]);
+        drain_feed_into_coalescer(
+            |_, _| Ok(batches.pop_front().unwrap_or_default()),
+            &mut coalescer,
+            &store,
+            64,
+        );
+        assert!(!store.is_uncertain());
+        assert_eq!(coalescer.buffered_key_count(), 2);
+
+        let mut dedup = DedupTracker::new();
+        let mut dirty_keys = HashSet::new();
+        let mut all_loops_dirty = false;
+        let mut applied = Vec::new();
+        replay_coalesced_events_into_store(
+            &mut coalescer,
+            &store,
+            &mut dedup,
+            &mut dirty_keys,
+            &mut all_loops_dirty,
+            |pk, _, _| applied.push(pk),
+        );
+
+        assert!(all_loops_dirty, "Connected barrier marks loops dirty");
+        assert_eq!(dirty_keys, HashSet::from([pool_a, pool_b]));
+        assert_eq!(applied.len(), 2);
+        assert_eq!(store.get(&pool_a).unwrap().data[0], 2);
+        assert_eq!(store.get(&pool_b).unwrap().data[0], 3);
+    }
+
+    #[test]
+    fn relieve_feed_pressure_preserves_disconnect_barrier_and_marks_uncertain_on_overflow() {
+        // 1. Disconnected barrier drops pre-gap updates and marks store uncertain on replay.
+        let store = AccountStore::new();
+        let mut coalescer = BoundedFeedCoalescer::new(8);
+        let stale_pool = Pubkey::new_unique();
+        let mut batches = std::collections::VecDeque::from(vec![vec![
+            FeedEvent::Account(feed_update(stale_pool, 20, 1, 7)),
+            FeedEvent::Disconnected {
+                provider: "shard-0".into(),
+                reason: "eof".into(),
+            },
+        ]]);
+        drain_feed_into_coalescer(
+            |_, _| Ok(batches.pop_front().unwrap_or_default()),
+            &mut coalescer,
+            &store,
+            64,
+        );
+        let mut dedup = DedupTracker::new();
+        let mut dirty_keys = HashSet::new();
+        let mut all_loops_dirty = false;
+        replay_coalesced_events_into_store(
+            &mut coalescer,
+            &store,
+            &mut dedup,
+            &mut dirty_keys,
+            &mut all_loops_dirty,
+            |_, _, _| {},
+        );
+        assert!(store.is_uncertain());
+        assert!(all_loops_dirty);
+        assert!(store.get(&stale_pool).is_none());
+
+        // 2. Exceeding bounded capacity marks store uncertain immediately.
+        let overflow_store = AccountStore::new();
+        let mut small_coalescer = BoundedFeedCoalescer::new(2);
+        let mut overflow_batches = std::collections::VecDeque::from(vec![vec![
+            FeedEvent::Account(feed_update(Pubkey::new_unique(), 1, 1, 1)),
+            FeedEvent::Account(feed_update(Pubkey::new_unique(), 1, 2, 2)),
+            FeedEvent::Account(feed_update(Pubkey::new_unique(), 1, 3, 3)),
+        ]]);
+        drain_feed_into_coalescer(
+            |_, _| Ok(overflow_batches.pop_front().unwrap_or_default()),
+            &mut small_coalescer,
+            &overflow_store,
+            64,
+        );
+        assert!(overflow_store.is_uncertain());
+        assert!(small_coalescer.is_empty());
+    }
+
+    struct CountingAtaFetcher {
+        provider: arb_types::ProviderId,
+        calls: std::sync::atomic::AtomicUsize,
+        snapshots: HashMap<Pubkey, arb_types::AccountSnapshot>,
+    }
+
+    impl AccountFetcher for CountingAtaFetcher {
+        fn provider_id(&self) -> &arb_types::ProviderId {
+            &self.provider
+        }
+        fn fetch_clock(&self) -> ArbResult<ClockContext> {
+            unreachable!()
+        }
+        fn fetch_accounts(&self, keys: &[Pubkey]) -> ArbResult<Vec<arb_types::AccountSnapshot>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(keys
+                .iter()
+                .filter_map(|k| self.snapshots.get(k).cloned())
+                .collect())
+        }
+        fn fetch_clock_and_accounts(
+            &self,
+            _keys: &[Pubkey],
+        ) -> ArbResult<(ClockContext, Vec<arb_types::AccountSnapshot>)> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cached_ata_inventory_skips_http_fetch_until_cache_miss_or_uncertain() {
+        let wallet = Pubkey::new_unique();
+        let cached_mint = Pubkey::new_unique();
+        let missing_mint = Pubkey::new_unique();
+        let uncached_mint = Pubkey::new_unique();
+        let token_program = spl_token::ID;
+
+        let cached_ata = derive_ata(&wallet, &cached_mint, &token_program);
+        let missing_ata = derive_ata(&wallet, &missing_mint, &token_program);
+        let uncached_ata = derive_ata(&wallet, &uncached_mint, &token_program);
+
+        let manager =
+            crate::ata_inventory::AtaInventoryManager::new(wallet, Vec::new(), Vec::new());
+        let cached_snap = wallet_token_snapshot(cached_ata, token_program, cached_mint, wallet, 1);
+        manager.observe_snapshots(
+            &[
+                (cached_ata, cached_mint, token_program),
+                (missing_ata, missing_mint, token_program),
+            ],
+            &HashMap::from([(cached_ata, cached_snap)]),
+        );
+
+        let uncached_snap =
+            wallet_token_snapshot(uncached_ata, token_program, uncached_mint, wallet, 1);
+        let fetcher = CountingAtaFetcher {
+            provider: arb_types::ProviderId::new("ata-test"),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            snapshots: HashMap::from([(uncached_ata, uncached_snap)]),
+        };
+        let store = AccountStore::new();
+
+        // Cache hit (existing + known-missing): zero HTTP fetches.
+        let cached_only = [
+            (cached_ata, cached_mint, token_program),
+            (missing_ata, missing_mint, token_program),
+        ];
+        let resolved = resolve_wallet_token_accounts_with_cache(
+            &wallet,
+            &[&cached_only],
+            &store,
+            &manager,
+            &fetcher,
+        )
+        .expect("cached resolve");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 0);
+        let (setup, _) =
+            validate_wallet_token_account_set(&wallet, &cached_only, &resolved).unwrap();
+        assert_eq!(setup.len(), 1, "missing_ata creates idempotent setup");
+
+        // Cache miss on uncached_ata: triggers 1 HTTP fetch and caches it without clobbering cached_ata.
+        let with_miss = [
+            (cached_ata, cached_mint, token_program),
+            (uncached_ata, uncached_mint, token_program),
+        ];
+        let resolved2 = resolve_wallet_token_accounts_with_cache(
+            &wallet,
+            &[&with_miss],
+            &store,
+            &manager,
+            &fetcher,
+        )
+        .expect("miss resolve");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+        assert!(resolved2.contains_key(&cached_ata));
+        assert!(resolved2.contains_key(&uncached_ata));
+
+        // Second call now hits cache for uncached_ata too (still 1 HTTP call total).
+        let _ = resolve_wallet_token_accounts_with_cache(
+            &wallet,
+            &[&with_miss],
+            &store,
+            &manager,
+            &fetcher,
+        )
+        .expect("second hit");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
+
+        // Store uncertain forces HTTP fallback.
+        store.mark_uncertain_external("ws gap");
+        let _ = resolve_wallet_token_accounts_with_cache(
+            &wallet,
+            &[&cached_only],
+            &store,
+            &manager,
+            &fetcher,
+        )
+        .expect("uncertain fallback");
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+    }
+
+    type TestPoolEntry = (Pubkey, Pubkey, PoolMechanism, (u128, u128), (u128, u128));
+
+    struct CycleTestDex {
+        program: Pubkey,
+        pools: HashMap<Pubkey, TestPoolEntry>,
+    }
+
+    impl DexAdapter for CycleTestDex {
+        fn program_id(&self) -> Pubkey {
+            self.program
+        }
+        fn mechanism(&self, pool: &Pubkey, _view: &SnapshotView) -> PoolMechanism {
+            self.pools
+                .get(pool)
+                .map(|p| p.2)
+                .unwrap_or(PoolMechanism::Unknown)
+        }
+        fn pool_mints(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<arb_types::TokenPair> {
+            let (x, y, _, _, _) = self.pools[pool];
+            Ok(arb_types::TokenPair { x, y })
+        }
+        fn discover_account_keys(
+            &self,
+            pool: &Pubkey,
+            _bootstrap: &SnapshotView,
+            _swap_for_y: SwapForY,
+        ) -> ArbResult<arb_protocol_interface::DiscoveredKeys> {
+            Ok(arb_protocol_interface::DiscoveredKeys {
+                required: vec![self.program, *pool],
+                optional: Vec::new(),
+            })
+        }
+        fn depth_profile(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            swap_for_y: SwapForY,
+        ) -> Option<arb_protocol_interface::PoolDepth> {
+            let (_, _, _, rxy, ryx) = self.pools.get(pool)?;
+            let rate = if swap_for_y == SwapForY::X_TO_Y {
+                *rxy
+            } else {
+                *ryx
+            };
+            Some(arb_protocol_interface::PoolDepth {
+                absorbable_input: 100_000_000,
+                marginal_rate: rate,
+                first_step_depth: 1_000_000,
+                step_bps: 10,
+            })
+        }
+        fn quote_exact_in(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            amount_in: u64,
+            swap_for_y: SwapForY,
+        ) -> ArbResult<arb_protocol_interface::ProtocolQuote> {
+            let (_, _, _, rxy, ryx) = self.pools[pool];
+            let (rn, rd) = if swap_for_y == SwapForY::X_TO_Y {
+                rxy
+            } else {
+                ryx
+            };
+            let out =
+                u64::try_from(u128::from(amount_in).saturating_mul(rn) / rd).unwrap_or(u64::MAX);
+            Ok(arb_protocol_interface::ProtocolQuote {
+                amount_out: out,
+                consumed_input: amount_in,
+                fee: 0,
+                fee_mint: Pubkey::default(),
+                protocol_fee: 0,
+                creator_fee: 0,
+                creator_fee_mint: Pubkey::default(),
+                creator_fee_on_output: false,
+                input_transfer_fee: 0,
+                output_transfer_fee: 0,
+                execution_price_x64: None,
+                spot_price_x64: None,
+                price_impact_bps: Some(0),
+                next_initialized_tick: None,
+                swap_for_y,
+                end_bin: None,
+                traversed_aux_accounts: Vec::new(),
+                required_accounts: Vec::new(),
+                provenance: arb_types::QuoteProvenance::from_snapshots(
+                    &view.clock,
+                    arb_types::UnixTimestampNs(0),
+                    Vec::new(),
+                ),
+            })
+        }
+        fn build_swap_instruction(
+            &self,
+            pool: &Pubkey,
+            _view: &SnapshotView,
+            _quote: &arb_protocol_interface::ProtocolQuote,
+            _min_amount_out: u64,
+            _user: &Pubkey,
+            _in: &Pubkey,
+            _out: &Pubkey,
+        ) -> ArbResult<solana_sdk::instruction::Instruction> {
+            Ok(solana_sdk::instruction::Instruction::new_with_bytes(
+                self.program,
+                pool.as_ref(),
+                Vec::new(),
+            ))
+        }
+    }
+
+    struct CycleTestFlash {
+        program: Pubkey,
+    }
+
+    impl FlashLoanSource for CycleTestFlash {
+        fn program_id(&self) -> Pubkey {
+            self.program
+        }
+        fn flash_loan_terms(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _amount: u64,
+        ) -> ArbResult<arb_protocol_interface::FlashLoanTerms> {
+            unreachable!()
+        }
+        fn build_flash_instructions(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+            _terms: &arb_protocol_interface::FlashLoanTerms,
+            _user: &Pubkey,
+            _dest: &Pubkey,
+            _repay: &Pubkey,
+            _ix: u8,
+        ) -> ArbResult<(
+            solana_sdk::instruction::Instruction,
+            solana_sdk::instruction::Instruction,
+        )> {
+            unreachable!()
+        }
+        fn required_accounts(
+            &self,
+            reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> ArbResult<Vec<Pubkey>> {
+            Ok(vec![self.program, *reserve])
+        }
+        fn flash_fee_fraction(
+            &self,
+            _reserve: &Pubkey,
+            _view: &SnapshotView,
+        ) -> Option<(u64, u64)> {
+            Some((1, 10_000))
+        }
+        fn flash_loan_max_amount(&self, _reserve: &Pubkey, _view: &SnapshotView) -> Option<u64> {
+            Some(100_000_000)
+        }
+    }
+
+    #[test]
+    fn route_graph_from_inventory_populates_real_mechanism_and_rates() {
+        let dlmm_pool = Pubkey::new_unique();
+        let clmm_pool = Pubkey::new_unique();
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+
+        let inventory = vec![
+            InventoryPool {
+                key: dlmm_pool,
+                mint_x: mint_a,
+                mint_y: mint_b,
+                dex: "Meteora-DLMM".to_string(),
+                rank: 100,
+            },
+            InventoryPool {
+                key: clmm_pool,
+                mint_x: mint_b,
+                mint_y: mint_c,
+                dex: "Raydium-CLMM".to_string(),
+                rank: 90,
+            },
+        ];
+
+        // Inventory-only path still resolves real PoolMechanism from DEX names.
+        let basic_graph = route_graph_from_inventory(&inventory);
+        assert_eq!(
+            basic_graph.edges_from(&mint_a)[0].mechanism,
+            PoolMechanism::SingleBinLadder
+        );
+        assert_eq!(
+            basic_graph.edges_from(&mint_b)[1].mechanism,
+            PoolMechanism::ConcentratedTick
+        );
+
+        // View-backed path populates both PoolMechanism and marginal rates.
+        let dex_prog = Pubkey::new_unique();
+        let dex = CycleTestDex {
+            program: dex_prog,
+            pools: HashMap::from([
+                (
+                    dlmm_pool,
+                    (
+                        mint_a,
+                        mint_b,
+                        PoolMechanism::SingleBinLadder,
+                        (2, 1),
+                        (1, 2),
+                    ),
+                ),
+                (
+                    clmm_pool,
+                    (
+                        mint_b,
+                        mint_c,
+                        PoolMechanism::ConcentratedTick,
+                        (3, 2),
+                        (2, 3),
+                    ),
+                ),
+            ]),
+        };
+        let snap = |k: Pubkey| arb_types::AccountSnapshot {
+            pubkey: k,
+            owner: dex_prog,
+            data: Arc::from(&[0u8; 32][..]),
+            slot: arb_types::Slot(10),
+            write_version: arb_types::WriteVersion(1),
+            provider: arb_types::ProviderId::new("test"),
+            received_at_ns: arb_types::UnixTimestampNs(0),
+        };
+        let view = SnapshotView::new(
+            ClockContext {
+                slot: arb_types::Slot(10),
+                epoch: 0,
+                unix_timestamp: 1,
+            },
+            HashMap::from([(dlmm_pool, snap(dlmm_pool)), (clmm_pool, snap(clmm_pool))]),
+        );
+        let graph = route_graph_from_inventory_with_view(&inventory, &dex, &view);
+        let edge_ab = &graph.edges_from(&mint_a)[0];
+        assert_eq!(edge_ab.mechanism, PoolMechanism::SingleBinLadder);
+        assert_eq!(edge_ab.marginal_rate, Some((2, 1)));
+        let edge_ba = graph
+            .edges_from(&mint_b)
+            .iter()
+            .find(|e| e.pool == dlmm_pool)
+            .unwrap();
+        assert_eq!(edge_ba.marginal_rate, Some((1, 2)));
+        let edge_bc = graph
+            .edges_from(&mint_b)
+            .iter()
+            .find(|e| e.pool == clmm_pool)
+            .unwrap();
+        assert_eq!(edge_bc.mechanism, PoolMechanism::ConcentratedTick);
+        assert_eq!(edge_bc.marginal_rate, Some((3, 2)));
+    }
+
+    #[test]
+    fn multi_hop_dirty_keys_filter_keeps_only_affected_routes_and_ignores_clock() {
+        let reserve_1 = Pubkey::new_unique();
+        let reserve_2 = Pubkey::new_unique();
+        let mint_a = Pubkey::new_unique();
+        let mint_b = Pubkey::new_unique();
+        let mint_c = Pubkey::new_unique();
+        let pool_1 = Pubkey::new_unique();
+        let pool_2 = Pubkey::new_unique();
+        let pool_3 = Pubkey::new_unique();
+        let pool_4 = Pubkey::new_unique();
+        let vault_dep = Pubkey::new_unique();
+
+        let mk_hop = |pool: Pubkey, input: Pubkey, output: Pubkey| RouteHop {
+            pool,
+            direction: LegDirection {
+                swap_for_y: SwapForY::X_TO_Y,
+                input_mint: input,
+                output_mint: output,
+            },
+        };
+        let route_1 = MultiHopRoute {
+            flash_reserve: reserve_1,
+            loan_mint: mint_a,
+            hops: vec![
+                mk_hop(pool_1, mint_a, mint_b),
+                mk_hop(pool_2, mint_b, mint_c),
+                mk_hop(pool_3, mint_c, mint_a),
+            ],
+        };
+        let route_2 = MultiHopRoute {
+            flash_reserve: reserve_2,
+            loan_mint: mint_b,
+            hops: vec![
+                mk_hop(pool_4, mint_b, mint_c),
+                mk_hop(pool_2, mint_c, mint_a),
+                mk_hop(pool_1, mint_a, mint_b),
+            ],
+        };
+        let route_3 = MultiHopRoute {
+            flash_reserve: reserve_2,
+            loan_mint: mint_c,
+            hops: vec![
+                mk_hop(Pubkey::new_unique(), mint_c, mint_b),
+                mk_hop(Pubkey::new_unique(), mint_b, mint_a),
+                mk_hop(Pubkey::new_unique(), mint_a, mint_c),
+            ],
+        };
+        let routes = vec![route_1.clone(), route_2.clone(), route_3.clone()];
+        let deps = HashMap::from([(
+            RouteIdentity::from_route(&route_3),
+            HashSet::from([vault_dep]),
+        )]);
+
+        // Clock-only dirty set selects nothing.
+        let clock_only = filter_multi_hop_routes_by_dirty_keys(
+            &routes,
+            &HashSet::from([solana_sdk::sysvar::clock::ID]),
+            &deps,
+        );
+        assert!(clock_only.is_empty());
+
+        // Pool update selects only routes containing that pool.
+        let by_pool =
+            filter_multi_hop_routes_by_dirty_keys(&routes, &HashSet::from([pool_3]), &deps);
+        assert_eq!(by_pool, vec![route_1]);
+
+        // Discovered dependency (vault/bin array) selects route_3.
+        let by_dep =
+            filter_multi_hop_routes_by_dirty_keys(&routes, &HashSet::from([vault_dep]), &deps);
+        assert_eq!(by_dep, vec![route_3]);
+    }
+
+    #[test]
+    fn bot_static_and_hot_gate_integration_enforces_token2022_and_degrades_safely_in_shadow() {
+        let reserve = Pubkey::new_unique();
+        let pool_a = Pubkey::new_unique();
+        let pool_b = Pubkey::new_unique();
+        let mint_a = arb_pool_filter::config::USDC_MINT;
+        let mint_b = arb_pool_filter::config::WSOL_MINT;
+        let dex_prog = Pubkey::new_unique();
+        let flash_prog = Pubkey::new_unique();
+        let t22 = arb_config::pins::token_2022_program_id();
+
+        let dex = CycleTestDex {
+            program: dex_prog,
+            pools: HashMap::from([
+                (
+                    pool_a,
+                    (
+                        mint_a,
+                        mint_b,
+                        PoolMechanism::ConstantProduct,
+                        (10_200, 10_000),
+                        (9_800, 10_000),
+                    ),
+                ),
+                (
+                    pool_b,
+                    (
+                        mint_a,
+                        mint_b,
+                        PoolMechanism::ConstantProduct,
+                        (9_800, 10_000),
+                        (10_200, 10_000),
+                    ),
+                ),
+            ]),
+        };
+        let flash = CycleTestFlash {
+            program: flash_prog,
+        };
+        let hops = vec![
+            RouteHop {
+                pool: pool_a,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::X_TO_Y,
+                    input_mint: mint_a,
+                    output_mint: mint_b,
+                },
+            },
+            RouteHop {
+                pool: pool_b,
+                direction: LegDirection {
+                    swap_for_y: SwapForY::Y_TO_X,
+                    input_mint: mint_b,
+                    output_mint: mint_a,
+                },
+            },
+        ];
+
+        let mut mint_bytes = vec![0u8; 82];
+        mint_bytes[44] = 6;
+        mint_bytes[45] = 1;
+        let mk_snap = |pk: Pubkey, owner: Pubkey, data: Vec<u8>| arb_types::AccountSnapshot {
+            pubkey: pk,
+            owner,
+            data: Arc::from(data.into_boxed_slice()),
+            slot: arb_types::Slot(50),
+            write_version: arb_types::WriteVersion(1),
+            provider: arb_types::ProviderId::new("test"),
+            received_at_ns: arb_types::UnixTimestampNs(0),
+        };
+
+        let cfg = FilterConfig {
+            kamino_reserves: vec![KaminoReserveAllowlistEntry {
+                mint: mint_a,
+                reserve,
+            }],
+            reject_freeze_authority: false,
+            min_depth_multiplier: 1,
+            network_fee_lamports: 0,
+            priority_fee_lamports: 0,
+            jito_tip_lamports: 0,
+            ..FilterConfig::default()
+        };
+
+        // Shadow mode degrades safely when mint/reserve snapshots are missing.
+        let empty_view = SnapshotView::new(
+            ClockContext {
+                slot: arb_types::Slot(50),
+                epoch: 0,
+                unix_timestamp: 1,
+            },
+            HashMap::new(),
+        );
+        assert!(evaluate_bot_route_gates(
+            reserve,
+            mint_a,
+            &hops,
+            &[reserve],
+            Pubkey::new_unique(),
+            &dex,
+            &flash,
+            &empty_view,
+            &cfg,
+            true,
+            false,
+            false,
+        )
+        .is_ok());
+        // LiveSubmit mode fails closed when snapshots are missing.
+        assert_eq!(
+            evaluate_bot_route_gates(
+                reserve,
+                mint_a,
+                &hops,
+                &[reserve],
+                Pubkey::new_unique(),
+                &dex,
+                &flash,
+                &empty_view,
+                &cfg,
+                true,
+                false,
+                true,
+            ),
+            Err(RejectReason::NoKaminoReserve)
+        );
+
+        // Full view passes when healthy, and rejects PermanentDelegate Token-2022 mint.
+        let mut accounts = HashMap::from([
+            (pool_a, mk_snap(pool_a, dex_prog, vec![0u8; 32])),
+            (pool_b, mk_snap(pool_b, dex_prog, vec![0u8; 32])),
+            (reserve, mk_snap(reserve, flash_prog, vec![0u8; 32])),
+            (mint_a, mk_snap(mint_a, spl_token::ID, mint_bytes.clone())),
+            (mint_b, mk_snap(mint_b, spl_token::ID, mint_bytes)),
+        ]);
+        let full_view = SnapshotView::new(empty_view.clock, accounts.clone());
+        assert!(evaluate_bot_route_gates(
+            reserve,
+            mint_a,
+            &hops,
+            &[reserve],
+            Pubkey::new_unique(),
+            &dex,
+            &flash,
+            &full_view,
+            &cfg,
+            true,
+            false,
+            true,
+        )
+        .is_ok());
+
+        let mut pd_mint = vec![0u8; 166 + 4 + 32];
+        pd_mint[44] = 6;
+        pd_mint[45] = 1;
+        pd_mint[165] = 1;
+        pd_mint[166..168].copy_from_slice(&12u16.to_le_bytes()); // PermanentDelegate
+        pd_mint[168..170].copy_from_slice(&32u16.to_le_bytes());
+        pd_mint[170..202].copy_from_slice(&Pubkey::new_unique().to_bytes());
+        accounts.insert(mint_b, mk_snap(mint_b, t22, pd_mint));
+        let bad_view = SnapshotView::new(empty_view.clock, accounts);
+        assert_eq!(
+            evaluate_bot_route_gates(
+                reserve,
+                mint_a,
+                &hops,
+                &[reserve],
+                Pubkey::new_unique(),
+                &dex,
+                &flash,
+                &bad_view,
+                &cfg,
+                true,
+                false,
+                false,
+            ),
+            Err(RejectReason::MintUnsafe)
+        );
     }
 }

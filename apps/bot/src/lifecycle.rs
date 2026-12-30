@@ -137,7 +137,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let mut cycles: u64 = 1;
     // Verify the Jito tip-account allowlist before the first execution cycle.
     // bootstrap backdates the refresh timer so this performs an immediate getTipAccounts call;
-    // the normal poll_pending path continues the configured periodic refresh afterward.
+    // the background ReconciliationWorker continues the configured periodic refresh afterward.
     bot.refresh_and_verify_jito_tip_accounts();
     let initial_had_error = match bot.run_cycle(&blockhash_source, &wallet) {
         Ok(had_error) => had_error,
@@ -156,10 +156,12 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
         return Ok(1);
     }
     if bot.bounded_run_should_exit() {
+        bot.sync_reconciliations();
         bot.log_ws_tick_summary();
         return Ok(0);
     }
     if cycle_limit_reached(cycle_limit, cycles) {
+        bot.sync_reconciliations();
         bot.log_ws_tick_summary();
         info!(cycles, "cycle limit reached; exiting");
         return Ok(0);
@@ -169,6 +171,7 @@ pub(crate) fn run(runtime: crate::bootstrap::Runtime) -> ArbResult<i32> {
     let max_events_per_tick = bot.max_feed_events_per_tick;
     loop {
         if cycle_limit_reached(cycle_limit, cycles) {
+            bot.sync_reconciliations();
             bot.log_ws_tick_summary();
             info!(cycles, "cycle limit reached; exiting");
             return Ok(0);
