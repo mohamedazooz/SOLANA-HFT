@@ -133,15 +133,19 @@ fn profitability_stage_rank(classification: &str) -> u8 {
     match classification {
         "PROFITABLE_SHADOW" => 0,
         "PROVISIONAL_PROFITABLE" => 1,
-        "UNPROFITABLE_AFTER_JITO" => 2,
-        "UNPROFITABLE_AFTER_NETWORK_FEES" => 3,
-        "UNPROFITABLE_AFTER_FLASH_FEE" => 4,
-        "UNPROFITABLE_GROSS" => 5,
-        "INSUFFICIENT_LIQUIDITY" => 6,
-        "INSUFFICIENT_BORROW_LIQUIDITY" => 7,
-        "INSUFFICIENT_WALLET_FUNDING" => 8,
-        "STALE_MARKET_DATA" => 9,
-        "OPTIMIZER_UNVERIFIED" => 10,
+        // These two classes are reached only after a positive net result
+        // clears the configured minimum; the blocker is verification/funding.
+        "OPTIMIZER_UNVERIFIED" => 2,
+        "INSUFFICIENT_WALLET_FUNDING" => 3,
+        // The remaining profitability classes follow the exact cost waterfall.
+        "UNPROFITABLE_AFTER_JITO" => 4,
+        "UNPROFITABLE_AFTER_NETWORK_FEES" => 5,
+        "UNPROFITABLE_AFTER_FLASH_FEE" => 6,
+        "UNPROFITABLE_GROSS" => 7,
+        // Non-profit terminal states rank after any measured profitability result.
+        "INSUFFICIENT_LIQUIDITY" => 8,
+        "INSUFFICIENT_BORROW_LIQUIDITY" => 9,
+        "STALE_MARKET_DATA" => 10,
         "EXACT_QUOTE_FAILED" => 11,
         "INVALID_ROUTE" => 12,
         _ => u8::MAX,
@@ -382,6 +386,17 @@ mod tests {
         }
         assert_eq!(forward.as_deref(), Some("PROVISIONAL_PROFITABLE"));
         assert_eq!(forward, reverse);
+
+        let mut positive_but_blocked = None;
+        consider_profitability_classification(
+            &mut positive_but_blocked,
+            "UNPROFITABLE_AFTER_JITO",
+        );
+        consider_profitability_classification(&mut positive_but_blocked, "OPTIMIZER_UNVERIFIED");
+        assert_eq!(
+            positive_but_blocked.as_deref(),
+            Some("OPTIMIZER_UNVERIFIED")
+        );
 
         consider_profitability_classification(&mut forward, "PROFITABLE_SHADOW");
         assert_eq!(forward.as_deref(), Some("PROFITABLE_SHADOW"));
