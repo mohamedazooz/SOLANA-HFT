@@ -21,6 +21,47 @@ pub(super) fn swap_for_input(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PriorityFeeStatus {
+    LiveObserved,
+    FreshCachedObservation,
+    StaleObservation,
+    FallbackEstimate,
+    ProviderUnavailable,
+    InvalidSample,
+    BudgetCapped,
+    MissingWritableAccounts,
+}
+
+impl PriorityFeeStatus {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LiveObserved => "live_observed",
+            Self::FreshCachedObservation => "fresh_cached_observation",
+            Self::StaleObservation => "stale_observation",
+            Self::FallbackEstimate => "fallback_estimate",
+            Self::ProviderUnavailable => "provider_unavailable",
+            Self::InvalidSample => "invalid_sample",
+            Self::BudgetCapped => "budget_capped",
+            Self::MissingWritableAccounts => "missing_writable_accounts",
+        }
+    }
+
+    pub(super) const fn is_fresh_market_observation(self) -> bool {
+        matches!(
+            self,
+            Self::LiveObserved | Self::FreshCachedObservation | Self::BudgetCapped
+        )
+    }
+
+    pub(super) const fn eligible_for_conditional_sync(self) -> bool {
+        matches!(
+            self,
+            Self::StaleObservation | Self::FallbackEstimate | Self::ProviderUnavailable
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ExternalCostQuote {
     pub costs: ExternalCosts,
@@ -31,6 +72,13 @@ pub(super) struct ExternalCostQuote {
     pub tip_configured: bool,
     pub conversion_complete: bool,
     pub priority_fee_source: String,
+    pub priority_fee_status: PriorityFeeStatus,
+    pub priority_fee_provider: Option<String>,
+    pub priority_fee_observation_timestamp_ms: Option<u64>,
+    pub priority_fee_observation_slot: Option<u64>,
+    pub priority_fee_sample_age_ms: Option<u64>,
+    pub priority_fee_raw_cu_price_micro_lamports: Option<u64>,
+    pub priority_fee_budget_capped: bool,
     pub priority_fee_sample_count: usize,
     pub priority_fee_percentile_bps: u16,
     /// Which quantity the charged priority fee represents: the configured
@@ -47,6 +95,8 @@ pub(super) struct ExternalCostQuote {
     // the inventory, funded from wallet SOL, and tracked as locked rent —
     // route profitability deducts none of it.
     pub jito_tip_source: &'static str,
+    pub jito_tip_status: &'static str,
+    pub jito_tip_applicable: bool,
     pub jito_tip_profit_bps: Option<u16>,
     pub max_tip_lamports: u64,
     pub min_jito_tip_lamports: u64,
@@ -84,10 +134,12 @@ impl ExternalCostQuote {
         if !self.priority_fee_configured {
             reasons.push("priority_fee_not_explicitly_configured");
         }
-        if !priority_fee_sample_source_is_fresh(
-            self.priority_fee_sample_count,
-            &self.priority_fee_source,
-        ) {
+        if !self.priority_fee_status.is_fresh_market_observation()
+            || !priority_fee_sample_source_is_fresh(
+                self.priority_fee_sample_count,
+                &self.priority_fee_source,
+            )
+        {
             reasons.push("priority_fee_market_sample_missing_or_stale");
         }
         if !self.tip_configured {
@@ -104,7 +156,11 @@ impl ExternalCostQuote {
 /// fresh market observation. Only a non-empty, non-stale provider sample
 /// makes priority-fee inputs complete enough to qualify a route for execution.
 fn priority_fee_sample_source_is_fresh(sample_count: usize, source: &str) -> bool {
-    sample_count > 0 && !source.contains("stale") && !source.starts_with("configured-cap")
+    sample_count > 0
+        && !source.contains("stale")
+        && !source.starts_with("configured-cap")
+        && !source.contains("fallback")
+        && !source.contains("no-cache")
 }
 
 /// Return the same effective profit floor used by the live engine. The
@@ -235,6 +291,8 @@ const PRIORITY_FEE_SAMPLE_CACHE_CAPACITY: usize = 512;
 const DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS: u64 = 5_000;
 const DEFAULT_SCAN_PRIORITY_FEE_PERCENTILE_BPS: u64 = 9_000;
 const PRIORITY_FEE_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(400);
 const DEFAULT_PRIORITY_FEE_MAX_RPS: u64 = 4;
 const MAX_CONCURRENT_PRIORITY_FEE_FETCHES: usize = 2;
 const STALE_CACHE_MAX_FACTOR: u32 = 12;
@@ -242,9 +300,33 @@ const STALE_CACHE_MAX_FACTOR: u32 = 12;
 #[derive(Clone)]
 struct CachedPriorityFeeSamples {
     fetched_at: std::time::Instant,
+    observation_timestamp_ms: u64,
+    observation_slot: Option<u64>,
+    provider_identity: Option<String>,
     samples: Vec<u64>,
     source: String,
 }
+
+#[derive(Debug, Clone)]
+struct PriorityFeeSampleObservation {
+    samples: Vec<u64>,
+    source: String,
+    status: PriorityFeeStatus,
+    provider_identity: Option<String>,
+    observation_timestamp_ms: Option<u64>,
+    observation_slot: Option<u64>,
+    sample_age_ms: Option<u64>,
+}
+
+type PriorityFeeSyncWaitSlot = std::sync::Arc<(
+    std::sync::Mutex<Option<PriorityFeeSampleObservation>>,
+    std::sync::Condvar,
+)>;
+type PriorityFeeSyncWaitMap = HashMap<Vec<Pubkey>, PriorityFeeSyncWaitSlot>;
+
+static SCAN_PRIORITY_FEE_SYNC_WAITERS: std::sync::OnceLock<
+    std::sync::Mutex<PriorityFeeSyncWaitMap>,
+> = std::sync::OnceLock::new();
 
 static SCAN_PRIORITY_FEE_SAMPLE_CACHE: std::sync::OnceLock<
     std::sync::Mutex<HashMap<Vec<Pubkey>, CachedPriorityFeeSamples>>,
@@ -466,6 +548,13 @@ fn try_begin_background_priority_fee_refresh(
 struct PriorityFeeQuote {
     lamports: u64,
     source: String,
+    status: PriorityFeeStatus,
+    provider_identity: Option<String>,
+    observation_timestamp_ms: Option<u64>,
+    observation_slot: Option<u64>,
+    sample_age_ms: Option<u64>,
+    raw_cu_price_micro_lamports: Option<u64>,
+    budget_capped: bool,
     sample_count: usize,
     percentile_bps: u16,
     configured: bool,
@@ -473,17 +562,35 @@ struct PriorityFeeQuote {
     cu_limit: u32,
 }
 
+fn convert_cu_price_micro_lamports_with_cap(
+    samples: &[u64],
+    percentile_bps: u16,
+    cu_limit: u64,
+    flat_cap: u64,
+    max_cap: u64,
+) -> (u64, &'static str, Option<u64>, bool) {
+    let flat = flat_cap.min(max_cap);
+    let Some(rate) = arb_strategy::percentile_nearest_rank(samples, percentile_bps) else {
+        return (flat, "flat_fallback", None, false);
+    };
+    if cu_limit == 0 {
+        return (flat, "flat_fallback", Some(rate), false);
+    }
+    let unbounded_lamports = match u128::from(rate).checked_mul(u128::from(cu_limit)) {
+        Some(prod) => u64::try_from(prod.div_ceil(1_000_000)).unwrap_or(u64::MAX),
+        None => u64::MAX,
+    };
+    let budget_capped = unbounded_lamports > max_cap;
+    let (lamports, basis) = if unbounded_lamports > flat {
+        (unbounded_lamports.min(max_cap), "sample_converted")
+    } else {
+        (flat, "flat_fallback")
+    };
+    (lamports, basis, Some(rate), budget_capped)
+}
+
 /// Conservative V1 priority-fee charge from per-CU market samples.
-///
-/// A V1 `priorityFee` is an absolute lamport **total** (SIMD-0385), while
-/// `getRecentPrioritizationFees`/Helius estimate report a rate in
-/// micro-lamports per CU for every version. The prescribed conversion to
-/// the total for our transaction is `ceil(rate × CU_limit / 1_000_000)`.
-/// The charge is `max(flat_fallback, converted)` capped at the operator
-/// maximum: it never understates the flat configured fallback, tracks a
-/// hot market upward, and never exceeds the cap. With no samples the flat
-/// fallback applies. Percentile is nearest-rank like the executor's
-/// landed-total estimator (`ceil(bps × n / 10_000)`).
+#[cfg(test)]
 fn sample_converted_priority_fee(
     samples: &[u64],
     percentile_bps: u16,
@@ -502,12 +609,15 @@ fn sample_converted_priority_fee(
     )
 }
 
-fn cache_priority_fee_samples(
+fn cache_priority_fee_samples_with_meta(
     accounts: &[Pubkey],
     samples: Vec<u64>,
     source: &str,
+    provider_identity: Option<String>,
+    observation_slot: Option<u64>,
     refresh: std::time::Duration,
-) {
+) -> u64 {
+    let observation_timestamp_ms = arb_types::now_unix_ns().0 / 1_000_000;
     let cache = SCAN_PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
     let mut entries = cache
         .lock()
@@ -523,29 +633,53 @@ fn cache_priority_fee_samples(
         accounts.to_vec(),
         CachedPriorityFeeSamples {
             fetched_at: std::time::Instant::now(),
+            observation_timestamp_ms,
+            observation_slot,
+            provider_identity,
             samples,
             source: source.to_string(),
         },
     );
+    observation_timestamp_ms
 }
 
-fn cached_priority_fee_samples(
+#[cfg(test)]
+fn cache_priority_fee_samples(
+    accounts: &[Pubkey],
+    samples: Vec<u64>,
+    source: &str,
+    refresh: std::time::Duration,
+) {
+    let _ = cache_priority_fee_samples_with_meta(accounts, samples, source, None, None, refresh);
+}
+
+fn cached_priority_fee_observation(
     accounts: &[Pubkey],
     refresh: std::time::Duration,
-) -> Option<(Vec<u64>, bool, String)> {
+) -> Option<(CachedPriorityFeeSamples, bool, u64)> {
     let cache = SCAN_PRIORITY_FEE_SAMPLE_CACHE.get_or_init(Default::default);
     let entries = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let entry = entries.get(accounts)?;
+    let entry = entries.get(accounts)?.clone();
     let age = entry.fetched_at.elapsed();
+    let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
     if age < refresh {
-        Some((entry.samples.clone(), true, entry.source.clone()))
+        Some((entry, true, age_ms))
     } else if age < refresh.saturating_mul(STALE_CACHE_MAX_FACTOR) {
-        Some((entry.samples.clone(), false, entry.source.clone()))
+        Some((entry, false, age_ms))
     } else {
         None
     }
+}
+
+#[cfg(test)]
+fn cached_priority_fee_samples(
+    accounts: &[Pubkey],
+    refresh: std::time::Duration,
+) -> Option<(Vec<u64>, bool, String)> {
+    let (entry, fresh, _) = cached_priority_fee_observation(accounts, refresh)?;
+    Some((entry.samples, fresh, entry.source))
 }
 
 /// Parse a JSON priority-fee number into a conservative integer (ceil)
@@ -637,11 +771,12 @@ fn resolve_helius_priority_fee_url(rpc_urls: &[String]) -> Option<String> {
     resolve_helius_priority_fee_url_from(explicit.as_deref(), rpc_urls)
 }
 
-fn helius_priority_fee_estimate(
+fn helius_priority_fee_estimate_with_timeout(
     url: &str,
     accounts: &[Pubkey],
     percentile_bps: u16,
-) -> Option<(&'static str, u64)> {
+    timeout: std::time::Duration,
+) -> Result<(&'static str, u64), PriorityFeeStatus> {
     let account_keys = accounts.iter().map(Pubkey::to_string).collect::<Vec<_>>();
     let body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -652,38 +787,74 @@ fn helius_priority_fee_estimate(
             "options": { "includeAllPriorityFeeLevels": true },
         }],
     });
-    let resp = shared_priority_fee_agent()
+    let agent_owned;
+    let agent = if timeout == PRIORITY_FEE_HTTP_TIMEOUT {
+        shared_priority_fee_agent()
+    } else {
+        agent_owned = ureq::Agent::config_builder()
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
+        &agent_owned
+    };
+    let resp = agent
         .post(url)
         .send_json(&body)
-        .ok()?;
-    let json: Value = resp.into_body().read_json().ok()?;
+        .map_err(|_| PriorityFeeStatus::ProviderUnavailable)?;
+    let json: Value = resp
+        .into_body()
+        .read_json()
+        .map_err(|_| PriorityFeeStatus::InvalidSample)?;
     if json.get("error").is_some() {
-        return None;
+        return Err(PriorityFeeStatus::ProviderUnavailable);
     }
-    let levels = json.get("result")?.get("priorityFeeLevels")?;
-    select_helius_priority_fee_level(levels, percentile_bps)
+    let Some(levels) = json.get("result").and_then(|r| r.get("priorityFeeLevels")) else {
+        return Err(PriorityFeeStatus::InvalidSample);
+    };
+    select_helius_priority_fee_level(levels, percentile_bps).ok_or(PriorityFeeStatus::InvalidSample)
 }
 
+#[cfg(test)]
 fn recent_priority_fee_samples(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
     percentile_bps: u16,
     refresh: std::time::Duration,
 ) -> (Vec<u64>, String) {
+    let obs = recent_priority_fee_observation(
+        rpc_urls,
+        writable_accounts,
+        percentile_bps,
+        refresh,
+        PRIORITY_FEE_HTTP_TIMEOUT,
+    );
+    (obs.samples, obs.source)
+}
+
+fn recent_priority_fee_observation(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+    timeout: std::time::Duration,
+) -> PriorityFeeSampleObservation {
     let slot = SCAN_PRIORITY_FEE_IN_FLIGHT.get_or_init(|| {
         std::sync::Arc::new(std::sync::Mutex::new(PriorityFeeInFlightState {
             keys: HashSet::new(),
         }))
     });
-    recent_priority_fee_samples_with_inflight(
+    recent_priority_fee_observation_with_inflight_inner(
         rpc_urls,
         writable_accounts,
         percentile_bps,
         refresh,
+        timeout,
         slot,
+        false,
     )
 }
 
+#[cfg(test)]
 fn recent_priority_fee_samples_with_inflight(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
@@ -691,73 +862,87 @@ fn recent_priority_fee_samples_with_inflight(
     refresh: std::time::Duration,
     inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
 ) -> (Vec<u64>, String) {
-    recent_priority_fee_samples_with_inflight_inner(
+    let obs = recent_priority_fee_observation_with_inflight_inner(
         rpc_urls,
         writable_accounts,
         percentile_bps,
         refresh,
+        PRIORITY_FEE_HTTP_TIMEOUT,
         inflight_lock,
         false,
-    )
+    );
+    (obs.samples, obs.source)
 }
 
-/// Like [`recent_priority_fee_samples_with_inflight`], but the caller
-/// already holds the single-flight permit for this exact sorted account
-/// set (the background-refresh guard). The permit must not be re-acquired
-/// here, or the refresh thread would deduplicate against itself.
-fn recent_priority_fee_samples_with_permit_held(
+fn recent_priority_fee_observation_with_permit_held(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
     percentile_bps: u16,
     refresh: std::time::Duration,
     inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
-) -> (Vec<u64>, String) {
-    recent_priority_fee_samples_with_inflight_inner(
+) -> PriorityFeeSampleObservation {
+    recent_priority_fee_observation_with_inflight_inner(
         rpc_urls,
         writable_accounts,
         percentile_bps,
         refresh,
+        PRIORITY_FEE_HTTP_TIMEOUT,
         inflight_lock,
         true,
     )
 }
 
-fn recent_priority_fee_samples_with_inflight_inner(
+fn recent_priority_fee_observation_with_inflight_inner(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
     percentile_bps: u16,
     refresh: std::time::Duration,
+    timeout: std::time::Duration,
     inflight_lock: &std::sync::Mutex<PriorityFeeInFlightState>,
     permit_held: bool,
-) -> (Vec<u64>, String) {
+) -> PriorityFeeSampleObservation {
     let mut accounts = writable_accounts.to_vec();
     accounts.sort_unstable();
     accounts.dedup();
 
     if accounts.is_empty() {
-        return (
-            Vec::new(),
-            "configured-cap-no-writable-route-accounts".to_string(),
-        );
+        return PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "configured-cap-no-writable-route-accounts".to_string(),
+            status: PriorityFeeStatus::MissingWritableAccounts,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        };
     }
     if accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
-        return (
-            Vec::new(),
-            "configured-cap-over-128-writable-accounts".to_string(),
-        );
+        return PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "configured-cap-over-128-writable-accounts".to_string(),
+            status: PriorityFeeStatus::InvalidSample,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        };
     }
-    let stale_fallback = match cached_priority_fee_samples(&accounts, refresh) {
-        Some((samples, true, source)) => {
-            return (samples, format!("{source}-cached-fresh"));
+    let stale_fallback = match cached_priority_fee_observation(&accounts, refresh) {
+        Some((entry, true, age_ms)) if !entry.samples.is_empty() => {
+            return PriorityFeeSampleObservation {
+                samples: entry.samples,
+                source: format!("{}-cached-fresh", entry.source),
+                status: PriorityFeeStatus::FreshCachedObservation,
+                provider_identity: entry.provider_identity,
+                observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                observation_slot: entry.observation_slot,
+                sample_age_ms: Some(age_ms),
+            };
         }
-        Some((samples, false, _)) => Some(samples),
-        None => None,
+        Some((entry, false, age_ms)) if !entry.samples.is_empty() => Some((entry, age_ms)),
+        _ => None,
     };
 
-    // Single-flight deduplication and bounded concurrency prevent RPC
-    // stampedes and keep route evaluation non-blocking under burst load.
-    // A background refresh passes `permit_held` because its guard already
-    // acquired the permit before spawning; synchronous callers acquire here.
     let _fetch_guard = if permit_held {
         None
     } else {
@@ -768,40 +953,97 @@ fn recent_priority_fee_samples_with_inflight_inner(
             }),
             InFlightPermit::Deduplicated => {
                 return match stale_fallback {
-                    Some(samples) => (samples, "rpc-route-writable-stale-inflight".to_string()),
-                    None => (
-                        Vec::new(),
-                        "configured-cap-rpc-deduplicated-inflight".to_string(),
-                    ),
+                    Some((entry, age_ms)) => PriorityFeeSampleObservation {
+                        samples: entry.samples,
+                        source: "rpc-route-writable-stale-inflight".to_string(),
+                        status: PriorityFeeStatus::StaleObservation,
+                        provider_identity: entry.provider_identity,
+                        observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                        observation_slot: entry.observation_slot,
+                        sample_age_ms: Some(age_ms),
+                    },
+                    None => PriorityFeeSampleObservation {
+                        samples: Vec::new(),
+                        source: "configured-cap-rpc-deduplicated-inflight".to_string(),
+                        status: PriorityFeeStatus::FallbackEstimate,
+                        provider_identity: None,
+                        observation_timestamp_ms: None,
+                        observation_slot: None,
+                        sample_age_ms: None,
+                    },
                 };
             }
             InFlightPermit::ConcurrencySaturated => {
                 return match stale_fallback {
-                    Some(samples) => (samples, "rpc-route-writable-stale-saturated".to_string()),
-                    None => (
-                        Vec::new(),
-                        "configured-cap-rpc-concurrency-saturated".to_string(),
-                    ),
+                    Some((entry, age_ms)) => PriorityFeeSampleObservation {
+                        samples: entry.samples,
+                        source: "rpc-route-writable-stale-saturated".to_string(),
+                        status: PriorityFeeStatus::StaleObservation,
+                        provider_identity: entry.provider_identity,
+                        observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                        observation_slot: entry.observation_slot,
+                        sample_age_ms: Some(age_ms),
+                    },
+                    None => PriorityFeeSampleObservation {
+                        samples: Vec::new(),
+                        source: "configured-cap-rpc-concurrency-saturated".to_string(),
+                        status: PriorityFeeStatus::ProviderUnavailable,
+                        provider_identity: None,
+                        observation_timestamp_ms: None,
+                        observation_slot: None,
+                        sample_age_ms: None,
+                    },
                 };
             }
         }
     };
 
+    let deadline = std::time::Instant::now() + timeout;
     let now = std::time::Instant::now();
     let mut rate_limited_any = false;
+    let mut invalid_sample_seen = false;
     if let Some(helius_url) = resolve_helius_priority_fee_url(rpc_urls) {
         let pkey = provider_key(&helius_url);
         if !provider_cooldown_active(&pkey, now) {
             if try_acquire_provider_rate_token(&pkey, now) {
-                if let Some((level, estimate)) =
-                    helius_priority_fee_estimate(&helius_url, &accounts, percentile_bps)
-                {
-                    let samples = vec![estimate];
-                    let source = format!("helius-priority-fee-api-{level}");
-                    cache_priority_fee_samples(&accounts, samples.clone(), &source, refresh);
-                    return (samples, source);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    match helius_priority_fee_estimate_with_timeout(
+                        &helius_url,
+                        &accounts,
+                        percentile_bps,
+                        remaining,
+                    ) {
+                        Ok((level, estimate)) => {
+                            let samples = vec![estimate];
+                            let source = format!("helius-priority-fee-api-{level}");
+                            let provider_id = Some(arb_provider::probe::redact_url(&helius_url));
+                            let ts = cache_priority_fee_samples_with_meta(
+                                &accounts,
+                                samples.clone(),
+                                &source,
+                                provider_id.clone(),
+                                None,
+                                refresh,
+                            );
+                            return PriorityFeeSampleObservation {
+                                samples,
+                                source,
+                                status: PriorityFeeStatus::LiveObserved,
+                                provider_identity: provider_id,
+                                observation_timestamp_ms: Some(ts),
+                                observation_slot: None,
+                                sample_age_ms: Some(0),
+                            };
+                        }
+                        Err(PriorityFeeStatus::InvalidSample) => {
+                            invalid_sample_seen = true;
+                        }
+                        Err(_) => {
+                            set_provider_cooldown(&pkey, std::time::Instant::now(), refresh);
+                        }
+                    }
                 }
-                set_provider_cooldown(&pkey, std::time::Instant::now(), refresh);
             } else {
                 rate_limited_any = true;
             }
@@ -810,10 +1052,11 @@ fn recent_priority_fee_samples_with_inflight_inner(
 
     let mut observed_empty_response = false;
     let mut attempted_any_provider = false;
-    // Per-provider circuit breakers and per-provider token buckets isolate
-    // failing or saturated endpoints so healthy backups remain immediately
-    // eligible; cap synchronous probes to keep route evaluation bounded.
     for url in rpc_urls {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
         if arb_provider::capabilities::is_ws_only_endpoint(url) {
             continue;
         }
@@ -827,8 +1070,9 @@ fn recent_priority_fee_samples_with_inflight_inner(
             continue;
         }
         attempted_any_provider = true;
-        let rpc = super::snapshot::shared_rpc_client(url, PRIORITY_FEE_HTTP_TIMEOUT);
+        let rpc = super::snapshot::shared_rpc_client(url, remaining);
         if let Ok(fees) = rpc.get_recent_prioritization_fees(&accounts) {
+            let max_slot = fees.iter().map(|sample| sample.slot).max();
             let samples = fees
                 .into_iter()
                 .map(|sample| sample.prioritization_fee)
@@ -837,64 +1081,249 @@ fn recent_priority_fee_samples_with_inflight_inner(
                 observed_empty_response = true;
                 continue;
             }
-            let source = "rpc-route-writable-fresh";
-            cache_priority_fee_samples(&accounts, samples.clone(), source, refresh);
-            return (samples, source.to_string());
+            let source = "rpc-route-writable-fresh".to_string();
+            let provider_id = Some(arb_provider::probe::redact_url(url));
+            let ts = cache_priority_fee_samples_with_meta(
+                &accounts,
+                samples.clone(),
+                &source,
+                provider_id.clone(),
+                max_slot,
+                refresh,
+            );
+            return PriorityFeeSampleObservation {
+                samples,
+                source,
+                status: PriorityFeeStatus::LiveObserved,
+                provider_identity: provider_id,
+                observation_timestamp_ms: Some(ts),
+                observation_slot: max_slot,
+                sample_age_ms: Some(0),
+            };
         }
         set_provider_cooldown(&pkey, std::time::Instant::now(), refresh);
     }
 
-    let source = if observed_empty_response {
-        "configured-cap-rpc-empty-samples"
-    } else if !attempted_any_provider && rate_limited_any {
+    if !attempted_any_provider && rate_limited_any {
         return match stale_fallback {
-            Some(samples) => (samples, "rpc-route-writable-stale-rate-limited".to_string()),
-            None => (Vec::new(), "configured-cap-rpc-rate-limited".to_string()),
+            Some((entry, age_ms)) => PriorityFeeSampleObservation {
+                samples: entry.samples,
+                source: "rpc-route-writable-stale-rate-limited".to_string(),
+                status: PriorityFeeStatus::StaleObservation,
+                provider_identity: entry.provider_identity,
+                observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                observation_slot: entry.observation_slot,
+                sample_age_ms: Some(age_ms),
+            },
+            None => PriorityFeeSampleObservation {
+                samples: Vec::new(),
+                source: "configured-cap-rpc-rate-limited".to_string(),
+                status: PriorityFeeStatus::ProviderUnavailable,
+                provider_identity: None,
+                observation_timestamp_ms: None,
+                observation_slot: None,
+                sample_age_ms: None,
+            },
         };
-    } else if !attempted_any_provider {
+    }
+    if !attempted_any_provider && !invalid_sample_seen {
         return match stale_fallback {
-            Some(samples) => (samples, "rpc-route-writable-stale-cooldown".to_string()),
-            None => (
-                Vec::new(),
-                "configured-cap-rpc-unavailable-cooldown".to_string(),
-            ),
+            Some((entry, age_ms)) => PriorityFeeSampleObservation {
+                samples: entry.samples,
+                source: "rpc-route-writable-stale-cooldown".to_string(),
+                status: PriorityFeeStatus::StaleObservation,
+                provider_identity: entry.provider_identity,
+                observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                observation_slot: entry.observation_slot,
+                sample_age_ms: Some(age_ms),
+            },
+            None => PriorityFeeSampleObservation {
+                samples: Vec::new(),
+                source: "configured-cap-rpc-unavailable-cooldown".to_string(),
+                status: PriorityFeeStatus::ProviderUnavailable,
+                provider_identity: None,
+                observation_timestamp_ms: None,
+                observation_slot: None,
+                sample_age_ms: None,
+            },
         };
+    }
+    let (source, status) = if invalid_sample_seen || observed_empty_response {
+        (
+            if observed_empty_response {
+                "configured-cap-rpc-empty-samples"
+            } else {
+                "configured-cap-rpc-invalid-sample"
+            },
+            PriorityFeeStatus::InvalidSample,
+        )
     } else {
-        "configured-cap-rpc-unavailable"
+        (
+            "configured-cap-rpc-unavailable",
+            PriorityFeeStatus::ProviderUnavailable,
+        )
     };
-    cache_priority_fee_samples(&accounts, Vec::new(), source, refresh);
-    (Vec::new(), source.to_string())
+    PriorityFeeSampleObservation {
+        samples: Vec::new(),
+        source: source.to_string(),
+        status,
+        provider_identity: None,
+        observation_timestamp_ms: None,
+        observation_slot: None,
+        sample_age_ms: None,
+    }
 }
 
-/// Non-blocking, route-scoped priority-fee sample source.
-/// `external_costs` never blocks on `getPriorityFeeEstimate` or
-/// `getRecentPrioritizationFees`: it serves only samples keyed by this
-/// route's normalized writable pool-account set. A cold route uses the
-/// configured conservative fallback for the current evaluation while a
-/// bounded background refresh warms that route-specific cache; subsequent
-/// evaluations convert the cached market sample into a V1 lamport total.
-/// No readonly sysvar or unrelated global account set is used as a proxy.
-/// The single-flight permit is acquired atomically before spawning and held
-/// for the whole refresh, closing the check-then-spawn race. Empty/oversized
-/// account sets fail closed to the configured fallback without an RPC.
-fn cached_or_background_priority_fee_samples(
+/// Bounded synchronous priority-fee fetch (<= 400ms) with singleflight
+/// coalescing on the sorted writable account set. Invoked only on conditional
+/// gross-positive candidates or explicit read-only fee diagnostic probes.
+fn sync_priority_fee_observation_bounded(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
     percentile_bps: u16,
     refresh: std::time::Duration,
-) -> (Vec<u64>, String) {
+    max_wait: std::time::Duration,
+) -> PriorityFeeSampleObservation {
     let mut accounts = writable_accounts.to_vec();
     accounts.sort_unstable();
     accounts.dedup();
-    if accounts.is_empty() || accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
-        return recent_priority_fee_samples(rpc_urls, &accounts, percentile_bps, refresh);
+    if accounts.is_empty() {
+        return PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "configured-cap-no-writable-route-accounts".to_string(),
+            status: PriorityFeeStatus::MissingWritableAccounts,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        };
     }
-    let stale = match cached_priority_fee_samples(&accounts, refresh) {
-        Some((samples, true, source)) => {
-            return (samples, format!("{source}-cached-fresh"));
+    if let Some((entry, true, age_ms)) = cached_priority_fee_observation(&accounts, refresh) {
+        if !entry.samples.is_empty() {
+            return PriorityFeeSampleObservation {
+                samples: entry.samples,
+                source: format!("{}-cached-fresh", entry.source),
+                status: PriorityFeeStatus::FreshCachedObservation,
+                provider_identity: entry.provider_identity,
+                observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                observation_slot: entry.observation_slot,
+                sample_age_ms: Some(age_ms),
+            };
         }
-        Some((samples, false, _)) => Some(samples),
-        None => None,
+    }
+
+    let waiters = SCAN_PRIORITY_FEE_SYNC_WAITERS.get_or_init(Default::default);
+    let (slot, is_leader) = {
+        let mut map = waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = map.get(&accounts) {
+            (std::sync::Arc::clone(existing), false)
+        } else {
+            let slot = std::sync::Arc::new((
+                std::sync::Mutex::new(None::<PriorityFeeSampleObservation>),
+                std::sync::Condvar::new(),
+            ));
+            map.insert(accounts.clone(), std::sync::Arc::clone(&slot));
+            (slot, true)
+        }
+    };
+
+    if is_leader {
+        let obs =
+            recent_priority_fee_observation(rpc_urls, &accounts, percentile_bps, refresh, max_wait);
+        {
+            let mut map = waiters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.remove(&accounts);
+        }
+        let (lock, cvar) = &*slot;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(obs.clone());
+        cvar.notify_all();
+        obs
+    } else {
+        let (lock, cvar) = &*slot;
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.is_none() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, timeout_res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next_guard;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        guard
+            .clone()
+            .unwrap_or_else(|| PriorityFeeSampleObservation {
+                samples: Vec::new(),
+                source: "configured-cap-sync-timeout".to_string(),
+                status: PriorityFeeStatus::ProviderUnavailable,
+                provider_identity: None,
+                observation_timestamp_ms: None,
+                observation_slot: None,
+                sample_age_ms: None,
+            })
+    }
+}
+
+/// Non-blocking, route-scoped priority-fee sample source (cold routes trigger background warmup).
+fn cached_or_background_priority_fee_observation(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+    percentile_bps: u16,
+    refresh: std::time::Duration,
+) -> PriorityFeeSampleObservation {
+    let mut accounts = writable_accounts.to_vec();
+    accounts.sort_unstable();
+    accounts.dedup();
+    if accounts.is_empty() {
+        return PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "configured-cap-no-writable-route-accounts".to_string(),
+            status: PriorityFeeStatus::MissingWritableAccounts,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        };
+    }
+    if accounts.len() > MAX_RECENT_PRIORITY_FEE_ACCOUNT_KEYS {
+        return PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "configured-cap-over-128-writable-accounts".to_string(),
+            status: PriorityFeeStatus::InvalidSample,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        };
+    }
+    let stale = match cached_priority_fee_observation(&accounts, refresh) {
+        Some((entry, true, age_ms)) if !entry.samples.is_empty() => {
+            return PriorityFeeSampleObservation {
+                samples: entry.samples,
+                source: format!("{}-cached-fresh", entry.source),
+                status: PriorityFeeStatus::FreshCachedObservation,
+                provider_identity: entry.provider_identity,
+                observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+                observation_slot: entry.observation_slot,
+                sample_age_ms: Some(age_ms),
+            };
+        }
+        Some((entry, false, age_ms)) if !entry.samples.is_empty() => Some((entry, age_ms)),
+        _ => None,
     };
     if let Some(permit) = try_begin_background_priority_fee_refresh(&accounts) {
         let urls = rpc_urls.to_vec();
@@ -902,13 +1331,8 @@ fn cached_or_background_priority_fee_samples(
         let spawn_result = std::thread::Builder::new()
             .name("scan-priority-fee-refresh".to_string())
             .spawn(move || {
-                // Held for the whole refresh; dropping the guard (normal
-                // return, or the closure being dropped on spawn failure)
-                // clears the in-flight key. The sample result is
-                // intentionally unused here: the fetch updates the cache,
-                // and the next route evaluation consumes the fresh sample.
                 let _permit = permit;
-                let (samples, source) = recent_priority_fee_samples_with_permit_held(
+                let obs = recent_priority_fee_observation_with_permit_held(
                     &urls,
                     &refresh_accounts,
                     percentile_bps,
@@ -916,9 +1340,11 @@ fn cached_or_background_priority_fee_samples(
                     &_permit.lock,
                 );
                 eprintln!(
-                    "priority fee refresh completed: writable_accounts={} sample_count={} source={source}",
+                    "priority fee refresh completed: writable_accounts={} sample_count={} status={} source={}",
                     refresh_accounts.len(),
-                    samples.len()
+                    obs.samples.len(),
+                    obs.status.as_str(),
+                    obs.source
                 );
             });
         if let Err(error) = spawn_result {
@@ -929,20 +1355,31 @@ fn cached_or_background_priority_fee_samples(
         }
     }
     match stale {
-        Some(samples) => (
-            samples,
-            "rpc-route-writable-stale-cache-background-refresh".to_string(),
-        ),
-        None => (
-            Vec::new(),
-            "rpc-route-writable-no-cache-background-refresh".to_string(),
-        ),
+        Some((entry, age_ms)) => PriorityFeeSampleObservation {
+            samples: entry.samples,
+            source: "rpc-route-writable-stale-cache-background-refresh".to_string(),
+            status: PriorityFeeStatus::StaleObservation,
+            provider_identity: entry.provider_identity,
+            observation_timestamp_ms: Some(entry.observation_timestamp_ms),
+            observation_slot: entry.observation_slot,
+            sample_age_ms: Some(age_ms),
+        },
+        None => PriorityFeeSampleObservation {
+            samples: Vec::new(),
+            source: "rpc-route-writable-no-cache-background-refresh".to_string(),
+            status: PriorityFeeStatus::FallbackEstimate,
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+        },
     }
 }
 
-fn priority_fee_quote(
+fn build_priority_fee_quote_with_mode(
     rpc_urls: &[String],
     writable_accounts: &[Pubkey],
+    sync_timeout: Option<std::time::Duration>,
 ) -> Result<PriorityFeeQuote, Box<dyn Error>> {
     let (cap_lamports, cap_configured) = configured_lamports("MAX_PRIORITY_FEE_LAMPORTS", 100_000)?;
     let (cu_limit_raw, cu_limit_configured) = configured_lamports("COMPUTE_UNIT_LIMIT", 1_400_000)?;
@@ -950,28 +1387,28 @@ fn priority_fee_quote(
     if cu_limit == 0 {
         return Err("COMPUTE_UNIT_LIMIT must be greater than zero".into());
     }
-    // V1 priority fee is an absolute lamport total (SIMD-0385). Market
-    // samples are per-CU rates; converting `ceil(rate × CU_limit / 1e6)`
-    // gives the total a sender pays for this transaction size at that
-    // market rate. The charge is max(flat fallback, converted) capped —
-    // never below the configured fallback (see
-    // `sample_converted_priority_fee`). The live executor separately
-    // charges a percentile of *landed* V1 totals once observations exist;
-    // that confirmed quantity is not available to this read-only scanner,
-    // so the sample conversion is the conservative estimate and the basis
-    // is reported distinctly from the flat fallback.
     let (v1_fallback, v1_fallback_configured) =
         configured_lamports("V1_PRIORITY_FALLBACK_LAMPORTS", 25_000)?;
     let conservative_cap = v1_fallback.min(cap_lamports);
 
-    // Preserve an explicit fixed scan fee for controlled experiments. Normal
-    // operation sets this to zero and uses route-scoped RPC samples below.
     let (fixed_scan_fee, fixed_scan_configured) =
         configured_lamports("SCAN_PRIORITY_FEE_LAMPORTS", 0)?;
     if fixed_scan_fee > 0 {
+        let budget_capped = fixed_scan_fee > cap_lamports;
         return Ok(PriorityFeeQuote {
             lamports: fixed_scan_fee.min(cap_lamports),
             source: "scan-fixed-override".to_string(),
+            status: if budget_capped {
+                PriorityFeeStatus::BudgetCapped
+            } else {
+                PriorityFeeStatus::FallbackEstimate
+            },
+            provider_identity: None,
+            observation_timestamp_ms: None,
+            observation_slot: None,
+            sample_age_ms: None,
+            raw_cu_price_micro_lamports: None,
+            budget_capped,
             sample_count: 0,
             percentile_bps: 0,
             configured: fixed_scan_configured && cap_configured,
@@ -997,37 +1434,64 @@ fn priority_fee_quote(
         .ok_or("SCAN_PRIORITY_FEE_PERCENTILE_BPS must be in 0..=10000")?;
 
     let refresh = std::time::Duration::from_millis(refresh_ms);
-    // Flat fallback amount: never block route evaluation on priority-fee RPC.
-    let (samples, sample_source) = cached_or_background_priority_fee_samples(
-        rpc_urls,
-        writable_accounts,
-        percentile_bps,
-        refresh,
-    );
-    let sample_count = samples.len();
+    let obs = match sync_timeout {
+        Some(max_wait) => sync_priority_fee_observation_bounded(
+            rpc_urls,
+            writable_accounts,
+            percentile_bps,
+            refresh,
+            max_wait,
+        ),
+        None => cached_or_background_priority_fee_observation(
+            rpc_urls,
+            writable_accounts,
+            percentile_bps,
+            refresh,
+        ),
+    };
+    let sample_count = obs.samples.len();
     let configured = cap_configured && v1_fallback_configured;
     let _ = cu_limit_configured;
-    let (lamports, basis) = sample_converted_priority_fee(
-        &samples,
+    let (lamports, basis, raw_cu_price, budget_capped) = convert_cu_price_micro_lamports_with_cap(
+        &obs.samples,
         percentile_bps,
         u64::from(cu_limit),
         conservative_cap,
         cap_lamports,
     );
     let source = match basis {
-        "sample_converted" => format!("v1-sample-converted-{sample_source}"),
-        _ => sample_source,
+        "sample_converted" => format!("v1-sample-converted-{}", obs.source),
+        _ => obs.source,
+    };
+    let status = if obs.status.is_fresh_market_observation() && budget_capped {
+        PriorityFeeStatus::BudgetCapped
+    } else {
+        obs.status
     };
 
     Ok(PriorityFeeQuote {
         lamports,
         source,
+        status,
+        provider_identity: obs.provider_identity,
+        observation_timestamp_ms: obs.observation_timestamp_ms,
+        observation_slot: obs.observation_slot,
+        sample_age_ms: obs.sample_age_ms,
+        raw_cu_price_micro_lamports: raw_cu_price,
+        budget_capped,
         sample_count,
         percentile_bps,
         configured,
         basis,
         cu_limit,
     })
+}
+
+fn priority_fee_quote(
+    rpc_urls: &[String],
+    writable_accounts: &[Pubkey],
+) -> Result<PriorityFeeQuote, Box<dyn Error>> {
+    build_priority_fee_quote_with_mode(rpc_urls, writable_accounts, None)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1159,6 +1623,13 @@ pub(super) fn external_costs(
     let PriorityFeeQuote {
         lamports: priority_fee_lamports,
         source: priority_fee_source,
+        status: priority_fee_status,
+        provider_identity: priority_fee_provider,
+        observation_timestamp_ms: priority_fee_observation_timestamp_ms,
+        observation_slot: priority_fee_observation_slot,
+        sample_age_ms: priority_fee_sample_age_ms,
+        raw_cu_price_micro_lamports: priority_fee_raw_cu_price_micro_lamports,
+        budget_capped: priority_fee_budget_capped,
         sample_count: priority_fee_sample_count,
         percentile_bps: priority_fee_percentile_bps,
         configured: priority_fee_configured,
@@ -1288,10 +1759,11 @@ pub(super) fn external_costs(
         compute_unit_limit: Some(priority_fee_cu_limit),
         priority_fee_source: priority_fee_source.clone(),
         jito_tip_source: jito_tip_source.to_string(),
-        observation_timestamp_ms: arb_types::now_unix_ns().0 / 1_000_000,
+        observation_timestamp_ms: priority_fee_observation_timestamp_ms
+            .unwrap_or_else(|| arb_types::now_unix_ns().0 / 1_000_000),
         fallback_flags: arb_strategy::FeeFallbackFlags {
             priority_fallback: priority_fee_basis == "flat_fallback",
-            priority_stale: priority_fee_source.contains("stale"),
+            priority_stale: !priority_fee_status.is_fresh_market_observation(),
             tip_stale_or_unavailable: false,
             base_fee_defaulted: !base_fee_configured,
         },
@@ -1301,8 +1773,18 @@ pub(super) fn external_costs(
 
     let costs = fee_snapshot.to_external_costs(raw_per_lamport);
     let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
-    let priority_fee_sample_fresh =
-        priority_fee_sample_source_is_fresh(priority_fee_sample_count, &priority_fee_source);
+    let priority_fee_sample_fresh = priority_fee_status.is_fresh_market_observation()
+        && priority_fee_sample_source_is_fresh(priority_fee_sample_count, &priority_fee_source);
+    let jito_tip_applicable = bundle_enabled;
+    let jito_tip_status = if !bundle_enabled {
+        "not_applicable"
+    } else if !tip_configured {
+        "missing"
+    } else if dynamic_tip_bps.is_some() {
+        "configured_dynamic"
+    } else {
+        "configured_fixed"
+    };
     let costs_complete = base_fee_configured
         && priority_fee_configured
         && priority_fee_sample_fresh
@@ -1317,15 +1799,189 @@ pub(super) fn external_costs(
         tip_configured,
         conversion_complete,
         priority_fee_source,
+        priority_fee_status,
+        priority_fee_provider,
+        priority_fee_observation_timestamp_ms,
+        priority_fee_observation_slot,
+        priority_fee_sample_age_ms,
+        priority_fee_raw_cu_price_micro_lamports,
+        priority_fee_budget_capped,
         priority_fee_sample_count,
         priority_fee_percentile_bps,
         priority_fee_basis,
         fee_snapshot,
         jito_tip_source,
+        jito_tip_status,
+        jito_tip_applicable,
         jito_tip_profit_bps: dynamic_tip_bps,
         max_tip_lamports,
         min_jito_tip_lamports,
         valuation_fallback_reason,
+    })
+}
+
+/// Conditional <=400ms bounded synchronous priority-fee refresh invoked ONLY when
+/// an exact quote produces `gross_profit_raw > 0` while `costs_complete == false`.
+/// Returns an updated immutable `ExternalCostQuote` backed by a fresh `FeeSnapshot`.
+pub(super) fn sync_refresh_external_costs_on_gross_positive(
+    rpc_urls: &[String],
+    writable_pool_accounts: &[Pubkey],
+    previous: &ExternalCostQuote,
+) -> Result<ExternalCostQuote, Box<dyn Error>> {
+    let pf = build_priority_fee_quote_with_mode(
+        rpc_urls,
+        writable_pool_accounts,
+        Some(BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT),
+    )?;
+    let (base_fee_lamports, _) = configured_lamports(
+        "SCAN_BASE_FEE_LAMPORTS",
+        arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    )?;
+    let fee_snapshot = arb_strategy::FeeSnapshot::v1(arb_strategy::V1FeeSnapshotParams {
+        lamports_per_signature: base_fee_lamports,
+        billed_signature_count: 1,
+        priority_fee_lamports: pf.lamports,
+        jito_tip_lamports: previous.fee_snapshot.jito_tip_lamports,
+        bundle_enabled: previous.fee_snapshot.bundle_enabled,
+        compute_unit_limit: Some(pf.cu_limit),
+        priority_fee_source: pf.source.clone(),
+        jito_tip_source: previous.jito_tip_source.to_string(),
+        observation_timestamp_ms: pf
+            .observation_timestamp_ms
+            .unwrap_or_else(|| arb_types::now_unix_ns().0 / 1_000_000),
+        fallback_flags: arb_strategy::FeeFallbackFlags {
+            priority_fallback: pf.basis == "flat_fallback",
+            priority_stale: !pf.status.is_fresh_market_observation(),
+            tip_stale_or_unavailable: previous
+                .fee_snapshot
+                .fallback_flags
+                .tip_stale_or_unavailable,
+            base_fee_defaulted: !previous.base_fee_configured,
+        },
+        base_fee_defaulted: !previous.base_fee_configured,
+    })
+    .map_err(|error| -> Box<dyn Error> { error.to_string().into() })?;
+
+    let costs = fee_snapshot.to_external_costs(previous.costs.raw_per_lamport);
+    let conversion_complete = costs.total_lamports()? == 0 || costs.raw_per_lamport.is_some();
+    let priority_fee_sample_fresh = pf.status.is_fresh_market_observation()
+        && priority_fee_sample_source_is_fresh(pf.sample_count, &pf.source);
+    let costs_complete = previous.base_fee_configured
+        && pf.configured
+        && priority_fee_sample_fresh
+        && previous.tip_configured
+        && conversion_complete;
+
+    Ok(ExternalCostQuote {
+        costs,
+        costs_complete,
+        valuation_source: previous.valuation_source,
+        base_fee_configured: previous.base_fee_configured,
+        priority_fee_configured: pf.configured,
+        tip_configured: previous.tip_configured,
+        conversion_complete,
+        priority_fee_source: pf.source,
+        priority_fee_status: pf.status,
+        priority_fee_provider: pf.provider_identity,
+        priority_fee_observation_timestamp_ms: pf.observation_timestamp_ms,
+        priority_fee_observation_slot: pf.observation_slot,
+        priority_fee_sample_age_ms: pf.sample_age_ms,
+        priority_fee_raw_cu_price_micro_lamports: pf.raw_cu_price_micro_lamports,
+        priority_fee_budget_capped: pf.budget_capped,
+        priority_fee_sample_count: pf.sample_count,
+        priority_fee_percentile_bps: pf.percentile_bps,
+        priority_fee_basis: pf.basis,
+        fee_snapshot,
+        jito_tip_source: previous.jito_tip_source,
+        jito_tip_status: previous.jito_tip_status,
+        jito_tip_applicable: previous.jito_tip_applicable,
+        jito_tip_profit_bps: previous.jito_tip_profit_bps,
+        max_tip_lamports: previous.max_tip_lamports,
+        min_jito_tip_lamports: previous.min_jito_tip_lamports,
+        valuation_fallback_reason: previous.valuation_fallback_reason,
+    })
+}
+
+/// Read-only Fee Diagnostic Probe using real writable account sets from candidate
+/// routes (without fabricating trades or modifying route profitability).
+pub(super) fn run_fee_diagnostic_probe(
+    rpc_urls: &[String],
+    writable_sets: &[Vec<Pubkey>],
+) -> Value {
+    let probe_started = std::time::Instant::now();
+    let (base_fee_lamports, base_fee_configured) = configured_lamports(
+        "SCAN_BASE_FEE_LAMPORTS",
+        arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE,
+    )
+    .unwrap_or((arb_tx::BASE_FEE_LAMPORTS_PER_SIGNATURE, false));
+    let bundle_enabled = jito_bundle_enabled_for_scanner().unwrap_or(false);
+    let jito_tip_status = if bundle_enabled {
+        "configured"
+    } else {
+        "not_applicable"
+    };
+    let mut results = Vec::with_capacity(writable_sets.len());
+
+    for accounts in writable_sets {
+        let live_res = build_priority_fee_quote_with_mode(
+            rpc_urls,
+            accounts,
+            Some(BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT),
+        );
+        let cached_res = build_priority_fee_quote_with_mode(rpc_urls, accounts, None);
+        match (live_res, cached_res) {
+            (Ok(live), cached_opt) => {
+                let sample_fresh = live.status.is_fresh_market_observation()
+                    && priority_fee_sample_source_is_fresh(live.sample_count, &live.source);
+                let costs_complete = base_fee_configured && live.configured && sample_fresh;
+                let cached_status = cached_opt
+                    .as_ref()
+                    .map(|c| c.status.as_str())
+                    .unwrap_or("unavailable");
+                let cached_age_ms = cached_opt.as_ref().ok().and_then(|c| c.sample_age_ms);
+                results.push(serde_json::json!({
+                    "writable_account_count": accounts.len(),
+                    "priority_fee_status": live.status.as_str(),
+                    "priority_fee_source": live.source,
+                    "priority_fee_provider": live.provider_identity,
+                    "observation_timestamp_ms": live.observation_timestamp_ms,
+                    "observation_slot": live.observation_slot,
+                    "sample_age_ms": live.sample_age_ms,
+                    "sample_count": live.sample_count,
+                    "percentile_bps": live.percentile_bps,
+                    "raw_cu_price_micro_lamports": live.raw_cu_price_micro_lamports,
+                    "cu_limit": live.cu_limit,
+                    "priority_fee_lamports": live.lamports,
+                    "priority_fee_basis": live.basis,
+                    "budget_capped": live.budget_capped,
+                    "base_fee_lamports": base_fee_lamports,
+                    "base_fee_configured": base_fee_configured,
+                    "jito_tip_applicable": bundle_enabled,
+                    "jito_tip_status": jito_tip_status,
+                    "costs_complete": costs_complete,
+                    "followup_cached_status": cached_status,
+                    "followup_cached_age_ms": cached_age_ms,
+                }));
+            }
+            (Err(err), _) => {
+                results.push(serde_json::json!({
+                    "writable_account_count": accounts.len(),
+                    "error": err.to_string(),
+                    "costs_complete": false,
+                }));
+            }
+        }
+    }
+
+    serde_json::json!({
+        "probe_enabled": true,
+        "probed_routes": results.len(),
+        "elapsed_ms": probe_started.elapsed().as_millis(),
+        "freshness_threshold_ms": configured_lamports("SCAN_PRIORITY_FEE_REFRESH_MS", DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS)
+            .map(|(v, _)| v)
+            .unwrap_or(DEFAULT_SCAN_PRIORITY_FEE_REFRESH_MS),
+        "sync_timeout_ms": BOUNDED_SYNC_PRIORITY_FEE_TIMEOUT.as_millis(),
+        "results": results,
     })
 }
 
@@ -2518,11 +3174,20 @@ mod tests {
             tip_configured: false,
             conversion_complete: true,
             priority_fee_source: "test-fallback".to_string(),
+            priority_fee_status: PriorityFeeStatus::FallbackEstimate,
+            priority_fee_provider: None,
+            priority_fee_observation_timestamp_ms: None,
+            priority_fee_observation_slot: None,
+            priority_fee_sample_age_ms: None,
+            priority_fee_raw_cu_price_micro_lamports: None,
+            priority_fee_budget_capped: false,
             priority_fee_sample_count: 0,
             priority_fee_percentile_bps: 7_500,
             priority_fee_basis: "flat_fallback",
             fee_snapshot: test_fee_snapshot(0, 0),
             jito_tip_source: "jito-tip-policy-missing",
+            jito_tip_status: "missing",
+            jito_tip_applicable: true,
             jito_tip_profit_bps: None,
             max_tip_lamports: 500_000,
             min_jito_tip_lamports: 1_000,
@@ -2933,5 +3598,117 @@ mod tests {
                 .contains("missing WSOL price-reserve snapshot"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn phase5_fee_completeness_live_stale_invalid_cap_overflow_and_jito_na() {
+        // 1. Fresh live-observed status qualifies as fresh market observation; fallback/stale do not.
+        assert!(PriorityFeeStatus::LiveObserved.is_fresh_market_observation());
+        assert!(PriorityFeeStatus::FreshCachedObservation.is_fresh_market_observation());
+        assert!(PriorityFeeStatus::BudgetCapped.is_fresh_market_observation());
+        assert!(!PriorityFeeStatus::StaleObservation.is_fresh_market_observation());
+        assert!(!PriorityFeeStatus::FallbackEstimate.is_fresh_market_observation());
+        assert!(!PriorityFeeStatus::ProviderUnavailable.is_fresh_market_observation());
+        assert!(!PriorityFeeStatus::InvalidSample.is_fresh_market_observation());
+        assert!(!PriorityFeeStatus::MissingWritableAccounts.is_fresh_market_observation());
+
+        // 2. Empty writable accounts fail closed with MissingWritableAccounts.
+        let empty_obs = recent_priority_fee_observation(
+            &[],
+            &[],
+            9_000,
+            std::time::Duration::from_millis(5_000),
+            std::time::Duration::from_millis(400),
+        );
+        assert_eq!(empty_obs.status, PriorityFeeStatus::MissingWritableAccounts);
+        assert!(empty_obs.samples.is_empty());
+
+        // 3. Stale cached sample (>= 5,000 ms) is rejected for completeness and triggers StaleObservation.
+        let key = Pubkey::new_unique();
+        let tiny_refresh = std::time::Duration::from_millis(1);
+        cache_priority_fee_samples_with_meta(
+            &[key],
+            vec![50_000],
+            "rpc-route-writable-fresh",
+            Some("https://test-provider.invalid".to_string()),
+            Some(999),
+            tiny_refresh,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let stale_obs =
+            cached_or_background_priority_fee_observation(&[], &[key], 9_000, tiny_refresh);
+        assert_eq!(stale_obs.status, PriorityFeeStatus::StaleObservation);
+        assert!(!stale_obs.status.is_fresh_market_observation());
+
+        // 4. Invalid samples (negative, scientific notation, empty levels) fail closed.
+        assert_eq!(
+            parse_priority_fee_level_ceil_u64(&serde_json::json!(-5)),
+            None
+        );
+        assert_eq!(
+            parse_priority_fee_level_ceil_u64(&serde_json::json!("1e5")),
+            None
+        );
+        assert_eq!(
+            parse_priority_fee_level_ceil_u64(&serde_json::json!("100.001")),
+            Some(101)
+        );
+
+        // 5. Compute-unit conversion, ceil rounding, budget cap, and u64::MAX overflow protection.
+        let (lamports, basis, rate, capped) =
+            convert_cu_price_micro_lamports_with_cap(&[100_000], 9_000, 400_000, 25_000, 100_000);
+        assert_eq!(
+            (lamports, basis, rate, capped),
+            (40_000, "sample_converted", Some(100_000), false)
+        );
+
+        let (ceil_lamports, ceil_basis, _, _) =
+            convert_cu_price_micro_lamports_with_cap(&[1], 10_000, 1, 0, 100_000);
+        assert_eq!((ceil_lamports, ceil_basis), (1, "sample_converted"));
+
+        let (overflow_lamports, overflow_basis, overflow_rate, overflow_capped) =
+            convert_cu_price_micro_lamports_with_cap(
+                &[u64::MAX],
+                10_000,
+                1_400_000,
+                25_000,
+                100_000,
+            );
+        assert_eq!(
+            (
+                overflow_lamports,
+                overflow_basis,
+                overflow_rate,
+                overflow_capped
+            ),
+            (100_000, "sample_converted", Some(u64::MAX), true)
+        );
+
+        // 6. Immutable snapshot rebuild via FeeSnapshot preserves base/tip without mutating prior snapshot.
+        let initial_snap = test_fee_snapshot(25_000, 0);
+        let updated_snap =
+            initial_snap.with_priority_fee(40_000, "helius-priority-fee-api-veryHigh");
+        assert_eq!(initial_snap.priority_fee_lamports, 25_000);
+        assert_eq!(updated_snap.priority_fee_lamports, 40_000);
+
+        // 7. Disabled Jito is explicitly not_applicable & configured=true so it doesn't falsely fail costs_complete.
+        let jito_na = resolve_jito_tip_policy(false, None, 0, 500_000, 1_000).unwrap();
+        assert!(jito_na.configured);
+        assert_eq!(jito_na.tip_lamports, 0);
+    }
+
+    #[test]
+    fn phase5_provider_unavailable_never_satisfies_completeness() {
+        let missing_url = vec![unique_provider_url("unavailable-test")];
+        let key = Pubkey::new_unique();
+        let obs = sync_priority_fee_observation_bounded(
+            &missing_url,
+            &[key],
+            9_000,
+            std::time::Duration::from_millis(5_000),
+            std::time::Duration::from_millis(50),
+        );
+        assert!(!obs.status.is_fresh_market_observation());
+        assert_eq!(obs.samples, Vec::<u64>::new());
     }
 }

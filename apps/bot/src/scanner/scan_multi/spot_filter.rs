@@ -313,7 +313,7 @@ impl PoolSpotTable {
     /// `Unknown` routes; `RejectNegativeSpread` routes are pruned before WS
     /// subscription and exact-quote scheduling.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn hydrate_and_screen(
+    pub(super) fn hydrate_and_screen_with_rejected(
         rpc_urls: &[String],
         pools: &[Pool],
         candidates: &mut Vec<Candidate>,
@@ -325,7 +325,7 @@ impl PoolSpotTable {
         max_slot_skew: u64,
         max_pools: usize,
         tolerance_bps: u64,
-    ) -> (Self, SpotPreScreenSummary) {
+    ) -> (Self, SpotPreScreenSummary, Vec<Candidate>) {
         let started_at = Instant::now();
         let mut table = Self::new();
         let total_routes = candidates.len();
@@ -341,6 +341,7 @@ impl PoolSpotTable {
                     prefilter_unknown: total_routes,
                     elapsed_us: u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
                 },
+                Vec::new(),
             );
         }
 
@@ -363,18 +364,19 @@ impl PoolSpotTable {
 
         let mut passed = Vec::new();
         let mut unknown = Vec::new();
-        let mut rejected_count = 0usize;
+        let mut rejected = Vec::new();
         for candidate in candidates.drain(..) {
             match table.screen_candidate_with_reserves(&candidate, reserves, tolerance_bps) {
                 PreScreenVerdict::Pass => passed.push(candidate),
                 PreScreenVerdict::Unknown => unknown.push(candidate),
                 PreScreenVerdict::RejectNegativeSpread => {
-                    rejected_count = rejected_count.saturating_add(1);
+                    rejected.push(candidate);
                 }
             }
         }
         let passed_count = passed.len();
         let unknown_count = unknown.len();
+        let rejected_count = rejected.len();
         // Unknown-verdict routes go to exact quotes anyway; spend that budget
         // deepest-first (unknown depth last) instead of in input order.
         table.sort_by_bottleneck_depth_desc(&mut unknown);
@@ -390,7 +392,7 @@ impl PoolSpotTable {
             prefilter_unknown: unknown_count,
             elapsed_us: u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
         };
-        (table, summary)
+        (table, summary, rejected)
     }
 
     /// Hydrate any newly discovered candidate pools (e.g. during periodic

@@ -1,0 +1,14 @@
+﻿scan_multi.exe : Market-data provider plan: http_rpc_providers=3, ws_feeds=2, ws_as_http_fallbacks=false
+At line:15 char:1
++ & target/release/scan_multi.exe > artifacts/phase4-20261230/curated-r ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Market-data pro...fallbacks=false:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+
+HTTP snapshot provider warmup: provider #3 status=ready failure_class=none latency_ms=1813
+HTTP snapshot provider warmup: provider #2 status=ready failure_class=none latency_ms=2028
+HTTP snapshot provider warmup: provider #1 status=ready failure_class=none latency_ms=3382
+Targeted Mainnet inventory loaded: pools=10662, Kamino reserves=10, source=local-file; full program-account discovery
+skipped; live account state will be revalidated before quote
+Curated inventory refresh complete: provenance_records=195, verified_supported=115, added_to_inventory=2,
+provenance_path=artifacts/phase4-20261230/curated_discovery_provenance.json

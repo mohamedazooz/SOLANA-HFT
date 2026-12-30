@@ -821,7 +821,11 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
     if has("marginal spread rejects the route before sizing") || has("marginal_spread_reject") {
         return ClassifiedRejection::new(RejectionStage::MarginalScreen, "marginal_spread", raw);
     }
-    if has("unsupported token-2022 extension") || has("unsupported token extension") {
+    if has("unsupported token-2022 extension")
+        || has("unsupported token extension")
+        || has("mintunsafe")
+        || has("unknowntokenextension")
+    {
         return ClassifiedRejection::new(RejectionStage::Quote, "unsupported_token_extension", raw);
     }
     if has("unsupported token program") {
@@ -989,13 +993,6 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
     if has("simulation_failed") || has("simulation failed") {
         return ClassifiedRejection::new(RejectionStage::Simulation, "simulation_failed", raw);
     }
-    if has("stale") || has("incoherent") || has("slot skew") || has("same-slot") {
-        return ClassifiedRejection::new(
-            RejectionStage::SnapshotState,
-            "stale_or_incoherent_state",
-            raw,
-        );
-    }
     if has("insufficient") && has("liquidity") {
         return ClassifiedRejection::new(RejectionStage::Quote, "insufficient_liquidity", raw);
     }
@@ -1014,6 +1011,23 @@ pub fn classify_rejection_text(raw: &str) -> ClassifiedRejection {
         return ClassifiedRejection::new(
             RejectionStage::Sizing,
             "price_impact_limit_exceeded",
+            raw,
+        );
+    }
+    // Ignore appended priority-fee provenance (`priority_fee_source=...stale-cache...`)
+    // when checking snapshot/slot staleness so sizing or quote rejections never
+    // get misclassified as stale snapshots.
+    let primary_lower = lower.split("priority_fee_source=").next().unwrap_or(&lower);
+    if primary_lower.contains("stale")
+        || primary_lower.contains("incoherent")
+        || primary_lower.contains("slot skew")
+        || primary_lower.contains("same-slot")
+        || primary_lower.contains("min_context_slot")
+        || primary_lower.contains("live account state is uncertain")
+    {
+        return ClassifiedRejection::new(
+            RejectionStage::SnapshotState,
+            "stale_or_incoherent_state",
             raw,
         );
     }
@@ -1233,5 +1247,19 @@ mod tests {
     fn snapshot_rejection_converts() {
         let e: ArbError = SnapshotRejection::Empty.into();
         assert!(matches!(e, ArbError::Snapshot(SnapshotRejection::Empty)));
+    }
+
+    #[test]
+    fn price_impact_or_sizing_with_stale_priority_fee_metadata_is_not_misclassified_as_stale_snapshot(
+    ) {
+        let jup_sol_reason = "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 36, infeasible 36, impact_rejected 36, impact_unknown 0; first failure: amount 1000000: price impact limit exceeded at loan 1000000: impacts_bps=[some(79), some(2)] limit_bps=50; bounded exact multi-hop sizing failed closed; priority_fee_source=v1-sample-converted-rpc-route-writable-stale-cache-background-refresh costs_incomplete_reasons=[\"priority_fee_market_sample_missing_or_stale\"]";
+        let classified = classify_rejection_text(jup_sol_reason);
+        assert_eq!(classified.stage, RejectionStage::Sizing);
+        assert_eq!(classified.code, "price_impact_limit_exceeded");
+
+        let quote_err_reason = "optimizer: no feasible multi-hop loan amount in [1000000, 3000000000]: evaluated 0, infeasible 1, impact_rejected 0, impact_unknown 0; first failure: amount 1000000: protocol: dlmm quote_exact_in overflow; priority_fee_source=v1-sample-converted-rpc-route-writable-stale-cache-background-refresh";
+        let classified_quote = classify_rejection_text(quote_err_reason);
+        assert_eq!(classified_quote.stage, RejectionStage::Sizing);
+        assert_eq!(classified_quote.code, "no_feasible_loan_amount");
     }
 }

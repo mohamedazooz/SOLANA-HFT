@@ -38,6 +38,31 @@ pub(super) const TIER_FIRST_QUOTE: u8 = 3;
 
 /// Seconds of waiting that improve a task's effective tier by one level.
 const AGING_INTERVAL_SECS: u64 = 5;
+/// Bounded per-market lead before a permanently busy market yields to less-served
+/// pending markets (prevents hot pairs like SOL/USDC from starving WSOL/PUMP).
+const MARKET_MONOPOLY_LEAD: u64 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(super) struct MarketPairKey {
+    pub(super) mint_a: Pubkey,
+    pub(super) mint_b: Pubkey,
+}
+
+impl MarketPairKey {
+    pub(super) fn of(candidate: &Candidate) -> Self {
+        if candidate.loan_mint <= candidate.mid_mint {
+            Self {
+                mint_a: candidate.loan_mint,
+                mint_b: candidate.mid_mint,
+            }
+        } else {
+            Self {
+                mint_a: candidate.mid_mint,
+                mint_b: candidate.loan_mint,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct DexFamily {
@@ -96,6 +121,7 @@ pub(super) enum PopOutcome {
 pub(super) struct SchedulerDispatch {
     pub(super) task: QuoteTask,
     pub(super) family: DexFamily,
+    pub(super) market: MarketPairKey,
     tier: u8,
     rank_bucket: u32,
     enqueued_at: Instant,
@@ -148,7 +174,7 @@ struct PendingTask {
 
 #[derive(Default)]
 struct FamilyState {
-    heap: BinaryHeap<Reverse<HeapEntry>>,
+    market_heaps: HashMap<MarketPairKey, BinaryHeap<Reverse<HeapEntry>>>,
     in_flight: usize,
     served: u64,
     first_seen_order: usize,
@@ -161,11 +187,21 @@ struct FamilyState {
     fast_reject_total: u64,
 }
 
+#[derive(Default)]
+struct MarketStats {
+    served: u64,
+    in_flight: usize,
+    exact_completed: u64,
+    fast_reject_total: u64,
+}
+
 const SAMPLE_CAP: usize = 4_096;
 
-/// Cross-family dispatch score: (effective tier, family in-flight, family
-/// served, family first-seen order), all ascending.
-type DispatchScore = (u8, usize, u64, usize);
+/// Cross-family + per-market dispatch score:
+/// `(monopoly_excess_bucket, effective_tier, family_in_flight, market_in_flight, market_served, family_served, family_order, Reverse(rank_bucket), seq)`
+/// all ascending. Preserves NearProfit > WS-triggered > Refresh > FirstQuote
+/// while aging and capping busy-market monopoly so starved markets advance.
+type DispatchScore = (u8, u8, usize, usize, u64, u64, usize, Reverse<u32>, u64);
 
 fn push_sample(samples: &mut Vec<u64>, value: u64) {
     if samples.len() >= SAMPLE_CAP {
@@ -186,6 +222,7 @@ pub(super) struct QuoteScheduler {
     pending: HashMap<usize, PendingTask>,
     generations: HashMap<usize, u64>,
     families: HashMap<DexFamily, FamilyState>,
+    markets: HashMap<MarketPairKey, MarketStats>,
     next_seq: u64,
     next_family_order: usize,
     in_flight_total: usize,
@@ -226,6 +263,7 @@ impl QuoteScheduler {
             pending: HashMap::new(),
             generations: HashMap::new(),
             families: HashMap::new(),
+            markets: HashMap::new(),
             next_seq: 0,
             next_family_order: 0,
             in_flight_total: 0,
@@ -249,7 +287,7 @@ impl QuoteScheduler {
             self.families.insert(
                 family,
                 FamilyState {
-                    heap: BinaryHeap::new(),
+                    market_heaps: HashMap::new(),
                     in_flight: 0,
                     served: 0,
                     first_seen_order: order,
@@ -273,36 +311,52 @@ impl QuoteScheduler {
         now: Instant,
     ) -> EnqueueOutcome {
         let route_index = task.route_index;
-        let coalescing = self.pending.contains_key(&route_index);
+        let existing_pending = self
+            .pending
+            .get(&route_index)
+            .map(|p| (p.enqueued_at, p.tier));
+        let coalescing = existing_pending.is_some();
         if !coalescing && self.pending.len() >= self.capacity {
             self.full_total = self.full_total.saturating_add(1);
             return EnqueueOutcome::Full;
         }
         let family = DexFamily::of(&task.candidate);
+        let market = MarketPairKey::of(&task.candidate);
+        self.markets.entry(market).or_default();
         let generation = {
             let gen = self.generations.entry(route_index).or_insert(0);
             *gen = gen.saturating_add(1);
             *gen
         };
+        // Preserve the original enqueue timestamp and best priority tier when
+        // coalescing so WS updates on a waiting route never reset its aging.
+        let (effective_enqueued_at, effective_tier) = match existing_pending {
+            Some((prev_enqueued_at, prev_tier)) => (prev_enqueued_at, prev_tier.min(tier)),
+            None => (now, tier),
+        };
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let family_state = self.family_mut(family);
-        family_state.heap.push(Reverse(HeapEntry {
-            tier,
-            rank_bucket,
-            seq,
-            generation,
-            route_index,
-        }));
+        family_state
+            .market_heaps
+            .entry(market)
+            .or_default()
+            .push(Reverse(HeapEntry {
+                tier: effective_tier,
+                rank_bucket,
+                seq,
+                generation,
+                route_index,
+            }));
         self.pending.insert(
             route_index,
             PendingTask {
                 task,
-                tier,
+                tier: effective_tier,
                 rank_bucket,
                 seq,
                 generation,
-                enqueued_at: now,
+                enqueued_at: effective_enqueued_at,
                 latest_update_slot,
             },
         );
@@ -350,21 +404,30 @@ impl QuoteScheduler {
         tier.saturating_sub(aging_steps)
     }
 
-    /// Peek the family's current valid top entry, discarding heap entries
-    /// whose generation no longer matches the pending payload (coalesced).
-    fn valid_top(&mut self, family: DexFamily) -> Option<HeapEntry> {
+    /// Peek the current valid top entry for `(family, market)`, discarding
+    /// heap entries whose generation no longer matches the pending payload.
+    fn valid_top_for_market(
+        &mut self,
+        family: DexFamily,
+        market: MarketPairKey,
+    ) -> Option<HeapEntry> {
         loop {
             let top = self
                 .families
                 .get(&family)
-                .and_then(|state| state.heap.peek().map(|Reverse(entry)| *entry))?;
+                .and_then(|state| state.market_heaps.get(&market))
+                .and_then(|heap| heap.peek().map(|Reverse(entry)| *entry))?;
             match self.pending.get(&top.route_index) {
                 Some(pending) if pending.generation == top.generation => return Some(top),
                 _ => {
                     self.stale_heap_entries_discarded =
                         self.stale_heap_entries_discarded.saturating_add(1);
-                    if let Some(state) = self.families.get_mut(&family) {
-                        state.heap.pop();
+                    if let Some(heap) = self
+                        .families
+                        .get_mut(&family)
+                        .and_then(|state| state.market_heaps.get_mut(&market))
+                    {
+                        heap.pop();
                     }
                 }
             }
@@ -378,43 +441,85 @@ impl QuoteScheduler {
         revisions: &[u64],
         in_flight_routes: &HashSet<usize>,
     ) -> PopOutcome {
-        // Choose the family whose top entry wins across families:
-        // (effective tier asc, family in-flight asc, family served asc,
-        // first-seen order asc). Families at their concurrency cap or with
-        // no valid pending entry are skipped this round.
-        let mut best: Option<(DexFamily, HeapEntry, DispatchScore)> = None;
+        // Choose the winning `(family, market)` entry respecting:
+        // 1. Per-family concurrency cap.
+        // 2. Anti-monopoly fairness across markets (a permanently busy market
+        //    with > MARKET_MONOPOLY_LEAD more dispatches than another pending
+        //    market yields unless NearProfit tier 0).
+        // 3. Effective tier (with aging) -> family/market in-flight ->
+        //    market served -> family served -> rank desc -> FIFO seq.
         let families: Vec<DexFamily> = self.families.keys().copied().collect();
+        let mut eligible: Vec<(DexFamily, MarketPairKey, HeapEntry)> = Vec::new();
         for family in families {
-            let (family_in_flight, family_served, family_order) = match self.families.get(&family) {
-                Some(state) if state.in_flight < self.per_family_cap => {
-                    (state.in_flight, state.served, state.first_seen_order)
-                }
-                _ => continue,
-            };
-            let Some(top) = self.valid_top(family) else {
+            let can_family = self
+                .families
+                .get(&family)
+                .is_some_and(|state| state.in_flight < self.per_family_cap);
+            if !can_family {
                 continue;
-            };
-            let score = {
-                let Some(pending) = self.pending.get(&top.route_index) else {
-                    continue;
-                };
-                (
-                    self.effective_tier(pending.tier, pending.enqueued_at, now),
-                    family_in_flight,
-                    family_served,
-                    family_order,
-                )
-            };
-            if best.as_ref().is_none_or(|(_, _, current)| score < *current) {
-                best = Some((family, top, score));
+            }
+            let market_keys: Vec<MarketPairKey> = self
+                .families
+                .get(&family)
+                .map(|state| state.market_heaps.keys().copied().collect())
+                .unwrap_or_default();
+            for market in market_keys {
+                if let Some(top) = self.valid_top_for_market(family, market) {
+                    eligible.push((family, market, top));
+                }
             }
         }
-        let Some((family, top, _)) = best else {
+        let min_pending_market_served = eligible
+            .iter()
+            .map(|(_, market, _)| self.markets.get(market).map_or(0, |m| m.served))
+            .min()
+            .unwrap_or(0);
+
+        let mut best: Option<(DexFamily, MarketPairKey, HeapEntry, DispatchScore)> = None;
+        for (family, market, top) in eligible {
+            let Some(state) = self.families.get(&family) else {
+                continue;
+            };
+            let Some(pending) = self.pending.get(&top.route_index) else {
+                continue;
+            };
+            let market_stats = self.markets.get(&market);
+            let market_served = market_stats.map_or(0, |m| m.served);
+            let market_in_flight = market_stats.map_or(0, |m| m.in_flight);
+            let effective_tier = self.effective_tier(pending.tier, pending.enqueued_at, now);
+            let monopoly_excess = u8::from(
+                effective_tier > TIER_NEAR_PROFIT_REFRESH
+                    && market_served
+                        >= min_pending_market_served.saturating_add(MARKET_MONOPOLY_LEAD),
+            );
+            let score: DispatchScore = (
+                monopoly_excess,
+                effective_tier,
+                state.in_flight,
+                market_in_flight,
+                market_served,
+                state.served,
+                state.first_seen_order,
+                Reverse(top.rank_bucket),
+                top.seq,
+            );
+            if best
+                .as_ref()
+                .is_none_or(|(_, _, _, current)| score < *current)
+            {
+                best = Some((family, market, top, score));
+            }
+        }
+        let Some((family, market, top, _)) = best else {
             return PopOutcome::Empty;
         };
         // Pop the winning heap entry and take its payload.
-        if let Some(state) = self.families.get_mut(&family) {
-            state.heap.pop();
+        if let Some(heap) = self
+            .families
+            .get_mut(&family)
+            .and_then(|state| state.market_heaps.get_mut(&market))
+        {
+            heap.pop();
         }
         let Some(pending) = self.pending.remove(&top.route_index) else {
             return PopOutcome::Obsolete {
@@ -443,11 +548,15 @@ impl QuoteScheduler {
             state.in_flight = state.in_flight.saturating_add(1);
             state.served = state.served.saturating_add(1);
         }
+        let market_entry = self.markets.entry(market).or_default();
+        market_entry.in_flight = market_entry.in_flight.saturating_add(1);
+        market_entry.served = market_entry.served.saturating_add(1);
         self.in_flight_total = self.in_flight_total.saturating_add(1);
         self.dispatched_total = self.dispatched_total.saturating_add(1);
         PopOutcome::Dispatched(Box::new(SchedulerDispatch {
             task,
             family,
+            market,
             tier: pending.tier,
             rank_bucket: pending.rank_bucket,
             enqueued_at: pending.enqueued_at,
@@ -463,6 +572,10 @@ impl QuoteScheduler {
         if let Some(state) = self.families.get_mut(&dispatch.family) {
             state.in_flight = state.in_flight.saturating_sub(1);
         }
+        if let Some(market_stats) = self.markets.get_mut(&dispatch.market) {
+            market_stats.in_flight = market_stats.in_flight.saturating_sub(1);
+            market_stats.served = market_stats.served.saturating_sub(1);
+        }
         self.in_flight_total = self.in_flight_total.saturating_sub(1);
         let generation = {
             let gen = self.generations.entry(route_index).or_insert(0);
@@ -470,14 +583,19 @@ impl QuoteScheduler {
             *gen
         };
         let family = dispatch.family;
+        let market = dispatch.market;
         if let Some(state) = self.families.get_mut(&family) {
-            state.heap.push(Reverse(HeapEntry {
-                tier: dispatch.tier,
-                rank_bucket: dispatch.rank_bucket,
-                seq: dispatch.seq,
-                generation,
-                route_index,
-            }));
+            state
+                .market_heaps
+                .entry(market)
+                .or_default()
+                .push(Reverse(HeapEntry {
+                    tier: dispatch.tier,
+                    rank_bucket: dispatch.rank_bucket,
+                    seq: dispatch.seq,
+                    generation,
+                    route_index,
+                }));
         }
         self.pending.insert(
             route_index,
@@ -503,7 +621,17 @@ impl QuoteScheduler {
         execution_us: u64,
         queue_wait_us: u64,
     ) {
-        self.record_completion_classified(family, execution_us, queue_wait_us, false);
+        let placeholder_market = MarketPairKey {
+            mint_a: Pubkey::default(),
+            mint_b: Pubkey::default(),
+        };
+        self.record_completion_classified(
+            family,
+            placeholder_market,
+            execution_us,
+            queue_wait_us,
+            false,
+        );
     }
 
     /// Record a finished worker execution, split by outcome class.
@@ -518,6 +646,7 @@ impl QuoteScheduler {
     pub(super) fn record_completion_classified(
         &mut self,
         family: DexFamily,
+        market: MarketPairKey,
         execution_us: u64,
         _queue_wait_us: u64,
         fast_reject: bool,
@@ -530,6 +659,10 @@ impl QuoteScheduler {
                 push_sample(&mut state.fast_reject_samples_us, execution_us);
                 state.fast_reject_total = state.fast_reject_total.saturating_add(1);
             }
+            if let Some(market_stats) = self.markets.get_mut(&market) {
+                market_stats.in_flight = market_stats.in_flight.saturating_sub(1);
+                market_stats.fast_reject_total = market_stats.fast_reject_total.saturating_add(1);
+            }
             self.in_flight_total = self.in_flight_total.saturating_sub(1);
             return;
         }
@@ -537,6 +670,10 @@ impl QuoteScheduler {
         if let Some(state) = self.families.get_mut(&family) {
             state.in_flight = state.in_flight.saturating_sub(1);
             push_sample(&mut state.execution_samples_us, execution_us);
+        }
+        if let Some(market_stats) = self.markets.get_mut(&market) {
+            market_stats.in_flight = market_stats.in_flight.saturating_sub(1);
+            market_stats.exact_completed = market_stats.exact_completed.saturating_add(1);
         }
         self.in_flight_total = self.in_flight_total.saturating_sub(1);
         let Some(baseline) = latency_percentile_us(&self.execution_samples_us, 50) else {
@@ -560,9 +697,12 @@ impl QuoteScheduler {
 
     /// A dispatched task never reached a worker (disconnect): free its slot
     /// without latency adaptation.
-    pub(super) fn note_dispatch_abandoned(&mut self, family: DexFamily) {
+    pub(super) fn note_dispatch_abandoned(&mut self, family: DexFamily, market: MarketPairKey) {
         if let Some(state) = self.families.get_mut(&family) {
             state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        if let Some(market_stats) = self.markets.get_mut(&market) {
+            market_stats.in_flight = market_stats.in_flight.saturating_sub(1);
         }
         self.in_flight_total = self.in_flight_total.saturating_sub(1);
     }
@@ -599,6 +739,27 @@ impl QuoteScheduler {
                 )
             })
             .collect();
+        let per_market: serde_json::Map<String, Value> = self
+            .markets
+            .iter()
+            .map(|(market, stats)| {
+                let label =
+                    super::super::curated::market_label_for_pair(market.mint_a, market.mint_b)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{}:{}", market.mint_a, market.mint_b));
+                (
+                    label,
+                    serde_json::json!({
+                        "mint_a": market.mint_a.to_string(),
+                        "mint_b": market.mint_b.to_string(),
+                        "dispatched": stats.served,
+                        "in_flight": stats.in_flight,
+                        "exact_completed": stats.exact_completed,
+                        "fast_reject_total": stats.fast_reject_total,
+                    }),
+                )
+            })
+            .collect();
         serde_json::json!({
             "pending": self.pending.len(),
             "in_flight": self.in_flight_total,
@@ -624,6 +785,7 @@ impl QuoteScheduler {
             "fast_reject_p95_us": self.fast_reject_percentile_us(95),
             "fast_reject_p99_us": self.fast_reject_percentile_us(99),
             "per_family": per_family,
+            "per_market": per_market,
         })
     }
 }
@@ -942,14 +1104,32 @@ mod tests {
         // Seed a genuine baseline.
         for _ in 0..16 {
             scheduler.in_flight_total = scheduler.in_flight_total.saturating_add(1);
-            scheduler.record_completion_classified(family, 800_000, 10, false);
+            scheduler.record_completion_classified(
+                family,
+                MarketPairKey {
+                    mint_a: Pubkey::default(),
+                    mint_b: Pubkey::default(),
+                },
+                800_000,
+                10,
+                false,
+            );
         }
         // A burst of microsecond fast-rejects must not enter the genuine
         // percentiles nor grow the AIMD window via the fast streak.
         let window_after_genuine = scheduler.window();
         for _ in 0..64 {
             scheduler.in_flight_total = scheduler.in_flight_total.saturating_add(1);
-            scheduler.record_completion_classified(family, 44, 10, true);
+            scheduler.record_completion_classified(
+                family,
+                MarketPairKey {
+                    mint_a: Pubkey::default(),
+                    mint_b: Pubkey::default(),
+                },
+                44,
+                10,
+                true,
+            );
         }
         assert_eq!(scheduler.fast_reject_total, 64);
         assert_eq!(
@@ -1037,6 +1217,75 @@ mod tests {
                 start.elapsed().as_micros(),
                 scheduler.window()
             );
+        }
+    }
+
+    #[test]
+    fn busy_market_cannot_monopolize_same_family_and_coalesce_preserves_aging() {
+        let mut scheduler = QuoteScheduler::new(128, Duration::from_secs(60), 16, 4);
+        let t0 = Instant::now();
+        let wsol = arb_pool_filter::majors::WSOL.mint;
+        let usdc = arb_pool_filter::majors::USDC.mint;
+        let pump = arb_pool_filter::majors::PUMP.mint;
+
+        let mut busy_cand = candidate("Meteora-DLMM", "Meteora-DLMM", 1_000_000);
+        busy_cand.loan_mint = wsol;
+        busy_cand.mid_mint = usdc;
+
+        let mut starved_cand = candidate("Meteora-DLMM", "Meteora-DLMM", 10);
+        starved_cand.loan_mint = wsol;
+        starved_cand.mid_mint = pump;
+
+        // Route 1 (WSOL/PUMP) enters at FirstQuote; Route 0 (SOL/USDC) is
+        // repeatedly re-triggered at WS_TRIGGERED and dispatched twice
+        // (`MARKET_MONOPOLY_LEAD = 2`).
+        scheduler.enqueue(
+            task(1, 10, starved_cand.clone()),
+            TIER_FIRST_QUOTE,
+            4,
+            0,
+            t0,
+        );
+        let revisions = vec![10u64; 2];
+        let empty = HashSet::new();
+        for rev in 1..=2 {
+            let b_task = task(0, 10, busy_cand.clone());
+            scheduler.enqueue(b_task, TIER_WS_TRIGGERED, 20, rev, t0);
+            match scheduler.pop_next(t0, &revisions, &empty) {
+                PopOutcome::Dispatched(d) => {
+                    assert_eq!(d.task.route_index, 0);
+                    scheduler.record_completion_classified(d.family, d.market, 500_000, 10, false);
+                }
+                _ => panic!("expected busy route dispatch on iteration {rev}"),
+            }
+        }
+        // Coalesce Route 1 at t0 + 4s; its aging clock must NOT reset to t0 + 4s.
+        scheduler.enqueue(
+            task(1, 10, starved_cand),
+            TIER_FIRST_QUOTE,
+            4,
+            50,
+            t0 + Duration::from_secs(4),
+        );
+        // Enqueue Route 0 again at WS_TRIGGERED; because Route 0 already leads
+        // by >= MARKET_MONOPOLY_LEAD (2 >= 0 + 2), Route 1 must dispatch next!
+        scheduler.enqueue(
+            task(0, 10, busy_cand),
+            TIER_WS_TRIGGERED,
+            20,
+            60,
+            t0 + Duration::from_secs(6),
+        );
+        match scheduler.pop_next(t0 + Duration::from_secs(6), &revisions, &empty) {
+            PopOutcome::Dispatched(d) => {
+                assert_eq!(
+                    d.task.route_index, 1,
+                    "starved market must beat monopolizing busy market"
+                );
+                // Waited since t0 (6s), NOT since coalesce time (t0 + 4s = 2s)!
+                assert!(d.task.scheduler_wait_us >= 5_500_000);
+            }
+            _ => panic!("expected starved route 1 dispatch"),
         }
     }
 }
