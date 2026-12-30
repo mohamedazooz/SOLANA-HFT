@@ -124,6 +124,40 @@ pub(super) fn curated_pair_pools(pools: &[Pool]) -> Vec<Pool> {
 }
 
 /// Map a rejection/uncertainty reason to a typed deferred subreason.
+/// Prefer the most advanced profitability stage seen across all routes
+/// touching a curated market. The classification waterfall is ordered from
+/// an independently simulated/provisional positive result down to a gross
+/// loss; unknown classes rank last. This makes the market summary independent
+/// of candidate iteration order without inventing a numeric PnL comparison.
+fn profitability_stage_rank(classification: &str) -> u8 {
+    match classification {
+        "PROFITABLE_SHADOW" => 0,
+        "PROVISIONAL_PROFITABLE" => 1,
+        "UNPROFITABLE_AFTER_JITO" => 2,
+        "UNPROFITABLE_AFTER_NETWORK_FEES" => 3,
+        "UNPROFITABLE_AFTER_FLASH_FEE" => 4,
+        "UNPROFITABLE_GROSS" => 5,
+        "INSUFFICIENT_LIQUIDITY" => 6,
+        "INSUFFICIENT_BORROW_LIQUIDITY" => 7,
+        "INSUFFICIENT_WALLET_FUNDING" => 8,
+        "STALE_MARKET_DATA" => 9,
+        "OPTIMIZER_UNVERIFIED" => 10,
+        "EXACT_QUOTE_FAILED" => 11,
+        "INVALID_ROUTE" => 12,
+        _ => u8::MAX,
+    }
+}
+
+fn consider_profitability_classification(best: &mut Option<String>, candidate: &str) {
+    let should_replace = best
+        .as_deref()
+        .map(|current| profitability_stage_rank(candidate) < profitability_stage_rank(current))
+        .unwrap_or(true);
+    if should_replace {
+        *best = Some(candidate.to_owned());
+    }
+}
+
 fn deferred_subreason(reason: &str) -> &'static str {
     let lower = reason.to_ascii_lowercase();
     if lower.contains("uncertain") || lower.contains("recovery is required") {
@@ -181,7 +215,10 @@ pub(super) fn build_market_funnels(
             }
 
             let mut exact_quote_completed = false;
+            let mut exact_quote_route_count = 0usize;
             let mut profitability: Option<String> = None;
+            let mut profitability_classifications =
+                std::collections::BTreeMap::<String, usize>::new();
             let mut marginal_rejected = false;
             let mut deferred_reason: Option<String> = None;
             for &route_index in &market_routes {
@@ -197,7 +234,12 @@ pub(super) fn build_market_funnels(
                     .and_then(Value::as_str)
                 {
                     exact_quote_completed = true;
-                    profitability = Some(classification.to_string());
+                    exact_quote_route_count = exact_quote_route_count.saturating_add(1);
+                    let count = profitability_classifications
+                        .entry(classification.to_string())
+                        .or_default();
+                    *count = count.saturating_add(1);
+                    consider_profitability_classification(&mut profitability, classification);
                     continue;
                 }
                 let reason = evaluation
@@ -296,7 +338,9 @@ pub(super) fn build_market_funnels(
                 "pools_with_first_update": pools_with_update,
                 "ws_subscriptions_confirmed": ws_confirmed,
                 "exact_quote_completed": exact_quote_completed,
+                "exact_quote_route_count": exact_quote_route_count,
                 "profitability_classification": profitability,
+                "profitability_classifications": profitability_classifications,
                 "final_state": state,
                 "final_reason": reason,
             })
@@ -318,6 +362,29 @@ mod tests {
             vault_y: Pubkey::default(),
             rank: 0,
         }
+    }
+
+    #[test]
+    fn market_profitability_summary_is_independent_of_route_order() {
+        let classifications = [
+            "UNPROFITABLE_GROSS",
+            "UNPROFITABLE_AFTER_NETWORK_FEES",
+            "PROVISIONAL_PROFITABLE",
+            "UNPROFITABLE_AFTER_JITO",
+        ];
+        let mut forward = None;
+        for classification in classifications {
+            consider_profitability_classification(&mut forward, classification);
+        }
+        let mut reverse = None;
+        for classification in classifications.into_iter().rev() {
+            consider_profitability_classification(&mut reverse, classification);
+        }
+        assert_eq!(forward.as_deref(), Some("PROVISIONAL_PROFITABLE"));
+        assert_eq!(forward, reverse);
+
+        consider_profitability_classification(&mut forward, "PROFITABLE_SHADOW");
+        assert_eq!(forward.as_deref(), Some("PROFITABLE_SHADOW"));
     }
 
     #[test]
