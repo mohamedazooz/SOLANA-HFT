@@ -1419,6 +1419,7 @@ dependencies = [
  "spl-token 7.0.0",
  "tracing",
  "tracing-subscriber",
+ "tungstenite",
  "ureq",
 ]
 

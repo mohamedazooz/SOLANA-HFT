@@ -11,7 +11,8 @@
 use crate::config::FilterConfig;
 use crate::metrics::FilterMetrics;
 use crate::types::{
-    flash_fee_raw, CandidateRoute, CurveKind, RejectReason, RouteView, BPS_ONE, PPM_ONE, Q64_ONE,
+    flash_fee_raw, CandidateRoute, CurveKind, RejectReason, RouteView, TransferFeeInfo, BPS_ONE,
+    PPM_ONE, Q64_ONE,
 };
 use crate::ws_adapter::MarketSnapshot;
 use solana_pubkey::Pubkey;
@@ -88,8 +89,11 @@ where
         if leg.spot_den == 0 || leg.spot_num == 0 {
             return Err(RejectReason::InvalidRoute);
         }
-        if leg.profile.transfer_fee_bps_for(&leg.input_mint).is_none()
-            || leg.profile.transfer_fee_bps_for(&leg.output_mint).is_none()
+        if leg.profile.transfer_fee_info_for(&leg.input_mint).is_none()
+            || leg
+                .profile
+                .transfer_fee_info_for(&leg.output_mint)
+                .is_none()
         {
             return Err(RejectReason::InvalidRoute);
         }
@@ -180,8 +184,9 @@ where
     // ---- 2. Raw spot spread gate (fast fail, Q64 checked math) ----
     // Spot prices are fee-exclusive marginals; proportional factors are
     // applied for: Kamino flash fee, each leg's venue fee, each leg's
-    // input-mint Token-2022 transfer fee, and the borrow mint's transfer
-    // fee on both the borrow and repay transfers (conservative).
+    // input-mint AND output-mint Token-2022 transfer fee (respecting
+    // `TransferFeeInfo.maximum_fee` at the current raw size), and the
+    // borrow mint's transfer fee on both borrow and repay transfers.
     let mut ratio_q64: u128 = Q64_ONE;
     let apply_ppm = |ratio: u128, fee_ppm: u32| -> Result<u128, RejectReason> {
         let keep = u128::from(PPM_ONE - fee_ppm.min(PPM_ONE));
@@ -196,24 +201,52 @@ where
         arb_math::mul_div_floor(ratio, keep, u128::from(BPS_ONE))
             .map_err(|_| RejectReason::ArithmeticOverflow)
     };
+    let apply_transfer_fee = |ratio: u128, fee: TransferFeeInfo| -> Result<u128, RejectReason> {
+        if fee.current_bps == 0 || fee.maximum_fee == 0 {
+            return Ok(ratio);
+        }
+        let amt_raw = arb_math::mul_div_floor(u128::from(amount_in), ratio, Q64_ONE)
+            .map_err(|_| RejectReason::ArithmeticOverflow)?;
+        if amt_raw == 0 {
+            return apply_bps(ratio, fee.current_bps);
+        }
+        let bps = u128::from(u32::from(fee.current_bps).min(BPS_ONE));
+        let uncapped_fee = arb_math::mul_div_ceil(amt_raw, bps, u128::from(BPS_ONE))
+            .map_err(|_| RejectReason::ArithmeticOverflow)?;
+        let max_fee = u128::from(fee.maximum_fee);
+        if uncapped_fee <= max_fee {
+            apply_bps(ratio, fee.current_bps)
+        } else if max_fee >= amt_raw {
+            Ok(0)
+        } else {
+            let keep = amt_raw - max_fee;
+            arb_math::mul_div_floor(ratio, keep, amt_raw)
+                .map_err(|_| RejectReason::ArithmeticOverflow)
+        }
+    };
     ratio_q64 = apply_ppm(ratio_q64, route.kamino.flash_fee_ppm)?;
-    // Borrow-mint transfer fee paid twice (borrow receive + repay send).
-    let borrow_fee_bps = legs[0]
+    // Borrow-mint transfer fee paid on borrow receive (and repay send at cycle end).
+    let borrow_fee = legs[0]
         .profile
-        .transfer_fee_bps_for(&route.borrow_mint)
+        .transfer_fee_info_for(&route.borrow_mint)
         .ok_or(RejectReason::InvalidRoute)?;
-    ratio_q64 = apply_bps(ratio_q64, borrow_fee_bps)?;
-    ratio_q64 = apply_bps(ratio_q64, borrow_fee_bps)?;
+    ratio_q64 = apply_transfer_fee(ratio_q64, borrow_fee)?;
     for leg in legs.iter() {
+        let input_fee = leg
+            .profile
+            .transfer_fee_info_for(&leg.input_mint)
+            .ok_or(RejectReason::InvalidRoute)?;
+        ratio_q64 = apply_transfer_fee(ratio_q64, input_fee)?;
         ratio_q64 = arb_math::mul_div_floor(ratio_q64, leg.spot_num, leg.spot_den)
             .map_err(|_| RejectReason::ArithmeticOverflow)?;
         ratio_q64 = apply_ppm(ratio_q64, leg.profile.fee_ppm)?;
-        let input_fee_bps = leg
+        let output_fee = leg
             .profile
-            .transfer_fee_bps_for(&leg.input_mint)
+            .transfer_fee_info_for(&leg.output_mint)
             .ok_or(RejectReason::InvalidRoute)?;
-        ratio_q64 = apply_bps(ratio_q64, input_fee_bps)?;
+        ratio_q64 = apply_transfer_fee(ratio_q64, output_fee)?;
     }
+    ratio_q64 = apply_transfer_fee(ratio_q64, borrow_fee)?;
     if ratio_q64 <= Q64_ONE {
         return Err(RejectReason::SpotSpreadTooThin);
     }
@@ -449,6 +482,8 @@ mod tests {
             fee_ppm,
             transfer_fee_x_bps: 0,
             transfer_fee_y_bps: 0,
+            transfer_fee_x_max: u64::MAX,
+            transfer_fee_y_max: u64::MAX,
             tick_spacing: None,
             bin_step: None,
         }
@@ -626,6 +661,86 @@ mod tests {
         let f2 = fixture();
         let legs2 = legs_cp(&f2);
         assert!(evaluate_hot_route(&route(&f2, &legs2), &f2.state, &f2.cfg, quote_103).is_ok());
+    }
+
+    #[test]
+    fn intermediate_output_transfer_fee_deducted() {
+        // Gross spot product is 2 * (51/100) = 1.02 (2% spread), minus 0.5% venue
+        // fees -> ~1.49% net. Adding a 1.6% Token-2022 transfer fee ONLY on the
+        // intermediate mint (WSOL) output of leg 0 (profile_a.transfer_fee_y_bps)
+        // must be deducted and turn the route negative (SpotSpreadTooThin).
+        let mut f = fixture();
+        f.profile_a.transfer_fee_y_bps = 160;
+        let legs = legs_cp(&f);
+        assert_eq!(
+            evaluate_hot_route(&route(&f, &legs), &f.state, &f.cfg, quote_103),
+            Err(RejectReason::SpotSpreadTooThin)
+        );
+
+        // Even when both legs agree on a smaller 0.8% WSOL transfer fee, leg 0
+        // output + leg 1 input pay 0.8% twice (~1.6% total), erasing the ~1.49%
+        // net spread (missing output_fee_bps would have passed at +0.68%).
+        let mut f2 = fixture();
+        f2.profile_a.transfer_fee_y_bps = 80;
+        f2.profile_b.transfer_fee_x_bps = 80;
+        let legs2 = legs_cp(&f2);
+        assert_eq!(
+            evaluate_hot_route(&route(&f2, &legs2), &f2.state, &f2.cfg, quote_103),
+            Err(RejectReason::SpotSpreadTooThin)
+        );
+    }
+
+    #[test]
+    fn transfer_fee_maximum_fee_cap_respected() {
+        // 500 bps (5%) on USDC would make the 1.49% net spread deeply negative if
+        // uncapped, but with maximum_fee = 1_000 raw units at amount_in = 1_000_000,
+        // each USDC transfer costs only 0.1% (~0.4% across borrow + leg0 in +
+        // leg1 out + repay), so the route stays profitable and passes.
+        let mut f = fixture();
+        f.profile_a.transfer_fee_x_bps = 500;
+        f.profile_a.transfer_fee_x_max = 1_000;
+        f.profile_b.transfer_fee_y_bps = 500;
+        f.profile_b.transfer_fee_y_max = 1_000;
+        let legs = legs_cp(&f);
+        assert!(
+            evaluate_hot_route(&route(&f, &legs), &f.state, &f.cfg, quote_103).is_ok(),
+            "capped transfer fee should leave spread positive"
+        );
+
+        // At a smaller loan size (10_000 raw units, 5% = 500 < maximum_fee = 1_000),
+        // the cap no longer binds, so the full 5% applies and rejects.
+        let mut f_small = fixture();
+        f_small.cfg.min_trade_size = 10_000;
+        f_small.cfg.candidate_loan_amount = 10_000;
+        f_small.profile_a.transfer_fee_x_bps = 500;
+        f_small.profile_a.transfer_fee_x_max = 1_000;
+        f_small.profile_b.transfer_fee_y_bps = 500;
+        f_small.profile_b.transfer_fee_y_max = 1_000;
+        let legs_small = legs_cp(&f_small);
+        assert_eq!(
+            evaluate_hot_route(
+                &route(&f_small, &legs_small),
+                &f_small.state,
+                &f_small.cfg,
+                quote_103
+            ),
+            Err(RejectReason::SpotSpreadTooThin)
+        );
+
+        // maximum_fee == 0 caps the transfer fee to 0 regardless of current_bps.
+        let mut f_zero = fixture();
+        f_zero.profile_a.transfer_fee_x_bps = 5_000;
+        f_zero.profile_a.transfer_fee_x_max = 0;
+        f_zero.profile_b.transfer_fee_y_bps = 5_000;
+        f_zero.profile_b.transfer_fee_y_max = 0;
+        let legs_zero = legs_cp(&f_zero);
+        assert!(evaluate_hot_route(
+            &route(&f_zero, &legs_zero),
+            &f_zero.state,
+            &f_zero.cfg,
+            quote_103
+        )
+        .is_ok());
     }
 
     #[test]

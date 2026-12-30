@@ -170,6 +170,10 @@ impl Engine {
             priority_fee_lamports,
             heap_size: None,
         };
+        let traversed_aux_counts = [
+            plan.leg_a.traversed_aux_accounts.len(),
+            plan.leg_b.traversed_aux_accounts.len(),
+        ];
         let (mut sealed, mut execution_risk, mut measured_simulation) = self.seal_for_execution(
             &accounts.user,
             &composed,
@@ -177,6 +181,7 @@ impl Engine {
             blockhash.hash,
             &constraints,
             effective_staleness,
+            &traversed_aux_counts,
         )?;
         execution_risk.min_net_profit_raw = min_required_profit_raw;
 
@@ -284,6 +289,56 @@ impl Engine {
             );
         }
 
+        let fallback_built = if self.executor.bundle_dispatcher.is_some() && tip.is_some() {
+            let fallback_fee_snapshot = fee_snapshot.with_jito_tip(0, "tip-free-rpc-fallback");
+            let fallback_costs = fallback_fee_snapshot.to_external_costs(raw_per_lamport);
+            let mut fallback_plan = plan.clone();
+            fallback_plan.reprice_external_costs(&fallback_costs)?;
+            let (fb_min_out_a, fb_min_out_b) = limits.closing_min_outputs(&fallback_plan)?;
+            let fb_composed = compose_flash_arb_with_options(
+                self.flash.as_ref(),
+                self.dex.as_ref(),
+                &view,
+                &fallback_plan,
+                accounts,
+                &constraints,
+                priority_fee_lamports,
+                None,
+                fb_min_out_a,
+                fb_min_out_b,
+                ComposeOptions {
+                    lamports_per_signature: self.lamports_per_signature,
+                    max_lamports_per_signature: self.max_lamports_per_signature,
+                    dont_front_account: None,
+                },
+            )?;
+            arb_tx::validate_fee_snapshot(
+                &fallback_fee_snapshot,
+                &fb_composed,
+                &accounts.user,
+                self.lamports_per_signature,
+                self.max_lamports_per_signature,
+            )?;
+            let fb_sealed = seal_message_v1(
+                &accounts.user,
+                &fb_composed.instructions,
+                &budget,
+                blockhash.hash,
+                &constraints,
+            )?;
+            Some((fb_composed, fb_sealed))
+        } else {
+            None
+        };
+        let fallback_envelope = fallback_built
+            .as_ref()
+            .map(|(c, s)| crate::FallbackEnvelope {
+                composed: c,
+                sealed: s,
+            });
+        let pool_statuses =
+            self.pool_verification_statuses(&[plan.loop_def.pool_a, plan.loop_def.pool_b], &view);
+
         let compose_simulate_elapsed_ns =
             u64::try_from(compose_sim_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let sign_send_started = std::time::Instant::now();
@@ -293,6 +348,8 @@ impl Engine {
             clock.slot.0,
             &composed,
             &sealed,
+            fallback_envelope,
+            &pool_statuses,
             blockhash,
             block_height,
             &execution_risk,
@@ -598,9 +655,152 @@ mod tests {
         }
     }
 
+    struct StatusOverrideDex {
+        inner: Arc<dyn DexAdapter>,
+        status: arb_protocol_interface::AdapterVerificationStatus,
+    }
+
+    impl DexAdapter for StatusOverrideDex {
+        fn program_id(&self) -> Pubkey {
+            self.inner.program_id()
+        }
+        fn verification_status(&self) -> arb_protocol_interface::AdapterVerificationStatus {
+            self.status
+        }
+        fn mechanism(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+        ) -> arb_protocol_interface::PoolMechanism {
+            self.inner.mechanism(pool, view)
+        }
+        fn pool_mints(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+        ) -> ArbResult<arb_types::TokenPair> {
+            self.inner.pool_mints(pool, view)
+        }
+        fn mint_identity(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            mint: &Pubkey,
+        ) -> ArbResult<arb_protocol_interface::MintIdentity> {
+            self.inner.mint_identity(pool, view, mint)
+        }
+        fn discover_account_keys(
+            &self,
+            pool: &Pubkey,
+            bootstrap: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+        ) -> ArbResult<arb_protocol_interface::DiscoveredKeys> {
+            self.inner
+                .discover_account_keys(pool, bootstrap, swap_for_y)
+        }
+        fn quote_exact_in(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            amount_in: u64,
+            swap_for_y: arb_types::SwapForY,
+        ) -> ArbResult<arb_protocol_interface::ProtocolQuote> {
+            self.inner.quote_exact_in(pool, view, amount_in, swap_for_y)
+        }
+        fn depth_profile(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+        ) -> Option<arb_protocol_interface::PoolDepth> {
+            self.inner.depth_profile(pool, view, swap_for_y)
+        }
+        fn depth_boundaries(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+        ) -> Option<Vec<arb_protocol_interface::DepthBoundary>> {
+            self.inner.depth_boundaries(pool, view, swap_for_y)
+        }
+        fn swap_boundary_capacities(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+            out: &mut [u128; 4],
+        ) -> usize {
+            self.inner
+                .swap_boundary_capacities(pool, view, swap_for_y, out)
+        }
+        fn swap_boundary_capacities_into(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+            out: &mut [u128],
+        ) -> arb_protocol_interface::BoundaryFill {
+            self.inner
+                .swap_boundary_capacities_into(pool, view, swap_for_y, out)
+        }
+        fn analytic_curve_profile(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+        ) -> Option<arb_protocol_interface::AnalyticCurveProfile> {
+            self.inner.analytic_curve_profile(pool, view, swap_for_y)
+        }
+        fn analytic_curve_profile_rejection_reason(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            swap_for_y: arb_types::SwapForY,
+        ) -> Option<String> {
+            self.inner
+                .analytic_curve_profile_rejection_reason(pool, view, swap_for_y)
+        }
+        fn build_swap_instruction(
+            &self,
+            pool: &Pubkey,
+            view: &SnapshotView,
+            quote: &arb_protocol_interface::ProtocolQuote,
+            min_amount_out: u64,
+            user: &Pubkey,
+            user_token_in: &Pubkey,
+            user_token_out: &Pubkey,
+        ) -> ArbResult<solana_instruction::Instruction> {
+            self.inner.build_swap_instruction(
+                pool,
+                view,
+                quote,
+                min_amount_out,
+                user,
+                user_token_in,
+                user_token_out,
+            )
+        }
+    }
+
     fn build_engine(shadow: bool) -> Harness {
-        let dex: Arc<dyn DexAdapter> =
+        let base_dex: Arc<dyn DexAdapter> =
             Arc::new(arb_meteora_dlmm::MeteoraDlmmAdapter::mainnet(0).expect("adapter"));
+        let (dex, dex_router): (
+            Arc<dyn DexAdapter>,
+            Option<Arc<arb_protocol_interface::MultiDexRouter>>,
+        ) = if shadow {
+            (base_dex, None)
+        } else {
+            let live_dex: Arc<dyn DexAdapter> = Arc::new(StatusOverrideDex {
+                inner: base_dex,
+                status: arb_protocol_interface::AdapterVerificationStatus::LiveApproved,
+            });
+            let router = Arc::new(
+                arb_protocol_interface::MultiDexRouter::new(vec![live_dex])
+                    .expect("single-adapter router"),
+            );
+            (router.clone() as Arc<dyn DexAdapter>, Some(router))
+        };
         let flash: Arc<dyn FlashLoanSource> =
             Arc::new(arb_kamino_klend::KaminoKlendAdapter::mainnet(0));
 
@@ -821,7 +1021,10 @@ mod tests {
             })
         };
 
-        let engine = Engine::new(dex, flash, store, risk, strategy, executor, Vec::new());
+        let mut engine = Engine::new(dex, flash, store, risk, strategy, executor, Vec::new());
+        if let Some(router) = dex_router {
+            engine = engine.with_dex_router(router);
+        }
 
         let accounts = FlashArbAccounts {
             user: Pubkey::new_unique(),
@@ -1210,6 +1413,107 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
     }
+
+    #[test]
+    fn cu_cache_hit_skips_duplicate_exploratory_probe_simulation() {
+        let h = build_engine(true);
+        let bh = MockBlockhashSource;
+
+        let first = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect("first measured cycle")
+            .report
+            .expect("profitable fixture");
+        assert_eq!(first.measured_cu_limit, 395_000);
+        assert_eq!(
+            h.sim_calls.load(Ordering::SeqCst),
+            2,
+            "cold route runs ceiling probe + tuned verification simulation"
+        );
+        assert_eq!(h.engine.cu_estimate_cache.stats(), (0, 1, 1));
+
+        let second = h
+            .engine
+            .run_once(
+                &h.loop_def,
+                h.clock,
+                &h.accounts,
+                &bh.latest_blockhash().unwrap(),
+                2,
+            )
+            .expect("warm measured cycle")
+            .report
+            .expect("profitable fixture");
+        assert_eq!(second.measured_cu_limit, 395_000);
+        assert_eq!(
+            h.sim_calls.load(Ordering::SeqCst),
+            3,
+            "warm route must skip the duplicate exploratory ceiling probe"
+        );
+        assert_eq!(h.engine.cu_estimate_cache.stats(), (1, 1, 1));
+    }
+
+    #[test]
+    fn canary_cycle_rejects_unverified_adapter_via_multi_dex_router_while_shadow_allows() {
+        // Shadow (SimulateOnly) with Unverified MeteoraDlmmAdapter inside MultiDexRouter succeeds.
+        let mut h_shadow = build_engine(true);
+        let router = Arc::new(
+            arb_protocol_interface::MultiDexRouter::new(vec![Arc::clone(&h_shadow.engine.dex)])
+                .expect("router"),
+        );
+        h_shadow.engine.dex = router.clone() as Arc<dyn DexAdapter>;
+        h_shadow.engine = h_shadow.engine.with_dex_router(router);
+        let bh = MockBlockhashSource;
+        let shadow_report = h_shadow
+            .engine
+            .run_once(
+                &h_shadow.loop_def,
+                h_shadow.clock,
+                &h_shadow.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect("shadow mode allows Unverified adapter")
+            .report
+            .expect("profitable fixture");
+        assert!(matches!(
+            shadow_report.outcome,
+            ExecutionOutcome::SimulatedOnly { .. }
+        ));
+        assert_eq!(h_shadow.submit_calls.load(Ordering::SeqCst), 0);
+
+        // Canary (LiveSubmit) with ReferenceTested adapter inside MultiDexRouter rejects.
+        let mut h_canary = build_engine(false);
+        let ref_dex: Arc<dyn DexAdapter> = Arc::new(StatusOverrideDex {
+            inner: Arc::new(arb_meteora_dlmm::MeteoraDlmmAdapter::mainnet(0).expect("adapter")),
+            status: arb_protocol_interface::AdapterVerificationStatus::ReferenceTested,
+        });
+        let ref_router = Arc::new(
+            arb_protocol_interface::MultiDexRouter::new(vec![ref_dex]).expect("ref router"),
+        );
+        h_canary.engine.dex = ref_router.clone() as Arc<dyn DexAdapter>;
+        h_canary.engine = h_canary.engine.with_dex_router(ref_router);
+        let err = h_canary
+            .engine
+            .run_once(
+                &h_canary.loop_def,
+                h_canary.clock,
+                &h_canary.accounts,
+                &bh.latest_blockhash().unwrap(),
+                1,
+            )
+            .expect_err("LiveSubmit must reject ReferenceTested adapter");
+        assert!(err.to_string().contains("not live-eligible"), "{err}");
+        assert_eq!(h_canary.submit_calls.load(Ordering::SeqCst), 0);
+    }
+
     /// Hot-path latency benchmark (run explicitly):
     /// `cargo test -p arb-executor bench_shadow_run_once --release -- --ignored --nocapture`
     /// Measures the full opportunity-to-simulation pipeline (view build,

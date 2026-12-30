@@ -432,31 +432,125 @@ fn clamp_ws_subscribe_pacing_ms(value: Option<&str>) -> u64 {
         .clamp(1, HARD_MAX_WS_SUBSCRIBE_PACING_MS)
 }
 
+pub(crate) trait EventShard {
+    fn next_events(
+        &mut self,
+        timeout: std::time::Duration,
+        max_events: usize,
+    ) -> ArbResult<Vec<FeedEvent>>;
+}
+
+impl EventShard for arb_ingestion::SolanaWebSocketProvider {
+    fn next_events(
+        &mut self,
+        timeout: std::time::Duration,
+        max_events: usize,
+    ) -> ArbResult<Vec<FeedEvent>> {
+        arb_ingestion::SolanaWebSocketProvider::next_events(self, timeout, max_events)
+    }
+}
+
+const MAX_SHARD_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(2);
+
+fn drain_websocket_shards_round_robin<S: EventShard>(
+    shards: &mut [S],
+    cursor: &mut usize,
+    timeout: std::time::Duration,
+    out: &mut Vec<FeedEvent>,
+    max_events: usize,
+) -> ArbResult<()> {
+    if shards.is_empty() || max_events <= out.len() {
+        return Ok(());
+    }
+    let len = shards.len();
+    let start = *cursor % len;
+
+    // Pass 1: zero-wait sweep across all shards in round-robin order so ready
+    // events on Shards 1..N are never delayed behind a quiet or busy Shard 0.
+    for offset in 0..len {
+        let remaining = max_events.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let idx = (start + offset) % len;
+        match shards[idx].next_events(std::time::Duration::ZERO, remaining) {
+            Ok(events) if !events.is_empty() => {
+                out.extend(events);
+                *cursor = (idx + 1) % len;
+            }
+            Ok(_) => {}
+            Err(err) if out.is_empty() => return Err(err),
+            Err(err) => {
+                warn!(error = %err, shard = idx, "websocket shard read failed");
+            }
+        }
+    }
+
+    if !out.is_empty() || timeout.is_zero() {
+        return Ok(());
+    }
+
+    // Pass 2: all shards were empty; poll in short bounded round-robin slices
+    // until an event arrives or `timeout` elapses so Shards 1..N never stall
+    // for up to `poll_ms` behind Shard 0.
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining_wait = deadline.saturating_duration_since(now);
+        let slice = if len == 1 {
+            remaining_wait
+        } else {
+            remaining_wait.min(MAX_SHARD_WAIT_SLICE)
+        };
+        let idx = *cursor % len;
+        *cursor = (idx + 1) % len;
+        let remaining_events = max_events.saturating_sub(out.len());
+        if remaining_events == 0 {
+            break;
+        }
+        match shards[idx].next_events(slice, remaining_events) {
+            Ok(events) if !events.is_empty() => {
+                out.extend(events);
+                for offset in 0..len {
+                    let rem = max_events.saturating_sub(out.len());
+                    if rem == 0 {
+                        break;
+                    }
+                    let other_idx = (idx + 1 + offset) % len;
+                    if other_idx == idx {
+                        continue;
+                    }
+                    match shards[other_idx].next_events(std::time::Duration::ZERO, rem) {
+                        Ok(more) => out.extend(more),
+                        Err(err) => {
+                            warn!(error = %err, shard = other_idx, "websocket shard read failed");
+                        }
+                    }
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(err) if out.is_empty() => return Err(err),
+            Err(err) => {
+                warn!(error = %err, shard = idx, "websocket shard read failed");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 fn drain_websocket_shards(
     shards: &mut [arb_ingestion::SolanaWebSocketProvider],
     timeout: std::time::Duration,
     out: &mut Vec<FeedEvent>,
     max_events: usize,
 ) -> ArbResult<()> {
-    for (index, shard) in shards.iter_mut().enumerate() {
-        let remaining = max_events.saturating_sub(out.len());
-        if remaining == 0 {
-            break;
-        }
-        let wait = if index == 0 && out.is_empty() {
-            timeout
-        } else {
-            std::time::Duration::ZERO
-        };
-        match shard.next_events(wait, remaining) {
-            Ok(events) => out.extend(events),
-            Err(err) if out.is_empty() => return Err(err),
-            Err(err) => {
-                warn!(error = %err, shard = index, "websocket shard read failed");
-            }
-        }
-    }
-    Ok(())
+    let mut cursor = 0usize;
+    drain_websocket_shards_round_robin(shards, &mut cursor, timeout, out, max_events)
 }
 
 /// Pure fold of per-shard subscription lifecycle snapshots: saturating sums
@@ -515,6 +609,7 @@ pub(crate) struct ShardedAccountFeed {
     /// ingestion layer additionally bounds each acknowledgement wait.
     subscribe_deadline: Option<Instant>,
     commitment: solana_sdk::commitment_config::CommitmentConfig,
+    next_shard_cursor: usize,
 }
 
 impl ShardedAccountFeed {
@@ -547,6 +642,7 @@ impl ShardedAccountFeed {
             ),
             subscribe_deadline: None,
             commitment,
+            next_shard_cursor: 0,
         })
     }
 
@@ -747,10 +843,17 @@ impl ShardedAccountFeed {
         max_events: usize,
     ) -> ArbResult<Vec<FeedEvent>> {
         let mut out = Vec::new();
-        drain_websocket_shards(&mut self.shards, timeout, &mut out, max_events)?;
-        if out.len() < max_events {
-            drain_websocket_shards(
+        drain_websocket_shards_round_robin(
+            &mut self.shards,
+            &mut self.next_shard_cursor,
+            timeout,
+            &mut out,
+            max_events,
+        )?;
+        if !out.is_empty() && out.len() < max_events {
+            drain_websocket_shards_round_robin(
                 &mut self.shards,
+                &mut self.next_shard_cursor,
                 std::time::Duration::ZERO,
                 &mut out,
                 max_events,
@@ -772,6 +875,7 @@ impl ShardedAccountFeed {
             max_account_subscriptions: DEFAULT_MAX_ACCOUNT_SUBS,
             subscribe_deadline: None,
             commitment: solana_sdk::commitment_config::CommitmentConfig::confirmed(),
+            next_shard_cursor: 0,
         }
     }
 }
@@ -918,5 +1022,144 @@ mod feed_batch_barrier_tests {
             .unwrap();
         store.set_live_feed_active(true);
         assert!(!store.is_uncertain());
+    }
+
+    struct ChannelTestShard {
+        rx: crossbeam_channel::Receiver<ArbResult<Vec<FeedEvent>>>,
+    }
+
+    impl EventShard for ChannelTestShard {
+        fn next_events(
+            &mut self,
+            timeout: std::time::Duration,
+            _max_events: usize,
+        ) -> ArbResult<Vec<FeedEvent>> {
+            let first = if timeout.is_zero() {
+                match self.rx.try_recv() {
+                    Ok(res) => res?,
+                    Err(crossbeam_channel::TryRecvError::Empty) => return Ok(Vec::new()),
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                        return Err(ArbError::Ingestion(
+                            arb_errors::IngestionError::ChannelClosed,
+                        ));
+                    }
+                }
+            } else {
+                match self.rx.recv_timeout(timeout) {
+                    Ok(res) => res?,
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => return Ok(Vec::new()),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        return Err(ArbError::Ingestion(
+                            arb_errors::IngestionError::ChannelClosed,
+                        ));
+                    }
+                }
+            };
+            Ok(first)
+        }
+    }
+
+    #[test]
+    fn drain_websocket_shards_does_not_stall_ready_shard_behind_quiet_shard_zero() {
+        let (_tx0, rx0) = crossbeam_channel::bounded(8);
+        let (tx1, rx1) = crossbeam_channel::bounded(8);
+        tx1.send(Ok(vec![FeedEvent::Slot { slot: 77 }])).unwrap();
+
+        let mut shards = vec![ChannelTestShard { rx: rx0 }, ChannelTestShard { rx: rx1 }];
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let started = Instant::now();
+        drain_websocket_shards_round_robin(
+            &mut shards,
+            &mut cursor,
+            std::time::Duration::from_millis(500),
+            &mut out,
+            64,
+        )
+        .expect("drain succeeds");
+        let elapsed = started.elapsed();
+
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], FeedEvent::Slot { slot: 77 }));
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "ready shard 1 stalled behind quiet shard 0 for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn drain_websocket_shards_wakes_promptly_when_shard_two_emits_mid_wait() {
+        let (_tx0, rx0) = crossbeam_channel::bounded(8);
+        let (_tx1, rx1) = crossbeam_channel::bounded(8);
+        let (tx2, rx2) = crossbeam_channel::bounded(8);
+
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            tx2.send(Ok(vec![FeedEvent::Slot { slot: 88 }])).unwrap();
+        });
+
+        let mut shards = vec![
+            ChannelTestShard { rx: rx0 },
+            ChannelTestShard { rx: rx1 },
+            ChannelTestShard { rx: rx2 },
+        ];
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+        let started = Instant::now();
+        drain_websocket_shards_round_robin(
+            &mut shards,
+            &mut cursor,
+            std::time::Duration::from_millis(500),
+            &mut out,
+            64,
+        )
+        .expect("drain succeeds");
+        let elapsed = started.elapsed();
+        sender.join().unwrap();
+
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], FeedEvent::Slot { slot: 88 }));
+        assert!(
+            elapsed < std::time::Duration::from_millis(150),
+            "shard 2 wakeup stalled for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn drain_websocket_shards_round_robin_prevents_shard_zero_starvation() {
+        let (tx0, rx0) = crossbeam_channel::bounded(8);
+        let (tx1, rx1) = crossbeam_channel::bounded(8);
+        tx0.send(Ok(vec![FeedEvent::Slot { slot: 1 }])).unwrap();
+        tx0.send(Ok(vec![FeedEvent::Slot { slot: 2 }])).unwrap();
+        tx1.send(Ok(vec![FeedEvent::Slot { slot: 10 }])).unwrap();
+
+        let mut shards = vec![ChannelTestShard { rx: rx0 }, ChannelTestShard { rx: rx1 }];
+        let mut cursor = 0usize;
+
+        let mut out1 = Vec::new();
+        drain_websocket_shards_round_robin(
+            &mut shards,
+            &mut cursor,
+            std::time::Duration::ZERO,
+            &mut out1,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(out1[0], FeedEvent::Slot { slot: 1 }));
+
+        let mut out2 = Vec::new();
+        drain_websocket_shards_round_robin(
+            &mut shards,
+            &mut cursor,
+            std::time::Duration::ZERO,
+            &mut out2,
+            1,
+        )
+        .unwrap();
+        assert!(
+            matches!(out2[0], FeedEvent::Slot { slot: 10 }),
+            "expected shard 1 on second round-robin drain, got {:?}",
+            out2
+        );
     }
 }

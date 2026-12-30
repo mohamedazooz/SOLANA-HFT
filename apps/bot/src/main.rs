@@ -26,7 +26,7 @@ mod pool_bundle;
 mod realized_pnl_ledger;
 mod route_identity;
 mod router;
-mod rpc;
+pub(crate) mod rpc;
 mod submission_journal;
 mod telegram;
 mod telegram_format;

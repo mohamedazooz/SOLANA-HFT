@@ -13,9 +13,11 @@ use serde_json::{json, Value};
 use solana_client::rpc_client::RpcClient;
 use solana_pubkey::Pubkey;
 use solana_sdk::commitment_config::CommitmentConfig;
-use std::sync::{Arc, Mutex};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::clock::parse_clock_payload;
 use crate::util::now_ms;
@@ -73,6 +75,7 @@ impl AccountFetcher for FailoverRpcFetcher {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn provider_transport_error(url: &str, error: impl std::fmt::Display) -> ArbError {
     let raw = error.to_string();
     let redacted = redacted_url(url);
@@ -119,9 +122,46 @@ pub(crate) fn rpc_provider_id(url: &str) -> ProviderId {
 }
 
 pub(crate) struct RpcFetcher {
-    pub(crate) rpc: RpcClient,
+    pub(crate) transport: Arc<PooledRpcTransport>,
     pub(crate) provider: ProviderId,
     pub(crate) commitment: CommitmentConfig,
+}
+
+fn commitment_str(commitment: CommitmentConfig) -> &'static str {
+    if commitment.is_finalized() {
+        "finalized"
+    } else if commitment.is_confirmed() {
+        "confirmed"
+    } else {
+        "processed"
+    }
+}
+
+fn decode_base64_account_data(account_value: &Value, context: &str) -> ArbResult<Vec<u8>> {
+    use base64::Engine;
+    let data_field = account_value.get("data").ok_or_else(|| {
+        ArbError::Provider(ProviderError::Transport(format!(
+            "{context}: account payload missing data"
+        )))
+    })?;
+    let b64 = data_field
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .or_else(|| data_field.as_str())
+        .ok_or_else(|| {
+            ArbError::Provider(ProviderError::Transport(format!(
+                "{context}: account data is not base64"
+            )))
+        })?;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|err| {
+            ArbError::Decode(DecodeError::Malformed {
+                field: "account data",
+                reason: format!("{context}: invalid base64: {err}"),
+            })
+        })
 }
 
 impl AccountFetcher for RpcFetcher {
@@ -137,23 +177,42 @@ impl AccountFetcher for RpcFetcher {
         Ok(snapshots.into_iter().flatten().collect())
     }
 
-    /// Reads the clock sysvar in its own context call. Callers must fetch the
-    /// clock BEFORE accounts so the account context slot is never older than
-    /// the head slot used for staleness accounting.
+    /// Reads the clock sysvar in its own context call through the pooled,
+    /// quota-managed RPC transport. Callers must fetch the clock BEFORE
+    /// accounts so the account context slot is never older than the head slot
+    /// used for staleness accounting.
     fn fetch_clock(&self) -> ArbResult<ClockContext> {
-        let response = self
-            .rpc
-            .get_account_with_commitment(&solana_sdk::sysvar::clock::ID, self.commitment)
-            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
-
-        let slot = Slot(response.context.slot);
-        let account = response.value.ok_or_else(|| {
-            ArbError::Decode(DecodeError::Malformed {
-                field: "clock sysvar",
-                reason: "missing on this cluster".into(),
-            })
-        })?;
-        parse_clock_payload(&account.data, slot)
+        let result = self.transport.call_with_failover(
+            "getAccountInfo",
+            json!([
+                solana_sdk::sysvar::clock::ID.to_string(),
+                {
+                    "encoding": "base64",
+                    "commitment": commitment_str(self.commitment),
+                }
+            ]),
+        )?;
+        let slot = result
+            .get("context")
+            .and_then(|ctx| ctx.get("slot"))
+            .and_then(Value::as_u64)
+            .map(Slot)
+            .ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(
+                    "getAccountInfo(clock): response missing context.slot".into(),
+                ))
+            })?;
+        let account = result
+            .get("value")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "clock sysvar",
+                    reason: "missing on this cluster".into(),
+                })
+            })?;
+        let data = decode_base64_account_data(account, "getAccountInfo(clock)")?;
+        parse_clock_payload(&data, slot)
     }
 }
 
@@ -213,40 +272,87 @@ fn merge_chunk_results(
 }
 
 impl RpcFetcher {
+    pub(crate) fn new(
+        transport: Arc<PooledRpcTransport>,
+        provider: ProviderId,
+        commitment: CommitmentConfig,
+    ) -> Self {
+        Self {
+            transport,
+            provider,
+            commitment,
+        }
+    }
+
     fn fetch_chunk_once(
         &self,
         chunk: &[Pubkey],
         received_at_ns: arb_types::UnixTimestampNs,
     ) -> ArbResult<(Slot, Vec<Option<AccountSnapshot>>)> {
-        let response = self
-            .rpc
-            .get_multiple_accounts_with_commitment(chunk, self.commitment)
-            .map_err(|e| provider_transport_error(&self.rpc.url(), e))?;
-
-        let slot = Slot(response.context.slot);
-        if response.value.len() != chunk.len() {
+        let key_strings: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+        let result = self.transport.call_with_failover(
+            "getMultipleAccounts",
+            json!([
+                key_strings,
+                {
+                    "encoding": "base64",
+                    "commitment": commitment_str(self.commitment),
+                }
+            ]),
+        )?;
+        let slot = result
+            .get("context")
+            .and_then(|ctx| ctx.get("slot"))
+            .and_then(Value::as_u64)
+            .map(Slot)
+            .ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(
+                    "getMultipleAccounts: response missing context.slot".into(),
+                ))
+            })?;
+        let values = result
+            .get("value")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(
+                    "getMultipleAccounts: response missing value array".into(),
+                ))
+            })?;
+        if values.len() != chunk.len() {
             return Err(ArbError::Provider(ProviderError::Transport(format!(
                 "getMultipleAccounts returned {} values for {} requested keys",
-                response.value.len(),
+                values.len(),
                 chunk.len()
             ))));
         }
-        let snapshots = response
-            .value
-            .into_iter()
-            .zip(chunk.iter())
-            .map(|(account, key)| {
-                account.map(|account| AccountSnapshot {
-                    pubkey: *key,
-                    owner: account.owner,
-                    data: Arc::from(account.data.as_slice()),
-                    slot,
-                    write_version: WriteVersion(0),
-                    provider: self.provider.clone(),
-                    received_at_ns,
+        let mut snapshots = Vec::with_capacity(chunk.len());
+        for (entry, key) in values.iter().zip(chunk.iter()) {
+            if entry.is_null() {
+                snapshots.push(None);
+                continue;
+            }
+            let owner_str = entry.get("owner").and_then(Value::as_str).ok_or_else(|| {
+                ArbError::Provider(ProviderError::Transport(
+                    "getMultipleAccounts: account missing owner".into(),
+                ))
+            })?;
+            let owner = Pubkey::from_str(owner_str).map_err(|err| {
+                ArbError::Decode(DecodeError::Malformed {
+                    field: "account owner",
+                    reason: format!("invalid owner pubkey {owner_str}: {err}"),
                 })
-            })
-            .collect();
+            })?;
+            let data = decode_base64_account_data(entry, "getMultipleAccounts")?;
+            snapshots.push(Some(AccountSnapshot {
+                pubkey: *key,
+                owner,
+                data: Arc::from(data.as_slice()),
+                slot,
+                write_version: WriteVersion(0),
+                provider: self.provider.clone(),
+                received_at_ns,
+            }));
+        }
         Ok((slot, snapshots))
     }
 
@@ -254,6 +360,8 @@ impl RpcFetcher {
     /// responses (bin/tick arrays) routinely exceed provider compute or
     /// decode budgets at 100 keys; a halved retry frequently succeeds where
     /// the registry-level failover previously restarted the entire request.
+    /// Rate-limit / cooldown rejections are never split (splitting amplifies
+    /// request count against an exhausted bucket or cooling endpoint).
     fn fetch_chunk_adaptive(
         &self,
         chunk: &[Pubkey],
@@ -262,7 +370,7 @@ impl RpcFetcher {
         match self.fetch_chunk_once(chunk, received_at_ns) {
             Ok(result) => Ok(result),
             Err(err) => {
-                if chunk.len() <= MIN_ACCOUNTS_PER_BATCH_SPLIT {
+                if err.is_rate_limited() || chunk.len() <= MIN_ACCOUNTS_PER_BATCH_SPLIT {
                     return Err(err);
                 }
                 warn!(
@@ -570,6 +678,7 @@ pub(crate) fn fetch_jito_tip_accounts(
         .collect()
 }
 
+#[allow(dead_code)]
 pub(crate) fn new_rpc_with_commitment(
     url: &str,
     commitment: CommitmentConfig,
@@ -718,36 +827,274 @@ pub(crate) fn new_rpc(url: &str, timeout: Duration) -> RpcClient {
 }
 
 const JITO_TIP_FLOOR_URL: &str = "https://bundles.jito.wtf/api/v1/bundles/tip_floor";
+const JITO_TIP_STREAM_WS_URL: &str = "wss://bundles.jito.wtf/api/v1/bundles/tip_stream";
 const JITO_TIP_FLOOR_REFRESH_MS: u64 = 10_000;
 
-/// Cached HTTP poller for Jito's live tip-floor API.
+/// Cached Jito live tip-floor source combining the `tip_stream` WebSocket
+/// listener with clean fallback to `tip_floor` REST polling.
 ///
-/// The API publishes landed-tip percentiles (p50/p75/p95) plus an EMA of the
-/// p50. Every value is retained in a [`TipFloorSnapshot`] so the executor can
-/// use p75 as its competitive baseline, p95 only when configured, and never
+/// The stream/API publishes landed-tip percentiles (p50/p75/p95) plus an EMA of
+/// the p50. Every value is retained in a [`TipFloorSnapshot`] so the executor
+/// can use p75 as its competitive baseline, p95 only when configured, and never
 /// mistake the quiet-window p50 (= the 1,000-lamport protocol minimum) for a
 /// clearing price. Failures cache `None` for the refresh window so
 /// offline/shadow runs never block.
+type TipFloorCache = Arc<Mutex<Option<(u64, Option<TipFloorSnapshot>)>>>;
+
 pub(crate) struct JitoTipFloorSource {
     agent: ureq::Agent,
     url: String,
+    ws_url: String,
     refresh_ms: u64,
-    cache: Mutex<Option<(u64, Option<TipFloorSnapshot>)>>,
+    cache: TipFloorCache,
+    ws_connected: Arc<AtomicBool>,
+    ws_started: AtomicBool,
+    ws_shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for JitoTipFloorSource {
+    fn drop(&mut self) {
+        self.ws_shutdown.store(true, Ordering::Release);
+    }
 }
 
 impl JitoTipFloorSource {
     pub(crate) fn new() -> Self {
+        Self::with_urls(
+            JITO_TIP_FLOOR_URL.to_string(),
+            JITO_TIP_STREAM_WS_URL.to_string(),
+            JITO_TIP_FLOOR_REFRESH_MS,
+        )
+    }
+
+    pub(crate) fn with_urls(rest_url: String, ws_url: String, refresh_ms: u64) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_millis(1_500)))
             .build()
             .into();
         Self {
             agent,
-            url: JITO_TIP_FLOOR_URL.to_string(),
-            refresh_ms: JITO_TIP_FLOOR_REFRESH_MS,
-            cache: Mutex::new(None),
+            url: rest_url,
+            ws_url,
+            refresh_ms,
+            cache: Arc::new(Mutex::new(None)),
+            ws_connected: Arc::new(AtomicBool::new(false)),
+            ws_started: AtomicBool::new(false),
+            ws_shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn cached_snapshot(&self) -> Option<TipFloorSnapshot> {
+        self.cache
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|(_, snapshot)| *snapshot))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_ws_connected(&self) -> bool {
+        self.ws_connected.load(Ordering::Acquire)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stop_ws_listener(&self) {
+        self.ws_shutdown.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn start_ws_listener(&self) {
+        if self
+            .ws_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let ws_url = self.ws_url.clone();
+        let refresh_ms = self.refresh_ms;
+        let cache = Arc::clone(&self.cache);
+        let ws_connected = Arc::clone(&self.ws_connected);
+        let shutdown = Arc::clone(&self.ws_shutdown);
+        let _ = std::thread::Builder::new()
+            .name("jito-tip-stream-ws".into())
+            .spawn(move || {
+                run_jito_tip_stream_loop(ws_url, refresh_ms, cache, ws_connected, shutdown);
+            });
+    }
+}
+
+fn configure_ws_read_timeout(
+    stream: &tungstenite::stream::MaybeTlsStream<std::net::TcpStream>,
+    timeout: Duration,
+) {
+    match stream {
+        tungstenite::stream::MaybeTlsStream::Plain(tcp) => {
+            let _ = tcp.set_read_timeout(Some(timeout));
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(tls) => {
+            let _ = tls.get_ref().set_read_timeout(Some(timeout));
+        }
+        _ => {}
+    }
+}
+
+fn parse_tip_floor_payload(body: &Value, now: u64, ttl_ms: u64) -> Option<TipFloorSnapshot> {
+    let entry = match body {
+        Value::Array(arr) => arr.first()?,
+        Value::Object(_) => body,
+        _ => return None,
+    };
+    let read = |key: &str| entry.get(key).and_then(parse_sol_value_to_lamports);
+    let p50 = read("landed_tips_50th_percentile");
+    let p75 = read("landed_tips_75th_percentile");
+    // Jito does not currently publish a 90th percentile;
+    // read it if present, else selection falls back to p75.
+    let p90 = read("landed_tips_90th_percentile");
+    let p95 = read("landed_tips_95th_percentile");
+    // Any one published percentile keeps the snapshot usable.
+    if p50.is_none() && p75.is_none() && p95.is_none() {
+        return None;
+    }
+    Some(TipFloorSnapshot {
+        p50_lamports: p50.unwrap_or(0),
+        p75_lamports: p75.or(p50).unwrap_or(0),
+        p90_lamports: p90.unwrap_or(0),
+        p95_lamports: p95.or(p75).or(p50).unwrap_or(0),
+        ema_p50_lamports: read("ema_landed_tips_50th_percentile").or(p50).unwrap_or(0),
+        fetched_at_ms: now,
+        ttl_ms,
+        leader_available: None,
+    })
+}
+
+fn run_jito_tip_stream_loop(
+    ws_url: String,
+    refresh_ms: u64,
+    cache: TipFloorCache,
+    ws_connected: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let mut backoff = Duration::from_millis(250);
+    while !shutdown.load(Ordering::Acquire) {
+        match tungstenite::connect(ws_url.as_str()) {
+            Ok((mut socket, _response)) => {
+                configure_ws_read_timeout(socket.get_ref(), Duration::from_millis(500));
+                ws_connected.store(true, Ordering::Release);
+                backoff = Duration::from_millis(250);
+                debug!(endpoint = %redacted_url(&ws_url), "connected to Jito tip_stream WebSocket");
+                while !shutdown.load(Ordering::Acquire) {
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(text)) => {
+                            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                                let now = now_ms();
+                                if let Some(snapshot) =
+                                    parse_tip_floor_payload(&value, now, refresh_ms)
+                                {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        *guard = Some((now, Some(snapshot)));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(tungstenite::Message::Binary(bytes)) => {
+                            if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
+                                let now = now_ms();
+                                if let Some(snapshot) =
+                                    parse_tip_floor_payload(&value, now, refresh_ms)
+                                {
+                                    if let Ok(mut guard) = cache.lock() {
+                                        *guard = Some((now, Some(snapshot)));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(tungstenite::Message::Ping(payload)) => {
+                            if socket.send(tungstenite::Message::Pong(payload)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(tungstenite::Message::Pong(_)) | Ok(tungstenite::Message::Frame(_)) => {}
+                        Ok(tungstenite::Message::Close(_)) => break,
+                        Err(tungstenite::Error::Io(ref err))
+                            if matches!(
+                                err.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => {
+                            warn!(error = %err, endpoint = %redacted_url(&ws_url), "Jito tip_stream WebSocket read error; falling back to REST polling until reconnect");
+                            break;
+                        }
+                    }
+                }
+                ws_connected.store(false, Ordering::Release);
+            }
+            Err(err) => {
+                ws_connected.store(false, Ordering::Release);
+                debug!(error = %err, endpoint = %redacted_url(&ws_url), "Jito tip_stream WebSocket connect failed; using REST fallback");
+            }
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let mut slept = Duration::ZERO;
+        while slept < backoff && !shutdown.load(Ordering::Acquire) {
+            let step = (backoff - slept).min(Duration::from_millis(200));
+            std::thread::sleep(step);
+            slept += step;
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+    ws_connected.store(false, Ordering::Release);
+}
+
+static SHARED_JITO_TIP_FLOOR_SOURCE: OnceLock<Arc<JitoTipFloorSource>> = OnceLock::new();
+
+/// One process-wide Jito tip-floor source shared by the scanner cost model and
+/// the execution engine. This prevents duplicate polling and keeps both paths
+/// on the same cached market observation.
+pub(crate) fn shared_jito_tip_floor_source() -> Arc<dyn TipFloorSource> {
+    SHARED_JITO_TIP_FLOOR_SOURCE
+        .get_or_init(|| Arc::new(JitoTipFloorSource::new()))
+        .clone()
+}
+
+/// Read the process-wide cached Jito tip-floor snapshot for shadow cost modeling.
+#[allow(dead_code)]
+pub(crate) fn shared_jito_tip_floor_snapshot() -> ArbResult<Option<TipFloorSnapshot>> {
+    shared_jito_tip_floor_source().tip_floor_snapshot()
+}
+
+/// Return the most recently fetched snapshot without performing network I/O.
+#[allow(dead_code)]
+pub(crate) fn shared_cached_jito_tip_floor_snapshot() -> Option<TipFloorSnapshot> {
+    SHARED_JITO_TIP_FLOOR_SOURCE
+        .get_or_init(|| Arc::new(JitoTipFloorSource::new()))
+        .cached_snapshot()
+}
+
+/// Start the process-wide Jito `tip_stream` WebSocket listener alongside a
+/// low-frequency REST fallback refresh loop. When the WebSocket stream keeps
+/// the cache fresh, `tip_floor_snapshot()` serves directly from memory without
+/// HTTP waits; if the WebSocket disconnects or goes quiet past `refresh_ms`,
+/// REST polling refreshes the cache seamlessly.
+pub(crate) fn start_shared_jito_tip_floor_refresh() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let source_arc = SHARED_JITO_TIP_FLOOR_SOURCE
+            .get_or_init(|| Arc::new(JitoTipFloorSource::new()))
+            .clone();
+        source_arc.start_ws_listener();
+        let source: Arc<dyn TipFloorSource> = source_arc;
+        let _ = std::thread::Builder::new()
+            .name("jito-tip-floor-refresh".into())
+            .spawn(move || loop {
+                let _ = source.tip_floor_snapshot();
+                std::thread::sleep(Duration::from_secs(5));
+            });
+    });
 }
 
 impl TipFloorSource for JitoTipFloorSource {
@@ -768,34 +1115,7 @@ impl TipFloorSource for JitoTipFloorSource {
         }
         let fetched = match self.agent.get(&self.url).call() {
             Ok(resp) => match resp.into_body().read_json::<Value>() {
-                Ok(body) => body
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|entry| {
-                        let read = |key: &str| entry.get(key).and_then(parse_sol_value_to_lamports);
-                        let p50 = read("landed_tips_50th_percentile");
-                        let p75 = read("landed_tips_75th_percentile");
-                        // Jito does not currently publish a 90th percentile;
-                        // read it if present, else selection falls back to p75.
-                        let p90 = read("landed_tips_90th_percentile");
-                        let p95 = read("landed_tips_95th_percentile");
-                        // Any one published percentile keeps the snapshot usable.
-                        if p50.is_none() && p75.is_none() && p95.is_none() {
-                            return None;
-                        }
-                        Some(TipFloorSnapshot {
-                            p50_lamports: p50.unwrap_or(0),
-                            p75_lamports: p75.or(p50).unwrap_or(0),
-                            p90_lamports: p90.unwrap_or(0),
-                            p95_lamports: p95.or(p75).or(p50).unwrap_or(0),
-                            ema_p50_lamports: read("ema_landed_tips_50th_percentile")
-                                .or(p50)
-                                .unwrap_or(0),
-                            fetched_at_ms: now,
-                            ttl_ms: self.refresh_ms,
-                            leader_available: None,
-                        })
-                    }),
+                Ok(body) => parse_tip_floor_payload(&body, now, self.refresh_ms),
                 Err(err) => {
                     warn!(error = %err, "failed to parse Jito tip_floor JSON");
                     None
@@ -941,5 +1261,294 @@ mod rpc_provider_tests {
         };
         let pool = rpc_pool(&with_primary).expect("primary endpoint builds the pool");
         assert_eq!(pool, vec!["https://rpc.primary.example".to_string()]);
+    }
+
+    fn drain_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            if let Some(headers_end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..headers_end]);
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if request.len() >= headers_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    #[test]
+    fn rpc_fetcher_routes_through_pooled_transport_and_obeys_quota_manager() {
+        use arb_provider::quota::{QuotaManager, QuotaPolicy};
+        use base64::Engine;
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let clock_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 40]);
+        let acct_b64 = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 16]);
+        let owner_str = Pubkey::new_unique().to_string();
+
+        let handle = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = drain_http_request(&mut stream);
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body_str = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let parsed: Value = serde_json::from_str(body_str).unwrap();
+                let method = parsed["method"].as_str().unwrap_or("");
+                let body = if method == "getAccountInfo" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "context": { "slot": 100 },
+                            "value": {
+                                "data": [clock_b64, "base64"],
+                                "owner": solana_sdk::sysvar::ID.to_string(),
+                                "lamports": 1,
+                                "executable": false
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "context": { "slot": 101 },
+                            "value": [
+                                {
+                                    "data": [acct_b64, "base64"],
+                                    "owner": owner_str,
+                                    "lamports": 1,
+                                    "executable": false
+                                },
+                                null
+                            ]
+                        }
+                    })
+                }
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        // Documented 3 req/s with 20% safety margin => effective 2 req/s per method.
+        let quota =
+            QuotaManager::from_policies(vec![(redacted_url(&url), QuotaPolicy::documented(3))]);
+        let transport = Arc::new(
+            PooledRpcTransport::new_quota_managed(
+                vec![url.clone()],
+                RpcTransportPolicy::default(),
+                quota,
+            )
+            .expect("transport"),
+        );
+        let fetcher = RpcFetcher::new(
+            transport,
+            rpc_provider_id(&url),
+            CommitmentConfig::processed(),
+        );
+
+        let clock = fetcher.fetch_clock().expect("clock fetch succeeds");
+        assert_eq!(clock.slot, Slot(100));
+
+        let keys = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let first = fetcher.fetch_accounts(&keys).expect("1st batch succeeds");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].pubkey, keys[0]);
+
+        let second = fetcher.fetch_accounts(&keys).expect("2nd batch succeeds");
+        assert_eq!(second.len(), 1);
+
+        let third = fetcher
+            .fetch_accounts(&keys)
+            .expect_err("3rd batch must be rejected by QuotaManager");
+        assert!(
+            third.is_rate_limited(),
+            "expected RateLimited, got {third:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rpc_fetcher_respects_429_retry_after_cooldown_without_splitting() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock rpc");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = drain_http_request(&mut stream);
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"rate limited"}}"#;
+            let resp = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nretry-after: 10\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+
+        let transport = Arc::new(
+            PooledRpcTransport::new(vec![url.clone()], RpcTransportPolicy::default())
+                .expect("transport"),
+        );
+        let fetcher = RpcFetcher::new(
+            transport,
+            rpc_provider_id(&url),
+            CommitmentConfig::processed(),
+        );
+        // 30 keys > MIN_ACCOUNTS_PER_BATCH_SPLIT (10): verifies 429 does NOT split.
+        let keys: Vec<Pubkey> = (0..30).map(|_| Pubkey::new_unique()).collect();
+        let err1 = fetcher
+            .fetch_accounts(&keys)
+            .expect_err("429 must fail without splitting");
+        assert!(err1.is_rate_limited(), "expected RateLimited, got {err1:?}");
+
+        let err2 = fetcher
+            .fetch_accounts(&keys)
+            .expect_err("cooling endpoint must reject locally");
+        assert!(
+            matches!(
+                err2,
+                ArbError::Provider(ProviderError::RateLimited {
+                    retry_after_ms: Some(ms)
+                }) if ms >= 5_000
+            ),
+            "expected active Retry-After cooldown, got {err2:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn jito_tip_floor_source_uses_ws_stream_cache_and_falls_back_to_rest() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Part 1: live tip_stream WebSocket populates cache without hitting REST.
+        let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ws server");
+        let ws_addr = ws_listener.local_addr().unwrap();
+        let rest_hits = Arc::new(AtomicUsize::new(0));
+        let rest_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind rest");
+        let rest_addr = rest_listener.local_addr().unwrap();
+
+        let ws_handle = std::thread::spawn(move || {
+            let (stream, _) = ws_listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let msg = json!([{
+                "landed_tips_50th_percentile": 0.000002,
+                "landed_tips_75th_percentile": 0.000005,
+                "landed_tips_95th_percentile": 0.000020,
+                "ema_landed_tips_50th_percentile": 0.000003
+            }])
+            .to_string();
+            ws.send(tungstenite::Message::Text(msg.into())).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = ws.close(None);
+        });
+
+        let source = Arc::new(JitoTipFloorSource::with_urls(
+            format!("http://{rest_addr}/tip_floor"),
+            format!("ws://{ws_addr}/tip_stream"),
+            10_000,
+        ));
+        source.start_ws_listener();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while source.cached_snapshot().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let snap = source
+            .tip_floor_snapshot()
+            .expect("ws cached snapshot")
+            .expect("snapshot populated from ws");
+        assert_eq!(snap.p50_lamports, 2_000);
+        assert_eq!(snap.p75_lamports, 5_000);
+        assert_eq!(snap.p95_lamports, 20_000);
+        assert_eq!(snap.ema_p50_lamports, 3_000);
+        assert!(source.is_ws_connected());
+        assert_eq!(rest_hits.load(Ordering::SeqCst), 0);
+        source.stop_ws_listener();
+        ws_handle.join().unwrap();
+
+        // Part 2: when WS is unavailable, tip_floor_snapshot cleanly falls back to REST.
+        let rest_hits_bg = Arc::clone(&rest_hits);
+        let rest_handle = std::thread::spawn(move || {
+            let (mut stream, _) = rest_listener.accept().unwrap();
+            let _ = drain_http_request(&mut stream);
+            rest_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let body = json!([{
+                "landed_tips_50th_percentile": 0.000001,
+                "landed_tips_75th_percentile": 0.000004,
+                "landed_tips_95th_percentile": 0.000012,
+                "ema_landed_tips_50th_percentile": 0.000002
+            }])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+
+        let dead_ws_addr = {
+            let tmp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap()
+        };
+        let fallback_source = JitoTipFloorSource::with_urls(
+            format!("http://{rest_addr}/tip_floor"),
+            format!("ws://{dead_ws_addr}/tip_stream"),
+            10_000,
+        );
+        let rest_snap = fallback_source
+            .tip_floor_snapshot()
+            .expect("rest fallback succeeds")
+            .expect("rest snapshot present");
+        assert_eq!(rest_snap.p50_lamports, 1_000);
+        assert_eq!(rest_snap.p75_lamports, 4_000);
+        assert_eq!(rest_hits.load(Ordering::SeqCst), 1);
+        rest_handle.join().unwrap();
     }
 }

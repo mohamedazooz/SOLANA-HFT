@@ -22,7 +22,6 @@ use crate::clock::parse_clock_payload;
 use crate::feed::ShardedAccountFeed;
 use crate::pool_bundle::PoolBundleCache;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
-use crate::rpc::RpcLandingStatusSource;
 use crate::rpc::{FailoverRpcFetcher, RpcFetcher};
 use crate::universe::{InventoryPool, InventoryReserve};
 
@@ -91,11 +90,9 @@ pub(crate) struct Bot {
     pub(crate) poll: Duration,
     pub(crate) max_feed_events_per_tick: usize,
     pub(crate) max_consecutive_failures: u32,
-    pub(crate) landing_source: RpcLandingStatusSource,
+    pub(crate) reconciliation: crate::pending::ReconciliationHandle,
     pub(crate) landing_tracker: Arc<LandingTracker>,
     pub(crate) v1_priority_estimator: Option<Arc<arb_executor::v1_priority::V1PriorityEstimator>>,
-    pub(crate) landing_poll_interval_ms: u64,
-    pub(crate) max_landing_polls_per_tick: usize,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) pending: Vec<PendingSubmission>,
     pub(crate) submission_journal: Arc<Mutex<SubmissionJournal>>,
@@ -114,7 +111,6 @@ pub(crate) struct Bot {
     pub(crate) last_live_prices_slot: Option<u64>,
     pub(crate) jito_tip_refresh_secs: u64,
     pub(crate) last_jito_tip_refresh: Instant,
-    pub(crate) last_pending_poll_ms: u64,
     pub(crate) cycles_since_reconcile: u64,
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
     pub(crate) pool_bundle_cache: PoolBundleCache,

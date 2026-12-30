@@ -35,9 +35,9 @@ use crate::metrics_server::spawn_metrics_server;
 use crate::realized_pnl_ledger::RealizedPnlLedger;
 use crate::router::build_dex_router_from_config;
 use crate::rpc::{
-    build_pooled_transport, load_keypair, load_keypair_from_env, new_rpc, new_rpc_with_commitment,
-    probe_rpc_endpoints, probe_timeout_from_env, redacted_url, rpc_pool, rpc_provider_id,
-    FailoverRpcFetcher, JitoTipFloorSource, RpcFetcher, RpcLandingStatusSource,
+    build_pooled_transport, load_keypair, load_keypair_from_env, probe_rpc_endpoints,
+    probe_timeout_from_env, redacted_url, rpc_pool, rpc_provider_id, shared_jito_tip_floor_source,
+    start_shared_jito_tip_floor_refresh, FailoverRpcFetcher, RpcFetcher, RpcLandingStatusSource,
 };
 use crate::transports::{
     DurableSubmissionObserver, KeypairSubmitter, RpcBlockhashSource, RpcSimulator,
@@ -228,17 +228,15 @@ pub(crate) fn bootstrap(
     }
     let rpc_url = rpc_urls[0].clone();
     let transport = build_pooled_transport(rpc_urls.clone(), &config.runtime)?;
-    let rpc_timeout = Duration::from_millis(config.runtime.rpc_request_timeout_ms);
-    let account_fetchers: Vec<Box<dyn AccountFetcher>> = rpc_urls
-        .iter()
-        .map(|url| {
-            Box::new(RpcFetcher {
-                rpc: new_rpc(url, rpc_timeout),
-                provider: rpc_provider_id(url),
-                commitment: CommitmentConfig::processed(),
-            }) as Box<dyn AccountFetcher>
-        })
-        .collect();
+    let mut account_fetchers: Vec<Box<dyn AccountFetcher>> = Vec::with_capacity(rpc_urls.len());
+    for url in &rpc_urls {
+        let per_provider_transport = build_pooled_transport(vec![url.clone()], &config.runtime)?;
+        account_fetchers.push(Box::new(RpcFetcher::new(
+            per_provider_transport,
+            rpc_provider_id(url),
+            CommitmentConfig::processed(),
+        )) as Box<dyn AccountFetcher>);
+    }
     let fetcher = FailoverRpcFetcher::new(
         account_fetchers,
         config.runtime.rpc_max_failures_before_cooldown,
@@ -253,11 +251,11 @@ pub(crate) fn bootstrap(
         &rpc_urls[..1],
         Duration::from_millis(config.runtime.startup_probe_timeout_ms),
     );
-    let finalized_fetcher = RpcFetcher {
-        rpc: new_rpc_with_commitment(&rpc_url, CommitmentConfig::finalized(), rpc_timeout),
-        provider: ProviderId::new("rpc-finalized"),
-        commitment: CommitmentConfig::finalized(),
-    };
+    let finalized_fetcher = RpcFetcher::new(
+        Arc::clone(&transport),
+        ProviderId::new("rpc-finalized"),
+        CommitmentConfig::finalized(),
+    );
     let kamino_adapter =
         KaminoKlendAdapter::new(config.kamino.program_id, config.risk.max_slot_skew)
             .with_minimum_flash_loan_fee_sf(config.kamino.minimum_flash_loan_fee_sf)?;
@@ -595,13 +593,14 @@ pub(crate) fn bootstrap(
         executor = executor.with_bundle_dispatcher(Box::new(dispatcher));
     }
 
-    let dex_router = build_dex_router_from_config(&config)?;
+    let dex_router = Arc::new(build_dex_router_from_config(&config)?);
     let feed_programs: Vec<Pubkey> = dex_router
         .adapters()
         .iter()
         .map(|adapter| adapter.program_id())
         .collect();
-    let dex: Arc<dyn arb_protocol_interface::DexAdapter> = Arc::new(dex_router);
+    let dex: Arc<dyn arb_protocol_interface::DexAdapter> =
+        Arc::clone(&dex_router) as Arc<dyn arb_protocol_interface::DexAdapter>;
     let flash: Arc<dyn arb_protocol_interface::FlashLoanSource> = Arc::new(kamino_adapter.clone());
     let store = Arc::new(AccountStore::new());
     let mut engine_strategy = strategy.clone();
@@ -638,6 +637,7 @@ pub(crate) fn bootstrap(
         executor,
         engine_tip_accounts,
     )
+    .with_dex_router(Arc::clone(&dex_router))
     .with_confirmed_live_keys(Arc::clone(&confirmed_live_keys))
     .with_risk_ledger(Arc::clone(&risk_ledger))
     .with_pool_exposure(pool_exposure)
@@ -649,7 +649,8 @@ pub(crate) fn bootstrap(
     .with_dont_front_account(config.jito.dont_front_account);
 
     if config.jito.bundle_enabled {
-        engine = engine.with_tip_floor_source(Arc::new(JitoTipFloorSource::new()));
+        start_shared_jito_tip_floor_refresh();
+        engine = engine.with_tip_floor_source(shared_jito_tip_floor_source());
     }
     let v1_priority_estimator = Arc::new(
         arb_executor::v1_priority::V1PriorityEstimator::with_configured_caps(
@@ -663,14 +664,14 @@ pub(crate) fn bootstrap(
     );
     engine = engine.with_v1_priority_estimator(Arc::clone(&v1_priority_estimator));
 
-    let landing_source = RpcLandingStatusSource::new(
+    let landing_source = Arc::new(RpcLandingStatusSource::new(
         Arc::clone(&transport),
         if config.jito.bundle_enabled {
             Some(config.jito.block_engine_url.clone())
         } else {
             None
         },
-    );
+    ));
     if let Some(bind) = &config.strategy.metrics_bind {
         spawn_metrics_server(
             bind,
@@ -872,6 +873,26 @@ pub(crate) fn bootstrap(
         }
     }
 
+    let bot_loops: Arc<[ArbLoop]> = loops.into();
+    let reconciliation =
+        crate::pending::ReconciliationWorker::spawn(crate::pending::ReconciliationWorkerConfig {
+            transport: Arc::clone(&transport),
+            status_client: landing_source,
+            submission_journal: Arc::clone(&submission_journal),
+            store: Arc::clone(&store),
+            loops: Arc::clone(&bot_loops),
+            ata_inventory: Arc::clone(&ata_inventory_manager),
+            metrics: Arc::clone(&metrics),
+            wallet,
+            jito_bundle_enabled: config.jito.bundle_enabled,
+            jito_block_engine_url: config.jito.block_engine_url.clone(),
+            jito_tip_accounts: jito_tip_accounts.clone(),
+            jito_tip_allowlist: jito_tip_allowlist.clone(),
+            jito_tip_refresh_secs: config.jito.tip_accounts_refresh_secs,
+            landing_poll_interval_ms: config.runtime.landing_poll_interval_ms,
+            max_landing_polls_per_tick: config.runtime.max_landing_polls_per_tick,
+        })?;
+
     let bot = Bot {
         transport,
         fetcher,
@@ -882,7 +903,7 @@ pub(crate) fn bootstrap(
         dedup: DedupTracker::new(),
         pipeline: IngestionPipeline::new(config.runtime.pipeline_capacity),
         risk,
-        loops: loops.into(),
+        loops: bot_loops,
         pool_universe,
         flash_reserves,
         multi_hop_route_cursor: 0,
@@ -909,11 +930,9 @@ pub(crate) fn bootstrap(
         poll: Duration::from_millis(args.poll_ms.unwrap_or(config.runtime.poll_ms)),
         max_feed_events_per_tick: config.runtime.max_feed_events_per_tick,
         max_consecutive_failures: args.max_consecutive_failures,
-        landing_source,
+        reconciliation,
         landing_tracker,
         v1_priority_estimator: Some(v1_priority_estimator),
-        landing_poll_interval_ms: config.runtime.landing_poll_interval_ms,
-        max_landing_polls_per_tick: config.runtime.max_landing_polls_per_tick,
         metrics,
         pending: recovered_pending,
         submission_journal,
@@ -932,7 +951,6 @@ pub(crate) fn bootstrap(
         last_jito_tip_refresh: Instant::now()
             .checked_sub(Duration::from_secs(config.jito.tip_accounts_refresh_secs))
             .unwrap_or_else(Instant::now),
-        last_pending_poll_ms: 0,
         cycles_since_reconcile: 0,
         audit,
         pool_bundle_cache: Default::default(),
